@@ -22,6 +22,7 @@ pub struct HeadlessRenderer {
     beam_pipeline: vk::Pipeline,
     query_pool: vk::QueryPool,
     first_use: bool,
+    trace_wg: (u32, u32),
 }
 
 /// Bindings: 0 = output image, 1 = node pool, 2 = material pool, 3 = beam t,
@@ -129,13 +130,28 @@ impl HeadlessRenderer {
                 None,
             )?;
 
-            let make_pipeline = |gpu: &Gpu, spv: &[u8]| -> Result<vk::Pipeline> {
+            let make_pipeline = |gpu: &Gpu, spv: &[u8], wg: (u32, u32)| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(spv)?;
                 let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
+                let spec_data: [u32; 2] = [wg.0, wg.1];
+                let spec_entries = [
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(0)
+                        .offset(0)
+                        .size(4),
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(1)
+                        .offset(4)
+                        .size(4),
+                ];
+                let spec_info = vk::SpecializationInfo::default()
+                    .map_entries(&spec_entries)
+                    .data(bytemuck::cast_slice(&spec_data));
                 let stage = vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
-                    .name(entry);
+                    .name(entry)
+                    .specialization_info(&spec_info);
                 let p = gpu
                     .device
                     .create_compute_pipelines(
@@ -149,8 +165,15 @@ impl HeadlessRenderer {
                 gpu.device.destroy_shader_module(module, None);
                 Ok(p)
             };
-            let trace_pipeline = make_pipeline(gpu, trace_spv)?;
-            let beam_pipeline = make_pipeline(gpu, beam_spv)?;
+            let trace_wg = std::env::var("LONGVOXEL_WG")
+                .ok()
+                .and_then(|v| {
+                    let (a, b) = v.split_once('x')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .unwrap_or((16, 8));
+            let trace_pipeline = make_pipeline(gpu, trace_spv, trace_wg)?;
+            let beam_pipeline = make_pipeline(gpu, beam_spv, (8, 8))?;
 
             let query_pool = gpu.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
@@ -174,6 +197,7 @@ impl HeadlessRenderer {
                 beam_pipeline,
                 query_pool,
                 first_use: true,
+                trace_wg,
             })
         }
     }
@@ -222,6 +246,7 @@ impl HeadlessRenderer {
         let (bw, bh) = self.beam_grid;
         let (target_img, readback_buf, beam_raw) =
             (self.target.raw, self.readback.raw, self.beam_buf.raw);
+        let wg = self.trace_wg;
         let (trace_p, beam_p, layout, dset, qp) = (
             self.trace_pipeline,
             self.beam_pipeline,
@@ -288,7 +313,7 @@ impl HeadlessRenderer {
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 1);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_p);
-            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_dispatch(cb, w.div_ceil(wg.0), h.div_ceil(wg.1), 1);
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 2);
 
             let to_src = vk::ImageMemoryBarrier2::default()
