@@ -21,6 +21,8 @@ struct Args {
     depth: u32,
     seed: i32,
     lod_bias: f32,
+    debug: f32,
+    no_beam: bool,
 }
 
 fn parse_args() -> Args {
@@ -35,6 +37,8 @@ fn parse_args() -> Args {
         depth: 6,
         seed: 1337,
         lod_bias: 1.0,
+        debug: 0.0,
+        no_beam: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -53,6 +57,8 @@ fn parse_args() -> Args {
             "--depth" => a.depth = val().parse().unwrap(),
             "--seed" => a.seed = val().parse().unwrap(),
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
+            "--debug" => a.debug = val().parse().unwrap(),
+            "--no-beam" => a.no_beam = true,
             other => panic!("unknown flag {other}"),
         }
     }
@@ -67,8 +73,13 @@ fn main() -> Result<()> {
     let world_m = world.root_size_vox as f32 * VOXEL_SIZE_M;
 
     let mut gpu = Gpu::new(false)?;
-    let mut renderer =
-        HeadlessRenderer::new(&mut gpu, args.width, args.height, voxel_engine::shaders::TRACE)?;
+    let mut renderer = HeadlessRenderer::new(
+        &mut gpu,
+        args.width,
+        args.height,
+        voxel_engine::shaders::TRACE,
+        voxel_engine::shaders::BEAM,
+    )?;
 
     // upload world
     let node_bytes: &[u8] = bytemuck::cast_slice(&world.nodes);
@@ -103,7 +114,18 @@ fn main() -> Result<()> {
     };
     log::info!("camera at {pos:?}, world {world_m:.0} m");
 
+    let beam_grid = if args.no_beam {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [
+            renderer.beam_grid.0 as f32,
+            renderer.beam_grid.1 as f32,
+            0.0,
+            0.0,
+        ]
+    };
     let mut times = Vec::with_capacity(args.frames as usize);
+    let mut beam_times = Vec::with_capacity(args.frames as usize);
     let mut pixels = Vec::new();
     for i in 0..args.frames {
         let push = cam.push(
@@ -113,20 +135,24 @@ fn main() -> Result<()> {
                 i as f32 / 60.0,
                 world.root_size_vox as f32,
                 args.lod_bias,
-                0.0,
+                args.debug,
             ],
+            beam_grid,
         );
-        let (px, gpu_ms) = renderer.render(&gpu, &push)?;
+        let (px, gpu_ms, beam_ms) = renderer.render(&gpu, &push)?;
         times.push(gpu_ms);
+        beam_times.push(beam_ms);
         pixels = px;
     }
 
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    beam_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = times[times.len() / 2];
     let worst = *times.last().unwrap();
     log::info!(
-        "{} frame(s) @ {}x{}: median {:.3} ms, worst {:.3} ms ({:.0} / {:.0} fps)",
-        args.frames, args.width, args.height, median, worst,
+        "{} frame(s) @ {}x{}: median {:.3} ms (beam {:.3}), worst {:.3} ms ({:.0} / {:.0} fps)",
+        args.frames, args.width, args.height, median,
+        beam_times[beam_times.len() / 2], worst,
         1000.0 / median, 1000.0 / worst
     );
 

@@ -1,4 +1,5 @@
-//! Offscreen compute-raytrace target: dispatch → readback → PNG, with GPU timing.
+//! Offscreen compute-raytrace target: beam pre-pass + full-res dispatch →
+//! readback → PNG, with GPU timing.
 
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::types::TracePush;
@@ -9,20 +10,29 @@ use gpu_allocator::MemoryLocation;
 pub struct HeadlessRenderer {
     pub width: u32,
     pub height: u32,
+    pub beam_grid: (u32, u32),
     target: Image,
     readback: Buffer,
+    beam_buf: Buffer,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     dset: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    trace_pipeline: vk::Pipeline,
+    beam_pipeline: vk::Pipeline,
     query_pool: vk::QueryPool,
     first_use: bool,
 }
 
-/// Bindings: 0 = output image, 1 = node pool SSBO, 2 = brick pool SSBO.
+/// Bindings: 0 = output image, 1 = node pool, 2 = material pool, 3 = beam t.
 impl HeadlessRenderer {
-    pub fn new(gpu: &mut Gpu, width: u32, height: u32, shader_spv: &[u8]) -> Result<Self> {
+    pub fn new(
+        gpu: &mut Gpu,
+        width: u32,
+        height: u32,
+        trace_spv: &[u8],
+        beam_spv: &[u8],
+    ) -> Result<Self> {
         unsafe {
             let target = gpu.create_storage_image(
                 "hl-target",
@@ -37,24 +47,27 @@ impl HeadlessRenderer {
                 vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuToCpu,
             )?;
+            let beam_grid = (width / 8 + 1, height / 8 + 1);
+            let beam_buf = gpu.create_buffer(
+                "beam-t",
+                (beam_grid.0 as u64) * (beam_grid.1 as u64) * 4,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                MemoryLocation::GpuOnly,
+            )?;
 
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ];
+            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..4)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(if i == 0 {
+                            vk::DescriptorType::STORAGE_IMAGE
+                        } else {
+                            vk::DescriptorType::STORAGE_BUFFER
+                        })
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
             let dset_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -67,7 +80,7 @@ impl HeadlessRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 2,
+                    descriptor_count: 3,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -86,12 +99,22 @@ impl HeadlessRenderer {
             let img_info = [vk::DescriptorImageInfo::default()
                 .image_view(target.view)
                 .image_layout(vk::ImageLayout::GENERAL)];
+            let beam_info = [vk::DescriptorBufferInfo::default()
+                .buffer(beam_buf.raw)
+                .range(vk::WHOLE_SIZE)];
             gpu.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(dset)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&img_info)],
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&beam_info),
+                ],
                 &[],
             );
 
@@ -105,48 +128,56 @@ impl HeadlessRenderer {
                 None,
             )?;
 
-            let module = gpu.create_shader_module(shader_spv)?;
-            let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(entry);
-            let pipeline = gpu
-                .device
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .stage(stage)
-                        .layout(pipeline_layout)],
-                    None,
-                )
-                .map_err(|(_, e)| e)?[0];
-            gpu.device.destroy_shader_module(module, None);
+            let make_pipeline = |gpu: &Gpu, spv: &[u8]| -> Result<vk::Pipeline> {
+                let module = gpu.create_shader_module(spv)?;
+                let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(entry);
+                let p = gpu
+                    .device
+                    .create_compute_pipelines(
+                        vk::PipelineCache::null(),
+                        &[vk::ComputePipelineCreateInfo::default()
+                            .stage(stage)
+                            .layout(pipeline_layout)],
+                        None,
+                    )
+                    .map_err(|(_, e)| e)?[0];
+                gpu.device.destroy_shader_module(module, None);
+                Ok(p)
+            };
+            let trace_pipeline = make_pipeline(gpu, trace_spv)?;
+            let beam_pipeline = make_pipeline(gpu, beam_spv)?;
 
             let query_pool = gpu.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2),
+                    .query_count(4),
                 None,
             )?;
 
             Ok(Self {
                 width,
                 height,
+                beam_grid,
                 target,
                 readback,
+                beam_buf,
                 dset_layout,
                 dpool,
                 dset,
                 pipeline_layout,
-                pipeline,
+                trace_pipeline,
+                beam_pipeline,
                 query_pool,
                 first_use: true,
             })
         }
     }
 
-    /// Bind world buffers (node pool at binding 1, brick pool at binding 2).
+    /// Bind world buffers (node pool at binding 1, material pool at binding 2).
     pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer) {
         unsafe {
             let node_info = [vk::DescriptorBufferInfo::default()
@@ -173,22 +204,34 @@ impl HeadlessRenderer {
         }
     }
 
-    /// Dispatch the tracer, read back pixels. Returns (rgba8 pixels, gpu milliseconds).
-    pub fn render(&mut self, gpu: &Gpu, push: &TracePush) -> Result<(Vec<u8>, f64)> {
+    /// Dispatch beam + trace, read back pixels.
+    /// Returns (rgba8 pixels, total gpu ms, beam gpu ms).
+    pub fn render(&mut self, gpu: &Gpu, push: &TracePush) -> Result<(Vec<u8>, f64, f64)> {
         let first = std::mem::take(&mut self.first_use);
         let (w, h) = (self.width, self.height);
-        let (target_img, readback_buf) = (self.target.raw, self.readback.raw);
-        let (pipeline, layout, dset, qp) = (
-            self.pipeline,
+        let beam_enabled = push.misc2[1] > 0.5;
+        let (bw, bh) = self.beam_grid;
+        let (target_img, readback_buf, beam_raw) =
+            (self.target.raw, self.readback.raw, self.beam_buf.raw);
+        let (trace_p, beam_p, layout, dset, qp) = (
+            self.trace_pipeline,
+            self.beam_pipeline,
             self.pipeline_layout,
             self.dset,
             self.query_pool,
         );
         let push_bytes = bytemuck::bytes_of(push).to_vec();
 
+        let subrange = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
         gpu.one_shot(|d, cb| unsafe {
-            d.cmd_reset_query_pool(cb, qp, 0, 2);
-            // UNDEFINED/GENERAL -> GENERAL
+            d.cmd_reset_query_pool(cb, qp, 0, 4);
             let barrier = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -200,19 +243,13 @@ impl HeadlessRenderer {
                 })
                 .new_layout(vk::ImageLayout::GENERAL)
                 .image(target_img)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
+                .subresource_range(subrange);
             d.cmd_pipeline_barrier2(
                 cb,
-                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier)),
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&barrier)),
             );
 
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -222,11 +259,29 @@ impl HeadlessRenderer {
                 &[],
             );
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push_bytes);
+
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::TOP_OF_PIPE, qp, 0);
-            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            if beam_enabled {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, beam_p);
+                d.cmd_dispatch(cb, bw.div_ceil(8), bh.div_ceil(8), 1);
+                let mem = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default()
+                        .memory_barriers(std::slice::from_ref(&mem)),
+                );
+                let _ = beam_raw;
+            }
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 1);
 
-            // GENERAL -> TRANSFER_SRC, copy out, back to GENERAL
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_p);
+            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 2);
+
             let to_src = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -235,16 +290,11 @@ impl HeadlessRenderer {
                 .old_layout(vk::ImageLayout::GENERAL)
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .image(target_img)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
+                .subresource_range(subrange);
             d.cmd_pipeline_barrier2(
                 cb,
-                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)),
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_src)),
             );
             d.cmd_copy_image_to_buffer(
                 cb,
@@ -276,20 +326,15 @@ impl HeadlessRenderer {
                 .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .image(target_img)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
+                .subresource_range(subrange);
             d.cmd_pipeline_barrier2(
                 cb,
-                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&back)),
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&back)),
             );
         })?;
 
-        let mut stamps = [0u64; 2];
+        let mut stamps = [0u64; 3];
         unsafe {
             gpu.device.get_query_pool_results(
                 self.query_pool,
@@ -298,21 +343,23 @@ impl HeadlessRenderer {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
         }
-        let gpu_ms =
-            (stamps[1].wrapping_sub(stamps[0])) as f64 * gpu.timestamp_period_ns() / 1.0e6;
+        let period = gpu.timestamp_period_ns();
+        let beam_ms = stamps[1].wrapping_sub(stamps[0]) as f64 * period / 1.0e6;
+        let total_ms = stamps[2].wrapping_sub(stamps[0]) as f64 * period / 1.0e6;
 
         let pixels = self
             .readback
             .mapped_slice()
             .context("readback not mapped")?[..(w as usize * h as usize * 4)]
             .to_vec();
-        Ok((pixels, gpu_ms))
+        Ok((pixels, total_ms, beam_ms))
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
         unsafe {
             gpu.device.destroy_query_pool(self.query_pool, None);
-            gpu.device.destroy_pipeline(self.pipeline, None);
+            gpu.device.destroy_pipeline(self.trace_pipeline, None);
+            gpu.device.destroy_pipeline(self.beam_pipeline, None);
             gpu.device.destroy_pipeline_layout(self.pipeline_layout, None);
             gpu.device.destroy_descriptor_pool(self.dpool, None);
             gpu.device
@@ -320,6 +367,7 @@ impl HeadlessRenderer {
         }
         gpu.destroy_image(self.target);
         gpu.destroy_buffer(self.readback);
+        gpu.destroy_buffer(self.beam_buf);
     }
 }
 

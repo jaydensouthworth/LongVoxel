@@ -13,8 +13,10 @@ pub struct TracePush {
     pub forward: [f32; 4],
     /// x = tan(fov_y/2), y = aspect (w/h), z = width, w = height
     pub params: [f32; 4],
-    /// x = time seconds, y = root node size in meters, z/w reserved
+    /// x = time seconds, y = root size in voxels, z = lod bias, w = debug mode
     pub misc: [f32; 4],
+    /// x = beam grid width, y = beam grid height (0 disables beam skip), z/w reserved
+    pub misc2: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,8 +37,8 @@ impl Camera {
         Mat3::from_cols(right, up, forward)
     }
 
-    /// misc: x = time, y = root size (voxels), z = lod bias, w = reserved
-    pub fn push(&self, width: u32, height: u32, misc: [f32; 4]) -> TracePush {
+    /// misc: x = time, y = root size (voxels), z = lod bias, w = debug mode
+    pub fn push(&self, width: u32, height: u32, misc: [f32; 4], misc2: [f32; 4]) -> TracePush {
         let b = self.basis();
         let aspect = width as f32 / height as f32;
         TracePush {
@@ -51,6 +53,7 @@ impl Camera {
                 height as f32,
             ],
             misc,
+            misc2,
         }
     }
 }
