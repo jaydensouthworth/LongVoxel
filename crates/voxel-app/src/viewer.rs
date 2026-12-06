@@ -28,6 +28,8 @@ pub struct ViewerConfig {
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub world: WorldInfo,
+    /// CPU copy of the node tree, for camera clearance queries.
+    pub tree: std::sync::Arc<voxel_engine::world::World>,
     pub materials: voxel_engine::material::MaterialRegistry,
     pub env: Environment,
     pub light_budget: u32,
@@ -330,6 +332,12 @@ impl App {
             beam: self.cfg.beam,
             checkerboard: self.cfg.checkerboard,
             temporal_start: self.cfg.temporal_start,
+            clearance_vox: {
+                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
+                self.cfg
+                    .tree
+                    .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
+            },
         };
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;

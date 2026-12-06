@@ -15,6 +15,8 @@ layout(binding = 5, r32f) uniform image2D tOut;
 layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 14, rgba16f) uniform readonly image2D shaded;
+layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
+layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
@@ -86,4 +88,43 @@ void main() {
 
     imageStore(outImage, ip, vec4(col, 1.0));
     if (!traced) imageStore(tOut, ip, vec4(tEst));
+
+    // Sticky near depth, the history the temporal start reads. A ray
+    // samples one point of its pixel, so a thin feature is seen by some
+    // jitter phases and not others; a history that kept only the latest
+    // depth would forget the feature the first time a ray missed it, and a
+    // ray started beyond it could never find it again. So each pixel keeps
+    // the nearest depth any of its rays returned, until NEAR_HOLD frames
+    // pass without a ray confirming it - longer than a full jitter cycle,
+    // so with the camera at rest it is exactly the nearest depth this pixel
+    // can ever return.
+    float seen = traced ? imageLoad(tOut, ip).r : 1e30;
+    float held = 1e30;
+    uint age = NEAR_HOLD;
+    float fwd0 = dot(dir, pc.prevForward.xyz);
+    if (fwd0 > 1e-3 && pc.misc.x > 0.5) {
+        // where this pixel's direction was on screen last frame
+        vec2 q = (vec2(dot(dir, pc.prevRight.xyz) / (fwd0 * pc.params.x * pc.params.y),
+                       -dot(dir, pc.prevUp.xyz) / (fwd0 * pc.params.x)) * 0.5 + 0.5)
+            * vec2(res);
+        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(res)))) {
+            float stored = imageLoad(tNearPrev, ivec2(q)).r;
+            age = floatBitsToUint(stored) & NEAR_AGE_MASK;
+            held = nearDepth(stored) - pc.tops.z; // the camera may have closed in
+        }
+    }
+    float keep;
+    uint keepAge;
+    if (age < NEAR_HOLD && held < seen) {
+        keep = held;
+        keepAge = age + 1u;
+    } else if (traced) {
+        keep = seen;
+        keepAge = 0u;
+    } else {
+        keep = tEst; // nothing known: the neighbours' nearest, unconfirmed
+        keepAge = NEAR_HOLD;
+    }
+    imageStore(tNearOut, ip,
+               vec4(uintBitsToFloat((floatBitsToUint(max(keep, 0.0)) & ~NEAR_AGE_MASK) | keepAge)));
 }

@@ -60,7 +60,7 @@ fn parse_args() -> Args {
         seed: 1337,
         lod_bias: 1.0,
         debug: 0.0,
-        no_beam: false,
+        no_beam: true,
         gen_bias: 1.0,
         view: false,
         no_cb: false,
@@ -95,6 +95,7 @@ fn parse_args() -> Args {
             "--seed" => a.seed = val().parse().unwrap(),
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
             "--debug" => a.debug = val().parse().unwrap(),
+            "--beam" => a.no_beam = false,
             "--no-beam" => a.no_beam = true,
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
@@ -140,6 +141,12 @@ fn cached_world(
             w
         }
     }
+}
+
+/// Empty distance around the camera, in voxels (near tree).
+fn clearance(world: &World, cam: &Camera) -> f32 {
+    let p = cam.pos / VOXEL_SIZE_M;
+    world.clearance_vox([p.x as f64, p.y as f64, p.z as f64])
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -372,7 +379,11 @@ fn main() -> Result<()> {
         "world on GPU: {:.2} GB",
         (node_bytes.len() + mat_bytes.len() + normal_bytes.len()) as f64 / 1e9
     );
-    drop(world);
+    // the CPU keeps the node tree (camera clearance queries); the rest
+    // lives on the GPU only
+    world.materials_packed = Vec::new();
+    world.normals_packed = Vec::new();
+    let world = std::sync::Arc::new(world);
 
     if args.view {
         return viewer::run(
@@ -391,6 +402,7 @@ fn main() -> Result<()> {
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
                 world: world_info,
+                tree: world.clone(),
                 materials: registry,
                 env,
                 light_budget: args.light_budget,
@@ -422,18 +434,20 @@ fn main() -> Result<()> {
         beam: !args.no_beam,
         checkerboard: !args.no_cb,
         temporal_start: !args.no_ts,
+        clearance_vox: clearance(&world, &cam),
     };
-    log::info!("camera at {pos:?}, world {world_m:.0} m");
+    log::info!(
+        "camera at {pos:?}, world {world_m:.0} m, clearance {:.2} m",
+        setup.clearance_vox * VOXEL_SIZE_M
+    );
 
     if args.yaw_sweep {
         for yaw_deg in (0..360).step_by(45) {
-            let setup = FrameSetup {
-                camera: Camera {
-                    yaw: (yaw_deg as f32).to_radians(),
-                    ..cam
-                },
-                ..setup
+            let camera = Camera {
+                yaw: (yaw_deg as f32).to_radians(),
+                ..cam
             };
+            let setup = FrameSetup { camera, ..setup };
             let mut times = Vec::new();
             for _ in 0..32 {
                 times.push(renderer.render(&gpu, &setup)?);
@@ -448,10 +462,14 @@ fn main() -> Result<()> {
         let mut times = Vec::with_capacity(args.frames as usize);
         for i in 0..args.frames.max(1) {
             let setup = match &args.path {
-                Some(p) => FrameSetup {
-                    camera: path_camera(cam, p, i),
-                    ..setup
-                },
+                Some(p) => {
+                    let camera = path_camera(cam, p, i);
+                    FrameSetup {
+                        camera,
+                        clearance_vox: clearance(&world, &camera),
+                        ..setup
+                    }
+                }
                 None => setup,
             };
             times.push(renderer.render(&gpu, &setup)?);

@@ -9,6 +9,7 @@
 //!  9 material table        10 lighting keys    11 lighting values
 //! 12 frame uniforms        13 lighting requests 14 shaded colour (rgba16f)
 //! 15 min-depth pyramid of the previous frame   16 scheduled ray list
+//! 17 sticky near depth out   18 sticky near depth history
 
 use crate::atmosphere::{sky_terms, Environment};
 use crate::gpu::{Buffer, Gpu, Image};
@@ -33,6 +34,11 @@ const TIMESTAMPS: u32 = 8;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
+/// Frames the temporal start stays off after the camera comes to rest:
+/// one full jitter cycle of unaccelerated rays, after which the near-depth
+/// history holds everything each pixel can ever return (must cover the
+/// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl).
+const REST_WARMUP: u32 = 18;
 
 pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -86,6 +92,7 @@ pub struct TraceRenderer {
     pub beam_grid: (u32, u32),
     color: [Image; 2],
     t_img: [Image; 2],
+    t_near: [Image; 2],
     shaded: Image,
     gbuf: Image,
     beam_buf: Buffer,
@@ -112,6 +119,7 @@ pub struct TraceRenderer {
     frame_index: u64,
     last_parity: usize,
     prev_cam: Option<[[f32; 4]; 4]>,
+    rest_frames: u32,
     world: WorldInfo,
     env: Environment,
     /// Lighting samples traced per frame at most.
@@ -135,6 +143,10 @@ impl TraceRenderer {
             let t_img = [
                 gpu.create_storage_image("t-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
                 gpu.create_storage_image("t-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
+            ];
+            let t_near = [
+                gpu.create_storage_image("near-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
+                gpu.create_storage_image("near-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
             ];
             let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
             let gbuf = gpu.create_storage_image(
@@ -198,7 +210,7 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
-            let img_bindings = [0u32, 5, 6, 7, 8, 14];
+            let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
@@ -272,6 +284,8 @@ impl TraceRenderer {
                     (7, img(t_img[1 - s].view)),
                     (8, img(gbuf.view)),
                     (14, img(shaded.view)),
+                    (17, img(t_near[s].view)),
+                    (18, img(t_near[1 - s].view)),
                 ];
                 let buf = |b: &Buffer| {
                     [vk::DescriptorBufferInfo::default()
@@ -390,6 +404,7 @@ impl TraceRenderer {
                 beam_grid,
                 color,
                 t_img,
+                t_near,
                 shaded,
                 gbuf,
                 beam_buf,
@@ -416,6 +431,7 @@ impl TraceRenderer {
                 frame_index: 0,
                 last_parity: 0,
                 prev_cam: None,
+                rest_frames: 0,
                 world: WorldInfo {
                     root_size_vox: 0.0,
                     far: [0.0; 4],
@@ -511,7 +527,17 @@ impl TraceRenderer {
         &self.color[self.last_parity]
     }
 
-    fn frame_params(&self, setup: &FrameSetup, parity: usize) -> FrameParams {
+    /// Is the temporal start in effect for the frame about to be recorded?
+    /// While moving it always is. Once the camera rests it pauses for one
+    /// jitter cycle so every pixel's history is rebuilt from unaccelerated
+    /// rays - from then on a resting image is exactly the reference image.
+    fn temporal_start_active(&self, setup: &FrameSetup, moved: bool) -> bool {
+        setup.temporal_start
+            && self.frame_index > 0
+            && (moved || self.rest_frames >= REST_WARMUP)
+    }
+
+    fn frame_params(&self, setup: &FrameSetup, parity: usize, ts: bool) -> FrameParams {
         let b = setup.camera.basis();
         let cam = [
             setup.camera.pos.extend(0.0).to_array(),
@@ -569,7 +595,7 @@ impl TraceRenderer {
                 ((self.frame_index / 8) & 0xFFFF) as f32,
                 self.light_budget.min(REQ_CAPACITY) as f32,
                 self.light_samples as f32,
-                if setup.temporal_start { 1.0 } else { 0.0 },
+                if ts { 1.0 } else { 0.0 },
             ],
             tops: [
                 self.world.near_top_vox,
@@ -577,7 +603,7 @@ impl TraceRenderer {
                 (glam::Vec3::from_slice(&cam[0][..3]) - glam::Vec3::from_slice(&prev[0][..3]))
                     .length()
                     / crate::VOXEL_SIZE_M,
-                0.0,
+                setup.clearance_vox,
             ],
         }
     }
@@ -593,7 +619,16 @@ impl TraceRenderer {
         timed: bool,
     ) -> Result<usize> {
         let parity = (self.frame_index & 1) as usize;
-        let fp = self.frame_params(setup, parity);
+        let b = setup.camera.basis();
+        let pose = [
+            setup.camera.pos.extend(0.0).to_array(),
+            b.x_axis.extend(0.0).to_array(),
+            b.y_axis.extend(0.0).to_array(),
+            b.z_axis.extend(0.0).to_array(),
+        ];
+        let moved = self.prev_cam.is_some_and(|p| p != pose);
+        let ts = self.temporal_start_active(setup, moved);
+        let fp = self.frame_params(setup, parity, ts);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -648,6 +683,8 @@ impl TraceRenderer {
                     &self.color[1],
                     &self.t_img[0],
                     &self.t_img[1],
+                    &self.t_near[0],
+                    &self.t_near[1],
                     &self.shaded,
                     &self.gbuf,
                 ];
@@ -699,7 +736,7 @@ impl TraceRenderer {
                 &[],
             );
             stamp(0);
-            if setup.temporal_start && self.frame_index > 0 {
+            if ts {
                 // min-depth pyramid of the previous frame's depth: raw
                 // levels bottom-up, then each level dilated
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pyr_pipeline);
@@ -786,6 +823,7 @@ impl TraceRenderer {
             );
         }
 
+        self.rest_frames = if moved { 0 } else { self.rest_frames + 1 };
         self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
         self.last_parity = parity;
         self.frame_index += 1;
@@ -847,7 +885,8 @@ impl TraceRenderer {
         }
         let [c0, c1] = self.color;
         let [t0, t1] = self.t_img;
-        for img in [c0, c1, t0, t1, self.shaded, self.gbuf] {
+        let [n0, n1] = self.t_near;
+        for img in [c0, c1, t0, t1, n0, n1, self.shaded, self.gbuf] {
             gpu.destroy_image(img);
         }
         for buf in [

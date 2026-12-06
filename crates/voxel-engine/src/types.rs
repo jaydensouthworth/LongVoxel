@@ -39,7 +39,8 @@ pub struct FrameParams {
     /// converge, w = temporal start enabled
     pub light: [f32; 4],
     /// x = top of near-tree content (voxels), y = top of far-tree content
-    /// (far units), z = camera travel since the previous frame (voxels)
+    /// (far units), z = camera travel since the previous frame (voxels),
+    /// w = distance from the camera to the nearest content (voxels)
     pub tops: [f32; 4],
 }
 
@@ -71,9 +72,16 @@ pub struct FrameSetup {
     /// 0 = normal; 1 = iteration heatmap; 3 = far tree only; 5 = lighting
     /// samples; 6 = sun visibility; 7 = sky visibility; 8 = albedo; 9 = normals
     pub debug: f32,
+    /// 8x8-tile beam pre-pass. Faster starts for rays without history, but
+    /// its four-corner sample is not conservative: thin features can be
+    /// clipped. Off in the exact path.
     pub beam: bool,
     pub checkerboard: bool,
-    /// Start rays at the previous frame's (conservatively reprojected)
-    /// depth. Purely an acceleration: the image is identical without it.
+    /// Start rays at the depth earlier rays returned (conservatively
+    /// reprojected). Purely an acceleration.
     pub temporal_start: bool,
+    /// A distance (voxels) around the camera known to be empty
+    /// (`World::clearance_vox`); bounds how far unseen content can have
+    /// moved on screen. Zero is always safe.
+    pub clearance_vox: f32,
 }

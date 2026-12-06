@@ -20,7 +20,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ambSide;     // ... on a vertical surface
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)
     vec4 light;       // x = cache stamp, y = request capacity, z = samples to converge, w = temporal start enabled
-    vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels)
+    vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)
 } pc;
 
 const float VOXEL_M = 0.0625;
@@ -34,7 +34,10 @@ vec3 cameraRay(vec2 uv) {
 
 // Sub-pixel jitter (Halton 2,3) used by the temporal accumulation.
 vec2 frameJitter() {
-    uint fi = uint(pc.misc.x) & 7u;
+    // in checkerboard mode a pixel is traced every other frame: advance the
+    // phase every two frames so each pixel still sees all eight offsets
+    uint f = uint(pc.misc.x);
+    uint fi = (pc.misc2.w > 0.5 ? f >> 1 : f) & 7u;
     const vec2 HALTON[8] = vec2[8](
         vec2(0.500, 0.333), vec2(0.250, 0.667), vec2(0.750, 0.111),
         vec2(0.125, 0.444), vec2(0.625, 0.778), vec2(0.375, 0.222),
@@ -86,4 +89,15 @@ vec3 unpackNormal(uint p) {
     n.x += n.x >= 0.0 ? -t : t;
     n.y += n.y >= 0.0 ? -t : t;
     return normalize(n);
+}
+
+// Sticky near-depth history: a depth with its age (frames since a ray last
+// confirmed it) in the low five bits.
+const uint NEAR_AGE_MASK = 31u;
+// frames a near depth is kept without confirmation: a full jitter cycle
+// (8 phases x 2 checkerboard parities) and some slack
+const uint NEAR_HOLD = 20u;
+
+float nearDepth(float stored) {
+    return uintBitsToFloat(floatBitsToUint(stored) & ~NEAR_AGE_MASK);
 }

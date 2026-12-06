@@ -468,6 +468,97 @@ impl World {
     }
 }
 
+impl World {
+    /// Is there any content in the cell `[o, o + c)^3`? `c` must be a cell
+    /// size of the tree and `o` aligned to it. Conservative: true whenever
+    /// the tree has anything at or above that resolution there.
+    fn cell_occupied(&self, o: [f64; 3], c: f64) -> bool {
+        let s = self.root_size_vox as f64;
+        if o.iter().any(|&v| v < 0.0 || v >= s) {
+            return false;
+        }
+        let (mut idx, mut origin, mut size) = (0u32, [0f64; 3], s);
+        loop {
+            let n = &self.nodes[idx as usize];
+            let cell = size / 4.0;
+            let ci = [0, 1, 2].map(|a| (((o[a] - origin[a]) / cell) as u64).min(3));
+            let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
+            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+            if mask & (1 << bit) == 0 {
+                return false;
+            }
+            if cell <= c || n.meta & (META_LEAF | META_HOMOG) != 0 {
+                return true;
+            }
+            idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+            for a in 0..3 {
+                origin[a] += ci[a] as f64 * cell;
+            }
+            size = cell;
+        }
+    }
+
+    /// A distance (voxels) within which there is certainly no content
+    /// around `p`: found from the deepest empty cell containing `p` and
+    /// its 26 neighbours. Zero inside content or outside the tree.
+    pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
+        let s = self.root_size_vox as f64;
+        if p.iter().any(|&v| v < 0.0 || v >= s) {
+            return 0.0;
+        }
+        let (mut idx, mut origin, mut size) = (0u32, [0f64; 3], s);
+        let (e, c) = loop {
+            let n = &self.nodes[idx as usize];
+            let cell = size / 4.0;
+            let ci = [0, 1, 2].map(|a| (((p[a] - origin[a]) / cell) as u64).min(3));
+            let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
+            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+            let o = [0, 1, 2].map(|a| origin[a] + ci[a] as f64 * cell);
+            if mask & (1 << bit) == 0 {
+                break (o, cell);
+            }
+            if n.meta & (META_LEAF | META_HOMOG) != 0 {
+                return 0.0;
+            }
+            idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+            origin = o;
+            size = cell;
+        };
+        let mut best = f64::MAX;
+        for dz in -1i32..=1 {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let d = [dx, dy, dz];
+                    if d == [0, 0, 0] {
+                        continue;
+                    }
+                    let o = [0, 1, 2].map(|a| e[a] + d[a] as f64 * c);
+                    if !self.cell_occupied(o, c) {
+                        continue;
+                    }
+                    // L-infinity distance to that neighbour (<= Euclidean)
+                    let mut dist: f64 = 0.0;
+                    for a in 0..3 {
+                        if d[a] > 0 {
+                            dist = dist.max(e[a] + c - p[a]);
+                        } else if d[a] < 0 {
+                            dist = dist.max(p[a] - e[a]);
+                        }
+                    }
+                    best = best.min(dist);
+                }
+            }
+        }
+        if best == f64::MAX {
+            // nothing adjacent: clear at least to the far side of the neighbours
+            for a in 0..3 {
+                best = best.min(e[a] + 2.0 * c - p[a]).min(p[a] - (e[a] - c));
+            }
+        }
+        best as f32
+    }
+}
+
 /// Append `far` into `near`'s buffers, rebasing node/material indices.
 /// Returns the far tree's root node index in the combined arrays.
 pub fn append_world(near: &mut World, far: &World) -> u32 {

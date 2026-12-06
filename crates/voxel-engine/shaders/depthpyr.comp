@@ -1,5 +1,6 @@
 #version 460
-// Builds the min-depth pyramid of last frame's depth (see depthpyr.glsl).
+// Builds the min-depth pyramid of last frame's sticky near depth (see
+// depthpyr.glsl and the history notes in resolve.comp).
 // mode 0: raw level 1 from the depth image; mode 1: raw level N from raw
 // level N-1; mode 2: dilated level N from raw level N.
 
@@ -10,7 +11,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "frame.glsl"
 #include "depthpyr.glsl"
 
-layout(binding = 7, r32f) uniform readonly image2D tPrev;
+layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 layout(std430, binding = 15) buffer DepthPyr { float pyr[]; };
 layout(push_constant) uniform PassParams {
     int mode;
@@ -28,7 +29,7 @@ void main() {
         for (int dy = 0; dy < 2; dy++) {
             for (int dx = 0; dx < 2; dx++) {
                 ivec2 q = gid * 2 + ivec2(dx, dy);
-                if (q.x < res.x && q.y < res.y) m = min(m, imageLoad(tPrev, q).r);
+                if (q.x < res.x && q.y < res.y) m = min(m, nearDepth(imageLoad(tNearPrev, q).r));
             }
         }
         pyr[pyrOffset(1, false) + gid.y * size.x + gid.x] = m;

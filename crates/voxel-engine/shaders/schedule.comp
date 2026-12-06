@@ -64,26 +64,27 @@ void main() {
                 predicted = imageLoad(gbuf, ivec2(pp)).a & 0xFFFFu;
             }
 
-            // Temporal start: begin the ray at last frame's depth instead
-            // of re-walking everything in front of it.
+            // Temporal start: begin the ray at the depth earlier rays
+            // returned here instead of re-walking everything in front.
             //
             // It must never start beyond something the ray would hit, so
-            // the depth used is the minimum over every previous-frame point
-            // that could have moved onto this pixel. A point at depth d
-            // shifts by at most travel / (d * pixAngle) pixels between
-            // frames (rotation is removed exactly), so a point r pixels
-            // away matters only if its depth is below travel / (r *
-            // pixAngle). The dilated min-pyramid answers "nearest depth
-            // within B pixels" for B = 2..256 in one read each; ring by
-            // ring we keep the nearest depth of any ring whose content
-            // could reach. Whatever lies outside the window (or off
-            // screen) can reach only if it is nearer than the beam already
-            // proved this tile to be.
+            // the depth used is the minimum over every recorded point that
+            // could have moved onto this pixel. A point at depth d shifts
+            // by at most travel / (d * pixAngle) pixels between frames
+            // (rotation is removed exactly), so a point r pixels away
+            // matters only if its depth is below travel / (r * pixAngle).
+            // The dilated min-pyramid answers "nearest depth within B
+            // pixels" for B = 2..256 in one read each; ring by ring we keep
+            // the nearest depth of any ring whose content could reach.
+            // Anything beyond the largest ring or off screen is at least
+            // the camera's clearance away, which bounds how far it can
+            // have moved.
             if (pc.light.w > 0.5) {
                 float travel = pc.tops.z;
                 float pxv = travel / pixAngle; // parallax (px) = pxv / depth
                 float reach = min(rB, 256.0) - 1.5;
-                if (reach > 0.0 && (pxv == 0.0 || tStart * reach > pxv)) {
+                float clearance = max(pc.tops.w - travel, 0.0);
+                if (reach > 0.0 && (pxv == 0.0 || clearance * reach > pxv)) {
                     float cand = 1e30;
                     int off = pyrOffset(1, true);
                     for (int l = 1; l <= PYR_LEVELS; l++) {
