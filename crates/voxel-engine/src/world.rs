@@ -132,16 +132,7 @@ fn build_node(
 ) -> Option<BNode> {
     // size-4 nodes skip classify: sample_block below decides emptiness anyway
     if size > 4 {
-        let n = CLASSIFY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n % (1 << 22) == 0 && n > 0 {
-            log::info!(
-                "...classify {}M, sample {}M (at size {} level {})",
-                n >> 20,
-                SAMPLE_CALLS.load(std::sync::atomic::Ordering::Relaxed) >> 20,
-                size,
-                level
-            );
-        }
+        CLASSIFY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match src.classify(origin, size) {
             RegionClass::Empty => return None,
             RegionClass::Solid(m) => {
@@ -212,7 +203,10 @@ fn build_node(
         ];
         build_node(src, p, o, cell, level + 1)
     };
-    let results: Vec<Option<BNode>> = if level < 2 {
+    // Parallel fan-out wherever a child subtree is big enough to be worth a
+    // task. LOD concentrates nearly all work in the few nodes around the
+    // anchor, so fanning out only near the root leaves most cores idle.
+    let results: Vec<Option<BNode>> = if size >= PAR_MIN_SIZE {
         use rayon::prelude::*;
         (0..64usize).into_par_iter().map(build_child).collect()
     } else {
@@ -330,13 +324,40 @@ fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>, Vec<u16>) {
     (nodes, mats, normals)
 }
 
+/// Nodes at least this many voxels wide build their children in parallel.
+const PAR_MIN_SIZE: i64 = 1024;
+
 pub static CLASSIFY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SAMPLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn build_world(src: &dyn VoxelSource, p: &BuildParams) -> World {
     let size = 4i64.pow(p.depth);
     let t0 = std::time::Instant::now();
-    let root = build_node(src, p, [0, 0, 0], size, 0).expect("world is entirely empty");
+    use std::sync::atomic::Ordering::Relaxed;
+    let (c0, s0) = (CLASSIFY_CALLS.load(Relaxed), SAMPLE_CALLS.load(Relaxed));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let root = std::thread::scope(|sc| {
+        // heartbeat so a long build is never silent
+        sc.spawn(|| {
+            let mut last = std::time::Instant::now();
+            while !done.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if last.elapsed().as_secs_f32() >= 2.0 {
+                    last = std::time::Instant::now();
+                    log::info!(
+                        "  generating... {:.0}s, {:.1}M regions classified, {:.1}M blocks sampled",
+                        t0.elapsed().as_secs_f32(),
+                        (CLASSIFY_CALLS.load(Relaxed) - c0) as f64 / 1e6,
+                        (SAMPLE_CALLS.load(Relaxed) - s0) as f64 / 1e6,
+                    );
+                }
+            }
+        });
+        let root = build_node(src, p, [0, 0, 0], size, 0);
+        done.store(true, Relaxed);
+        root
+    })
+    .expect("world is entirely empty");
     log::info!(
         "classify calls: {}, sample calls: {}",
         CLASSIFY_CALLS.load(std::sync::atomic::Ordering::Relaxed),

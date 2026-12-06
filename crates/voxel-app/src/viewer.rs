@@ -357,8 +357,10 @@ impl App {
         let renderer = self.renderer.as_ref().unwrap();
         let swap = self.swap.as_ref().unwrap();
 
+        let t_begin = Instant::now();
         unsafe {
             d.wait_for_fences(&[fence], true, u64::MAX)?;
+            let t_fence = Instant::now();
             let (img_idx, suboptimal) =
                 match swap
                     .loader
@@ -490,6 +492,17 @@ impl App {
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
                 Err(e) => return Err(e.into()),
+            }
+            // hitch forensics: when a frame blew past 40 ms, say which
+            // phase ate it (CPU-side; the fence wait covers GPU backlog)
+            let total_s = t_begin.elapsed().as_secs_f32();
+            if (dt > 0.040 || total_s > 0.035) && self.frame_idx > 100 {
+                let total = total_s * 1e3;
+                let fence_ms = (t_fence - t_begin).as_secs_f32() * 1e3;
+                log::warn!(
+                    "hitch: dt {:.1} ms | this frame: fence {:.1} ms, rest {:.1} ms",
+                    dt * 1e3, fence_ms, total - fence_ms
+                );
             }
         }
         self.frame_idx += 1;
@@ -709,7 +722,19 @@ impl ApplicationHandler for App {
         if self.exit_requested {
             let n = self.dts.len();
             if n > 200 {
-                let mut sorted = self.dts[100..].to_vec();
+                // skip the first 3 s: pipeline warmup and first-touch
+                // uploads are not steady-state frames
+                let mut acc = 0.0f32;
+                let skip = self
+                    .dts
+                    .iter()
+                    .position(|dt| {
+                        acc += dt;
+                        acc > 3.0
+                    })
+                    .unwrap_or(0)
+                    .min(n - 101);
+                let mut sorted = self.dts[skip..].to_vec();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
                 let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];

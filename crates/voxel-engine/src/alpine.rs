@@ -27,9 +27,14 @@ const TREE_GRID_M: f64 = 9.0;
 /// Trees are only resolved as geometry at cells this fine or finer;
 /// beyond that, forests tint the terrain surface instead.
 const TREE_GEOM_MAX_CELL_M: f64 = 2.0;
+/// Regions up to this size only ever sample trees as geometry
+/// (cells <= TREE_GEOM_MAX_CELL_M), so classify can test tree instances.
+const TREE_CLASSIFY_MAX_M: f64 = 8.0;
+/// Tallest far-field canopy column above ground (0.75 * tallest tree).
+const CANOPY_H_MAX: f64 = 16.6;
 /// Conservative: forests only exist below this absolute altitude
 /// (max snow line 2830 - 650 treeline offset + jitter headroom).
-const FOREST_MAX_ALT_M: f64 = 2235.0;
+const FOREST_MAX_ALT_M: f64 = 2320.0;
 
 fn hash2i(x: i64, z: i64, seed: u64) -> u64 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -53,6 +58,82 @@ struct Tree {
     ground: f64,
     h: f64,
     crown_r: f64,
+}
+
+impl Tree {
+    /// Conservative: could any cell center inside this box belong to the
+    /// tree, at any sampling cell up to `max_cell_m`? Mirrors
+    /// `tree_cell_mat` (trunk cylinder below the crown base, cone above).
+    #[allow(clippy::too_many_arguments)]
+    fn may_touch(
+        &self,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        z0: f64,
+        z1: f64,
+        max_cell_m: f64,
+    ) -> bool {
+        let lo = y0.max(self.ground);
+        let hi = y1.min(self.ground + self.h);
+        if lo > hi {
+            return false;
+        }
+        let dx = (x0 - self.x).max(self.x - x1).max(0.0);
+        let dz = (z0 - self.z).max(self.z - z1).max(0.0);
+        let d2 = dx * dx + dz * dz;
+        let crown_base = self.h * 0.22;
+        let mut r: f64 = 0.0;
+        if lo - self.ground < crown_base {
+            r = 0.22f64.max(0.55 * max_cell_m);
+        }
+        if hi - self.ground >= crown_base {
+            // the cone is widest at the lowest crown height in range
+            let dy = (lo - self.ground).max(crown_base);
+            let frac = (dy - crown_base) / (self.h - crown_base);
+            r = r.max(self.crown_r * (1.0 - frac) + 0.15);
+        }
+        d2 <= r * r
+    }
+}
+
+// Thread-local direct-mapped memo tables. The 64-tree build re-visits the
+// same columns at every y level and siblings share samples, with reuse
+// distances of a few thousand entries - a small overwrite-on-collision
+// table catches nearly all of it without hashing or allocation costs.
+const HCACHE_BITS: u32 = 17;
+const TCACHE_BITS: u32 = 13;
+
+#[derive(Clone, Copy)]
+struct HEntry {
+    x: u64,
+    z: u64,
+    tag: u64,
+    v: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct TEntry {
+    gx: i64,
+    gz: i64,
+    tag: u64,
+    tree: Option<Tree>,
+}
+
+thread_local! {
+    static HCACHE: std::cell::RefCell<Vec<HEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TCACHE: std::cell::RefCell<Vec<TEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn mix3(a: u64, b: u64, c: u64) -> u64 {
+    let mut k = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b.rotate_left(32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ c;
+    k ^= k >> 32;
+    k = k.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    k ^ (k >> 32)
 }
 
 pub struct AlpineSource {
@@ -103,30 +184,42 @@ impl AlpineSource {
 
     /// Terrain height in meters. `step_m` is the sampling resolution hint —
     /// octaves finer than it are skipped. Returns (height, skipped_amp).
-    /// Thread-locally memoized: the 64-tree build re-visits the same columns
-    /// at every y level, and siblings share boundary samples.
+    /// Thread-locally memoized on the exact sample point.
     pub fn height_m(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
-        thread_local! {
-            static CACHE: std::cell::RefCell<std::collections::HashMap<(i64, i64, i8, u64), (f64, f64)>> =
-                std::cell::RefCell::new(std::collections::HashMap::new());
-        }
-        // quantize to 1/32 m so identical sample points hit
-        let key = (
-            (x * 32.0).round() as i64,
-            (z * 32.0).round() as i64,
-            step_m.log2().round() as i8,
-            self.seed,
-        );
-        if let Some(v) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+        let (xb, zb) = (x.to_bits(), z.to_bits());
+        let tag = step_m.to_bits() ^ self.seed.wrapping_mul(0x1656_67B1_9E37_79F9);
+        let idx = (mix3(xb, zb, tag) >> (64 - HCACHE_BITS)) as usize;
+        let hit = HCACHE.with(|c| {
+            let c = c.borrow();
+            match c.get(idx) {
+                Some(e) if e.x == xb && e.z == zb && e.tag == tag => Some(e.v),
+                _ => None,
+            }
+        });
+        if let Some(v) = hit {
             return v;
         }
         let v = self.height_uncached(x, z, step_m);
-        CACHE.with(|c| {
+        HCACHE.with(|c| {
             let mut c = c.borrow_mut();
-            if c.len() > (1 << 22) {
-                c.clear();
+            if c.is_empty() {
+                // x = all-ones is a NaN pattern: never a real coordinate
+                c.resize(
+                    1 << HCACHE_BITS,
+                    HEntry {
+                        x: u64::MAX,
+                        z: 0,
+                        tag: 0,
+                        v: (0.0, 0.0),
+                    },
+                );
             }
-            c.insert(key, v);
+            c[idx] = HEntry {
+                x: xb,
+                z: zb,
+                tag,
+                v,
+            };
         });
         v
     }
@@ -156,8 +249,14 @@ impl AlpineSource {
         let amp_total = 2250.0 * 1.96; // geometric sum of ridged octaves
         let rn = (ridge / amp_total).clamp(0.0, 1.0);
         let ridge = ridge * (0.60 + 0.65 * rn);
-        // valley floors compress toward lake level, peaks keep full relief
         let mut h = 620.0 + base + ridge * mask + detail;
+        // U-shaped glacial valleys cut through the massif: smooth channels
+        // in a long-wavelength field pull terrain toward a valley floor
+        let vc = grad2(xw / 10_000.0, zw / 10_000.0, s ^ 0x3D);
+        let vw = 1.0 - (vc.abs() * 2.2).min(1.0);
+        let vw = vw * vw * (3.0 - 2.0 * vw);
+        let floor = 820.0 + base * 0.25;
+        h -= (h - floor).max(0.0) * (0.72 * vw);
         if h < 450.0 {
             h = 450.0 - (450.0 - h) * 0.25; // soften low basins
         }
@@ -195,18 +294,27 @@ impl AlpineSource {
         2550.0 + 280.0 * grad2(x / 9000.0, z / 9000.0, self.seed ^ 0x51)
     }
 
+    /// Public probe of forest density (for tooling).
+    pub fn forest_density(&self, x: f64, z: f64, ground: f64) -> f64 {
+        self.forest_at(x, z, ground)
+    }
+
     /// Forest density in [0,1] at a point with known ground height.
     fn forest_at(&self, x: f64, z: f64, ground: f64) -> f64 {
-        let treeline = self.snow_line(x, z) - 650.0;
+        let treeline = self.snow_line(x, z) - 520.0;
         if ground > treeline || ground < 460.0 {
             return 0.0;
         }
         let s = self.seed;
-        let patch = grad2(x / 1400.0, z / 1400.0, s ^ 0x7A) * 0.5 + 0.5;
-        let big = grad2(x / 8000.0, z / 8000.0, s ^ 0x8B) * 0.5 + 0.5;
-        // thin out toward the treeline
-        let alt_fade = ((treeline - ground) / 220.0).clamp(0.0, 1.0);
-        (patch * 1.15 + big * 0.55 - 0.48).clamp(0.0, 1.0) * alt_fade
+        let patch = grad2(x / 1100.0, z / 1100.0, s ^ 0x7A) * 0.5 + 0.5;
+        let rag = grad2(x / 260.0, z / 260.0, s ^ 0x9C) * 0.5 + 0.5;
+        let big = grad2(x / 7000.0, z / 7000.0, s ^ 0x8B) * 0.5 + 0.5;
+        // ragged treeline edge, dense valley floors thinning with altitude
+        let edge = ((treeline - ground) / (90.0 + 160.0 * rag)).clamp(0.0, 1.0);
+        let lowland = ((2000.0 - ground) / 900.0).clamp(0.35, 1.0);
+        ((big * 0.52 + patch * 0.72 + rag * 0.42 - 0.30) * lowland)
+            .clamp(0.0, 1.0)
+            * edge
     }
 
     /// Canopy surface height above ground for far-field columns. Uses the
@@ -236,20 +344,55 @@ impl AlpineSource {
 
     /// Deterministic tree instance for one placement-grid cell, if any.
     fn tree_in_grid_cell(&self, gx: i64, gz: i64) -> Option<Tree> {
+        let tag = self.seed ^ 0x7EE5;
+        let idx = (mix3(gx as u64, gz as u64, tag) >> (64 - TCACHE_BITS)) as usize;
+        let hit = TCACHE.with(|c| {
+            let c = c.borrow();
+            match c.get(idx) {
+                Some(e) if e.gx == gx && e.gz == gz && e.tag == tag => Some(e.tree),
+                _ => None,
+            }
+        });
+        if let Some(t) = hit {
+            return t;
+        }
+        let tree = self.tree_uncached(gx, gz);
+        TCACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                c.resize(
+                    1 << TCACHE_BITS,
+                    TEntry {
+                        gx: i64::MIN,
+                        gz: i64::MIN,
+                        tag: 0,
+                        tree: None,
+                    },
+                );
+            }
+            c[idx] = TEntry { gx, gz, tag, tree };
+        });
+        tree
+    }
+
+    fn tree_uncached(&self, gx: i64, gz: i64) -> Option<Tree> {
         let hsh = hash2i(gx, gz, self.seed ^ 0x7EE5);
         let x = (gx as f64 + 0.15 + 0.7 * hashf(hsh)) * TREE_GRID_M;
         let z = (gz as f64 + 0.15 + 0.7 * hashf(hsh.rotate_left(17))) * TREE_GRID_M;
-        let (ground, _) = self.height_m(x, z, 4.0);
-        let density = self.forest_at(x, z, ground);
+        // coarse ground first: most cells are rejected by density alone
+        let (g4, _) = self.height_m(x, z, 4.0);
+        let density = self.forest_at(x, z, g4);
         if hashf(hsh.rotate_left(34)) > density * 1.45 {
             return None;
         }
-        // reject steep ground (two extra memoized samples)
+        // reject steep ground
         let (hx, _) = self.height_m(x + 3.0, z, 4.0);
         let (hz, _) = self.height_m(x, z + 3.0, 4.0);
-        if ((hx - ground).abs() + (hz - ground).abs()) / 3.0 > 0.9 {
+        if ((hx - g4).abs() + (hz - g4).abs()) / 3.0 > 0.9 {
             return None;
         }
+        // root at the true (full-detail) surface so trunks meet the ground
+        let (ground, _) = self.height_m(x, z, VOXEL_SIZE_M as f64);
         let h = 9.0 + 13.0 * hashf(hsh.rotate_left(49));
         Some(Tree {
             x,
@@ -260,8 +403,8 @@ impl AlpineSource {
         })
     }
 
-    /// All trees whose crown could intersect the xz rectangle (meters).
-    fn trees_overlapping(&self, x0: f64, z0: f64, x1: f64, z1: f64, out: &mut Vec<Tree>) {
+    /// Visit every tree whose crown could reach into the xz rectangle (m).
+    fn for_trees_near(&self, x0: f64, z0: f64, x1: f64, z1: f64, mut f: impl FnMut(&Tree)) {
         let pad = 4.2; // max crown radius
         let gx0 = ((x0 - pad) / TREE_GRID_M).floor() as i64;
         let gx1 = ((x1 + pad) / TREE_GRID_M).floor() as i64;
@@ -270,24 +413,17 @@ impl AlpineSource {
         for gz in gz0..=gz1 {
             for gx in gx0..=gx1 {
                 if let Some(t) = self.tree_in_grid_cell(gx, gz) {
-                    if t.x + t.crown_r > x0
-                        && t.x - t.crown_r < x1
-                        && t.z + t.crown_r > z0
-                        && t.z - t.crown_r < z1
-                    {
-                        out.push(t);
-                    }
+                    f(&t);
                 }
             }
         }
     }
 
-    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, x: f64, z: f64) -> u8 {
+    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, snow: f64) -> u8 {
         let depth = h - cell_top_m;
         if depth > 12.0 {
             return mat::STONE;
         }
-        let snow = self.snow_line(x, z);
         let treeline = snow - 650.0;
         if depth > 2.5 {
             return if slope > 1.1 { mat::STONE } else { mat::DIRT };
@@ -325,14 +461,37 @@ impl VoxelSource for AlpineSource {
             carve_overlap = x0 < c[2] && x1 > c[0] && z0 < c[3] && z1 > c[1];
         }
         let (mn, mx) = self.height_bounds(x0, z0, size_m);
-        // canopy + grass-blade headroom above the terrain shell
-        let over = if mn < FOREST_MAX_ALT_M {
-            TREE_H_MAX + 0.7
-        } else {
-            0.7
-        };
-        if y0 >= mx + over {
-            return RegionClass::Empty;
+        if y0 >= mx + 0.7 {
+            // Above the terrain shell (0.7 m: grass blades + slack): only
+            // vegetation can reach in here.
+            // This lattice never resolves trees as geometry -> canopy
+            // heightfield tops out at 0.75 * tallest tree.
+            let veg_top = if v > TREE_GEOM_MAX_CELL_M {
+                CANOPY_H_MAX
+            } else {
+                TREE_H_MAX
+            };
+            if y0 >= mx + veg_top + 0.7 || mn >= FOREST_MAX_ALT_M {
+                return RegionClass::Empty;
+            }
+            if size_m > TREE_CLASSIFY_MAX_M {
+                // may be sampled as a canopy heightfield: stay conservative
+                return RegionClass::Mixed;
+            }
+            // Small enough that only geometric trees matter: test the
+            // actual instances. Air between and above crowns is the bulk
+            // of a forest's volume - culling it here keeps generation
+            // proportional to tree surface, not to the air around it.
+            let (x1, y1, z1) = (x0 + size_m, y0 + size_m, z0 + size_m);
+            let mut any = false;
+            self.for_trees_near(x0, z0, x1, z1, |t| {
+                any |= t.may_touch(x0, x1, y0, y1, z0, z1, size_m / 4.0);
+            });
+            return if any {
+                RegionClass::Mixed
+            } else {
+                RegionClass::Empty
+            };
         }
         if y0 + size_m <= mn && !carve_overlap {
             let depth = mn - (y0 + size_m);
@@ -361,6 +520,56 @@ impl VoxelSource for AlpineSource {
                 h[(cz * 4 + cx) as usize] = self.height_m(x, z, cell_m).0;
             }
         }
+        let y_lo = origin_vox[1] as f64 * v;
+        let y_hi = (origin_vox[1] + 4 * cell_vox) as f64 * v;
+        let h_max = h.iter().cloned().fold(f64::MIN, f64::max);
+        let h_min = h.iter().cloned().fold(f64::MAX, f64::min);
+        let far_forest = cell_m > TREE_GEOM_MAX_CELL_M;
+        let forest_alt = h_min < FOREST_MAX_ALT_M;
+
+        // trees that can actually reach this block (geometry mode only)
+        let mut trees = [Tree {
+            x: 0.0,
+            z: 0.0,
+            ground: 0.0,
+            h: 0.0,
+            crown_r: 0.0,
+        }; 16];
+        let mut n_trees = 0usize;
+        if !far_forest && forest_alt && y_hi > h_min && y_lo < h_max + TREE_H_MAX {
+            let bx0 = origin_vox[0] as f64 * v + self.off_m.0;
+            let bz0 = origin_vox[2] as f64 * v + self.off_m.1;
+            let span = 4.0 * cell_m;
+            self.for_trees_near(bx0, bz0, bx0 + span, bz0 + span, |t| {
+                if n_trees < 16
+                    && t.may_touch(bx0, bx0 + span, y_lo, y_hi, bz0, bz0 + span, cell_m)
+                {
+                    trees[n_trees] = *t;
+                    n_trees += 1;
+                }
+            });
+        }
+        let trees = &trees[..n_trees];
+
+        // entirely above anything this block could contain
+        let veg_top = if far_forest {
+            if forest_alt {
+                CANOPY_H_MAX + 0.1
+            } else {
+                0.0
+            }
+        } else {
+            0.25 // tallest grass blade
+        };
+        if trees.is_empty() && y_lo >= h_max + veg_top {
+            return 0;
+        }
+        // entirely deep underground
+        if y_hi < h_min - 12.0 {
+            mats.fill(mat::STONE);
+            return u64::MAX;
+        }
+
         // slope per column from in-block neighbors
         let slope_at = |i: usize| -> f64 {
             let (cx, cz) = (i % 4, i / 4);
@@ -391,23 +600,6 @@ impl VoxelSource for AlpineSource {
             let len = (gx * gx + 1.0 + gz * gz).sqrt();
             *normal = [(-gx / len) as f32, (1.0 / len) as f32, (-gz / len) as f32];
         }
-        // trees: only resolved as geometry at fine cells, and only if the
-        // block's y range can reach a crown
-        let y_lo = origin_vox[1] as f64 * v;
-        let y_hi = (origin_vox[1] + 4 * cell_vox) as f64 * v;
-        let h_max = h.iter().cloned().fold(f64::MIN, f64::max);
-        let h_min = h.iter().cloned().fold(f64::MAX, f64::min);
-        let mut trees: Vec<Tree> = Vec::new();
-        if cell_m <= TREE_GEOM_MAX_CELL_M
-            && h_min < FOREST_MAX_ALT_M
-            && y_hi > h_min
-            && y_lo < h_max + TREE_H_MAX
-        {
-            let x0 = origin_vox[0] as f64 * v + self.off_m.0;
-            let z0 = origin_vox[2] as f64 * v + self.off_m.1;
-            let span = 4.0 * cell_m;
-            self.trees_overlapping(x0, z0, x0 + span, z0 + span, &mut trees);
-        }
 
         let mut mask = 0u64;
         let mut tree_cells = 0u32;
@@ -417,7 +609,6 @@ impl VoxelSource for AlpineSource {
             for cx in 0..4usize {
                 let col = cz * 4 + cx;
                 let hc = h[col];
-                let slope = slope_at(col);
                 let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v
                     + self.off_m.0;
                 let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v
@@ -427,23 +618,27 @@ impl VoxelSource for AlpineSource {
                         continue; // column owned by the near tree
                     }
                 }
-                // forest effects on the ground surface
-                let far_forest = cell_m > TREE_GEOM_MAX_CELL_M;
+                let slope = slope_at(col);
                 let forestable = hc < FOREST_MAX_ALT_M && slope < 1.0;
-                let density = if !far_forest && forestable {
-                    self.forest_at(x, z, hc)
+                let above = y_hi > hc; // block reaches above this column's surface
+                // surface materials depend on the snow line; deep cells don't
+                let snow = if y_hi > hc - 12.0 && y_lo < hc {
+                    self.snow_line(x, z)
                 } else {
                     0.0
                 };
+                // forest floor (needle litter) under resolved trees: lazily
+                // evaluated, only surface-shell cells ask
+                let mut density = f64::NAN;
                 // far field: forests are a canopy heightfield (same hash
                 // stream as the geometric trees - no pop at the switch)
-                let hc_top = if far_forest && forestable {
+                let hc_top = if far_forest && forestable && above {
                     self.canopy_top(x, z, hc, cell_m)
                 } else {
                     hc
                 };
                 // grass blades: tiny columns above the surface at voxel scale
-                let blade_h = if cell_vox == 1 && self.voxel_m < 0.1 {
+                let blade_h = if cell_vox == 1 && v < 0.1 && above && y_lo < hc + 0.25 {
                     let hv = hash2i(
                         (x / v).floor() as i64,
                         (z / v).floor() as i64,
@@ -466,9 +661,21 @@ impl VoxelSource for AlpineSource {
                         terrain_cells += 1;
                         let y_top =
                             (origin_vox[1] as f64 + (cy as f64 + 1.0) * cell_vox as f64) * v;
-                        let mut m = self.material_for(hc, y_top.min(hc), slope, x, z);
-                        if density > 0.45 && (m == mat::GRASS || m == mat::MEADOW) {
-                            m = mat::DIRT; // forest floor beneath resolved trees
+                        let mut m = self.material_for(hc, y_top.min(hc), slope, snow);
+                        if !far_forest && forestable && (m == mat::GRASS || m == mat::MEADOW) {
+                            if density.is_nan() {
+                                density = self.forest_at(x, z, hc);
+                            }
+                            // dithered edge: litter thins out into meadow
+                            // instead of ending on a noise contour
+                            let dither = hashf(hash2i(
+                                (x * 4.0).floor() as i64,
+                                (z * 4.0).floor() as i64,
+                                self.seed ^ 0xD127,
+                            ));
+                            if density > 0.36 + 0.22 * dither {
+                                m = mat::DIRT;
+                            }
                         }
                         mats[bit] = m;
                     } else if y_mid < hc_top {
@@ -480,11 +687,9 @@ impl VoxelSource for AlpineSource {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
                         mats[bit] = mat::GRASS;
-                    } else if !trees.is_empty() {
-                        for t in &trees {
-                            if let Some(m) =
-                                tree_cell_mat(t, x, y_mid, z, cell_m, self.seed)
-                            {
+                    } else {
+                        for t in trees {
+                            if let Some(m) = tree_cell_mat(t, x, y_mid, z, cell_m, self.seed) {
                                 mask |= 1u64 << bit;
                                 tree_cells += 1;
                                 mats[bit] = m;

@@ -169,8 +169,21 @@ void main() {
             vec3 sp_ = roHit + dir * hit.t
                 + hit.normal * max(hit.cellSize, 1.0) * 1.2
                 + SUN_DIR * hit.cellSize * 0.5;
-            vis = traceShadow(shadowRoot, shadowS, sp_, SUN_DIR,
-                              pixAngle * lodBias * 8.0, 160000.0 / scale, 6.0);
+            // past 300 m the sun ray marches the coarse far tree instead:
+            // 16 m occluders are indistinguishable at that range and the
+            // ray costs a dozen iterations instead of hundreds
+            if (hit.t * voxM > 300.0 && pc.misc3.w > 0.5 && scale == 1.0) {
+                vec3 spF = sp_ / pc.misc3.z + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+                float fS = pc.misc.y / pc.misc3.z + 2.0 * pc.misc3.y;
+                uint fR = floatBitsToUint(pc.misc3.x);
+                vis = traceShadow(fR, fS, spF, SUN_DIR,
+                                  pixAngle * lodBias * 8.0,
+                                  160000.0 / pc.misc3.z, 2.0);
+            } else {
+                vis = traceShadow(shadowRoot, shadowS, sp_, SUN_DIR,
+                                  pixAngle * lodBias * 8.0, 160000.0 / scale,
+                                  6.0);
+            }
             if (hit.matId == 1u || hit.matId == 8u) {
                 vis = mix(1.0, vis, 0.88); // grass blades soften slightly
             }
@@ -181,11 +194,11 @@ void main() {
         float distM = hit.t * voxM;
         // skip foliage (slope ambient suffices, and crowns are the worst
         // case for cone marching) and the far field
-        if (distM < 2500.0 && pc.misc.w != 4.0 && hit.matId != 11u
+        if (distM < 420.0 && pc.misc.w != 4.0 && hit.matId != 11u
             && hit.matId != 1u) {
             vec3 ap = roHit + dir * hit.t
                 + hit.normal * max(hit.cellSize * 1.2, 7.0 / scale);
-            float aoCap = 256.0 / scale; // 16 m reach
+            float aoCap = 144.0 / scale; // 9 m contact reach
             float aoLod = pixAngle * lodBias * 24.0;
             uint fi = uint(pc.misc.x);
             // tile-coherent directions: whole warps march the same way
@@ -201,7 +214,7 @@ void main() {
                                         aoDir(n, pix >> 2u, 8u), aoLod, aoCap, 16.0));
             }
             // fade AO out toward its distance limit
-            float fade = clamp((distM - 600.0) / 1900.0, 0.0, 1.0);
+            float fade = clamp((distM - 180.0) / 240.0, 0.0, 1.0);
             ao = mix(ao, 1.0, fade * fade);
             ao = 0.35 + 0.65 * ao;
         }

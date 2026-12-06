@@ -33,6 +33,7 @@ struct Args {
     fullscreen: bool,
     bench_secs: f32,
     yaw_sweep: bool,
+    probe: bool,
 }
 
 fn parse_args() -> Args {
@@ -56,6 +57,7 @@ fn parse_args() -> Args {
         fullscreen: false,
         bench_secs: 0.0,
         yaw_sweep: false,
+        probe: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -82,6 +84,7 @@ fn parse_args() -> Args {
             "--fullscreen" => a.fullscreen = true,
             "--bench" => a.bench_secs = val().parse().unwrap(),
             "--yaw-sweep" => a.yaw_sweep = true,
+            "--probe" => a.probe = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -97,17 +100,53 @@ fn main() -> Result<()> {
     let size_vox = 4i64.pow(args.depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
 
+    if args.probe {
+        // grid of ground height / forest density around world center,
+        // for choosing camera and tour positions
+        let c = world_m as f64 * 0.5;
+        for dz in (-16..=16).step_by(2) {
+            let mut row = String::new();
+            for dx in (-16..=16).step_by(2) {
+                let (x, z) = (c + dx as f64 * 250.0, c + dz as f64 * 250.0);
+                let h = source.height_m(x, z, 0.5).0;
+                let d = source.forest_density(x, z, h);
+                row.push_str(&format!(
+                    "{:5.0}/{:3.0} ",
+                    h,
+                    d * 100.0
+                ));
+            }
+            log::info!("z{:+05}: {}", dz * 250, row);
+        }
+        return Ok(());
+    }
+
     // camera: default to a spot above the terrain near center
     let fov_y = 60f32.to_radians();
     let pix_angle = 2.0 * (fov_y * 0.5).tan() / args.height as f32;
     let pos = args.pos.unwrap_or_else(|| {
-        let (x, z) = (world_m * 0.5, world_m * 0.5);
-        let y = source.height_m(x as f64, z as f64, 0.1).0 as f32 + 15.0;
-        Vec3::new(x, y, z)
+        // spawn above the most forested spot near world center: the test
+        // scene must start where the stress content is
+        let c = world_m as f64 * 0.5;
+        let mut best = (c, c, f64::MIN);
+        for dz in -14..=14 {
+            for dx in -14..=14 {
+                let (x, z) = (c + dx as f64 * 220.0, c + dz as f64 * 220.0);
+                let h = source.height_m(x, z, 2.0).0;
+                let d = source.forest_density(x, z, h);
+                let score = d * 3.0 - (h - 1350.0).abs() / 1500.0;
+                if score > best.2 {
+                    best = (x, z, score);
+                }
+            }
+        }
+        let y = source.height_m(best.0, best.1, 0.1).0 as f32 + 24.0;
+        log::info!("auto spawn: {:.0},{:.0},{:.0}", best.0, y, best.1);
+        Vec3::new(best.0 as f32, y, best.1 as f32)
     });
 
     let cache_key = format!(
-        "alpine4|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+        "alpine9n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
         args.seed, args.depth, pix_angle * args.gen_bias, pos.x, pos.y, pos.z
     );
     let cache_file = voxel_engine::cache::cache_path(&cache_key);
@@ -152,7 +191,7 @@ fn main() -> Result<()> {
         None
     } else {
         let far_key = format!(
-            "alpine7far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+            "alpine9far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
             args.seed, pix_angle * args.gen_bias, pos.x, pos.y, pos.z, far_offset
         );
         let far_file = voxel_engine::cache::cache_path(&far_key);
