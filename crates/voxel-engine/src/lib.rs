@@ -1,5 +1,8 @@
+pub mod alpine;
 pub mod gpu;
 pub mod headless;
+pub mod noise;
+pub mod source;
 pub mod types;
 pub mod world;
 

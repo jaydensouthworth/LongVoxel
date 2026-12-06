@@ -25,14 +25,17 @@ const uint META_HOMOG = 1u << 30;
 const int MAX_LEVELS = 12;
 const vec3 SUN_DIR = normalize(vec3(0.45, 0.65, 0.3));
 
-const vec3 PALETTE[7] = vec3[7](
+const vec3 PALETTE[10] = vec3[10](
     vec3(0.0),
-    vec3(0.27, 0.52, 0.21), // grass
-    vec3(0.42, 0.31, 0.22), // dirt
-    vec3(0.52, 0.52, 0.53), // stone
-    vec3(0.93, 0.94, 0.97), // snow
-    vec3(0.78, 0.72, 0.52), // sand
-    vec3(0.20, 0.42, 0.65)  // water
+    vec3(0.27, 0.50, 0.22), // 1 grass
+    vec3(0.40, 0.30, 0.21), // 2 dirt
+    vec3(0.46, 0.46, 0.47), // 3 stone
+    vec3(0.93, 0.94, 0.97), // 4 snow
+    vec3(0.78, 0.72, 0.52), // 5 sand
+    vec3(0.16, 0.34, 0.56), // 6 water
+    vec3(0.49, 0.44, 0.40), // 7 rock
+    vec3(0.42, 0.57, 0.30), // 8 meadow
+    vec3(0.56, 0.52, 0.47)  // 9 scree
 );
 
 bool maskHas(uvec2 m, uint b) {

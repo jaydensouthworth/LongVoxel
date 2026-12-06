@@ -17,6 +17,7 @@ log = "0.4"
 env_logger = "0.11"
 png = "0.17"
 fastnoise-lite = "1.1"
+rayon = "1"
 
 [profile.release]
 opt-level = 3

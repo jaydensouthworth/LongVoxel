@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() -> anyhow::Result<()> {
-    let shader_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let shader_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
     println!("cargo:rerun-if-changed={}", shader_dir.display());
 

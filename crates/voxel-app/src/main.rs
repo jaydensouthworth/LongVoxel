@@ -4,10 +4,11 @@ use anyhow::Result;
 use ash::vk;
 use glam::Vec3;
 use gpu_allocator::MemoryLocation;
+use voxel_engine::alpine::AlpineSource;
 use voxel_engine::gpu::Gpu;
 use voxel_engine::headless::{save_png, HeadlessRenderer};
 use voxel_engine::types::Camera;
-use voxel_engine::world::World;
+use voxel_engine::world::{build_world, BuildParams};
 use voxel_engine::VOXEL_SIZE_M;
 
 struct Args {
@@ -23,6 +24,7 @@ struct Args {
     lod_bias: f32,
     debug: f32,
     no_beam: bool,
+    gen_bias: f32,
 }
 
 fn parse_args() -> Args {
@@ -39,6 +41,7 @@ fn parse_args() -> Args {
         lod_bias: 1.0,
         debug: 0.0,
         no_beam: false,
+        gen_bias: 0.85,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -59,6 +62,7 @@ fn parse_args() -> Args {
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
             "--debug" => a.debug = val().parse().unwrap(),
             "--no-beam" => a.no_beam = true,
+            "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -69,8 +73,31 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args();
 
-    let world = World::terrain(args.depth, args.seed);
-    let world_m = world.root_size_vox as f32 * VOXEL_SIZE_M;
+    let source = AlpineSource::new(args.seed as u64);
+    let size_vox = 4i64.pow(args.depth);
+    let world_m = size_vox as f32 * VOXEL_SIZE_M;
+
+    // camera: default to a spot above the terrain near center
+    let fov_y = 60f32.to_radians();
+    let pix_angle = 2.0 * (fov_y * 0.5).tan() / args.height as f32;
+    let pos = args.pos.unwrap_or_else(|| {
+        let (x, z) = (world_m * 0.5, world_m * 0.5);
+        let y = source.height_m(x as f64, z as f64, 0.1).0 as f32 + 15.0;
+        Vec3::new(x, y, z)
+    });
+
+    let world = build_world(
+        &source,
+        &BuildParams {
+            depth: args.depth,
+            anchor_vox: [
+                (pos.x / VOXEL_SIZE_M) as f64,
+                (pos.y / VOXEL_SIZE_M) as f64,
+                (pos.z / VOXEL_SIZE_M) as f64,
+            ],
+            gen_angle: (pix_angle * args.gen_bias) as f64,
+        },
+    );
 
     let mut gpu = Gpu::new(false)?;
     let mut renderer = HeadlessRenderer::new(
@@ -100,17 +127,11 @@ fn main() -> Result<()> {
     gpu.upload_to_buffer(&mat_buf, 0, mat_bytes)?;
     renderer.bind_world(&gpu, &node_buf, &mat_buf);
 
-    // camera: default to a spot above the terrain near center
-    let pos = args.pos.unwrap_or_else(|| {
-        let (x, z) = (world_m * 0.5, world_m * 0.5);
-        let y = world.surface_height_m(x, z) + 12.0;
-        Vec3::new(x, y, z)
-    });
     let cam = Camera {
         pos,
         yaw: args.yaw_deg.to_radians(),
         pitch: args.pitch_deg.to_radians(),
-        fov_y: 60f32.to_radians(),
+        fov_y,
     };
     log::info!("camera at {pos:?}, world {world_m:.0} m");
 
