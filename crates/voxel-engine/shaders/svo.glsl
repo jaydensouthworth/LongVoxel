@@ -92,12 +92,14 @@ struct Hit {
     float trans;    // remaining transmittance (COMPOSITE)
     uint normalIdx; // node whose smooth normal applies to the hit element
     float cellSize; // hit element size (voxels)
+    uint matId;     // material of the hit element (0 when unknown)
 };
 
 // Shaded, fogged color of one contribution. `n` may be a face normal, a
 // smooth node normal, or a blend of the two.
-vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float t, float altM, vec3 skyCol) {
-    float ndl = max(dot(n, SUN_DIR), 0.0);
+vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float t, float altM, vec3 skyCol,
+               float shadow) {
+    float ndl = max(dot(n, SUN_DIR), 0.0) * shadow;
     // face tint only makes sense for crisp near-field faces
     float faceTint = mix(
         1.0,
@@ -125,6 +127,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
     h.trans = 1.0;
     h.normalIdx = 0u;
     h.cellSize = 1.0;
+    h.matId = 0u;
 
     float S = pc.misc.y;
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
@@ -200,11 +203,14 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
             vec3 albedo;
             float volFrac = 1.0;
             uint normalIdx = nodeIdx;
+            uint matId = 0u;
             if (isHomog) {
-                albedo = PALETTE[(node.meta >> 24) & 0x3Fu];
+                matId = (node.meta >> 24) & 0x3Fu;
+                albedo = PALETTE[matId];
             } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
-                albedo = PALETTE[(mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu];
+                matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                albedo = PALETTE[matId];
             } else {
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 Node ch = nodes[childIdx];
@@ -220,6 +226,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
                 h.normal[axis] = -float(istep[axis]);
                 h.normalIdx = normalIdx;
                 h.cellSize = c;
+                h.matId = matId;
             }
 #if COMPOSITE
             // opacity = screen coverage x optical depth through the cell:
@@ -245,7 +252,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
                 n = normalize(mix(nodeNormal(normalIdx), fn_, faceness));
             }
             float altM = (ro.y + rd.y * t) * VOXEL_M;
-            vec3 lit = shadeCell(albedo, n, faceness, t, altM, skyCol);
+            vec3 lit = shadeCell(albedo, n, faceness, t, altM, skyCol, 1.0);
             h.accum += h.trans * a * lit;
             h.trans *= 1.0 - a;
             if (h.trans < 0.08) {
@@ -283,6 +290,84 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
     }
     h.iters = 0xFFFFFFFFu;
     return h;
+}
+
+// Cheap any-hit occlusion query (sun shadows). Same traversal skeleton as
+// traceSVO, binary semantics, no material/normal work. Returns 0 when
+// something super-footprint blocks the ray, 1 otherwise. Fails open on
+// iteration cap: a wrongly lit pixel beats a flickering black one.
+float traceShadow(vec3 ro, vec3 rd, float lodK) {
+    float S = pc.misc.y;
+    vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
+    vec3 inv = 1.0 / rdz;
+    ivec3 istep = ivec3(sign(rdz));
+    vec3 step01 = max(sign(rdz), 0.0);
+
+    vec3 tA = (vec3(0.0) - ro) * inv;
+    vec3 tB = (vec3(S) - ro) * inv;
+    vec3 tMin3 = min(tA, tB);
+    vec3 tMax3 = max(tA, tB);
+    float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
+    float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
+    float t = max(t0, 0.0);
+    if (t1 <= t) return 1.0;
+
+    uint stkNode[MAX_LEVELS];
+    int sp = 0;
+    uint nodeIdx = 0u;
+    vec3 origin = vec3(0.0);
+    float c = S * 0.25;
+    vec3 tDelta = abs(vec3(c) * inv);
+    vec3 p = ro + rd * t;
+    ivec3 cell = clamp(ivec3(floor((p - origin) / c)), ivec3(0), ivec3(3));
+    vec3 tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
+    Node node = nodes[nodeIdx];
+
+    for (uint iter = 0u; iter < 512u; iter++) {
+        uint bit = uint(cell.x) + uint(cell.y) * 4u + uint(cell.z) * 16u;
+        if (maskHas(node.mask, bit)) {
+            bool atom = (node.meta & (META_LEAF | META_HOMOG)) != 0u;
+            float F = t * lodK;
+            if (!atom && c > F) {
+                uint childIdx = node.base + popBelow(node.mask, bit);
+                stkNode[sp] = nodeIdx;
+                sp++;
+                origin += vec3(cell) * c;
+                nodeIdx = childIdx;
+                node = nodes[nodeIdx];
+                c *= 0.25;
+                tDelta *= 0.25;
+                p = ro + rd * t;
+                cell = clamp(ivec3(floor((p - origin) / c)), ivec3(0), ivec3(3));
+                tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
+                continue;
+            }
+            return 0.0;
+        }
+        for (int k = 0; k < MAX_LEVELS; k++) {
+            if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+                t = tMax.x; tMax.x += tDelta.x; cell.x += istep.x;
+                if (uint(cell.x) <= 3u) break;
+            } else if (tMax.y <= tMax.z) {
+                t = tMax.y; tMax.y += tDelta.y; cell.y += istep.y;
+                if (uint(cell.y) <= 3u) break;
+            } else {
+                t = tMax.z; tMax.z += tDelta.z; cell.z += istep.z;
+                if (uint(cell.z) <= 3u) break;
+            }
+            if (sp == 0) return 1.0;
+            sp--;
+            nodeIdx = stkNode[sp];
+            c *= 4.0;
+            tDelta *= 4.0;
+            vec3 parentOrigin = floor(origin / (4.0 * c)) * (4.0 * c);
+            cell = ivec3((origin - parentOrigin) / c);
+            origin = parentOrigin;
+            tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
+            node = nodes[nodeIdx];
+        }
+    }
+    return 1.0;
 }
 
 vec3 cameraRay(vec2 uv) {

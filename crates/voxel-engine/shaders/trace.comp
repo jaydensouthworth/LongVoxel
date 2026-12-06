@@ -60,7 +60,22 @@ void main() {
             ? hit.normal
             : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
         float altM = (ro.y + dir.y * hit.t) * VOXEL_M;
-        col = shadeCell(hit.color, n, faceness, hit.t, altM, skyCol * 0.9 + vec3(0.03));
+        float vis = 0.0;
+        if (dot(n, SUN_DIR) > 0.0) {
+            vec3 sp_ = ro + dir * hit.t
+                + hit.normal * max(hit.cellSize, 1.0) * 1.2
+                + SUN_DIR * hit.cellSize * 0.5;
+            vis = traceShadow(sp_, SUN_DIR, pixAngle * lodBias * 8.0);
+        }
+        // foliage passes some direct light: crowns read as lit texture,
+        // not binary swiss cheese
+        if (hit.matId == 11u) {
+            vis = mix(1.0, vis, 0.45);
+        } else if (hit.matId == 1u || hit.matId == 8u) {
+            vis = mix(1.0, vis, 0.88); // grass blades soften slightly
+        }
+        col = shadeCell(hit.color, n, faceness, hit.t, altM,
+                        skyCol * 0.9 + vec3(0.03), vis);
     } else {
         col = skyCol;
     }
