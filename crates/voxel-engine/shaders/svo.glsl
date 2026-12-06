@@ -324,10 +324,12 @@ float traceShadow(vec3 ro, vec3 rd, float lodK) {
     Node node = nodes[nodeIdx];
 
     for (uint iter = 0u; iter < 512u; iter++) {
+        if (t > 160000.0) return 1.0; // 10 km occluder cap (fog owns the rest)
         uint bit = uint(cell.x) + uint(cell.y) * 4u + uint(cell.z) * 16u;
         if (maskHas(node.mask, bit)) {
             bool atom = (node.meta & (META_LEAF | META_HOMOG)) != 0u;
-            float F = t * lodK;
+            // floor: never resolve blockers finer than ~25 cm
+            float F = max(t * lodK, 4.0);
             if (!atom && c > F) {
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 stkNode[sp] = nodeIdx;
