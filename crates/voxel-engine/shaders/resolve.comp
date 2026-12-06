@@ -1,8 +1,20 @@
 #version 460
-// Temporal resolve. Traced pixels blend into neighbourhood-clamped history
-// (TAA); in checkerboard mode the other half is filled from the previous
-// frame (the world is static, so camera matrices give exact motion), falling
-// back to the traced neighbours on disocclusion or history mismatch.
+// Temporal resolve.
+//
+// Each pixel accumulates its jittered samples over time (alpha holds how
+// many it has), which is what anti-aliases the image and what fills the
+// half of the checkerboard not traced this frame.
+//
+// History is validated by geometry, not by colour. The world is static, so
+// camera matrices give exact motion; a history pixel is kept when
+//   (a) it shows the same surface this pixel's sample just hit, or
+//   (b) the surface it shows still projects onto this pixel.
+// (b) matters for pixels that straddle a silhouette or a thin feature:
+// their samples alternate between two surfaces, both legitimately part of
+// the pixel, and rejecting history every time the sample lands on the
+// other one (or clamping it to the current neighbours' colours) turns
+// anti-aliased edges into flicker. Only when the accumulated surface has
+// really moved away - a disocclusion - does the pixel start over.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -18,75 +30,146 @@ layout(binding = 14, rgba16f) uniform readonly image2D shaded;
 layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 
+const float MAX_SAMPLES = 48.0;
+
+vec3 prevRay(vec2 pixelCenter, vec2 res) {
+    vec2 uv = pixelCenter / res * 2.0 - 1.0;
+    uv.y = -uv.y;
+    return normalize(pc.prevForward.xyz
+                     + uv.x * pc.params.x * pc.params.y * pc.prevRight.xyz
+                     + uv.y * pc.params.x * pc.prevUp.xyz);
+}
+
+// Screen position (pixels) of a world point (voxels) in the previous frame.
+bool toPrev(vec3 P, vec2 res, out vec2 pos, out float dist) {
+    vec3 v = P - pc.prevPos.xyz / VOXEL_M;
+    float fwd = dot(v, pc.prevForward.xyz);
+    dist = length(v);
+    pos = vec2(0.0);
+    if (fwd <= 1e-3) return false;
+    vec2 ndc = vec2(dot(v, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
+                    -dot(v, pc.prevUp.xyz) / (fwd * pc.params.x));
+    pos = (ndc * 0.5 + 0.5) * res;
+    return true;
+}
+
+// Screen position (pixels) of a world point (voxels) in the current frame.
+bool toCur(vec3 P, vec2 res, out vec2 pos) {
+    vec3 v = P - pc.pos.xyz / VOXEL_M;
+    float fwd = dot(v, pc.forward.xyz);
+    pos = vec2(0.0);
+    if (fwd <= 1e-3) return false;
+    vec2 ndc = vec2(dot(v, pc.right.xyz) / (fwd * pc.params.x * pc.params.y),
+                    -dot(v, pc.up.xyz) / (fwd * pc.params.x));
+    pos = (ndc * 0.5 + 0.5) * res;
+    return true;
+}
+
+// History for a pixel whose content is assumed to be at depth t along dir.
+// Returns colour (rgb) and sample count (a); a < 0 means no valid history.
+vec4 fetchHistory(vec3 ro, vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion) {
+    const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
+    motion = 0.0;
+    vec2 pp;
+    float dist;
+    if (!toPrev(ro + dir * min(t, 5e8), res, pp, dist)) return NONE;
+    motion = length(pp - pixCenter);
+    vec2 fpos = pp - 0.5;
+    ivec2 ip0 = ivec2(floor(fpos));
+    ivec2 hi = ivec2(res) - 1;
+    if (any(lessThan(ip0, ivec2(0))) || any(greaterThanEqual(ip0, hi))) return NONE;
+    ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
+    float tp = imageLoad(tPrev, nearest).r;
+    bool sameSurface = (tp > 1e29 && t > 1e29) || abs(tp - dist) < 0.06 * dist + 4.0;
+    if (!sameSurface) {
+        // does what history shows there still cover this pixel? (sky has
+        // no parallax, so any far point along its direction will do)
+        vec3 Q = pc.prevPos.xyz / VOXEL_M
+            + prevRay(vec2(nearest) + 0.5, res) * min(tp, 4e8);
+        vec2 back;
+        if (!toCur(Q, res, back) || length(back - pixCenter) > 1.0) return NONE;
+    }
+    vec2 f = fpos - vec2(ip0);
+    vec3 h00 = imageLoad(colorPrev, ip0).rgb;
+    vec3 h10 = imageLoad(colorPrev, ip0 + ivec2(1, 0)).rgb;
+    vec3 h01 = imageLoad(colorPrev, ip0 + ivec2(0, 1)).rgb;
+    vec3 h11 = imageLoad(colorPrev, ip0 + ivec2(1, 1)).rgb;
+    float n = imageLoad(colorPrev, nearest).a;
+    return vec4(mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y), n);
+}
+
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
-    uvec2 res = uvec2(pc.params.zw);
-    if (pix.x >= res.x || pix.y >= res.y) return;
+    uvec2 resu = uvec2(pc.params.zw);
+    if (pix.x >= resu.x || pix.y >= resu.y) return;
+    vec2 res = vec2(resu);
     bool checker = pc.misc2.w > 0.5;
     uint parity = uint(pc.misc2.z) & 1u;
     bool traced = !checker || ((pix.x + pix.y) & 1u) == parity;
+    bool haveHistory = pc.misc.x > 0.5;
 
     ivec2 ip = ivec2(pix);
-    ivec2 hi = ivec2(res) - 1;
-    // fresh same-frame neighbours: the 4-neighbours when everything is
-    // traced or this pixel is not; the diagonals for a traced checker pixel
-    bool diag = checker && traced;
-    ivec2 d1 = clamp(ip + (diag ? ivec2(-1, -1) : ivec2(-1, 0)), ivec2(0), hi);
-    ivec2 d2 = clamp(ip + (diag ? ivec2(1, -1) : ivec2(1, 0)), ivec2(0), hi);
-    ivec2 d3 = clamp(ip + (diag ? ivec2(-1, 1) : ivec2(0, -1)), ivec2(0), hi);
-    ivec2 d4 = clamp(ip + (diag ? ivec2(1, 1) : ivec2(0, 1)), ivec2(0), hi);
-    vec3 c1 = imageLoad(shaded, d1).rgb;
-    vec3 c2 = imageLoad(shaded, d2).rgb;
-    vec3 c3 = imageLoad(shaded, d3).rgb;
-    vec3 c4 = imageLoad(shaded, d4).rgb;
-    float t1 = imageLoad(tOut, d1).r;
-    float t2 = imageLoad(tOut, d2).r;
-    float t3 = imageLoad(tOut, d3).r;
-    float t4 = imageLoad(tOut, d4).r;
-    float tEst = traced ? imageLoad(tOut, ip).r : min(min(t1, t2), min(t3, t4));
-
-    vec3 cur = traced ? imageLoad(shaded, ip).rgb : (c1 + c2 + c3 + c4) * 0.25;
-    vec3 col = cur;
-
-    // reproject the estimated world point into the previous frame
+    ivec2 hi = ivec2(resu) - 1;
     vec3 ro = pc.pos.xyz / VOXEL_M;
-    vec2 uv = (vec2(pix) + 0.5) / vec2(res) * 2.0 - 1.0;
+    vec2 pixCenter = vec2(pix) + 0.5;
+    vec2 uv = pixCenter / res * 2.0 - 1.0;
     uv.y = -uv.y;
     vec3 dir = cameraRay(uv);
-    vec3 P = ro + dir * min(tEst, 5e8);
-    vec3 v = P - pc.prevPos.xyz / VOXEL_M;
-    float fwd = dot(v, pc.prevForward.xyz);
-    if (fwd > 1e-3 && pc.misc.x > 0.5) {
-        float px_ = dot(v, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
-        float py_ = dot(v, pc.prevUp.xyz) / (fwd * pc.params.x);
-        vec2 fpos = (vec2(px_, -py_) * 0.5 + 0.5) * vec2(res) - 0.5;
-        ivec2 pp = ivec2(floor(fpos));
-        if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, hi))) {
-            float tp = imageLoad(tPrev, pp).r;
-            float dist = length(v);
-            // history is valid if the previous depth agrees with where this
-            // point should be (both sky, or within 6%)
-            bool bothSky = tp > 1e29 && tEst > 1e29;
-            if (bothSky || abs(tp - dist) < 0.06 * dist + 4.0) {
-                // bilinear history: integer fetches crawl while panning
-                vec2 f = fpos - vec2(pp);
-                vec3 h00 = imageLoad(colorPrev, pp).rgb;
-                vec3 h10 = imageLoad(colorPrev, pp + ivec2(1, 0)).rgb;
-                vec3 h01 = imageLoad(colorPrev, pp + ivec2(0, 1)).rgb;
-                vec3 h11 = imageLoad(colorPrev, pp + ivec2(1, 1)).rgb;
-                vec3 hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
-                if (traced) {
-                    vec3 lo = min(cur, min(min(c1, c2), min(c3, c4)));
-                    vec3 hi3 = max(cur, max(max(c1, c2), max(c3, c4)));
-                    col = mix(clamp(hist, lo, hi3), cur, 0.15);
-                } else {
-                    col = hist;
-                }
+
+    vec3 col;
+    float count;
+    float tEst;
+    float motion = 0.0;
+
+    if (traced) {
+        vec3 cur = imageLoad(shaded, ip).rgb;
+        tEst = imageLoad(tOut, ip).r;
+        vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
+        if (haveHistory) h = fetchHistory(ro, dir, tEst, pixCenter, res, motion);
+        if (h.a >= 0.0) {
+            // running mean while young; a floor keeps it responsive, raised
+            // while the image is moving so resampled history cannot smear
+            float aMin = mix(0.04, 0.12, clamp(motion * 4.0, 0.0, 1.0));
+            float a = max(1.0 / (h.a + 1.0), aMin);
+            col = mix(h.rgb, cur, a);
+            count = min(h.a + 1.0, MAX_SAMPLES);
+        } else {
+            col = cur;
+            count = 1.0;
+        }
+    } else {
+        // not traced this frame: its content is one of the surfaces its
+        // traced neighbours see - try the nearest, then the farthest
+        ivec2 d1 = clamp(ip + ivec2(-1, 0), ivec2(0), hi);
+        ivec2 d2 = clamp(ip + ivec2(1, 0), ivec2(0), hi);
+        ivec2 d3 = clamp(ip + ivec2(0, -1), ivec2(0), hi);
+        ivec2 d4 = clamp(ip + ivec2(0, 1), ivec2(0), hi);
+        float t1 = imageLoad(tOut, d1).r;
+        float t2 = imageLoad(tOut, d2).r;
+        float t3 = imageLoad(tOut, d3).r;
+        float t4 = imageLoad(tOut, d4).r;
+        float tNear4 = min(min(t1, t2), min(t3, t4));
+        float tFar4 = max(max(t1, t2), max(t3, t4));
+        tEst = tNear4;
+        vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
+        if (haveHistory) {
+            h = fetchHistory(ro, dir, tNear4, pixCenter, res, motion);
+            if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
+                h = fetchHistory(ro, dir, tFar4, pixCenter, res, motion);
+                if (h.a >= 0.0) tEst = tFar4;
             }
+        }
+        if (h.a >= 0.0) {
+            col = h.rgb;
+            count = h.a;
+        } else {
+            col = (imageLoad(shaded, d1).rgb + imageLoad(shaded, d2).rgb
+                   + imageLoad(shaded, d3).rgb + imageLoad(shaded, d4).rgb) * 0.25;
+            count = 0.0;
         }
     }
 
-    imageStore(outImage, ip, vec4(col, 1.0));
+    imageStore(outImage, ip, vec4(col, count));
     if (!traced) imageStore(tOut, ip, vec4(tEst));
 
     // Sticky near depth, the history the temporal start reads. A ray
@@ -102,12 +185,12 @@ void main() {
     float held = 1e30;
     uint age = NEAR_HOLD;
     float fwd0 = dot(dir, pc.prevForward.xyz);
-    if (fwd0 > 1e-3 && pc.misc.x > 0.5) {
+    if (fwd0 > 1e-3 && haveHistory) {
         // where this pixel's direction was on screen last frame
         vec2 q = (vec2(dot(dir, pc.prevRight.xyz) / (fwd0 * pc.params.x * pc.params.y),
                        -dot(dir, pc.prevUp.xyz) / (fwd0 * pc.params.x)) * 0.5 + 0.5)
-            * vec2(res);
-        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(res)))) {
+            * res;
+        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, res))) {
             float stored = imageLoad(tNearPrev, ivec2(q)).r;
             age = floatBitsToUint(stored) & NEAR_AGE_MASK;
             held = nearDepth(stored) - pc.tops.z; // the camera may have closed in

@@ -45,6 +45,7 @@ struct Args {
     light_budget: u32,
     no_ts: bool,
     path: Option<String>,
+    flicker: u32,
 }
 
 fn parse_args() -> Args {
@@ -76,6 +77,7 @@ fn parse_args() -> Args {
         light_budget: 1 << 17,
         no_ts: false,
         path: None,
+        flicker: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -112,6 +114,7 @@ fn parse_args() -> Args {
             "--light-budget" => a.light_budget = val().parse().unwrap(),
             "--no-ts" => a.no_ts = true,
             "--path" => a.path = Some(val()),
+            "--flicker" => a.flicker = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -484,7 +487,39 @@ fn main() -> Result<()> {
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
             s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve
         );
-        let pixels = renderer.read_pixels(&gpu)?;
+        let mut pixels = renderer.read_pixels(&gpu)?;
+        if args.flicker > 0 {
+            // Temporal stability at rest: how much each pixel changes from
+            // one frame to the next once everything has converged. Output
+            // is a heat map of the mean change (x8, white = 32/255).
+            let n = (args.width * args.height) as usize;
+            let mut acc = vec![0u32; n];
+            let mut prev = pixels.clone();
+            for _ in 0..args.flicker {
+                renderer.render(&gpu, &setup)?;
+                let cur = renderer.read_pixels(&gpu)?;
+                for (i, (a, b)) in prev.chunks_exact(4).zip(cur.chunks_exact(4)).enumerate() {
+                    acc[i] += (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap();
+                }
+                prev = cur;
+            }
+            let f = args.flicker as f64;
+            let mut vals: Vec<f64> = acc.iter().map(|&a| a as f64 / f).collect();
+            for (px, v) in pixels.chunks_exact_mut(4).zip(&vals) {
+                let h = (v * 8.0).min(255.0) as u8;
+                px[0] = h;
+                px[1] = h;
+                px[2] = h;
+            }
+            let mean = vals.iter().sum::<f64>() / n as f64;
+            let over2 = vals.iter().filter(|&&v| v > 2.0).count() as f64 * 100.0 / n as f64;
+            let over8 = vals.iter().filter(|&&v| v > 8.0).count() as f64 * 100.0 / n as f64;
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            log::info!(
+                "flicker over {} frames: mean {:.3}/255 per frame, p99 {:.2}, {:.2}% of pixels > 2, {:.3}% > 8",
+                args.flicker, mean, vals[(n as f64 * 0.99) as usize], over2, over8
+            );
+        }
         save_png(&args.out, args.width, args.height, &pixels)?;
         log::info!("wrote {}", args.out.display());
     }
