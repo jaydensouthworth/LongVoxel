@@ -92,7 +92,7 @@ fn main() -> Result<()> {
     });
 
     let cache_key = format!(
-        "alpine1|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+        "alpine3|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
         args.seed, args.depth, pix_angle * args.gen_bias, pos.x, pos.y, pos.z
     );
     let cache_file = voxel_engine::cache::cache_path(&cache_key);

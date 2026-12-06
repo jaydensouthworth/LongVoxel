@@ -27,7 +27,7 @@ pub struct GpuNode {
 }
 
 /// Material palette. Must match PALETTE in svo.glsl.
-pub const PALETTE: [[f32; 3]; 10] = [
+pub const PALETTE: [[f32; 3]; 12] = [
     [0.00, 0.00, 0.00], // 0 air
     [0.10, 0.22, 0.06], // 1 grass
     [0.18, 0.12, 0.08], // 2 dirt
@@ -38,6 +38,8 @@ pub const PALETTE: [[f32; 3]; 10] = [
     [0.24, 0.22, 0.20], // 7 rock (cliff)
     [0.16, 0.28, 0.10], // 8 alpine meadow
     [0.28, 0.26, 0.24], // 9 scree
+    [0.11, 0.08, 0.05], // 10 bark
+    [0.042, 0.080, 0.042], // 11 conifer leaf
 ];
 
 fn color_u8(m: u8) -> [u8; 3] {
