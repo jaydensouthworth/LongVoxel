@@ -23,6 +23,8 @@ pub struct ViewerConfig {
     pub debug: f32,
     pub beam: bool,
     pub checkerboard: bool,
+    pub fullscreen: bool,
+    pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub root_size_vox: u32,
     pub misc3: [f32; 4],
     pub spawn: Vec3, // meters
@@ -83,6 +85,7 @@ pub fn run(
         time0: Instant::now(),
         needs_recreate: false,
         prev_push: None,
+        exit_requested: false,
     };
     app.cam.pos = app.cfg.spawn;
     app.cam.yaw = app.cfg.yaw;
@@ -115,6 +118,7 @@ struct App {
     time0: Instant,
     needs_recreate: bool,
     prev_push: Option<voxel_engine::types::TracePush>,
+    exit_requested: bool,
 }
 
 impl App {
@@ -222,12 +226,11 @@ impl App {
     }
 
     fn create_renderer(&mut self) -> Result<()> {
-        let extent = self.swap.as_ref().unwrap().extent;
         let gpu = self.gpu.as_mut().unwrap();
         let mut renderer = TraceRenderer::new(
             gpu,
-            extent.width,
-            extent.height,
+            self.cfg.width,
+            self.cfg.height,
             voxel_engine::shaders::TRACE,
             voxel_engine::shaders::BEAM,
             voxel_engine::shaders::RESOLVE,
@@ -296,7 +299,24 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
-        self.integrate_input(dt.min(0.1));
+        if self.cfg.bench_secs > 0.0 {
+            // orbit the spawn point at constant altitude, sweeping the view:
+            // ~63 m/s tangential, all directions covered, stays in the
+            // finely generated region
+            let t = self.time0.elapsed().as_secs_f32();
+            let ang = t * 0.1;
+            self.cam.pos = self.cfg.spawn
+                + Vec3::new(ang.cos() * 350.0, 160.0, ang.sin() * 350.0);
+            // hold the vista bearing (forest slope, snowfield, far ranges)
+            // with a slow sway instead of turning with the orbit
+            self.cam.yaw = 3.93 + 0.38 * (t * 0.09).sin();
+            self.cam.pitch = -0.07 + 0.05 * (t * 0.11).sin();
+            if t > self.cfg.bench_secs {
+                self.exit_requested = true;
+            }
+        } else {
+            self.integrate_input(dt.min(0.1));
+        }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             self.dts.push(dt);
         }
@@ -304,7 +324,6 @@ impl App {
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
         let parity = (self.frame_idx & 1) as u32;
         let push = {
-            let extent = self.swap.as_ref().unwrap().extent;
             let bg = self.renderer.as_ref().unwrap().beam_grid;
             let cbf = if self.cfg.checkerboard { 1.0 } else { 0.0 };
             let beam_grid = if self.cfg.beam {
@@ -313,10 +332,10 @@ impl App {
                 [0.0, 0.0, parity as f32, cbf]
             };
             self.cam.push(
-                extent.width,
-                extent.height,
+                self.cfg.width,
+                self.cfg.height,
                 [
-                    self.time0.elapsed().as_secs_f32(),
+                    (self.frame_idx & 0xFFFF) as f32,
                     self.cfg.root_size_vox as f32,
                     self.cfg.lod_bias,
                     self.cfg.debug,
@@ -418,7 +437,7 @@ impl App {
                     },
                     dst_offsets: whole(swap.extent.width, swap.extent.height),
                 }],
-                vk::Filter::NEAREST,
+                vk::Filter::LINEAR,
             );
             let to_present = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::BLIT)
@@ -559,13 +578,13 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let window = el
-            .create_window(
-                Window::default_attributes()
-                    .with_title("LongVoxel")
-                    .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height)),
-            )
-            .expect("create window");
+        let mut attrs = Window::default_attributes()
+            .with_title("LongVoxel")
+            .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height));
+        if self.cfg.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = el.create_window(attrs).expect("create window");
         let gpu = self.gpu.as_ref().unwrap();
         use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         let surface = unsafe {
@@ -686,7 +705,27 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.exit_requested {
+            let n = self.dts.len();
+            if n > 200 {
+                let mut sorted = self.dts[100..].to_vec();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
+                let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
+                let p999 = sorted
+                    [((sorted.len() as f32 * 0.999) as usize).min(sorted.len() - 1)];
+                log::info!(
+                    "BENCH internal {}x{}: {} frames | avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps ({:.2} ms)",
+                    self.cfg.width, self.cfg.height, sorted.len(),
+                    1.0 / avg, avg * 1e3,
+                    1.0 / p99, p99 * 1e3,
+                    1.0 / p999, p999 * 1e3,
+                );
+            }
+            el.exit();
+            return;
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }

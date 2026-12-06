@@ -38,25 +38,36 @@ void main() {
     uvec2 res = uvec2(uint(pc.params.z), uint(pc.params.w));
     if (pix.x >= res.x || pix.y >= res.y) return;
     uint parity = uint(pc.misc2.z) & 1u;
-    // traced pixels are already final
-    if (((pix.x + pix.y) & 1u) == parity) return;
+    bool traced = ((pix.x + pix.y) & 1u) == parity;
 
-    // 4-neighbor gather (all traced this frame)
     ivec2 ip = ivec2(pix);
     ivec2 l = ivec2(max(ip.x - 1, 0), ip.y);
     ivec2 r = ivec2(min(ip.x + 1, int(res.x) - 1), ip.y);
     ivec2 u = ivec2(ip.x, max(ip.y - 1, 0));
     ivec2 d = ivec2(ip.x, min(ip.y + 1, int(res.y) - 1));
-    vec3 cl = imageLoad(outImage, l).rgb;
-    vec3 cr = imageLoad(outImage, r).rgb;
-    vec3 cu = imageLoad(outImage, u).rgb;
-    vec3 cd = imageLoad(outImage, d).rgb;
+    // for a traced pixel, the fresh same-frame neighbors are the diagonals;
+    // for an untraced one, the 4-neighbors
+    ivec2 d1 = traced ? ivec2(max(ip.x - 1, 0), max(ip.y - 1, 0)) : l;
+    ivec2 d2 = traced
+        ? ivec2(min(ip.x + 1, int(res.x) - 1), max(ip.y - 1, 0))
+        : r;
+    ivec2 d3 = traced
+        ? ivec2(max(ip.x - 1, 0), min(ip.y + 1, int(res.y) - 1))
+        : u;
+    ivec2 d4 = traced
+        ? ivec2(min(ip.x + 1, int(res.x) - 1), min(ip.y + 1, int(res.y) - 1))
+        : d;
+    vec3 cl = imageLoad(outImage, d1).rgb;
+    vec3 cr = imageLoad(outImage, d2).rgb;
+    vec3 cu = imageLoad(outImage, d3).rgb;
+    vec3 cd = imageLoad(outImage, d4).rgb;
     vec3 spatial = (cl + cr + cu + cd) * 0.25;
-    float tl = imageLoad(tOut, l).r;
-    float tr = imageLoad(tOut, r).r;
-    float tu = imageLoad(tOut, u).r;
-    float td = imageLoad(tOut, d).r;
-    float tEst = min(min(tl, tr), min(tu, td));
+    float tl = imageLoad(tOut, d1).r;
+    float tr = imageLoad(tOut, d2).r;
+    float tu = imageLoad(tOut, d3).r;
+    float td = imageLoad(tOut, d4).r;
+    float tEst = traced ? imageLoad(tOut, ip).r
+                        : min(min(tl, tr), min(tu, td));
 
     // reproject the estimated world point into the previous frame
     vec3 ro = pc.pos.xyz / VOXEL_M;
@@ -67,7 +78,8 @@ void main() {
         + uv.x * pc.params.x * pc.params.y * pc.right.xyz
         + uv.y * pc.params.x * pc.up.xyz);
 
-    vec3 col = spatial;
+    vec3 cur = traced ? imageLoad(outImage, ip).rgb : spatial;
+    vec3 col = cur;
     float tVox = min(tEst, 5e8);
     vec3 P = ro + dir * tVox;
     vec3 v = P - prev.prevPos.xyz / VOXEL_M;
@@ -76,19 +88,35 @@ void main() {
         float px_ = dot(v, prev.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
         float py_ = dot(v, prev.prevUp.xyz) / (fwd * pc.params.x);
         vec2 uvp = vec2(px_, -py_) * 0.5 + 0.5;
-        ivec2 pp = ivec2(uvp * vec2(res));
-        if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, ivec2(res)))) {
+        vec2 fpos = uvp * vec2(res) - 0.5;
+        ivec2 pp = ivec2(floor(fpos));
+        if (all(greaterThanEqual(pp, ivec2(0)))
+            && all(lessThan(pp, ivec2(res) - 1))) {
             float tp = imageLoad(tPrev, pp).r;
             float dist = length(v);
             // history valid if the previous depth agrees with where this
             // point should be (both sky, or within 6%)
             bool bothSky = tp > 1e29 && tEst > 1e29;
             if (bothSky || abs(tp - dist) < 0.06 * dist + 4.0) {
-                col = imageLoad(colorPrev, pp).rgb;
+                // bilinear history: integer fetches crawl while panning
+                vec2 f = fpos - vec2(pp);
+                vec3 h00 = imageLoad(colorPrev, pp).rgb;
+                vec3 h10 = imageLoad(colorPrev, pp + ivec2(1, 0)).rgb;
+                vec3 h01 = imageLoad(colorPrev, pp + ivec2(0, 1)).rgb;
+                vec3 h11 = imageLoad(colorPrev, pp + ivec2(1, 1)).rgb;
+                vec3 hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+                if (traced) {
+                    // TAA: accumulate against neighborhood-clamped history
+                    vec3 lo = min(cur, min(min(cl, cr), min(cu, cd)));
+                    vec3 hi = max(cur, max(max(cl, cr), max(cu, cd)));
+                    col = mix(clamp(hist, lo, hi), cur, 0.18);
+                } else {
+                    col = hist;
+                }
             }
         }
     }
 
     imageStore(outImage, ip, vec4(col, 1.0));
-    imageStore(tOut, ip, vec4(tEst));
+    if (!traced) imageStore(tOut, ip, vec4(tEst));
 }

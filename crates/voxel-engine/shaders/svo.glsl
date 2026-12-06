@@ -99,16 +99,18 @@ struct Hit {
 // Shaded, fogged color of one contribution. `n` may be a face normal, a
 // smooth node normal, or a blend of the two.
 vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float tM, float altM,
-               vec3 skyCol, float shadow) {
+               vec3 skyCol, float shadow, float ao) {
     float ndl = max(dot(n, SUN_DIR), 0.0) * shadow;
     // face tint only makes sense for crisp near-field faces
+    // keep the voxel-face read subtle: strong per-face tints made the
+    // near/far shading transition sweep as a visible band while panning
     float faceTint = mix(
         1.0,
-        n.y > 0.5 ? 1.0 : (n.y < -0.5 ? 0.55 : (abs(n.x) > 0.5 ? 0.80 : 0.68)),
+        n.y > 0.5 ? 1.0 : (n.y < -0.5 ? 0.86 : (abs(n.x) > 0.5 ? 0.95 : 0.91)),
         faceness);
     // cool sky ambient from above, faint warm bounce from below
-    vec3 ambient = mix(vec3(0.16, 0.14, 0.12), vec3(0.22, 0.27, 0.38),
-                       n.y * 0.5 + 0.5);
+    vec3 ambient = mix(vec3(0.17, 0.15, 0.13), vec3(0.25, 0.28, 0.33),
+                       n.y * 0.5 + 0.5) * ao;
     vec3 col = albedo * (ambient + vec3(1.0, 0.95, 0.82) * ndl * 1.45) * faceTint;
     // aerial perspective, thicker at valley altitudes
     float dens = 0.00006 * exp(-max(altM - 600.0, 0.0) / 1800.0);
@@ -120,7 +122,7 @@ vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float tM, float altM,
 // lodK: angular pixel footprint. Elements larger than the footprint are
 // descended or hit; subpixel elements are alpha-composited (analytic AA).
 Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             vec3 skyCol) {
+             float tLimit, vec3 skyCol) {
     Hit h;
     h.valid = false;
     h.iters = 0u;
@@ -173,6 +175,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 
     for (uint iter = 0u; iter < 2048u; iter++) {
         h.iters = iter + 1u;
+        if (t > tLimit) return h; // caller continues in a coarser tree
         uint bit = uint(cell.x) + uint(cell.y) * 4u + uint(cell.z) * 16u;
         if (maskHas(node.mask, bit)) {
             bool isLeaf = (node.meta & META_LEAF) != 0u;
@@ -253,7 +256,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 n = normalize(mix(nodeNormal(normalIdx), fn_, faceness));
             }
             float altM = (ro.y + rd.y * t) * VOXEL_M;
-            vec3 lit = shadeCell(albedo, n, faceness, t * VOXEL_M, altM, skyCol, 1.0);
+            vec3 lit = shadeCell(albedo, n, faceness, t * VOXEL_M, altM, skyCol, 1.0, 1.0);
             h.accum += h.trans * a * lit;
             h.trans *= 1.0 - a;
             if (h.trans < 0.08) {
@@ -297,7 +300,8 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 // traceSVO, binary semantics, no material/normal work. Returns 0 when
 // something super-footprint blocks the ray, 1 otherwise. Fails open on
 // iteration cap: a wrongly lit pixel beats a flickering black one.
-float traceShadow(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK) {
+float traceShadow(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tCap,
+                  float fFloor) {
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 inv = 1.0 / rdz;
     ivec3 istep = ivec3(sign(rdz));
@@ -324,12 +328,11 @@ float traceShadow(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK) {
     Node node = nodes[nodeIdx];
 
     for (uint iter = 0u; iter < 512u; iter++) {
-        if (t > 160000.0) return 1.0; // 10 km occluder cap (fog owns the rest)
+        if (t > tCap) return 1.0;
         uint bit = uint(cell.x) + uint(cell.y) * 4u + uint(cell.z) * 16u;
         if (maskHas(node.mask, bit)) {
             bool atom = (node.meta & (META_LEAF | META_HOMOG)) != 0u;
-            // floor: never resolve blockers finer than ~25 cm
-            float F = max(t * lodK, 4.0);
+            float F = max(t * lodK, fFloor);
             if (!atom && c > F) {
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 stkNode[sp] = nodeIdx;
@@ -370,6 +373,23 @@ float traceShadow(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK) {
         }
     }
     return 1.0;
+}
+
+uint pcgHash(uint v) {
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+
+// cosine-ish hemisphere sample around n, decorrelated per pixel and frame
+vec3 aoDir(vec3 n, uvec2 pix, uint frame) {
+    uint h = pcgHash(pix.x * 1973u + pix.y * 9277u + frame * 26699u);
+    uint h2 = pcgHash(h);
+    float a = float(h & 0xFFFFu) * (6.2831853 / 65536.0);
+    float z = float(h2 & 0xFFFFu) * (2.0 / 65536.0) - 1.0;
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    vec3 sphere = vec3(r * cos(a), r * sin(a), z);
+    return normalize(n + sphere * 0.92);
 }
 
 vec3 cameraRay(vec2 uv) {

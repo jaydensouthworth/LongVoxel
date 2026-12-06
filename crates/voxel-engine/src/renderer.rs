@@ -70,14 +70,14 @@ impl TraceRenderer {
                     width,
                     height,
                     vk::Format::R32_SFLOAT,
-                    vk::ImageUsageFlags::STORAGE,
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
                 )?,
                 gpu.create_storage_image(
                     "t-b",
                     width,
                     height,
                     vk::Format::R32_SFLOAT,
-                    vk::ImageUsageFlags::STORAGE,
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
                 )?,
             ];
             let beam_grid = (width / 8 + 1, height / 8 + 1);
@@ -361,11 +361,40 @@ impl TraceRenderer {
                     );
                 }
                 self.aux_initialized.set(true);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
+                // zero history so the first temporal frames can't overshoot
+                let zero = vk::ClearColorValue { float32: [0.0; 4] };
+                for img in [&self.t_img[0], &self.t_img[1], &self.color_prev] {
+                    d.cmd_clear_color_image(
+                        cb,
+                        img.raw,
+                        vk::ImageLayout::GENERAL,
+                        &zero,
+                        &[COLOR_SUBRANGE],
+                    );
+                }
+                let mem = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    );
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default()
+                        .memory_barriers(std::slice::from_ref(&mem)),
+                );
+            } else {
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
             }
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-            );
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,

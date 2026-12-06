@@ -12,6 +12,13 @@ layout(binding = 5, r32f) uniform writeonly image2D tOut;
 #include "svo.glsl"
 
 layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
+layout(binding = 7, r32f) uniform readonly image2D tPrevImg;
+layout(std430, binding = 8) readonly buffer PrevCam {
+    vec4 prevPos; // meters
+    vec4 prevRight;
+    vec4 prevUp;
+    vec4 prevForward;
+} prev;
 
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
@@ -24,7 +31,17 @@ void main() {
     }
     if (pix.x >= res.x || pix.y >= res.y) return;
 
-    vec2 uv = (vec2(pix) + 0.5) / vec2(res) * 2.0 - 1.0;
+    // sub-pixel TAA jitter (Halton 2,3), only in temporal (checkerboard) mode
+    vec2 jit = vec2(0.0);
+    if (checker) {
+        uint fi = uint(pc.misc.x) & 7u;
+        const vec2 HALTON[8] = vec2[8](
+            vec2(0.500, 0.333), vec2(0.250, 0.667), vec2(0.750, 0.111),
+            vec2(0.125, 0.444), vec2(0.625, 0.778), vec2(0.375, 0.222),
+            vec2(0.875, 0.556), vec2(0.0625, 0.889));
+        jit = (HALTON[fi] - 0.5) * 0.7;
+    }
+    vec2 uv = (vec2(pix) + 0.5 + jit) / vec2(res) * 2.0 - 1.0;
     uv.y = -uv.y;
     vec3 dir = cameraRay(uv);
 
@@ -44,13 +61,48 @@ void main() {
         }
     }
 
+    // hand off to the far tree where its 16 m cells reach pixel size
+    float tHand = pc.misc3.w > 0.5
+        ? (0.9 * 256.0) / (pixAngle * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z))
+        : 1e30;
+
+    // temporal t-start: last frame's depth, reprojected (direction-only) and
+    // shrunk by camera travel - usually far tighter than the beam tile min
+    if (checker) {
+        float fwd = dot(dir, prev.prevForward.xyz);
+        if (fwd > 1e-3) {
+            float px_ = dot(dir, prev.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
+            float py_ = dot(dir, prev.prevUp.xyz) / (fwd * pc.params.x);
+            vec2 uvp = vec2(px_, -py_) * 0.5 + 0.5;
+            ivec2 pp = ivec2(uvp * vec2(res));
+            if (pp.x >= 1 && pp.y >= 1 && pp.x < int(res.x) - 1
+                && pp.y < int(res.y) - 1) {
+                float tp = 1e30;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        tp = min(tp,
+                                 imageLoad(tPrevImg, pp + ivec2(dx, dy)).r);
+                if (tp > 0.0 && tp < 1e29) {
+                    float dmove =
+                        length(pc.pos.xyz - prev.prevPos.xyz) / VOXEL_M;
+                    tStart = max(tStart, (tp - dmove) * 0.90 - 8.0);
+                } else if (tp >= 1e29) {
+                    // whole neighborhood was sky or far-field last frame:
+                    // skip the near tree, the far tree covers t >= tHand
+                    tStart = max(tStart, tHand);
+                }
+            }
+        }
+    }
+
     float lodBias = pc.misc.z <= 0.0 ? 1.0 : pc.misc.z;
     vec3 skyCol = sky(dir);
     vec3 ambSky = skyCol * 0.9 + vec3(0.03);
-    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * lodBias, tStart, ambSky);
+    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * lodBias, tStart,
+                       tHand, ambSky);
 
-    // far tree: rays that miss the near world continue into the coarse
-    // 1048 km tree from the near-box exit point
+    // far tree: rays that miss (or outran) the near world continue in the
+    // coarse 1048 km tree
     float scale = 1.0;       // hit-space units -> near-voxel units
     vec3 roHit = ro;         // origin in hit space
     uint shadowRoot = 0u;
@@ -60,14 +112,16 @@ void main() {
     if (!hit.valid && pc.misc3.w > 0.5) {
         float farScale = pc.misc3.z;
         uint farRoot = floatBitsToUint(pc.misc3.x);
-        const float farS = 65536.0; // 4^8 cells of 16 m = 1048 km
+        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
         vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
-        // exit t of the near box along this ray (voxel units -> far units)
+        // continue where the near trace stopped: its box exit or the
+        // footprint handoff, whichever came first
         vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
         vec3 tB = max((vec3(0.0) - ro) / rdz, (vec3(pc.misc.y) - ro) / rdz);
         float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+        float tCont = min(tExit, tHand);
         hit = traceSVO(farRoot, farS, roF, dir, pixAngle * lodBias,
-                       farOnly ? 0.0 : tExit / farScale, ambSky);
+                       farOnly ? 0.0 : tCont / farScale, 1e30, ambSky);
         if (farOnly) {
             vec3 dcol = hit.valid
                 ? mix(vec3(1.0, 0.2, 0.1), vec3(0.1, 0.4, 1.0),
@@ -98,28 +152,61 @@ void main() {
     vec3 col;
     if (hit.valid) {
         float F = max(hit.t * pixAngle * lodBias, 1e-6);
-        float faceness = clamp((hit.cellSize / F - 2.0) * (1.0 / 6.0), 0.0, 1.0);
+        float faceness = clamp((hit.cellSize / F - 1.5) * (1.0 / 14.0), 0.0, 1.0);
         vec3 n = faceness > 0.999
             ? hit.normal
             : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
         float voxM = VOXEL_M * scale;
         float altM = (roHit.y + dir.y * hit.t) * voxM;
         float vis = 0.0;
-        if (dot(n, SUN_DIR) > 0.0) {
+        float ndl_ = dot(n, SUN_DIR);
+        if (hit.matId == 11u) {
+            // foliage: no shadow ray - crowns self-occlude via a cheap
+            // slope term; ground shadows under trees come from the
+            // terrain pixels, which do trace
+            vis = 0.55 + 0.45 * clamp(ndl_, 0.0, 1.0);
+        } else if (ndl_ > 0.0) {
             vec3 sp_ = roHit + dir * hit.t
                 + hit.normal * max(hit.cellSize, 1.0) * 1.2
                 + SUN_DIR * hit.cellSize * 0.5;
             vis = traceShadow(shadowRoot, shadowS, sp_, SUN_DIR,
-                              pixAngle * lodBias * 8.0);
+                              pixAngle * lodBias * 8.0, 160000.0 / scale, 6.0);
+            if (hit.matId == 1u || hit.matId == 8u) {
+                vis = mix(1.0, vis, 0.88); // grass blades soften slightly
+            }
         }
-        // foliage passes some direct light: crowns read as lit texture,
-        // not binary swiss cheese
-        if (hit.matId == 11u) {
-            vis = mix(1.0, vis, 0.45);
-        } else if (hit.matId == 1u || hit.matId == 8u) {
-            vis = mix(1.0, vis, 0.88); // grass blades soften slightly
+        // ray-traced AO: one short cone ray per frame, temporally
+        // accumulated by TAA; headless full-trace uses 3 for stable stills
+        float ao = 1.0;
+        float distM = hit.t * voxM;
+        // skip foliage (slope ambient suffices, and crowns are the worst
+        // case for cone marching) and the far field
+        if (distM < 2500.0 && pc.misc.w != 4.0 && hit.matId != 11u
+            && hit.matId != 1u) {
+            vec3 ap = roHit + dir * hit.t
+                + hit.normal * max(hit.cellSize * 1.2, 7.0 / scale);
+            float aoCap = 256.0 / scale; // 16 m reach
+            float aoLod = pixAngle * lodBias * 24.0;
+            uint fi = uint(pc.misc.x);
+            // tile-coherent directions: whole warps march the same way
+            // (random per-pixel dirs serialize the warp); TAA supplies the
+            // per-pixel variety across frames
+            if (checker) {
+                ao = traceShadow(shadowRoot, shadowS, ap,
+                                 aoDir(n, pix >> 2u, fi), aoLod, aoCap, 16.0);
+            } else {
+                ao = 0.5 * (traceShadow(shadowRoot, shadowS, ap,
+                                        aoDir(n, pix >> 2u, 1u), aoLod, aoCap, 16.0)
+                          + traceShadow(shadowRoot, shadowS, ap,
+                                        aoDir(n, pix >> 2u, 8u), aoLod, aoCap, 16.0));
+            }
+            // fade AO out toward its distance limit
+            float fade = clamp((distM - 600.0) / 1900.0, 0.0, 1.0);
+            ao = mix(ao, 1.0, fade * fade);
+            ao = 0.35 + 0.65 * ao;
         }
-        col = shadeCell(hit.color, n, faceness, hit.t * voxM, altM, ambSky, vis);
+        col = shadeCell(hit.color, n, faceness, hit.t * voxM, altM, ambSky,
+                        vis, ao);
     } else {
         col = skyCol;
     }

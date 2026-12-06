@@ -30,6 +30,9 @@ struct Args {
     view: bool,
     no_cb: bool,
     no_far: bool,
+    fullscreen: bool,
+    bench_secs: f32,
+    yaw_sweep: bool,
 }
 
 fn parse_args() -> Args {
@@ -50,6 +53,9 @@ fn parse_args() -> Args {
         view: false,
         no_cb: false,
         no_far: false,
+        fullscreen: false,
+        bench_secs: 0.0,
+        yaw_sweep: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -73,6 +79,9 @@ fn parse_args() -> Args {
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
             "--no-far" => a.no_far = true,
+            "--fullscreen" => a.fullscreen = true,
+            "--bench" => a.bench_secs = val().parse().unwrap(),
+            "--yaw-sweep" => a.yaw_sweep = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -135,15 +144,15 @@ fn main() -> Result<()> {
     // world centered inside it; rays continue there when they leave the
     // near tree. Offset is exactly (1048576 - 65536)/2 m = 30720 far units.
     const FAR_VOXEL_M: f64 = 16.0;
-    const FAR_DEPTH: u32 = 8;
+    const FAR_DEPTH: u32 = 9;
     // center the near world inside the 1048.576 km far world
-    let far_offset: f64 = (1_048_576.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
+    let far_offset: f64 = (4_194_304.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
     let mut world = world;
     let far_root_idx = if args.no_far {
         None
     } else {
         let far_key = format!(
-            "alpine5far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+            "alpine7far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
             args.seed, pix_angle * args.gen_bias, pos.x, pos.y, pos.z, far_offset
         );
         let far_file = voxel_engine::cache::cache_path(&far_key);
@@ -159,7 +168,7 @@ fn main() -> Result<()> {
                             -far_offset * FAR_VOXEL_M,
                             -far_offset * FAR_VOXEL_M,
                         )
-                        .with_carve([0.0, 0.0, world_m as f64, world_m as f64]);
+                        ; // no carve: the handoff t strictly partitions space
                 let w = build_world(
                     &far_source,
                     &BuildParams {
@@ -231,6 +240,8 @@ fn main() -> Result<()> {
                 debug: args.debug,
                 beam: !args.no_beam,
                 checkerboard: !args.no_cb,
+                fullscreen: args.fullscreen,
+                bench_secs: args.bench_secs,
                 root_size_vox: world.root_size_vox as u32,
                 misc3,
                 spawn: pos,
@@ -267,6 +278,39 @@ fn main() -> Result<()> {
             0.0,
         ]
     };
+    if args.yaw_sweep {
+        for yaw_deg in (0..360).step_by(45) {
+            let cam2 = Camera {
+                yaw: (yaw_deg as f32).to_radians(),
+                ..cam
+            };
+            let mut ts = Vec::new();
+            for i in 0..8 {
+                let push = cam2.push(
+                    args.width,
+                    args.height,
+                    [
+                        i as f32,
+                        world.root_size_vox as f32,
+                        args.lod_bias,
+                        args.debug,
+                    ],
+                    beam_grid,
+                    misc3,
+                );
+                let (_, gpu_ms, _) = renderer.render(&gpu, &push)?;
+                ts.push(gpu_ms);
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            log::info!("yaw {:3}: median {:.3} ms", yaw_deg, ts[ts.len() / 2]);
+        }
+        renderer.destroy(&mut gpu);
+        gpu.destroy_buffer(node_buf);
+        gpu.destroy_buffer(mat_buf);
+        gpu.destroy_buffer(normal_buf);
+        return Ok(());
+    }
+
     let mut times = Vec::with_capacity(args.frames as usize);
     let mut beam_times = Vec::with_capacity(args.frames as usize);
     let mut pixels = Vec::new();
@@ -275,7 +319,7 @@ fn main() -> Result<()> {
             args.width,
             args.height,
             [
-                i as f32 / 60.0,
+                i as f32,
                 world.root_size_vox as f32,
                 args.lod_bias,
                 args.debug,
