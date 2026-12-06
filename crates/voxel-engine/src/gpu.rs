@@ -1,0 +1,398 @@
+//! Vulkan device bootstrap + small resource helpers (ash 0.38).
+
+use anyhow::{Context as _, Result};
+use ash::vk;
+use gpu_allocator::vulkan::{
+    Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
+};
+use gpu_allocator::MemoryLocation;
+use std::ffi::CStr;
+use std::mem::ManuallyDrop;
+
+pub struct Gpu {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub qfi: u32,
+    pub props: vk::PhysicalDeviceProperties,
+    pub cmd_pool: vk::CommandPool,
+    allocator: ManuallyDrop<Allocator>,
+}
+
+impl Gpu {
+    /// Create an instance + device suitable for compute-based rendering.
+    /// `need_surface_ext` enables swapchain-related extensions for windowed use.
+    pub fn new(need_surface_ext: bool) -> Result<Self> {
+        unsafe {
+            let entry = ash::Entry::load().context("loading libvulkan")?;
+
+            let app_name = CStr::from_bytes_with_nul(b"LongVoxel\0")?;
+            let app_info = vk::ApplicationInfo::default()
+                .application_name(app_name)
+                .api_version(vk::API_VERSION_1_3);
+
+            let validate = std::env::var("LONGVOXEL_VALIDATE").is_ok_and(|v| v == "1");
+            let mut layers: Vec<*const i8> = Vec::new();
+            let validation_layer =
+                CStr::from_bytes_with_nul(b"VK_LAYER_KHRONOS_validation\0")?;
+            if validate {
+                let available = entry.enumerate_instance_layer_properties()?;
+                if available.iter().any(|l| {
+                    CStr::from_ptr(l.layer_name.as_ptr()) == validation_layer
+                }) {
+                    layers.push(validation_layer.as_ptr());
+                    log::info!("validation layers enabled");
+                } else {
+                    log::warn!("LONGVOXEL_VALIDATE=1 but validation layer not found");
+                }
+            }
+
+            let mut inst_exts: Vec<*const i8> = Vec::new();
+            if need_surface_ext {
+                inst_exts.push(ash::khr::surface::NAME.as_ptr());
+                inst_exts.push(ash::khr::wayland_surface::NAME.as_ptr());
+                inst_exts.push(ash::khr::xcb_surface::NAME.as_ptr());
+            }
+
+            let instance = entry.create_instance(
+                &vk::InstanceCreateInfo::default()
+                    .application_info(&app_info)
+                    .enabled_layer_names(&layers)
+                    .enabled_extension_names(&inst_exts),
+                None,
+            )?;
+
+            // Pick the most capable GPU: prefer discrete.
+            let pdevs = instance.enumerate_physical_devices()?;
+            anyhow::ensure!(!pdevs.is_empty(), "no Vulkan devices found");
+            let pdev = *pdevs
+                .iter()
+                .max_by_key(|&&pd| {
+                    let p = instance.get_physical_device_properties(pd);
+                    match p.device_type {
+                        vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                        vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                        vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                        _ => 0,
+                    }
+                })
+                .unwrap();
+            let props = instance.get_physical_device_properties(pdev);
+            log::info!(
+                "using GPU: {}",
+                CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy()
+            );
+
+            // Queue family with graphics+compute (graphics implies transfer).
+            let qfams = instance.get_physical_device_queue_family_properties(pdev);
+            let qfi = qfams
+                .iter()
+                .position(|q| {
+                    q.queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
+                .context("no graphics+compute queue family")? as u32;
+
+            let mut dev_exts: Vec<*const i8> = Vec::new();
+            if need_surface_ext {
+                dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
+            }
+
+            let mut feats12 = vk::PhysicalDeviceVulkan12Features::default()
+                .buffer_device_address(true)
+                .timeline_semaphore(true)
+                .host_query_reset(true)
+                .shader_int8(true)
+                .storage_buffer8_bit_access(true)
+                .uniform_and_storage_buffer8_bit_access(true)
+                .scalar_block_layout(true);
+            let mut feats13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .maintenance4(true);
+            let feats = vk::PhysicalDeviceFeatures::default()
+                .shader_int64(true)
+                .shader_int16(true);
+
+            let prios = [1.0f32];
+            let qinfos = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qfi)
+                .queue_priorities(&prios)];
+            let device = instance.create_device(
+                pdev,
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&qinfos)
+                    .enabled_extension_names(&dev_exts)
+                    .enabled_features(&feats)
+                    .push_next(&mut feats12)
+                    .push_next(&mut feats13),
+                None,
+            )?;
+            let queue = device.get_device_queue(qfi, 0);
+
+            let cmd_pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(qfi)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+
+            let allocator = Allocator::new(&AllocatorCreateDesc {
+                instance: instance.clone(),
+                device: device.clone(),
+                physical_device: pdev,
+                debug_settings: Default::default(),
+                buffer_device_address: true,
+                allocation_sizes: Default::default(),
+            })?;
+
+            Ok(Self {
+                entry,
+                instance,
+                pdev,
+                device,
+                queue,
+                qfi,
+                props,
+                cmd_pool,
+                allocator: ManuallyDrop::new(allocator),
+            })
+        }
+    }
+
+    pub fn timestamp_period_ns(&self) -> f64 {
+        self.props.limits.timestamp_period as f64
+    }
+
+    pub fn create_buffer(
+        &mut self,
+        name: &str,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<Buffer> {
+        unsafe {
+            let buffer = self.device.create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                None,
+            )?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+                name,
+                requirements,
+                location,
+                linear: true,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })?;
+            self.device
+                .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
+            let device_address = if usage
+                .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            {
+                self.device.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+                )
+            } else {
+                0
+            };
+            Ok(Buffer {
+                raw: buffer,
+                allocation: Some(allocation),
+                size,
+                device_address,
+            })
+        }
+    }
+
+    pub fn create_storage_image(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image> {
+        unsafe {
+            let image = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+                name,
+                requirements,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })?;
+            self.device
+                .bind_image_memory(image, allocation.memory(), allocation.offset())?;
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )?;
+            Ok(Image {
+                raw: image,
+                view,
+                allocation: Some(allocation),
+                width,
+                height,
+                format,
+            })
+        }
+    }
+
+    pub fn destroy_buffer(&mut self, mut buf: Buffer) {
+        unsafe {
+            if let Some(a) = buf.allocation.take() {
+                let _ = self.allocator.free(a);
+            }
+            self.device.destroy_buffer(buf.raw, None);
+        }
+    }
+
+    pub fn destroy_image(&mut self, mut img: Image) {
+        unsafe {
+            if let Some(a) = img.allocation.take() {
+                let _ = self.allocator.free(a);
+            }
+            self.device.destroy_image_view(img.view, None);
+            self.device.destroy_image(img.raw, None);
+        }
+    }
+
+    pub fn create_shader_module(&self, spv: &[u8]) -> Result<vk::ShaderModule> {
+        anyhow::ensure!(spv.len() % 4 == 0, "SPIR-V not 4-byte aligned");
+        let words: Vec<u32> = spv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        unsafe {
+            Ok(self
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?)
+        }
+    }
+
+    /// Record + submit a one-shot command buffer and wait for completion.
+    pub fn one_shot<F: FnOnce(&ash::Device, vk::CommandBuffer)>(&self, f: F) -> Result<()> {
+        unsafe {
+            let cb = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            self.device.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            f(&self.device, cb);
+            self.device.end_command_buffer(cb)?;
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cbs = [cb];
+            self.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                fence,
+            )?;
+            self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.cmd_pool, &cbs);
+            Ok(())
+        }
+    }
+
+    /// Upload data into a GPU-only buffer via a staging buffer.
+    pub fn upload_to_buffer(&mut self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
+        let mut staging = self.create_buffer(
+            "staging",
+            data.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        staging
+            .mapped_slice_mut()
+            .context("staging not mapped")?[..data.len()]
+            .copy_from_slice(data);
+        let (src_raw, dst_raw, len) = (staging.raw, dst.raw, data.len() as u64);
+        self.one_shot(|d, cb| unsafe {
+            d.cmd_copy_buffer(
+                cb,
+                src_raw,
+                dst_raw,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: offset,
+                    size: len,
+                }],
+            );
+        })?;
+        self.destroy_buffer(staging);
+        Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            ManuallyDrop::drop(&mut self.allocator);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+pub struct Buffer {
+    pub raw: vk::Buffer,
+    pub allocation: Option<Allocation>,
+    pub size: u64,
+    pub device_address: u64,
+}
+
+impl Buffer {
+    pub fn mapped_slice_mut(&mut self) -> Option<&mut [u8]> {
+        self.allocation.as_mut()?.mapped_slice_mut()
+    }
+    pub fn mapped_slice(&self) -> Option<&[u8]> {
+        self.allocation.as_ref()?.mapped_slice()
+    }
+}
+
+pub struct Image {
+    pub raw: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Option<Allocation>,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+}

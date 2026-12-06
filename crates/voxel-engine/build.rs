@@ -1,0 +1,42 @@
+//! Compiles every GLSL shader under `shaders/` to SPIR-V with glslc.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() -> anyhow::Result<()> {
+    let shader_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    println!("cargo:rerun-if-changed={}", shader_dir.display());
+
+    let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
+
+    for entry in std::fs::read_dir(&shader_dir)? {
+        let path = entry?.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(ext, "comp" | "vert" | "frag" | "glsl") {
+            continue;
+        }
+        if ext == "glsl" {
+            // include-only file; compilation of includers is triggered by rerun-if-changed
+            continue;
+        }
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let out_path = out_dir.join(format!("{file_name}.spv"));
+        let status = Command::new(&glslc)
+            .args([
+                "--target-env=vulkan1.3",
+                "-O",
+                "-I",
+                shader_dir.to_str().unwrap(),
+            ])
+            .arg(&path)
+            .arg("-o")
+            .arg(&out_path)
+            .status()
+            .map_err(|e| anyhow::anyhow!("failed to run {glslc}: {e} (is glslc on PATH? use `nix develop`)"))?;
+        anyhow::ensure!(status.success(), "glslc failed on {}", path.display());
+    }
+    Ok(())
+}

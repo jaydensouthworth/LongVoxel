@@ -1,0 +1,333 @@
+//! Offscreen compute-raytrace target: dispatch → readback → PNG, with GPU timing.
+
+use crate::gpu::{Buffer, Gpu, Image};
+use crate::types::TracePush;
+use anyhow::{Context as _, Result};
+use ash::vk;
+use gpu_allocator::MemoryLocation;
+
+pub struct HeadlessRenderer {
+    pub width: u32,
+    pub height: u32,
+    target: Image,
+    readback: Buffer,
+    dset_layout: vk::DescriptorSetLayout,
+    dpool: vk::DescriptorPool,
+    dset: vk::DescriptorSet,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    query_pool: vk::QueryPool,
+    first_use: bool,
+}
+
+/// Bindings: 0 = output image, 1 = node pool SSBO, 2 = brick pool SSBO.
+impl HeadlessRenderer {
+    pub fn new(gpu: &mut Gpu, width: u32, height: u32, shader_spv: &[u8]) -> Result<Self> {
+        unsafe {
+            let target = gpu.create_storage_image(
+                "hl-target",
+                width,
+                height,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            let readback = gpu.create_buffer(
+                "hl-readback",
+                (width as u64) * (height as u64) * 4,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuToCpu,
+            )?;
+
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ];
+            let dset_layout = gpu.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+
+            let pool_sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_IMAGE,
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2,
+                },
+            ];
+            let dpool = gpu.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?;
+            let layouts = [dset_layout];
+            let dset = gpu.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(dpool)
+                    .set_layouts(&layouts),
+            )?[0];
+
+            let img_info = [vk::DescriptorImageInfo::default()
+                .image_view(target.view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            gpu.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(dset)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&img_info)],
+                &[],
+            );
+
+            let push_range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(std::mem::size_of::<TracePush>() as u32)];
+            let pipeline_layout = gpu.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&push_range),
+                None,
+            )?;
+
+            let module = gpu.create_shader_module(shader_spv)?;
+            let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(entry);
+            let pipeline = gpu
+                .device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(pipeline_layout)],
+                    None,
+                )
+                .map_err(|(_, e)| e)?[0];
+            gpu.device.destroy_shader_module(module, None);
+
+            let query_pool = gpu.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )?;
+
+            Ok(Self {
+                width,
+                height,
+                target,
+                readback,
+                dset_layout,
+                dpool,
+                dset,
+                pipeline_layout,
+                pipeline,
+                query_pool,
+                first_use: true,
+            })
+        }
+    }
+
+    /// Bind world buffers (node pool at binding 1, brick pool at binding 2).
+    pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer) {
+        unsafe {
+            let node_info = [vk::DescriptorBufferInfo::default()
+                .buffer(nodes.raw)
+                .range(vk::WHOLE_SIZE)];
+            let brick_info = [vk::DescriptorBufferInfo::default()
+                .buffer(bricks.raw)
+                .range(vk::WHOLE_SIZE)];
+            gpu.device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.dset)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&node_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.dset)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&brick_info),
+                ],
+                &[],
+            );
+        }
+    }
+
+    /// Dispatch the tracer, read back pixels. Returns (rgba8 pixels, gpu milliseconds).
+    pub fn render(&mut self, gpu: &Gpu, push: &TracePush) -> Result<(Vec<u8>, f64)> {
+        let first = std::mem::take(&mut self.first_use);
+        let (w, h) = (self.width, self.height);
+        let (target_img, readback_buf) = (self.target.raw, self.readback.raw);
+        let (pipeline, layout, dset, qp) = (
+            self.pipeline,
+            self.pipeline_layout,
+            self.dset,
+            self.query_pool,
+        );
+        let push_bytes = bytemuck::bytes_of(push).to_vec();
+
+        gpu.one_shot(|d, cb| unsafe {
+            d.cmd_reset_query_pool(cb, qp, 0, 2);
+            // UNDEFINED/GENERAL -> GENERAL
+            let barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .old_layout(if first {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    vk::ImageLayout::GENERAL
+                })
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(target_img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier)),
+            );
+
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                layout,
+                0,
+                &[dset],
+                &[],
+            );
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push_bytes);
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::TOP_OF_PIPE, qp, 0);
+            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 1);
+
+            // GENERAL -> TRANSFER_SRC, copy out, back to GENERAL
+            let to_src = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(target_img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)),
+            );
+            d.cmd_copy_image_to_buffer(
+                cb,
+                target_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback_buf,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    },
+                }],
+            );
+            let back = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(target_img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&back)),
+            );
+        })?;
+
+        let mut stamps = [0u64; 2];
+        unsafe {
+            gpu.device.get_query_pool_results(
+                self.query_pool,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?;
+        }
+        let gpu_ms =
+            (stamps[1].wrapping_sub(stamps[0])) as f64 * gpu.timestamp_period_ns() / 1.0e6;
+
+        let pixels = self
+            .readback
+            .mapped_slice()
+            .context("readback not mapped")?[..(w as usize * h as usize * 4)]
+            .to_vec();
+        Ok((pixels, gpu_ms))
+    }
+
+    pub fn destroy(self, gpu: &mut Gpu) {
+        unsafe {
+            gpu.device.destroy_query_pool(self.query_pool, None);
+            gpu.device.destroy_pipeline(self.pipeline, None);
+            gpu.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            gpu.device.destroy_descriptor_pool(self.dpool, None);
+            gpu.device
+                .destroy_descriptor_set_layout(self.dset_layout, None);
+        }
+        gpu.destroy_image(self.target);
+        gpu.destroy_buffer(self.readback);
+    }
+}
+
+pub fn save_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}

@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/voxel-engine", "crates/voxel-app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+gpu-allocator = { version = "0.27", default-features = false, features = ["vulkan"] }
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+png = "0.17"
+fastnoise-lite = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = true          # keep symbols for profiling
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,16 @@
+[package]
+name = "voxel-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "voxel"
+path = "src/main.rs"
+
+[dependencies]
+voxel-engine = { path = "../voxel-engine" }
+glam.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true

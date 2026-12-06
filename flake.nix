@@ -1,0 +1,33 @@
+{
+  description = "LongVoxel — sparse-voxel ray tracing engine (Rust + Vulkan)";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [
+          shaderc              # glslc
+          vulkan-loader
+          vulkan-validation-layers
+          vulkan-tools         # vulkaninfo
+          pkg-config
+          # windowing (used by the interactive viewer)
+          wayland
+          libxkbcommon
+        ];
+        env = {
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+            pkgs.vulkan-loader
+            pkgs.wayland
+            pkgs.libxkbcommon
+          ];
+          VK_LAYER_PATH =
+            "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+        };
+      };
+    };
+}
