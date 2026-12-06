@@ -26,6 +26,7 @@ pub struct ViewerConfig {
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub root_size_vox: u32,
+    pub materials: voxel_engine::material::MaterialRegistry,
     pub misc3: [f32; 4],
     pub spawn: Vec3, // meters
     pub yaw: f32,
@@ -241,6 +242,7 @@ impl App {
             self.mat_buf.as_ref().unwrap(),
             self.normal_buf.as_ref().unwrap(),
         );
+        renderer.set_materials(gpu, &self.cfg.materials)?;
         self.renderer = Some(renderer);
         Ok(())
     }

@@ -2,6 +2,7 @@
 //! geology). This is *content*, not engine core — it exists so the engine has
 //! a maximal stress scene, and doubles as the reference VoxelSource impl.
 
+use crate::material::MaterialRegistry;
 use crate::noise::{fbm, grad2, make_octaves, ridged, variation_bound, Octave};
 use crate::source::{RegionClass, VoxelSource};
 use crate::VOXEL_SIZE_M;
@@ -18,12 +19,54 @@ pub mod mat {
     pub const SCREE: u8 = 9;
     pub const BARK: u8 = 10;
     pub const LEAF: u8 = 11;
+    pub const LEAF_DARK: u8 = 12;
+    pub const LEAF_TIP: u8 = 13;
+    pub const LARCH: u8 = 14;
+    pub const LARCH_TIP: u8 = 15;
+    pub const LITTER: u8 = 16;
+    pub const MOSS: u8 = 17;
+    pub const FLOWER_YELLOW: u8 = 18;
+    pub const FLOWER_WHITE: u8 = 19;
+    pub const FLOWER_VIOLET: u8 = 20;
+    pub const GRASS_DRY: u8 = 21;
+    pub const PINE: u8 = 22;
+    pub const PINE_TIP: u8 = 23;
+}
+
+/// The alpine scene's material table (linear albedo).
+pub fn materials() -> MaterialRegistry {
+    use crate::material::Material as M;
+    let mut r = MaterialRegistry::new();
+    r.set(mat::GRASS, "grass", M::foliage([0.105, 0.175, 0.045], 0.30, 0.35));
+    r.set(mat::DIRT, "dirt", M::solid([0.160, 0.110, 0.070], 0.22, 0.20));
+    r.set(mat::STONE, "stone", M::solid([0.220, 0.220, 0.230], 0.16, 0.20));
+    r.set(mat::SNOW, "snow", M::solid([0.860, 0.890, 0.940], 0.03, 0.05));
+    r.set(mat::SAND, "sand", M::solid([0.450, 0.400, 0.280], 0.12, 0.15));
+    r.set(mat::WATER, "water", M::solid([0.060, 0.160, 0.320], 0.0, 0.0));
+    r.set(mat::ROCK, "rock", M::solid([0.265, 0.250, 0.235], 0.22, 0.30));
+    r.set(mat::MEADOW, "meadow", M::foliage([0.150, 0.200, 0.060], 0.28, 0.40));
+    r.set(mat::SCREE, "scree", M::solid([0.330, 0.310, 0.290], 0.28, 0.25));
+    r.set(mat::BARK, "bark", M::solid([0.130, 0.090, 0.060], 0.35, 0.10));
+    r.set(mat::LEAF, "spruce", M::foliage([0.034, 0.082, 0.034], 0.40, 0.25));
+    r.set(mat::LEAF_DARK, "spruce-inner", M::foliage([0.020, 0.050, 0.024], 0.40, 0.25));
+    r.set(mat::LEAF_TIP, "spruce-tip", M::foliage([0.066, 0.140, 0.044], 0.35, 0.25));
+    r.set(mat::LARCH, "larch", M::foliage([0.095, 0.160, 0.038], 0.35, 0.25));
+    r.set(mat::LARCH_TIP, "larch-tip", M::foliage([0.170, 0.240, 0.050], 0.30, 0.25));
+    r.set(mat::LITTER, "needle-litter", M::solid([0.185, 0.120, 0.062], 0.30, 0.25));
+    r.set(mat::MOSS, "moss", M::foliage([0.085, 0.150, 0.036], 0.30, 0.20));
+    r.set(mat::FLOWER_YELLOW, "flower-yellow", M::foliage([0.780, 0.560, 0.050], 0.10, 0.0));
+    r.set(mat::FLOWER_WHITE, "flower-white", M::foliage([0.850, 0.850, 0.800], 0.08, 0.0));
+    r.set(mat::FLOWER_VIOLET, "flower-violet", M::foliage([0.340, 0.150, 0.560], 0.12, 0.0));
+    r.set(mat::GRASS_DRY, "grass-dry", M::foliage([0.290, 0.260, 0.105], 0.25, 0.20));
+    r.set(mat::PINE, "arolla", M::foliage([0.028, 0.076, 0.048], 0.40, 0.25));
+    r.set(mat::PINE_TIP, "arolla-tip", M::foliage([0.055, 0.125, 0.070], 0.35, 0.25));
+    r
 }
 
 /// Trees never exceed this height above ground (classify margin).
 const TREE_H_MAX: f64 = 24.0;
 /// Jittered placement grid pitch in meters.
-const TREE_GRID_M: f64 = 9.0;
+const TREE_GRID_M: f64 = 6.0;
 /// Trees are only resolved as geometry at cells this fine or finer;
 /// beyond that, forests tint the terrain surface instead.
 const TREE_GEOM_MAX_CELL_M: f64 = 2.0;
@@ -31,7 +74,9 @@ const TREE_GEOM_MAX_CELL_M: f64 = 2.0;
 /// (cells <= TREE_GEOM_MAX_CELL_M), so classify can test tree instances.
 const TREE_CLASSIFY_MAX_M: f64 = 8.0;
 /// Tallest far-field canopy column above ground (0.75 * tallest tree).
-const CANOPY_H_MAX: f64 = 16.6;
+const CANOPY_H_MAX: f64 = 18.1;
+/// Widest a tree reaches from its axis (crown radius * lobe gain).
+const TREE_PAD_M: f64 = 5.4;
 /// Conservative: forests only exist below this absolute altitude
 /// (max snow line 2830 - 650 treeline offset + jitter headroom).
 const FOREST_MAX_ALT_M: f64 = 2320.0;
@@ -51,19 +96,63 @@ fn hashf(h: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
+const SPRUCE: u8 = 0;
+const LARCH_K: u8 = 1;
+const AROLLA: u8 = 2;
+
+/// Per-species shape: (crown profile exponent, tier depth, lobe sectors).
+/// Profile < 1 blunts the top; tier depth is how far each branch tier
+/// narrows before the next one flares out again.
+fn species(kind: u8) -> (f64, f64, f64) {
+    match kind {
+        LARCH_K => (1.0, 0.62, 6.0),
+        AROLLA => (0.6, 0.40, 5.0),
+        _ => (0.9, 0.50, 7.0),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Tree {
     x: f64,
     z: f64,
+    /// Base of the trunk (slightly below the surface).
     ground: f64,
     h: f64,
+    /// Envelope radius where the crown starts.
     crown_r: f64,
+    /// Height above `ground` where the crown starts.
+    crown_base: f64,
+    /// Vertical pitch of the branch tiers.
+    tier_h: f64,
+    trunk_r: f64,
+    kind: u8,
+    seed: u64,
 }
 
 impl Tree {
+    const NONE: Tree = Tree {
+        x: 0.0,
+        z: 0.0,
+        ground: 0.0,
+        h: 0.0,
+        crown_r: 0.0,
+        crown_base: 0.0,
+        tier_h: 1.0,
+        trunk_r: 0.0,
+        kind: 0,
+        seed: 0,
+    };
+
+    /// Crown envelope radius at height `dy` above the base (dy >= crown_base).
+    #[inline]
+    fn envelope(&self, dy: f64) -> f64 {
+        let frac = ((dy - self.crown_base) / (self.h - self.crown_base)).clamp(0.0, 1.0);
+        self.crown_r * (1.0 - frac).powf(species(self.kind).0) + 0.10
+    }
+
     /// Conservative: could any cell center inside this box belong to the
     /// tree, at any sampling cell up to `max_cell_m`? Mirrors
-    /// `tree_cell_mat` (trunk cylinder below the crown base, cone above).
+    /// `tree_cell_mat` (tapered trunk, lobed tiers inside the envelope).
     #[allow(clippy::too_many_arguments)]
     fn may_touch(
         &self,
@@ -83,16 +172,17 @@ impl Tree {
         let dx = (x0 - self.x).max(self.x - x1).max(0.0);
         let dz = (z0 - self.z).max(self.z - z1).max(0.0);
         let d2 = dx * dx + dz * dz;
-        let crown_base = self.h * 0.22;
-        let mut r: f64 = 0.0;
-        if lo - self.ground < crown_base {
-            r = 0.22f64.max(0.55 * max_cell_m);
-        }
-        if hi - self.ground >= crown_base {
-            // the cone is widest at the lowest crown height in range
-            let dy = (lo - self.ground).max(crown_base);
-            let frac = (dy - crown_base) / (self.h - crown_base);
-            r = r.max(self.crown_r * (1.0 - frac) + 0.15);
+        // trunk runs the full height, widest (and LOD-widened) at the bottom
+        let mut r = self.trunk_r.max(if lo - self.ground < self.crown_base {
+            0.55 * max_cell_m
+        } else {
+            0.0
+        });
+        if hi - self.ground >= self.crown_base {
+            // envelope is widest at the lowest crown height in range;
+            // lobes reach 1.2x the envelope
+            let dy = (lo - self.ground).max(self.crown_base);
+            r = r.max(self.envelope(dy) * 1.2);
         }
         d2 <= r * r
     }
@@ -317,29 +407,47 @@ impl AlpineSource {
             * edge
     }
 
-    /// Canopy surface height above ground for far-field columns. Uses the
-    /// same hash stream as tree_in_grid_cell so the far representation is
-    /// the same forest, column-quantized.
+    /// How well trees grow here, 0..1: tall in dense valley stands, stunted
+    /// toward the treeline and in sparse edges.
+    fn vigor(&self, x: f64, z: f64, ground: f64, density: f64) -> f64 {
+        let treeline = self.snow_line(x, z) - 520.0;
+        let alt = ((treeline - ground) / 500.0).clamp(0.0, 1.0);
+        (0.42 + 0.58 * alt) * (0.70 + 0.30 * density.min(1.0))
+    }
+
+    /// Presence and height of the tree in one placement cell, from the
+    /// local ground and density. Geometry and the far-field canopy both go
+    /// through this, so they describe the same forest.
+    fn tree_roll(&self, gx: i64, gz: i64, x: f64, z: f64, ground: f64, density: f64) -> Option<(u64, f64)> {
+        let hsh = hash2i(gx, gz, self.seed ^ 0x7EE5);
+        if hashf(hsh.rotate_left(34)) > density * 1.35 {
+            return None;
+        }
+        let u = hashf(hsh.rotate_left(49));
+        let h = (7.0 + 17.0 * u.powf(0.8)) * self.vigor(x, z, ground, density);
+        Some((hsh, h.max(2.5)))
+    }
+
+    /// Canopy surface height above ground for far-field columns.
     fn canopy_top(&self, x: f64, z: f64, ground: f64, cell_m: f64) -> f64 {
         let density = self.forest_at(x, z, ground);
         if density <= 0.0 {
             return ground;
         }
         if cell_m >= TREE_GRID_M {
-            // placement grid unresolvable: statistical slab
-            if density > 0.40 {
-                return ground + 5.0 + 9.0 * density;
+            // placement grid unresolvable: statistical slab at the mean
+            // canopy height of a closed stand
+            if density > 0.32 {
+                return ground + 11.0 * self.vigor(x, z, ground, density);
             }
             return ground;
         }
         let gx = (x / TREE_GRID_M).floor() as i64;
         let gz = (z / TREE_GRID_M).floor() as i64;
-        let hsh = hash2i(gx, gz, self.seed ^ 0x7EE5);
-        if hashf(hsh.rotate_left(34)) > density * 1.45 {
-            return ground;
+        match self.tree_roll(gx, gz, x, z, ground, density) {
+            Some((_, h)) => ground + h * 0.75,
+            None => ground,
         }
-        let h = 9.0 + 13.0 * hashf(hsh.rotate_left(49));
-        ground + h * 0.75
     }
 
     /// Deterministic tree instance for one placement-grid cell, if any.
@@ -376,15 +484,13 @@ impl AlpineSource {
     }
 
     fn tree_uncached(&self, gx: i64, gz: i64) -> Option<Tree> {
-        let hsh = hash2i(gx, gz, self.seed ^ 0x7EE5);
-        let x = (gx as f64 + 0.15 + 0.7 * hashf(hsh)) * TREE_GRID_M;
-        let z = (gz as f64 + 0.15 + 0.7 * hashf(hsh.rotate_left(17))) * TREE_GRID_M;
+        let h0 = hash2i(gx, gz, self.seed ^ 0x7EE5);
+        let x = (gx as f64 + 0.08 + 0.84 * hashf(h0)) * TREE_GRID_M;
+        let z = (gz as f64 + 0.08 + 0.84 * hashf(h0.rotate_left(17))) * TREE_GRID_M;
         // coarse ground first: most cells are rejected by density alone
         let (g4, _) = self.height_m(x, z, 4.0);
         let density = self.forest_at(x, z, g4);
-        if hashf(hsh.rotate_left(34)) > density * 1.45 {
-            return None;
-        }
+        let (hsh, h) = self.tree_roll(gx, gz, x, z, g4, density)?;
         // reject steep ground
         let (hx, _) = self.height_m(x + 3.0, z, 4.0);
         let (hz, _) = self.height_m(x, z + 3.0, 4.0);
@@ -393,19 +499,41 @@ impl AlpineSource {
         }
         // root at the true (full-detail) surface so trunks meet the ground
         let (ground, _) = self.height_m(x, z, VOXEL_SIZE_M as f64);
-        let h = 9.0 + 13.0 * hashf(hsh.rotate_left(49));
+        // species mix shifts with altitude: spruce stands in the valleys,
+        // larch and arolla pine toward the treeline
+        let treeline = self.snow_line(x, z) - 520.0;
+        let high = (1.0 - (treeline - g4) / 450.0).clamp(0.0, 1.0);
+        let k = hashf(hsh.rotate_left(7));
+        let kind = if k < 0.10 + 0.32 * high {
+            LARCH_K
+        } else if k < 0.16 + 0.55 * high {
+            AROLLA
+        } else {
+            SPRUCE
+        };
+        let j = hashf(hsh.rotate_left(23));
+        let (crown_r, crown_base, tier_h) = match kind {
+            LARCH_K => (0.75 + 0.088 * h, (0.24 + 0.12 * j) * h, 1.05 + 0.040 * h),
+            AROLLA => (0.95 + 0.118 * h, (0.20 + 0.10 * j) * h, 1.25 + 0.040 * h),
+            _ => (0.85 + 0.104 * h, (0.13 + 0.11 * j) * h, 0.90 + 0.036 * h),
+        };
         Some(Tree {
             x,
             z,
             ground: ground - 0.4, // root slightly below surface
             h,
-            crown_r: 1.5 + h * 0.11,
+            crown_r,
+            crown_base,
+            tier_h,
+            trunk_r: 0.07 + 0.0115 * h,
+            kind,
+            seed: hsh,
         })
     }
 
     /// Visit every tree whose crown could reach into the xz rectangle (m).
     fn for_trees_near(&self, x0: f64, z0: f64, x1: f64, z1: f64, mut f: impl FnMut(&Tree)) {
-        let pad = 4.2; // max crown radius
+        let pad = TREE_PAD_M;
         let gx0 = ((x0 - pad) / TREE_GRID_M).floor() as i64;
         let gx1 = ((x1 + pad) / TREE_GRID_M).floor() as i64;
         let gz0 = ((z0 - pad) / TREE_GRID_M).floor() as i64;
@@ -419,13 +547,17 @@ impl AlpineSource {
         }
     }
 
-    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, snow: f64) -> u8 {
+    /// `shell`: thickness of the surface layer. It must cover every cell a
+    /// viewer can see from outside: on a slope sampled with coarse cells
+    /// the exposed risers reach `slope * cell` below the surface, and a
+    /// fixed thin shell would paint them with subsoil.
+    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, snow: f64, shell: f64) -> u8 {
         let depth = h - cell_top_m;
-        if depth > 12.0 {
+        if depth > 9.5 + shell {
             return mat::STONE;
         }
         let treeline = snow - 650.0;
-        if depth > 2.5 {
+        if depth > shell {
             return if slope > 1.1 { mat::STONE } else { mat::DIRT };
         }
         // surface shell
@@ -528,13 +660,7 @@ impl VoxelSource for AlpineSource {
         let forest_alt = h_min < FOREST_MAX_ALT_M;
 
         // trees that can actually reach this block (geometry mode only)
-        let mut trees = [Tree {
-            x: 0.0,
-            z: 0.0,
-            ground: 0.0,
-            h: 0.0,
-            crown_r: 0.0,
-        }; 16];
+        let mut trees = [Tree::NONE; 16];
         let mut n_trees = 0usize;
         if !far_forest && forest_alt && y_hi > h_min && y_lo < h_max + TREE_H_MAX {
             let bx0 = origin_vox[0] as f64 * v + self.off_m.0;
@@ -564,8 +690,8 @@ impl VoxelSource for AlpineSource {
         if trees.is_empty() && y_lo >= h_max + veg_top {
             return 0;
         }
-        // entirely deep underground
-        if y_hi < h_min - 12.0 {
+        // entirely below even the thickest possible surface shell
+        if y_hi < h_min - (12.0 + cell_m + 1.5 * (h_max - h_min)) {
             mats.fill(mat::STONE);
             return u64::MAX;
         }
@@ -621,8 +747,11 @@ impl VoxelSource for AlpineSource {
                 let slope = slope_at(col);
                 let forestable = hc < FOREST_MAX_ALT_M && slope < 1.0;
                 let above = y_hi > hc; // block reaches above this column's surface
+                // surface shell thickness grows with cell size and slope so
+                // coarse-LOD risers show the surface material, not subsoil
+                let shell = 2.5 + cell_m * (1.0 + 1.5 * slope);
                 // surface materials depend on the snow line; deep cells don't
-                let snow = if y_hi > hc - 12.0 && y_lo < hc {
+                let snow = if y_hi > hc - (9.5 + shell) && y_lo < hc + 0.25 {
                     self.snow_line(x, z)
                 } else {
                     0.0
@@ -661,20 +790,24 @@ impl VoxelSource for AlpineSource {
                         terrain_cells += 1;
                         let y_top =
                             (origin_vox[1] as f64 + (cy as f64 + 1.0) * cell_vox as f64) * v;
-                        let mut m = self.material_for(hc, y_top.min(hc), slope, snow);
+                        let mut m = self.material_for(hc, y_top.min(hc), slope, snow, shell);
                         if !far_forest && forestable && (m == mat::GRASS || m == mat::MEADOW) {
                             if density.is_nan() {
                                 density = self.forest_at(x, z, hc);
                             }
                             // dithered edge: litter thins out into meadow
                             // instead of ending on a noise contour
-                            let dither = hashf(hash2i(
+                            let dh = hash2i(
                                 (x * 4.0).floor() as i64,
                                 (z * 4.0).floor() as i64,
                                 self.seed ^ 0xD127,
-                            ));
-                            if density > 0.36 + 0.22 * dither {
-                                m = mat::DIRT;
+                            );
+                            if density > 0.34 + 0.24 * hashf(dh) {
+                                m = if hashf(dh.rotate_left(29)) < 0.16 {
+                                    mat::MOSS
+                                } else {
+                                    mat::LITTER
+                                };
                             }
                         }
                         mats[bit] = m;
@@ -686,10 +819,29 @@ impl VoxelSource for AlpineSource {
                     } else if blade_h > 0.0 && y_mid < hc + blade_h {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
-                        mats[bit] = mat::GRASS;
+                        // mostly green blades, some straw, and in open
+                        // ground the odd flower head on the top voxel
+                        let bh = hash2i(
+                            (x / v).floor() as i64,
+                            (z / v).floor() as i64,
+                            self.seed ^ 0xB1AD,
+                        );
+                        let r = hashf(bh);
+                        let top = y_mid + v >= hc + blade_h;
+                        mats[bit] = if top && r < 0.045 && hc < snow - 150.0 {
+                            match bh >> 61 {
+                                0..=3 => mat::FLOWER_YELLOW,
+                                4 | 5 => mat::FLOWER_WHITE,
+                                _ => mat::FLOWER_VIOLET,
+                            }
+                        } else if r > 0.90 {
+                            mat::GRASS_DRY
+                        } else {
+                            mat::GRASS
+                        };
                     } else {
                         for t in trees {
-                            if let Some(m) = tree_cell_mat(t, x, y_mid, z, cell_m, self.seed) {
+                            if let Some(m) = tree_cell_mat(t, x, y_mid, z, cell_m) {
                                 mask |= 1u64 << bit;
                                 tree_cells += 1;
                                 mats[bit] = m;
@@ -718,7 +870,13 @@ impl VoxelSource for AlpineSource {
 }
 
 /// Material of a cell inside a conifer, or None.
-fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64, seed: u64) -> Option<u8> {
+///
+/// The crown is a stack of branch tiers inside a tapering envelope: each
+/// tier flares to the envelope at its lower lip and narrows toward the next
+/// one, with a few angular lobes per tier so no two read alike. Cells too
+/// coarse to resolve a tier get the mean cone instead, which keeps the
+/// volume (and therefore the far-field silhouette) the same.
+fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64) -> Option<u8> {
     let dy = y_mid - t.ground;
     if dy < 0.0 || dy > t.h {
         return None;
@@ -726,28 +884,66 @@ fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64, seed: u64) -
     let dx = x - t.x;
     let dz = z - t.z;
     let d2 = dx * dx + dz * dz;
-    let crown_base = t.h * 0.22;
-    if dy < crown_base {
-        // trunk, widened so coarse cells don't lose it
-        let tr = 0.22f64.max(0.55 * cell_m);
-        return (d2 < tr * tr).then_some(mat::BARK);
+    // tapered trunk; widened below the crown so coarse cells don't lose it
+    let mut tr = t.trunk_r * (1.0 - 0.75 * dy / t.h);
+    if dy < t.crown_base {
+        tr = tr.max(0.55 * cell_m);
     }
-    let frac = (dy - crown_base) / (t.h - crown_base);
-    let r = t.crown_r * (1.0 - frac) + 0.15;
-    if d2 < r * r {
-        // irregular crown edge at fine cells
-        if cell_m < 0.4 {
-            let ix = (x / cell_m).round() as i64;
-            let iy = (y_mid / cell_m).round() as i64;
-            let iz = (z / cell_m).round() as i64;
-            let hv = hash2i(ix ^ (iy << 21), iz ^ (iy << 13), seed ^ 0x1EAF);
-            let edge = d2 / (r * r); // 0 center .. 1 edge
-            let tt = ((edge - 0.45) / 0.55).clamp(0.0, 1.0);
-            if hashf(hv) < tt * tt * 0.75 {
-                return None;
-            }
-        }
-        return Some(mat::LEAF);
+    if d2 < tr * tr {
+        return Some(mat::BARK);
     }
-    None
+    if dy < t.crown_base {
+        return None;
+    }
+    let (_, tier_depth, sectors) = species(t.kind);
+    let env = t.envelope(dy);
+    let fine = cell_m * 3.0 <= t.tier_h;
+    let r = if fine {
+        let u = (dy - t.crown_base) / t.tier_h;
+        let k = u.floor();
+        let f = u - k; // 0 at the tier's lower lip, 1 just under the next
+        // angular lobes, re-rolled and rotated per tier
+        let th = hash2i(k as i64, 0x51, t.seed);
+        let a = (dz.atan2(dx) / std::f64::consts::TAU + 0.5 + hashf(th)) * sectors;
+        let s0 = a.floor();
+        let fa = a - s0;
+        let n = |i: f64| hashf(hash2i(k as i64, (i.rem_euclid(sectors)) as i64, t.seed ^ 0x10BE));
+        let (n0, n1) = (n(s0), n(s0 + 1.0));
+        let w = fa * fa * (3.0 - 2.0 * fa);
+        let lobe = 0.80 + 0.40 * (n0 + (n1 - n0) * w);
+        env * (1.0 - tier_depth * f) * lobe
+    } else {
+        env * (1.0 - tier_depth * 0.5)
+    };
+    if d2 >= r * r {
+        return None;
+    }
+    let edge = d2.sqrt() / r; // 0 on the axis .. 1 at the surface
+    let vh = hash2i(
+        ((x / cell_m).floor() as i64) ^ (((y_mid / cell_m).floor() as i64) << 21),
+        ((z / cell_m).floor() as i64) ^ (((y_mid / cell_m).floor() as i64) << 13),
+        t.seed ^ 0x1EAF,
+    );
+    let rv = hashf(vh);
+    // ragged surface at true voxel scale (kept shallow: a deep porous
+    // shell costs every ray that grazes the crown)
+    if cell_m < 0.1 && edge > 0.90 && rv < 0.30 {
+        return None;
+    }
+    let (mid, inner, tip) = match t.kind {
+        LARCH_K => (mat::LARCH, mat::LEAF, mat::LARCH_TIP),
+        AROLLA => (mat::PINE, mat::LEAF_DARK, mat::PINE_TIP),
+        _ => (mat::LEAF, mat::LEAF_DARK, mat::LEAF_TIP),
+    };
+    // fresh growth outside, shaded needles deep inside; coarse cells take
+    // the middle tone so far trees average to the same colour
+    Some(if !fine {
+        mid
+    } else if edge > 0.80 && rv > 0.45 {
+        tip
+    } else if edge < 0.55 {
+        inner
+    } else {
+        mid
+    })
 }

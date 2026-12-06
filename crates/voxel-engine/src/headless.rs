@@ -41,6 +41,14 @@ impl HeadlessRenderer {
         self.inner.bind_world(gpu, nodes, bricks, normals);
     }
 
+    pub fn set_materials(
+        &mut self,
+        gpu: &mut Gpu,
+        reg: &crate::material::MaterialRegistry,
+    ) -> Result<()> {
+        self.inner.set_materials(gpu, reg)
+    }
+
     pub fn beam_grid(&self) -> (u32, u32) {
         self.inner.beam_grid
     }

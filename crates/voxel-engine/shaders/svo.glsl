@@ -39,20 +39,17 @@ const uint META_HOMOG = 1u << 30;
 const int MAX_LEVELS = 12;
 const vec3 SUN_DIR = normalize(vec3(0.45, 0.65, 0.3));
 
-const vec3 PALETTE[12] = vec3[12](
-    vec3(0.0),
-    vec3(0.10, 0.22, 0.06), // 1 grass
-    vec3(0.18, 0.12, 0.08), // 2 dirt
-    vec3(0.22, 0.22, 0.23), // 3 stone
-    vec3(0.82, 0.85, 0.90), // 4 snow
-    vec3(0.45, 0.40, 0.28), // 5 sand
-    vec3(0.06, 0.16, 0.32), // 6 water
-    vec3(0.24, 0.22, 0.20), // 7 rock
-    vec3(0.16, 0.28, 0.10), // 8 meadow
-    vec3(0.28, 0.26, 0.24), // 9 scree
-    vec3(0.11, 0.08, 0.05), // 10 bark
-    vec3(0.042, 0.080, 0.042) // 11 conifer leaf
-);
+// Material table, registered by content (see material.rs).
+struct MaterialDef {
+    vec3 albedo;
+    float variation;
+    float macroVar;
+    float roughness;
+    float emission;
+    uint flags;
+};
+layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[]; };
+const uint MAT_FOLIAGE = 1u;
 
 bool maskHas(uvec2 m, uint b) {
     return ((b < 32u ? m.x >> b : m.y >> (b - 32u)) & 1u) == 1u;
@@ -64,11 +61,13 @@ uint popBelow(uvec2 m, uint b) {
     return lo + hi;
 }
 
+// Average albedo, stored sqrt-encoded.
 vec3 metaColor(uint meta) {
-    return vec3(
+    vec3 c = vec3(
         float(meta & 0xFFu),
         float((meta >> 8) & 0xFFu),
         float((meta >> 16) & 0xFFu)) / 255.0;
+    return c * c;
 }
 
 vec3 sky(vec3 d) {
@@ -93,7 +92,9 @@ struct Hit {
     float trans;    // remaining transmittance (COMPOSITE)
     uint normalIdx; // node whose smooth normal applies to the hit element
     float cellSize; // hit element size (voxels)
-    uint matId;     // material of the hit element (0 when unknown)
+    uint matId;     // material of the hit element (0 = an averaged LOD cell)
+    bool foliage;   // hit element is (mostly) foliage
+    vec3 cellPos;   // hit element origin (voxels, tree space)
 };
 
 // Shaded, fogged color of one contribution. `n` may be a face normal, a
@@ -132,6 +133,8 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     h.normalIdx = 0u;
     h.cellSize = 1.0;
     h.matId = 0u;
+    h.foliage = false;
+    h.cellPos = vec3(0.0);
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 inv = 1.0 / rdz;
@@ -208,17 +211,21 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             float volFrac = 1.0;
             uint normalIdx = nodeIdx;
             uint matId = 0u;
+            bool foliage;
             if (isHomog) {
-                matId = (node.meta >> 24) & 0x3Fu;
-                albedo = PALETTE[matId];
+                matId = node.base;
+                albedo = materials[matId].albedo;
+                foliage = (materials[matId].flags & MAT_FOLIAGE) != 0u;
             } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
                 matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
-                albedo = PALETTE[matId];
+                albedo = materials[matId].albedo;
+                foliage = (materials[matId].flags & MAT_FOLIAGE) != 0u;
             } else {
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 Node ch = nodes[childIdx];
                 albedo = metaColor(ch.meta);
+                foliage = ((ch.meta >> 24) & 1u) != 0u;
                 volFrac = float(bitCount(ch.mask.x) + bitCount(ch.mask.y)) * (1.0 / 64.0);
                 normalIdx = childIdx;
             }
@@ -231,6 +238,8 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.normalIdx = normalIdx;
                 h.cellSize = c;
                 h.matId = matId;
+                h.foliage = foliage;
+                h.cellPos = origin + vec3(cell) * c;
             }
 #if COMPOSITE
             // opacity = screen coverage x optical depth through the cell:
@@ -379,6 +388,21 @@ uint pcgHash(uint v) {
     v = v * 747796405u + 2891336453u;
     v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
     return (v >> 22u) ^ v;
+}
+
+// 2D value noise in [0,1], smooth-interpolated lattice hashes.
+float valueNoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    ivec2 ii = ivec2(i);
+    uint a = pcgHash(uint(ii.x) * 374761393u + uint(ii.y) * 668265263u);
+    uint b = pcgHash(uint(ii.x + 1) * 374761393u + uint(ii.y) * 668265263u);
+    uint c = pcgHash(uint(ii.x) * 374761393u + uint(ii.y + 1) * 668265263u);
+    uint d = pcgHash(uint(ii.x + 1) * 374761393u + uint(ii.y + 1) * 668265263u);
+    const float k = 1.0 / 4294967295.0;
+    return mix(mix(float(a) * k, float(b) * k, f.x),
+               mix(float(c) * k, float(d) * k, f.x), f.y);
 }
 
 // cosine-ish hemisphere sample around n, decorrelated per pixel and frame

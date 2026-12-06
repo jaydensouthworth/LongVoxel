@@ -97,6 +97,7 @@ fn main() -> Result<()> {
     let args = parse_args();
 
     let source = AlpineSource::new(args.seed as u64);
+    let registry = voxel_engine::alpine::materials();
     let size_vox = 4i64.pow(args.depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
 
@@ -146,7 +147,7 @@ fn main() -> Result<()> {
     });
 
     let cache_key = format!(
-        "alpine9n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+        "alpine10n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
         args.seed, args.depth, pix_angle * args.gen_bias, pos.x, pos.y, pos.z
     );
     let cache_file = voxel_engine::cache::cache_path(&cache_key);
@@ -171,6 +172,7 @@ fn main() -> Result<()> {
                     ],
                     gen_angle: (pix_angle * args.gen_bias) as f64,
                 },
+                &registry,
             );
             if let Err(e) = voxel_engine::cache::save(&w, &cache_file) {
                 log::warn!("world cache save failed: {e}");
@@ -191,7 +193,7 @@ fn main() -> Result<()> {
         None
     } else {
         let far_key = format!(
-            "alpine9far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+            "alpine10far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
             args.seed, pix_angle * args.gen_bias, pos.x, pos.y, pos.z, far_offset
         );
         let far_file = voxel_engine::cache::cache_path(&far_key);
@@ -219,6 +221,7 @@ fn main() -> Result<()> {
                         ],
                         gen_angle: (pix_angle * args.gen_bias) as f64,
                     },
+                &registry,
                 );
                 if let Err(e) = voxel_engine::cache::save(&w, &far_file) {
                     log::warn!("far world cache save failed: {e}");
@@ -282,6 +285,7 @@ fn main() -> Result<()> {
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
                 root_size_vox: world.root_size_vox as u32,
+                materials: registry,
                 misc3,
                 spawn: pos,
                 yaw: args.yaw_deg.to_radians(),
@@ -298,6 +302,7 @@ fn main() -> Result<()> {
         voxel_engine::shaders::BEAM,
     )?;
     renderer.bind_world(&gpu, &node_buf, &mat_buf, &normal_buf);
+    renderer.set_materials(&mut gpu, &registry)?;
 
     let cam = Camera {
         pos,

@@ -2,6 +2,7 @@ pub mod alpine;
 pub mod cache;
 pub mod gpu;
 pub mod headless;
+pub mod material;
 pub mod noise;
 pub mod renderer;
 pub mod source;

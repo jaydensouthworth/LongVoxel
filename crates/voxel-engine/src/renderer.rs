@@ -3,9 +3,11 @@
 //! Headless readback and the windowed viewer both wrap this.
 //!
 //! Bindings: 0 color (rw), 1 nodes, 2 mats, 3 beam t, 4 node normals,
-//! 5 t-out, 6 color history, 7 t history, 8 previous-camera data.
+//! 5 t-out, 6 color history, 7 t history, 8 previous-camera data,
+//! 9 material table.
 
 use crate::gpu::{Buffer, Gpu, Image};
+use crate::material::MaterialRegistry;
 use crate::types::TracePush;
 use anyhow::Result;
 use ash::vk;
@@ -20,6 +22,7 @@ pub struct TraceRenderer {
     color_prev: Image,
     beam_buf: Buffer,
     prevcam_buf: Buffer, // 2 x 64 B, one slot per parity
+    materials_buf: Option<Buffer>,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     dsets: [vk::DescriptorSet; 2], // indexed by frame parity
@@ -95,7 +98,7 @@ impl TraceRenderer {
             )?;
 
             let img_bindings = [0u32, 5, 6, 7];
-            let buf_bindings = [1u32, 2, 3, 4, 8];
+            let buf_bindings = [1u32, 2, 3, 4, 8, 9];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -126,7 +129,7 @@ impl TraceRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 10,
+                    descriptor_count: 24,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -265,6 +268,7 @@ impl TraceRenderer {
                 color_prev,
                 beam_buf,
                 prevcam_buf,
+                materials_buf: None,
                 dset_layout,
                 dpool,
                 dsets,
@@ -305,6 +309,38 @@ impl TraceRenderer {
                 gpu.device.update_descriptor_sets(&writes, &[]);
             }
         }
+    }
+
+    /// Upload the material table (binding 9). Call before the first frame
+    /// and again whenever content re-registers materials.
+    pub fn set_materials(&mut self, gpu: &mut Gpu, reg: &MaterialRegistry) -> Result<()> {
+        let bytes = reg.gpu_bytes();
+        let buf = gpu.create_buffer(
+            "materials-table",
+            bytes.len() as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        gpu.upload_to_buffer(&buf, 0, bytes)?;
+        unsafe {
+            for set in self.dsets {
+                let info = [vk::DescriptorBufferInfo::default()
+                    .buffer(buf.raw)
+                    .range(vk::WHOLE_SIZE)];
+                gpu.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(9)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+            }
+        }
+        if let Some(old) = self.materials_buf.replace(buf) {
+            gpu.destroy_buffer(old);
+        }
+        Ok(())
     }
 
     /// Store the previous frame's camera for this frame's resolve pass.
@@ -587,5 +623,8 @@ impl TraceRenderer {
         gpu.destroy_image(self.color_prev);
         gpu.destroy_buffer(self.beam_buf);
         gpu.destroy_buffer(self.prevcam_buf);
+        if let Some(b) = self.materials_buf {
+            gpu.destroy_buffer(b);
+        }
     }
 }
