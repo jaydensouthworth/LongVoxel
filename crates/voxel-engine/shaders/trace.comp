@@ -46,7 +46,42 @@ void main() {
 
     float lodBias = pc.misc.z <= 0.0 ? 1.0 : pc.misc.z;
     vec3 skyCol = sky(dir);
-    Hit hit = traceSVO(ro, dir, pixAngle * lodBias, tStart, skyCol * 0.9 + vec3(0.03));
+    vec3 ambSky = skyCol * 0.9 + vec3(0.03);
+    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * lodBias, tStart, ambSky);
+
+    // far tree: rays that miss the near world continue into the coarse
+    // 1048 km tree from the near-box exit point
+    float scale = 1.0;       // hit-space units -> near-voxel units
+    vec3 roHit = ro;         // origin in hit space
+    uint shadowRoot = 0u;
+    float shadowS = pc.misc.y;
+    bool farOnly = pc.misc.w == 3.0;
+    if (farOnly) hit.valid = false;
+    if (!hit.valid && pc.misc3.w > 0.5) {
+        float farScale = pc.misc3.z;
+        uint farRoot = floatBitsToUint(pc.misc3.x);
+        const float farS = 65536.0; // 4^8 cells of 16 m = 1048 km
+        vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        // exit t of the near box along this ray (voxel units -> far units)
+        vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+        vec3 tB = max((vec3(0.0) - ro) / rdz, (vec3(pc.misc.y) - ro) / rdz);
+        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+        hit = traceSVO(farRoot, farS, roF, dir, pixAngle * lodBias,
+                       farOnly ? 0.0 : tExit / farScale, ambSky);
+        if (farOnly) {
+            vec3 dcol = hit.valid
+                ? mix(vec3(1.0, 0.2, 0.1), vec3(0.1, 0.4, 1.0),
+                      clamp(log2(hit.t + 1.0) / 16.0, 0.0, 1.0))
+                : vec3(0.0);
+            imageStore(outImage, ivec2(pix), vec4(dcol, 1.0));
+            imageStore(tOut, ivec2(pix), vec4(1e30));
+            return;
+        }
+        scale = farScale;
+        roHit = roF;
+        shadowRoot = farRoot;
+        shadowS = farS;
+    }
 
     if (pc.misc.w > 0.5) {
         float v = hit.iters == 0xFFFFFFFFu ? 1.0 : float(hit.iters) / 512.0;
@@ -67,13 +102,15 @@ void main() {
         vec3 n = faceness > 0.999
             ? hit.normal
             : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
-        float altM = (ro.y + dir.y * hit.t) * VOXEL_M;
+        float voxM = VOXEL_M * scale;
+        float altM = (roHit.y + dir.y * hit.t) * voxM;
         float vis = 0.0;
         if (dot(n, SUN_DIR) > 0.0) {
-            vec3 sp_ = ro + dir * hit.t
+            vec3 sp_ = roHit + dir * hit.t
                 + hit.normal * max(hit.cellSize, 1.0) * 1.2
                 + SUN_DIR * hit.cellSize * 0.5;
-            vis = traceShadow(sp_, SUN_DIR, pixAngle * lodBias * 8.0);
+            vis = traceShadow(shadowRoot, shadowS, sp_, SUN_DIR,
+                              pixAngle * lodBias * 8.0);
         }
         // foliage passes some direct light: crowns read as lit texture,
         // not binary swiss cheese
@@ -82,8 +119,7 @@ void main() {
         } else if (hit.matId == 1u || hit.matId == 8u) {
             vis = mix(1.0, vis, 0.88); // grass blades soften slightly
         }
-        col = shadeCell(hit.color, n, faceness, hit.t, altM,
-                        skyCol * 0.9 + vec3(0.03), vis);
+        col = shadeCell(hit.color, n, faceness, hit.t * voxM, altM, ambSky, vis);
     } else {
         col = skyCol;
     }
@@ -95,5 +131,5 @@ void main() {
                 0.0, 1.0);
     col = pow(col, vec3(1.0 / 2.2));
     imageStore(outImage, ivec2(pix), vec4(col, 1.0));
-    imageStore(tOut, ivec2(pix), vec4(hit.valid ? hit.t : 1e30));
+    imageStore(tOut, ivec2(pix), vec4(hit.valid ? hit.t * scale : 1e30));
 }

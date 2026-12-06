@@ -29,7 +29,8 @@ layout(push_constant) uniform Push {
     vec4 forward;
     vec4 params;  // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;    // x = time, y = root size (voxels), z = lod bias, w = debug mode
-    vec4 misc2;   // x = beam grid width, y = beam enabled, z/w reserved
+    vec4 misc2;   // x = beam grid width, y = beam enabled, z = parity, w = cb
+    vec4 misc3;   // x = far root idx (bits), y = far offset, z = scale, w = on
 } pc;
 
 const float VOXEL_M = 0.0625;
@@ -97,8 +98,8 @@ struct Hit {
 
 // Shaded, fogged color of one contribution. `n` may be a face normal, a
 // smooth node normal, or a blend of the two.
-vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float t, float altM, vec3 skyCol,
-               float shadow) {
+vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float tM, float altM,
+               vec3 skyCol, float shadow) {
     float ndl = max(dot(n, SUN_DIR), 0.0) * shadow;
     // face tint only makes sense for crisp near-field faces
     float faceTint = mix(
@@ -111,14 +112,15 @@ vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float t, float altM, vec3 sk
     vec3 col = albedo * (ambient + vec3(1.0, 0.95, 0.82) * ndl * 1.45) * faceTint;
     // aerial perspective, thicker at valley altitudes
     float dens = 0.00006 * exp(-max(altM - 600.0, 0.0) / 1800.0);
-    float fog = 1.0 - exp(-t * VOXEL_M * dens);
+    float fog = 1.0 - exp(-tM * dens);
     return mix(col, skyCol, fog);
 }
 
 // Trace one ray through the 64-tree starting no earlier than tStart.
 // lodK: angular pixel footprint. Elements larger than the footprint are
 // descended or hit; subpixel elements are alpha-composited (analytic AA).
-Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
+Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
+             vec3 skyCol) {
     Hit h;
     h.valid = false;
     h.iters = 0u;
@@ -129,7 +131,6 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
     h.cellSize = 1.0;
     h.matId = 0u;
 
-    float S = pc.misc.y;
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 inv = 1.0 / rdz;
     ivec3 istep = ivec3(sign(rdz));
@@ -158,7 +159,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
     uint stkNode[MAX_LEVELS];
     int sp = 0;
 
-    uint nodeIdx = 0u;
+    uint nodeIdx = rootIdx;
     vec3 origin = vec3(0.0);
     float c = S * 0.25;
     vec3 tDelta = abs(vec3(c) * inv);
@@ -252,7 +253,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
                 n = normalize(mix(nodeNormal(normalIdx), fn_, faceness));
             }
             float altM = (ro.y + rd.y * t) * VOXEL_M;
-            vec3 lit = shadeCell(albedo, n, faceness, t, altM, skyCol, 1.0);
+            vec3 lit = shadeCell(albedo, n, faceness, t * VOXEL_M, altM, skyCol, 1.0);
             h.accum += h.trans * a * lit;
             h.trans *= 1.0 - a;
             if (h.trans < 0.08) {
@@ -296,8 +297,7 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
 // traceSVO, binary semantics, no material/normal work. Returns 0 when
 // something super-footprint blocks the ray, 1 otherwise. Fails open on
 // iteration cap: a wrongly lit pixel beats a flickering black one.
-float traceShadow(vec3 ro, vec3 rd, float lodK) {
-    float S = pc.misc.y;
+float traceShadow(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK) {
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 inv = 1.0 / rdz;
     ivec3 istep = ivec3(sign(rdz));
@@ -314,7 +314,7 @@ float traceShadow(vec3 ro, vec3 rd, float lodK) {
 
     uint stkNode[MAX_LEVELS];
     int sp = 0;
-    uint nodeIdx = 0u;
+    uint nodeIdx = rootIdx;
     vec3 origin = vec3(0.0);
     float c = S * 0.25;
     vec3 tDelta = abs(vec3(c) * inv);

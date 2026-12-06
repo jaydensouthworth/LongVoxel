@@ -57,6 +57,13 @@ struct Tree {
 
 pub struct AlpineSource {
     seed: u64,
+    voxel_m: f64,
+    /// Added to voxel-lattice positions to map them into world-sample
+    /// coordinates (far tree is offset so both trees sample one world).
+    off_m: (f64, f64),
+    /// World-coordinate xz rectangle whose content this source skips
+    /// (the near tree owns it): x0, z0, x1, z1.
+    carve: Option<[f64; 4]>,
     base_octs: Vec<Octave>,     // continental swell
     mountain_octs: Vec<Octave>, // ridged ranges
     detail_octs: Vec<Octave>,   // fine surface detail
@@ -66,14 +73,32 @@ pub struct AlpineSource {
 
 impl AlpineSource {
     pub fn new(seed: u64) -> Self {
+        Self::with_voxel_size(seed, VOXEL_SIZE_M as f64)
+    }
+
+    /// Same terrain sampled on a coarser voxel lattice (far-field tree).
+    pub fn with_voxel_size(seed: u64, voxel_m: f64) -> Self {
         Self {
             seed,
-            base_octs: make_octaves(45_000.0, 420.0, 4, 2.1, 0.55),
-            mountain_octs: make_octaves(7_000.0, 1150.0, 9, 2.05, 0.52),
+            voxel_m,
+            off_m: (0.0, 0.0),
+            carve: None,
+            base_octs: make_octaves(45_000.0, 520.0, 4, 2.1, 0.55),
+            mountain_octs: make_octaves(12_000.0, 2250.0, 11, 2.05, 0.50),
             detail_octs: make_octaves(60.0, 5.0, 5, 2.2, 0.5),
             warp_octs: make_octaves(4_000.0, 450.0, 3, 2.0, 0.5),
             mask_wavelength: 30_000.0,
         }
+    }
+
+    pub fn with_origin_offset(mut self, dx_m: f64, dz_m: f64) -> Self {
+        self.off_m = (dx_m, dz_m);
+        self
+    }
+
+    pub fn with_carve(mut self, aabb: [f64; 4]) -> Self {
+        self.carve = Some(aabb);
+        self
     }
 
     /// Terrain height in meters. `step_m` is the sampling resolution hint —
@@ -126,6 +151,11 @@ impl AlpineSource {
         let (ridge, skr) = ridged(xw, zw, s ^ 0xE5, &self.mountain_octs, step_m);
         let (detail, skd) = fbm(x, z, s ^ 0xF6, &self.detail_octs, step_m);
 
+        // sharpen crests: ridged noise amplified toward its peaks makes
+        // Swiss-style steep upper walls while valleys stay broad
+        let amp_total = 2250.0 * 1.96; // geometric sum of ridged octaves
+        let rn = (ridge / amp_total).clamp(0.0, 1.0);
+        let ridge = ridge * (0.60 + 0.65 * rn);
         // valley floors compress toward lake level, peaks keep full relief
         let mut h = 620.0 + base + ridge * mask + detail;
         if h < 450.0 {
@@ -137,7 +167,7 @@ impl AlpineSource {
 
     /// Conservative (min,max) height over a square region of size `size_m`.
     fn height_bounds(&self, x0: f64, z0: f64, size_m: f64) -> (f64, f64) {
-        let step = (size_m / 2.0).max(VOXEL_SIZE_M as f64);
+        let step = (size_m / 2.0).max(self.voxel_m);
         let mut mn = f64::MAX;
         let mut mx = f64::MIN;
         let mut skipped_max: f64 = 0.0;
@@ -177,6 +207,31 @@ impl AlpineSource {
         // thin out toward the treeline
         let alt_fade = ((treeline - ground) / 220.0).clamp(0.0, 1.0);
         (patch * 1.15 + big * 0.55 - 0.48).clamp(0.0, 1.0) * alt_fade
+    }
+
+    /// Canopy surface height above ground for far-field columns. Uses the
+    /// same hash stream as tree_in_grid_cell so the far representation is
+    /// the same forest, column-quantized.
+    fn canopy_top(&self, x: f64, z: f64, ground: f64, cell_m: f64) -> f64 {
+        let density = self.forest_at(x, z, ground);
+        if density <= 0.0 {
+            return ground;
+        }
+        if cell_m >= TREE_GRID_M {
+            // placement grid unresolvable: statistical slab
+            if density > 0.40 {
+                return ground + 5.0 + 9.0 * density;
+            }
+            return ground;
+        }
+        let gx = (x / TREE_GRID_M).floor() as i64;
+        let gz = (z / TREE_GRID_M).floor() as i64;
+        let hsh = hash2i(gx, gz, self.seed ^ 0x7EE5);
+        if hashf(hsh.rotate_left(34)) > density * 1.45 {
+            return ground;
+        }
+        let h = 9.0 + 13.0 * hashf(hsh.rotate_left(49));
+        ground + h * 0.75
     }
 
     /// Deterministic tree instance for one placement-grid cell, if any.
@@ -256,11 +311,19 @@ impl AlpineSource {
 
 impl VoxelSource for AlpineSource {
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass {
-        let v = VOXEL_SIZE_M as f64;
-        let x0 = origin_vox[0] as f64 * v;
-        let z0 = origin_vox[2] as f64 * v;
+        let v = self.voxel_m;
+        let x0 = origin_vox[0] as f64 * v + self.off_m.0;
+        let z0 = origin_vox[2] as f64 * v + self.off_m.1;
         let y0 = origin_vox[1] as f64 * v;
         let size_m = size_vox as f64 * v;
+        let mut carve_overlap = false;
+        if let Some(c) = self.carve {
+            let (x1, z1) = (x0 + size_m, z0 + size_m);
+            if x0 >= c[0] && z0 >= c[1] && x1 <= c[2] && z1 <= c[3] {
+                return RegionClass::Empty; // fully owned by the near tree
+            }
+            carve_overlap = x0 < c[2] && x1 > c[0] && z0 < c[3] && z1 > c[1];
+        }
         let (mn, mx) = self.height_bounds(x0, z0, size_m);
         // canopy + grass-blade headroom above the terrain shell
         let over = if mn < FOREST_MAX_ALT_M {
@@ -271,7 +334,7 @@ impl VoxelSource for AlpineSource {
         if y0 >= mx + over {
             return RegionClass::Empty;
         }
-        if y0 + size_m <= mn {
+        if y0 + size_m <= mn && !carve_overlap {
             let depth = mn - (y0 + size_m);
             return RegionClass::Solid(if depth < 12.0 { mat::DIRT } else { mat::STONE });
         }
@@ -285,14 +348,16 @@ impl VoxelSource for AlpineSource {
         mats: &mut [u8; 64],
         normal: &mut [f32; 3],
     ) -> u64 {
-        let v = VOXEL_SIZE_M as f64;
+        let v = self.voxel_m;
         let cell_m = cell_vox as f64 * v;
         // column heights at the 16 xz cell centers
         let mut h = [0f64; 16];
         for cz in 0..4 {
             for cx in 0..4 {
-                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v;
-                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v;
+                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v
+                    + self.off_m.0;
+                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v
+                    + self.off_m.1;
                 h[(cz * 4 + cx) as usize] = self.height_m(x, z, cell_m).0;
             }
         }
@@ -338,8 +403,8 @@ impl VoxelSource for AlpineSource {
             && y_hi > h_min
             && y_lo < h_max + TREE_H_MAX
         {
-            let x0 = origin_vox[0] as f64 * v;
-            let z0 = origin_vox[2] as f64 * v;
+            let x0 = origin_vox[0] as f64 * v + self.off_m.0;
+            let z0 = origin_vox[2] as f64 * v + self.off_m.1;
             let span = 4.0 * cell_m;
             self.trees_overlapping(x0, z0, x0 + span, z0 + span, &mut trees);
         }
@@ -353,16 +418,32 @@ impl VoxelSource for AlpineSource {
                 let col = cz * 4 + cx;
                 let hc = h[col];
                 let slope = slope_at(col);
-                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v;
-                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v;
+                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v
+                    + self.off_m.0;
+                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v
+                    + self.off_m.1;
+                if let Some(c) = self.carve {
+                    if x >= c[0] && z >= c[1] && x < c[2] && z < c[3] {
+                        continue; // column owned by the near tree
+                    }
+                }
                 // forest effects on the ground surface
-                let density = if hc < FOREST_MAX_ALT_M && slope < 1.0 {
+                let far_forest = cell_m > TREE_GEOM_MAX_CELL_M;
+                let forestable = hc < FOREST_MAX_ALT_M && slope < 1.0;
+                let density = if !far_forest && forestable {
                     self.forest_at(x, z, hc)
                 } else {
                     0.0
                 };
+                // far field: forests are a canopy heightfield (same hash
+                // stream as the geometric trees - no pop at the switch)
+                let hc_top = if far_forest && forestable {
+                    self.canopy_top(x, z, hc, cell_m)
+                } else {
+                    hc
+                };
                 // grass blades: tiny columns above the surface at voxel scale
-                let blade_h = if cell_vox == 1 {
+                let blade_h = if cell_vox == 1 && self.voxel_m < 0.1 {
                     let hv = hash2i(
                         (x / v).floor() as i64,
                         (z / v).floor() as i64,
@@ -387,15 +468,14 @@ impl VoxelSource for AlpineSource {
                             (origin_vox[1] as f64 + (cy as f64 + 1.0) * cell_vox as f64) * v;
                         let mut m = self.material_for(hc, y_top.min(hc), slope, x, z);
                         if density > 0.45 && (m == mat::GRASS || m == mat::MEADOW) {
-                            // canopy tint when trees are too far to resolve,
-                            // forest floor beneath resolved trees
-                            m = if cell_m > TREE_GEOM_MAX_CELL_M {
-                                mat::LEAF
-                            } else {
-                                mat::DIRT
-                            };
+                            m = mat::DIRT; // forest floor beneath resolved trees
                         }
                         mats[bit] = m;
+                    } else if y_mid < hc_top {
+                        // far-field canopy column
+                        mask |= 1u64 << bit;
+                        terrain_cells += 1;
+                        mats[bit] = mat::LEAF;
                     } else if blade_h > 0.0 && y_mid < hc + blade_h {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
@@ -419,8 +499,8 @@ impl VoxelSource for AlpineSource {
         // blocks dominated by canopy get a radial crown normal
         if tree_cells > terrain_cells {
             if let Some(t) = hit_tree {
-                let bx = (origin_vox[0] + 2 * cell_vox) as f64 * v;
-                let bz = (origin_vox[2] + 2 * cell_vox) as f64 * v;
+                let bx = (origin_vox[0] + 2 * cell_vox) as f64 * v + self.off_m.0;
+                let bz = (origin_vox[2] + 2 * cell_vox) as f64 * v + self.off_m.1;
                 let (mut nx, ny, mut nz) = (bx - t.x, 0.55 * t.crown_r, bz - t.z);
                 let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                 nx /= len;

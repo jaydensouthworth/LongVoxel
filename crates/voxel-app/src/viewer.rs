@@ -24,6 +24,7 @@ pub struct ViewerConfig {
     pub beam: bool,
     pub checkerboard: bool,
     pub root_size_vox: u32,
+    pub misc3: [f32; 4],
     pub spawn: Vec3, // meters
     pub yaw: f32,
     pub pitch: f32,
@@ -321,6 +322,7 @@ impl App {
                     self.cfg.debug,
                 ],
                 beam_grid,
+                self.cfg.misc3,
             )
         };
         let prev = self.prev_push.unwrap_or(push);

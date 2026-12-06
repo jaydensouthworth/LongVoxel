@@ -15,8 +15,12 @@ pub struct TracePush {
     pub params: [f32; 4],
     /// x = time seconds, y = root size in voxels, z = lod bias, w = debug mode
     pub misc: [f32; 4],
-    /// x = beam grid width, y = beam grid height (0 disables beam skip), z/w reserved
+    /// x = beam grid width, y = beam grid height (0 disables beam skip),
+    /// z = checkerboard parity, w = checkerboard enabled
     pub misc2: [f32; 4],
+    /// far tree: x = root index (f32 bit-cast of u32), y = near-origin offset
+    /// in far units, z = far/near voxel scale, w = enabled
+    pub misc3: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +42,14 @@ impl Camera {
     }
 
     /// misc: x = time, y = root size (voxels), z = lod bias, w = debug mode
-    pub fn push(&self, width: u32, height: u32, misc: [f32; 4], misc2: [f32; 4]) -> TracePush {
+    pub fn push(
+        &self,
+        width: u32,
+        height: u32,
+        misc: [f32; 4],
+        misc2: [f32; 4],
+        misc3: [f32; 4],
+    ) -> TracePush {
         let b = self.basis();
         let aspect = width as f32 / height as f32;
         TracePush {
@@ -54,6 +65,7 @@ impl Camera {
             ],
             misc,
             misc2,
+            misc3,
         }
     }
 }

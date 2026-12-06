@@ -403,3 +403,40 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams) -> World {
         material_count,
     }
 }
+
+/// Append `far` into `near`'s buffers, rebasing node/material indices.
+/// Returns the far tree's root node index in the combined arrays.
+pub fn append_world(near: &mut World, far: &World) -> u32 {
+    // normals pack 2 per u32 by node index: keep the far block word-aligned
+    if near.nodes.len() % 2 == 1 {
+        near.nodes.push(GpuNode {
+            mask: [0, 0],
+            base: 0,
+            meta: META_HOMOG, // never referenced
+        });
+    }
+    assert_eq!(near.normals_packed.len(), near.nodes.len().div_ceil(2));
+    let node_off = near.nodes.len() as u32;
+    // materials pack 4 bytes per u32: far block starts on a word boundary
+    let mat_off = (near.materials_packed.len() * 4) as u32;
+    for n in &far.nodes {
+        let mut n = *n;
+        if n.meta & META_LEAF != 0 {
+            n.base += mat_off;
+        } else if n.meta & META_HOMOG == 0 {
+            n.base += node_off;
+        }
+        near.nodes.push(n);
+    }
+    if far.nodes.len() % 2 == 1 {
+        near.nodes.push(GpuNode {
+            mask: [0, 0],
+            base: 0,
+            meta: META_HOMOG,
+        });
+    }
+    near.normals_packed.extend_from_slice(&far.normals_packed);
+    near.materials_packed.extend_from_slice(&far.materials_packed);
+    near.material_count = near.materials_packed.len() * 4;
+    node_off
+}

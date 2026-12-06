@@ -29,6 +29,7 @@ struct Args {
     gen_bias: f32,
     view: bool,
     no_cb: bool,
+    no_far: bool,
 }
 
 fn parse_args() -> Args {
@@ -48,6 +49,7 @@ fn parse_args() -> Args {
         gen_bias: 0.85,
         view: false,
         no_cb: false,
+        no_far: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -70,6 +72,7 @@ fn parse_args() -> Args {
             "--no-beam" => a.no_beam = true,
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
+            "--no-far" => a.no_far = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -95,7 +98,7 @@ fn main() -> Result<()> {
     });
 
     let cache_key = format!(
-        "alpine3|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+        "alpine4|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
         args.seed, args.depth, pix_angle * args.gen_bias, pos.x, pos.y, pos.z
     );
     let cache_file = voxel_engine::cache::cache_path(&cache_key);
@@ -126,6 +129,65 @@ fn main() -> Result<()> {
             }
             w
         }
+    };
+
+    // far field: 1048 km of the same terrain at 16 m voxels, the near
+    // world centered inside it; rays continue there when they leave the
+    // near tree. Offset is exactly (1048576 - 65536)/2 m = 30720 far units.
+    const FAR_VOXEL_M: f64 = 16.0;
+    const FAR_DEPTH: u32 = 8;
+    // center the near world inside the 1048.576 km far world
+    let far_offset: f64 = (1_048_576.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
+    let mut world = world;
+    let far_root_idx = if args.no_far {
+        None
+    } else {
+        let far_key = format!(
+            "alpine5far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+            args.seed, pix_angle * args.gen_bias, pos.x, pos.y, pos.z, far_offset
+        );
+        let far_file = voxel_engine::cache::cache_path(&far_key);
+        let far = match voxel_engine::cache::load(&far_file) {
+            Ok(w) => {
+                log::info!("loaded cached far world ({} nodes)", w.nodes.len());
+                w
+            }
+            Err(_) => {
+                let far_source =
+                    AlpineSource::with_voxel_size(args.seed as u64, FAR_VOXEL_M)
+                        .with_origin_offset(
+                            -far_offset * FAR_VOXEL_M,
+                            -far_offset * FAR_VOXEL_M,
+                        )
+                        .with_carve([0.0, 0.0, world_m as f64, world_m as f64]);
+                let w = build_world(
+                    &far_source,
+                    &BuildParams {
+                        depth: FAR_DEPTH,
+                        anchor_vox: [
+                            pos.x as f64 / FAR_VOXEL_M + far_offset,
+                            pos.y as f64 / FAR_VOXEL_M,
+                            pos.z as f64 / FAR_VOXEL_M + far_offset,
+                        ],
+                        gen_angle: (pix_angle * args.gen_bias) as f64,
+                    },
+                );
+                if let Err(e) = voxel_engine::cache::save(&w, &far_file) {
+                    log::warn!("far world cache save failed: {e}");
+                }
+                w
+            }
+        };
+        Some(voxel_engine::world::append_world(&mut world, &far))
+    };
+    let misc3 = match far_root_idx {
+        Some(idx) => [
+            f32::from_bits(idx),
+            far_offset as f32,
+            (FAR_VOXEL_M / voxel_engine::VOXEL_SIZE_M as f64) as f32,
+            1.0,
+        ],
+        None => [0.0; 4],
     };
 
     let mut gpu = Gpu::new(args.view)?;
@@ -170,6 +232,7 @@ fn main() -> Result<()> {
                 beam: !args.no_beam,
                 checkerboard: !args.no_cb,
                 root_size_vox: world.root_size_vox as u32,
+                misc3,
                 spawn: pos,
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
@@ -218,6 +281,7 @@ fn main() -> Result<()> {
                 args.debug,
             ],
             beam_grid,
+            misc3,
         );
         let (px, gpu_ms, beam_ms) = renderer.render(&gpu, &push)?;
         times.push(gpu_ms);
