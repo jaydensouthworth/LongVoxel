@@ -3,19 +3,23 @@
 mod viewer;
 
 use anyhow::Result;
-use ash::vk;
 use glam::Vec3;
-use gpu_allocator::MemoryLocation;
+use std::sync::Arc;
 use voxel_engine::alpine::AlpineSource;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::gpu::Gpu;
+use voxel_engine::gpu_world::{GpuWorld, UPLOAD_SEGMENT};
 use voxel_engine::headless::{save_png, HeadlessRenderer};
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::renderer::{PassTimes, WorldInfo};
 use voxel_engine::source::VoxelSource;
+use voxel_engine::stream::{StreamInit, Streamer, TreeDesc};
 use voxel_engine::types::{Camera, FrameSetup};
-use voxel_engine::world::{build_world, BuildParams, World};
+use voxel_engine::world::{build_world, compare_trees, empty_when_refined, BuildParams, World};
 use voxel_engine::VOXEL_SIZE_M;
+
+const FAR_VOXEL_M: f64 = 16.0;
+const FAR_DEPTH: u32 = 9;
 
 struct Args {
     width: u32,
@@ -29,7 +33,7 @@ struct Args {
     seed: i32,
     lod_bias: f32,
     debug: f32,
-    no_beam: bool,
+    beam: bool,
     gen_bias: f32,
     view: bool,
     no_cb: bool,
@@ -46,6 +50,9 @@ struct Args {
     no_ts: bool,
     path: Option<String>,
     flicker: u32,
+    no_stream: bool,
+    settle: bool,
+    stream_test: Option<Vec3>,
 }
 
 fn parse_args() -> Args {
@@ -61,7 +68,7 @@ fn parse_args() -> Args {
         seed: 1337,
         lod_bias: 1.0,
         debug: 0.0,
-        no_beam: true,
+        beam: false,
         gen_bias: 1.0,
         view: false,
         no_cb: false,
@@ -78,6 +85,13 @@ fn parse_args() -> Args {
         no_ts: false,
         path: None,
         flicker: 0,
+        no_stream: false,
+        settle: false,
+        stream_test: None,
+    };
+    let vec3 = |s: String| {
+        let v: Vec<f32> = s.split(',').map(|s| s.parse().unwrap()).collect();
+        Vec3::new(v[0], v[1], v[2])
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -87,18 +101,14 @@ fn parse_args() -> Args {
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
             "--frames" => a.frames = val().parse().unwrap(),
-            "--pos" => {
-                let v: Vec<f32> = val().split(',').map(|s| s.parse().unwrap()).collect();
-                a.pos = Some(Vec3::new(v[0], v[1], v[2]));
-            }
+            "--pos" => a.pos = Some(vec3(val())),
             "--yaw" => a.yaw_deg = val().parse().unwrap(),
             "--pitch" => a.pitch_deg = val().parse().unwrap(),
             "--depth" => a.depth = val().parse().unwrap(),
             "--seed" => a.seed = val().parse().unwrap(),
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
             "--debug" => a.debug = val().parse().unwrap(),
-            "--beam" => a.no_beam = false,
-            "--no-beam" => a.no_beam = true,
+            "--beam" => a.beam = true,
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
             "--no-far" => a.no_far = true,
@@ -115,6 +125,9 @@ fn parse_args() -> Args {
             "--no-ts" => a.no_ts = true,
             "--path" => a.path = Some(val()),
             "--flicker" => a.flicker = val().parse().unwrap(),
+            "--no-stream" => a.no_stream = true,
+            "--settle" => a.settle = true,
+            "--stream-test" => a.stream_test = Some(vec3(val())),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -144,12 +157,6 @@ fn cached_world(
             w
         }
     }
-}
-
-/// Empty distance around the camera, in voxels (near tree).
-fn clearance(world: &World, cam: &Camera) -> f32 {
-    let p = cam.pos / VOXEL_SIZE_M;
-    world.clearance_vox([p.x as f64, p.y as f64, p.z as f64])
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -223,6 +230,120 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
     cam
 }
 
+fn vec_f64(v: Vec3) -> [f64; 3] {
+    [v.x as f64, v.y as f64, v.z as f64]
+}
+
+/// CPU-only check of the streamer: start from the world built at `from`,
+/// move the camera by `delta`, let the streamer settle, and compare the
+/// result node for node with a world built from scratch at the new place.
+#[allow(clippy::too_many_arguments)]
+fn stream_test(
+    world: World,
+    trees: Vec<TreeDesc>,
+    registry: &MaterialRegistry,
+    gen_angle: f64,
+    from: Vec3,
+    delta: Vec3,
+    far_root: Option<u32>,
+) -> Result<()> {
+    let to = from + delta;
+    let params: Vec<(Arc<dyn VoxelSource + Send + Sync>, BuildParams)> = trees
+        .iter()
+        .map(|t| {
+            let a = vec_f64(to);
+            (
+                t.source.clone(),
+                BuildParams {
+                    depth: t.depth,
+                    anchor_vox: [0, 1, 2].map(|i| a[i] * t.units_per_m + t.offset[i]),
+                    gen_angle,
+                },
+            )
+        })
+        .collect();
+    let roots: Vec<(u32, i64)> = trees.iter().map(|t| (t.root, 4i64.pow(t.depth))).collect();
+    let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);
+    let mat_cap = (world.material_count as f64 * 1.5) as u32 + (64 << 20);
+    let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+    let streamer = Streamer::new(StreamInit {
+        nodes: world.nodes,
+        normals,
+        mats_used: world.material_count as u32,
+        node_cap,
+        mat_cap,
+        trees,
+        registry: registry.clone(),
+        gen_angle,
+        built_for: vec_f64(from),
+        hysteresis: Some(1.0),
+    });
+    log::info!("streaming from {from:?} to {to:?} ...");
+    let t0 = std::time::Instant::now();
+    streamer.set_camera(vec_f64(to));
+    let mut bytes = 0usize;
+    let mut last = std::time::Instant::now();
+    loop {
+        bytes += streamer
+            .drain(usize::MAX)
+            .iter()
+            .map(|w| w.data.len())
+            .sum::<usize>();
+        if streamer.settled() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        if last.elapsed().as_secs_f32() > 2.0 {
+            last = std::time::Instant::now();
+            use std::sync::atomic::Ordering::Relaxed;
+            let st = streamer.stats();
+            log::info!(
+                "  {:.0}s: {} refined, {} coarsened, {} pending",
+                t0.elapsed().as_secs_f32(),
+                st.refined.load(Relaxed),
+                st.coarsened.load(Relaxed),
+                st.pending.load(Relaxed)
+            );
+        }
+    }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = streamer.stats();
+        log::info!(
+            "settled in {:.2}s: {} refined, {} coarsened, {} probes found content, {:.1} MB of GPU writes, {} passes, {} out-of-space",
+            t0.elapsed().as_secs_f32(),
+            st.refined.load(Relaxed),
+            st.coarsened.load(Relaxed),
+            st.probed.load(Relaxed),
+            bytes as f64 / 1e6,
+            st.passes.load(Relaxed),
+            st.out_of_space.load(Relaxed)
+        );
+    }
+    let _ = far_root;
+    let mut ok = true;
+    for (i, ((src, p), (root, size))) in params.iter().zip(&roots).enumerate() {
+        let name = if i == 0 { "near" } else { "far" };
+        log::info!("building the {name} tree fresh at the destination...");
+        let fresh = build_world(src.as_ref(), p, registry);
+        // the streamer may have dropped blocks that are empty at a finer
+        // resolution; anything else the fresh build has must be there
+        let mut padding =
+            |origin: [i64; 3], size: i64| empty_when_refined(src.as_ref(), registry, origin, size, 4);
+        match streamer.with_nodes(|n| compare_trees(n, *root, &fresh.nodes, 0, *size, &mut padding)) {
+            Ok((n, skipped)) => log::info!(
+                "{name} tree: streamed matches a fresh build ({n} nodes identical; {skipped} blocks of coarse padding the streamer had already resolved to empty)"
+            ),
+            Err(e) => {
+                ok = false;
+                log::error!("{name} tree: streamed differs from fresh build: {e}");
+            }
+        }
+    }
+    anyhow::ensure!(ok, "stream test failed");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     {
@@ -235,7 +356,7 @@ fn main() -> Result<()> {
     }
     let args = parse_args();
 
-    let source = AlpineSource::new(args.seed as u64);
+    let near_src = Arc::new(AlpineSource::new(args.seed as u64));
     let registry = voxel_engine::alpine::materials();
     let size_vox = 4i64.pow(args.depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
@@ -248,8 +369,8 @@ fn main() -> Result<()> {
             let mut row = String::new();
             for dx in (-16..=16).step_by(2) {
                 let (x, z) = (c + dx as f64 * 250.0, c + dz as f64 * 250.0);
-                let h = source.height_m(x, z, 0.5).0;
-                let d = source.forest_density(x, z, h);
+                let h = near_src.height_m(x, z, 0.5).0;
+                let d = near_src.forest_density(x, z, h);
                 row.push_str(&format!("{:5.0}/{:3.0} ", h, d * 100.0));
             }
             log::info!("z{:+05}: {}", dz * 250, row);
@@ -267,15 +388,15 @@ fn main() -> Result<()> {
         for dz in -14..=14 {
             for dx in -14..=14 {
                 let (x, z) = (c + dx as f64 * 220.0, c + dz as f64 * 220.0);
-                let h = source.height_m(x, z, 2.0).0;
-                let d = source.forest_density(x, z, h);
+                let h = near_src.height_m(x, z, 2.0).0;
+                let d = near_src.forest_density(x, z, h);
                 let score = d * 3.0 - (h - 1350.0).abs() / 1500.0;
                 if score > best.2 {
                     best = (x, z, score);
                 }
             }
         }
-        let y = source.height_m(best.0, best.1, 0.1).0 as f32 + 24.0;
+        let y = near_src.height_m(best.0, best.1, 0.1).0 as f32 + 24.0;
         log::info!("auto spawn: {:.0},{:.0},{:.0}", best.0, y, best.1);
         Vec3::new(best.0 as f32, y, best.1 as f32)
     });
@@ -287,7 +408,7 @@ fn main() -> Result<()> {
             args.seed, args.depth, gen_angle, pos.x, pos.y, pos.z
         ),
         "near",
-        &source,
+        near_src.as_ref(),
         &BuildParams {
             depth: args.depth,
             anchor_vox: [
@@ -299,27 +420,37 @@ fn main() -> Result<()> {
         },
         &registry,
     );
+    let mut trees = vec![TreeDesc {
+        root: 0,
+        depth: args.depth,
+        source: near_src.clone(),
+        units_per_m: 1.0 / VOXEL_SIZE_M as f64,
+        offset: [0.0; 3],
+    }];
 
     // Far field: the same terrain at 16 m voxels over 4194 km, the near
     // world centred inside it; rays continue there once the near tree has
     // nothing finer to offer.
-    const FAR_VOXEL_M: f64 = 16.0;
-    const FAR_DEPTH: u32 = 9;
     let far_offset: f64 = (4_194_304.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
-    let near_top_vox = world.top_vox() as f32;
+    // Content never rises above these: coarser cells stand taller than the
+    // fine ones they summarise, so leave room for the streamer coarsening.
+    let near_top_vox = world.top_vox() as f32 + 2048.0;
     let mut far_top = 0.0;
+    let mut far_root = None;
     let far = if args.no_far {
         [0.0; 4]
     } else {
-        let far_source = AlpineSource::with_voxel_size(args.seed as u64, FAR_VOXEL_M)
-            .with_origin_offset(-far_offset * FAR_VOXEL_M, -far_offset * FAR_VOXEL_M);
+        let far_src = Arc::new(
+            AlpineSource::with_voxel_size(args.seed as u64, FAR_VOXEL_M)
+                .with_origin_offset(-far_offset * FAR_VOXEL_M, -far_offset * FAR_VOXEL_M),
+        );
         let far_world = cached_world(
             &format!(
                 "alpine14far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
                 args.seed, gen_angle, pos.x, pos.y, pos.z, far_offset
             ),
             "far",
-            &far_source,
+            far_src.as_ref(),
             &BuildParams {
                 depth: FAR_DEPTH,
                 anchor_vox: [
@@ -331,8 +462,16 @@ fn main() -> Result<()> {
             },
             &registry,
         );
-        far_top = far_world.top_vox() as f32;
+        far_top = far_world.top_vox() as f32 + 64.0;
         let idx = voxel_engine::world::append_world(&mut world, &far_world);
+        far_root = Some(idx);
+        trees.push(TreeDesc {
+            root: idx,
+            depth: FAR_DEPTH,
+            source: far_src,
+            units_per_m: 1.0 / FAR_VOXEL_M,
+            offset: [far_offset, 0.0, far_offset],
+        });
         [
             f32::from_bits(idx),
             far_offset as f32,
@@ -346,11 +485,51 @@ fn main() -> Result<()> {
         near_top_vox,
         far_top,
     };
-    log::info!(
-        "content tops out at {:.0} m (near tree), {:.0} m (far tree)",
-        near_top_vox * VOXEL_SIZE_M,
-        far_top * FAR_VOXEL_M as f32
-    );
+
+    if let Ok(spec) = std::env::var("LV_REGION") {
+        // diagnostic: what does a region hold at each resolution?
+        // LV_REGION="tree,x,y,z,size" in tree units
+        let v: Vec<i64> = spec.split(',').map(|s| s.parse().unwrap()).collect();
+        let (t, origin, size) = (&trees[v[0] as usize], [v[1], v[2], v[3]], v[4]);
+        log::info!("region {origin:?} size {size}: classify {:?}", t.source.classify(origin, size));
+        let mut cell = size / 4;
+        while cell >= 1 {
+            // union of occupancy over the region at this cell size, per y layer
+            let n = size / cell;
+            let mut layers = vec![0u32; n as usize];
+            let mut matc = std::collections::BTreeMap::<u8, u32>::new();
+            for bz in 0..n / 4 {
+                for by in 0..n / 4 {
+                    for bx in 0..n / 4 {
+                        let o = [
+                            origin[0] + bx * 4 * cell,
+                            origin[1] + by * 4 * cell,
+                            origin[2] + bz * 4 * cell,
+                        ];
+                        let mut mats = [0u8; 64];
+                        let mut nrm = [0f32; 3];
+                        let m = t.source.sample_block(o, cell, &mut mats, &mut nrm);
+                        for bit in 0..64 {
+                            if m & (1 << bit) != 0 {
+                                layers[(by * 4 + ((bit >> 2) & 3)) as usize] += 1;
+                                *matc.entry(mats[bit as usize]).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            log::info!("  cell {cell}: filled per y layer {layers:?}, materials {matc:?}");
+            if n >= 64 {
+                break;
+            }
+            cell /= 4;
+        }
+        return Ok(());
+    }
+
+    if let Some(delta) = args.stream_test {
+        return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root);
+    }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
     if let Some(h) = args.haze {
@@ -360,52 +539,49 @@ fn main() -> Result<()> {
 
     let mut gpu = Gpu::new(args.view)?;
 
-    // upload world
-    let node_bytes: &[u8] = bytemuck::cast_slice(&world.nodes);
-    let mat_bytes: &[u8] = bytemuck::cast_slice(&world.materials_packed);
-    let normal_bytes: &[u8] = bytemuck::cast_slice(&world.normals_packed);
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-    let node_buf =
-        gpu.create_buffer("nodes", node_bytes.len() as u64, usage, MemoryLocation::GpuOnly)?;
-    let mat_buf =
-        gpu.create_buffer("materials", mat_bytes.len() as u64, usage, MemoryLocation::GpuOnly)?;
-    let normal_buf = gpu.create_buffer(
-        "normals",
-        normal_bytes.len() as u64,
-        usage,
-        MemoryLocation::GpuOnly,
-    )?;
-    gpu.upload_to_buffer(&node_buf, 0, node_bytes)?;
-    gpu.upload_to_buffer(&mat_buf, 0, mat_bytes)?;
-    gpu.upload_to_buffer(&normal_buf, 0, normal_bytes)?;
+    // The world goes to the GPU with room for the streamer to work in; the
+    // CPU keeps the node tree (planning, camera clearance) and the normals.
+    let node_cap = (world.nodes.len() as f64 * 1.15) as u32 + (2 << 20);
+    let mat_cap = (world.material_count as f64 * 1.15) as u32 + (32 << 20);
+    let mut gpu_world = GpuWorld::new(&mut gpu, &world, node_cap, mat_cap)?;
     log::info!(
-        "world on GPU: {:.2} GB",
-        (node_bytes.len() + mat_bytes.len() + normal_bytes.len()) as f64 / 1e9
+        "world on GPU: {:.2} GB in use, {:.2} GB reserved",
+        (world.nodes.len() * 18 + world.material_count) as f64 / 1e9,
+        gpu_world.bytes() as f64 / 1e9
     );
-    // the CPU keeps the node tree (camera clearance queries); the rest
-    // lives on the GPU only
-    world.materials_packed = Vec::new();
-    world.normals_packed = Vec::new();
-    let world = std::sync::Arc::new(world);
+    let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+    let streamer = Streamer::new(StreamInit {
+        nodes: std::mem::take(&mut world.nodes),
+        normals,
+        mats_used: world.material_count as u32,
+        node_cap: gpu_world.node_cap,
+        mat_cap: gpu_world.mat_cap,
+        trees,
+        registry: registry.clone(),
+        gen_angle,
+        built_for: vec_f64(pos),
+        hysteresis: None,
+    });
+    drop(world);
+    let streaming = !args.no_stream;
 
     if args.view {
         return viewer::run(
             gpu,
-            node_buf,
-            mat_buf,
-            normal_buf,
+            gpu_world,
+            streamer,
             viewer::ViewerConfig {
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,
                 debug: args.debug,
-                beam: !args.no_beam,
+                beam: args.beam,
                 checkerboard: !args.no_cb,
                 temporal_start: !args.no_ts,
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
                 world: world_info,
-                tree: world.clone(),
+                streaming,
                 materials: registry,
                 env,
                 light_budget: args.light_budget,
@@ -417,9 +593,13 @@ fn main() -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
-    renderer
-        .inner
-        .bind_world(&gpu, &node_buf, &mat_buf, &normal_buf, world_info);
+    renderer.inner.bind_world(
+        &gpu,
+        &gpu_world.nodes,
+        &gpu_world.mats,
+        &gpu_world.normals,
+        world_info,
+    );
     renderer.inner.set_materials(&mut gpu, &registry)?;
     renderer.inner.set_environment(env);
     renderer.inner.light_budget = args.light_budget;
@@ -430,19 +610,27 @@ fn main() -> Result<()> {
         pitch: args.pitch_deg.to_radians(),
         fov_y,
     };
-    let setup = FrameSetup {
-        camera: cam,
+    let setup_for = |camera: Camera, streamer: &Streamer| FrameSetup {
+        camera,
         lod_bias: args.lod_bias,
         debug: args.debug,
-        beam: !args.no_beam,
+        beam: args.beam,
         checkerboard: !args.no_cb,
         temporal_start: !args.no_ts,
-        clearance_vox: clearance(&world, &cam),
+        clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
     };
     log::info!(
         "camera at {pos:?}, world {world_m:.0} m, clearance {:.2} m",
-        setup.clearance_vox * VOXEL_SIZE_M
+        setup_for(cam, &streamer).clearance_vox * VOXEL_SIZE_M
     );
+    // one frame: tell the streamer where we are, apply what it has, render
+    let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
+        if streaming {
+            streamer.set_camera(vec_f64(camera.pos));
+        }
+        let writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
+        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))
+    };
 
     if args.yaw_sweep {
         for yaw_deg in (0..360).step_by(45) {
@@ -450,10 +638,9 @@ fn main() -> Result<()> {
                 yaw: (yaw_deg as f32).to_radians(),
                 ..cam
             };
-            let setup = FrameSetup { camera, ..setup };
             let mut times = Vec::new();
             for _ in 0..32 {
-                times.push(renderer.render(&gpu, &setup)?);
+                times.push(frame(&mut renderer, camera)?);
             }
             let s = steady(&times);
             log::info!(
@@ -463,19 +650,30 @@ fn main() -> Result<()> {
         }
     } else {
         let mut times = Vec::with_capacity(args.frames as usize);
+        let mut camera = cam;
         for i in 0..args.frames.max(1) {
-            let setup = match &args.path {
-                Some(p) => {
-                    let camera = path_camera(cam, p, i);
-                    FrameSetup {
-                        camera,
-                        clearance_vox: clearance(&world, &camera),
-                        ..setup
-                    }
-                }
-                None => setup,
-            };
-            times.push(renderer.render(&gpu, &setup)?);
+            if let Some(p) = &args.path {
+                camera = path_camera(cam, p, i);
+            }
+            times.push(frame(&mut renderer, camera)?);
+        }
+        if args.settle && streaming {
+            // hold the final view until the LOD has caught up, then long
+            // enough for lighting and the temporal resolve to converge
+            let t0 = std::time::Instant::now();
+            let mut extra = 0;
+            while !streamer.settled() {
+                frame(&mut renderer, camera)?;
+                extra += 1;
+            }
+            for _ in 0..64 {
+                frame(&mut renderer, camera)?;
+            }
+            log::info!(
+                "LOD settled after {} more frames ({:.2} s)",
+                extra,
+                t0.elapsed().as_secs_f32()
+            );
         }
         let s = steady(&times);
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
@@ -487,6 +685,19 @@ fn main() -> Result<()> {
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
             s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let st = streamer.stats();
+            if st.refined.load(Relaxed) + st.coarsened.load(Relaxed) > 0 {
+                log::info!(
+                    "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space",
+                    st.refined.load(Relaxed),
+                    st.coarsened.load(Relaxed),
+                    st.pending.load(Relaxed),
+                    st.out_of_space.load(Relaxed)
+                );
+            }
+        }
         let mut pixels = renderer.read_pixels(&gpu)?;
         if args.flicker > 0 {
             // Temporal stability at rest: how much each pixel changes from
@@ -496,7 +707,7 @@ fn main() -> Result<()> {
             let mut acc = vec![0u32; n];
             let mut prev = pixels.clone();
             for _ in 0..args.flicker {
-                renderer.render(&gpu, &setup)?;
+                frame(&mut renderer, camera)?;
                 let cur = renderer.read_pixels(&gpu)?;
                 for (i, (a, b)) in prev.chunks_exact(4).zip(cur.chunks_exact(4)).enumerate() {
                     acc[i] += (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap();
@@ -524,9 +735,8 @@ fn main() -> Result<()> {
         log::info!("wrote {}", args.out.display());
     }
 
+    drop(streamer);
     renderer.destroy(&mut gpu);
-    gpu.destroy_buffer(node_buf);
-    gpu.destroy_buffer(mat_buf);
-    gpu.destroy_buffer(normal_buf);
+    gpu_world.destroy(&mut gpu);
     Ok(())
 }

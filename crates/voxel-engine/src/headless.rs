@@ -37,6 +37,26 @@ impl HeadlessRenderer {
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
+    /// Like [`render`](Self::render), first applying streamed world
+    /// updates so the frame sees them.
+    pub fn render_streamed(
+        &mut self,
+        gpu: &Gpu,
+        world: &mut crate::gpu_world::GpuWorld,
+        writes: &[crate::stream::Write],
+        setup: &FrameSetup,
+    ) -> Result<PassTimes> {
+        let inner = &mut self.inner;
+        let mut recorded: Result<usize> = Ok(0);
+        gpu.one_shot(|d, cb| {
+            recorded = world
+                .record_writes(d, cb, 0, writes)
+                .and_then(|()| inner.record(d, cb, setup, true));
+        })?;
+        let parity = recorded?;
+        Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
+    }
+
     /// The last rendered frame as rgba8.
     pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);

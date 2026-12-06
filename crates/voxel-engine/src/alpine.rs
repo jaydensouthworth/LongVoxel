@@ -875,6 +875,7 @@ impl VoxelSource for AlpineSource {
         };
 
         let mut hf = [0f64; 16]; // fill height (>= any surface in the column)
+        let mut hlo = [0f64; 16]; // lowest the surface can be in the column
         let mut top = [0f64; 16]; // highest filled point, canopy included
         let mut cover = [0f64; 16];
         let mut slopes = [0f64; 16];
@@ -887,14 +888,16 @@ impl VoxelSource for AlpineSource {
                 .max((c - n).abs())
                 .max((c - s2).abs())
                 / cell_m;
-            hf[i] = if exact {
-                c
+            // how far the surface strays from the centre sample inside the
+            // footprint: half a cell of slope each way, plus the detail
+            // this sampling step cannot see
+            let stray = if exact {
+                0.0
             } else {
-                // highest the surface gets inside the footprint: the centre
-                // plus half a cell of slope each way, plus the detail this
-                // sampling step cannot see
-                c + 0.25 * ((e - w).abs() + (s2 - n).abs()) + skipped
+                0.25 * ((e - w).abs() + (s2 - n).abs()) + skipped
             };
+            hf[i] = c + stray;
+            hlo[i] = c - stray;
             top[i] = hf[i];
             if let Some(cn) = &canopy {
                 if c < FOREST_MAX_ALT_M {
@@ -909,24 +912,32 @@ impl VoxelSource for AlpineSource {
                 }
             }
         }
-        // The world is a watertight shell, hollow underneath: a block lying
-        // wholly below every column's shell floor is dropped. The floor is
-        // a few cells under the lowest of the column's top and its
-        // neighbours', so the side of every step is closed. (Whole blocks
-        // only: a half-hollow block would cost more than a solid one.)
+        // The terrain is a watertight shell, hollow underneath: a block
+        // lying wholly below every column's shell floor is dropped. The
+        // floor is a few cells under the lowest the surface can be in the
+        // column and its neighbours, so the side of every step is closed
+        // and a coarse shell always contains the finer ones. Canopy is
+        // deliberately not part of this: up close there are gaps between
+        // trees, and the ground must be there to show through them.
+        // (Whole blocks only: a half-hollow block would cost more than a
+        // solid one.)
         let mut floor_min = f64::MAX;
         let mut top_max = f64::MIN;
         for i in 0..16 {
             let (cx, cz) = (i % 4, i / 4);
-            let c = top[i];
-            let w = if cx > 0 { top[i - 1] } else { 2.0 * c - top[i + 1] };
-            let e = if cx < 3 { top[i + 1] } else { 2.0 * c - top[i - 1] };
-            let n = if cz > 0 { top[i - 4] } else { 2.0 * c - top[i + 4] };
-            let s2 = if cz < 3 { top[i + 4] } else { 2.0 * c - top[i - 4] };
+            let c = hlo[i];
+            let w = if cx > 0 { hlo[i - 1] } else { 2.0 * c - hlo[i + 1] };
+            let e = if cx < 3 { hlo[i + 1] } else { 2.0 * c - hlo[i - 1] };
+            let n = if cz > 0 { hlo[i - 4] } else { 2.0 * c - hlo[i + 4] };
+            let s2 = if cz < 3 { hlo[i + 4] } else { 2.0 * c - hlo[i - 4] };
             let low = w.min(e).min(n).min(s2);
-            let f = (c - (SHELL_CELLS + 0.5) * cell_m).min(low - 1.5 * cell_m);
+            let f = if exact {
+                (c - SHELL_CELLS * cell_m).min(low - cell_m)
+            } else {
+                (c - (SHELL_CELLS + 0.5) * cell_m).min(low - 1.5 * cell_m)
+            };
             floor_min = floor_min.min(f);
-            top_max = top_max.max(c);
+            top_max = top_max.max(top[i]);
         }
 
         // trees that can actually reach this block (geometry mode only)

@@ -106,7 +106,7 @@ fn albedo_f(mats: &MaterialRegistry, m: u8) -> [f32; 3] {
     mats.albedo(m)
 }
 
-fn class_of(mats: &MaterialRegistry, m: u8) -> u8 {
+pub(crate) fn class_of(mats: &MaterialRegistry, m: u8) -> u8 {
     if mats.is_foliage(m) {
         CLASS_FOLIAGE
     } else {
@@ -338,6 +338,28 @@ pub(crate) fn subdivide(
 /// Average albedo is stored sqrt-encoded: 8 linear bits are far too coarse
 /// for dark foliage, and a far-LOD colour that differs from the near one is
 /// a visible LOD seam.
+/// Inverse of [`oct_encode`].
+pub(crate) fn oct_decode(e: u16) -> [f32; 3] {
+    let u = (e & 0xFF) as f32 * (2.0 / 255.0) - 1.0;
+    let v = (e >> 8) as f32 * (2.0 / 255.0) - 1.0;
+    let (mut x, mut y) = (u, v);
+    let z = 1.0 - u.abs() - v.abs();
+    let t = (-z).max(0.0);
+    x += if x >= 0.0 { -t } else { t };
+    y += if y >= 0.0 { -t } else { t };
+    let len = (x * x + y * y + z * z).sqrt().max(1e-9);
+    // stored z-up; engine is y-up
+    [x / len, z / len, y / len]
+}
+
+/// Average colour stored in a node's meta (see [`meta_of`]).
+pub(crate) fn meta_avg(meta: u32) -> [f32; 3] {
+    [0, 8, 16].map(|s| {
+        let c = ((meta >> s) & 0xFF) as f32 / 255.0;
+        c * c
+    })
+}
+
 pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
     let q = |v: f32| ((v.clamp(0.0, 1.0).sqrt() * 255.0) + 0.5) as u32;
     flags
@@ -533,94 +555,100 @@ impl World {
     }
 }
 
-impl World {
-    /// Is there any content in the cell `[o, o + c)^3`? `c` must be a cell
-    /// size of the tree and `o` aligned to it. Conservative: true whenever
-    /// the tree has anything at or above that resolution there.
-    fn cell_occupied(&self, o: [f64; 3], c: f64) -> bool {
-        let s = self.root_size_vox as f64;
-        if o.iter().any(|&v| v < 0.0 || v >= s) {
+/// Is there any content in the cell `[o, o + c)^3` of the tree rooted at
+/// node `root` (`s` voxels wide)? `c` must be a cell size of the tree and
+/// `o` aligned to it. Conservative: true whenever the tree has anything at
+/// or above that resolution there.
+fn cell_occupied(nodes: &[GpuNode], root: u32, s: f64, o: [f64; 3], c: f64) -> bool {
+    if o.iter().any(|&v| v < 0.0 || v >= s) {
+        return false;
+    }
+    let (mut idx, mut origin, mut size) = (root, [0f64; 3], s);
+    loop {
+        let n = &nodes[idx as usize];
+        let cell = size / 4.0;
+        let ci = [0, 1, 2].map(|a| (((o[a] - origin[a]) / cell) as u64).min(3));
+        let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
+        let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+        if mask & (1 << bit) == 0 {
             return false;
         }
-        let (mut idx, mut origin, mut size) = (0u32, [0f64; 3], s);
-        loop {
-            let n = &self.nodes[idx as usize];
-            let cell = size / 4.0;
-            let ci = [0, 1, 2].map(|a| (((o[a] - origin[a]) / cell) as u64).min(3));
-            let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
-            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
-            if mask & (1 << bit) == 0 {
-                return false;
-            }
-            if cell <= c || n.meta & (META_LEAF | META_HOMOG) != 0 {
-                return true;
-            }
-            idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
-            for a in 0..3 {
-                origin[a] += ci[a] as f64 * cell;
-            }
-            size = cell;
+        if cell <= c || n.meta & (META_LEAF | META_HOMOG) != 0 {
+            return true;
         }
+        idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+        for a in 0..3 {
+            origin[a] += ci[a] as f64 * cell;
+        }
+        size = cell;
     }
+}
 
-    /// A distance (voxels) within which there is certainly no content
-    /// around `p`: found from the deepest empty cell containing `p` and
-    /// its 26 neighbours. Zero inside content or outside the tree.
-    pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
-        let s = self.root_size_vox as f64;
-        if p.iter().any(|&v| v < 0.0 || v >= s) {
+/// A distance (voxels) within which there is certainly no content around
+/// `p` in the tree rooted at `root`: found from the deepest empty cell
+/// containing `p` and its 26 neighbours. Zero inside content or outside
+/// the tree.
+pub fn clearance(nodes: &[GpuNode], root: u32, root_size: u64, p: [f64; 3]) -> f32 {
+    let s = root_size as f64;
+    if p.iter().any(|&v| v < 0.0 || v >= s) {
+        return 0.0;
+    }
+    let (mut idx, mut origin, mut size) = (root, [0f64; 3], s);
+    let (e, c) = loop {
+        let n = &nodes[idx as usize];
+        let cell = size / 4.0;
+        let ci = [0, 1, 2].map(|a| (((p[a] - origin[a]) / cell) as u64).min(3));
+        let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
+        let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+        let o = [0, 1, 2].map(|a| origin[a] + ci[a] as f64 * cell);
+        if mask & (1 << bit) == 0 {
+            break (o, cell);
+        }
+        if n.meta & (META_LEAF | META_HOMOG) != 0 {
             return 0.0;
         }
-        let (mut idx, mut origin, mut size) = (0u32, [0f64; 3], s);
-        let (e, c) = loop {
-            let n = &self.nodes[idx as usize];
-            let cell = size / 4.0;
-            let ci = [0, 1, 2].map(|a| (((p[a] - origin[a]) / cell) as u64).min(3));
-            let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
-            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
-            let o = [0, 1, 2].map(|a| origin[a] + ci[a] as f64 * cell);
-            if mask & (1 << bit) == 0 {
-                break (o, cell);
-            }
-            if n.meta & (META_LEAF | META_HOMOG) != 0 {
-                return 0.0;
-            }
-            idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
-            origin = o;
-            size = cell;
-        };
-        let mut best = f64::MAX;
-        for dz in -1i32..=1 {
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let d = [dx, dy, dz];
-                    if d == [0, 0, 0] {
-                        continue;
-                    }
-                    let o = [0, 1, 2].map(|a| e[a] + d[a] as f64 * c);
-                    if !self.cell_occupied(o, c) {
-                        continue;
-                    }
-                    // L-infinity distance to that neighbour (<= Euclidean)
-                    let mut dist: f64 = 0.0;
-                    for a in 0..3 {
-                        if d[a] > 0 {
-                            dist = dist.max(e[a] + c - p[a]);
-                        } else if d[a] < 0 {
-                            dist = dist.max(p[a] - e[a]);
-                        }
-                    }
-                    best = best.min(dist);
+        idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+        origin = o;
+        size = cell;
+    };
+    let mut best = f64::MAX;
+    for dz in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let d = [dx, dy, dz];
+                if d == [0, 0, 0] {
+                    continue;
                 }
+                let o = [0, 1, 2].map(|a| e[a] + d[a] as f64 * c);
+                if !cell_occupied(nodes, root, s, o, c) {
+                    continue;
+                }
+                // L-infinity distance to that neighbour (<= Euclidean)
+                let mut dist: f64 = 0.0;
+                for a in 0..3 {
+                    if d[a] > 0 {
+                        dist = dist.max(e[a] + c - p[a]);
+                    } else if d[a] < 0 {
+                        dist = dist.max(p[a] - e[a]);
+                    }
+                }
+                best = best.min(dist);
             }
         }
-        if best == f64::MAX {
-            // nothing adjacent: clear at least to the far side of the neighbours
-            for a in 0..3 {
-                best = best.min(e[a] + 2.0 * c - p[a]).min(p[a] - (e[a] - c));
-            }
+    }
+    if best == f64::MAX {
+        // nothing adjacent: clear at least to the far side of the neighbours
+        for a in 0..3 {
+            best = best.min(e[a] + 2.0 * c - p[a]).min(p[a] - (e[a] - c));
         }
-        best as f32
+    }
+    best as f32
+}
+
+impl World {
+    /// See [`clearance`]; near tree (root at node 0).
+    pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
+        clearance(&self.nodes, 0, self.root_size_vox, p)
     }
 }
 
@@ -659,4 +687,108 @@ pub fn append_world(near: &mut World, far: &World) -> u32 {
     near.materials_packed.extend_from_slice(&far.materials_packed);
     near.material_count = near.materials_packed.len() * 4;
     node_off
+}
+
+/// Compare a streamed tree `a` with a freshly built one `b`, node for node:
+/// kind everywhere; colour, class, sampled resolution and material of every
+/// block (a leaf's material bytes are summarised by its average colour).
+///
+/// `b` may hold children `a` lacks only where `padding(origin, size)` says
+/// so (blocks the streamer rightly dropped because they are empty at a
+/// finer resolution); `a` may never hold anything `b` lacks. Returns
+/// (nodes compared, padding blocks skipped) or the first real difference.
+pub fn compare_trees(
+    a: &[GpuNode],
+    a_root: u32,
+    b: &[GpuNode],
+    b_root: u32,
+    root_size: i64,
+    padding: &mut dyn FnMut([i64; 3], i64) -> bool,
+) -> Result<(u64, u64), String> {
+    let mut stack = vec![(a_root, b_root, [0i64; 3], root_size)];
+    let (mut count, mut skipped) = (0u64, 0u64);
+    while let Some((ia, ib, origin, size)) = stack.pop() {
+        let (na, nb) = (&a[ia as usize], &b[ib as usize]);
+        count += 1;
+        let at = || format!("at {origin:?} size {size}");
+        // an interior node's average colour summarises the subtree as it
+        // was when the node was written; only its kind has to agree
+        let inner = na.meta & (META_LEAF | META_HOMOG) == 0;
+        let care = if inner {
+            META_LEAF | META_HOMOG
+        } else if na.meta & META_HOMOG != 0 {
+            0xFF00_0000 // kind, resolution, class; colour checked below
+        } else {
+            u32::MAX
+        };
+        let colour_off = (0..3).any(|c| {
+            ((na.meta >> (c * 8)) & 0xFF).abs_diff((nb.meta >> (c * 8)) & 0xFF) > 1
+        });
+        if (na.meta ^ nb.meta) & care != 0 || (!inner && colour_off) {
+            return Err(format!("meta differs {}: {:08x} vs {:08x}", at(), na.meta, nb.meta));
+        }
+        let ma = na.mask[0] as u64 | ((na.mask[1] as u64) << 32);
+        let mb = nb.mask[0] as u64 | ((nb.mask[1] as u64) << 32);
+        if !inner {
+            if ma != mb {
+                return Err(format!("block mask differs {}: {ma:016x} vs {mb:016x}", at()));
+            }
+            if na.meta & META_HOMOG != 0 && na.base != nb.base {
+                return Err(format!("material differs {}", at()));
+            }
+            continue;
+        }
+        if ma & !mb != 0 {
+            return Err(format!("streamed tree has children the fresh one lacks {}: {ma:016x} vs {mb:016x}", at()));
+        }
+        let cell = size / 4;
+        let (mut ra, mut rb) = (0u32, 0u32);
+        for bit in 0..64i64 {
+            let (in_a, in_b) = (ma >> bit & 1 == 1, mb >> bit & 1 == 1);
+            let co = [
+                origin[0] + (bit & 3) * cell,
+                origin[1] + ((bit >> 2) & 3) * cell,
+                origin[2] + ((bit >> 4) & 3) * cell,
+            ];
+            if in_a && in_b {
+                stack.push((na.base + ra, nb.base + rb, co, cell));
+            } else if in_b {
+                if !padding(co, cell) {
+                    return Err(format!("streamed tree lacks real content at {co:?} size {cell}"));
+                }
+                skipped += 1;
+            }
+            ra += in_a as u32;
+            rb += in_b as u32;
+        }
+    }
+    Ok((count, skipped))
+}
+
+/// Is a region empty once sampled finely enough? Refines level by level
+/// (up to `max_levels`) and reports true as soon as a level comes back
+/// empty: the content contract says nothing finer can then appear.
+pub fn empty_when_refined(
+    src: &dyn VoxelSource,
+    reg: &MaterialRegistry,
+    origin: [i64; 3],
+    size: i64,
+    max_levels: u32,
+) -> bool {
+    let p = BuildParams {
+        depth: 0,
+        anchor_vox: [0.0; 3],
+        gen_angle: 0.0, // no LOD cut: only the level budget stops it
+    };
+    let mut cell = size / 4;
+    for levels in 1..=max_levels {
+        cell /= 4;
+        if cell < 1 {
+            break;
+        }
+        if subdivide(src, &p, reg, origin, size, levels).is_none() {
+            return true;
+        }
+    }
+    false
 }

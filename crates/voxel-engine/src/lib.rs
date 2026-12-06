@@ -2,11 +2,13 @@ pub mod alpine;
 pub mod atmosphere;
 pub mod cache;
 pub mod gpu;
+pub mod gpu_world;
 pub mod headless;
 pub mod material;
 pub mod noise;
 pub mod renderer;
 pub mod source;
+pub mod stream;
 pub mod types;
 pub mod world;
 

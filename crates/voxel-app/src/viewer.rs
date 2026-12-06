@@ -6,7 +6,9 @@ use ash::vk;
 use glam::Vec3;
 use std::collections::HashSet;
 use std::time::Instant;
-use voxel_engine::gpu::{Buffer, Gpu};
+use voxel_engine::gpu::Gpu;
+use voxel_engine::gpu_world::{GpuWorld, UPLOAD_SEGMENT};
+use voxel_engine::stream::Streamer;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::renderer::{PassTimes, TraceRenderer, WorldInfo, COLOR_SUBRANGE};
 use voxel_engine::types::{Camera, FrameSetup};
@@ -28,8 +30,8 @@ pub struct ViewerConfig {
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub world: WorldInfo,
-    /// CPU copy of the node tree, for camera clearance queries.
-    pub tree: std::sync::Arc<voxel_engine::world::World>,
+    /// Keep the LOD centred on the camera (off: the world stays as built).
+    pub streaming: bool,
     pub materials: voxel_engine::material::MaterialRegistry,
     pub env: Environment,
     pub light_budget: u32,
@@ -54,21 +56,14 @@ struct Frame {
     fence: vk::Fence,
 }
 
-pub fn run(
-    gpu: Gpu,
-    node_buf: Buffer,
-    mat_buf: Buffer,
-    normal_buf: Buffer,
-    cfg: ViewerConfig,
-) -> Result<()> {
+pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
         cfg,
         gpu: Some(gpu),
-        node_buf: Some(node_buf),
-        mat_buf: Some(mat_buf),
-        normal_buf: Some(normal_buf),
+        world: Some(world),
+        streamer: Some(streamer),
         window: None,
         surface_loader: None,
         surface: vk::SurfaceKHR::null(),
@@ -104,9 +99,8 @@ pub fn run(
 struct App {
     cfg: ViewerConfig,
     gpu: Option<Gpu>,
-    node_buf: Option<Buffer>,
-    mat_buf: Option<Buffer>,
-    normal_buf: Option<Buffer>,
+    world: Option<GpuWorld>,
+    streamer: Option<Streamer>,
     window: Option<Window>,
     surface_loader: Option<ash::khr::surface::Instance>,
     surface: vk::SurfaceKHR,
@@ -236,9 +230,9 @@ impl App {
         let mut renderer = TraceRenderer::new(gpu, self.cfg.width, self.cfg.height)?;
         renderer.bind_world(
             gpu,
-            self.node_buf.as_ref().unwrap(),
-            self.mat_buf.as_ref().unwrap(),
-            self.normal_buf.as_ref().unwrap(),
+            &self.world.as_ref().unwrap().nodes,
+            &self.world.as_ref().unwrap().mats,
+            &self.world.as_ref().unwrap().normals,
             self.cfg.world,
         );
         renderer.set_materials(gpu, &self.cfg.materials)?;
@@ -334,11 +328,20 @@ impl App {
             temporal_start: self.cfg.temporal_start,
             clearance_vox: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
-                self.cfg
-                    .tree
+                self.streamer
+                    .as_ref()
+                    .unwrap()
                     .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
             },
         };
+        // LOD follows the camera; whatever the streamer has ready is copied
+        // in at the top of this frame
+        let streamer = self.streamer.as_ref().unwrap();
+        if self.cfg.streaming {
+            let p = self.cam.pos;
+            streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
+        }
+        let stream_writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let frame = &self.frames[slot];
@@ -376,6 +379,10 @@ impl App {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
+            self.world
+                .as_mut()
+                .unwrap()
+                .record_writes(d, cb, slot, &stream_writes)?;
             renderer.record(d, cb, &setup, true)?;
             let out_img = renderer.output().raw;
 
@@ -508,6 +515,20 @@ impl App {
                 self.cam.pos.z,
                 self.speed,
             );
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let st = self.streamer.as_ref().unwrap().stats();
+                log::info!(
+                    "  lod stream: {} refined, {} coarsened, {} pending, {:.1} MB queued, nodes {:.1}M / mats {:.0} MB in use{}",
+                    st.refined.load(Relaxed),
+                    st.coarsened.load(Relaxed),
+                    st.pending.load(Relaxed),
+                    st.queued_bytes.load(Relaxed) as f64 / 1e6,
+                    st.nodes_top.load(Relaxed) as f64 / 1e6,
+                    st.mats_top.load(Relaxed) as f64 / 1e6,
+                    if st.out_of_space.load(Relaxed) > 0 { " (OUT OF SPACE)" } else { "" },
+                );
+            }
             self.last_report = Instant::now();
             if self.dts.len() > 20000 && self.cfg.bench_secs <= 0.0 {
                 self.dts.clear(); // fresh window after long runs
@@ -556,15 +577,9 @@ impl App {
             Some(g) => g,
             None => return,
         };
-        for b in [
-            self.node_buf.take(),
-            self.mat_buf.take(),
-            self.normal_buf.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            gpu.destroy_buffer(b);
+        drop(self.streamer.take());
+        if let Some(w) = self.world.take() {
+            w.destroy(&mut gpu);
         }
     }
 }

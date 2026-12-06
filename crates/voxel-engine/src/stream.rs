@@ -1,0 +1,1122 @@
+//! Streaming LOD: keeps every tree's refinement centred on the camera.
+//!
+//! A tree built for one anchor is right only near it: its cells are sized
+//! to be at most a pixel wide *from there*. The streamer runs beside the
+//! renderer and keeps that true as the camera moves. Each pass it
+//!
+//! 1. **plans** - walks the parts of the tree near an LOD boundary (the
+//!    shells where the build rule flips; everything else is skipped
+//!    outright) and collects blocks that are now too coarse (refine) or
+//!    interior nodes that are now finer than a pixel (coarsen);
+//! 2. **generates** the replacements in parallel from the content source,
+//!    worst offenders first, a level at a time so coarse detail lands
+//!    before fine;
+//! 3. **applies** them to its copy of the node array and queues the byte
+//!    writes that make the GPU copy match.
+//!
+//! The decision rule is the builder's own ([`lod_cut`]), so a streamed tree
+//! converges to exactly what a fresh build at the camera would produce.
+//!
+//! GPU consistency needs no locks or deferred frees: writes are consumed
+//! strictly in order, a patch writes its new blocks before the single node
+//! that links them in, and a patch never reuses the blocks it is replacing.
+//! The renderer copies queued writes at the top of a frame, so every frame
+//! sees a complete tree.
+
+use crate::material::MaterialRegistry;
+use crate::source::VoxelSource;
+use crate::world::{
+    aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
+    oct_encode, sample_cut, subdivide, BNode, BuildParams, GpuNode, META_HOMOG, META_LEAF,
+    RES_EXACT,
+};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Coarsen only once a node's cells are this much smaller than a pixel, so
+/// a camera hovering at a boundary does not make blocks flip back and forth.
+const COARSEN_HYSTERESIS: f64 = 0.8;
+/// Tasks generated per pass. Small enough that a pass takes tens of
+/// milliseconds and the next one sees the camera's new position.
+const BATCH: usize = 3072;
+/// Stop generating while this many bytes wait for the renderer.
+const QUEUE_HIGH_WATER: usize = 48 << 20;
+
+/// One tree inside the shared buffers.
+pub struct TreeDesc {
+    /// Node index of the root.
+    pub root: u32,
+    /// The root covers `4^depth` tree units per axis.
+    pub depth: u32,
+    pub source: Arc<dyn VoxelSource + Send + Sync>,
+    /// Tree units per meter (16 for 6.25 cm voxels).
+    pub units_per_m: f64,
+    /// Tree coordinates of the world origin.
+    pub offset: [f64; 3],
+}
+
+impl TreeDesc {
+    fn anchor(&self, cam_m: [f64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|a| cam_m[a] * self.units_per_m + self.offset[a])
+    }
+    fn size(&self) -> i64 {
+        4i64.pow(self.depth)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Nodes,
+    Mats,
+    Normals,
+}
+
+/// Bytes to copy into one of the world's GPU buffers.
+pub struct Write {
+    pub target: Target,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+/// Exact-size free lists over a bump region: blocks are 1..=64 units.
+struct Alloc {
+    free: Vec<Vec<u32>>,
+    top: u32,
+    cap: u32,
+}
+
+impl Alloc {
+    fn new(top: u32, cap: u32) -> Self {
+        Self {
+            free: vec![Vec::new(); 65],
+            top,
+            cap,
+        }
+    }
+
+    fn alloc(&mut self, n: usize) -> Option<u32> {
+        debug_assert!((1..=64).contains(&n));
+        if let Some(o) = self.free[n].pop() {
+            return Some(o);
+        }
+        if self.top as u64 + n as u64 <= self.cap as u64 {
+            let o = self.top;
+            self.top += n as u32;
+            return Some(o);
+        }
+        // out of fresh space: split the smallest larger free block
+        for m in n + 1..=64 {
+            if let Some(o) = self.free[m].pop() {
+                self.free[m - n].push(o + n as u32);
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    fn free(&mut self, off: u32, n: usize) {
+        if n > 0 {
+            self.free[n].push(off);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Key {
+    tree: u8,
+    origin: [i64; 3],
+    size: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Refine,
+    Coarsen,
+    /// Build an empty slot at a finer level. Content sources promise that
+    /// a region empty at a coarse resolution is empty at finer ones, but a
+    /// surface that crosses a block boundary by a few centimetres slips
+    /// through any affordable version of that promise. So when a refined
+    /// block's new content touches a face whose neighbouring slot is empty,
+    /// that neighbour is examined at the same level: surfaces are
+    /// continuous, and whatever hides in an "empty" slot is reached through
+    /// a face of something that is there.
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Task {
+    key: Key,
+    kind: Kind,
+    /// How wrong the block is: sampled cell size over the pixel footprint.
+    prio: f32,
+    /// Levels to build below the node (refine).
+    levels: u32,
+}
+
+/// Counters the application can show.
+#[derive(Default)]
+pub struct StreamStats {
+    pub refined: AtomicU64,
+    pub coarsened: AtomicU64,
+    /// Probes that found content in a slot thought empty.
+    pub probed: AtomicU64,
+    pub pending: AtomicUsize,
+    pub queued_bytes: AtomicUsize,
+    pub nodes_top: AtomicUsize,
+    pub mats_top: AtomicUsize,
+    pub out_of_space: AtomicU64,
+    pub passes: AtomicU64,
+}
+
+struct Shared {
+    nodes: RwLock<Vec<GpuNode>>,
+    camera: Mutex<Option<[f64; 3]>>,
+    /// Bumped by every camera update / stamped by every plan: the tree is
+    /// only settled for the camera position the worker has actually seen.
+    cam_gen: AtomicU64,
+    planned_gen: AtomicU64,
+    queue: Mutex<VecDeque<Write>>,
+    stop: AtomicBool,
+    idle: AtomicBool,
+    stats: StreamStats,
+    near_root_size: u64,
+}
+
+pub struct Streamer {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Everything the streamer needs to take over a built world.
+pub struct StreamInit {
+    /// Node array as uploaded (near tree rooted at 0).
+    pub nodes: Vec<GpuNode>,
+    /// Node normals, 16 bits each, indexed like `nodes`.
+    pub normals: Vec<u16>,
+    /// Bytes of the material buffer in use.
+    pub mats_used: u32,
+    /// Capacity of the GPU node buffer in nodes / material buffer in bytes.
+    pub node_cap: u32,
+    pub mat_cap: u32,
+    pub trees: Vec<TreeDesc>,
+    pub registry: MaterialRegistry,
+    pub gen_angle: f64,
+    /// Camera position (meters) the world was built for.
+    pub built_for: [f64; 3],
+    /// Coarsen hysteresis; 1.0 reproduces a fresh build exactly (tests).
+    pub hysteresis: Option<f64>,
+}
+
+impl Streamer {
+    pub fn new(init: StreamInit) -> Self {
+        let near_root_size = init.trees[0].size() as u64;
+        let mut nodes = init.nodes;
+        let used = nodes.len() as u32;
+        nodes.resize(init.node_cap as usize, bytemuck::Zeroable::zeroed());
+        let mut normals = init.normals;
+        normals.resize(init.node_cap as usize, 0);
+        let shared = Arc::new(Shared {
+            nodes: RwLock::new(nodes),
+            camera: Mutex::new(None),
+            cam_gen: AtomicU64::new(0),
+            planned_gen: AtomicU64::new(u64::MAX),
+            queue: Mutex::new(VecDeque::new()),
+            stop: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+            stats: StreamStats::default(),
+            near_root_size,
+        });
+        let mut worker = Worker {
+            shared: shared.clone(),
+            normals,
+            node_alloc: Alloc::new(used, init.node_cap),
+            mat_alloc: Alloc::new(init.mats_used, init.mat_cap),
+            trees: init.trees,
+            registry: init.registry,
+            gen_angle: init.gen_angle,
+            hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
+            pending: HashMap::new(),
+            recheck: Vec::new(),
+            last_cam: init.built_for,
+        };
+        let thread = std::thread::Builder::new()
+            .name("lod-stream".into())
+            .spawn(move || worker.run())
+            .expect("spawn stream thread");
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    /// Tell the streamer where the camera is (meters). Never blocks.
+    pub fn set_camera(&self, pos_m: [f64; 3]) {
+        let mut cam = self.shared.camera.lock().unwrap();
+        if *cam != Some(pos_m) {
+            *cam = Some(pos_m);
+            self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Take queued GPU writes, oldest first, up to about `max_bytes`
+    /// (always at least one if any are waiting). They must be applied in
+    /// the order returned, before the next frame traces.
+    pub fn drain(&self, max_bytes: usize) -> Vec<Write> {
+        let mut q = self.shared.queue.lock().unwrap();
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(w) = q.front() {
+            if !out.is_empty() && bytes + w.data.len() > max_bytes {
+                break;
+            }
+            bytes += w.data.len();
+            out.push(q.pop_front().unwrap());
+        }
+        self.shared.stats.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        out
+    }
+
+    /// Nothing to do and nothing waiting: the tree matches the camera.
+    pub fn settled(&self) -> bool {
+        self.shared.idle.load(Ordering::Relaxed)
+            && self.shared.planned_gen.load(Ordering::Relaxed)
+                == self.shared.cam_gen.load(Ordering::Relaxed)
+            && self.shared.stats.queued_bytes.load(Ordering::Relaxed) == 0
+    }
+
+    pub fn stats(&self) -> &StreamStats {
+        &self.shared.stats
+    }
+
+    /// Empty distance around `p` (near-tree voxels); see [`clearance`].
+    pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
+        let nodes = self.shared.nodes.read().unwrap();
+        clearance(&nodes, 0, self.shared.near_root_size, p)
+    }
+
+    /// Run `f` over the current node array (tests, diagnostics).
+    pub fn with_nodes<R>(&self, f: impl FnOnce(&[GpuNode]) -> R) -> R {
+        f(&self.shared.nodes.read().unwrap())
+    }
+}
+
+impl Drop for Streamer {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn mask_of(n: &GpuNode) -> u64 {
+    n.mask[0] as u64 | ((n.mask[1] as u64) << 32)
+}
+
+fn is_inner(n: &GpuNode) -> bool {
+    n.meta & (META_LEAF | META_HOMOG) == 0
+}
+
+/// Is this a solid block known at a finer resolution than the one a block
+/// of its size is sampled at? (It was refined and its children merged back
+/// into one.) Geometrically that is the same block, but its colour and
+/// material are the fine ones; once it is out of refining range it is
+/// re-sampled like any interior node, so a streamed tree and a fresh one
+/// agree exactly.
+fn over_resolved(n: &GpuNode, size: i64) -> bool {
+    n.meta & META_HOMOG != 0 && {
+        let r = homog_res(n.meta);
+        r != RES_EXACT && size > 4 && 4i64.pow(r as u32) < size / 4
+    }
+}
+
+/// Cell size (tree units) a cut block of `size` is known at, or None when
+/// it cannot be refined further.
+fn sampled_cell(n: &GpuNode, size: i64) -> Option<i64> {
+    if n.meta & META_LEAF != 0 {
+        (size > 4).then_some(size / 4)
+    } else if n.meta & META_HOMOG != 0 {
+        let r = homog_res(n.meta);
+        (r != RES_EXACT && r > 0).then(|| 4i64.pow(r as u32))
+    } else {
+        None
+    }
+}
+
+/// Path from a tree's root to the node covering exactly `(origin, size)`:
+/// node indices from the root down, or None if no such node exists.
+fn locate(nodes: &[GpuNode], root: u32, root_size: i64, origin: [i64; 3], size: i64) -> Option<Vec<u32>> {
+    let mut path = vec![root];
+    let (mut idx, mut o, mut s) = (root, [0i64; 3], root_size);
+    while s > size {
+        let n = &nodes[idx as usize];
+        if !is_inner(n) {
+            return None;
+        }
+        let cell = s / 4;
+        let ci = [0, 1, 2].map(|a| (origin[a] - o[a]) / cell);
+        if ci.iter().any(|&c| !(0..4).contains(&c)) {
+            return None;
+        }
+        let bit = (ci[0] + ci[1] * 4 + ci[2] * 16) as u64;
+        let mask = mask_of(n);
+        if mask & (1 << bit) == 0 {
+            return None;
+        }
+        idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+        for a in 0..3 {
+            o[a] += ci[a] * cell;
+        }
+        s = cell;
+        path.push(idx);
+    }
+    (o == origin && s == size).then_some(path)
+}
+
+/// The deepest existing interior node on the way to region `(origin,
+/// size)` and the child slot of it that leads there: (parent index, bit,
+/// slot origin, slot size, occupied). The slot is the region itself when
+/// its parent exists, otherwise a larger empty region that contains it.
+fn locate_slot(
+    nodes: &[GpuNode],
+    root: u32,
+    root_size: i64,
+    origin: [i64; 3],
+    size: i64,
+) -> Option<(u32, u32, [i64; 3], i64, bool)> {
+    if origin.iter().any(|&o| o < 0 || o + size > root_size) {
+        return None;
+    }
+    let (mut idx, mut o, mut s) = (root, [0i64; 3], root_size);
+    loop {
+        let n = &nodes[idx as usize];
+        if !is_inner(n) {
+            return None; // inside a block: its own refinement covers this
+        }
+        let cell = s / 4;
+        let ci = [0, 1, 2].map(|a| (origin[a] - o[a]) / cell);
+        let bit = (ci[0] + ci[1] * 4 + ci[2] * 16) as u32;
+        let co = [0, 1, 2].map(|a| o[a] + ci[a] * cell);
+        let mask = mask_of(n);
+        let occupied = mask & (1u64 << bit) != 0;
+        if cell == size || !occupied {
+            return Some((idx, bit, co, cell, occupied));
+        }
+        idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+        o = co;
+        s = cell;
+    }
+}
+
+/// Which faces of its region (-x, +x, -y, +y, -z, +z) does a freshly built
+/// interior node's content touch?
+fn faces_touched(node: &BNode) -> [bool; 6] {
+    // cells of a 4x4x4 mask lying on each face
+    const FACE: [u64; 6] = [
+        0x1111_1111_1111_1111, // x = 0
+        0x8888_8888_8888_8888, // x = 3
+        0x000F_000F_000F_000F, // y = 0
+        0xF000_F000_F000_F000, // y = 3
+        0x0000_0000_0000_FFFF, // z = 0
+        0xFFFF_0000_0000_0000, // z = 3
+    ];
+    let mut out = [false; 6];
+    let BNode::Inner { mask, children, .. } = node else {
+        return out;
+    };
+    let mut rank = 0;
+    for bit in 0..64 {
+        if mask & (1u64 << bit) == 0 {
+            continue;
+        }
+        let child = &children[rank];
+        rank += 1;
+        for (f, face) in FACE.iter().enumerate() {
+            if face & (1u64 << bit) == 0 {
+                continue;
+            }
+            out[f] |= match child {
+                BNode::Leaf { mask: m, .. } => m & face != 0,
+                _ => true,
+            };
+        }
+    }
+    out
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    normals: Vec<u16>,
+    node_alloc: Alloc,
+    mat_alloc: Alloc,
+    trees: Vec<TreeDesc>,
+    registry: MaterialRegistry,
+    gen_angle: f64,
+    hysteresis: f64,
+    pending: HashMap<Key, Task>,
+    /// Regions whose content was just replaced: their new blocks may need
+    /// refining again (a camera that jumped is several levels behind).
+    recheck: Vec<Key>,
+    last_cam: [f64; 3],
+}
+
+impl Worker {
+    fn run(&mut self) {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2).max(1))
+            .unwrap_or(4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("lod-gen-{i}"))
+            .build()
+            .expect("stream pool");
+        let nap = std::time::Duration::from_millis(2);
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            let (cam, cam_gen) = {
+                let c = self.shared.camera.lock().unwrap();
+                (*c, self.shared.cam_gen.load(Ordering::Relaxed))
+            };
+            let Some(cam) = cam else {
+                std::thread::sleep(nap);
+                continue;
+            };
+            if self.shared.stats.queued_bytes.load(Ordering::Relaxed) > QUEUE_HIGH_WATER {
+                std::thread::sleep(nap);
+                continue;
+            }
+            self.plan(cam);
+            let batch = self.select(cam);
+            self.shared.stats.pending.store(self.pending.len(), Ordering::Relaxed);
+            if batch.is_empty() {
+                self.shared.planned_gen.store(cam_gen, Ordering::Relaxed);
+                self.shared.idle.store(true, Ordering::Relaxed);
+                std::thread::sleep(nap);
+                continue;
+            }
+            self.shared.idle.store(false, Ordering::Relaxed);
+
+            let (trees, reg, ga) = (&self.trees, &self.registry, self.gen_angle);
+            let results: Vec<(Task, Option<BNode>)> = pool.install(|| {
+                use rayon::prelude::*;
+                batch
+                    .into_par_iter()
+                    .map(|t| {
+                        let tree = &trees[t.key.tree as usize];
+                        let node = match t.kind {
+                            Kind::Refine => subdivide(
+                                tree.source.as_ref(),
+                                &BuildParams {
+                                    depth: tree.depth,
+                                    anchor_vox: tree.anchor(cam),
+                                    gen_angle: ga,
+                                },
+                                reg,
+                                t.key.origin,
+                                t.key.size,
+                                t.levels,
+                            ),
+                            Kind::Coarsen => {
+                                sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
+                            }
+                            Kind::Probe => build_node(
+                                tree.source.as_ref(),
+                                &BuildParams {
+                                    depth: tree.depth,
+                                    anchor_vox: tree.anchor(cam),
+                                    gen_angle: ga,
+                                },
+                                reg,
+                                t.key.origin,
+                                t.key.size,
+                                t.levels,
+                            ),
+                        };
+                        (t, node)
+                    })
+                    .collect()
+            });
+
+            let mut writes = Vec::new();
+            {
+                let shared = self.shared.clone();
+                let mut nodes = shared.nodes.write().unwrap();
+                for (t, node) in results {
+                    // where does the new content reach the edge of its region?
+                    let touched = match (&node, t.kind) {
+                        (Some(n), Kind::Refine | Kind::Probe) => faces_touched(n),
+                        _ => [false; 6],
+                    };
+                    if !self.apply(&mut nodes, &t, node, &mut writes) {
+                        continue;
+                    }
+                    self.merge_up(&mut nodes, t.key, &mut writes);
+                    match t.kind {
+                        Kind::Refine => {
+                            self.recheck.push(t.key);
+                            shared.stats.refined.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Kind::Coarsen => {
+                            shared.stats.coarsened.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Kind::Probe => {
+                            self.recheck.push(t.key);
+                            shared.stats.probed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let tree = &self.trees[t.key.tree as usize];
+                    for (f, _) in touched.iter().enumerate().filter(|(_, &on)| on) {
+                        let mut o = t.key.origin;
+                        o[f / 2] += if f % 2 == 0 { -t.key.size } else { t.key.size };
+                        // the empty slot (possibly a larger one) on that side
+                        if let Some((_, _, so, ss, false)) =
+                            locate_slot(&nodes, tree.root, tree.size(), o, t.key.size)
+                        {
+                            // deep enough to reach the level just built
+                            let extra = ((ss / t.key.size).trailing_zeros() / 2).min(2);
+                            let key = Key {
+                                tree: t.key.tree,
+                                origin: so,
+                                size: ss,
+                            };
+                            self.pending.entry(key).or_insert(Task {
+                                key,
+                                kind: Kind::Probe,
+                                prio: t.prio,
+                                levels: t.levels + extra,
+                            });
+                        }
+                    }
+                }
+            }
+            let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
+            self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.shared.queue.lock().unwrap().extend(writes);
+            self.shared
+                .stats
+                .nodes_top
+                .store(self.node_alloc.top as usize, Ordering::Relaxed);
+            self.shared
+                .stats
+                .mats_top
+                .store(self.mat_alloc.top as usize, Ordering::Relaxed);
+            self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Find blocks whose LOD decision changed since the last plan.
+    fn plan(&mut self, cam: [f64; 3]) {
+        let shared = self.shared.clone();
+        let nodes = shared.nodes.read().unwrap();
+        let mut found = Vec::new();
+        for (ti, tree) in self.trees.iter().enumerate() {
+            let anchor = tree.anchor(cam);
+            let prev = tree.anchor(self.last_cam);
+            let delta = (0..3)
+                .map(|a| (anchor[a] - prev[a]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if delta > 0.0 {
+                self.visit(&nodes, ti, tree.root, [0; 3], tree.size(), &anchor, delta, &mut found);
+            }
+        }
+        for key in std::mem::take(&mut self.recheck) {
+            let tree = &self.trees[key.tree as usize];
+            if let Some(path) = locate(&nodes, tree.root, tree.size(), key.origin, key.size) {
+                let idx = *path.last().unwrap();
+                if is_inner(&nodes[idx as usize]) {
+                    let anchor = tree.anchor(cam);
+                    self.visit(
+                        &nodes,
+                        key.tree as usize,
+                        idx,
+                        key.origin,
+                        key.size,
+                        &anchor,
+                        f64::INFINITY,
+                        &mut found,
+                    );
+                }
+            }
+        }
+        drop(nodes);
+        for t in found {
+            self.pending.insert(t.key, t);
+        }
+        self.last_cam = cam;
+    }
+
+    /// Examine the children of interior node `idx`. `delta` is how far the
+    /// anchor moved since this subtree was last consistent: a subtree with
+    /// no LOD boundary within `delta` of it cannot have changed and is
+    /// skipped whole.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &self,
+        nodes: &[GpuNode],
+        tree: usize,
+        idx: u32,
+        origin: [i64; 3],
+        size: i64,
+        anchor: &[f64; 3],
+        delta: f64,
+        out: &mut Vec<Task>,
+    ) {
+        let n = &nodes[idx as usize];
+        let cell = size / 4;
+        let mask = mask_of(n);
+        let mut rank = 0u32;
+        let ga = self.gen_angle;
+        for bit in 0..64i64 {
+            let co = [
+                origin[0] + (bit & 3) * cell,
+                origin[1] + ((bit >> 2) & 3) * cell,
+                origin[2] + ((bit >> 4) & 3) * cell,
+            ];
+            if mask & (1u64 << bit) == 0 {
+                // Empty stays empty. A block that refining removed (a
+                // conservative coarse cell with nothing in it, the buried
+                // part of the thicker coarse shell) is not brought back
+                // when the camera retreats: what is empty at a finer
+                // resolution has every neighbouring surface above it, so it
+                // is never an exposed face at a coarser one.
+                continue;
+            }
+            let cidx = n.base + rank;
+            rank += 1;
+            let c = &nodes[cidx as usize];
+            let d = aabb_dist(anchor, co, cell);
+            let key = Key {
+                tree: tree as u8,
+                origin: co,
+                size: cell,
+            };
+            if is_inner(c) {
+                let ccell = (cell / 4) as f64;
+                if ccell < d * ga * self.hysteresis {
+                    out.push(Task {
+                        key,
+                        kind: Kind::Coarsen,
+                        prio: 0.0,
+                        levels: 0,
+                    });
+                } else if delta.is_infinite() || {
+                    // sampling cells in this subtree are powers of four up
+                    // to cell/4; one of them must have a boundary - between
+                    // "refine" at s/ga and "coarsen" at s/(ga*hyst) - within
+                    // delta of the subtree's distance range
+                    let lo = ((d - delta).max(0.0) * ga * self.hysteresis).max(1.0);
+                    let hi = (d + cell as f64 * 1.7321 + delta) * ga;
+                    let s = 4f64.powi((lo.ln() / 4f64.ln()).ceil() as i32);
+                    s <= hi && s <= ccell
+                } {
+                    self.visit(nodes, tree, cidx, co, cell, anchor, delta, out);
+                }
+            } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hysteresis {
+                out.push(Task {
+                    key,
+                    kind: Kind::Coarsen,
+                    prio: 0.0,
+                    levels: 0,
+                });
+            } else if let Some(sc) = sampled_cell(c, cell) {
+                if sc as f64 >= d * ga {
+                    // rebuild down to one level finer than it is known at
+                    let have = (sc.trailing_zeros() / 2) as i64;
+                    let node_lvl = (cell.trailing_zeros() / 2) as i64;
+                    out.push(Task {
+                        key,
+                        kind: Kind::Refine,
+                        prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
+                        levels: (node_lvl - have).clamp(1, 2) as u32,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Take the most urgent batch, checking each candidate against the
+    /// current tree and camera (the tree has moved on since it was planned).
+    fn select(&mut self, cam: [f64; 3]) -> Vec<Task> {
+        let shared = self.shared.clone();
+        let nodes = shared.nodes.read().unwrap();
+        let (ga, hyst) = (self.gen_angle, self.hysteresis);
+        let trees = &self.trees;
+        // still wanted? refresh the priority while at it
+        let valid = |t: &mut Task| -> bool {
+            let tree = &trees[t.key.tree as usize];
+            if t.kind == Kind::Probe {
+                // still exactly an empty slot
+                return matches!(
+                    locate_slot(&nodes, tree.root, tree.size(), t.key.origin, t.key.size),
+                    Some((_, _, so, ss, false)) if so == t.key.origin && ss == t.key.size
+                );
+            }
+            let Some(path) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size)
+            else {
+                return false;
+            };
+            let n = &nodes[*path.last().unwrap() as usize];
+            let d = aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size);
+            match t.kind {
+                Kind::Refine => match sampled_cell(n, t.key.size) {
+                    Some(sc) if sc as f64 >= d * ga => {
+                        t.prio = (sc as f64 / (d * ga).max(1e-9)) as f32;
+                        true
+                    }
+                    _ => false,
+                },
+                Kind::Coarsen => {
+                    (is_inner(n) || over_resolved(n, t.key.size))
+                        && ((t.key.size / 4) as f64) < d * ga * hyst
+                        && path.len() > 1
+                }
+                Kind::Probe => unreachable!(),
+            }
+        };
+        // worst refinements first; a quarter of a full batch is coarsening,
+        // so memory is handed back even while the camera keeps moving
+        let (mut refine, coarsen): (Vec<Task>, Vec<Task>) = self
+            .pending
+            .values()
+            .copied()
+            .partition(|t| t.kind != Kind::Coarsen);
+        refine.sort_unstable_by(|a, b| b.prio.partial_cmp(&a.prio).unwrap());
+        let mut batch = Vec::with_capacity(BATCH);
+        let coarsen_share = coarsen.len().min(BATCH / 4);
+        for mut t in refine {
+            if batch.len() >= BATCH - coarsen_share {
+                break;
+            }
+            self.pending.remove(&t.key);
+            if valid(&mut t) {
+                batch.push(t);
+            }
+        }
+        for mut t in coarsen {
+            if batch.len() >= BATCH {
+                break;
+            }
+            self.pending.remove(&t.key);
+            if valid(&mut t) {
+                batch.push(t);
+            }
+        }
+        batch
+    }
+
+    /// Blocks owned by the subtree of node `idx` (not `idx` itself).
+    fn collect(nodes: &[GpuNode], idx: u32, node_blocks: &mut Vec<(u32, usize)>, mat_blocks: &mut Vec<(u32, usize)>) {
+        let n = &nodes[idx as usize];
+        let count = mask_of(n).count_ones() as usize;
+        if n.meta & META_LEAF != 0 {
+            mat_blocks.push((n.base, count));
+        } else if n.meta & META_HOMOG == 0 {
+            node_blocks.push((n.base, count));
+            for i in 0..count as u32 {
+                Self::collect(nodes, n.base + i, node_blocks, mat_blocks);
+            }
+        }
+    }
+
+    /// Write `node` at index `idx`, allocating whatever hangs below it.
+    /// Returns false (having allocated nothing that is not recorded in
+    /// `taken`) when space ran out.
+    #[allow(clippy::too_many_arguments)]
+    fn emplace(
+        &mut self,
+        nodes: &mut [GpuNode],
+        idx: u32,
+        node: BNode,
+        writes: &mut Vec<Write>,
+        taken_nodes: &mut Vec<(u32, usize)>,
+        taken_mats: &mut Vec<(u32, usize)>,
+    ) -> bool {
+        self.normals[idx as usize] = oct_encode(node.normal());
+        match node {
+            BNode::Leaf { mask, mats, avg, class, .. } => {
+                let Some(off) = self.mat_alloc.alloc(mats.len()) else {
+                    return false;
+                };
+                taken_mats.push((off, mats.len()));
+                nodes[idx as usize] = GpuNode {
+                    mask: [mask as u32, (mask >> 32) as u32],
+                    base: off,
+                    meta: meta_of(avg, META_LEAF, class, 0),
+                };
+                writes.push(Write {
+                    target: Target::Mats,
+                    offset: off as u64,
+                    data: mats,
+                });
+            }
+            BNode::Homog { material, avg, class, res, .. } => {
+                nodes[idx as usize] = GpuNode {
+                    mask: [u32::MAX, u32::MAX],
+                    base: material as u32,
+                    meta: meta_of(avg, META_HOMOG, class, res),
+                };
+            }
+            BNode::Inner { mask, children, avg, class, .. } => {
+                let n = children.len();
+                let Some(base) = self.node_alloc.alloc(n) else {
+                    return false;
+                };
+                taken_nodes.push((base, n));
+                for (i, child) in children.into_iter().enumerate() {
+                    if !self.emplace(nodes, base + i as u32, child, writes, taken_nodes, taken_mats) {
+                        return false;
+                    }
+                }
+                nodes[idx as usize] = GpuNode {
+                    mask: [mask as u32, (mask >> 32) as u32],
+                    base,
+                    meta: meta_of(avg, 0, class, 0),
+                };
+                self.push_block(nodes, base, n, writes);
+            }
+        }
+        true
+    }
+
+    /// Queue the node and normal bytes of `n` nodes starting at `base`.
+    fn push_block(&self, nodes: &[GpuNode], base: u32, n: usize, writes: &mut Vec<Write>) {
+        let (b, e) = (base as usize, base as usize + n);
+        writes.push(Write {
+            target: Target::Nodes,
+            offset: b as u64 * 16,
+            data: bytemuck::cast_slice(&nodes[b..e]).to_vec(),
+        });
+        writes.push(Write {
+            target: Target::Normals,
+            offset: b as u64 * 2,
+            data: bytemuck::cast_slice(&self.normals[b..e]).to_vec(),
+        });
+    }
+
+    /// Merge fully solid interior nodes above the region `key` into single
+    /// homogeneous nodes, as the builder does: an interior node whose 64
+    /// children are all solid blocks is one solid block.
+    fn merge_up(&mut self, nodes: &mut [GpuNode], mut key: Key, writes: &mut Vec<Write>) {
+        let tree = &self.trees[key.tree as usize];
+        let (root, root_size) = (tree.root, tree.size());
+        loop {
+            let psize = key.size * 4;
+            if psize >= root_size {
+                return; // the root stays an interior node
+            }
+            let porigin = key.origin.map(|o| o.div_euclid(psize) * psize);
+            let Some(path) = locate(nodes, root, root_size, porigin, psize) else {
+                return;
+            };
+            let pidx = *path.last().unwrap();
+            let p = nodes[pidx as usize];
+            if !is_inner(&p) || mask_of(&p) != u64::MAX {
+                return;
+            }
+            let base = p.base as usize;
+            if !nodes[base..base + 64].iter().all(|k| k.meta & META_HOMOG != 0) {
+                return;
+            }
+            let mut counts = [0u16; 256];
+            let (mut res, mut exact) = (0u8, true);
+            let mut avg = [0f32; 3];
+            let mut nsum = [0f32; 3];
+            for i in 0..64 {
+                let k = &nodes[base + i];
+                let m = k.base as u8;
+                counts[m as usize] += 1;
+                let r = homog_res(k.meta);
+                if r != RES_EXACT {
+                    exact = false;
+                    res = res.max(r);
+                }
+                // a sampled block's colour is its material's, exactly; a
+                // merged one's is whatever its meta kept of the mean
+                let a = self.registry.albedo(m);
+                let stored = meta_avg(k.meta);
+                let a = if meta_avg(meta_of(a, 0, 0, 0)) == stored { a } else { stored };
+                let n = oct_decode(self.normals[base + i]);
+                for c in 0..3 {
+                    avg[c] += a[c] / 64.0;
+                    nsum[c] += n[c];
+                }
+            }
+            let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
+            let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
+                .sqrt()
+                .max(1e-6);
+            nodes[pidx as usize] = GpuNode {
+                mask: [u32::MAX, u32::MAX],
+                base: dominant as u32,
+                meta: meta_of(
+                    avg,
+                    META_HOMOG,
+                    class_of(&self.registry, dominant),
+                    if exact { RES_EXACT } else { res },
+                ),
+            };
+            self.normals[pidx as usize] =
+                oct_encode([nsum[0] / nlen, nsum[1] / nlen, nsum[2] / nlen]);
+            self.push_block(nodes, pidx, 1, writes);
+            self.node_alloc.free(p.base, 64);
+            key = Key {
+                tree: key.tree,
+                origin: porigin,
+                size: psize,
+            };
+        }
+    }
+
+    /// Replace the subtree at the task's region with `new`. Returns whether
+    /// anything changed.
+    fn apply(&mut self, nodes: &mut [GpuNode], t: &Task, new: Option<BNode>, writes: &mut Vec<Write>) -> bool {
+        let tree = &self.trees[t.key.tree as usize];
+        let (root, root_size) = (tree.root, tree.size());
+        if t.kind == Kind::Probe {
+            let Some(node) = new else {
+                return false; // the slot really is empty
+            };
+            let Some((pidx, bit, so, ss, false)) =
+                locate_slot(nodes, root, root_size, t.key.origin, t.key.size)
+            else {
+                return false;
+            };
+            if so != t.key.origin || ss != t.key.size {
+                return false;
+            }
+            // give the parent a children block with one more slot
+            let p = nodes[pidx as usize];
+            let pmask = mask_of(&p);
+            let count = pmask.count_ones() as usize;
+            let rank = (pmask & ((1u64 << bit) - 1)).count_ones() as usize;
+            let Some(nb) = self.node_alloc.alloc(count + 1) else {
+                self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            let mark = writes.len();
+            let (mut tn, mut tm) = (Vec::new(), Vec::new());
+            if !self.emplace(nodes, nb + rank as u32, node, writes, &mut tn, &mut tm) {
+                writes.truncate(mark);
+                for (o, n) in tn {
+                    self.node_alloc.free(o, n);
+                }
+                for (o, n) in tm {
+                    self.mat_alloc.free(o, n);
+                }
+                self.node_alloc.free(nb, count + 1);
+                self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            for i in 0..count {
+                let dst = nb as usize + if i < rank { i } else { i + 1 };
+                nodes[dst] = nodes[p.base as usize + i];
+                self.normals[dst] = self.normals[p.base as usize + i];
+            }
+            self.push_block(nodes, nb, count + 1, writes);
+            let nm = pmask | (1u64 << bit);
+            nodes[pidx as usize].mask = [nm as u32, (nm >> 32) as u32];
+            nodes[pidx as usize].base = nb;
+            self.push_block(nodes, pidx, 1, writes);
+            self.node_alloc.free(p.base, count);
+            return true;
+        }
+        let Some(path) = locate(nodes, root, root_size, t.key.origin, t.key.size) else {
+            return false;
+        };
+        let idx = *path.last().unwrap();
+        // the plan is stale if the node changed kind in the meantime
+        let cur = nodes[idx as usize];
+        match t.kind {
+            Kind::Refine if is_inner(&cur) => return false,
+            Kind::Coarsen if !is_inner(&cur) && !over_resolved(&cur, t.key.size) => return false,
+            _ => {}
+        }
+        // an interior node emptied out by a coarsening sample would leave
+        // its parent's slot empty: that is a removal, handled below
+        let mut old_nodes = Vec::new();
+        let mut old_mats = Vec::new();
+        Self::collect(nodes, idx, &mut old_nodes, &mut old_mats);
+
+        match new {
+            Some(node) => {
+                let mark = writes.len();
+                let old_normal = self.normals[idx as usize];
+                let (mut tn, mut tm) = (Vec::new(), Vec::new());
+                if !self.emplace(nodes, idx, node, writes, &mut tn, &mut tm) {
+                    self.normals[idx as usize] = old_normal;
+                    // no room: undo and leave the old subtree in place
+                    writes.truncate(mark);
+                    for (o, n) in tn {
+                        self.node_alloc.free(o, n);
+                    }
+                    for (o, n) in tm {
+                        self.mat_alloc.free(o, n);
+                    }
+                    nodes[idx as usize] = cur;
+                    self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                // the link: this node now points at the new subtree
+                self.push_block(nodes, idx, 1, writes);
+            }
+            None => {
+                // nothing there at this resolution: unlink from the parent,
+                // and any ancestor that empties with it
+                let mut level = path.len() - 1;
+                loop {
+                    if level == 0 {
+                        // the root has nothing left
+                        nodes[root as usize].mask = [0, 0];
+                        self.push_block(nodes, root, 1, writes);
+                        break;
+                    }
+                    let (child, pidx) = (path[level], path[level - 1]);
+                    let p = nodes[pidx as usize];
+                    let pmask = mask_of(&p);
+                    let count = pmask.count_ones() as usize;
+                    let rank = (child - p.base) as usize;
+                    if count == 1 {
+                        // parent empties too
+                        old_nodes.push((p.base, 1));
+                        level -= 1;
+                        continue;
+                    }
+                    // the set bit of rank `rank`
+                    let mut m = pmask;
+                    for _ in 0..rank {
+                        m &= m - 1;
+                    }
+                    let bit = m.trailing_zeros();
+                    let Some(nb) = self.node_alloc.alloc(count - 1) else {
+                        self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    };
+                    let mut j = nb as usize;
+                    for i in 0..count {
+                        if i != rank {
+                            nodes[j] = nodes[p.base as usize + i];
+                            self.normals[j] = self.normals[p.base as usize + i];
+                            j += 1;
+                        }
+                    }
+                    self.push_block(nodes, nb, count - 1, writes);
+                    let nm = pmask & !(1u64 << bit);
+                    nodes[pidx as usize].mask = [nm as u32, (nm >> 32) as u32];
+                    nodes[pidx as usize].base = nb;
+                    self.push_block(nodes, pidx, 1, writes);
+                    old_nodes.push((p.base, count));
+                    break;
+                }
+            }
+        }
+        // only now may the replaced blocks be reused (see module docs)
+        for (o, n) in old_nodes {
+            self.node_alloc.free(o, n);
+        }
+        for (o, n) in old_mats {
+            self.mat_alloc.free(o, n);
+        }
+        true
+    }
+}
