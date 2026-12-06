@@ -51,9 +51,24 @@ impl Gpu {
 
             let mut inst_exts: Vec<*const i8> = Vec::new();
             if need_surface_ext {
-                inst_exts.push(ash::khr::surface::NAME.as_ptr());
-                inst_exts.push(ash::khr::wayland_surface::NAME.as_ptr());
-                inst_exts.push(ash::khr::xcb_surface::NAME.as_ptr());
+                // request only what the loader actually offers (e.g. pure-
+                // Wayland systems may lack xcb)
+                let avail = entry.enumerate_instance_extension_properties(None)?;
+                let has = |name: &std::ffi::CStr| {
+                    avail
+                        .iter()
+                        .any(|p| p.extension_name_as_c_str() == Ok(name))
+                };
+                for name in [
+                    ash::khr::surface::NAME,
+                    ash::khr::wayland_surface::NAME,
+                    ash::khr::xcb_surface::NAME,
+                    ash::khr::xlib_surface::NAME,
+                ] {
+                    if has(name) {
+                        inst_exts.push(name.as_ptr());
+                    }
+                }
             }
 
             let instance = entry.create_instance(

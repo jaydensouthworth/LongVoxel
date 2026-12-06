@@ -1,4 +1,6 @@
-//! LongVoxel test harness. Headless render → PNG, with GPU timing.
+//! LongVoxel test harness. Headless render → PNG, or interactive viewer.
+
+mod viewer;
 
 use anyhow::Result;
 use ash::vk;
@@ -25,6 +27,7 @@ struct Args {
     debug: f32,
     no_beam: bool,
     gen_bias: f32,
+    view: bool,
 }
 
 fn parse_args() -> Args {
@@ -42,6 +45,7 @@ fn parse_args() -> Args {
         debug: 0.0,
         no_beam: false,
         gen_bias: 0.85,
+        view: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -62,6 +66,7 @@ fn parse_args() -> Args {
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
             "--debug" => a.debug = val().parse().unwrap(),
             "--no-beam" => a.no_beam = true,
+            "--view" => a.view = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -120,14 +125,7 @@ fn main() -> Result<()> {
         }
     };
 
-    let mut gpu = Gpu::new(false)?;
-    let mut renderer = HeadlessRenderer::new(
-        &mut gpu,
-        args.width,
-        args.height,
-        voxel_engine::shaders::TRACE,
-        voxel_engine::shaders::BEAM,
-    )?;
+    let mut gpu = Gpu::new(args.view)?;
 
     // upload world
     let node_bytes: &[u8] = bytemuck::cast_slice(&world.nodes);
@@ -154,6 +152,34 @@ fn main() -> Result<()> {
     gpu.upload_to_buffer(&node_buf, 0, node_bytes)?;
     gpu.upload_to_buffer(&mat_buf, 0, mat_bytes)?;
     gpu.upload_to_buffer(&normal_buf, 0, normal_bytes)?;
+
+    if args.view {
+        return viewer::run(
+            gpu,
+            node_buf,
+            mat_buf,
+            normal_buf,
+            viewer::ViewerConfig {
+                width: args.width,
+                height: args.height,
+                lod_bias: args.lod_bias,
+                debug: args.debug,
+                beam: !args.no_beam,
+                root_size_vox: world.root_size_vox as u32,
+                spawn: pos,
+                yaw: args.yaw_deg.to_radians(),
+                pitch: args.pitch_deg.to_radians(),
+            },
+        );
+    }
+
+    let mut renderer = HeadlessRenderer::new(
+        &mut gpu,
+        args.width,
+        args.height,
+        voxel_engine::shaders::TRACE,
+        voxel_engine::shaders::BEAM,
+    )?;
     renderer.bind_world(&gpu, &node_buf, &mat_buf, &normal_buf);
 
     let cam = Camera {
@@ -168,8 +194,8 @@ fn main() -> Result<()> {
         [0.0, 0.0, 0.0, 0.0]
     } else {
         [
-            renderer.beam_grid.0 as f32,
-            renderer.beam_grid.1 as f32,
+            renderer.beam_grid().0 as f32,
+            renderer.beam_grid().1 as f32,
             0.0,
             0.0,
         ]

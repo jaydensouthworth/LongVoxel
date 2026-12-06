@@ -3,6 +3,7 @@ pub mod cache;
 pub mod gpu;
 pub mod headless;
 pub mod noise;
+pub mod renderer;
 pub mod source;
 pub mod types;
 pub mod world;

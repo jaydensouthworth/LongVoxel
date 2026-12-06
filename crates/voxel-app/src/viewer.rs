@@ -1,0 +1,678 @@
+//! Interactive windowed viewer: flycam + uncapped present for honest
+//! frame-pacing numbers (1% lows) on a moving camera.
+
+use anyhow::Result;
+use ash::vk;
+use glam::Vec3;
+use std::collections::HashSet;
+use std::time::Instant;
+use voxel_engine::gpu::{Buffer, Gpu};
+use voxel_engine::renderer::{TraceRenderer, COLOR_SUBRANGE};
+use voxel_engine::types::Camera;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+pub struct ViewerConfig {
+    pub width: u32,
+    pub height: u32,
+    pub lod_bias: f32,
+    pub debug: f32,
+    pub beam: bool,
+    pub root_size_vox: u32,
+    pub spawn: Vec3, // meters
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+const FRAMES_IN_FLIGHT: usize = 2;
+
+struct SwapCtx {
+    loader: ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    extent: vk::Extent2D,
+    render_done: Vec<vk::Semaphore>, // per swapchain image
+}
+
+struct Frame {
+    cb: vk::CommandBuffer,
+    acquire: vk::Semaphore,
+    fence: vk::Fence,
+}
+
+pub fn run(
+    gpu: Gpu,
+    node_buf: Buffer,
+    mat_buf: Buffer,
+    normal_buf: Buffer,
+    cfg: ViewerConfig,
+) -> Result<()> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        cfg,
+        gpu: Some(gpu),
+        node_buf: Some(node_buf),
+        mat_buf: Some(mat_buf),
+        normal_buf: Some(normal_buf),
+        window: None,
+        surface_loader: None,
+        surface: vk::SurfaceKHR::null(),
+        swap: None,
+        frames: Vec::new(),
+        renderer: None,
+        frame_idx: 0,
+        cam: Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y: 60f32.to_radians(),
+        },
+        keys: HashSet::new(),
+        locked: false,
+        speed: 40.0,
+        last_frame: Instant::now(),
+        dts: Vec::with_capacity(4096),
+        last_report: Instant::now(),
+        time0: Instant::now(),
+        needs_recreate: false,
+    };
+    app.cam.pos = app.cfg.spawn;
+    app.cam.yaw = app.cfg.yaw;
+    app.cam.pitch = app.cfg.pitch;
+    event_loop.run_app(&mut app)?;
+    app.cleanup();
+    Ok(())
+}
+
+struct App {
+    cfg: ViewerConfig,
+    gpu: Option<Gpu>,
+    node_buf: Option<Buffer>,
+    mat_buf: Option<Buffer>,
+    normal_buf: Option<Buffer>,
+    window: Option<Window>,
+    surface_loader: Option<ash::khr::surface::Instance>,
+    surface: vk::SurfaceKHR,
+    swap: Option<SwapCtx>,
+    frames: Vec<Frame>,
+    renderer: Option<TraceRenderer>,
+    frame_idx: u64,
+    cam: Camera,
+    keys: HashSet<KeyCode>,
+    locked: bool,
+    speed: f32, // m/s
+    last_frame: Instant,
+    dts: Vec<f32>,
+    last_report: Instant,
+    time0: Instant,
+    needs_recreate: bool,
+}
+
+impl App {
+    fn create_swapchain(&mut self) -> Result<()> {
+        let gpu = self.gpu.as_ref().unwrap();
+        let window = self.window.as_ref().unwrap();
+        let sl = self.surface_loader.as_ref().unwrap();
+        let size = window.inner_size();
+        unsafe {
+            let caps = sl.get_physical_device_surface_capabilities(gpu.pdev, self.surface)?;
+            let formats = sl.get_physical_device_surface_formats(gpu.pdev, self.surface)?;
+            let modes =
+                sl.get_physical_device_surface_present_modes(gpu.pdev, self.surface)?;
+            // shader already writes gamma-encoded values: pick a UNORM
+            // (non-sRGB) format so the blit doesn't re-encode
+            let format = formats
+                .iter()
+                .find(|f| {
+                    f.format == vk::Format::B8G8R8A8_UNORM
+                        || f.format == vk::Format::R8G8B8A8_UNORM
+                })
+                .copied()
+                .unwrap_or(formats[0]);
+            let present_mode = [
+                vk::PresentModeKHR::IMMEDIATE,
+                vk::PresentModeKHR::MAILBOX,
+                vk::PresentModeKHR::FIFO,
+            ]
+            .into_iter()
+            .find(|m| modes.contains(m))
+            .unwrap();
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: size.width.clamp(
+                        caps.min_image_extent.width,
+                        caps.max_image_extent.width,
+                    ),
+                    height: size.height.clamp(
+                        caps.min_image_extent.height,
+                        caps.max_image_extent.height,
+                    ),
+                }
+            };
+            let mut count = (caps.min_image_count + 1).max(3);
+            if caps.max_image_count > 0 {
+                count = count.min(caps.max_image_count);
+            }
+            let loader = ash::khr::swapchain::Device::new(&gpu.instance, &gpu.device);
+            let swapchain = loader.create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .surface(self.surface)
+                    .min_image_count(count)
+                    .image_format(format.format)
+                    .image_color_space(format.color_space)
+                    .image_extent(extent)
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .pre_transform(caps.current_transform)
+                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .present_mode(present_mode)
+                    .clipped(true),
+                None,
+            )?;
+            let images = loader.get_swapchain_images(swapchain)?;
+            let render_done: Vec<vk::Semaphore> = images
+                .iter()
+                .map(|_| {
+                    gpu.device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                        .unwrap()
+                })
+                .collect();
+            log::info!(
+                "swapchain {}x{} {:?} {:?} x{}",
+                extent.width,
+                extent.height,
+                format.format,
+                present_mode,
+                images.len()
+            );
+            self.swap = Some(SwapCtx {
+                loader,
+                swapchain,
+                images,
+                extent,
+                render_done,
+            });
+        }
+        Ok(())
+    }
+
+    fn destroy_swapchain(&mut self) {
+        if let Some(swap) = self.swap.take() {
+            let gpu = self.gpu.as_ref().unwrap();
+            unsafe {
+                for s in swap.render_done {
+                    gpu.device.destroy_semaphore(s, None);
+                }
+                swap.loader.destroy_swapchain(swap.swapchain, None);
+            }
+        }
+    }
+
+    fn create_renderer(&mut self) -> Result<()> {
+        let extent = self.swap.as_ref().unwrap().extent;
+        let gpu = self.gpu.as_mut().unwrap();
+        let mut renderer = TraceRenderer::new(
+            gpu,
+            extent.width,
+            extent.height,
+            voxel_engine::shaders::TRACE,
+            voxel_engine::shaders::BEAM,
+        )?;
+        renderer.bind_world(
+            gpu,
+            self.node_buf.as_ref().unwrap(),
+            self.mat_buf.as_ref().unwrap(),
+            self.normal_buf.as_ref().unwrap(),
+        );
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn recreate(&mut self) -> Result<()> {
+        let gpu = self.gpu.as_ref().unwrap();
+        unsafe { gpu.device.device_wait_idle()? };
+        self.destroy_swapchain();
+        if let Some(r) = self.renderer.take() {
+            r.destroy(self.gpu.as_mut().unwrap());
+        }
+        self.create_swapchain()?;
+        self.create_renderer()?;
+        self.needs_recreate = false;
+        Ok(())
+    }
+
+    fn integrate_input(&mut self, dt: f32) {
+        let b = self.cam.basis();
+        let mut v = Vec3::ZERO;
+        let k = &self.keys;
+        if k.contains(&KeyCode::KeyW) {
+            v += b.z_axis;
+        }
+        if k.contains(&KeyCode::KeyS) {
+            v -= b.z_axis;
+        }
+        if k.contains(&KeyCode::KeyD) {
+            v += b.x_axis;
+        }
+        if k.contains(&KeyCode::KeyA) {
+            v -= b.x_axis;
+        }
+        if k.contains(&KeyCode::Space) {
+            v += Vec3::Y;
+        }
+        if k.contains(&KeyCode::KeyC) {
+            v -= Vec3::Y;
+        }
+        let mut speed = self.speed;
+        if k.contains(&KeyCode::ShiftLeft) {
+            speed *= 8.0;
+        }
+        if k.contains(&KeyCode::ControlLeft) {
+            speed *= 0.15;
+        }
+        if v.length_squared() > 0.0 {
+            self.cam.pos += v.normalize() * speed * dt;
+        }
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        if self.needs_recreate {
+            self.recreate()?;
+        }
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.integrate_input(dt.min(0.1));
+        if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+            self.dts.push(dt);
+        }
+
+        let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
+        let gpu = self.gpu.as_ref().unwrap();
+        let d = &gpu.device;
+        let frame = &self.frames[slot];
+        let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
+        let renderer = self.renderer.as_ref().unwrap();
+        let swap = self.swap.as_ref().unwrap();
+
+        unsafe {
+            d.wait_for_fences(&[fence], true, u64::MAX)?;
+            let (img_idx, suboptimal) =
+                match swap
+                    .loader
+                    .acquire_next_image(swap.swapchain, u64::MAX, acquire, vk::Fence::null())
+                {
+                    Ok(v) => v,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        self.needs_recreate = true;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            d.reset_fences(&[fence])?;
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+
+            let beam_grid = if self.cfg.beam {
+                [
+                    renderer.beam_grid.0 as f32,
+                    renderer.beam_grid.1 as f32,
+                    0.0,
+                    0.0,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            let push = self.cam.push(
+                swap.extent.width,
+                swap.extent.height,
+                [
+                    self.time0.elapsed().as_secs_f32(),
+                    self.cfg.root_size_vox as f32,
+                    self.cfg.lod_bias,
+                    self.cfg.debug,
+                ],
+                beam_grid,
+            );
+            renderer.record(d, cb, &push, false);
+
+            let swap_img = swap.images[img_idx as usize];
+            let barriers = [
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(renderer.target.raw)
+                    .subresource_range(COLOR_SUBRANGE),
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(COLOR_SUBRANGE),
+            ];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+            let whole = |w: u32, h: u32| {
+                [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: w as i32,
+                        y: h as i32,
+                        z: 1,
+                    },
+                ]
+            };
+            d.cmd_blit_image(
+                cb,
+                renderer.target.raw,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                swap_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::ImageBlit {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    src_offsets: whole(renderer.width, renderer.height),
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offsets: whole(swap.extent.width, swap.extent.height),
+                }],
+                vk::Filter::NEAREST,
+            );
+            let to_present = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::BLIT)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .image(swap_img)
+                .subresource_range(COLOR_SUBRANGE);
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_present)),
+            );
+            d.end_command_buffer(cb)?;
+
+            let render_done = swap.render_done[img_idx as usize];
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(acquire)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(render_done)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            d.queue_submit2(
+                gpu.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&wait)
+                    .command_buffer_infos(&cbi)
+                    .signal_semaphore_infos(&signal)],
+                fence,
+            )?;
+            let swapchains = [swap.swapchain];
+            let indices = [img_idx];
+            let waits = [render_done];
+            match swap.loader.queue_present(
+                gpu.queue,
+                &vk::PresentInfoKHR::default()
+                    .wait_semaphores(&waits)
+                    .swapchains(&swapchains)
+                    .image_indices(&indices),
+            ) {
+                Ok(sub) => {
+                    if sub || suboptimal {
+                        self.needs_recreate = true;
+                    }
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.frame_idx += 1;
+
+        if self.last_report.elapsed().as_secs_f32() > 2.0 && self.dts.len() > 100 {
+            let mut sorted = self.dts.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
+            let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
+            let p999 = sorted[((sorted.len() as f32 * 0.999) as usize).min(sorted.len() - 1)];
+            log::info!(
+                "{} frames: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps | pos {:.0},{:.0},{:.0} speed {:.0} m/s",
+                sorted.len(),
+                1.0 / avg,
+                avg * 1e3,
+                1.0 / p99,
+                p99 * 1e3,
+                1.0 / p999,
+                self.cam.pos.x,
+                self.cam.pos.y,
+                self.cam.pos.z,
+                self.speed,
+            );
+            self.last_report = Instant::now();
+            if self.dts.len() > 20000 {
+                self.dts.clear(); // fresh window after long runs
+            }
+        }
+        Ok(())
+    }
+
+    fn set_locked(&mut self, lock: bool) {
+        if let Some(w) = &self.window {
+            if lock {
+                let _ = w
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
+                w.set_cursor_visible(false);
+            } else {
+                let _ = w.set_cursor_grab(CursorGrabMode::None);
+                w.set_cursor_visible(true);
+            }
+        }
+        self.locked = lock;
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(gpu) = self.gpu.as_ref() {
+            unsafe {
+                let _ = gpu.device.device_wait_idle();
+                for f in &self.frames {
+                    gpu.device.destroy_semaphore(f.acquire, None);
+                    gpu.device.destroy_fence(f.fence, None);
+                    gpu.device.free_command_buffers(gpu.cmd_pool, &[f.cb]);
+                }
+            }
+        }
+        self.frames.clear();
+        self.destroy_swapchain();
+        if let Some(r) = self.renderer.take() {
+            r.destroy(self.gpu.as_mut().unwrap());
+        }
+        if let (Some(sl), true) = (self.surface_loader.as_ref(), self.surface != vk::SurfaceKHR::null()) {
+            unsafe { sl.destroy_surface(self.surface, None) };
+            self.surface = vk::SurfaceKHR::null();
+        }
+        let mut gpu = match self.gpu.take() {
+            Some(g) => g,
+            None => return,
+        };
+        for b in [
+            self.node_buf.take(),
+            self.mat_buf.take(),
+            self.normal_buf.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            gpu.destroy_buffer(b);
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let window = el
+            .create_window(
+                Window::default_attributes()
+                    .with_title("LongVoxel")
+                    .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height)),
+            )
+            .expect("create window");
+        let gpu = self.gpu.as_ref().unwrap();
+        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+        let surface = unsafe {
+            ash_window::create_surface(
+                &gpu.entry,
+                &gpu.instance,
+                window.display_handle().unwrap().as_raw(),
+                window.window_handle().unwrap().as_raw(),
+                None,
+            )
+        }
+        .expect("create surface");
+        self.surface = surface;
+        self.surface_loader = Some(ash::khr::surface::Instance::new(&gpu.entry, &gpu.instance));
+        unsafe {
+            for _ in 0..FRAMES_IN_FLIGHT {
+                let cb = gpu
+                    .device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(gpu.cmd_pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                    .unwrap()[0];
+                self.frames.push(Frame {
+                    cb,
+                    acquire: gpu
+                        .device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                        .unwrap(),
+                    fence: gpu
+                        .device
+                        .create_fence(
+                            &vk::FenceCreateInfo::default()
+                                .flags(vk::FenceCreateFlags::SIGNALED),
+                            None,
+                        )
+                        .unwrap(),
+                });
+            }
+        }
+        self.window = Some(window);
+        self.create_swapchain().expect("swapchain");
+        self.create_renderer().expect("renderer");
+        self.set_locked(true);
+        log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor");
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(_) => {
+                if self.swap.is_some() {
+                    self.needs_recreate = true;
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => {
+                            match code {
+                                KeyCode::Escape => self.set_locked(false),
+                                KeyCode::F11 => {
+                                    if let Some(w) = &self.window {
+                                        w.set_fullscreen(if w.fullscreen().is_some() {
+                                            None
+                                        } else {
+                                            Some(Fullscreen::Borderless(None))
+                                        });
+                                    }
+                                }
+                                KeyCode::KeyQ => el.exit(),
+                                _ => {}
+                            }
+                            self.keys.insert(code);
+                        }
+                        ElementState::Released => {
+                            self.keys.remove(&code);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                if !self.locked {
+                    self.set_locked(true);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                self.speed = (self.speed * 1.2f32.powf(y)).clamp(0.5, 5000.0);
+            }
+            WindowEvent::RedrawRequested => {
+                if self.swap.is_some() {
+                    if let Err(e) = self.draw() {
+                        log::error!("draw failed: {e:#}");
+                        el.exit();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if self.locked {
+                self.cam.yaw += dx as f32 * 0.0022;
+                self.cam.pitch =
+                    (self.cam.pitch - dy as f32 * 0.0022).clamp(-1.55, 1.55);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
