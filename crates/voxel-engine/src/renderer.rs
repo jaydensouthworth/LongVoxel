@@ -1,39 +1,38 @@
-//! Shared trace renderer: beam pre-pass + full-res trace into a storage
-//! image, with optional checkerboard + temporal-reprojection resolve.
+//! Trace renderer: beam pre-pass, primary trace into a G-buffer,
+//! lighting-cache update, deferred shading, temporal resolve.
 //! Headless readback and the windowed viewer both wrap this.
 //!
-//! Bindings: 0 color (rw), 1 nodes, 2 mats, 3 beam t, 4 node normals,
-//! 5 t-out, 6 color history, 7 t history, 8 previous-camera data,
-//! 9 material table.
+//! Bindings (one layout, one set per frame parity):
+//!  0 colour out (rgba16f)   1 nodes             2 material bytes
+//!  3 beam depths            4 node normals      5 depth out
+//!  6 colour history         7 depth history     8 G-buffer (rgba32ui)
+//!  9 material table        10 lighting keys    11 lighting values
+//! 12 frame uniforms        13 lighting requests 14 shaded colour (rgba16f)
+//! 15 min-depth pyramid of the previous frame   16 scheduled ray list
 
+use crate::atmosphere::{sky_terms, Environment};
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::material::MaterialRegistry;
-use crate::types::TracePush;
-use anyhow::Result;
+use crate::types::{FrameParams, FrameSetup};
+use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 
-pub struct TraceRenderer {
-    pub width: u32,
-    pub height: u32,
-    pub beam_grid: (u32, u32),
-    pub target: Image,
-    t_img: [Image; 2],
-    color_prev: Image,
-    beam_buf: Buffer,
-    prevcam_buf: Buffer, // 2 x 64 B, one slot per parity
-    materials_buf: Option<Buffer>,
-    dset_layout: vk::DescriptorSetLayout,
-    dpool: vk::DescriptorPool,
-    dsets: [vk::DescriptorSet; 2], // indexed by frame parity
-    pipeline_layout: vk::PipelineLayout,
-    trace_pipeline: vk::Pipeline,
-    beam_pipeline: vk::Pipeline,
-    resolve_pipeline: vk::Pipeline,
-    query_pool: vk::QueryPool,
-    trace_wg: (u32, u32),
-    aux_initialized: std::cell::Cell<bool>,
-}
+/// Lighting-cache capacity in texels (must match LC_SLOTS_LOG2 in
+/// lightcache.glsl).
+const LC_SLOTS: u64 = 1 << 24;
+/// Lighting requests the queue can hold; the per-frame budget is a
+/// runtime setting below this.
+const REQ_CAPACITY: u32 = 1 << 19;
+const REQ_STRIDE: u64 = 48;
+const REQ_HEADER: u64 = 16;
+/// Per-parity slot in the frame-uniform buffer (>= any device's
+/// minUniformBufferOffsetAlignment).
+const UBO_SLOT: u64 = 512;
+const TIMESTAMPS: u32 = 8;
+/// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
+/// PYR_LEVELS in depthpyr.glsl.
+const PYR_LEVELS: u32 = 8;
 
 pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -43,62 +42,164 @@ pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange 
     layer_count: 1,
 };
 
+/// The world as the shaders need to know it.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldInfo {
+    /// Near tree root size in voxels.
+    pub root_size_vox: f32,
+    /// Far tree: root index (bit-cast), near-origin offset in far units,
+    /// far/near voxel scale, enabled.
+    pub far: [f32; 4],
+    /// Height of the highest near-tree content, voxels.
+    pub near_top_vox: f32,
+    /// Height of the highest far-tree content, far units.
+    pub far_top: f32,
+}
+
+/// GPU milliseconds per pass for one frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassTimes {
+    pub pyramid: f64,
+    pub beam: f64,
+    pub schedule: f64,
+    pub trace: f64,
+    pub light: f64,
+    pub shade: f64,
+    pub resolve: f64,
+}
+
+impl PassTimes {
+    pub fn total(&self) -> f64 {
+        self.pyramid
+            + self.beam
+            + self.schedule
+            + self.trace
+            + self.light
+            + self.shade
+            + self.resolve
+    }
+}
+
+pub struct TraceRenderer {
+    pub width: u32,
+    pub height: u32,
+    pub beam_grid: (u32, u32),
+    color: [Image; 2],
+    t_img: [Image; 2],
+    shaded: Image,
+    gbuf: Image,
+    beam_buf: Buffer,
+    frame_ubo: Buffer,
+    materials_buf: Option<Buffer>,
+    lc_keys: Buffer,
+    lc_vals: Buffer,
+    req_buf: Buffer,
+    pyr_buf: Buffer,
+    ray_buf: Buffer,
+    dset_layout: vk::DescriptorSetLayout,
+    dpool: vk::DescriptorPool,
+    dsets: [vk::DescriptorSet; 2],
+    pipeline_layout: vk::PipelineLayout,
+    pyr_pipeline: vk::Pipeline,
+    beam_pipeline: vk::Pipeline,
+    schedule_pipeline: vk::Pipeline,
+    trace_pipeline: vk::Pipeline,
+    light_pipeline: vk::Pipeline,
+    shade_pipeline: vk::Pipeline,
+    resolve_pipeline: vk::Pipeline,
+    query_pools: [vk::QueryPool; 2],
+    initialized: bool,
+    frame_index: u64,
+    last_parity: usize,
+    prev_cam: Option<[[f32; 4]; 4]>,
+    world: WorldInfo,
+    env: Environment,
+    /// Lighting samples traced per frame at most.
+    pub light_budget: u32,
+    /// Samples a face texel accumulates before it is left alone.
+    pub light_samples: u32,
+}
+
 impl TraceRenderer {
-    pub fn new(
-        gpu: &mut Gpu,
-        width: u32,
-        height: u32,
-        trace_spv: &[u8],
-        beam_spv: &[u8],
-        resolve_spv: &[u8],
-    ) -> Result<Self> {
+    pub fn new(gpu: &mut Gpu, width: u32, height: u32) -> Result<Self> {
         unsafe {
-            let target = gpu.create_storage_image(
-                "trace-target",
-                width,
-                height,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-            )?;
-            let color_prev = gpu.create_storage_image(
-                "color-history",
-                width,
-                height,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
-            )?;
-            let t_img = [
-                gpu.create_storage_image(
-                    "t-a",
-                    width,
-                    height,
-                    vk::Format::R32_SFLOAT,
-                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
-                )?,
-                gpu.create_storage_image(
-                    "t-b",
-                    width,
-                    height,
-                    vk::Format::R32_SFLOAT,
-                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
-                )?,
+            let color_usage = vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST;
+            let hdr = vk::Format::R16G16B16A16_SFLOAT;
+            let color = [
+                gpu.create_storage_image("color-a", width, height, hdr, color_usage)?,
+                gpu.create_storage_image("color-b", width, height, hdr, color_usage)?,
             ];
+            let t_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
+            let t_img = [
+                gpu.create_storage_image("t-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
+                gpu.create_storage_image("t-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
+            ];
+            let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
+            let gbuf = gpu.create_storage_image(
+                "gbuffer",
+                width,
+                height,
+                vk::Format::R32G32B32A32_UINT,
+                t_usage,
+            )?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
                 "beam-t",
                 (beam_grid.0 as u64) * (beam_grid.1 as u64) * 4,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+                storage,
                 MemoryLocation::GpuOnly,
             )?;
-            let prevcam_buf = gpu.create_buffer(
-                "prev-cam",
-                128,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+            let frame_ubo = gpu.create_buffer(
+                "frame-uniforms",
+                UBO_SLOT * 2,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?;
+            let lc_keys = gpu.create_buffer(
+                "light-cache-keys",
+                LC_SLOTS * 4,
+                storage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
+            let lc_vals = gpu.create_buffer(
+                "light-cache-values",
+                LC_SLOTS * 8,
+                storage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
+            let req_buf = gpu.create_buffer(
+                "light-requests",
+                REQ_HEADER + REQ_CAPACITY as u64 * REQ_STRIDE,
+                storage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
 
-            let img_bindings = [0u32, 5, 6, 7];
-            let buf_bindings = [1u32, 2, 3, 4, 8, 9];
+            let pyr_texels: u64 = (1..=PYR_LEVELS)
+                .map(|l| {
+                    let b = 1u32 << l;
+                    (width.div_ceil(b) as u64) * (height.div_ceil(b) as u64)
+                })
+                .sum();
+            let pyr_buf = gpu.create_buffer(
+                "depth-pyramid",
+                pyr_texels * 2 * 4,
+                storage,
+                MemoryLocation::GpuOnly,
+            )?;
+
+            // one 8-byte entry per traced pixel, in 1024-ray tiles
+            let ray_buf = gpu.create_buffer(
+                "ray-list",
+                (width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024 * 8,
+                storage,
+                MemoryLocation::GpuOnly,
+            )?;
+
+            let img_bindings = [0u32, 5, 6, 7, 8, 14];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -118,6 +219,13 @@ impl TraceRenderer {
                         .stage_flags(vk::ShaderStageFlags::COMPUTE),
                 );
             }
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(12)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
             let dset_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -125,11 +233,15 @@ impl TraceRenderer {
             let pool_sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 8,
+                    descriptor_count: 2 * img_bindings.len() as u32,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 24,
+                    descriptor_count: 2 * buf_bindings.len() as u32,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 2,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -146,59 +258,71 @@ impl TraceRenderer {
             )?;
             let dsets = [sets[0], sets[1]];
 
-            // static bindings per parity: 5 = t[cur], 7 = t[prev]
+            // per parity: 0/5 = this frame's colour/depth, 6/7 = the other
             for (s, set) in dsets.iter().enumerate() {
                 let img = |view: vk::ImageView| {
                     [vk::DescriptorImageInfo::default()
                         .image_view(view)
                         .image_layout(vk::ImageLayout::GENERAL)]
                 };
-                let t_cur = img(t_img[s].view);
-                let t_prev = img(t_img[1 - s].view);
-                let tgt = img(target.view);
-                let hist = img(color_prev.view);
-                let beam = [vk::DescriptorBufferInfo::default()
-                    .buffer(beam_buf.raw)
-                    .range(vk::WHOLE_SIZE)];
-                let cam = [vk::DescriptorBufferInfo::default()
-                    .buffer(prevcam_buf.raw)
-                    .offset(s as u64 * 64)
-                    .range(64)];
-                fn w<'a>(
-                    set: vk::DescriptorSet,
-                    b: u32,
-                    info: &'a [vk::DescriptorImageInfo; 1],
-                ) -> vk::WriteDescriptorSet<'a> {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(b)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(info)
+                let images = [
+                    (0u32, img(color[s].view)),
+                    (5, img(t_img[s].view)),
+                    (6, img(color[1 - s].view)),
+                    (7, img(t_img[1 - s].view)),
+                    (8, img(gbuf.view)),
+                    (14, img(shaded.view)),
+                ];
+                let buf = |b: &Buffer| {
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(b.raw)
+                        .range(vk::WHOLE_SIZE)]
+                };
+                let buffers = [
+                    (3u32, buf(&beam_buf)),
+                    (10, buf(&lc_keys)),
+                    (11, buf(&lc_vals)),
+                    (13, buf(&req_buf)),
+                    (15, buf(&pyr_buf)),
+                    (16, buf(&ray_buf)),
+                ];
+                let ubo = [vk::DescriptorBufferInfo::default()
+                    .buffer(frame_ubo.raw)
+                    .offset(s as u64 * UBO_SLOT)
+                    .range(std::mem::size_of::<FrameParams>() as u64)];
+                let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+                for (b, info) in &images {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(*set)
+                            .dst_binding(*b)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(info),
+                    );
                 }
-                gpu.device.update_descriptor_sets(
-                    &[
-                        w(*set, 0, &tgt),
-                        w(*set, 5, &t_cur),
-                        w(*set, 6, &hist),
-                        w(*set, 7, &t_prev),
+                for (b, info) in &buffers {
+                    writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(*set)
-                            .dst_binding(3)
+                            .dst_binding(*b)
                             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                            .buffer_info(&beam),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(*set)
-                            .dst_binding(8)
-                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                            .buffer_info(&cam),
-                    ],
-                    &[],
+                            .buffer_info(info),
+                    );
+                }
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(12)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&ubo),
                 );
+                gpu.device.update_descriptor_sets(&writes, &[]);
             }
 
+            // per-dispatch parameters for multi-step passes (depth pyramid)
             let push_range = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(std::mem::size_of::<TracePush>() as u32)];
+                .size(8)];
             let pipeline_layout = gpu.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts[..1])
@@ -241,50 +365,80 @@ impl TraceRenderer {
                 gpu.device.destroy_shader_module(module, None);
                 Ok(p)
             };
-            let trace_wg = std::env::var("LONGVOXEL_WG")
-                .ok()
-                .and_then(|v| {
-                    let (a, b) = v.split_once('x')?;
-                    Some((a.parse().ok()?, b.parse().ok()?))
-                })
-                .unwrap_or((16, 8));
-            let trace_pipeline = make_pipeline(gpu, trace_spv, trace_wg)?;
-            let beam_pipeline = make_pipeline(gpu, beam_spv, (8, 8))?;
-            let resolve_pipeline = make_pipeline(gpu, resolve_spv, (16, 8))?;
+            use crate::shaders;
+            let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
+            let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (8, 8))?;
+            let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (32, 32))?;
+            let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
+            let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
+            let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
+            let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, (16, 8))?;
 
-            let query_pool = gpu.device.create_query_pool(
-                &vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(4),
-                None,
-            )?;
+            let mut query_pools = [vk::QueryPool::null(); 2];
+            for qp in &mut query_pools {
+                *qp = gpu.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(TIMESTAMPS),
+                    None,
+                )?;
+            }
 
             Ok(Self {
                 width,
                 height,
                 beam_grid,
-                target,
+                color,
                 t_img,
-                color_prev,
+                shaded,
+                gbuf,
                 beam_buf,
-                prevcam_buf,
+                frame_ubo,
                 materials_buf: None,
+                lc_keys,
+                lc_vals,
+                req_buf,
+                pyr_buf,
+                ray_buf,
                 dset_layout,
                 dpool,
                 dsets,
                 pipeline_layout,
-                trace_pipeline,
+                pyr_pipeline,
                 beam_pipeline,
+                schedule_pipeline,
+                trace_pipeline,
+                light_pipeline,
+                shade_pipeline,
                 resolve_pipeline,
-                query_pool,
-                trace_wg,
-                aux_initialized: std::cell::Cell::new(false),
+                query_pools,
+                initialized: false,
+                frame_index: 0,
+                last_parity: 0,
+                prev_cam: None,
+                world: WorldInfo {
+                    root_size_vox: 0.0,
+                    far: [0.0; 4],
+                    near_top_vox: 0.0,
+                    far_top: 0.0,
+                },
+                env: Environment::default(),
+                light_budget: 1 << 17,
+                light_samples: 32,
             })
         }
     }
 
-    /// Bind world buffers: nodes (1), materials (2), normals (4).
-    pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer, normals: &Buffer) {
+    /// Bind world buffers: nodes (1), material bytes (2), normals (4).
+    pub fn bind_world(
+        &mut self,
+        gpu: &Gpu,
+        nodes: &Buffer,
+        bricks: &Buffer,
+        normals: &Buffer,
+        info: WorldInfo,
+    ) {
+        self.world = info;
         unsafe {
             for set in self.dsets {
                 let infos: Vec<[vk::DescriptorBufferInfo; 1]> = [nodes, bricks, normals]
@@ -343,77 +497,123 @@ impl TraceRenderer {
         Ok(())
     }
 
-    /// Store the previous frame's camera for this frame's resolve pass.
-    /// Call before submitting; `parity` must match the frame's parity and
-    /// alternates, so the slot written here is not in flight.
-    pub fn set_prev_camera(&mut self, parity: u32, push: &TracePush) {
-        let mut data = [0f32; 16];
-        data[0..4].copy_from_slice(&push.pos);
-        data[4..8].copy_from_slice(&push.right);
-        data[8..12].copy_from_slice(&push.up);
-        data[12..16].copy_from_slice(&push.forward);
-        let off = (parity & 1) as usize * 64;
-        if let Some(mem) = self.prevcam_buf.mapped_slice_mut() {
-            mem[off..off + 64].copy_from_slice(bytemuck::cast_slice(&data));
+    pub fn set_environment(&mut self, env: Environment) {
+        self.env = env;
+    }
+
+    pub fn environment(&self) -> Environment {
+        self.env
+    }
+
+    /// The image holding the most recently recorded frame (GENERAL layout,
+    /// display-referred rgba16f).
+    pub fn output(&self) -> &Image {
+        &self.color[self.last_parity]
+    }
+
+    fn frame_params(&self, setup: &FrameSetup, parity: usize) -> FrameParams {
+        let b = setup.camera.basis();
+        let cam = [
+            setup.camera.pos.extend(0.0).to_array(),
+            b.x_axis.extend(0.0).to_array(),
+            b.y_axis.extend(0.0).to_array(),
+            b.z_axis.extend(0.0).to_array(),
+        ];
+        let prev = self.prev_cam.unwrap_or(cam);
+        let sky = sky_terms(&self.env, setup.camera.pos.y);
+        let beam = if setup.beam {
+            [self.beam_grid.0 as f32, self.beam_grid.1 as f32]
+        } else {
+            [0.0, 0.0]
+        };
+        FrameParams {
+            pos: cam[0],
+            right: cam[1],
+            up: cam[2],
+            forward: cam[3],
+            prev_pos: prev[0],
+            prev_right: prev[1],
+            prev_up: prev[2],
+            prev_forward: prev[3],
+            params: [
+                (setup.camera.fov_y * 0.5).tan(),
+                self.width as f32 / self.height as f32,
+                self.width as f32,
+                self.height as f32,
+            ],
+            misc: [
+                (self.frame_index & 0xFFFF) as f32,
+                self.world.root_size_vox,
+                setup.lod_bias,
+                setup.debug,
+            ],
+            misc2: [
+                beam[0],
+                beam[1],
+                parity as f32,
+                if setup.checkerboard { 1.0 } else { 0.0 },
+            ],
+            misc3: self.world.far,
+            sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
+            sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
+            atmo: [
+                self.env.haze,
+                self.env.haze_height,
+                self.env.sun_intensity,
+                0.0,
+            ],
+            amb_up: sky.amb_up.extend(0.0).to_array(),
+            amb_side: sky.amb_side.extend(0.0).to_array(),
+            amb_down: sky.amb_down.extend(0.0).to_array(),
+            light: [
+                ((self.frame_index / 8) & 0xFFFF) as f32,
+                self.light_budget.min(REQ_CAPACITY) as f32,
+                self.light_samples as f32,
+                if setup.temporal_start { 1.0 } else { 0.0 },
+            ],
+            tops: [
+                self.world.near_top_vox,
+                self.world.far_top,
+                (glam::Vec3::from_slice(&cam[0][..3]) - glam::Vec3::from_slice(&prev[0][..3]))
+                    .length()
+                    / crate::VOXEL_SIZE_M,
+                0.0,
+            ],
         }
     }
 
-    /// Record beam + trace (+ checkerboard resolve when push.misc2.w > 0.5).
-    /// On return the target image is in GENERAL layout containing the frame.
-    /// Timestamps (if `timed`): query 0 = start, 1 = after beam, 2 = end.
-    pub fn record(&self, d: &ash::Device, cb: vk::CommandBuffer, push: &TracePush, timed: bool) {
-        unsafe {
-            let beam_enabled = push.misc2[1] > 0.5;
-            let checker = push.misc2[3] > 0.5;
-            let parity = (push.misc2[2] as u32) & 1;
-            if timed {
-                d.cmd_reset_query_pool(cb, self.query_pool, 0, 4);
-            }
+    /// Record one frame. Returns the frame's parity; the result is in
+    /// `output()`. With `timed`, per-pass timestamps land in that parity's
+    /// query pool (read them with `read_times` once the frame completed).
+    pub fn record(
+        &mut self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        setup: &FrameSetup,
+        timed: bool,
+    ) -> Result<usize> {
+        let parity = (self.frame_index & 1) as usize;
+        let fp = self.frame_params(setup, parity);
+        let off = parity * UBO_SLOT as usize;
+        let bytes = bytemuck::bytes_of(&fp);
+        self.frame_ubo
+            .mapped_slice_mut()
+            .context("frame uniforms not mapped")?[off..off + bytes.len()]
+            .copy_from_slice(bytes);
 
-            // target is fully overwritten each frame; history images keep
-            // their contents (GENERAL after first use)
-            let mut barriers = vec![vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .image(self.target.raw)
-                .subresource_range(COLOR_SUBRANGE)];
-            if !self.aux_initialized.get() {
-                for img in [&self.t_img[0], &self.t_img[1], &self.color_prev] {
-                    barriers.push(
-                        vk::ImageMemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                            .dst_access_mask(
-                                vk::AccessFlags2::SHADER_STORAGE_WRITE
-                                    | vk::AccessFlags2::SHADER_STORAGE_READ,
-                            )
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .image(img.raw)
-                            .subresource_range(COLOR_SUBRANGE),
-                    );
+        unsafe {
+            let qp = self.query_pools[parity];
+            if timed {
+                d.cmd_reset_query_pool(cb, qp, 0, TIMESTAMPS);
+            }
+            let stamp = |i: u32| {
+                if timed {
+                    d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, i);
                 }
-                self.aux_initialized.set(true);
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-                );
-                // zero history so the first temporal frames can't overshoot
-                let zero = vk::ClearColorValue { float32: [0.0; 4] };
-                for img in [&self.t_img[0], &self.t_img[1], &self.color_prev] {
-                    d.cmd_clear_color_image(
-                        cb,
-                        img.raw,
-                        vk::ImageLayout::GENERAL,
-                        &zero,
-                        &[COLOR_SUBRANGE],
-                    );
-                }
+            };
+            let transfer_to_compute = || {
                 let mem = vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .dst_access_mask(
@@ -422,39 +622,10 @@ impl TraceRenderer {
                     );
                 d.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default()
-                        .memory_barriers(std::slice::from_ref(&mem)),
+                    &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
                 );
-            } else {
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-                );
-            }
-            d.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[self.dsets[parity as usize]],
-                &[],
-            );
-            d.cmd_push_constants(
-                cb,
-                self.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(push),
-            );
-            if timed {
-                d.cmd_write_timestamp2(
-                    cb,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    self.query_pool,
-                    0,
-                );
-            }
-            let compute_to_compute = |d: &ash::Device, cb: vk::CommandBuffer| {
+            };
+            let compute_to_compute = || {
                 let mem = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -463,15 +634,103 @@ impl TraceRenderer {
                         vk::AccessFlags2::SHADER_STORAGE_READ
                             | vk::AccessFlags2::SHADER_STORAGE_WRITE,
                     );
-                unsafe {
-                    d.cmd_pipeline_barrier2(
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
+                );
+            };
+
+            if !self.initialized {
+                // everything lives in GENERAL from here on; history and the
+                // lighting cache start out zeroed
+                let all = [
+                    &self.color[0],
+                    &self.color[1],
+                    &self.t_img[0],
+                    &self.t_img[1],
+                    &self.shaded,
+                    &self.gbuf,
+                ];
+                let barriers: Vec<vk::ImageMemoryBarrier2> = all
+                    .iter()
+                    .map(|img| {
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .dst_access_mask(
+                                vk::AccessFlags2::SHADER_STORAGE_WRITE
+                                    | vk::AccessFlags2::SHADER_STORAGE_READ
+                                    | vk::AccessFlags2::TRANSFER_WRITE,
+                            )
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .image(img.raw)
+                            .subresource_range(COLOR_SUBRANGE)
+                    })
+                    .collect();
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
+                let zero = vk::ClearColorValue { float32: [0.0; 4] };
+                for img in &all {
+                    d.cmd_clear_color_image(
                         cb,
-                        &vk::DependencyInfo::default()
-                            .memory_barriers(std::slice::from_ref(&mem)),
+                        img.raw,
+                        vk::ImageLayout::GENERAL,
+                        &zero,
+                        &[COLOR_SUBRANGE],
                     );
                 }
-            };
-            if beam_enabled {
+                d.cmd_fill_buffer(cb, self.lc_keys.raw, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, self.lc_vals.raw, 0, vk::WHOLE_SIZE, 0);
+                self.initialized = true;
+            }
+            // empty the request queue
+            d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
+            transfer_to_compute();
+
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.dsets[parity]],
+                &[],
+            );
+            stamp(0);
+            if setup.temporal_start && self.frame_index > 0 {
+                // min-depth pyramid of the previous frame's depth: raw
+                // levels bottom-up, then each level dilated
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pyr_pipeline);
+                let run = |mode: i32, level: u32| {
+                    let b = 1u32 << level;
+                    let pc = [mode, level as i32];
+                    d.cmd_push_constants(
+                        cb,
+                        self.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::cast_slice(&pc),
+                    );
+                    d.cmd_dispatch(
+                        cb,
+                        self.width.div_ceil(b).div_ceil(8),
+                        self.height.div_ceil(b).div_ceil(8),
+                        1,
+                    );
+                };
+                for level in 1..=PYR_LEVELS {
+                    run(if level == 1 { 0 } else { 1 }, level);
+                    compute_to_compute();
+                }
+                for level in 1..=PYR_LEVELS {
+                    run(2, level);
+                }
+                compute_to_compute();
+            }
+            stamp(1);
+            if setup.beam {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.beam_pipeline);
                 d.cmd_dispatch(
                     cb,
@@ -479,150 +738,129 @@ impl TraceRenderer {
                     self.beam_grid.1.div_ceil(8),
                     1,
                 );
-                compute_to_compute(d, cb);
+                compute_to_compute();
             }
-            if timed {
-                d.cmd_write_timestamp2(
-                    cb,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    self.query_pool,
-                    1,
-                );
-            }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_pipeline);
-            let trace_w = if checker {
+            stamp(2);
+
+            // schedule: start depth + cost-sorted ray list, 32x32 rays a tile
+            let trace_w = if setup.checkerboard {
                 self.width.div_ceil(2)
             } else {
                 self.width
             };
-            d.cmd_dispatch(
-                cb,
-                trace_w.div_ceil(self.trace_wg.0),
-                self.height.div_ceil(self.trace_wg.1),
-                1,
-            );
-            if checker {
-                compute_to_compute(d, cb);
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
-                d.cmd_dispatch(
-                    cb,
-                    self.width.div_ceil(16),
-                    self.height.div_ceil(8),
-                    1,
-                );
-            }
-            if timed {
-                d.cmd_write_timestamp2(
-                    cb,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    self.query_pool,
-                    2,
-                );
-            }
-        }
-    }
+            let (tiles_x, tiles_y) = (trace_w.div_ceil(32), self.height.div_ceil(32));
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.schedule_pipeline);
+            d.cmd_dispatch(cb, tiles_x, tiles_y, 1);
+            compute_to_compute();
+            stamp(3);
 
-    /// Record a copy of the finished frame into the history image. Call
-    /// after the frame's last read of `target` while it is in
-    /// TRANSFER_SRC_OPTIMAL (the viewer calls this right after its blit).
-    pub fn record_history_copy(&self, d: &ash::Device, cb: vk::CommandBuffer) {
-        unsafe {
-            let pre = vk::ImageMemoryBarrier2::default()
+            // trace the list, 64 rays a group (1024 / 64 groups per tile)
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_pipeline);
+            d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
+            compute_to_compute();
+            stamp(4);
+
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
+            d.cmd_dispatch(cb, self.light_budget.min(REQ_CAPACITY).div_ceil(64), 1, 1);
+            compute_to_compute();
+            stamp(5);
+
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
+            d.cmd_dispatch(cb, trace_w.div_ceil(16), self.height.div_ceil(8), 1);
+            compute_to_compute();
+            stamp(6);
+
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
+            d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
+            stamp(7);
+
+            // make the result readable by blits/copies
+            let mem = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
-                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(self.color_prev.raw)
-                .subresource_range(COLOR_SUBRANGE);
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
             d.cmd_pipeline_barrier2(
                 cb,
-                &vk::DependencyInfo::default()
-                    .image_memory_barriers(std::slice::from_ref(&pre)),
-            );
-            d.cmd_copy_image(
-                cb,
-                self.target.raw,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.color_prev.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::ImageCopy {
-                    src_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    src_offset: vk::Offset3D::default(),
-                    dst_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    dst_offset: vk::Offset3D::default(),
-                    extent: vk::Extent3D {
-                        width: self.width,
-                        height: self.height,
-                        depth: 1,
-                    },
-                }],
-            );
-            let post = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .image(self.color_prev.raw)
-                .subresource_range(COLOR_SUBRANGE);
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default()
-                    .image_memory_barriers(std::slice::from_ref(&post)),
+                &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
             );
         }
+
+        self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
+        self.last_parity = parity;
+        self.frame_index += 1;
+        Ok(parity)
     }
 
-    /// (total_ms, beam_ms) of the most recent completed timed record().
-    pub fn read_timestamps(&self, gpu: &Gpu) -> Result<(f64, f64)> {
-        let mut stamps = [0u64; 3];
-        unsafe {
-            gpu.device.get_query_pool_results(
-                self.query_pool,
-                0,
-                &mut stamps,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )?;
+    /// Per-pass GPU times of the last timed frame recorded with `parity`.
+    /// `wait` blocks until the results exist; otherwise returns None when
+    /// the frame has not finished.
+    pub fn read_times(&self, gpu: &Gpu, parity: usize, wait: bool) -> Result<Option<PassTimes>> {
+        let mut stamps = [0u64; TIMESTAMPS as usize];
+        let mut flags = vk::QueryResultFlags::TYPE_64;
+        if wait {
+            flags |= vk::QueryResultFlags::WAIT;
+        }
+        let r = unsafe {
+            gpu.device
+                .get_query_pool_results(self.query_pools[parity], 0, &mut stamps, flags)
+        };
+        match r {
+            Ok(()) => {}
+            Err(vk::Result::NOT_READY) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
         let period = gpu.timestamp_period_ns();
-        Ok((
-            stamps[2].wrapping_sub(stamps[0]) as f64 * period / 1e6,
-            stamps[1].wrapping_sub(stamps[0]) as f64 * period / 1e6,
-        ))
+        let ms = |a: usize, b: usize| stamps[b].wrapping_sub(stamps[a]) as f64 * period / 1e6;
+        Ok(Some(PassTimes {
+            pyramid: ms(0, 1),
+            beam: ms(1, 2),
+            schedule: ms(2, 3),
+            trace: ms(3, 4),
+            light: ms(4, 5),
+            shade: ms(5, 6),
+            resolve: ms(6, 7),
+        }))
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
         unsafe {
-            gpu.device.destroy_query_pool(self.query_pool, None);
-            gpu.device.destroy_pipeline(self.trace_pipeline, None);
-            gpu.device.destroy_pipeline(self.beam_pipeline, None);
-            gpu.device.destroy_pipeline(self.resolve_pipeline, None);
+            for qp in self.query_pools {
+                gpu.device.destroy_query_pool(qp, None);
+            }
+            for p in [
+                self.pyr_pipeline,
+                self.beam_pipeline,
+                self.schedule_pipeline,
+                self.trace_pipeline,
+                self.light_pipeline,
+                self.shade_pipeline,
+                self.resolve_pipeline,
+            ] {
+                gpu.device.destroy_pipeline(p, None);
+            }
             gpu.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             gpu.device.destroy_descriptor_pool(self.dpool, None);
             gpu.device
                 .destroy_descriptor_set_layout(self.dset_layout, None);
         }
-        gpu.destroy_image(self.target);
-        let [a, b] = self.t_img;
-        gpu.destroy_image(a);
-        gpu.destroy_image(b);
-        gpu.destroy_image(self.color_prev);
-        gpu.destroy_buffer(self.beam_buf);
-        gpu.destroy_buffer(self.prevcam_buf);
+        let [c0, c1] = self.color;
+        let [t0, t1] = self.t_img;
+        for img in [c0, c1, t0, t1, self.shaded, self.gbuf] {
+            gpu.destroy_image(img);
+        }
+        for buf in [
+            self.beam_buf,
+            self.frame_ubo,
+            self.lc_keys,
+            self.lc_vals,
+            self.req_buf,
+            self.pyr_buf,
+            self.ray_buf,
+        ] {
+            gpu.destroy_buffer(buf);
+        }
         if let Some(b) = self.materials_buf {
             gpu.destroy_buffer(b);
         }

@@ -1,8 +1,8 @@
-//! Headless wrapper over TraceRenderer: dispatch → readback → PNG.
+//! Headless wrapper over TraceRenderer: record → wait → readback → PNG.
 
 use crate::gpu::{Buffer, Gpu};
-use crate::renderer::{TraceRenderer, COLOR_SUBRANGE};
-use crate::types::TracePush;
+use crate::renderer::{PassTimes, TraceRenderer};
+use crate::types::FrameSetup;
 use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -13,71 +13,40 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
-    pub fn new(
-        gpu: &mut Gpu,
-        width: u32,
-        height: u32,
-        trace_spv: &[u8],
-        beam_spv: &[u8],
-    ) -> Result<Self> {
-        let inner = TraceRenderer::new(
-            gpu,
-            width,
-            height,
-            trace_spv,
-            beam_spv,
-            crate::shaders::RESOLVE,
-        )?;
+    pub fn new(gpu: &mut Gpu, width: u32, height: u32) -> Result<Self> {
+        let inner = TraceRenderer::new(gpu, width, height)?;
         let readback = gpu.create_buffer(
             "hl-readback",
-            (width as u64) * (height as u64) * 4,
+            (width as u64) * (height as u64) * 8,
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )?;
         Ok(Self { inner, readback })
     }
 
-    pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer, normals: &Buffer) {
-        self.inner.bind_world(gpu, nodes, bricks, normals);
+    /// Render one frame, wait for it, and return its per-pass GPU times.
+    /// Frames accumulate exactly as in the viewer (temporal resolve,
+    /// lighting cache), so a run of them converges to a still.
+    pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
+        let inner = &mut self.inner;
+        let mut recorded: Result<usize> = Ok(0);
+        gpu.one_shot(|d, cb| {
+            recorded = inner.record(d, cb, setup, true);
+        })?;
+        let parity = recorded?;
+        Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
-    pub fn set_materials(
-        &mut self,
-        gpu: &mut Gpu,
-        reg: &crate::material::MaterialRegistry,
-    ) -> Result<()> {
-        self.inner.set_materials(gpu, reg)
-    }
-
-    pub fn beam_grid(&self) -> (u32, u32) {
-        self.inner.beam_grid
-    }
-
-    /// Returns (rgba8 pixels, total gpu ms, beam gpu ms).
-    pub fn render(&mut self, gpu: &Gpu, push: &TracePush) -> Result<(Vec<u8>, f64, f64)> {
+    /// The last rendered frame as rgba8.
+    pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);
-        let inner = &self.inner;
+        let src = self.inner.output().raw;
         let readback = self.readback.raw;
         gpu.one_shot(|d, cb| unsafe {
-            inner.record(d, cb, push, true);
-            let to_src = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .image(inner.target.raw)
-                .subresource_range(COLOR_SUBRANGE);
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default()
-                    .image_memory_barriers(std::slice::from_ref(&to_src)),
-            );
             d.cmd_copy_image_to_buffer(
                 cb,
-                inner.target.raw,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src,
+                vk::ImageLayout::GENERAL,
                 readback,
                 &[vk::BufferImageCopy {
                     buffer_offset: 0,
@@ -98,14 +67,17 @@ impl HeadlessRenderer {
                 }],
             );
         })?;
-
-        let (total_ms, beam_ms) = self.inner.read_timestamps(gpu)?;
-        let pixels = self
-            .readback
-            .mapped_slice()
-            .context("readback not mapped")?[..(w as usize * h as usize * 4)]
-            .to_vec();
-        Ok((pixels, total_ms, beam_ms))
+        let n = w as usize * h as usize;
+        let raw = &self.readback.mapped_slice().context("readback not mapped")?[..n * 8];
+        let halves: &[u16] = bytemuck::cast_slice(raw);
+        let mut out = vec![0u8; n * 4];
+        for (px, h4) in out.chunks_exact_mut(4).zip(halves.chunks_exact(4)) {
+            for c in 0..3 {
+                px[c] = (half_to_f32(h4[c]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            px[3] = 255;
+        }
+        Ok(out)
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
@@ -114,11 +86,44 @@ impl HeadlessRenderer {
     }
 }
 
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f32;
+    let v = match e {
+        0 => m * 2f32.powi(-24),
+        31 => {
+            if m == 0.0 {
+                f32::INFINITY
+            } else {
+                0.0 // NaN: treat as black rather than poisoning the image
+            }
+        }
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    };
+    sign * v
+}
+
 pub fn save_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     let file = std::fs::File::create(path)?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(rgba)?;
+    let mut writer = enc.write_header()?;
+    writer.write_image_data(rgba)?;
     Ok(())
+}
+
+/// Decode a PNG to (width, height, rgba8).
+pub fn load_png(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>)> {
+    let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+    let mut reader = dec.read_info()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf)?;
+    anyhow::ensure!(
+        info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight,
+        "expected an rgba8 png"
+    );
+    buf.truncate(info.buffer_size());
+    Ok((info.width, info.height, buf))
 }

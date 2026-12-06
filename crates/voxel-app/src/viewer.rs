@@ -7,8 +7,9 @@ use glam::Vec3;
 use std::collections::HashSet;
 use std::time::Instant;
 use voxel_engine::gpu::{Buffer, Gpu};
-use voxel_engine::renderer::{TraceRenderer, COLOR_SUBRANGE};
-use voxel_engine::types::Camera;
+use voxel_engine::atmosphere::Environment;
+use voxel_engine::renderer::{PassTimes, TraceRenderer, WorldInfo, COLOR_SUBRANGE};
+use voxel_engine::types::{Camera, FrameSetup};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
@@ -23,11 +24,13 @@ pub struct ViewerConfig {
     pub debug: f32,
     pub beam: bool,
     pub checkerboard: bool,
+    pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
-    pub root_size_vox: u32,
+    pub world: WorldInfo,
     pub materials: voxel_engine::material::MaterialRegistry,
-    pub misc3: [f32; 4],
+    pub env: Environment,
+    pub light_budget: u32,
     pub spawn: Vec3, // meters
     pub yaw: f32,
     pub pitch: f32,
@@ -85,7 +88,7 @@ pub fn run(
         last_report: Instant::now(),
         time0: Instant::now(),
         needs_recreate: false,
-        prev_push: None,
+        gpu_times: Vec::with_capacity(4096),
         exit_requested: false,
     };
     app.cam.pos = app.cfg.spawn;
@@ -118,7 +121,7 @@ struct App {
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
-    prev_push: Option<voxel_engine::types::TracePush>,
+    gpu_times: Vec<PassTimes>,
     exit_requested: bool,
 }
 
@@ -228,21 +231,17 @@ impl App {
 
     fn create_renderer(&mut self) -> Result<()> {
         let gpu = self.gpu.as_mut().unwrap();
-        let mut renderer = TraceRenderer::new(
-            gpu,
-            self.cfg.width,
-            self.cfg.height,
-            voxel_engine::shaders::TRACE,
-            voxel_engine::shaders::BEAM,
-            voxel_engine::shaders::RESOLVE,
-        )?;
+        let mut renderer = TraceRenderer::new(gpu, self.cfg.width, self.cfg.height)?;
         renderer.bind_world(
             gpu,
             self.node_buf.as_ref().unwrap(),
             self.mat_buf.as_ref().unwrap(),
             self.normal_buf.as_ref().unwrap(),
+            self.cfg.world,
         );
         renderer.set_materials(gpu, &self.cfg.materials)?;
+        renderer.set_environment(self.cfg.env);
+        renderer.light_budget = self.cfg.light_budget;
         self.renderer = Some(renderer);
         Ok(())
     }
@@ -324,45 +323,31 @@ impl App {
         }
 
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
-        let parity = (self.frame_idx & 1) as u32;
-        let push = {
-            let bg = self.renderer.as_ref().unwrap().beam_grid;
-            let cbf = if self.cfg.checkerboard { 1.0 } else { 0.0 };
-            let beam_grid = if self.cfg.beam {
-                [bg.0 as f32, bg.1 as f32, parity as f32, cbf]
-            } else {
-                [0.0, 0.0, parity as f32, cbf]
-            };
-            self.cam.push(
-                self.cfg.width,
-                self.cfg.height,
-                [
-                    (self.frame_idx & 0xFFFF) as f32,
-                    self.cfg.root_size_vox as f32,
-                    self.cfg.lod_bias,
-                    self.cfg.debug,
-                ],
-                beam_grid,
-                self.cfg.misc3,
-            )
+        let setup = FrameSetup {
+            camera: self.cam,
+            lod_bias: self.cfg.lod_bias,
+            debug: self.cfg.debug,
+            beam: self.cfg.beam,
+            checkerboard: self.cfg.checkerboard,
+            temporal_start: self.cfg.temporal_start,
         };
-        let prev = self.prev_push.unwrap_or(push);
-        self.renderer
-            .as_mut()
-            .unwrap()
-            .set_prev_camera(parity, &prev);
-        self.prev_push = Some(push);
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let frame = &self.frames[slot];
         let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
-        let renderer = self.renderer.as_ref().unwrap();
+        let renderer = self.renderer.as_mut().unwrap();
         let swap = self.swap.as_ref().unwrap();
 
         let t_begin = Instant::now();
         unsafe {
             d.wait_for_fences(&[fence], true, u64::MAX)?;
             let t_fence = Instant::now();
+            // this slot's previous frame is done: collect its pass timings
+            if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+                if let Some(t) = renderer.read_times(gpu, slot, false)? {
+                    self.gpu_times.push(t);
+                }
+            }
             let (img_idx, suboptimal) =
                 match swap
                     .loader
@@ -383,28 +368,18 @@ impl App {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            renderer.record(d, cb, &push, false);
+            renderer.record(d, cb, &setup, true)?;
+            let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
-            let barriers = [
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .image(renderer.target.raw)
-                    .subresource_range(COLOR_SUBRANGE),
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(swap_img)
-                    .subresource_range(COLOR_SUBRANGE),
-            ];
+            let barriers = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(swap_img)
+                .subresource_range(COLOR_SUBRANGE)];
             d.cmd_pipeline_barrier2(
                 cb,
                 &vk::DependencyInfo::default().image_memory_barriers(&barriers),
@@ -421,8 +396,8 @@ impl App {
             };
             d.cmd_blit_image(
                 cb,
-                renderer.target.raw,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                out_img,
+                vk::ImageLayout::GENERAL,
                 swap_img,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::ImageBlit {
@@ -456,9 +431,6 @@ impl App {
                 &vk::DependencyInfo::default()
                     .image_memory_barriers(std::slice::from_ref(&to_present)),
             );
-            if self.cfg.checkerboard {
-                renderer.record_history_copy(d, cb);
-            }
             d.end_command_buffer(cb)?;
 
             let render_done = swap.render_done[img_idx as usize];
@@ -529,8 +501,9 @@ impl App {
                 self.speed,
             );
             self.last_report = Instant::now();
-            if self.dts.len() > 20000 {
+            if self.dts.len() > 20000 && self.cfg.bench_secs <= 0.0 {
                 self.dts.clear(); // fresh window after long runs
+                self.gpu_times.clear();
             }
         }
         Ok(())
@@ -749,6 +722,22 @@ impl ApplicationHandler for App {
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
                 );
+                // GPU-side view of the same frames: where the time goes
+                let g = &self.gpu_times[skip.min(self.gpu_times.len())..];
+                if g.len() > 100 {
+                    let m = g.len() as f64;
+                    let mean = |f: fn(&PassTimes) -> f64| g.iter().map(f).sum::<f64>() / m;
+                    let mut totals: Vec<f64> = g.iter().map(|t| t.total()).collect();
+                    totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    log::info!(
+                        "BENCH gpu ms: pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} | total avg {:.2}, p99 {:.2}, max {:.2}",
+                        mean(|t| t.pyramid), mean(|t| t.beam), mean(|t| t.schedule), mean(|t| t.trace), mean(|t| t.light),
+                        mean(|t| t.shade), mean(|t| t.resolve),
+                        totals.iter().sum::<f64>() / m,
+                        totals[(m * 0.99) as usize],
+                        totals[totals.len() - 1],
+                    );
+                }
             }
             el.exit();
             return;

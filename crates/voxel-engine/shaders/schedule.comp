@@ -1,0 +1,124 @@
+#version 460
+// Ray scheduling. Every group of 32 rays on a GPU runs as long as its
+// slowest member, so rays of mixed length waste most of the machine. This
+// pass gives each traced pixel its start depth and a cost prediction (its
+// own iteration count the last time it was traced), then counting-sorts
+// the rays of each 32x32 tile by predicted cost into the ray list the
+// trace pass consumes - neighbours in the list are rays of similar length.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 32, local_size_y = 32) in;
+
+#include "frame.glsl"
+#include "depthpyr.glsl"
+
+layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
+layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
+layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
+
+struct RayEntry {
+    uint pix;     // x | y << 16, or 0xFFFFFFFF for an empty slot
+    float tStart; // near-voxel units
+};
+layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
+
+const uint BINS = 17u; // 0..15 by predicted cost, 16 = empty slots
+shared uint binCount[BINS];
+
+void main() {
+    if (gl_LocalInvocationIndex < BINS) binCount[gl_LocalInvocationIndex] = 0u;
+    barrier();
+
+    uvec2 pix = tracedPixel(gl_GlobalInvocationID.xy);
+    uvec2 res = uvec2(pc.params.zw);
+    bool valid = pix.x < res.x && pix.y < res.y;
+    float tStart = 0.0;
+    uint bin = 16u;
+
+    if (valid) {
+        vec3 dir = pixelRay(pix);
+        float pixAngle = 2.0 * pc.params.x / pc.params.w;
+
+        // conservative start depth from the beam pre-pass (min of 4 tile corners)
+        if (pc.misc2.y > 0.5) {
+            uint gridW = uint(pc.misc2.x);
+            uvec2 tile = pix / 8u;
+            uint i0 = tile.y * gridW + tile.x;
+            float tmin = min(min(beamT[i0], beamT[i0 + 1u]),
+                             min(beamT[i0 + gridW], beamT[i0 + gridW + 1u]));
+            if (tmin < 1e29) {
+                tStart = max(0.0, tmin * (1.0 - 16.0 * pixAngle) - 2.0);
+            }
+        }
+
+        uint predicted = 48u; // no history: assume a middling ray
+        float fwd = dot(dir, pc.prevForward.xyz);
+        if (pc.misc.x > 0.5 && fwd > 1e-3) {
+            // where this ray's direction was on screen last frame
+            vec2 pp = (vec2(dot(dir, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
+                            -dot(dir, pc.prevUp.xyz) / (fwd * pc.params.x)) * 0.5 + 0.5)
+                * vec2(res);
+            float rB = min(min(pp.x, float(res.x) - pp.x), min(pp.y, float(res.y) - pp.y));
+            if (rB > 0.0) {
+                predicted = imageLoad(gbuf, ivec2(pp)).a & 0xFFFFu;
+            }
+
+            // Temporal start: begin the ray at last frame's depth instead
+            // of re-walking everything in front of it.
+            //
+            // It must never start beyond something the ray would hit, so
+            // the depth used is the minimum over every previous-frame point
+            // that could have moved onto this pixel. A point at depth d
+            // shifts by at most travel / (d * pixAngle) pixels between
+            // frames (rotation is removed exactly), so a point r pixels
+            // away matters only if its depth is below travel / (r *
+            // pixAngle). The dilated min-pyramid answers "nearest depth
+            // within B pixels" for B = 2..256 in one read each; ring by
+            // ring we keep the nearest depth of any ring whose content
+            // could reach. Whatever lies outside the window (or off
+            // screen) can reach only if it is nearer than the beam already
+            // proved this tile to be.
+            if (pc.light.w > 0.5) {
+                float travel = pc.tops.z;
+                float pxv = travel / pixAngle; // parallax (px) = pxv / depth
+                float reach = min(rB, 256.0) - 1.5;
+                if (reach > 0.0 && (pxv == 0.0 || tStart * reach > pxv)) {
+                    float cand = 1e30;
+                    int off = pyrOffset(1, true);
+                    for (int l = 1; l <= PYR_LEVELS; l++) {
+                        ivec2 sz = pyrSize(l);
+                        ivec2 b = min(ivec2(pp) >> l, sz - 1);
+                        float m = pyr[off + b.y * sz.x + b.x];
+                        off += sz.x * sz.y;
+                        float inner = l == 1 ? 0.0 : float(1 << (l - 1));
+                        if (pxv / max(m, 1e-3) + 1.5 >= inner) cand = m;
+                    }
+                    // margin: two LOD cells plus the camera's own approach
+                    float ts = cand * 0.996 - travel - 2.5;
+                    if (ts > tStart) {
+                        tStart = ts;
+                    } else {
+                        predicted = max(predicted, 48u); // beam start: history cost is stale
+                    }
+                }
+            }
+        }
+        // cost bins a third of an octave wide: 8, 10, 13, 16, ... 256+
+        bin = uint(clamp(log2(float(max(predicted, 8u))) * 3.0 - 9.0, 0.0, 15.0));
+    }
+
+    uint rank = atomicAdd(binCount[bin], 1u);
+    barrier();
+
+    uint before = 0u;
+    for (uint b = 0u; b < bin; b++) before += binCount[b];
+
+    // tiles per row of the traced grid (half width in checkerboard mode)
+    uint traceW = pc.misc2.w > 0.5 ? (res.x + 1u) / 2u : res.x;
+    uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
+    RayEntry e;
+    e.pix = valid ? (pix.x | (pix.y << 16)) : 0xFFFFFFFFu;
+    e.tStart = tStart;
+    rays[tile * 1024u + before + rank] = e;
+}

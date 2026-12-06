@@ -432,6 +432,42 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
     }
 }
 
+impl World {
+    /// Height (voxels) of the highest occupied cell: nothing exists above
+    /// it, so a ray climbing past it can stop.
+    pub fn top_vox(&self) -> u64 {
+        fn top(nodes: &[GpuNode], idx: u32, size: u64) -> u64 {
+            let n = &nodes[idx as usize];
+            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+            let cell = size / 4;
+            // highest y layer with any cell (bit = x + 4y + 16z)
+            const LAYER0: u64 = 0x000F_000F_000F_000F;
+            let Some(cy) = (0..4u64).rev().find(|cy| mask & (LAYER0 << (cy * 4)) != 0) else {
+                return 0;
+            };
+            if n.meta & (META_LEAF | META_HOMOG) != 0 {
+                return (cy + 1) * cell;
+            }
+            let mut best = 0;
+            for cz in 0..4u64 {
+                for cx in 0..4u64 {
+                    let bit = cx + cy * 4 + cz * 16;
+                    if mask & (1 << bit) == 0 {
+                        continue;
+                    }
+                    let child = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+                    best = best.max(top(nodes, child, cell));
+                    if best == cell {
+                        return cy * cell + best;
+                    }
+                }
+            }
+            cy * cell + best
+        }
+        top(&self.nodes, 0, self.root_size_vox)
+    }
+}
+
 /// Append `far` into `near`'s buffers, rebasing node/material indices.
 /// Returns the far tree's root node index in the combined arrays.
 pub fn append_world(near: &mut World, far: &World) -> u32 {

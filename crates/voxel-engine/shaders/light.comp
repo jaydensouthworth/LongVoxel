@@ -1,0 +1,92 @@
+#version 460
+// Lighting-cache update: one sun-visibility ray and one sky-visibility ray
+// per queued request, folded into the texel's running averages.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 64) in;
+
+#include "frame.glsl"
+#include "svo.glsl"
+#include "lightcache.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(reqCount, uint(pc.light.y))) return;
+    LightReq r = reqs[i];
+
+    bool farTree = (r.flags & 1u) != 0u;
+    bool perFace = (r.flags & 2u) != 0u;
+    float farScale = pc.misc3.z;
+    uint farRoot = floatBitsToUint(pc.misc3.x);
+    float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+    bool farOn = pc.misc3.w > 0.5;
+
+    uint root = farTree ? farRoot : 0u;
+    float S = farTree ? farS : pc.misc.y;
+    float s = r.posS.w;
+    float cs = r.nrmC.w;
+    vec3 nrm = r.nrmC.xyz;
+    // A face texel starts half a cell out, in the middle of the empty
+    // neighbour; a coarse texel starts above the staircase its LOD cells
+    // make of the surface.
+    vec3 org = r.posS.xyz + nrm * max(cs, 1.0) * (perFace ? 0.5 : 1.5);
+    float fl = perFace ? 1.0 : max(0.5 * s, 1.0);
+
+    uint rng = r.seed;
+
+    // sun: a ray toward a random point on the disc (soft penumbra)
+    vec3 sunD = pc.sun.xyz;
+    vec3 tx = normalize(abs(sunD.y) < 0.99 ? cross(sunD, vec3(0.0, 1.0, 0.0))
+                                           : vec3(1.0, 0.0, 0.0));
+    vec3 ty = cross(sunD, tx);
+    float sr = tan(pc.sun.w) * sqrt(rand01(rng));
+    float sa = rand01(rng) * 6.2831853;
+    vec3 sd = normalize(sunD + (tx * cos(sa) + ty * sin(sa)) * sr);
+    float kSun = max(pc.sun.w, 0.004);
+    float sunVis = 0.0;
+    // rays stop once they climb past the highest content of their tree
+    float topNear = pc.tops.x;
+    float topFar = pc.tops.y;
+    if (dot(nrm, sunD) > -0.2 || !perFace) {
+        if (farTree) {
+            float cap = sd.y > 0.0 ? min(1250.0, (topFar - org.y) / sd.y) : 1250.0;
+            sunVis = traceOcc(root, S, org, sd, kSun, 0.0, cap, fl);
+        } else {
+            // near tree until the cone is half a far cell wide, then the
+            // far tree carries it across the valley
+            float tNear = 0.5 * farScale / kSun;
+            float capN = sd.y > 0.0 ? min(tNear, (topNear - org.y) / sd.y) : tNear;
+            sunVis = traceOcc(0u, S, org, sd, kSun, 0.0, capN, fl);
+            if (sunVis > 0.0 && farOn) {
+                vec3 orgF = org / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+                float capF = sd.y > 0.0 ? min(1250.0, (topFar - orgF.y) / sd.y) : 1250.0;
+                sunVis = traceOcc(farRoot, farS, orgF, sd, kSun, tNear / farScale,
+                                  capF, 0.5);
+            }
+        }
+    }
+
+    // sky: cosine-weighted direction, reach grows with the texel so far
+    // terrain gets valley-scale occlusion from the same query
+    float a = rand01(rng) * 6.2831853;
+    float z = rand01(rng) * 2.0 - 1.0;
+    float rr = sqrt(max(1.0 - z * z, 0.0));
+    vec3 kd = normalize(nrm + vec3(rr * cos(a), rr * sin(a), z) * 0.98);
+    float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
+    if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
+    float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl);
+
+    uvec2 v = lcVals[r.slot];
+    uint cnt = v.y & 0xFFu;
+    float want = perFace ? pc.light.z : max(pc.light.z * 0.25, 4.0);
+    float w = 1.0 / (min(float(cnt), want - 1.0) + 1.0);
+    float sunAvg = float(v.x & 0xFFFFu);
+    float skyAvg = float(v.x >> 16);
+    sunAvg += (sunVis * 65535.0 - sunAvg) * w;
+    skyAvg += (skyVis * 65535.0 - skyAvg) * w;
+    v.x = uint(clamp(sunAvg, 0.0, 65535.0) + 0.5)
+        | (uint(clamp(skyAvg, 0.0, 65535.0) + 0.5) << 16);
+    v.y = (v.y & 0xFFFFFF00u) | min(cnt + 1u, 255u);
+    lcVals[r.slot] = v;
+}

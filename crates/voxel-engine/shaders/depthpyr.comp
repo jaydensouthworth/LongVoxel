@@ -1,0 +1,57 @@
+#version 460
+// Builds the min-depth pyramid of last frame's depth (see depthpyr.glsl).
+// mode 0: raw level 1 from the depth image; mode 1: raw level N from raw
+// level N-1; mode 2: dilated level N from raw level N.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "frame.glsl"
+#include "depthpyr.glsl"
+
+layout(binding = 7, r32f) uniform readonly image2D tPrev;
+layout(std430, binding = 15) buffer DepthPyr { float pyr[]; };
+layout(push_constant) uniform PassParams {
+    int mode;
+    int level;
+} pp;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = pyrSize(pp.level);
+    if (gid.x >= size.x || gid.y >= size.y) return;
+
+    float m = 1e30;
+    if (pp.mode == 0) {
+        ivec2 res = ivec2(pc.params.zw);
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                ivec2 q = gid * 2 + ivec2(dx, dy);
+                if (q.x < res.x && q.y < res.y) m = min(m, imageLoad(tPrev, q).r);
+            }
+        }
+        pyr[pyrOffset(1, false) + gid.y * size.x + gid.x] = m;
+    } else if (pp.mode == 1) {
+        ivec2 below = pyrSize(pp.level - 1);
+        int off = pyrOffset(pp.level - 1, false);
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                ivec2 q = gid * 2 + ivec2(dx, dy);
+                if (q.x < below.x && q.y < below.y) m = min(m, pyr[off + q.y * below.x + q.x]);
+            }
+        }
+        pyr[pyrOffset(pp.level, false) + gid.y * size.x + gid.x] = m;
+    } else {
+        int off = pyrOffset(pp.level, false);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec2 q = gid + ivec2(dx, dy);
+                if (q.x >= 0 && q.y >= 0 && q.x < size.x && q.y < size.y) {
+                    m = min(m, pyr[off + q.y * size.x + q.x]);
+                }
+            }
+        }
+        pyr[pyrOffset(pp.level, true) + gid.y * size.x + gid.x] = m;
+    }
+}

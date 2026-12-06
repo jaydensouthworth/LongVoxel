@@ -1,100 +1,68 @@
 #version 460
-// Checkerboard resolve: fill the pixels not traced this frame from the
-// previous frame (temporal reprojection; the world is static so camera
-// matrices give exact motion), falling back to the 4 traced neighbors on
-// disocclusion or history mismatch.
+// Temporal resolve. Traced pixels blend into neighbourhood-clamped history
+// (TAA); in checkerboard mode the other half is filled from the previous
+// frame (the world is static, so camera matrices give exact motion), falling
+// back to the traced neighbours on disocclusion or history mismatch.
 
 #extension GL_GOOGLE_include_directive : enable
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(binding = 0, rgba8) uniform image2D outImage;
+#include "frame.glsl"
+
+layout(binding = 0, rgba16f) uniform writeonly image2D outImage;
 layout(binding = 5, r32f) uniform image2D tOut;
-layout(binding = 6, rgba8) uniform readonly image2D colorPrev;
+layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
-
-layout(push_constant) uniform Push {
-    vec4 pos;     // current camera (meters)
-    vec4 right;
-    vec4 up;
-    vec4 forward;
-    vec4 params;  // x = tan(fovy/2), y = aspect, z = width, w = height
-    vec4 misc;
-    vec4 misc2;   // z = parity, w = checkerboard enabled
-} pc;
-
-// previous frame's camera
-layout(std430, binding = 8) readonly buffer PrevCam {
-    vec4 prevPos; // meters
-    vec4 prevRight;
-    vec4 prevUp;
-    vec4 prevForward;
-} prev;
-
-const float VOXEL_M = 0.0625;
+layout(binding = 14, rgba16f) uniform readonly image2D shaded;
 
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
-    uvec2 res = uvec2(uint(pc.params.z), uint(pc.params.w));
+    uvec2 res = uvec2(pc.params.zw);
     if (pix.x >= res.x || pix.y >= res.y) return;
+    bool checker = pc.misc2.w > 0.5;
     uint parity = uint(pc.misc2.z) & 1u;
-    bool traced = ((pix.x + pix.y) & 1u) == parity;
+    bool traced = !checker || ((pix.x + pix.y) & 1u) == parity;
 
     ivec2 ip = ivec2(pix);
-    ivec2 l = ivec2(max(ip.x - 1, 0), ip.y);
-    ivec2 r = ivec2(min(ip.x + 1, int(res.x) - 1), ip.y);
-    ivec2 u = ivec2(ip.x, max(ip.y - 1, 0));
-    ivec2 d = ivec2(ip.x, min(ip.y + 1, int(res.y) - 1));
-    // for a traced pixel, the fresh same-frame neighbors are the diagonals;
-    // for an untraced one, the 4-neighbors
-    ivec2 d1 = traced ? ivec2(max(ip.x - 1, 0), max(ip.y - 1, 0)) : l;
-    ivec2 d2 = traced
-        ? ivec2(min(ip.x + 1, int(res.x) - 1), max(ip.y - 1, 0))
-        : r;
-    ivec2 d3 = traced
-        ? ivec2(max(ip.x - 1, 0), min(ip.y + 1, int(res.y) - 1))
-        : u;
-    ivec2 d4 = traced
-        ? ivec2(min(ip.x + 1, int(res.x) - 1), min(ip.y + 1, int(res.y) - 1))
-        : d;
-    vec3 cl = imageLoad(outImage, d1).rgb;
-    vec3 cr = imageLoad(outImage, d2).rgb;
-    vec3 cu = imageLoad(outImage, d3).rgb;
-    vec3 cd = imageLoad(outImage, d4).rgb;
-    vec3 spatial = (cl + cr + cu + cd) * 0.25;
-    float tl = imageLoad(tOut, d1).r;
-    float tr = imageLoad(tOut, d2).r;
-    float tu = imageLoad(tOut, d3).r;
-    float td = imageLoad(tOut, d4).r;
-    float tEst = traced ? imageLoad(tOut, ip).r
-                        : min(min(tl, tr), min(tu, td));
+    ivec2 hi = ivec2(res) - 1;
+    // fresh same-frame neighbours: the 4-neighbours when everything is
+    // traced or this pixel is not; the diagonals for a traced checker pixel
+    bool diag = checker && traced;
+    ivec2 d1 = clamp(ip + (diag ? ivec2(-1, -1) : ivec2(-1, 0)), ivec2(0), hi);
+    ivec2 d2 = clamp(ip + (diag ? ivec2(1, -1) : ivec2(1, 0)), ivec2(0), hi);
+    ivec2 d3 = clamp(ip + (diag ? ivec2(-1, 1) : ivec2(0, -1)), ivec2(0), hi);
+    ivec2 d4 = clamp(ip + (diag ? ivec2(1, 1) : ivec2(0, 1)), ivec2(0), hi);
+    vec3 c1 = imageLoad(shaded, d1).rgb;
+    vec3 c2 = imageLoad(shaded, d2).rgb;
+    vec3 c3 = imageLoad(shaded, d3).rgb;
+    vec3 c4 = imageLoad(shaded, d4).rgb;
+    float t1 = imageLoad(tOut, d1).r;
+    float t2 = imageLoad(tOut, d2).r;
+    float t3 = imageLoad(tOut, d3).r;
+    float t4 = imageLoad(tOut, d4).r;
+    float tEst = traced ? imageLoad(tOut, ip).r : min(min(t1, t2), min(t3, t4));
+
+    vec3 cur = traced ? imageLoad(shaded, ip).rgb : (c1 + c2 + c3 + c4) * 0.25;
+    vec3 col = cur;
 
     // reproject the estimated world point into the previous frame
     vec3 ro = pc.pos.xyz / VOXEL_M;
     vec2 uv = (vec2(pix) + 0.5) / vec2(res) * 2.0 - 1.0;
     uv.y = -uv.y;
-    vec3 dir = normalize(
-        pc.forward.xyz
-        + uv.x * pc.params.x * pc.params.y * pc.right.xyz
-        + uv.y * pc.params.x * pc.up.xyz);
-
-    vec3 cur = traced ? imageLoad(outImage, ip).rgb : spatial;
-    vec3 col = cur;
-    float tVox = min(tEst, 5e8);
-    vec3 P = ro + dir * tVox;
-    vec3 v = P - prev.prevPos.xyz / VOXEL_M;
-    float fwd = dot(v, prev.prevForward.xyz);
-    if (fwd > 1e-3) {
-        float px_ = dot(v, prev.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
-        float py_ = dot(v, prev.prevUp.xyz) / (fwd * pc.params.x);
-        vec2 uvp = vec2(px_, -py_) * 0.5 + 0.5;
-        vec2 fpos = uvp * vec2(res) - 0.5;
+    vec3 dir = cameraRay(uv);
+    vec3 P = ro + dir * min(tEst, 5e8);
+    vec3 v = P - pc.prevPos.xyz / VOXEL_M;
+    float fwd = dot(v, pc.prevForward.xyz);
+    if (fwd > 1e-3 && pc.misc.x > 0.5) {
+        float px_ = dot(v, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
+        float py_ = dot(v, pc.prevUp.xyz) / (fwd * pc.params.x);
+        vec2 fpos = (vec2(px_, -py_) * 0.5 + 0.5) * vec2(res) - 0.5;
         ivec2 pp = ivec2(floor(fpos));
-        if (all(greaterThanEqual(pp, ivec2(0)))
-            && all(lessThan(pp, ivec2(res) - 1))) {
+        if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, hi))) {
             float tp = imageLoad(tPrev, pp).r;
             float dist = length(v);
-            // history valid if the previous depth agrees with where this
+            // history is valid if the previous depth agrees with where this
             // point should be (both sky, or within 6%)
             bool bothSky = tp > 1e29 && tEst > 1e29;
             if (bothSky || abs(tp - dist) < 0.06 * dist + 4.0) {
@@ -106,10 +74,9 @@ void main() {
                 vec3 h11 = imageLoad(colorPrev, pp + ivec2(1, 1)).rgb;
                 vec3 hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
                 if (traced) {
-                    // TAA: accumulate against neighborhood-clamped history
-                    vec3 lo = min(cur, min(min(cl, cr), min(cu, cd)));
-                    vec3 hi = max(cur, max(max(cl, cr), max(cu, cd)));
-                    col = mix(clamp(hist, lo, hi), cur, 0.18);
+                    vec3 lo = min(cur, min(min(c1, c2), min(c3, c4)));
+                    vec3 hi3 = max(cur, max(max(c1, c2), max(c3, c4)));
+                    col = mix(clamp(hist, lo, hi3), cur, 0.15);
                 } else {
                     col = hist;
                 }

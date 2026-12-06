@@ -1,4 +1,5 @@
 pub mod alpine;
+pub mod atmosphere;
 pub mod cache;
 pub mod gpu;
 pub mod headless;
@@ -13,6 +14,12 @@ pub mod world;
 pub mod shaders {
     pub const TRACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trace.comp.spv"));
     pub const BEAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/beam.comp.spv"));
+    pub const DEPTHPYR: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/depthpyr.comp.spv"));
+    pub const SCHEDULE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/schedule.comp.spv"));
+    pub const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/light.comp.spv"));
+    pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
 }

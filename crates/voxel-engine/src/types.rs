@@ -1,26 +1,46 @@
-//! Shared CPU↔GPU types. Layouts must match the GLSL push-constant block.
+//! Shared CPU↔GPU types. Layouts must match `shaders/frame.glsl`.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 
-/// Push constants for the trace kernel (must stay ≤128 bytes).
+/// Per-frame uniform block (std140, 20 vec4).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct TracePush {
-    pub pos: [f32; 4],     // camera position, world meters (w unused)
-    pub right: [f32; 4],   // camera basis
+pub struct FrameParams {
+    pub pos: [f32; 4], // camera position, world meters (w unused)
+    pub right: [f32; 4],
     pub up: [f32; 4],
     pub forward: [f32; 4],
+    pub prev_pos: [f32; 4],
+    pub prev_right: [f32; 4],
+    pub prev_up: [f32; 4],
+    pub prev_forward: [f32; 4],
     /// x = tan(fov_y/2), y = aspect (w/h), z = width, w = height
     pub params: [f32; 4],
-    /// x = time seconds, y = root size in voxels, z = lod bias, w = debug mode
+    /// x = frame index, y = near root size in voxels, z = lod bias, w = debug mode
     pub misc: [f32; 4],
-    /// x = beam grid width, y = beam grid height (0 disables beam skip),
+    /// x = beam grid width, y = beam grid height (0 disables the beam skip),
     /// z = checkerboard parity, w = checkerboard enabled
     pub misc2: [f32; 4],
     /// far tree: x = root index (f32 bit-cast of u32), y = near-origin offset
     /// in far units, z = far/near voxel scale, w = enabled
     pub misc3: [f32; 4],
+    /// xyz = direction to the sun, w = angular radius
+    pub sun: [f32; 4],
+    /// rgb = sun irradiance at the surface, w = exposure
+    pub sun_color: [f32; 4],
+    /// x = haze extinction at 800 m, y = haze scale height, z = sun
+    /// irradiance above the atmosphere
+    pub atmo: [f32; 4],
+    pub amb_up: [f32; 4],
+    pub amb_side: [f32; 4],
+    pub amb_down: [f32; 4],
+    /// x = lighting-cache stamp, y = request capacity, z = samples to
+    /// converge, w = temporal start enabled
+    pub light: [f32; 4],
+    /// x = top of near-tree content (voxels), y = top of far-tree content
+    /// (far units), z = camera travel since the previous frame (voxels)
+    pub tops: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,32 +60,20 @@ impl Camera {
         let up = right.cross(forward).normalize();
         Mat3::from_cols(right, up, forward)
     }
+}
 
-    /// misc: x = time, y = root size (voxels), z = lod bias, w = debug mode
-    pub fn push(
-        &self,
-        width: u32,
-        height: u32,
-        misc: [f32; 4],
-        misc2: [f32; 4],
-        misc3: [f32; 4],
-    ) -> TracePush {
-        let b = self.basis();
-        let aspect = width as f32 / height as f32;
-        TracePush {
-            pos: self.pos.extend(0.0).to_array(),
-            right: b.x_axis.extend(0.0).to_array(),
-            up: b.y_axis.extend(0.0).to_array(),
-            forward: b.z_axis.extend(0.0).to_array(),
-            params: [
-                (self.fov_y * 0.5).tan(),
-                aspect,
-                width as f32,
-                height as f32,
-            ],
-            misc,
-            misc2,
-            misc3,
-        }
-    }
+/// What the application decides per frame; everything else in
+/// [`FrameParams`] the renderer fills in itself.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameSetup {
+    pub camera: Camera,
+    pub lod_bias: f32,
+    /// 0 = normal; 1 = iteration heatmap; 3 = far tree only; 5 = lighting
+    /// samples; 6 = sun visibility; 7 = sky visibility; 8 = albedo; 9 = normals
+    pub debug: f32,
+    pub beam: bool,
+    pub checkerboard: bool,
+    /// Start rays at the previous frame's (conservatively reprojected)
+    /// depth. Purely an acceleration: the image is identical without it.
+    pub temporal_start: bool,
 }

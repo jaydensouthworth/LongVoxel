@@ -1,0 +1,80 @@
+#version 460
+// Deferred shading of this frame's traced pixels: G-buffer + lighting
+// cache -> lit, fogged, tonemapped colour.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+#include "frame.glsl"
+#include "atmo.glsl"
+
+layout(binding = 5, r32f) uniform readonly image2D tImg;
+layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
+layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
+layout(std430, binding = 11) readonly buffer LcVals { uvec2 lcVals[]; };
+
+const uint LC_NONE = 0xFFFFFFFFu;
+
+void main() {
+    uvec2 pix = tracedPixel(gl_GlobalInvocationID.xy);
+    uvec2 res = uvec2(pc.params.zw);
+    if (pix.x >= res.x || pix.y >= res.y) return;
+    ivec2 ip = ivec2(pix);
+
+    uvec4 g = imageLoad(gbuf, ip);
+    uint kind = g.r >> 30;
+    vec3 dir = pixelRay(pix);
+    vec3 a = vec3(float(g.r & 1023u), float((g.r >> 10) & 1023u),
+                  float((g.r >> 20) & 1023u)) * (1.0 / 1023.0);
+    vec3 albedo = a * a;
+
+    vec3 col;
+    if (kind == 0u) {
+        col = skyRadiance(dir);
+    } else if (kind == 3u) {
+        imageStore(shaded, ip, vec4(pow(albedo, vec3(1.0 / 2.2)), 1.0));
+        return;
+    } else {
+        vec3 n = unpackNormal(g.g);
+        float sunVis = 0.6;
+        float skyVis = 0.75;
+        uint cnt = 0u;
+        if (g.b != LC_NONE) {
+            uvec2 v = lcVals[g.b];
+            cnt = v.y & 0xFFu;
+            if (cnt > 0u) {
+                sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);
+                skyVis = float(v.x >> 16) * (1.0 / 65535.0);
+            }
+        }
+        float ndl = dot(n, pc.sun.xyz);
+        float diff;
+        if (kind == 2u) {
+            // foliage: wrapped diffuse plus light leaking through from behind
+            diff = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0);
+        } else {
+            diff = max(ndl, 0.0);
+        }
+        // light the open sky would have delivered arrives instead from
+        // whatever blocks it: sunlit ground and foliage nearby
+        vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
+        vec3 light = pc.sunColor.rgb * (diff * sunVis)
+            + skyAmbient(n) * skyVis + bounce;
+        col = albedo * light;
+
+        float mode = pc.misc.w;
+        if (mode == 5.0) col = vec3(float(cnt) / max(pc.light.z, 1.0));
+        else if (mode == 6.0) col = vec3(sunVis);
+        else if (mode == 7.0) col = vec3(skyVis);
+        else if (mode == 8.0) col = albedo;
+        else if (mode == 9.0) col = n * 0.5 + 0.5;
+        if (mode >= 5.0) {
+            imageStore(shaded, ip, vec4(pow(col, vec3(1.0 / 2.2)), 1.0));
+            return;
+        }
+        float t = imageLoad(tImg, ip).r;
+        col = aerialPerspective(col, dir, t * VOXEL_M);
+    }
+    imageStore(shaded, ip, vec4(tonemap(col), 1.0));
+}

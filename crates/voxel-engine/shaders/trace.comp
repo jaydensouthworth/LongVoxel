@@ -1,235 +1,169 @@
 #version 460
-// Full-res pass: composite traversal (analytic AA) from the beam pre-pass depth.
+// Primary visibility. One ray per scheduled entry (see schedule.comp)
+// through the near tree, continuing in the far tree; writes a G-buffer,
+// resolves each hit to its lighting-cache texel and queues lighting
+// samples for texels that still need them.
 
 #extension GL_GOOGLE_include_directive : enable
 
-layout(local_size_x_id = 0, local_size_y_id = 1) in;
+layout(local_size_x = 64) in;
 
-layout(binding = 0, rgba8) uniform writeonly image2D outImage;
-layout(binding = 5, r32f) uniform writeonly image2D tOut;
-
-#define COMPOSITE 0
+#include "frame.glsl"
 #include "svo.glsl"
+#include "lightcache.glsl"
 
-layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
-layout(binding = 7, r32f) uniform readonly image2D tPrevImg;
-layout(std430, binding = 8) readonly buffer PrevCam {
-    vec4 prevPos; // meters
-    vec4 prevRight;
-    vec4 prevUp;
-    vec4 prevForward;
-} prev;
+layout(binding = 5, r32f) uniform writeonly image2D tOut;
+layout(binding = 8, rgba32ui) uniform writeonly uimage2D gbuf;
+
+struct RayEntry {
+    uint pix;
+    float tStart;
+};
+layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+
+const uint KIND_SKY = 0u;
+const uint KIND_SURFACE = 1u;
+const uint KIND_FOLIAGE = 2u;
+const uint KIND_DEBUG = 3u;
+
+uint packAlbedo(vec3 a, uint kind) {
+    uvec3 q = uvec3(sqrt(clamp(a, 0.0, 1.0)) * 1023.0 + 0.5);
+    return q.x | (q.y << 10) | (q.z << 20) | (kind << 30);
+}
 
 void main() {
-    uvec2 pix = gl_GlobalInvocationID.xy;
-    uvec2 res = uvec2(uint(pc.params.z), uint(pc.params.w));
-    // checkerboard mode: each invocation row covers every other pixel
+    RayEntry entry = rays[gl_GlobalInvocationID.x];
+    if (entry.pix == 0xFFFFFFFFu) return;
+    uvec2 pix = uvec2(entry.pix & 0xFFFFu, entry.pix >> 16);
+    uvec2 res = uvec2(pc.params.zw);
     bool checker = pc.misc2.w > 0.5;
-    if (checker) {
-        uint parity = uint(pc.misc2.z) & 1u;
-        pix.x = pix.x * 2u + ((parity + pix.y) & 1u);
-    }
-    if (pix.x >= res.x || pix.y >= res.y) return;
 
-    // sub-pixel TAA jitter (Halton 2,3), only in temporal (checkerboard) mode
-    vec2 jit = vec2(0.0);
-    if (checker) {
-        uint fi = uint(pc.misc.x) & 7u;
-        const vec2 HALTON[8] = vec2[8](
-            vec2(0.500, 0.333), vec2(0.250, 0.667), vec2(0.750, 0.111),
-            vec2(0.125, 0.444), vec2(0.625, 0.778), vec2(0.375, 0.222),
-            vec2(0.875, 0.556), vec2(0.0625, 0.889));
-        jit = (HALTON[fi] - 0.5) * 0.7;
-    }
-    vec2 uv = (vec2(pix) + 0.5 + jit) / vec2(res) * 2.0 - 1.0;
-    uv.y = -uv.y;
-    vec3 dir = cameraRay(uv);
-
+    vec3 dir = pixelRay(pix);
     vec3 ro = pc.pos.xyz / VOXEL_M;
     float pixAngle = 2.0 * pc.params.x / pc.params.w;
+    float lodBias = pc.misc.z <= 0.0 ? 1.0 : pc.misc.z;
+    float lodK = pixAngle * lodBias;
+    float tStart = entry.tStart;
 
-    // conservative start depth from beam pre-pass (min of 4 tile corners)
-    float tStart = 0.0;
-    if (pc.misc2.y > 0.5) {
-        uint gridW = uint(pc.misc2.x);
-        uvec2 tile = pix / 8u;
-        uint i0 = tile.y * gridW + tile.x;
-        float tmin = min(min(beamT[i0], beamT[i0 + 1u]),
-                         min(beamT[i0 + gridW], beamT[i0 + gridW + 1u]));
-        if (tmin < 1e29) {
-            tStart = max(0.0, tmin * (1.0 - 16.0 * pixAngle) - 2.0);
-        }
+    // nothing exists above the highest content: a ray climbing past it is sky
+    float tTop = dir.y > 0.0 ? (pc.tops.x - ro.y) / dir.y : 1e30;
+
+    // hand off to the far tree where its cells reach pixel size: beyond
+    // that the near tree only adds iterations, not detail
+    bool farOn = pc.misc3.w > 0.5;
+    float farScale = pc.misc3.z;
+    float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
+    bool farOnly = pc.misc.w == 3.0;
+
+    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop));
+    uint iters = hit.iters;
+
+    float scale = 1.0;   // hit-space units -> near-voxel units
+    vec3 roHit = ro;     // ray origin in hit space
+    uint tree = 0u;
+    if (farOnly) hit.valid = false;
+    if (!hit.valid && farOn) {
+        uint farRoot = floatBitsToUint(pc.misc3.x);
+        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+        vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        // continue where the near trace stopped: its box exit, the
+        // footprint handoff or the top of its content, whichever came first
+        vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+        vec3 tB = max((vec3(0.0) - ro) / rdz, (vec3(pc.misc.y) - ro) / rdz);
+        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+        float tCont = farOnly
+            ? 0.0
+            : max(min(min(tExit, tHand), max(tTop, 0.0)), tStart) / farScale;
+        float tTopF = dir.y > 0.0 ? (pc.tops.y - roF.y) / dir.y : 1e30;
+        hit = traceSVO(farRoot, farS, roF, dir, lodK, tCont, tTopF);
+        iters += hit.iters;
+        scale = farScale;
+        roHit = roF;
+        tree = 1u;
     }
 
-    // hand off to the far tree where its 16 m cells reach pixel size
-    float tHand = pc.misc3.w > 0.5
-        ? (0.9 * 256.0) / (pixAngle * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z))
-        : 1e30;
+    ivec2 ip = ivec2(pix);
+    if (pc.misc.w == 1.0) {
+        // iteration heatmap
+        float v = iters >= 0x7FFFFFFFu ? 1.0 : float(iters) / 384.0;
+        vec3 heat = mix(vec3(0.0, 0.03, 0.2), vec3(1.0, 0.25, 0.0), clamp(v, 0.0, 1.0));
+        if (v > 1.0) heat = vec3(1.0, 1.0, 0.6);
+        imageStore(gbuf, ip, uvec4(packAlbedo(heat, KIND_DEBUG), 0u, LC_NONE, min(iters, 0xFFFFu)));
+        imageStore(tOut, ip, vec4(hit.valid ? hit.t * scale : 1e30));
+        return;
+    }
+    if (!hit.valid) {
+        imageStore(gbuf, ip, uvec4(packAlbedo(vec3(0.0), KIND_SKY), 0u, LC_NONE, min(iters, 0xFFFFu)));
+        imageStore(tOut, ip, vec4(1e30));
+        return;
+    }
 
-    // temporal t-start: last frame's depth, reprojected (direction-only) and
-    // shrunk by camera travel - usually far tighter than the beam tile min
-    if (checker) {
-        float fwd = dot(dir, prev.prevForward.xyz);
-        if (fwd > 1e-3) {
-            float px_ = dot(dir, prev.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
-            float py_ = dot(dir, prev.prevUp.xyz) / (fwd * pc.params.x);
-            vec2 uvp = vec2(px_, -py_) * 0.5 + 0.5;
-            ivec2 pp = ivec2(uvp * vec2(res));
-            if (pp.x >= 1 && pp.y >= 1 && pp.x < int(res.x) - 1
-                && pp.y < int(res.y) - 1) {
-                float tp = 1e30;
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++)
-                        tp = min(tp,
-                                 imageLoad(tPrevImg, pp + ivec2(dx, dy)).r);
-                if (tp > 0.0 && tp < 1e29) {
-                    float dmove =
-                        length(pc.pos.xyz - prev.prevPos.xyz) / VOXEL_M;
-                    tStart = max(tStart, (tp - dmove) * 0.90 - 8.0);
-                } else if (tp >= 1e29) {
-                    // whole neighborhood was sky or far-field last frame:
-                    // skip the near tree, the far tree covers t >= tHand
-                    tStart = max(tStart, tHand);
+    float F = max(hit.t * lodK, 1e-6); // footprint, hit-space voxels
+    float cs = hit.cellSize;
+    vec3 hp = roHit + dir * hit.t;
+
+    // crisp face normals while a voxel spans several pixels, the node's
+    // smooth normal once it does not
+    float faceness = smoothstep(1.5, 5.0, cs / F);
+    vec3 n = faceness > 0.999
+        ? hit.normal
+        : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
+
+    // per-voxel grain and meter-scale tint drift, from the material
+    vec3 albedo = hit.color;
+    if (hit.matId != 0u) {
+        MaterialDef md = materials[hit.matId];
+        ivec3 vc = ivec3(floor(hit.cellPos / cs));
+        uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
+                          ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
+        float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
+        vec2 wp = hp.xz * (VOXEL_M * scale);
+        float drift = valueNoise2(wp * (1.0 / 9.0))
+            + 0.6 * valueNoise2(wp * (1.0 / 47.0) + 31.7) - 0.8;
+        albedo *= max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
+    }
+
+    // lighting texel: the hit cell itself while it covers pixels, else the
+    // smallest power-of-two cell that covers one
+    float s = max(cs, exp2(ceil(log2(F))));
+    bool perFace = (s == cs) && (cs >= 2.0 * F);
+    ivec3 q = ivec3(floor((hit.cellPos + 0.5 * cs) / s));
+    uint face = 6u;
+    if (perFace) {
+        face = hit.normal.x != 0.0 ? 0u : (hit.normal.y != 0.0 ? 2u : 4u);
+        if (hit.normal.x + hit.normal.y + hit.normal.z > 0.0) face += 1u;
+    }
+    uint lvl = uint(log2(s) + 0.5);
+    uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8));
+
+    if (slot != LC_NONE) {
+        lcTouch(slot);
+        uint cnt = lcVals[slot].y & 0xFFu;
+        float want = perFace ? pc.light.z : max(pc.light.z * 0.25, 4.0);
+        if (float(cnt) < want) {
+            // aim for a few samples per texel per frame however many
+            // pixels it covers
+            float cover = max((s / F) * (s / F) * (checker ? 0.5 : 1.0), 1.0);
+            float p = min(1.0, (cnt == 0u ? 6.0 : 3.0) / cover);
+            uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u);
+            if (rand01(rng) < p) {
+                uint idx = atomicAdd(reqCount, 1u);
+                if (idx < uint(pc.light.y)) {
+                    LightReq r;
+                    r.posS = vec4(hp, s);
+                    r.nrmC = vec4(perFace ? hit.normal : n, cs);
+                    r.slot = slot;
+                    r.flags = tree | (perFace ? 2u : 0u);
+                    r.seed = rng;
+                    r.pad = 0u;
+                    reqs[idx] = r;
                 }
             }
         }
     }
 
-    float lodBias = pc.misc.z <= 0.0 ? 1.0 : pc.misc.z;
-    vec3 skyCol = sky(dir);
-    vec3 ambSky = skyCol * 0.9 + vec3(0.03);
-    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * lodBias, tStart,
-                       tHand, ambSky);
-
-    // far tree: rays that miss (or outran) the near world continue in the
-    // coarse 1048 km tree
-    float scale = 1.0;       // hit-space units -> near-voxel units
-    vec3 roHit = ro;         // origin in hit space
-    uint shadowRoot = 0u;
-    float shadowS = pc.misc.y;
-    bool farOnly = pc.misc.w == 3.0;
-    if (farOnly) hit.valid = false;
-    if (!hit.valid && pc.misc3.w > 0.5) {
-        float farScale = pc.misc3.z;
-        uint farRoot = floatBitsToUint(pc.misc3.x);
-        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
-        vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
-        // continue where the near trace stopped: its box exit or the
-        // footprint handoff, whichever came first
-        vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
-        vec3 tB = max((vec3(0.0) - ro) / rdz, (vec3(pc.misc.y) - ro) / rdz);
-        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
-        float tCont = min(tExit, tHand);
-        hit = traceSVO(farRoot, farS, roF, dir, pixAngle * lodBias,
-                       farOnly ? 0.0 : tCont / farScale, 1e30, ambSky);
-        if (farOnly) {
-            vec3 dcol = hit.valid
-                ? mix(vec3(1.0, 0.2, 0.1), vec3(0.1, 0.4, 1.0),
-                      clamp(log2(hit.t + 1.0) / 16.0, 0.0, 1.0))
-                : vec3(0.0);
-            imageStore(outImage, ivec2(pix), vec4(dcol, 1.0));
-            imageStore(tOut, ivec2(pix), vec4(1e30));
-            return;
-        }
-        scale = farScale;
-        roHit = roF;
-        shadowRoot = farRoot;
-        shadowS = farS;
-    }
-
-    if (pc.misc.w > 0.5) {
-        float v = hit.iters == 0xFFFFFFFFu ? 1.0 : float(hit.iters) / 512.0;
-        vec3 heat = mix(vec3(0.0, 0.1, 0.4), vec3(1.0, 0.2, 0.0), clamp(v, 0.0, 1.0));
-        if (hit.iters == 0xFFFFFFFFu) heat = vec3(1.0, 0.0, 1.0);
-        imageStore(outImage, ivec2(pix), vec4(heat, 1.0));
-        imageStore(tOut, ivec2(pix), vec4(1e30));
-        return;
-    }
-
-#if COMPOSITE
-    vec3 col = hit.accum + hit.trans * skyCol;
-#else
-    vec3 col;
-    if (hit.valid) {
-        float F = max(hit.t * pixAngle * lodBias, 1e-6);
-        float faceness = clamp((hit.cellSize / F - 1.5) * (1.0 / 14.0), 0.0, 1.0);
-        vec3 n = faceness > 0.999
-            ? hit.normal
-            : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
-        float voxM = VOXEL_M * scale;
-        float altM = (roHit.y + dir.y * hit.t) * voxM;
-        float vis = 0.0;
-        float ndl_ = dot(n, SUN_DIR);
-        // per-voxel grain and meter-scale tint drift, from the material
-        if (hit.matId != 0u) {
-            MaterialDef md = materials[hit.matId];
-            ivec3 vc = ivec3(floor(hit.cellPos / hit.cellSize));
-            uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
-                              ^ uint(vc.z) * 83492791u
-                              ^ uint(hit.cellSize) * 2654435761u);
-            float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
-            vec3 wp = (roHit + dir * hit.t) * voxM;
-            float drift = valueNoise2(wp.xz * (1.0 / 9.0))
-                + 0.6 * valueNoise2(wp.xz * (1.0 / 47.0) + 31.7) - 0.8;
-            hit.color *= max(1.0 + md.variation * grain * 1.6
-                             + md.macroVar * drift * 0.9, 0.2);
-        }
-        if (hit.foliage) {
-            // foliage: no shadow ray - crowns self-occlude via a cheap
-            // slope term; ground shadows under trees come from the
-            // terrain pixels, which do trace
-            vis = 0.55 + 0.45 * clamp(ndl_, 0.0, 1.0);
-        } else if (ndl_ > 0.0) {
-            // start above the staircase the LOD cells make of a slope:
-            // offset along the smooth normal, not the face that was hit
-            vec3 sp_ = roHit + dir * hit.t
-                + n * max(hit.cellSize, 1.0) * 1.5
-                + SUN_DIR * hit.cellSize * 0.5;
-            vis = traceShadow(shadowRoot, shadowS, sp_, SUN_DIR,
-                              pixAngle * lodBias * 8.0, 160000.0 / scale,
-                              6.0);
-        }
-        // ray-traced AO: one short cone ray per frame, temporally
-        // accumulated by TAA; headless full-trace uses 3 for stable stills
-        float ao = 1.0;
-        float distM = hit.t * voxM;
-        // skip foliage (slope ambient suffices, and crowns are the worst
-        // case for cone marching) and the far field
-        if (distM < 420.0 && pc.misc.w != 4.0 && !hit.foliage) {
-            vec3 ap = roHit + dir * hit.t
-                + hit.normal * max(hit.cellSize * 1.2, 7.0 / scale);
-            float aoCap = 144.0 / scale; // 9 m contact reach
-            float aoLod = pixAngle * lodBias * 24.0;
-            uint fi = uint(pc.misc.x);
-            // tile-coherent directions: whole warps march the same way
-            // (random per-pixel dirs serialize the warp); TAA supplies the
-            // per-pixel variety across frames
-            if (checker) {
-                ao = traceShadow(shadowRoot, shadowS, ap,
-                                 aoDir(n, pix >> 2u, fi), aoLod, aoCap, 16.0);
-            } else {
-                ao = 0.5 * (traceShadow(shadowRoot, shadowS, ap,
-                                        aoDir(n, pix >> 2u, 1u), aoLod, aoCap, 16.0)
-                          + traceShadow(shadowRoot, shadowS, ap,
-                                        aoDir(n, pix >> 2u, 8u), aoLod, aoCap, 16.0));
-            }
-            // fade AO out toward its distance limit
-            float fade = clamp((distM - 180.0) / 240.0, 0.0, 1.0);
-            ao = mix(ao, 1.0, fade * fade);
-            ao = 0.35 + 0.65 * ao;
-        }
-        col = shadeCell(hit.color, n, faceness, hit.t * voxM, altM, ambSky,
-                        vis, ao);
-    } else {
-        col = skyCol;
-    }
-#endif
-
-    // ACES-ish filmic tonemap
-    col *= 1.05;
-    col = clamp((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14),
-                0.0, 1.0);
-    col = pow(col, vec3(1.0 / 2.2));
-    imageStore(outImage, ivec2(pix), vec4(col, 1.0));
-    imageStore(tOut, ivec2(pix), vec4(hit.valid ? hit.t * scale : 1e30));
+    imageStore(gbuf, ip, uvec4(
+        packAlbedo(albedo, hit.foliage ? KIND_FOLIAGE : KIND_SURFACE),
+        packNormal(n), slot, min(iters, 0xFFFFu)));
+    imageStore(tOut, ip, vec4(hit.t * scale));
 }

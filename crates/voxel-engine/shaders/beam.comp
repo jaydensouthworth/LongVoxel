@@ -1,12 +1,12 @@
 #version 460
-// Beam pre-pass: one coarse ray per 8x8-tile corner; writes conservative
+// Beam pre-pass: one coarse cone per 8x8-tile corner; writes a conservative
 // min-t so the full-res pass can skip empty space.
 
 #extension GL_GOOGLE_include_directive : enable
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#define COMPOSITE 0
+#include "frame.glsl"
 #include "svo.glsl"
 
 layout(std430, binding = 3) writeonly buffer BeamT { float beamT[]; };
@@ -17,18 +17,14 @@ void main() {
     uint gridH = uint(pc.misc2.y);
     if (gid.x >= gridW || gid.y >= gridH) return;
 
-    uvec2 res = uvec2(uint(pc.params.z), uint(pc.params.w));
     // corner pixel position (exact tile corner, no half-pixel offset)
-    vec2 pixPos = vec2(gid * 8u);
-    vec2 uv = pixPos / vec2(res) * 2.0 - 1.0;
+    vec2 uv = vec2(gid * 8u) / pc.params.zw * 2.0 - 1.0;
     uv.y = -uv.y;
     vec3 dir = cameraRay(uv);
 
     vec3 ro = pc.pos.xyz / VOXEL_M;
     float pixAngle = 2.0 * pc.params.x / pc.params.w;
     // stop at nodes about the size of the beam (8 px) for a conservative t
-    float beamK = pixAngle * 8.0;
-
-    Hit h = traceSVO(0u, pc.misc.y, ro, dir, beamK, 0.0, 1e30, vec3(0.0));
+    Hit h = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * 8.0, 0.0, 1e30);
     beamT[gid.y * gridW + gid.x] = h.valid ? h.t : 1e30;
 }
