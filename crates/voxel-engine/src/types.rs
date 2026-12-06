@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 
-/// Per-frame uniform block (std140, 20 vec4).
+/// Per-frame uniform block (std140, 21 vec4).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameParams {
@@ -35,9 +35,11 @@ pub struct FrameParams {
     pub amb_up: [f32; 4],
     pub amb_side: [f32; 4],
     pub amb_down: [f32; 4],
-    /// x = lighting-cache stamp, y = request capacity, z = samples to
-    /// converge, w = temporal start enabled
+    /// x = lighting-cache stamp, y = request queue capacity, z = samples
+    /// to converge, w = temporal start enabled
     pub light: [f32; 4],
+    /// x = refinement samples per frame (budget)
+    pub light2: [f32; 4],
     /// x = top of near-tree content (voxels), y = top of far-tree content
     /// (far units), z = camera travel since the previous frame (voxels),
     /// w = distance from the camera to the nearest content (voxels)

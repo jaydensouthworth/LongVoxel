@@ -46,7 +46,7 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::ROCK, "rock", M::solid([0.265, 0.250, 0.235], 0.22, 0.30));
     r.set(mat::MEADOW, "meadow", M::foliage([0.150, 0.200, 0.060], 0.28, 0.40));
     r.set(mat::SCREE, "scree", M::solid([0.330, 0.310, 0.290], 0.28, 0.25));
-    r.set(mat::BARK, "bark", M::solid([0.130, 0.090, 0.060], 0.35, 0.10));
+    r.set(mat::BARK, "bark", M::hard([0.130, 0.090, 0.060], 0.35, 0.10));
     r.set(mat::LEAF, "spruce", M::foliage([0.034, 0.082, 0.034], 0.40, 0.25));
     r.set(mat::LEAF_DARK, "spruce-inner", M::foliage([0.020, 0.050, 0.024], 0.40, 0.25));
     r.set(mat::LEAF_TIP, "spruce-tip", M::foliage([0.066, 0.140, 0.044], 0.35, 0.25));

@@ -9,6 +9,9 @@ use bytemuck::{Pod, Zeroable};
 /// Thin scattering medium (leaves, grass): lit by wrap/transmission
 /// rather than hard face shading.
 pub const MAT_FOLIAGE: u32 = 1 << 0;
+/// Shade as crisp cubes (face normals) instead of following the smooth
+/// surface normal: bark, built blocks.
+pub const MAT_HARD_FACES: u32 = 1 << 1;
 
 /// GPU layout (std430 `MaterialDef`, 32 bytes).
 #[repr(C)]
@@ -33,6 +36,7 @@ pub struct Material {
     pub roughness: f32,
     pub emission: f32,
     pub foliage: bool,
+    pub hard_faces: bool,
 }
 
 impl Material {
@@ -44,6 +48,7 @@ impl Material {
             roughness: 0.9,
             emission: 0.0,
             foliage: false,
+            hard_faces: false,
         }
     }
 
@@ -55,6 +60,20 @@ impl Material {
             roughness: 0.8,
             emission: 0.0,
             foliage: true,
+            hard_faces: false,
+        }
+    }
+
+    /// A solid shaded as crisp cubes.
+    pub const fn hard(albedo: [f32; 3], variation: f32, macro_variation: f32) -> Self {
+        Self {
+            albedo,
+            variation,
+            macro_variation,
+            roughness: 0.9,
+            emission: 0.0,
+            foliage: false,
+            hard_faces: true,
         }
     }
 }
@@ -94,7 +113,8 @@ impl MaterialRegistry {
             macro_variation: m.macro_variation,
             roughness: m.roughness,
             emission: m.emission,
-            flags: if m.foliage { MAT_FOLIAGE } else { 0 },
+            flags: if m.foliage { MAT_FOLIAGE } else { 0 }
+                | if m.hard_faces { MAT_HARD_FACES } else { 0 },
         };
         self.names[i] = name.into();
     }

@@ -43,7 +43,7 @@ void main() {
         if (g.b != LC_NONE) {
             uvec2 v = lcVals[g.b];
             cnt = v.y & 0xFFu;
-            if (cnt > 0u) {
+            if (cnt > 0u || (v.y & (1u << 24)) != 0u) {
                 sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);
                 skyVis = float(v.x >> 16) * (1.0 / 65535.0);
             }

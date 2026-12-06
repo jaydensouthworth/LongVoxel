@@ -12,11 +12,21 @@ layout(local_size_x = 64) in;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
+    if (i == 0u) {
+        // steer next frame's refinement odds toward the budget (at most a
+        // factor of two per frame, so it settles instead of ringing)
+        float scale = lcRefineScale()
+            * clamp(pc.light2.x / max(float(reqRefine), 1.0), 0.5, 2.0);
+        reqScaleBits = floatBitsToUint(clamp(scale, 1e-3, 1.0));
+        reqRefine = 0u;
+        reqLastTotal = reqCount;
+    }
     if (i >= min(reqCount, uint(pc.light.y))) return;
     LightReq r = reqs[i];
 
     bool farTree = (r.flags & 1u) != 0u;
     bool perFace = (r.flags & 2u) != 0u;
+    bool volumetric = (r.flags & 4u) != 0u;
     float farScale = pc.misc3.z;
     uint farRoot = floatBitsToUint(pc.misc3.x);
     float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
@@ -45,10 +55,13 @@ void main() {
     vec3 sd = normalize(sunD + (tx * cos(sa) + ty * sin(sa)) * sr);
     float kSun = max(pc.sun.w, 0.004);
     float sunVis = 0.0;
+    // a foliage voxel is lit as a medium: leave it on the side the ray is
+    // heading, so only *other* voxels can block
+    if (volumetric) org = r.posS.xyz + sd * (0.87 * cs + 0.5);
     // rays stop once they climb past the highest content of their tree
     float topNear = pc.tops.x;
     float topFar = pc.tops.y;
-    if (dot(nrm, sunD) > -0.2 || !perFace) {
+    if (!perFace || dot(nrm, sunD) > -0.2) {
         if (farTree) {
             float cap = sd.y > 0.0 ? min(1250.0, (topFar - org.y) / sd.y) : 1250.0;
             sunVis = traceOcc(root, S, org, sd, kSun, 0.0, cap, fl);
@@ -73,14 +86,17 @@ void main() {
     float z = rand01(rng) * 2.0 - 1.0;
     float rr = sqrt(max(1.0 - z * z, 0.0));
     vec3 kd = normalize(nrm + vec3(rr * cos(a), rr * sin(a), z) * 0.98);
+    if (volumetric) org = r.posS.xyz + kd * (0.87 * cs + 0.5);
     float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
     float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl);
 
     uvec2 v = lcVals[r.slot];
     uint cnt = v.y & 0xFFu;
-    float want = perFace ? pc.light.z : max(pc.light.z * 0.25, 4.0);
-    float w = 1.0 / (min(float(cnt), want - 1.0) + 1.0);
+    float want = (perFace || volumetric) ? pc.light.z : max(pc.light.z * 0.125, 3.0);
+    // an inherited value counts as two samples, then fades as real ones arrive
+    float prior = (v.y & LC_SEEDED) != 0u ? 2.0 : 0.0;
+    float w = 1.0 / (min(float(cnt), want - 1.0) + prior + 1.0);
     float sunAvg = float(v.x & 0xFFFFu);
     float skyAvg = float(v.x >> 16);
     sunAvg += (sunVis * 65535.0 - sunAvg) * w;

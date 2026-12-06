@@ -102,12 +102,16 @@ void main() {
     float cs = hit.cellSize;
     vec3 hp = roHit + dir * hit.t;
 
-    // crisp face normals while a voxel spans several pixels, the node's
-    // smooth normal once it does not
+    // Shading normal. The surface's own (node) normal carries the lighting
+    // at every distance, so an object is lit the same near and far; while
+    // a voxel spans several pixels its face adds a little relief on top.
+    // Materials flagged hard (bark, built blocks) shade as crisp cubes.
     float faceness = smoothstep(1.5, 5.0, cs / F);
-    vec3 n = faceness > 0.999
-        ? hit.normal
-        : normalize(mix(nodeNormal(hit.normalIdx), hit.normal, faceness));
+    vec3 nodeN = nodeNormal(hit.normalIdx);
+    bool hard = hit.matId != 0u && (materials[hit.matId].flags & MAT_HARD_FACES) != 0u;
+    vec3 n = hard
+        ? normalize(mix(nodeN, hit.normal, faceness))
+        : normalize(nodeN + hit.normal * ((hit.foliage ? 0.2 : 0.4) * faceness));
 
     // per-voxel grain and meter-scale tint drift, from the material
     vec3 albedo = hit.color;
@@ -123,37 +127,71 @@ void main() {
         albedo *= max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
     }
 
-    // lighting texel: the hit cell itself while it covers pixels, else the
-    // smallest power-of-two cell that covers one
+    // Lighting texel: the hit cell itself while it covers pixels, else the
+    // smallest power-of-two cell that covers one. Up close a solid gets a
+    // texel per voxel face (crisp contact shadows); foliage gets one per
+    // voxel, lit as a medium - what matters is whether light reaches the
+    // voxel, not which side of it we happen to see.
     float s = max(cs, exp2(ceil(log2(F))));
-    bool perFace = (s == cs) && (cs >= 2.0 * F);
-    ivec3 q = ivec3(floor((hit.cellPos + 0.5 * cs) / s));
+    bool nearTexel = (s == cs) && (cs >= 2.0 * F);
+    bool perFace = nearTexel && !hit.foliage;
+    bool volumetric = nearTexel && hit.foliage;
+    vec3 cellMid = hit.cellPos + 0.5 * cs;
+    ivec3 q = ivec3(floor(cellMid / s));
     uint face = 6u;
     if (perFace) {
         face = hit.normal.x != 0.0 ? 0u : (hit.normal.y != 0.0 ? 2u : 4u);
         if (hit.normal.x + hit.normal.y + hit.normal.z > 0.0) face += 1u;
     }
     uint lvl = uint(log2(s) + 0.5);
-    uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8));
+    bool claimed;
+    uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
 
     if (slot != LC_NONE) {
         lcTouch(slot);
-        uint cnt = lcVals[slot].y & 0xFFu;
-        float want = perFace ? pc.light.z : max(pc.light.z * 0.25, 4.0);
+        uvec2 v = lcVals[slot];
+        uint cnt = v.y & 0xFFu;
+        bool seeded = (v.y & LC_SEEDED) != 0u;
+        if (claimed) {
+            // A surface that has just come this close was lit, a moment
+            // ago, through the coarser texel around it: start from that
+            // value so refinement is a correction, never a pop.
+            for (uint k = 1u; k <= 3u && !seeded; k++) {
+                ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
+                uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
+                if (ps == LC_NONE) continue;
+                uvec2 pv = lcVals[ps];
+                if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
+                    lcVals[slot] = uvec2(pv.x, (v.y & 0x00FFFF00u) | LC_SEEDED);
+                    seeded = true;
+                }
+            }
+        }
+        float want = nearTexel ? pc.light.z : max(pc.light.z * 0.125, 3.0);
         if (float(cnt) < want) {
             // aim for a few samples per texel per frame however many
             // pixels it covers
             float cover = max((s / F) * (s / F) * (checker ? 0.5 : 1.0), 1.0);
-            float p = min(1.0, (cnt == 0u ? 6.0 : 3.0) / cover);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u);
+            // A texel with nothing to show is traced now, whatever the
+            // load. Refinement is a lottery whose odds follow demand, so a
+            // tight budget thins samples evenly across the screen instead
+            // of serving whoever comes first.
+            bool blank = cnt == 0u && !seeded;
+            float p = blank ? min(1.0, 6.0 / cover)
+                            : min(1.0, 3.0 / cover) * lcRefineScale();
+            if (blank && reqLastTotal > uint(pc.light.y)) {
+                p *= pc.light.y / float(reqLastTotal); // overloaded: share the queue
+            }
             if (rand01(rng) < p) {
                 uint idx = atomicAdd(reqCount, 1u);
+                if (!blank) atomicAdd(reqRefine, 1u);
                 if (idx < uint(pc.light.y)) {
                     LightReq r;
-                    r.posS = vec4(hp, s);
+                    r.posS = vec4(volumetric ? cellMid : hp, s);
                     r.nrmC = vec4(perFace ? hit.normal : n, cs);
                     r.slot = slot;
-                    r.flags = tree | (perFace ? 2u : 0u);
+                    r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u);
                     r.seed = rng;
                     r.pad = 0u;
                     reqs[idx] = r;

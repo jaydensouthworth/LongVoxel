@@ -20,6 +20,7 @@ struct MaterialDef {
 };
 layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[]; };
 const uint MAT_FOLIAGE = 1u;
+const uint MAT_HARD_FACES = 2u;
 
 const uint META_LEAF = 1u << 31;
 const uint META_HOMOG = 1u << 30;

@@ -122,7 +122,8 @@ pub struct TraceRenderer {
     rest_frames: u32,
     world: WorldInfo,
     env: Environment,
-    /// Lighting samples traced per frame at most.
+    /// Refinement samples per frame the lighting cache aims for. Texels
+    /// with nothing to show are always traced on top of this.
     pub light_budget: u32,
     /// Samples a face texel accumulates before it is left alone.
     pub light_samples: u32,
@@ -440,7 +441,7 @@ impl TraceRenderer {
                 },
                 env: Environment::default(),
                 light_budget: 1 << 17,
-                light_samples: 32,
+                light_samples: 24,
             })
         }
     }
@@ -593,10 +594,11 @@ impl TraceRenderer {
             amb_down: sky.amb_down.extend(0.0).to_array(),
             light: [
                 ((self.frame_index / 8) & 0xFFFF) as f32,
-                self.light_budget.min(REQ_CAPACITY) as f32,
+                REQ_CAPACITY as f32,
                 self.light_samples as f32,
                 if ts { 1.0 } else { 0.0 },
             ],
+            light2: [self.light_budget as f32, 0.0, 0.0, 0.0],
             tops: [
                 self.world.near_top_vox,
                 self.world.far_top,
@@ -721,10 +723,11 @@ impl TraceRenderer {
                 }
                 d.cmd_fill_buffer(cb, self.lc_keys.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.lc_vals.raw, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
                 self.initialized = true;
             }
-            // empty the request queue
-            d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
+            // empty the request queue (the rest of the header persists)
+            d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -798,7 +801,7 @@ impl TraceRenderer {
             stamp(4);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
-            d.cmd_dispatch(cb, self.light_budget.min(REQ_CAPACITY).div_ceil(64), 1, 1);
+            d.cmd_dispatch(cb, REQ_CAPACITY.div_ceil(64), 1, 1);
             compute_to_compute();
             stamp(5);
 

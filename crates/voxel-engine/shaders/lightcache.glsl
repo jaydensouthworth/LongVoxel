@@ -9,7 +9,7 @@
 //
 // Keys: 4-slot buckets of 32-bit fingerprints (0 = empty).
 // Values: x = sun visibility (lo 16) | sky visibility (hi 16), both UNORM16
-//         y = sample count (lo 8) | last-used stamp (next 16).
+//         y = sample count (lo 8) | last-used stamp (next 16) | seeded (bit 24).
 
 layout(std430, binding = 10) buffer LcKeys { uint lcKeys[]; };
 layout(std430, binding = 11) buffer LcVals { uvec2 lcVals[]; };
@@ -17,6 +17,8 @@ layout(std430, binding = 11) buffer LcVals { uvec2 lcVals[]; };
 const uint LC_SLOTS_LOG2 = 24u;
 const uint LC_BUCKET_MASK = (1u << (LC_SLOTS_LOG2 - 2u)) - 1u;
 const uint LC_NONE = 0xFFFFFFFFu;
+// value was copied from the coarser texel this surface used a moment ago
+const uint LC_SEEDED = 1u << 24;
 // stamps advance every 8 frames; entries unused this long may be evicted
 const uint LC_STALE = 96u;
 
@@ -30,9 +32,22 @@ uint lcAge(uint y) {
     return (uint(pc.light.x) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
 }
 
-// Find the texel's slot, claiming one if it has none. Returns LC_NONE only
-// when the bucket is full of live entries.
-uint lcFindOrInsert(ivec3 q, uint tag) {
+// Look a texel up without creating it.
+uint lcFind(ivec3 q, uint tag) {
+    uint bucket, fp;
+    lcHash(q, tag, bucket, fp);
+    uint base = bucket * 4u;
+    for (uint i = 0u; i < 4u; i++) {
+        if (lcKeys[base + i] == fp) return base + i;
+    }
+    return LC_NONE;
+}
+
+// Find the texel's slot, claiming one if it has none (`claimed` reports
+// that this call created it). Returns LC_NONE only when the bucket is
+// full of live entries.
+uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
+    claimed = false;
     uint bucket, fp;
     lcHash(q, tag, bucket, fp);
     uint base = bucket * 4u;
@@ -46,6 +61,7 @@ uint lcFindOrInsert(ivec3 q, uint tag) {
         uint prev = atomicCompSwap(lcKeys[base + i], k, fp);
         if (prev == k) {
             lcVals[base + i] = uvec2(0u, stamp);
+            claimed = true;
             return base + i;
         }
         if (prev == fp) return base + i; // another pixel of this texel won
@@ -66,12 +82,19 @@ struct LightReq {
     vec4 posS;  // xyz = surface point (voxels, tree space), w = texel size
     vec4 nrmC;  // xyz = normal to leave the surface along, w = hit cell size
     uint slot;
-    uint flags; // bit 0 = far tree, bit 1 = per-face texel
+    uint flags; // bit 0 = far tree, bit 1 = per-face texel, bit 2 = foliage voxel (posS = its centre)
     uint seed;
     uint pad;
 };
 layout(std430, binding = 13) buffer LightReqs {
-    uint reqCount;
-    uint reqPad[3];
+    uint reqCount;     // requests queued this frame (may exceed capacity)
+    uint reqRefine;    // of those, refinement samples (drives the odds below)
+    uint reqScaleBits; // float: odds multiplier for refinement requests, 0 = unset
+    uint reqLastTotal; // last frame's reqCount
     LightReq reqs[];
 };
+
+// Odds multiplier that keeps refinement demand near the per-frame budget.
+float lcRefineScale() {
+    return reqScaleBits == 0u ? 1.0 : uintBitsToFloat(reqScaleBits);
+}
