@@ -22,6 +22,7 @@ pub struct ViewerConfig {
     pub lod_bias: f32,
     pub debug: f32,
     pub beam: bool,
+    pub checkerboard: bool,
     pub root_size_vox: u32,
     pub spawn: Vec3, // meters
     pub yaw: f32,
@@ -80,6 +81,7 @@ pub fn run(
         last_report: Instant::now(),
         time0: Instant::now(),
         needs_recreate: false,
+        prev_push: None,
     };
     app.cam.pos = app.cfg.spawn;
     app.cam.yaw = app.cfg.yaw;
@@ -111,6 +113,7 @@ struct App {
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
+    prev_push: Option<voxel_engine::types::TracePush>,
 }
 
 impl App {
@@ -226,6 +229,7 @@ impl App {
             extent.height,
             voxel_engine::shaders::TRACE,
             voxel_engine::shaders::BEAM,
+            voxel_engine::shaders::RESOLVE,
         )?;
         renderer.bind_world(
             gpu,
@@ -297,6 +301,34 @@ impl App {
         }
 
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
+        let parity = (self.frame_idx & 1) as u32;
+        let push = {
+            let extent = self.swap.as_ref().unwrap().extent;
+            let bg = self.renderer.as_ref().unwrap().beam_grid;
+            let cbf = if self.cfg.checkerboard { 1.0 } else { 0.0 };
+            let beam_grid = if self.cfg.beam {
+                [bg.0 as f32, bg.1 as f32, parity as f32, cbf]
+            } else {
+                [0.0, 0.0, parity as f32, cbf]
+            };
+            self.cam.push(
+                extent.width,
+                extent.height,
+                [
+                    self.time0.elapsed().as_secs_f32(),
+                    self.cfg.root_size_vox as f32,
+                    self.cfg.lod_bias,
+                    self.cfg.debug,
+                ],
+                beam_grid,
+            )
+        };
+        let prev = self.prev_push.unwrap_or(push);
+        self.renderer
+            .as_mut()
+            .unwrap()
+            .set_prev_camera(parity, &prev);
+        self.prev_push = Some(push);
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let frame = &self.frames[slot];
@@ -326,27 +358,6 @@ impl App {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            let beam_grid = if self.cfg.beam {
-                [
-                    renderer.beam_grid.0 as f32,
-                    renderer.beam_grid.1 as f32,
-                    0.0,
-                    0.0,
-                ]
-            } else {
-                [0.0; 4]
-            };
-            let push = self.cam.push(
-                swap.extent.width,
-                swap.extent.height,
-                [
-                    self.time0.elapsed().as_secs_f32(),
-                    self.cfg.root_size_vox as f32,
-                    self.cfg.lod_bias,
-                    self.cfg.debug,
-                ],
-                beam_grid,
-            );
             renderer.record(d, cb, &push, false);
 
             let swap_img = swap.images[img_idx as usize];
@@ -420,6 +431,9 @@ impl App {
                 &vk::DependencyInfo::default()
                     .image_memory_barriers(std::slice::from_ref(&to_present)),
             );
+            if self.cfg.checkerboard {
+                renderer.record_history_copy(d, cb);
+            }
             d.end_command_buffer(cb)?;
 
             let render_done = swap.render_done[img_idx as usize];

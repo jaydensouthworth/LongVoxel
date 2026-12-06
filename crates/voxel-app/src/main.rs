@@ -28,6 +28,7 @@ struct Args {
     no_beam: bool,
     gen_bias: f32,
     view: bool,
+    no_cb: bool,
 }
 
 fn parse_args() -> Args {
@@ -46,6 +47,7 @@ fn parse_args() -> Args {
         no_beam: false,
         gen_bias: 0.85,
         view: false,
+        no_cb: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -67,6 +69,7 @@ fn parse_args() -> Args {
             "--debug" => a.debug = val().parse().unwrap(),
             "--no-beam" => a.no_beam = true,
             "--view" => a.view = true,
+            "--no-cb" => a.no_cb = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -165,6 +168,7 @@ fn main() -> Result<()> {
                 lod_bias: args.lod_bias,
                 debug: args.debug,
                 beam: !args.no_beam,
+                checkerboard: !args.no_cb,
                 root_size_vox: world.root_size_vox as u32,
                 spawn: pos,
                 yaw: args.yaw_deg.to_radians(),

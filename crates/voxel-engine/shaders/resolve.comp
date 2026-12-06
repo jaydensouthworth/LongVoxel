@@ -1,0 +1,94 @@
+#version 460
+// Checkerboard resolve: fill the pixels not traced this frame from the
+// previous frame (temporal reprojection; the world is static so camera
+// matrices give exact motion), falling back to the 4 traced neighbors on
+// disocclusion or history mismatch.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(binding = 0, rgba8) uniform image2D outImage;
+layout(binding = 5, r32f) uniform image2D tOut;
+layout(binding = 6, rgba8) uniform readonly image2D colorPrev;
+layout(binding = 7, r32f) uniform readonly image2D tPrev;
+
+layout(push_constant) uniform Push {
+    vec4 pos;     // current camera (meters)
+    vec4 right;
+    vec4 up;
+    vec4 forward;
+    vec4 params;  // x = tan(fovy/2), y = aspect, z = width, w = height
+    vec4 misc;
+    vec4 misc2;   // z = parity, w = checkerboard enabled
+} pc;
+
+// previous frame's camera
+layout(std430, binding = 8) readonly buffer PrevCam {
+    vec4 prevPos; // meters
+    vec4 prevRight;
+    vec4 prevUp;
+    vec4 prevForward;
+} prev;
+
+const float VOXEL_M = 0.0625;
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    uvec2 res = uvec2(uint(pc.params.z), uint(pc.params.w));
+    if (pix.x >= res.x || pix.y >= res.y) return;
+    uint parity = uint(pc.misc2.z) & 1u;
+    // traced pixels are already final
+    if (((pix.x + pix.y) & 1u) == parity) return;
+
+    // 4-neighbor gather (all traced this frame)
+    ivec2 ip = ivec2(pix);
+    ivec2 l = ivec2(max(ip.x - 1, 0), ip.y);
+    ivec2 r = ivec2(min(ip.x + 1, int(res.x) - 1), ip.y);
+    ivec2 u = ivec2(ip.x, max(ip.y - 1, 0));
+    ivec2 d = ivec2(ip.x, min(ip.y + 1, int(res.y) - 1));
+    vec3 cl = imageLoad(outImage, l).rgb;
+    vec3 cr = imageLoad(outImage, r).rgb;
+    vec3 cu = imageLoad(outImage, u).rgb;
+    vec3 cd = imageLoad(outImage, d).rgb;
+    vec3 spatial = (cl + cr + cu + cd) * 0.25;
+    float tl = imageLoad(tOut, l).r;
+    float tr = imageLoad(tOut, r).r;
+    float tu = imageLoad(tOut, u).r;
+    float td = imageLoad(tOut, d).r;
+    float tEst = min(min(tl, tr), min(tu, td));
+
+    // reproject the estimated world point into the previous frame
+    vec3 ro = pc.pos.xyz / VOXEL_M;
+    vec2 uv = (vec2(pix) + 0.5) / vec2(res) * 2.0 - 1.0;
+    uv.y = -uv.y;
+    vec3 dir = normalize(
+        pc.forward.xyz
+        + uv.x * pc.params.x * pc.params.y * pc.right.xyz
+        + uv.y * pc.params.x * pc.up.xyz);
+
+    vec3 col = spatial;
+    float tVox = min(tEst, 5e8);
+    vec3 P = ro + dir * tVox;
+    vec3 v = P - prev.prevPos.xyz / VOXEL_M;
+    float fwd = dot(v, prev.prevForward.xyz);
+    if (fwd > 1e-3) {
+        float px_ = dot(v, prev.prevRight.xyz) / (fwd * pc.params.x * pc.params.y);
+        float py_ = dot(v, prev.prevUp.xyz) / (fwd * pc.params.x);
+        vec2 uvp = vec2(px_, -py_) * 0.5 + 0.5;
+        ivec2 pp = ivec2(uvp * vec2(res));
+        if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, ivec2(res)))) {
+            float tp = imageLoad(tPrev, pp).r;
+            float dist = length(v);
+            // history valid if the previous depth agrees with where this
+            // point should be (both sky, or within 6%)
+            bool bothSky = tp > 1e29 && tEst > 1e29;
+            if (bothSky || abs(tp - dist) < 0.06 * dist + 4.0) {
+                col = imageLoad(colorPrev, pp).rgb;
+            }
+        }
+    }
+
+    imageStore(outImage, ip, vec4(col, 1.0));
+    imageStore(tOut, ip, vec4(tEst));
+}

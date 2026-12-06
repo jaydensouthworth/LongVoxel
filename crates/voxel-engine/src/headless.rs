@@ -20,7 +20,14 @@ impl HeadlessRenderer {
         trace_spv: &[u8],
         beam_spv: &[u8],
     ) -> Result<Self> {
-        let inner = TraceRenderer::new(gpu, width, height, trace_spv, beam_spv)?;
+        let inner = TraceRenderer::new(
+            gpu,
+            width,
+            height,
+            trace_spv,
+            beam_spv,
+            crate::shaders::RESOLVE,
+        )?;
         let readback = gpu.create_buffer(
             "hl-readback",
             (width as u64) * (height as u64) * 4,
