@@ -283,7 +283,7 @@ fn main() -> Result<()> {
 
     let mut world = cached_world(
         &format!(
-            "alpine10n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+            "alpine14n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
             args.seed, args.depth, gen_angle, pos.x, pos.y, pos.z
         ),
         "near",
@@ -315,7 +315,7 @@ fn main() -> Result<()> {
             .with_origin_offset(-far_offset * FAR_VOXEL_M, -far_offset * FAR_VOXEL_M);
         let far_world = cached_world(
             &format!(
-                "alpine10far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+                "alpine14far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
                 args.seed, gen_angle, pos.x, pos.y, pos.z, far_offset
             ),
             "far",

@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-const MAGIC: u64 = 0x4C56_5758_0005; // LVWX v5
+const MAGIC: u64 = 0x4C56_5758_0006; // LVWX v6
 
 pub fn cache_path(key: &str) -> PathBuf {
     let mut h = 0xcbf29ce484222325u64;
