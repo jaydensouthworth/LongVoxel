@@ -1,0 +1,57 @@
+//! Dumb-fast binary world cache: raw node/material arrays with a params hash.
+//! Exists so shader/render iteration doesn't pay the generation cost.
+
+use crate::world::{GpuNode, World};
+use anyhow::{Context as _, Result};
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+
+const MAGIC: u64 = 0x4C56_5758_0003; // LVWX v3
+
+pub fn cache_path(key: &str) -> PathBuf {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in key.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    PathBuf::from(format!(".cache/world_{h:016x}.bin"))
+}
+
+pub fn save(world: &World, path: &PathBuf) -> Result<()> {
+    std::fs::create_dir_all(path.parent().context("no parent")?)?;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    f.write_all(&MAGIC.to_le_bytes())?;
+    f.write_all(&world.root_size_vox.to_le_bytes())?;
+    f.write_all(&(world.nodes.len() as u64).to_le_bytes())?;
+    f.write_all(&(world.materials_packed.len() as u64).to_le_bytes())?;
+    f.write_all(&(world.material_count as u64).to_le_bytes())?;
+    f.write_all(bytemuck::cast_slice(&world.nodes))?;
+    f.write_all(bytemuck::cast_slice(&world.materials_packed))?;
+    f.into_inner()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn load(path: &PathBuf) -> Result<World> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut u64buf = [0u8; 8];
+    let mut rd = |f: &mut std::io::BufReader<std::fs::File>| -> Result<u64> {
+        f.read_exact(&mut u64buf)?;
+        Ok(u64::from_le_bytes(u64buf))
+    };
+    anyhow::ensure!(rd(&mut f)? == MAGIC, "bad cache magic/version");
+    let root_size_vox = rd(&mut f)?;
+    let n_nodes = rd(&mut f)? as usize;
+    let n_mats = rd(&mut f)? as usize;
+    let material_count = rd(&mut f)? as usize;
+    let mut nodes = vec![<GpuNode as bytemuck::Zeroable>::zeroed(); n_nodes];
+    f.read_exact(bytemuck::cast_slice_mut(&mut nodes))?;
+    let mut materials_packed = vec![0u32; n_mats];
+    f.read_exact(bytemuck::cast_slice_mut(&mut materials_packed))?;
+    Ok(World {
+        nodes,
+        materials_packed,
+        root_size_vox,
+        material_count,
+    })
+}

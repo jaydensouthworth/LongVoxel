@@ -86,18 +86,39 @@ fn main() -> Result<()> {
         Vec3::new(x, y, z)
     });
 
-    let world = build_world(
-        &source,
-        &BuildParams {
-            depth: args.depth,
-            anchor_vox: [
-                (pos.x / VOXEL_SIZE_M) as f64,
-                (pos.y / VOXEL_SIZE_M) as f64,
-                (pos.z / VOXEL_SIZE_M) as f64,
-            ],
-            gen_angle: (pix_angle * args.gen_bias) as f64,
-        },
+    let cache_key = format!(
+        "alpine1|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+        args.seed, args.depth, pix_angle * args.gen_bias, pos.x, pos.y, pos.z
     );
+    let cache_file = voxel_engine::cache::cache_path(&cache_key);
+    let world = match voxel_engine::cache::load(&cache_file) {
+        Ok(w) => {
+            log::info!(
+                "loaded cached world ({} nodes) from {}",
+                w.nodes.len(),
+                cache_file.display()
+            );
+            w
+        }
+        Err(_) => {
+            let w = build_world(
+                &source,
+                &BuildParams {
+                    depth: args.depth,
+                    anchor_vox: [
+                        (pos.x / VOXEL_SIZE_M) as f64,
+                        (pos.y / VOXEL_SIZE_M) as f64,
+                        (pos.z / VOXEL_SIZE_M) as f64,
+                    ],
+                    gen_angle: (pix_angle * args.gen_bias) as f64,
+                },
+            );
+            if let Err(e) = voxel_engine::cache::save(&w, &cache_file) {
+                log::warn!("world cache save failed: {e}");
+            }
+            w
+        }
+    };
 
     let mut gpu = Gpu::new(false)?;
     let mut renderer = HeadlessRenderer::new(

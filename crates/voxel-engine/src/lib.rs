@@ -1,4 +1,5 @@
 pub mod alpine;
+pub mod cache;
 pub mod gpu;
 pub mod headless;
 pub mod noise;
