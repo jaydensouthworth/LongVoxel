@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 voxel-engine = { path = "../voxel-engine" }
+ash.workspace = true
+gpu-allocator.workspace = true
+bytemuck.workspace = true
 glam.workspace = true
 anyhow.workspace = true
 log.workspace = true

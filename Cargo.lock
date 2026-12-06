@@ -469,8 +469,11 @@ name = "voxel-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
+ "bytemuck",
  "env_logger",
  "glam",
+ "gpu-allocator",
  "log",
  "voxel-engine",
 ]

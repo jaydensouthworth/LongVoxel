@@ -1,6 +1,7 @@
 pub mod gpu;
 pub mod headless;
 pub mod types;
+pub mod world;
 
 /// Embedded SPIR-V binaries compiled by build.rs.
 pub mod shaders {

@@ -35,7 +35,8 @@ impl Camera {
         Mat3::from_cols(right, up, forward)
     }
 
-    pub fn push(&self, width: u32, height: u32, time: f32, root_size_m: f32) -> TracePush {
+    /// misc: x = time, y = root size (voxels), z = lod bias, w = reserved
+    pub fn push(&self, width: u32, height: u32, misc: [f32; 4]) -> TracePush {
         let b = self.basis();
         let aspect = width as f32 / height as f32;
         TracePush {
@@ -49,7 +50,7 @@ impl Camera {
                 width as f32,
                 height as f32,
             ],
-            misc: [time, root_size_m, 0.0, 0.0],
+            misc,
         }
     }
 }
