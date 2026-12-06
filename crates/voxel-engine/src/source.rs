@@ -30,5 +30,13 @@ pub trait VoxelSource: Sync {
     /// cell into `mats[x + 4y + 16z]` and return the occupancy mask with the
     /// same bit layout. `cell_vox == 1` samples true voxels; larger cells are
     /// the source's own idea of its content at that resolution.
-    fn sample_block(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64;
+    /// `normal` receives the average surface normal of the block's content
+    /// (used for smooth far-field shading); leave it as written if unknown.
+    fn sample_block(
+        &self,
+        origin_vox: [i64; 3],
+        cell_vox: i64,
+        mats: &mut [u8; 64],
+        normal: &mut [f32; 3],
+    ) -> u64;
 }

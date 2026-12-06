@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-const MAGIC: u64 = 0x4C56_5758_0003; // LVWX v3
+const MAGIC: u64 = 0x4C56_5758_0004; // LVWX v4
 
 pub fn cache_path(key: &str) -> PathBuf {
     let mut h = 0xcbf29ce484222325u64;
@@ -25,8 +25,10 @@ pub fn save(world: &World, path: &PathBuf) -> Result<()> {
     f.write_all(&(world.nodes.len() as u64).to_le_bytes())?;
     f.write_all(&(world.materials_packed.len() as u64).to_le_bytes())?;
     f.write_all(&(world.material_count as u64).to_le_bytes())?;
+    f.write_all(&(world.normals_packed.len() as u64).to_le_bytes())?;
     f.write_all(bytemuck::cast_slice(&world.nodes))?;
     f.write_all(bytemuck::cast_slice(&world.materials_packed))?;
+    f.write_all(bytemuck::cast_slice(&world.normals_packed))?;
     f.into_inner()?;
     std::fs::rename(tmp, path)?;
     Ok(())
@@ -44,13 +46,17 @@ pub fn load(path: &PathBuf) -> Result<World> {
     let n_nodes = rd(&mut f)? as usize;
     let n_mats = rd(&mut f)? as usize;
     let material_count = rd(&mut f)? as usize;
+    let n_normals = rd(&mut f)? as usize;
     let mut nodes = vec![<GpuNode as bytemuck::Zeroable>::zeroed(); n_nodes];
     f.read_exact(bytemuck::cast_slice_mut(&mut nodes))?;
     let mut materials_packed = vec![0u32; n_mats];
     f.read_exact(bytemuck::cast_slice_mut(&mut materials_packed))?;
+    let mut normals_packed = vec![0u32; n_normals];
+    f.read_exact(bytemuck::cast_slice_mut(&mut normals_packed))?;
     Ok(World {
         nodes,
         materials_packed,
+        normals_packed,
         root_size_vox,
         material_count,
     })

@@ -29,15 +29,15 @@ pub struct GpuNode {
 /// Material palette. Must match PALETTE in svo.glsl.
 pub const PALETTE: [[f32; 3]; 10] = [
     [0.00, 0.00, 0.00], // 0 air
-    [0.27, 0.50, 0.22], // 1 grass
-    [0.40, 0.30, 0.21], // 2 dirt
-    [0.46, 0.46, 0.47], // 3 stone
-    [0.93, 0.94, 0.97], // 4 snow
-    [0.78, 0.72, 0.52], // 5 sand
-    [0.16, 0.34, 0.56], // 6 water
-    [0.49, 0.44, 0.40], // 7 rock (cliff)
-    [0.42, 0.57, 0.30], // 8 alpine meadow
-    [0.56, 0.52, 0.47], // 9 scree
+    [0.10, 0.22, 0.06], // 1 grass
+    [0.18, 0.12, 0.08], // 2 dirt
+    [0.22, 0.22, 0.23], // 3 stone
+    [0.82, 0.85, 0.90], // 4 snow
+    [0.45, 0.40, 0.28], // 5 sand
+    [0.06, 0.16, 0.32], // 6 water
+    [0.24, 0.22, 0.20], // 7 rock (cliff)
+    [0.16, 0.28, 0.10], // 8 alpine meadow
+    [0.28, 0.26, 0.24], // 9 scree
 ];
 
 fn color_u8(m: u8) -> [u8; 3] {
@@ -53,6 +53,8 @@ pub struct World {
     pub nodes: Vec<GpuNode>,
     /// Material bytes packed 4 per u32 (little-endian).
     pub materials_packed: Vec<u32>,
+    /// Octahedral (8+8) node normals, packed 2 per u32, indexed by node.
+    pub normals_packed: Vec<u32>,
     pub root_size_vox: u64,
     pub material_count: usize,
 }
@@ -68,9 +70,9 @@ pub struct BuildParams {
 }
 
 enum BNode {
-    Leaf { mask: u64, mats: Vec<u8>, avg: [u8; 3] },
-    Homog { material: u8, avg: [u8; 3] },
-    Inner { mask: u64, children: Vec<BNode>, avg: [u8; 3] },
+    Leaf { mask: u64, mats: Vec<u8>, avg: [u8; 3], normal: [f32; 3] },
+    Homog { material: u8, avg: [u8; 3], normal: [f32; 3] },
+    Inner { mask: u64, children: Vec<BNode>, avg: [u8; 3], normal: [f32; 3] },
 }
 
 impl BNode {
@@ -79,6 +81,27 @@ impl BNode {
             BNode::Leaf { avg, .. } | BNode::Homog { avg, .. } | BNode::Inner { avg, .. } => *avg,
         }
     }
+    fn normal(&self) -> [f32; 3] {
+        match self {
+            BNode::Leaf { normal, .. }
+            | BNode::Homog { normal, .. }
+            | BNode::Inner { normal, .. } => *normal,
+        }
+    }
+}
+
+/// Octahedral-encode a (y-up) unit normal into 8+8 bits.
+fn oct_encode(n: [f32; 3]) -> u16 {
+    let (x, y, z) = (n[0], n[2], n[1]); // to z-up
+    let inv = 1.0 / (x.abs() + y.abs() + z.abs()).max(1e-9);
+    let (mut u, mut v) = (x * inv, y * inv);
+    if z < 0.0 {
+        let (ou, ov) = (u, v);
+        u = (1.0 - ov.abs()) * ou.signum();
+        v = (1.0 - ou.abs()) * ov.signum();
+    }
+    let q = |t: f32| ((t * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u16;
+    q(u) | (q(v) << 8)
 }
 
 /// Min distance (voxels) from anchor point to the AABB [o, o+s)³.
@@ -123,6 +146,7 @@ fn build_node(
                 return Some(BNode::Homog {
                     material: m,
                     avg: color_u8(m),
+                    normal: [0.0, 1.0, 0.0],
                 })
             }
             RegionClass::Mixed => {}
@@ -134,7 +158,8 @@ fn build_node(
     if size == 4 || lod_cut {
         SAMPLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut mats = [0u8; 64];
-        let mask = src.sample_block(origin, cell, &mut mats);
+        let mut normal = [0.0f32, 1.0, 0.0];
+        let mask = src.sample_block(origin, cell, &mut mats, &mut normal);
         if mask == 0 {
             return None;
         }
@@ -152,6 +177,7 @@ fn build_node(
             return Some(BNode::Homog {
                 material: dominant,
                 avg: color_u8(dominant),
+                normal,
             });
         }
         let mut compact = Vec::with_capacity(mask.count_ones() as usize);
@@ -170,6 +196,7 @@ fn build_node(
             mask,
             mats: compact,
             avg: avg3(acc, n),
+            normal,
         });
     }
 
@@ -193,6 +220,7 @@ fn build_node(
     let mut mask = 0u64;
     let mut children = Vec::new();
     let mut acc = [0u32; 3];
+    let mut nsum = [0.0f32; 3];
     for (i, r) in results.into_iter().enumerate() {
         if let Some(child) = r {
             mask |= 1u64 << i;
@@ -200,6 +228,10 @@ fn build_node(
             acc[0] += a[0] as u32;
             acc[1] += a[1] as u32;
             acc[2] += a[2] as u32;
+            let cn = child.normal();
+            nsum[0] += cn[0];
+            nsum[1] += cn[1];
+            nsum[2] += cn[2];
             children.push(child);
         }
     }
@@ -208,6 +240,10 @@ fn build_node(
     }
     let n = children.len() as u32;
     let avg = avg3(acc, n);
+    let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
+        .sqrt()
+        .max(1e-6);
+    let normal = [nsum[0] / nlen, nsum[1] / nlen, nsum[2] / nlen];
     if children.len() == 64 {
         // all solid -> collapse to dominant material (interior variation is
         // invisible; exposed faces lose only sub-node strata detail)
@@ -225,6 +261,7 @@ fn build_node(
             return Some(BNode::Homog {
                 material: dominant,
                 avg,
+                normal,
             });
         }
     }
@@ -232,6 +269,7 @@ fn build_node(
         mask,
         children,
         avg,
+        normal,
     })
 }
 
@@ -243,13 +281,16 @@ fn meta_of(avg: [u8; 3], flags: u32, material: u8) -> u32 {
         | (avg[0] as u32)
 }
 
-fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>) {
+fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>, Vec<u16>) {
     let mut nodes = vec![GpuNode::zeroed()];
     let mut mats: Vec<u8> = Vec::new();
+    let mut normals: Vec<u16> = vec![oct_encode([0.0, 1.0, 0.0])];
     let mut stack: Vec<(usize, BNode)> = vec![(0, root)];
     while let Some((idx, node)) = stack.pop() {
+        normals.resize(nodes.len().max(normals.len()), 0);
+        normals[idx] = oct_encode(node.normal());
         match node {
-            BNode::Leaf { mask, mats: m, avg } => {
+            BNode::Leaf { mask, mats: m, avg, .. } => {
                 nodes[idx] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: mats.len() as u32,
@@ -257,7 +298,7 @@ fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>) {
                 };
                 mats.extend_from_slice(&m);
             }
-            BNode::Homog { material, avg } => {
+            BNode::Homog { material, avg, .. } => {
                 nodes[idx] = GpuNode {
                     mask: [u32::MAX, u32::MAX],
                     base: 0,
@@ -268,6 +309,7 @@ fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>) {
                 mask,
                 children,
                 avg,
+                ..
             } => {
                 let base = nodes.len();
                 nodes.resize(base + children.len(), GpuNode::zeroed());
@@ -282,7 +324,8 @@ fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>) {
             }
         }
     }
-    (nodes, mats)
+    normals.resize(nodes.len(), 0);
+    (nodes, mats, normals)
 }
 
 pub static CLASSIFY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -298,7 +341,7 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams) -> World {
         SAMPLE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
     );
     let t_flatten = std::time::Instant::now();
-    let (nodes, mats) = flatten(root);
+    let (nodes, mats, normals) = flatten(root);
     let t_flatten = t_flatten.elapsed().as_secs_f32();
     // exact per-level histogram of the final tree
     let mut hist = vec![[0u64; 3]; p.depth as usize + 1];
@@ -346,9 +389,14 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams) -> World {
     for (i, &m) in mats.iter().enumerate() {
         materials_packed[i / 4] |= (m as u32) << ((i % 4) * 8);
     }
+    let mut normals_packed = vec![0u32; nodes.len().div_ceil(2).max(1)];
+    for (i, &nrm) in normals.iter().enumerate() {
+        normals_packed[i / 2] |= (nrm as u32) << ((i % 2) * 16);
+    }
     World {
         nodes,
         materials_packed,
+        normals_packed,
         root_size_vox: size as u64,
         material_count,
     }

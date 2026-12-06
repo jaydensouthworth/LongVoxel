@@ -8,6 +8,19 @@ struct Node {
 };
 layout(std430, binding = 1) readonly buffer Nodes { Node nodes[]; };
 layout(std430, binding = 2) readonly buffer Mats { uint mats[]; };
+layout(std430, binding = 4) readonly buffer NodeNormals { uint nodeNormals[]; };
+
+// Octahedral 8+8 decode (y-up).
+vec3 nodeNormal(uint nodeIdx) {
+    uint pk = nodeNormals[nodeIdx >> 1];
+    uint e = (nodeIdx & 1u) != 0u ? (pk >> 16) : pk;
+    vec2 f = vec2(float(e & 0xFFu), float((e >> 8) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.y += n.y >= 0.0 ? -t : t;
+    return normalize(vec3(n.x, n.z, n.y));
+}
 
 layout(push_constant) uniform Push {
     vec4 pos;     // camera position (meters)
@@ -27,15 +40,15 @@ const vec3 SUN_DIR = normalize(vec3(0.45, 0.65, 0.3));
 
 const vec3 PALETTE[10] = vec3[10](
     vec3(0.0),
-    vec3(0.27, 0.50, 0.22), // 1 grass
-    vec3(0.40, 0.30, 0.21), // 2 dirt
-    vec3(0.46, 0.46, 0.47), // 3 stone
-    vec3(0.93, 0.94, 0.97), // 4 snow
-    vec3(0.78, 0.72, 0.52), // 5 sand
-    vec3(0.16, 0.34, 0.56), // 6 water
-    vec3(0.49, 0.44, 0.40), // 7 rock
-    vec3(0.42, 0.57, 0.30), // 8 meadow
-    vec3(0.56, 0.52, 0.47)  // 9 scree
+    vec3(0.10, 0.22, 0.06), // 1 grass
+    vec3(0.18, 0.12, 0.08), // 2 dirt
+    vec3(0.22, 0.22, 0.23), // 3 stone
+    vec3(0.82, 0.85, 0.90), // 4 snow
+    vec3(0.45, 0.40, 0.28), // 5 sand
+    vec3(0.06, 0.16, 0.32), // 6 water
+    vec3(0.24, 0.22, 0.20), // 7 rock
+    vec3(0.16, 0.28, 0.10), // 8 meadow
+    vec3(0.28, 0.26, 0.24)  // 9 scree
 );
 
 bool maskHas(uvec2 m, uint b) {
@@ -63,21 +76,53 @@ vec3 sky(vec3 d) {
     return col;
 }
 
+#ifndef COMPOSITE
+#define COMPOSITE 0
+#endif
+
 struct Hit {
-    float t;      // voxel units
-    vec3 color;   // albedo
-    vec3 normal;
+    float t;        // voxel units (first contact)
+    vec3 color;     // albedo of first hit element
+    vec3 normal;    // face normal of first contact
     bool valid;
     uint iters;
+    vec3 accum;     // premultiplied shaded radiance (COMPOSITE)
+    float trans;    // remaining transmittance (COMPOSITE)
+    uint normalIdx; // node whose smooth normal applies to the hit element
+    float cellSize; // hit element size (voxels)
 };
 
+// Shaded, fogged color of one contribution. `n` may be a face normal, a
+// smooth node normal, or a blend of the two.
+vec3 shadeCell(vec3 albedo, vec3 n, float faceness, float t, float altM, vec3 skyCol) {
+    float ndl = max(dot(n, SUN_DIR), 0.0);
+    // face tint only makes sense for crisp near-field faces
+    float faceTint = mix(
+        1.0,
+        n.y > 0.5 ? 1.0 : (n.y < -0.5 ? 0.55 : (abs(n.x) > 0.5 ? 0.80 : 0.68)),
+        faceness);
+    // cool sky ambient from above, faint warm bounce from below
+    vec3 ambient = mix(vec3(0.16, 0.14, 0.12), vec3(0.22, 0.27, 0.38),
+                       n.y * 0.5 + 0.5);
+    vec3 col = albedo * (ambient + vec3(1.0, 0.95, 0.82) * ndl * 1.45) * faceTint;
+    // aerial perspective, thicker at valley altitudes
+    float dens = 0.00006 * exp(-max(altM - 600.0, 0.0) / 1800.0);
+    float fog = 1.0 - exp(-t * VOXEL_M * dens);
+    return mix(col, skyCol, fog);
+}
+
 // Trace one ray through the 64-tree starting no earlier than tStart.
-// lodK: angular threshold — descent stops when childSize < t * lodK.
-Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart) {
+// lodK: angular pixel footprint. Elements larger than the footprint are
+// descended or hit; subpixel elements are alpha-composited (analytic AA).
+Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart, vec3 skyCol) {
     Hit h;
     h.valid = false;
     h.iters = 0u;
     h.t = 0.0;
+    h.accum = vec3(0.0);
+    h.trans = 1.0;
+    h.normalIdx = 0u;
+    h.cellSize = 1.0;
 
     float S = pc.misc.y;
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
@@ -126,45 +171,91 @@ Hit traceSVO(vec3 ro, vec3 rd, float lodK, float tStart) {
         if (maskHas(node.mask, bit)) {
             bool isLeaf = (node.meta & META_LEAF) != 0u;
             bool isHomog = (node.meta & META_HOMOG) != 0u;
+            bool atom = isLeaf || isHomog;
+#if COMPOSITE
+            // coarsen with accumulated opacity: detail behind haze is invisible
+            float F = t * lodK * (1.0 + 2.5 * (1.0 - h.trans));
+#else
+            float F = t * lodK; // pixel footprint at this depth
+#endif
+            if (!atom && c > F) {
+                // interior child still super-footprint: descend
+                uint childIdx = node.base + popBelow(node.mask, bit);
+                stkNode[sp] = nodeIdx;
+                sp++;
+                origin += vec3(cell) * c;
+                nodeIdx = childIdx;
+                node = nodes[nodeIdx];
+                c *= 0.25;
+                tDelta *= 0.25;
+                p = ro + rd * t;
+                cell = clamp(ivec3(floor((p - origin) / c)), ivec3(0), ivec3(3));
+                if (onFace) cell[axis] = istep[axis] > 0 ? 0 : 3;
+                tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
+                continue;
+            }
+            // resolve element albedo + volume fraction + normal source
+            vec3 albedo;
+            float volFrac = 1.0;
+            uint normalIdx = nodeIdx;
             if (isHomog) {
-                h.valid = true;
-                h.t = t;
-                h.color = PALETTE[(node.meta >> 24) & 0x3Fu];
-                h.normal = vec3(0.0);
-                h.normal[axis] = -float(istep[axis]);
-                return h;
-            }
-            if (isLeaf) {
+                albedo = PALETTE[(node.meta >> 24) & 0x3Fu];
+            } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
-                uint mat = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                albedo = PALETTE[(mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu];
+            } else {
+                uint childIdx = node.base + popBelow(node.mask, bit);
+                Node ch = nodes[childIdx];
+                albedo = metaColor(ch.meta);
+                volFrac = float(bitCount(ch.mask.x) + bitCount(ch.mask.y)) * (1.0 / 64.0);
+                normalIdx = childIdx;
+            }
+            if (!h.valid) {
                 h.valid = true;
                 h.t = t;
-                h.color = PALETTE[mat];
+                h.color = albedo;
                 h.normal = vec3(0.0);
                 h.normal[axis] = -float(istep[axis]);
+                h.normalIdx = normalIdx;
+                h.cellSize = c;
+            }
+#if COMPOSITE
+            // opacity = screen coverage x optical depth through the cell:
+            // full crossings of solid cells saturate immediately (fast),
+            // grazing corner clips stay fractional (that's the AA)
+            float dt = max(min(tMax.x, min(tMax.y, tMax.z)) - t, 0.0);
+            float a;
+            if (atom && c > F) {
+                a = 1.0;
+            } else {
+                float coverage = min(1.0, (c * c) / (F * F));
+                float optical = 1.0 - exp2(-9.0 * volFrac * dt / c);
+                a = coverage * optical;
+            }
+            if (a < 0.02) a = 0.0;
+            if (a > 0.0) {
+            // blend crisp face normal (near) into smooth node normal (far)
+            float faceness = clamp((c / F - 2.0) * (1.0 / 6.0), 0.0, 1.0);
+            vec3 fn_ = vec3(0.0);
+            fn_[axis] = -float(istep[axis]);
+            vec3 n = fn_;
+            if (faceness < 0.999) {
+                n = normalize(mix(nodeNormal(normalIdx), fn_, faceness));
+            }
+            float altM = (ro.y + rd.y * t) * VOXEL_M;
+            vec3 lit = shadeCell(albedo, n, faceness, t, altM, skyCol);
+            h.accum += h.trans * a * lit;
+            h.trans *= 1.0 - a;
+            if (h.trans < 0.08) {
+                h.accum /= (1.0 - h.trans); // renormalize residual
+                h.trans = 0.0;
                 return h;
             }
-            uint childIdx = node.base + popBelow(node.mask, bit);
-            if (c < t * lodK) {
-                h.valid = true;
-                h.t = t;
-                h.color = metaColor(nodes[childIdx].meta);
-                h.normal = vec3(0.0);
-                h.normal[axis] = -float(istep[axis]);
-                return h;
             }
-            stkNode[sp] = nodeIdx;
-            sp++;
-            origin += vec3(cell) * c;
-            nodeIdx = childIdx;
-            node = nodes[nodeIdx];
-            c *= 0.25;
-            tDelta *= 0.25;
-            p = ro + rd * t;
-            cell = clamp(ivec3(floor((p - origin) / c)), ivec3(0), ivec3(3));
-            if (onFace) cell[axis] = istep[axis] > 0 ? 0 : 3;
-            tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
-            continue;
+            // subpixel contribution absorbed; keep marching
+#else
+            return h;
+#endif
         }
         for (int k = 0; k < MAX_LEVELS; k++) {
             if (tMax.x <= tMax.y && tMax.x <= tMax.z) axis = 0;

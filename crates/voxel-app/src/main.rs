@@ -132,6 +132,7 @@ fn main() -> Result<()> {
     // upload world
     let node_bytes: &[u8] = bytemuck::cast_slice(&world.nodes);
     let mat_bytes: &[u8] = bytemuck::cast_slice(&world.materials_packed);
+    let normal_bytes: &[u8] = bytemuck::cast_slice(&world.normals_packed);
     let node_buf = gpu.create_buffer(
         "nodes",
         node_bytes.len() as u64,
@@ -144,9 +145,16 @@ fn main() -> Result<()> {
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
         MemoryLocation::GpuOnly,
     )?;
+    let normal_buf = gpu.create_buffer(
+        "normals",
+        normal_bytes.len() as u64,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        MemoryLocation::GpuOnly,
+    )?;
     gpu.upload_to_buffer(&node_buf, 0, node_bytes)?;
     gpu.upload_to_buffer(&mat_buf, 0, mat_bytes)?;
-    renderer.bind_world(&gpu, &node_buf, &mat_buf);
+    gpu.upload_to_buffer(&normal_buf, 0, normal_bytes)?;
+    renderer.bind_world(&gpu, &node_buf, &mat_buf, &normal_buf);
 
     let cam = Camera {
         pos,
@@ -203,6 +211,7 @@ fn main() -> Result<()> {
 
     gpu.destroy_buffer(node_buf);
     gpu.destroy_buffer(mat_buf);
+    gpu.destroy_buffer(normal_buf);
     renderer.destroy(&mut gpu);
     Ok(())
 }

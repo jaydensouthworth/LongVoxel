@@ -24,7 +24,8 @@ pub struct HeadlessRenderer {
     first_use: bool,
 }
 
-/// Bindings: 0 = output image, 1 = node pool, 2 = material pool, 3 = beam t.
+/// Bindings: 0 = output image, 1 = node pool, 2 = material pool, 3 = beam t,
+/// 4 = node normals.
 impl HeadlessRenderer {
     pub fn new(
         gpu: &mut Gpu,
@@ -55,7 +56,7 @@ impl HeadlessRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
-            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..4)
+            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..5)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(i)
@@ -80,7 +81,7 @@ impl HeadlessRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 3,
+                    descriptor_count: 4,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -177,14 +178,17 @@ impl HeadlessRenderer {
         }
     }
 
-    /// Bind world buffers (node pool at binding 1, material pool at binding 2).
-    pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer) {
+    /// Bind world buffers: nodes (1), materials (2), normals (4).
+    pub fn bind_world(&mut self, gpu: &Gpu, nodes: &Buffer, bricks: &Buffer, normals: &Buffer) {
         unsafe {
             let node_info = [vk::DescriptorBufferInfo::default()
                 .buffer(nodes.raw)
                 .range(vk::WHOLE_SIZE)];
             let brick_info = [vk::DescriptorBufferInfo::default()
                 .buffer(bricks.raw)
+                .range(vk::WHOLE_SIZE)];
+            let normal_info = [vk::DescriptorBufferInfo::default()
+                .buffer(normals.raw)
                 .range(vk::WHOLE_SIZE)];
             gpu.device.update_descriptor_sets(
                 &[
@@ -198,6 +202,11 @@ impl HeadlessRenderer {
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(&brick_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.dset)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&normal_info),
                 ],
                 &[],
             );

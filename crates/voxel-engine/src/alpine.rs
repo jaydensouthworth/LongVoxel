@@ -139,16 +139,16 @@ impl AlpineSource {
             return if slope > 1.1 { mat::STONE } else { mat::DIRT };
         }
         // surface shell
-        if h > snow && slope < 1.2 {
+        if h > snow && slope < 0.95 {
             return mat::SNOW;
         }
-        if slope > 1.35 {
+        if slope > 0.9 {
             return mat::ROCK;
         }
         if h > treeline {
-            return if slope > 0.9 { mat::SCREE } else { mat::MEADOW };
+            return if slope > 0.6 { mat::SCREE } else { mat::MEADOW };
         }
-        if slope > 1.0 {
+        if slope > 0.62 {
             return mat::ROCK;
         }
         mat::GRASS
@@ -173,7 +173,13 @@ impl VoxelSource for AlpineSource {
         RegionClass::Mixed
     }
 
-    fn sample_block(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64 {
+    fn sample_block(
+        &self,
+        origin_vox: [i64; 3],
+        cell_vox: i64,
+        mats: &mut [u8; 64],
+        normal: &mut [f32; 3],
+    ) -> u64 {
         let v = VOXEL_SIZE_M as f64;
         let cell_m = cell_vox as f64 * v;
         // column heights at the 16 xz cell centers
@@ -203,6 +209,18 @@ impl VoxelSource for AlpineSource {
             }
             s / cell_m
         };
+        // block-average surface normal from the height gradient
+        {
+            // mean of right half minus left half; centroids are 2*cell apart
+            let gx = ((h[2] + h[3] + h[6] + h[7] + h[10] + h[11] + h[14] + h[15])
+                - (h[0] + h[1] + h[4] + h[5] + h[8] + h[9] + h[12] + h[13]))
+                / (8.0 * 2.0 * cell_m);
+            let gz = ((h[8] + h[9] + h[10] + h[11] + h[12] + h[13] + h[14] + h[15])
+                - (h[0] + h[1] + h[2] + h[3] + h[4] + h[5] + h[6] + h[7]))
+                / (8.0 * 2.0 * cell_m);
+            let len = (gx * gx + 1.0 + gz * gz).sqrt();
+            *normal = [(-gx / len) as f32, (1.0 / len) as f32, (-gz / len) as f32];
+        }
         let mut mask = 0u64;
         for cz in 0..4usize {
             for cx in 0..4usize {

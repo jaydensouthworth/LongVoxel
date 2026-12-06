@@ -6,6 +6,7 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#define COMPOSITE 0
 #include "svo.glsl"
 
 layout(std430, binding = 3) writeonly buffer BeamT { float beamT[]; };
@@ -28,6 +29,6 @@ void main() {
     // stop at nodes about the size of the beam (8 px) for a conservative t
     float beamK = pixAngle * 8.0;
 
-    Hit h = traceSVO(ro, dir, beamK, 0.0);
+    Hit h = traceSVO(ro, dir, beamK, 0.0, vec3(0.0));
     beamT[gid.y * gridW + gid.x] = h.valid ? h.t : 1e30;
 }
