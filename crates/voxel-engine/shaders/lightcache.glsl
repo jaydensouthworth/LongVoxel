@@ -22,14 +22,22 @@ const uint LC_SEEDED = 1u << 24;
 // stamps advance every 8 frames; entries unused this long may be evicted
 const uint LC_STALE = 96u;
 
+// The stamp an entry used now would carry. Each slot's turns over on a
+// frame of its own out of the eight: all at once, the first frame of
+// every eight rewrote every entry on screen and cost a sixth of a
+// millisecond more than the rest.
+uint lcStamp(uint slot) {
+    return ((uint(pc.light.x) + (slot & 7u)) >> 3) & 0xFFFFu;
+}
+
 void lcHash(ivec3 q, uint tag, out uint bucket, out uint fp) {
     uint h = pcgHash(uint(q.x) + pcgHash(uint(q.y) + pcgHash(uint(q.z) + pcgHash(tag))));
     bucket = h & LC_BUCKET_MASK;
     fp = max(pcgHash(h ^ 0x9E3779B9u), 1u);
 }
 
-uint lcAge(uint y) {
-    return (uint(pc.light.x) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
+uint lcAge(uint y, uint slot) {
+    return (lcStamp(slot) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
 }
 
 // Look a texel up without creating it.
@@ -54,13 +62,12 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     for (uint i = 0u; i < 4u; i++) {
         if (lcKeys[base + i] == fp) return base + i;
     }
-    uint stamp = (uint(pc.light.x) & 0xFFFFu) << 8;
     for (uint i = 0u; i < 4u; i++) {
         uint k = lcKeys[base + i];
-        if (k != 0u && lcAge(lcVals[base + i].y) < LC_STALE) continue;
+        if (k != 0u && lcAge(lcVals[base + i].y, base + i) < LC_STALE) continue;
         uint prev = atomicCompSwap(lcKeys[base + i], k, fp);
         if (prev == k) {
-            lcVals[base + i] = uvec2(0u, stamp);
+            lcVals[base + i] = uvec2(0u, lcStamp(base + i) << 8);
             claimed = true;
             return base + i;
         }
@@ -71,7 +78,7 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
 
 void lcTouch(uint slot) {
     uint y = lcVals[slot].y;
-    uint stamp = uint(pc.light.x) & 0xFFFFu;
+    uint stamp = lcStamp(slot);
     if (((y >> 8) & 0xFFFFu) != stamp) {
         lcVals[slot].y = (y & 0xFF0000FFu) | (stamp << 8);
     }

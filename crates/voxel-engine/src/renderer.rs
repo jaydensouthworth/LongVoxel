@@ -701,7 +701,7 @@ impl TraceRenderer {
             amb_side: sky.amb_side.extend(0.0).to_array(),
             amb_down: sky.amb_down.extend(0.0).to_array(),
             light: [
-                ((self.frame_index / 8) & 0xFFFF) as f32,
+                (self.frame_index & 0x7FFFF) as f32,
                 REQ_CAPACITY as f32,
                 self.light_samples as f32,
                 if ts { 1.0 } else { 0.0 },
