@@ -132,7 +132,10 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                         m = min(m, NEAR_AT(ip + ivec2(dx, dy)));
                     }
                 }
-                cand = max(m * 0.996 - travel - 2.5, G > 0.0 ? DEPTH_AT(1.0) : 0.0);
+                // (a surface recorded up to a pixel and a half from where
+                // the ray pointed may be one this ray meets with up to
+                // three pixels of parallax: no later than that depth)
+                cand = max(m * 0.996 - travel - 2.5, G > 0.0 ? DEPTH_AT(3.0) : 0.0);
 
                 if (G > 0.0) {
                     // How much of the line history can speak for: up
@@ -163,8 +166,12 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                             float ms = min(NEAR_AT(ivec2(c)),
                                            min(NEAR_AT(ivec2(c + nrm)), NEAR_AT(ivec2(c - nrm))))
                                 * 0.996 - 2.5;
-                            if (DEPTH_AT(s0) + travel < ms) continue; // open space
-                            cand = min(cand, max(DEPTH_AT(s0 + 1.0), ms - travel));
+                            // What is recorded here may belong a pixel
+                            // and a half further up or down the line, just
+                            // as it may to either side of it: the step
+                            // answers for that much more of the ray.
+                            if (s0 > 1.75 && DEPTH_AT(s0 - 1.5) + travel < ms) continue; // open space
+                            cand = min(cand, max(DEPTH_AT(s0 + 2.5), ms - travel));
                         }
                         // beyond that, in bands of doubling length, each
                         // one read of a pyramid level wide enough to
@@ -175,8 +182,8 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                             ivec2 sl = pyrSize(l);
                             ivec2 bl = clamp(ivec2(pp + u * (1.5 * s0)) >> l, ivec2(0), sl - 1);
                             float ml = pyr[pyrOffset(l, true) + bl.y * sl.x + bl.x] * 0.996 - 2.5;
-                            if (DEPTH_AT(s0) + travel < ml) continue;
-                            cand = min(cand, max(DEPTH_AT(2.0 * s0), ml - travel));
+                            if (DEPTH_AT(s0 - 1.5) + travel < ml) continue;
+                            cand = min(cand, max(DEPTH_AT(2.0 * s0 + 1.5), ml - travel));
                         }
                     }
                     // Nearer than history reaches - content that was

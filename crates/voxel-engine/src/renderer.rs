@@ -112,6 +112,8 @@ pub struct TraceRenderer {
     holes: [Buffer; 2],
     hole_args: Buffer,
     holes_pipeline: vk::Pipeline,
+    t_hold: Image,
+    hold_pipeline: vk::Pipeline,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     dsets: [vk::DescriptorSet; 2],
@@ -161,6 +163,9 @@ impl TraceRenderer {
                 gpu.create_storage_image("near-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
             ];
             let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
+            // held near depths carried into this frame (depth bits | age)
+            let t_hold =
+                gpu.create_storage_image("near-hold", width, height, vk::Format::R32_UINT, t_usage)?;
             let gbuf = gpu.create_storage_image(
                 "gbuffer",
                 width,
@@ -239,7 +244,7 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
-            let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18];
+            let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18, 22];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16, 19, 20, 21];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
@@ -315,6 +320,7 @@ impl TraceRenderer {
                     (14, img(shaded.view)),
                     (17, img(t_near[s].view)),
                     (18, img(t_near[1 - s].view)),
+                    (22, img(t_hold.view)),
                 ];
                 let buf = |b: &Buffer| {
                     [vk::DescriptorBufferInfo::default()
@@ -416,6 +422,7 @@ impl TraceRenderer {
             let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (8, 8))?;
             let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (32, 32))?;
             let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
+            let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
             let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
@@ -451,6 +458,8 @@ impl TraceRenderer {
                 holes,
                 hole_args,
                 holes_pipeline,
+                t_hold,
+                hold_pipeline,
                 dset_layout,
                 dpool,
                 dsets,
@@ -767,6 +776,7 @@ impl TraceRenderer {
                     &self.t_near[1],
                     &self.shaded,
                     &self.gbuf,
+                    &self.t_hold,
                 ];
                 let barriers: Vec<vk::ImageMemoryBarrier2> = all
                     .iter()
@@ -809,6 +819,17 @@ impl TraceRenderer {
             }
             // this frame's hole queue starts empty
             d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);
+            // ... and nothing is held yet
+            let carry_hold = self.frame_index > 0 && fp.light2[1] < 0.5;
+            if carry_hold {
+                d.cmd_clear_color_image(
+                    cb,
+                    self.t_hold.raw,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { uint32: [u32::MAX; 4] },
+                    &[COLOR_SUBRANGE],
+                );
+            }
             // empty the request queue (the rest of the header persists)
             d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
             transfer_to_compute();
@@ -903,6 +924,12 @@ impl TraceRenderer {
             compute_to_compute();
             stamp(6);
 
+            if carry_hold {
+                // held near depths follow their surfaces into this frame
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.hold_pipeline);
+                d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
+                compute_to_compute();
+            }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
             d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
             stamp(7);
@@ -972,6 +999,7 @@ impl TraceRenderer {
                 self.shade_pipeline,
                 self.resolve_pipeline,
                 self.holes_pipeline,
+                self.hold_pipeline,
             ] {
                 gpu.device.destroy_pipeline(p, None);
             }
@@ -984,7 +1012,7 @@ impl TraceRenderer {
         let [c0, c1] = self.color;
         let [t0, t1] = self.t_img;
         let [n0, n1] = self.t_near;
-        for img in [c0, c1, t0, t1, n0, n1, self.shaded, self.gbuf] {
+        for img in [c0, c1, t0, t1, n0, n1, self.shaded, self.gbuf, self.t_hold] {
             gpu.destroy_image(img);
         }
         for buf in [

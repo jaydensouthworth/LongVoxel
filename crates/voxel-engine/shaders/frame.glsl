@@ -132,12 +132,15 @@ vec3 unpackNormal(uint p) {
     return normalize(n);
 }
 
-// Sticky near-depth history: a depth with its age (frames since a ray last
-// confirmed it) in the low six bits.
+// Sticky near-depth history: a depth with its age in the low six bits.
+// Age counts the rays that went through the pixel since and did not reach
+// that depth: frames in which nothing looked do not count against it.
 const uint NEAR_AGE_MASK = 63u;
-// frames a near depth is kept without confirmation: a full jitter cycle
-// (8 phases x the frames between a pixel's rays) and some slack
-#define NEAR_HOLD (traceMode() == 2 ? 40u : 20u)
+// Misses a held depth survives: two full jitter cycles. (At rest the ray
+// that found it comes round again within one; in motion a thin thing is
+// hit only now and then, and what is held costs nothing but an earlier
+// start for the rays near it.)
+const uint NEAR_HOLD = 16u;
 
 float nearDepth(float stored) {
     return uintBitsToFloat(floatBitsToUint(stored) & ~NEAR_AGE_MASK);

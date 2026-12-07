@@ -1,0 +1,32 @@
+#version 460
+// Carries the near-depth history forward. Each pixel that holds a depth
+// some ray returned sends it to the pixel where that surface point is now
+// (the nearest wins). The resolve pass
+// then finds, at every pixel, what is known to be there - whether or not
+// a ray happened to sample it this frame.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+#include "frame.glsl"
+#include "reproject.glsl"
+
+layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
+layout(binding = 22, r32ui) uniform uimage2D tHold;
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    vec2 res = pc.params.zw;
+    if (pix.x >= uint(res.x) || pix.y >= uint(res.y)) return;
+    float stored = imageLoad(tNearPrev, ivec2(pix)).r;
+    uint age = floatBitsToUint(stored) & NEAR_AGE_MASK;
+    float d = nearDepth(stored);
+    // sky needs no holding; unconfirmed guesses and expired entries end here
+    if (d > 1e29 || age >= NEAR_HOLD) return;
+    vec3 v = prevRay(vec2(pix) + 0.5, res) * d - camDelta();
+    vec2 pos;
+    if (!toCur(v, res, pos)) return;
+    if (any(lessThan(pos, vec2(0.0))) || any(greaterThanEqual(pos, res))) return;
+    imageAtomicMin(tHold, ivec2(pos), (floatBitsToUint(length(v)) & ~NEAR_AGE_MASK) | age);
+}

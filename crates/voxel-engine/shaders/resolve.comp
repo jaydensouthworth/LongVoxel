@@ -21,6 +21,7 @@
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
 #include "frame.glsl"
+#include "reproject.glsl"
 
 layout(binding = 0, rgba16f) uniform writeonly image2D outImage;
 layout(binding = 5, r32f) uniform image2D tOut;
@@ -29,6 +30,9 @@ layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 14, rgba16f) uniform readonly image2D shaded;
 layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
+// last frame's held near depths, carried to where their content is now
+// (see hold.comp)
+layout(binding = 22, r32ui) uniform readonly uimage2D tHold;
 // pixels to trace out of turn next frame (see holes.comp)
 layout(std430, binding = 20) buffer HolesOut {
     uint holeCountOut;
@@ -54,49 +58,6 @@ vec3 unbiasedHalf(vec3 c, uvec2 pix) {
         * (1.0 / 1024.0);
     vec3 stepSize = exp2(floor(log2(max(c, vec3(1e-4)))) - 10.0);
     return floor(c / stepSize + rnd) * stepSize;
-}
-
-vec3 prevRay(vec2 pixelCenter, vec2 res) {
-    vec2 uv = pixelCenter / res * 2.0 - 1.0;
-    uv.y = -uv.y;
-    return normalize(pc.prevForward.xyz
-                     + uv.x * pc.params.x * pc.params.y * pc.prevRight.xyz
-                     + uv.y * pc.params.x * pc.prevUp.xyz);
-}
-
-// Everything here works relative to the cameras. World coordinates are
-// hundreds of thousands of voxels in 32-bit floats - good to a few
-// hundredths of a voxel - and a point rebuilt from them and projected
-// again lands a tenth of a pixel off for anything near: enough that a
-// perfectly still image would be resampled, and blurred, every frame. The
-// camera's own motion, a difference of two nearby positions, is exact.
-vec3 camDelta() {
-    return (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
-}
-
-// Screen position (pixels) in the previous frame of a point given
-// relative to the previous camera (voxels).
-bool toPrev(vec3 v, vec2 res, out vec2 pos, out float dist) {
-    float fwd = dot(v, pc.prevForward.xyz);
-    dist = length(v);
-    pos = vec2(0.0);
-    if (fwd <= 1e-3) return false;
-    vec2 ndc = vec2(dot(v, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
-                    -dot(v, pc.prevUp.xyz) / (fwd * pc.params.x));
-    pos = (ndc * 0.5 + 0.5) * res;
-    return true;
-}
-
-// Screen position (pixels) in the current frame of a point given relative
-// to the current camera (voxels).
-bool toCur(vec3 v, vec2 res, out vec2 pos) {
-    float fwd = dot(v, pc.forward.xyz);
-    pos = vec2(0.0);
-    if (fwd <= 1e-3) return false;
-    vec2 ndc = vec2(dot(v, pc.right.xyz) / (fwd * pc.params.x * pc.params.y),
-                    -dot(v, pc.up.xyz) / (fwd * pc.params.x));
-    pos = (ndc * 0.5 + 0.5) * res;
-    return true;
 }
 
 // History for a pixel whose content is assumed to be at depth t along dir.
@@ -304,37 +265,28 @@ void main() {
     // the nearest depth any of its rays returned, until NEAR_HOLD frames
     // pass without a ray confirming it - longer than a full jitter cycle,
     // so with the camera at rest it is exactly the nearest depth this pixel
-    // can ever return.
+    // can ever return. When the camera moves, a held depth moves with the
+    // surface it belongs to (hold.comp): left where it was it would trail
+    // behind every silhouette, and dropped it would let a thin thing that
+    // went unsampled for a frame or two be forgotten - and skipped from
+    // then on.
     float seen = traced ? imageLoad(tOut, ip).r : 1e30;
+    // What was held for this pixel, and how many rays have missed it so
+    // far. With the camera exactly at rest that is
+    // the pixel's own entry; otherwise the entries were carried to where
+    // their content now is.
     float held = 1e30;
     uint age = NEAR_HOLD;
-    float fwd0 = dot(dir, pc.prevForward.xyz);
-    if (fwd0 > 1e-3 && haveHistory) {
-        // where this pixel's direction was on screen last frame
-        vec2 q = (vec2(dot(dir, pc.prevRight.xyz) / (fwd0 * pc.params.x * pc.params.y),
-                       -dot(dir, pc.prevUp.xyz) / (fwd0 * pc.params.x)) * 0.5 + 0.5)
-            * res;
-        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, res))) {
-            float stored = imageLoad(tNearPrev, ivec2(q)).r;
+    if (haveHistory) {
+        if (pc.light2.y > 0.5) {
+            float stored = imageLoad(tNearPrev, ip).r;
             age = floatBitsToUint(stored) & NEAR_AGE_MASK;
-            held = nearDepth(stored) - pc.tops.z; // the camera may have closed in
-            // The depth was fetched where this pixel's *direction* was,
-            // which is where its content was only if that content is far
-            // enough not to have shifted. Something near has moved on by
-            // its parallax: holding its depth here would leave a trail of
-            // "something close" behind every silhouette for as long as
-            // the hold lasts, and every ray in the trail would start far
-            // too early. (The temporal start looks for near content where
-            // it actually came from; see schedule.comp.)
-            vec3 dv = (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
-            vec3 v = dv + dir * max(held, 1.0);
-            float fz = dot(v, pc.prevForward.xyz);
-            if (fz > 1e-3) {
-                vec2 was = (vec2(dot(v, pc.prevRight.xyz) / (fz * pc.params.x * pc.params.y),
-                                 -dot(v, pc.prevUp.xyz) / (fz * pc.params.x)) * 0.5 + 0.5) * res;
-                if (dot(was - q, was - q) > 1.0) age = NEAR_HOLD;
-            } else {
-                age = NEAR_HOLD;
+            held = nearDepth(stored);
+        } else {
+            uint s = imageLoad(tHold, ip).r;
+            if (s != 0xFFFFFFFFu) {
+                age = s & NEAR_AGE_MASK;
+                held = uintBitsToFloat(s & ~NEAR_AGE_MASK);
             }
         }
     }
@@ -347,8 +299,9 @@ void main() {
         keep = min(held, seen);
         keepAge = 0u;
     } else if (age < NEAR_HOLD && held < seen) {
+        // still held; a ray that went by without reaching it counts
         keep = held;
-        keepAge = age + 1u;
+        keepAge = traced ? age + 1u : age;
     } else if (traced) {
         keep = seen;
         keepAge = 0u;
