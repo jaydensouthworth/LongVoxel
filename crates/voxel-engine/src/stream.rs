@@ -443,8 +443,9 @@ impl Streamer {
             normals,
             node_alloc: Alloc::new(used, init.node_cap),
             mat_alloc: Alloc::new(init.mats_used, init.mat_cap),
-            trees: init.trees,
-            registry: init.registry,
+            trees: Arc::new(init.trees),
+            registry: Arc::new(init.registry),
+            flying: Default::default(),
             gen_angle: init.gen_angle,
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             pending: KeyMap::default(),
@@ -942,10 +943,13 @@ struct Worker {
     normals: Vec<u16>,
     node_alloc: Alloc,
     mat_alloc: Alloc,
-    trees: Vec<TreeDesc>,
-    registry: MaterialRegistry,
+    trees: Arc<Vec<TreeDesc>>,
+    registry: Arc<MaterialRegistry>,
     gen_angle: f64,
     hysteresis: f64,
+    /// What is being generated right now (see `run`): not handed out
+    /// again until it has arrived.
+    flying: std::collections::HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>,
     pending: KeyMap,
     /// Coarsening waits apart from everything else: there is usually a lot
     /// of it, none of it urgent, and the urgent work must not have to wade
@@ -994,11 +998,25 @@ impl Worker {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(2).max(1))
             .unwrap_or(4);
+        // Generation runs beside planning and selection (below), each on
+        // threads of its own: work handed to a busy pool from outside
+        // waits until the pool has nothing else to do.
+        // (Of 14: six to plan, eight to generate. With three planning, the
+        // plan becomes what everything waits for.)
+        let plan_threads = (threads * 3 / 7).max(1);
+        let gen_threads = threads.saturating_sub(plan_threads).max(1);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(plan_threads)
+            .thread_name(|i| format!("lod-plan-{i}"))
+            .build()
+            .expect("stream pool");
+        let gen_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(gen_threads)
             .thread_name(|i| format!("lod-gen-{i}"))
             .build()
             .expect("stream pool");
+        // the batch being generated, if any
+        let mut landing: Option<std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>> = None;
         let nap = std::time::Duration::from_millis(2);
         let check_plans = std::env::var_os("LV_PLAN_CHECK").is_some();
         let lookahead = std::env::var("LV_LOOKAHEAD")
@@ -1007,6 +1025,11 @@ impl Worker {
             .unwrap_or(LOOKAHEAD_S);
         while !self.shared.stop.load(Ordering::Relaxed) {
             if self.shared.paused.load(Ordering::Relaxed) {
+                if let Some(rx) = landing.take() {
+                    if let Ok(results) = rx.recv() {
+                        self.land(results, self.last_cam);
+                    }
+                }
                 std::thread::sleep(nap);
                 continue;
             }
@@ -1048,7 +1071,21 @@ impl Worker {
                 .stats
                 .pending
                 .store(self.pending.len() + self.pending_coarsen.len(), Ordering::Relaxed);
+            // The batch sent off a pass ago was generated while this one
+            // was planned and selected: take it in.
+            let mut landed = false;
+            if let Some(rx) = landing.take() {
+                if let Ok(results) = rx.recv() {
+                    self.land(results, cam);
+                    landed = true;
+                }
+            }
             if batch.is_empty() {
+                if landed {
+                    // what arrived may want more: look again before
+                    // calling anything settled
+                    continue;
+                }
                 if !self.checked_all && self.last_walk.elapsed() > PLAN_CHECK_REST {
                     // Nothing left to do, and the camera is still - or so
                     // the incremental planning says. Plan everything from
@@ -1068,10 +1105,24 @@ impl Worker {
             }
             self.shared.idle.store(false, Ordering::Relaxed);
 
-            let (trees, reg, ga) = (&self.trees, &self.registry, self.gen_angle);
-            let results: Vec<(Task, Option<BNode>)> = pool.install(|| {
+            // The batch is built in the background. This thread goes on to
+            // plan and select the next one meanwhile and takes this one in
+            // when that is done: the generation threads used to stand idle
+            // three quarters of the time, waiting for it. Planning so sees
+            // the tree one batch behind - as, within a batch, it always
+            // could: what a result no longer fits is found when it is
+            // applied, and what is still too coarse afterwards is asked for
+            // again.
+            self.flying.clear();
+            self.flying.extend(batch.iter().map(|t| t.key));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (trees, reg, ga) = (self.trees.clone(), self.registry.clone(), self.gen_angle);
+            let shared = self.shared.clone();
+            gen_pool.spawn(move || {
                 use rayon::prelude::*;
-                batch
+                let t0 = std::time::Instant::now();
+                let (trees, reg): (&[TreeDesc], &MaterialRegistry) = (&trees, &reg);
+                let results: Vec<(Task, Option<BNode>)> = batch
                     .into_par_iter()
                     .map(|t| {
                         let tree = &trees[t.key.tree as usize];
@@ -1108,158 +1159,167 @@ impl Worker {
                         };
                         (t, node)
                     })
-                    .collect()
+                    .collect();
+                shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let _ = tx.send(results);
             });
+            landing = Some(rx);
+        }
+    }
 
-            let t3 = std::time::Instant::now();
-            self.shared.stats.gen_us.fetch_add(us(t2, t3), Ordering::Relaxed);
-            let mut writes = Vec::new();
-            let shared = self.shared.clone();
-            let mut results = results.into_iter().peekable();
-            // the tree is locked for a few dozen patches at a time, so a
-            // reader (the renderer's clearance query) is never held off
-            // for more than a fraction of a millisecond
-            while results.peek().is_some() {
-                let mut nodes = shared.nodes.write().unwrap();
-                for (t, node) in results.by_ref().take(48) {
-                    // where does the new content reach the edge of its region?
-                    let touched = match (&node, t.kind) {
-                        (Some(n), Kind::Refine | Kind::Probe) => n.faces(),
-                        _ => [false; 6],
-                    };
-                    let traced = trace_key().is_some_and(|k| {
-                        k.tree == t.key.tree && {
-                            let (a, b) = if k.size <= t.key.size { (k, t.key) } else { (t.key, k) };
-                            (0..3).all(|i| a.origin[i] >= b.origin[i] && a.origin[i] + a.size <= b.origin[i] + b.size)
-                        }
-                    });
-                    let what = match &node {
-                        None => "nothing",
-                        Some(BNode::Inner { .. }) => "inner",
-                        Some(BNode::Leaf { .. }) => "leaf",
-                        Some(BNode::Homog { .. }) => "homog",
-                        Some(BNode::Shared { .. }) => "prefab link",
-                    };
-                    let applied = self.apply(&mut nodes, &t, node, &mut writes);
-                    if traced {
-                        log::info!(
-                            "trace: {:?} {:?} size {} levels {} -> {what}, applied {applied}",
-                            t.kind, t.key.origin, t.key.size, t.levels
-                        );
+    /// Take a generated batch into the tree, and queue what that changed
+    /// for the GPU.
+    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3]) {
+        let t3 = std::time::Instant::now();
+        let ga = self.gen_angle;
+        let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+        let mut writes = Vec::new();
+        let shared = self.shared.clone();
+        let mut results = results.into_iter().peekable();
+        // the tree is locked for a few dozen patches at a time, so a
+        // reader (the renderer's clearance query) is never held off
+        // for more than a fraction of a millisecond
+        while results.peek().is_some() {
+            let mut nodes = shared.nodes.write().unwrap();
+            for (t, node) in results.by_ref().take(48) {
+                // where does the new content reach the edge of its region?
+                let touched = match (&node, t.kind) {
+                    (Some(n), Kind::Refine | Kind::Probe) => n.faces(),
+                    _ => [false; 6],
+                };
+                let traced = trace_key().is_some_and(|k| {
+                    k.tree == t.key.tree && {
+                        let (a, b) = if k.size <= t.key.size { (k, t.key) } else { (t.key, k) };
+                        (0..3).all(|i| a.origin[i] >= b.origin[i] && a.origin[i] + a.size <= b.origin[i] + b.size)
                     }
-                    if !applied {
-                        continue;
-                    }
-                    self.merge_up(&mut nodes, t.key, &mut writes);
-                    let tree = &self.trees[t.key.tree as usize];
-                    // The new content was cut by the LOD rule, or where its
-                    // levels ran out. Only in the second case can any of it
-                    // want refining again (a camera that jumped is several
-                    // levels behind): when the finest cell it could reach
-                    // is still a pixel or more at the block's near side.
-                    let finest = t.key.size as f64 / 4f64.powi(t.levels.min(24) as i32 + 1);
-                    let short = finest
-                        >= aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size) * ga * 0.999;
-                    match t.kind {
-                        Kind::Refine => {
-                            if short {
-                                self.recheck.push(t.key);
-                            }
-                            shared.stats.refined.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Kind::Coarsen => {
-                            shared.stats.coarsened.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Kind::Probe => {
-                            if short {
-                                self.recheck.push(t.key);
-                            }
-                            shared.stats.probed.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    for (f, _) in touched.iter().enumerate().filter(|(_, &on)| on) {
-                        let mut o = t.key.origin;
-                        o[f / 2] += if f % 2 == 0 { -t.key.size } else { t.key.size };
-                        // the empty slot (possibly a larger one) on that side
-                        if let Some((_, _, so, ss, false)) =
-                            locate_slot(&nodes, &self.links, tree.root, tree.size(), o, t.key.size)
-                        {
-                            // deep enough to reach the level just built
-                            let extra = ((ss / t.key.size).trailing_zeros() / 2).min(2);
-                            let key = Key {
-                                tree: t.key.tree,
-                                origin: so,
-                                size: ss,
-                            };
-                            self.pending.entry(key).or_insert(Task {
-                                key,
-                                kind: Kind::Probe,
-                                prio: t.prio,
-                                levels: t.levels.saturating_add(extra),
-                                cell: 0.0,
-                            });
-                            self.fresh.push(key);
-                        }
-                    }
-                }
-            }
-            // emptied regions: the outermost of each chain, built by the
-            // full LOD rule, ahead of everything else
-            let mut rebuild = std::mem::take(&mut self.rebuild);
-            rebuild.sort_unstable_by_key(|k| std::cmp::Reverse(k.size));
-            let mut kept: Vec<Key> = Vec::new();
-            for key in rebuild {
-                let inside_one = kept.iter().any(|k| {
-                    k.tree == key.tree
-                        && (0..3).all(|a| {
-                            key.origin[a] >= k.origin[a]
-                                && key.origin[a] + key.size <= k.origin[a] + k.size
-                        })
                 });
-                if !inside_one {
-                    kept.push(key);
-                    self.fresh.push(key);
-                    self.pending.insert(
-                        key,
-                        Task {
-                            key,
-                            kind: Kind::Probe,
-                            prio: f32::MAX,
-                            levels: u32::MAX,
-                            cell: 0.0,
-                        },
+                let what = match &node {
+                    None => "nothing",
+                    Some(BNode::Inner { .. }) => "inner",
+                    Some(BNode::Leaf { .. }) => "leaf",
+                    Some(BNode::Homog { .. }) => "homog",
+                    Some(BNode::Shared { .. }) => "prefab link",
+                };
+                let applied = self.apply(&mut nodes, &t, node, &mut writes);
+                if traced {
+                    log::info!(
+                        "trace: {:?} {:?} size {} levels {} -> {what}, applied {applied}",
+                        t.kind, t.key.origin, t.key.size, t.levels
                     );
                 }
+                if !applied {
+                    continue;
+                }
+                self.merge_up(&mut nodes, t.key, &mut writes);
+                let tree = &self.trees[t.key.tree as usize];
+                // The new content was cut by the LOD rule, or where its
+                // levels ran out. Only in the second case can any of it
+                // want refining again (a camera that jumped is several
+                // levels behind): when the finest cell it could reach
+                // is still a pixel or more at the block's near side.
+                let finest = t.key.size as f64 / 4f64.powi(t.levels.min(24) as i32 + 1);
+                let short = finest
+                    >= aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size) * ga * 0.999;
+                match t.kind {
+                    Kind::Refine => {
+                        if short {
+                            self.recheck.push(t.key);
+                        }
+                        shared.stats.refined.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Kind::Coarsen => {
+                        shared.stats.coarsened.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Kind::Probe => {
+                        if short {
+                            self.recheck.push(t.key);
+                        }
+                        shared.stats.probed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                for (f, _) in touched.iter().enumerate().filter(|(_, &on)| on) {
+                    let mut o = t.key.origin;
+                    o[f / 2] += if f % 2 == 0 { -t.key.size } else { t.key.size };
+                    // the empty slot (possibly a larger one) on that side
+                    if let Some((_, _, so, ss, false)) =
+                        locate_slot(&nodes, &self.links, tree.root, tree.size(), o, t.key.size)
+                    {
+                        // deep enough to reach the level just built
+                        let extra = ((ss / t.key.size).trailing_zeros() / 2).min(2);
+                        let key = Key {
+                            tree: t.key.tree,
+                            origin: so,
+                            size: ss,
+                        };
+                        self.pending.entry(key).or_insert(Task {
+                            key,
+                            kind: Kind::Probe,
+                            prio: t.prio,
+                            levels: t.levels.saturating_add(extra),
+                            cell: 0.0,
+                        });
+                        self.fresh.push(key);
+                    }
+                }
             }
-            self.shared
-                .stats
-                .apply_us
-                .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
-            // pack this pass's writes for the render thread, here, where
-            // the time is free
-            let t4 = std::time::Instant::now();
-            let mut packer = Packer::default();
-            for w in &writes {
-                packer.push(w);
-            }
-            packer.close();
-            let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
-            self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.shared.queue.lock().unwrap().extend(packer.done);
-            self.shared
-                .stats
-                .pack_us
-                .fetch_add(us(t4, std::time::Instant::now()), Ordering::Relaxed);
-            self.shared
-                .stats
-                .nodes_top
-                .store(self.node_alloc.top as usize, Ordering::Relaxed);
-            self.shared
-                .stats
-                .mats_top
-                .store(self.mat_alloc.top as usize, Ordering::Relaxed);
-            self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
         }
+        // emptied regions: the outermost of each chain, built by the
+        // full LOD rule, ahead of everything else
+        let mut rebuild = std::mem::take(&mut self.rebuild);
+        rebuild.sort_unstable_by_key(|k| std::cmp::Reverse(k.size));
+        let mut kept: Vec<Key> = Vec::new();
+        for key in rebuild {
+            let inside_one = kept.iter().any(|k| {
+                k.tree == key.tree
+                    && (0..3).all(|a| {
+                        key.origin[a] >= k.origin[a]
+                            && key.origin[a] + key.size <= k.origin[a] + k.size
+                    })
+            });
+            if !inside_one {
+                kept.push(key);
+                self.fresh.push(key);
+                self.pending.insert(
+                    key,
+                    Task {
+                        key,
+                        kind: Kind::Probe,
+                        prio: f32::MAX,
+                        levels: u32::MAX,
+                        cell: 0.0,
+                    },
+                );
+            }
+        }
+        self.shared
+            .stats
+            .apply_us
+            .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
+        // pack this pass's writes for the render thread, here, where
+        // the time is free
+        let t4 = std::time::Instant::now();
+        let mut packer = Packer::default();
+        for w in &writes {
+            packer.push(w);
+        }
+        packer.close();
+        let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
+        self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.shared.queue.lock().unwrap().extend(packer.done);
+        self.shared
+            .stats
+            .pack_us
+            .fetch_add(us(t4, std::time::Instant::now()), Ordering::Relaxed);
+        self.shared
+            .stats
+            .nodes_top
+            .store(self.node_alloc.top as usize, Ordering::Relaxed);
+        self.shared
+            .stats
+            .mats_top
+            .store(self.mat_alloc.top as usize, Ordering::Relaxed);
+        self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
+        self.flying.clear();
     }
 
     /// Find blocks whose LOD decision changed since the last plan.
@@ -1431,8 +1491,11 @@ impl Worker {
         // A big backlog is worked off in bigger batches: each pass costs a
         // scan of everything pending, and with the camera far ahead of the
         // tree the order within a batch matters less than getting through.
+        // (Up to ten times the usual, now that a batch is built while the
+        // next is planned: at 157 m/s that leaves 11% of the screen behind
+        // against 14% for five times; sixteen is worse again.)
         let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
-            .clamp(BATCH, BATCH * 5);
+            .clamp(BATCH, BATCH * 10);
         // What is waiting to be refined, with its priority as it is *now*:
         // how many pixels its cells span from where the camera is, less if
         // it is out of view. What the camera has left behind and no longer
@@ -1571,6 +1634,11 @@ impl Worker {
                 left.push(t.key);
                 continue;
             }
+            // (what is being built is left until it has arrived)
+            if self.flying.contains(&t.key) {
+                left.push(t.key);
+                continue;
+            }
             // (listed twice, it is taken once)
             if self.pending.remove(&t.key).is_none() {
                 continue;
@@ -1584,6 +1652,9 @@ impl Worker {
         coarsen.truncate(batch_size - batch.len());
         let ok = check(&mut coarsen);
         for (t, ok) in coarsen.into_iter().zip(ok) {
+            if self.flying.contains(&t.key) {
+                continue;
+            }
             self.pending_coarsen.remove(&t.key);
             if ok {
                 batch.push(t);
