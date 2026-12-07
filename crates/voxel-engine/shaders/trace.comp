@@ -79,7 +79,12 @@ layout(local_size_x = 64) in;
 #include "svo.glsl"
 #include "lightcache.glsl"
 
+// What each ray saw first: a pattern ray's depth goes where its G-buffer
+// entry is, beside its neighbours' (the resolve copies it to the pixel);
+// a ray traced out of turn writes at its pixel, being found by it.
 layout(binding = 5, r32f) uniform writeonly image2D tOut;
+layout(binding = 27, r32f) uniform writeonly image2D tRay;
+
 layout(binding = 8, rgba32ui) uniform writeonly uimage2D gbuf;
 
 struct RayEntry {
@@ -112,6 +117,11 @@ const uint KIND_DEBUG = 3u;
 uint packAlbedo(vec3 a, uint kind) {
     uvec3 q = uvec3(sqrt(clamp(a, 0.0, 1.0)) * 1023.0 + 0.5);
     return q.x | (q.y << 10) | (q.z << 20) | (kind << 30);
+}
+
+void storeDepth(ivec2 ip, ivec2 gAt, float t) {
+    if (pp.rayBase == 0u) imageStore(tRay, gAt, vec4(t));
+    else imageStore(tOut, ip, vec4(t));
 }
 
 void main() {
@@ -305,12 +315,12 @@ void main() {
         vec3 heat = mix(vec3(0.0, 0.03, 0.2), vec3(1.0, 0.25, 0.0), clamp(v, 0.0, 1.0));
         if (v > 1.0) heat = vec3(1.0, 1.0, 0.6);
         imageStore(gbuf, gAt, uvec4(packAlbedo(heat, KIND_DEBUG), 0u, LC_NONE, min(iters, GBUF_ITERS_MASK)));
-        imageStore(tOut, ip, vec4(tSeen));
+        storeDepth(ip, gAt, tSeen);
         return;
     }
     if (!hit.valid) {
         imageStore(gbuf, gAt, uvec4(packAlbedo(vec3(0.0), KIND_SKY), 0u, LC_NONE, itersWord));
-        imageStore(tOut, ip, vec4(tSeen));
+        storeDepth(ip, gAt, tSeen);
         return;
     }
 
@@ -454,5 +464,5 @@ void main() {
     imageStore(gbuf, gAt, uvec4(
         packAlbedo(albedo, hit.foliage ? KIND_FOLIAGE : KIND_SURFACE),
         packNormal(n), lightWord, itersWord | settled));
-    imageStore(tOut, ip, vec4(tSeen));
+    storeDepth(ip, gAt, tSeen);
 }

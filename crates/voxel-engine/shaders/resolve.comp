@@ -24,7 +24,11 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "reproject.glsl"
 
 layout(binding = 0, rgba16f) uniform writeonly image2D outImage;
+// Depths. This frame's, of the pattern's rays, are laid out as the
+// G-buffer is (tRay); of the rays traced out of turn, at their pixels in
+// tOut - where this pass puts every other pixel's, traced or estimated.
 layout(binding = 5, r32f) uniform image2D tOut;
+layout(binding = 27, r32f) uniform readonly image2D tRay;
 layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 // this frame's colours: of the pattern's rays, laid out as the G-buffer
@@ -236,7 +240,7 @@ void main() {
 
     if (traced) {
         vec3 cur = pattern ? imageLoad(rayColor, gbufCell(pix)).rgb : imageLoad(shaded, ip).rgb;
-        tEst = imageLoad(tOut, ip).r;
+        tEst = pattern ? imageLoad(tRay, gbufCell(pix)).r : imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
             if (tImage > 0.0) h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
@@ -311,10 +315,10 @@ void main() {
         ivec2 d2 = within(ip + o2, hi, period);
         ivec2 d3 = within(ip + o3, hi, period);
         ivec2 d4 = within(ip + o4, hi, period);
-        float t1 = imageLoad(tOut, d1).r;
-        float t2 = imageLoad(tOut, d2).r;
-        float t3 = imageLoad(tOut, d3).r;
-        float t4 = imageLoad(tOut, d4).r;
+        float t1 = imageLoad(tRay, gbufCell(uvec2(d1))).r;
+        float t2 = imageLoad(tRay, gbufCell(uvec2(d2))).r;
+        float t3 = imageLoad(tRay, gbufCell(uvec2(d3))).r;
+        float t4 = imageLoad(tRay, gbufCell(uvec2(d4))).r;
         float tNear4 = min(min(t1, t2), min(t3, t4));
         float tFar4 = max(max(t1, t2), max(t3, t4));
         float tFirst = tNear4;
@@ -370,7 +374,7 @@ void main() {
     }
 
     imageStore(outImage, ip, vec4(col, count));
-    if (!traced) imageStore(tOut, ip, vec4(tEst));
+    if (pattern || !traced) imageStore(tOut, ip, vec4(tEst));
 
     // Sticky near depth, the history the temporal start reads. A ray
     // samples one point of its pixel, so a thin feature is seen by some

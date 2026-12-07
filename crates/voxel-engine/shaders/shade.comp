@@ -9,7 +9,10 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "frame.glsl"
 #include "atmo.glsl"
 
+// the ray's depth: beside its G-buffer entry for a pattern ray, at its
+// pixel for one traced out of turn (trace.comp)
 layout(binding = 5, r32f) uniform readonly image2D tImg;
+layout(binding = 27, r32f) uniform readonly image2D tRay;
 layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
@@ -279,7 +282,7 @@ void main() {
         col = skyRadiance(dir);
         if (clear) {
             // sky seen through water (from under it, or past a corner)
-            float tS = imageLoad(tImg, ip).r;
+            float tS = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
             col = throughClear(col, g.a, dir, tS < 1e29 ? tS : 0.0,
                                pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb, code);
         }
@@ -337,7 +340,7 @@ void main() {
             emit(pow(col, vec3(1.0 / 2.2)), 0.0);
             return;
         }
-        float t = imageLoad(tImg, ip).r;
+        float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
         if (clear) {
             // the bed, seen through the water over it; the light on the
             // water is what reaches the bed's own texel

@@ -12,6 +12,7 @@
 //! 15 min-depth pyramid of the previous frame   16 scheduled ray list
 //! 17 sticky near depth out   18 sticky near depth history
 //! 24 when each pixel was last traced, and what it mirrors (r16f)
+//! 27 depth of each pattern ray (r32f)
 
 use crate::atmosphere::{sky_terms, Environment};
 use crate::gpu::{Buffer, Gpu, Image};
@@ -110,6 +111,8 @@ pub struct TraceRenderer {
     t_near: [Image; 2],
     /// Colours of the pattern's rays, laid out as the G-buffer is.
     ray_color: Image,
+    /// Depths of the pattern's rays, laid out the same way.
+    ray_t: Image,
     /// Colours of the rays traced out of turn, at their pixels.
     shaded: Image,
     /// Per pixel: the frame it was last traced in, and its mirror code.
@@ -193,6 +196,8 @@ impl TraceRenderer {
             ];
             let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
             let ray_color = gpu.create_storage_image("ray-colour", width, height, hdr, t_usage)?;
+            let ray_t =
+                gpu.create_storage_image("ray-depth", width, height, vk::Format::R32_SFLOAT, t_usage)?;
             let stamp =
                 gpu.create_storage_image("stamp", width, height, vk::Format::R16_SFLOAT, t_usage)?;
             // held near depths carried into this frame (depth bits | age)
@@ -279,7 +284,7 @@ impl TraceRenderer {
                 MemoryLocation::CpuToGpu,
             )?;
 
-            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
@@ -353,6 +358,7 @@ impl TraceRenderer {
                     (7, img(t_img[1 - s].view)),
                     (8, img(gbuf.view)),
                     (11, img(ray_color.view)),
+                    (27, img(ray_t.view)),
                     (14, img(shaded.view)),
                     (24, img(stamp.view)),
                     (17, img(t_near[s].view)),
@@ -484,6 +490,7 @@ impl TraceRenderer {
                 t_img,
                 t_near,
                 ray_color,
+                ray_t,
                 shaded,
                 stamp,
                 gbuf,
@@ -829,6 +836,7 @@ impl TraceRenderer {
                     &self.t_near[1],
                     &self.shaded,
                     &self.ray_color,
+                    &self.ray_t,
                     &self.stamp,
                     &self.gbuf,
                     &self.t_hold,
@@ -1112,6 +1120,7 @@ impl TraceRenderer {
             n1,
             self.shaded,
             self.ray_color,
+            self.ray_t,
             self.stamp,
             self.gbuf,
             self.t_hold,
