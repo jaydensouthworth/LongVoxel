@@ -63,6 +63,10 @@ struct Args {
     settle: bool,
     exact_stream: bool,
     bench_speed: f32,
+    /// Height the benchmark flight holds over the ground ahead, metres.
+    bench_agl: f32,
+    /// Start from the long view: high over the spawn point, looking out.
+    vista: bool,
     stream_test: Option<Vec3>,
 }
 
@@ -104,6 +108,8 @@ fn parse_args() -> Args {
         settle: false,
         exact_stream: false,
         bench_speed: 40.0,
+        bench_agl: 34.0,
+        vista: false,
         stream_test: None,
     };
     let vec3 = |s: String| {
@@ -151,6 +157,14 @@ fn parse_args() -> Args {
             "--settle" => a.settle = true,
             "--exact-stream" => a.exact_stream = true,
             "--bench-speed" => a.bench_speed = val().parse().unwrap(),
+            "--bench-agl" => a.bench_agl = val().parse().unwrap(),
+            "--vista" => {
+                // (a --yaw, --pitch or --bench-agl after it still applies)
+                a.vista = true;
+                a.yaw_deg = 225.0;
+                a.pitch_deg = -6.0;
+                a.bench_agl = VISTA_AGL_M;
+            }
             "--stream-test" => a.stream_test = Some(vec3(val())),
             other => panic!("unknown flag {other}"),
         }
@@ -204,6 +218,13 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         setup: m(|t| t.setup),
     }
 }
+
+/// How high over the ground `--vista` (and the viewer's V key) puts the
+/// camera. From a valley floor the mountains around it are all there is
+/// to see - 15 miles from the spawn point; from here the ranges go on to
+/// the horizon, and the farthest ground on screen is well over a
+/// thousand miles away.
+const VISTA_AGL_M: f32 = 4600.0;
 
 /// Compare two PNGs of the same size; logs how far apart they are.
 /// Returns true when every channel of every pixel is within `tolerance`.
@@ -463,6 +484,9 @@ fn main() -> Result<()> {
         if let Some(agl) = args.agl {
             p.y = near_src.height_m(p.x as f64, p.z as f64, 0.1).0 as f32 + agl;
         }
+        if args.vista {
+            p.y = near_src.height_m(p.x as f64, p.z as f64, 0.1).0 as f32 + VISTA_AGL_M;
+        }
         p
     };
 
@@ -660,6 +684,7 @@ fn main() -> Result<()> {
                     Arc::new(move |x, z| src.height_m(x, z, 1.0).0)
                 },
                 bench_speed: args.bench_speed,
+                bench_agl: args.bench_agl,
                 materials: registry,
                 env,
                 light_budget: args.light_budget,
@@ -805,7 +830,8 @@ fn main() -> Result<()> {
                         let a = q + heading * ahead;
                         g = g.max(near_src.height_m(a.x as f64, a.z as f64, 1.0).0);
                     }
-                    camera.pos.y += (g as f32 + 34.0 - camera.pos.y) * (step * 1.5).min(1.0);
+                    camera.pos.y +=
+                        (g as f32 + args.bench_agl - camera.pos.y) * (step * 1.5).min(1.0);
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);

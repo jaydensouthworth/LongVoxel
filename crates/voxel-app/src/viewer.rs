@@ -38,6 +38,8 @@ pub struct ViewerConfig {
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
     /// Benchmark flight speed, m/s.
     pub bench_speed: f32,
+    /// Height the benchmark flight holds over the ground ahead, metres.
+    pub bench_agl: f32,
     pub materials: voxel_engine::material::MaterialRegistry,
     pub env: Environment,
     pub light_budget: u32,
@@ -118,6 +120,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         time0: Instant::now(),
         needs_recreate: false,
         pending_present: None,
+        before_vista: None,
         gpu_times: Vec::with_capacity(4096),
         phases: Vec::with_capacity(4096),
         recent: std::collections::VecDeque::new(),
@@ -165,6 +168,8 @@ struct App {
     /// swapchain image, and whether acquiring it called the swapchain
     /// suboptimal (see `draw`).
     pending_present: Option<(u32, bool)>,
+    /// Where the camera was before V took it up to the long view.
+    before_vista: Option<(Vec3, f32)>,
     gpu_times: Vec<PassTimes>,
     exit_requested: bool,
 }
@@ -372,7 +377,7 @@ impl App {
                 let q = p + heading * ahead;
                 g = g.max((self.cfg.ground)(q.x as f64, q.z as f64));
             }
-            let want = g as f32 + 34.0;
+            let want = g as f32 + self.cfg.bench_agl;
             self.cam.pos.y += (want - self.cam.pos.y) * (step * 1.5).min(1.0);
             self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
             if t > self.cfg.bench_secs {
@@ -810,6 +815,23 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyQ => el.exit(),
+                                KeyCode::KeyV => {
+                                    // the long view and back: from a
+                                    // valley the far world is hidden
+                                    // behind the nearest ridge
+                                    if let Some((pos, pitch)) = self.before_vista.take() {
+                                        self.cam.pos = pos;
+                                        self.cam.pitch = pitch;
+                                        log::info!("back from the vista");
+                                    } else {
+                                        self.before_vista = Some((self.cam.pos, self.cam.pitch));
+                                        let p = self.cam.pos;
+                                        let g = (self.cfg.ground)(p.x as f64, p.z as f64) as f32;
+                                        self.cam.pos.y = g + 4600.0;
+                                        self.cam.pitch = (-6f32).to_radians();
+                                        log::info!("vista: 4600 m over the ground (V to return)");
+                                    }
+                                }
                                 KeyCode::KeyE => {
                                     // an eighth of the image traced per
                                     // frame instead of a quarter: faster,
