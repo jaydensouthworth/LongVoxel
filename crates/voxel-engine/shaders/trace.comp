@@ -4,31 +4,54 @@
 // resolves each hit to its lighting-cache texel and queues lighting
 // samples for texels that still need them.
 //
-// What bounds this pass is fetching nodes, not arithmetic: a subgroup
-// runs as long as its slowest ray and its lanes are busy only 33-42% of
-// the time (--debug 2), yet keeping them busy buys nothing. Measured on
-// the benchmark flight, against 2.95 ms for this loop as it stands:
+// What the walk costs. On the benchmark flight (921,600 rays, 23.7 turns
+// of the loop each) the pass took 1.55 ms, and the time of its first N
+// turns alone, for several N, fits
+//     0.08 ms + 0.018 ms x W + 0.021 ms x R
+// where R is the turns a ray takes (23.7) and W the turns its subgroup of
+// 32 takes - those of the longest walk in it (53.1: lanes are busy 45% of
+// the time). Five eighths of the pass is the instructions of turns a
+// subgroup runs whether one lane needs them or all (fifty instructions
+// added to a turn add 13%); a third is what each lane does for itself,
+// its fetches; the rest is per ray, with 0.13 ms more for the work on the
+// hit below (0.10 of that the lighting cache).
+//
+// Rounds. W is long walks keeping finished neighbours waiting: past
+// turn 32 a subgroup's lanes are 20% busy. So the pattern's rays are
+// walked to a set turn (ROUND_TURNS in renderer.rs), and the walks not
+// done by then are set aside - where each stands, exactly (Walk in
+// svo.glsl) - for a second dispatch, in which they sit side by side. The
+// image is the same bit for bit, and the pass 4-6% faster: 1.52 -> 1.46
+// ms flying, 1.43 -> 1.35 walking through forest, 1.27 -> 1.22 at rest.
+// Not more, for three reasons. Taking a walk up again costs as much as
+// ten of its turns (the ray's setup again, the way down to its node
+// again, 32 bytes out and in). The walks set aside are the ones with long
+// tails, which keep each other waiting too. And every dispatch ends with
+// the machine running empty, 0.05-0.1 ms: regrouping at turns 32, 64 and
+// 128 takes 1.59 ms, at 16, 32, 48 and 80, 1.80.
+// (The rays traced out of turn are a few hundred long walks: a dispatch
+// of their own takes 0.1 ms however little else there is to do, so they
+// are issued first and run alongside the pattern's.)
+//
+// What did not help. Against 2.95 ms for the loop as it once stood:
 // lanes that take their next ray from one global queue as soon as theirs
 // ends, 2.43 ms for the loop but 1.2 ms more for the per-hit work below
 // once it is a pass of its own (3.0 ms with that work inline); a queue
-// per tile, up to twice as slow; a stack that holds the nodes rather
-// than their indices, 4.6 ms; no stack array at all, 3.2 ms. And with
-// the walk as it is now (1.96 ms): the descent from the root to the cell
-// a ray starts in - 4.5 of its 25 iterations - done by a loop of its own
-// that only tests a bit and fetches the child, 1.97 ms, the same image.
-// Fewer node fetches per ray, or fewer rays, is what would help - or
-// the same fetches by neighbours: see schedule.comp for the order rays
-// are traced in. Fewer *deep* fetches, that is: beginning each tile's
-// rays in the deepest node that holds all their start points takes 1.9
-// iterations off every ray (the top of the way down, which all the
-// neighbours fetch too) and 1% off the pass - less than finding the
-// node costs the scheduler.
+// per tile, up to twice as slow; a stack that holds the nodes rather than
+// their indices, 4.6 ms; no stack array at all, 3.2 ms. And with the walk
+// as it is now: rays sorted by the turns their pixels took last time
+// (no faster: what that gains in W it loses by scattering neighbours, see
+// schedule.comp); the descent from the root to the cell a ray starts in -
+// 4.5 of its 25 turns - done by a loop of its own that only tests a bit
+// and fetches the child (the same time); each tile's rays begun in the
+// deepest node that holds all their start points (1.9 turns off every
+// ray and 1% off the pass, less than finding the node costs the
+// scheduler: the top of the way down is the cheapest part of it).
 
 #extension GL_GOOGLE_include_directive : enable
-#ifdef TRACE_STATS
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
-#endif
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 layout(local_size_x = 64) in;
 
@@ -48,8 +71,36 @@ struct RayEntry {
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
 layout(push_constant) uniform PassParams {
     uint rayBase; // first entry of the list this dispatch traces
-    uint unused;
+    // [11:0] the turn of its walk each ray is taken to in this dispatch
+    // (2048: to the end); [16:13] which round of the pattern's rays this
+    // is: after the first, the rays are the walks the round before left
+    // unfinished
+    uint round;
 } pp;
+
+// Walks not done in the turns their round allowed, for the next round to
+// take up: a list in each half of the buffer, written and read in turn.
+// A subgroup's unfinished walks go into the list side by side and in
+// order, so those of neighbouring rays stay neighbours.
+struct ContEntry {
+    uint pix;
+    float tStart; // as the ray was scheduled
+    float tGap0;  // as the walk has it now
+    float tGap1;
+    float t;
+    uint a;       // ip.x | e / 2 << 20 | oct << 24
+    uint b;       // ip.y | turns done << 20
+    uint c;       // ip.z
+};
+layout(std430, binding = 25) buffer ContList { ContEntry cont[]; };
+// for each round: how many walks it left, and the dispatch that takes
+// them up (groups of 64, 1, 1)
+struct ContCtl {
+    uint count;
+    uint groups;
+    uint one[2];
+};
+layout(std430, binding = 26) buffer ContCtlBuf { ContCtl contCtl[]; };
 
 #ifdef TRACE_STATS
 // What the rays did, summed (see TraceStats in renderer.rs).
@@ -72,8 +123,35 @@ uint packAlbedo(vec3 a, uint kind) {
 }
 
 void main() {
-    RayEntry entry = rays[pp.rayBase + gl_GlobalInvocationID.x];
-    if (entry.pix == 0xFFFFFFFFu) return;
+    uint gi = gl_GlobalInvocationID.x;
+    uint iterEnd = pp.round & 0xFFFu;
+    uint round = (pp.round >> 13) & 15u;
+    bool resume = round != 0u;
+    RayEntry entry;
+    Walk walk;
+    walk.t = 0.0;
+    walk.ip = ivec3(0);
+    walk.e = 0;
+    walk.oct = false;
+    walk.tGap0 = 1e30;
+    walk.iter = 0u;
+    if (resume) {
+        if (gi >= contCtl[round - 1u].count) return;
+        ContEntry c = cont[((round - 1u) & 1u) * contCap() + gi];
+        entry.pix = c.pix;
+        entry.tStart = c.tStart;
+        entry.tGap0 = c.tGap0;
+        entry.tGap1 = c.tGap1;
+        walk.t = c.t;
+        walk.ip = ivec3(c.a & 0xFFFFFu, c.b & 0xFFFFFu, c.c);
+        walk.e = int((c.a >> 20) & 15u) * 2;
+        walk.oct = ((c.a >> 24) & 1u) != 0u;
+        walk.tGap0 = c.tGap0;
+        walk.iter = c.b >> 20;
+    } else {
+        entry = rays[pp.rayBase + gi];
+        if (entry.pix == 0xFFFFFFFFu) return;
+    }
     uvec2 pix = uvec2(entry.pix & 0xFFFu, entry.pix >> 16);
     uvec2 res = uvec2(pc.params.zw);
     // share of the image traced per frame
@@ -97,7 +175,30 @@ void main() {
     bool farOnly = pc.misc.w == 3.0;
 
     Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop),
-                       entry.tGap0, entry.tGap1);
+                       entry.tGap0, entry.tGap1, iterEnd, resume, walk);
+    if (hit.paused) {
+        // not done in this round's turns: the next takes it up
+        uvec4 mine = subgroupBallot(true);
+        uint n = subgroupBallotBitCount(mine);
+        uint base = 0u;
+        if (subgroupElect()) {
+            base = atomicAdd(contCtl[round].count, n);
+            atomicMax(contCtl[round].groups, (base + n + 63u) / 64u);
+        }
+        base = subgroupMax(base);
+        uint slot = base + subgroupBallotExclusiveBitCount(mine);
+        ContEntry c;
+        c.pix = entry.pix;
+        c.tStart = entry.tStart;
+        c.tGap0 = walk.tGap0;
+        c.tGap1 = entry.tGap1;
+        c.t = walk.t;
+        c.a = uint(walk.ip.x) | (uint(walk.e >> 1) << 20) | (walk.oct ? 1u << 24 : 0u);
+        c.b = uint(walk.ip.y) | (walk.iter << 20);
+        c.c = uint(walk.ip.z);
+        cont[(round & 1u) * contCap() + slot] = c;
+        return;
+    }
     uint iters = hit.iters;
 #ifdef TRACE_STATS
     uint stDesc = hit.descents, stLead = hit.lead, stPops = hit.pops;
@@ -249,7 +350,7 @@ void main() {
     }
     ivec2 ip = ivec2(pix);
     // where this ray's G-buffer entry goes (see gbufCell)
-    ivec2 gAt = pp.rayBase == 0u ? gbufCell(pix) : gbufHole(gl_GlobalInvocationID.x);
+    ivec2 gAt = pp.rayBase == 0u ? gbufCell(pix) : gbufHole(gi);
     uint clearWord = packClear(clearT, clearLen, clearMat, clearTop);
     uint itersWord = min(iters, GBUF_ITERS_MASK) | clearWord;
     // What history follows, and what later rays must start in front of,

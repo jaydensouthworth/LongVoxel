@@ -147,6 +147,13 @@ uint holeBase() {
     return ((res.x + 31u) / 32u) * ((res.y + 31u) / 32u) * 1024u;
 }
 
+// Room in each half of the list of walks to be taken up again
+// (trace.comp): every ray of a pattern that traces a quarter of the image.
+uint contCap() {
+    uvec2 res = uvec2(pc.params.zw);
+    return (((res.x + 1u) / 2u + 31u) / 32u) * (((res.y + 1u) / 2u + 31u) / 32u) * 1024u;
+}
+
 // Is this pixel traced this frame by the pattern?
 bool isTraced(uvec2 pix) {
     int mode = traceMode();
