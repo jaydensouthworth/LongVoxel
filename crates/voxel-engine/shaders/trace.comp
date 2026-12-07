@@ -15,6 +15,9 @@
 // all (fifty instructions added to a turn add 13%); a third is what each
 // lane does for itself, its fetches; the rest is per ray, with 0.13 ms
 // more for the work on the hit below (0.10 of that the lighting cache).
+// (Values a ray merely keeps for after its walk cost nothing: 32 more of
+// them change no timing. Nor does the size of the program: three more
+// copies of the walk that never run, the same.)
 // And a walk is a chain: alone on the machine it still takes 2-3
 // microseconds a turn, so a dispatch of a few long walks takes as long
 // as the longest (the rays traced out of turn, on their own: 0.1 ms).
@@ -36,6 +39,18 @@
 //   second dispatch (0 runs of 13, against 24 of 54), and never
 //   headless. What on the desktop it collides with was not found; 2% of
 //   a frame is not worth an 8 ms frame.
+// - Regrouping inside a work group instead: unfinished walks handed to
+//   the group's first lanes through shared memory, with barrier()
+//   between the phases, so nothing leaves the dispatch. The same image,
+//   and far slower: groups of 256 rays are 12% slower than groups of 64
+//   or 128 before anything is regrouped (and groups of 32, 19%), and a
+//   loop of phases around a ray's work more than doubles the pass even
+//   when the later phases find nothing to do (3.6 ms).
+// - A ray going down as far as it can and stepping in the same pass of
+//   the loop, instead of one or the other per turn (the group executes
+//   both branches every turn as it is): the same image, 2.25 ms against
+//   1.52. Loops nested inside the walk cost this compiler more than the
+//   turns they save.
 // - Lanes that take their next ray from one global queue as soon as
 //   theirs ends: 2.43 ms against 2.95 for the loop as it then stood, but
 //   1.2 ms more for the per-hit work once it is a pass of its own (3.0 ms
