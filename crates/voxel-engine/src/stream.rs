@@ -316,12 +316,22 @@ enum Kind {
     /// continuous, and whatever hides in an "empty" slot is reached through
     /// a face of something that is there.
     Probe,
+    /// Refine children of the interior node `key`, those in `kids`, each
+    /// as a `Refine` of its own would. Blocks come up for refining a
+    /// parent's worth at a time - a camera at speed crosses a block's
+    /// threshold and its siblings' within one plan - and every task costs
+    /// the coordinator an entry to keep, rank and check against the tree:
+    /// one for the lot instead of one each. They are built and applied one
+    /// by one as before.
+    RefineKids,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Task {
     key: Key,
     kind: Kind,
+    /// `RefineKids`: which children (bit = x + 4y + 16z).
+    kids: u64,
     /// How wrong the block is: sampled cell size over the pixel footprint.
     prio: f32,
     /// Levels to build below the node (refine).
@@ -835,6 +845,13 @@ impl PlanCtx<'_> {
                 return;
             }
         }
+        // children to refine alike go out as one task (`Kind::RefineKids`)
+        let own = Key {
+            tree: tree as u8,
+            origin,
+            size,
+        };
+        let mut group: Option<Task> = None;
         let mut left = mask;
         while left != 0 {
             // Only what is there: empty stays empty. A block that refining
@@ -887,6 +904,7 @@ impl PlanCtx<'_> {
                             prio: 0.0,
                             levels: 0,
                             cell: 0.0,
+                            kids: 0,
                         });
                     }
                 } else if deep {
@@ -906,6 +924,7 @@ impl PlanCtx<'_> {
                         prio: 0.0,
                         levels: 0,
                         cell: 0.0,
+                        kids: 0,
                     });
                 }
             } else if let Some(sc) = sampled_cell(c, cell) {
@@ -920,6 +939,24 @@ impl PlanCtx<'_> {
                     let have = (sc.trailing_zeros() / 2) as i64;
                     let node_lvl = (cell.trailing_zeros() / 2) as i64;
                     let levels = (node_lvl - have).clamp(1, 6) as u32;
+                    let prio = (sc as f64 / (d * ga).max(1e-9)) as f32;
+                    let alike = match &group {
+                        Some(g) => g.levels == levels && g.cell == sc as f32,
+                        None => true,
+                    };
+                    if alike {
+                        let g = group.get_or_insert(Task {
+                            key: own,
+                            kind: Kind::RefineKids,
+                            kids: 0,
+                            prio: 0.0,
+                            levels,
+                            cell: sc as f32,
+                        });
+                        g.kids |= 1u64 << bit;
+                        g.prio = g.prio.max(prio);
+                        continue;
+                    }
                     let waiting = self.pending.get(&key).is_some_and(|w| {
                         w.kind == Kind::Refine && w.levels == levels && w.cell == sc as f32
                     });
@@ -927,12 +964,24 @@ impl PlanCtx<'_> {
                         out.push(Task {
                             key,
                             kind: Kind::Refine,
-                            prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
+                            kids: 0,
+                            prio,
                             levels,
                             cell: sc as f32,
                         });
                     }
                 }
+            }
+        }
+        if let Some(mut g) = group {
+            // (what is already waiting is not reported again)
+            if let Some(w) = self.pending.get(&own) {
+                if w.kind == Kind::RefineKids && w.levels == g.levels && w.cell == g.cell {
+                    g.kids &= !w.kids;
+                }
+            }
+            if g.kids != 0 {
+                out.push(g);
             }
         }
     }
@@ -1122,11 +1171,55 @@ impl Worker {
                 use rayon::prelude::*;
                 let t0 = std::time::Instant::now();
                 let (trees, reg): (&[TreeDesc], &MaterialRegistry) = (&trees, &reg);
+                // (Every task a job of its own: the list runs from the
+                // heaviest - a parent's worth of blocks to build - to
+                // coarsenings that take microseconds, and split by
+                // position alone it leaves one thread with all the work.)
                 let results: Vec<(Task, Option<BNode>)> = batch
                     .into_par_iter()
-                    .map(|t| {
+                    .with_max_len(1)
+                    .flat_map_iter(|t| {
                         let tree = &trees[t.key.tree as usize];
+                        if t.kind == Kind::RefineKids {
+                            // each child named, as a refinement of its own
+                            let cs = t.key.size / 4;
+                            return (0..64i64)
+                                .filter(|b| t.kids >> b & 1 == 1)
+                                .map(|b| {
+                                    let o = [
+                                        t.key.origin[0] + (b & 3) * cs,
+                                        t.key.origin[1] + ((b >> 2) & 3) * cs,
+                                        t.key.origin[2] + (b >> 4) * cs,
+                                    ];
+                                    let kid = Task {
+                                        key: Key {
+                                            tree: t.key.tree,
+                                            origin: o,
+                                            size: cs,
+                                        },
+                                        kind: Kind::Refine,
+                                        kids: 0,
+                                        ..t
+                                    };
+                                    let node = subdivide(
+                                        tree.source.as_ref(),
+                                        &BuildParams {
+                                            depth: tree.depth,
+                                            anchor_vox: tree.anchor(cam),
+                                            gen_angle: ga,
+                                            prefabs: tree.prefabs.clone(),
+                                        },
+                                        reg,
+                                        o,
+                                        cs,
+                                        t.levels,
+                                    );
+                                    (kid, node)
+                                })
+                                .collect::<Vec<_>>();
+                        }
                         let node = match t.kind {
+                            Kind::RefineKids => unreachable!(),
                             Kind::Refine => subdivide(
                                 tree.source.as_ref(),
                                 &BuildParams {
@@ -1157,7 +1250,7 @@ impl Worker {
                                 t.levels,
                             ),
                         };
-                        (t, node)
+                        vec![(t, node)]
                     })
                     .collect();
                 shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1236,6 +1329,7 @@ impl Worker {
                         }
                         shared.stats.probed.fetch_add(1, Ordering::Relaxed);
                     }
+                    Kind::RefineKids => unreachable!("built child by child"),
                 }
                 for (f, _) in touched.iter().enumerate().filter(|(_, &on)| on) {
                     let mut o = t.key.origin;
@@ -1257,6 +1351,7 @@ impl Worker {
                             prio: t.prio,
                             levels: t.levels.saturating_add(extra),
                             cell: 0.0,
+                            kids: 0,
                         });
                         self.fresh.push(key);
                     }
@@ -1287,6 +1382,7 @@ impl Worker {
                         prio: f32::MAX,
                         levels: u32::MAX,
                         cell: 0.0,
+                        kids: 0,
                     },
                 );
             }
@@ -1418,7 +1514,21 @@ impl Worker {
                 self.pending_coarsen.insert(t.key, t);
             } else {
                 self.pending_coarsen.remove(&t.key);
-                self.pending.insert(t.key, t);
+                match self.pending.get_mut(&t.key) {
+                    // more children of a parent already waiting
+                    Some(w)
+                        if t.kind == Kind::RefineKids
+                            && w.kind == Kind::RefineKids
+                            && w.levels == t.levels
+                            && w.cell == t.cell =>
+                    {
+                        w.kids |= t.kids;
+                        w.prio = w.prio.max(t.prio);
+                    }
+                    _ => {
+                        self.pending.insert(t.key, t);
+                    }
+                }
                 self.fresh.push(t.key);
             }
         }
@@ -1461,6 +1571,38 @@ impl Worker {
                 return false;
             };
             let n = &nodes[*path.last().unwrap() as usize];
+            if t.kind == Kind::RefineKids {
+                // of the children named: those still there, still known at
+                // that cell and still too coarse
+                if !is_inner(n) || is_link(n, links) {
+                    return false;
+                }
+                let mask = mask_of(n);
+                let cs = t.key.size / 4;
+                let anchor = tree.anchor(cam);
+                let (mut keep, mut prio) = (0u64, 0f32);
+                let mut left = t.kids & mask;
+                while left != 0 {
+                    let bit = left.trailing_zeros() as i64;
+                    left &= left - 1;
+                    let c = &nodes[(n.base + (mask & ((1u64 << bit) - 1)).count_ones()) as usize];
+                    let co = [
+                        t.key.origin[0] + (bit & 3) * cs,
+                        t.key.origin[1] + ((bit >> 2) & 3) * cs,
+                        t.key.origin[2] + (bit >> 4) * cs,
+                    ];
+                    let d = aabb_dist(&anchor, co, cs);
+                    if !is_link(c, links)
+                        && sampled_cell(c, cs).is_some_and(|sc| sc as f32 == t.cell && sc as f64 >= d * ga)
+                    {
+                        keep |= 1u64 << bit;
+                        prio = prio.max((t.cell as f64 / (d * ga).max(1e-9)) as f32);
+                    }
+                }
+                t.kids = keep;
+                t.prio = prio;
+                return keep != 0;
+            }
             let d = aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size);
             match t.kind {
                 Kind::Refine => match sampled_cell(n, t.key.size) {
@@ -1475,7 +1617,7 @@ impl Worker {
                         && ((t.key.size / 4) as f64) < d * ga * hyst
                         && path.len() > 1
                 }
-                Kind::Probe => unreachable!(),
+                Kind::Probe | Kind::RefineKids => unreachable!(),
             }
         };
         // worst refinements first; a quarter of a full batch is coarsening,
@@ -1509,7 +1651,7 @@ impl Worker {
         // None: no longer needed. Otherwise the pixels its cells span on
         // screen now, if it is in view (else 0).
         let rescore = |t: &mut Task| -> Option<f32> {
-            if t.kind != Kind::Refine || t.cell <= 0.0 {
+            if !matches!(t.kind, Kind::Refine | Kind::RefineKids) || t.cell <= 0.0 {
                 return Some(0.0);
             }
             let tree = &trees[t.key.tree as usize];
@@ -1629,8 +1771,10 @@ impl Worker {
         let head = refine.len().min(batch_size * 2);
         let ok = check(&mut refine[..head]);
         let mut left = Vec::with_capacity(refine.len());
+        // (a batch is measured in blocks to build, not in tasks)
+        let mut load = 0usize;
         for (i, mut t) in refine.into_iter().enumerate() {
-            if batch.len() >= batch_size - coarsen_share {
+            if load >= batch_size - coarsen_share {
                 left.push(t.key);
                 continue;
             }
@@ -1644,12 +1788,13 @@ impl Worker {
                 continue;
             }
             if if i < head { ok[i] } else { valid(&mut t) } {
+                load += (t.kids.count_ones() as usize).max(1);
                 batch.push(t);
             }
         }
         self.shortlist = left;
         let mut coarsen = coarsen;
-        coarsen.truncate(batch_size - batch.len());
+        coarsen.truncate(batch_size.saturating_sub(load).max(coarsen_share));
         let ok = check(&mut coarsen);
         for (t, ok) in coarsen.into_iter().zip(ok) {
             if self.flying.contains(&t.key) {
