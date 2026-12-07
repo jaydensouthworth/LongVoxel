@@ -132,6 +132,7 @@ pub struct TraceRenderer {
     hold_pipeline: vk::Pipeline,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
+    history_sampler: vk::Sampler,
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
     pyr_pipeline: vk::Pipeline,
@@ -177,7 +178,9 @@ fn experiment_knob() -> f32 {
 impl TraceRenderer {
     pub fn new(gpu: &mut Gpu, width: u32, height: u32) -> Result<Self> {
         unsafe {
+            // (sampled: the resolve pass reads its history through a filter)
             let color_usage = vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST;
             let hdr = vk::Format::R16G16B16A16_SFLOAT;
@@ -305,6 +308,26 @@ impl TraceRenderer {
                         .stage_flags(vk::ShaderStageFlags::COMPUTE),
                 );
             }
+            // last frame's colour again, through a sampler (resolve.comp)
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(28)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+            // Addressed in pixels, a tap beyond the edge is the edge pixel.
+            let history_sampler = gpu.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .unnormalized_coordinates(true),
+                None,
+            )?;
             bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(12)
@@ -327,6 +350,10 @@ impl TraceRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 2,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     descriptor_count: 2,
                 },
             ];
@@ -410,6 +437,17 @@ impl TraceRenderer {
                         .dst_binding(12)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(&ubo),
+                );
+                let history = [vk::DescriptorImageInfo::default()
+                    .sampler(history_sampler)
+                    .image_view(color[1 - s].view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(28)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&history),
                 );
                 gpu.device.update_descriptor_sets(&writes, &[]);
             }
@@ -508,6 +546,7 @@ impl TraceRenderer {
                 hold_pipeline,
                 dset_layout,
                 dpool,
+                history_sampler,
                 dsets,
                 pipeline_layout,
                 pyr_pipeline,
@@ -1115,6 +1154,7 @@ impl TraceRenderer {
             gpu.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             gpu.device.destroy_descriptor_pool(self.dpool, None);
+            gpu.device.destroy_sampler(self.history_sampler, None);
             gpu.device
                 .destroy_descriptor_set_layout(self.dset_layout, None);
         }
