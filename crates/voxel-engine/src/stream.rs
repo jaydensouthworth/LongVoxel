@@ -385,6 +385,8 @@ struct Shared {
     planned_gen: AtomicU64,
     queue: Mutex<VecDeque<Packet>>,
     stop: AtomicBool,
+    /// Sets of writes handed to the packing thread and not yet in `queue`.
+    packing: AtomicUsize,
     /// The worker does nothing while this is set (see `Streamer::pause`).
     paused: AtomicBool,
     idle: AtomicBool,
@@ -437,6 +439,7 @@ impl Streamer {
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            packing: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             idle: AtomicBool::new(false),
             stats: StreamStats::default(),
@@ -470,6 +473,7 @@ impl Streamer {
             plan_all: false,
             checked_all: false,
             last_walk: std::time::Instant::now(),
+            pack_tx: None,
         };
         let thread = std::thread::Builder::new()
             .name("lod-stream".into())
@@ -565,6 +569,7 @@ impl Streamer {
         self.shared.idle.load(Ordering::Relaxed)
             && self.shared.planned_gen.load(Ordering::Relaxed)
                 == self.shared.cam_gen.load(Ordering::Relaxed)
+            && self.shared.packing.load(Ordering::Relaxed) == 0
             && self.shared.stats.queued_bytes.load(Ordering::Relaxed) == 0
     }
 
@@ -1030,6 +1035,8 @@ struct Worker {
     checked_all: bool,
     /// When the trees were last walked for a camera that had moved.
     last_walk: std::time::Instant,
+    /// To the thread that packs writes into GPU packets (see `run`).
+    pack_tx: Option<std::sync::mpsc::Sender<Vec<Write>>>,
 }
 
 /// The camera moves this far (metres) before the trees are walked again
@@ -1064,6 +1071,31 @@ impl Worker {
             .thread_name(|i| format!("lod-gen-{i}"))
             .build()
             .expect("stream pool");
+        // What a pass changed is packed for the render thread on a thread
+        // of its own, in the order it was applied: a tenth of this
+        // thread's time at speed, and nothing here waits for it.
+        let (pack_tx, pack_rx) = std::sync::mpsc::channel::<Vec<Write>>();
+        self.pack_tx = Some(pack_tx);
+        let packer_shared = self.shared.clone();
+        let packer = std::thread::Builder::new()
+            .name("lod-pack".into())
+            .spawn(move || {
+                for writes in pack_rx {
+                    let t0 = std::time::Instant::now();
+                    let mut packer = Packer::default();
+                    for w in &writes {
+                        packer.push(w);
+                    }
+                    packer.close();
+                    let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
+                    let st = &packer_shared.stats;
+                    st.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    packer_shared.queue.lock().unwrap().extend(packer.done);
+                    packer_shared.packing.fetch_sub(1, Ordering::Relaxed);
+                    st.pack_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            })
+            .expect("spawn pack thread");
         // the batch being generated, if any
         let mut landing: Option<std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>> = None;
         let nap = std::time::Duration::from_millis(2);
@@ -1258,6 +1290,8 @@ impl Worker {
             });
             landing = Some(rx);
         }
+        self.pack_tx = None;
+        let _ = packer.join();
     }
 
     /// Take a generated batch into the tree, and queue what that changed
@@ -1391,21 +1425,13 @@ impl Worker {
             .stats
             .apply_us
             .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
-        // pack this pass's writes for the render thread, here, where
-        // the time is free
-        let t4 = std::time::Instant::now();
-        let mut packer = Packer::default();
-        for w in &writes {
-            packer.push(w);
+        // (packed for the render thread elsewhere: see `run`)
+        if !writes.is_empty() {
+            self.shared.packing.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = &self.pack_tx {
+                let _ = tx.send(writes);
+            }
         }
-        packer.close();
-        let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
-        self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.shared.queue.lock().unwrap().extend(packer.done);
-        self.shared
-            .stats
-            .pack_us
-            .fetch_add(us(t4, std::time::Instant::now()), Ordering::Relaxed);
         self.shared
             .stats
             .nodes_top
