@@ -26,6 +26,7 @@ pub struct ViewerConfig {
     pub debug: f32,
     pub beam: bool,
     pub checkerboard: bool,
+    pub quarter: bool,
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
@@ -355,6 +356,7 @@ impl App {
             debug: self.cfg.debug,
             beam: self.cfg.beam,
             checkerboard: self.cfg.checkerboard,
+            quarter: self.cfg.quarter,
             temporal_start: self.cfg.temporal_start,
             clearance_vox: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;

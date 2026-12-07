@@ -222,8 +222,8 @@ void main() {
     uint before = 0u;
     for (uint b = 0u; b < bin; b++) before += binCount[b];
 
-    // tiles per row of the traced grid (half width in checkerboard mode)
-    uint traceW = pc.misc2.w > 0.5 ? (res.x + 1u) / 2u : res.x;
+    // tiles per row of the traced grid (half width unless every pixel is traced)
+    uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
     RayEntry e;
     e.pix = valid ? (pix.x | (pix.y << 16)) : 0xFFFFFFFFu;

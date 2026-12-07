@@ -39,6 +39,9 @@ const PYR_LEVELS: u32 = 8;
 /// history holds everything each pixel can ever return (must cover the
 /// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl).
 const REST_WARMUP: u32 = 18;
+/// The same with one pixel of every 2x2 traced per frame (a 32-frame
+/// cycle; NEAR_HOLD is 40 there).
+const REST_WARMUP_QUARTER: u32 = 34;
 
 pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -546,10 +549,22 @@ impl TraceRenderer {
     fn temporal_start_active(&self, setup: &FrameSetup, moved: bool) -> bool {
         setup.temporal_start
             && self.frame_index > 0
-            && (moved || self.rest_frames >= REST_WARMUP)
+            && (moved
+                || self.rest_frames
+                    >= if Self::trace_mode(setup) == 2 { REST_WARMUP_QUARTER } else { REST_WARMUP })
     }
 
-    fn frame_params(&self, setup: &FrameSetup, parity: usize, ts: bool) -> FrameParams {
+    /// 0: every pixel traced each frame; 1: a checkerboard; 2: one pixel
+    /// of every 2x2 block.
+    fn trace_mode(setup: &FrameSetup) -> u32 {
+        match (setup.checkerboard, setup.quarter) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+
+    fn frame_params(&self, setup: &FrameSetup, ts: bool) -> FrameParams {
         let b = setup.camera.basis();
         let cam = [
             setup.camera.pos.extend(0.0).to_array(),
@@ -588,8 +603,8 @@ impl TraceRenderer {
             misc2: [
                 beam[0],
                 beam[1],
-                parity as f32,
-                if setup.checkerboard { 1.0 } else { 0.0 },
+                (self.frame_index & 3) as f32,
+                Self::trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
@@ -647,7 +662,7 @@ impl TraceRenderer {
         ];
         let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
         let ts = self.temporal_start_active(setup, moved);
-        let fp = self.frame_params(setup, parity, ts);
+        let fp = self.frame_params(setup, ts);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -800,12 +815,10 @@ impl TraceRenderer {
             stamp(2);
 
             // schedule: start depth + cost-sorted ray list, 32x32 rays a tile
-            let trace_w = if setup.checkerboard {
-                self.width.div_ceil(2)
-            } else {
-                self.width
-            };
-            let (tiles_x, tiles_y) = (trace_w.div_ceil(32), self.height.div_ceil(32));
+            let mode = Self::trace_mode(setup);
+            let trace_w = if mode > 0 { self.width.div_ceil(2) } else { self.width };
+            let trace_h = if mode > 1 { self.height.div_ceil(2) } else { self.height };
+            let (tiles_x, tiles_y) = (trace_w.div_ceil(32), trace_h.div_ceil(32));
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.schedule_pipeline);
             d.cmd_dispatch(cb, tiles_x, tiles_y, 1);
             compute_to_compute();
@@ -823,7 +836,7 @@ impl TraceRenderer {
             stamp(5);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
-            d.cmd_dispatch(cb, trace_w.div_ceil(16), self.height.div_ceil(8), 1);
+            d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
             compute_to_compute();
             stamp(6);
 

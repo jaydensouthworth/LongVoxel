@@ -38,7 +38,8 @@ void main() {
     if (entry.pix == 0xFFFFFFFFu) return;
     uvec2 pix = uvec2(entry.pix & 0xFFFFu, entry.pix >> 16);
     uvec2 res = uvec2(pc.params.zw);
-    bool checker = pc.misc2.w > 0.5;
+    // share of the image traced per frame
+    float traceShare = exp2(-float(traceMode()));
 
     vec3 dir = pixelRay(pix);
     vec3 ro = pc.pos.xyz / VOXEL_M;
@@ -175,7 +176,7 @@ void main() {
         if (float(cnt) < want) {
             // aim for a few samples per texel per frame however many
             // pixels it covers
-            float cover = max((s / F) * (s / F) * (checker ? 0.5 : 1.0), 1.0);
+            float cover = max((s / F) * (s / F) * traceShare, 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u);
             // A texel with nothing to show is traced now, whatever the
             // load. Refinement is a lottery whose odds follow demand, so a

@@ -11,7 +11,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 prevForward;
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
-    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = parity, w = checkerboard
+    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 4, w = trace mode (see traceMode)
     vec4 misc3;       // far tree: x = root index (bits), y = near-origin offset (far units), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
@@ -33,12 +33,27 @@ vec3 cameraRay(vec2 uv) {
         + uv.y * pc.params.x * pc.up.xyz);
 }
 
+// How much of the image is traced each frame: 0 = every pixel, 1 = a
+// checkerboard (each pixel every second frame), 2 = one pixel of every 2x2
+// block (each pixel every fourth frame). The rest is carried over from
+// history by the resolve pass, which validates it by geometry.
+int traceMode() {
+    return int(pc.misc2.w + 0.5);
+}
+
+// Mode 2: which pixel of each 2x2 block this frame traces. Over four
+// frames: (0,0), (1,1), (1,0), (0,1) - diagonal first, so two frames
+// already make a checkerboard.
+uvec2 quadOffset() {
+    uint ph = uint(pc.misc2.z) & 3u;
+    return uvec2(((ph + 1u) >> 1) & 1u, ph & 1u);
+}
+
 // Sub-pixel jitter (Halton 2,3) used by the temporal accumulation.
 vec2 frameJitter() {
-    // in checkerboard mode a pixel is traced every other frame: advance the
-    // phase every two frames so each pixel still sees all eight offsets
-    uint f = uint(pc.misc.x);
-    uint fi = (pc.misc2.w > 0.5 ? f >> 1 : f) & 7u;
+    // a pixel is traced every 2^mode frames: advance the phase at that
+    // rate so each pixel still sees all eight offsets
+    uint fi = (uint(pc.misc.x) >> uint(traceMode())) & 7u;
     const vec2 HALTON[8] = vec2[8](
         vec2(0.500, 0.333), vec2(0.250, 0.667), vec2(0.750, 0.111),
         vec2(0.125, 0.444), vec2(0.625, 0.778), vec2(0.375, 0.222),
@@ -54,13 +69,24 @@ vec3 pixelRay(uvec2 pix) {
     return cameraRay(uv);
 }
 
-// Checkerboard: invocation column -> pixel column for this frame's parity.
+// Cell of the traced grid -> the pixel this frame traces there.
 uvec2 tracedPixel(uvec2 gid) {
-    if (pc.misc2.w > 0.5) {
+    int mode = traceMode();
+    if (mode == 1) {
         uint parity = uint(pc.misc2.z) & 1u;
         gid.x = gid.x * 2u + ((parity + gid.y) & 1u);
+    } else if (mode == 2) {
+        gid = gid * 2u + quadOffset();
     }
     return gid;
+}
+
+// Is this pixel traced this frame?
+bool isTraced(uvec2 pix) {
+    int mode = traceMode();
+    if (mode == 1) return ((pix.x + pix.y) & 1u) == (uint(pc.misc2.z) & 1u);
+    if (mode == 2) return (pix & 1u) == quadOffset();
+    return true;
 }
 
 uint pcgHash(uint v) {
@@ -93,11 +119,11 @@ vec3 unpackNormal(uint p) {
 }
 
 // Sticky near-depth history: a depth with its age (frames since a ray last
-// confirmed it) in the low five bits.
-const uint NEAR_AGE_MASK = 31u;
+// confirmed it) in the low six bits.
+const uint NEAR_AGE_MASK = 63u;
 // frames a near depth is kept without confirmation: a full jitter cycle
-// (8 phases x 2 checkerboard parities) and some slack
-const uint NEAR_HOLD = 20u;
+// (8 phases x the frames between a pixel's rays) and some slack
+#define NEAR_HOLD (traceMode() == 2 ? 40u : 20u)
 
 float nearDepth(float stored) {
     return uintBitsToFloat(floatBitsToUint(stored) & ~NEAR_AGE_MASK);

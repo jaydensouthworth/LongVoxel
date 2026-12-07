@@ -58,9 +58,19 @@ vec3 prevRay(vec2 pixelCenter, vec2 res) {
                      + uv.y * pc.params.x * pc.prevUp.xyz);
 }
 
-// Screen position (pixels) of a world point (voxels) in the previous frame.
-bool toPrev(vec3 P, vec2 res, out vec2 pos, out float dist) {
-    vec3 v = P - pc.prevPos.xyz / VOXEL_M;
+// Everything here works relative to the cameras. World coordinates are
+// hundreds of thousands of voxels in 32-bit floats - good to a few
+// hundredths of a voxel - and a point rebuilt from them and projected
+// again lands a tenth of a pixel off for anything near: enough that a
+// perfectly still image would be resampled, and blurred, every frame. The
+// camera's own motion, a difference of two nearby positions, is exact.
+vec3 camDelta() {
+    return (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
+}
+
+// Screen position (pixels) in the previous frame of a point given
+// relative to the previous camera (voxels).
+bool toPrev(vec3 v, vec2 res, out vec2 pos, out float dist) {
     float fwd = dot(v, pc.prevForward.xyz);
     dist = length(v);
     pos = vec2(0.0);
@@ -71,9 +81,9 @@ bool toPrev(vec3 P, vec2 res, out vec2 pos, out float dist) {
     return true;
 }
 
-// Screen position (pixels) of a world point (voxels) in the current frame.
-bool toCur(vec3 P, vec2 res, out vec2 pos) {
-    vec3 v = P - pc.pos.xyz / VOXEL_M;
+// Screen position (pixels) in the current frame of a point given relative
+// to the current camera (voxels).
+bool toCur(vec3 v, vec2 res, out vec2 pos) {
     float fwd = dot(v, pc.forward.xyz);
     pos = vec2(0.0);
     if (fwd <= 1e-3) return false;
@@ -85,12 +95,13 @@ bool toCur(vec3 P, vec2 res, out vec2 pos) {
 
 // History for a pixel whose content is assumed to be at depth t along dir.
 // Returns colour (rgb) and sample count (a); a < 0 means no valid history.
-vec4 fetchHistory(vec3 ro, vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion) {
+vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion) {
     const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
     motion = 0.0;
     vec2 pp;
     float dist;
-    if (!toPrev(ro + dir * min(t, 5e8), res, pp, dist)) return NONE;
+    vec3 dv = camDelta();
+    if (!toPrev(dv + dir * min(t, 5e8), res, pp, dist)) return NONE;
     motion = length(pp - pixCenter);
     vec2 fpos = pp - 0.5;
     ivec2 ip0 = ivec2(floor(fpos));
@@ -102,10 +113,14 @@ vec4 fetchHistory(vec3 ro, vec3 dir, float t, vec2 pixCenter, vec2 res, out floa
     if (!sameSurface) {
         // does what history shows there still cover this pixel? (sky has
         // no parallax, so any far point along its direction will do)
-        vec3 Q = pc.prevPos.xyz / VOXEL_M
-            + prevRay(vec2(nearest) + 0.5, res) * min(tp, 4e8);
         vec2 back;
-        if (!toCur(Q, res, back) || length(back - pixCenter) > 1.0) return NONE;
+        if (!toCur(prevRay(vec2(nearest) + 0.5, res) * min(tp, 4e8) - dv, res, back)
+            || length(back - pixCenter) > 1.0) return NONE;
+    }
+    // history that lands on a pixel centre is that pixel, not a blend of
+    // four that happens to weigh one of them 0.999
+    if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
+        return imageLoad(colorPrev, nearest);
     }
     vec2 f = fpos - vec2(ip0);
     vec3 h00 = imageLoad(colorPrev, ip0).rgb;
@@ -121,9 +136,7 @@ void main() {
     uvec2 resu = uvec2(pc.params.zw);
     if (pix.x >= resu.x || pix.y >= resu.y) return;
     vec2 res = vec2(resu);
-    bool checker = pc.misc2.w > 0.5;
-    uint parity = uint(pc.misc2.z) & 1u;
-    bool traced = !checker || ((pix.x + pix.y) & 1u) == parity;
+    bool traced = isTraced(pix);
     bool haveHistory = pc.misc.x > 0.5;
 
     ivec2 ip = ivec2(pix);
@@ -143,7 +156,7 @@ void main() {
         vec3 cur = imageLoad(shaded, ip).rgb;
         tEst = imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
-        if (haveHistory) h = fetchHistory(ro, dir, tEst, pixCenter, res, motion);
+        if (haveHistory) h = fetchHistory(dir, tEst, pixCenter, res, motion);
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear
@@ -157,11 +170,25 @@ void main() {
         }
     } else {
         // not traced this frame: its content is one of the surfaces its
-        // traced neighbours see - try the nearest, then the farthest
-        ivec2 d1 = clamp(ip + ivec2(-1, 0), ivec2(0), hi);
-        ivec2 d2 = clamp(ip + ivec2(1, 0), ivec2(0), hi);
-        ivec2 d3 = clamp(ip + ivec2(0, -1), ivec2(0), hi);
-        ivec2 d4 = clamp(ip + ivec2(0, 1), ivec2(0), hi);
+        // traced neighbours see - try the nearest, then the farthest.
+        // In a checkerboard those are the four beside it; with one pixel
+        // of each 2x2 traced they are the two beside it on one axis, or
+        // the four diagonal ones.
+        ivec2 o1 = ivec2(-1, 0), o2 = ivec2(1, 0), o3 = ivec2(0, -1), o4 = ivec2(0, 1);
+        if (traceMode() == 2) {
+            bvec2 off = notEqual(pix & 1u, quadOffset());
+            if (off.x && off.y) {
+                o1 = ivec2(-1, -1); o2 = ivec2(1, -1); o3 = ivec2(-1, 1); o4 = ivec2(1, 1);
+            } else if (off.x) {
+                o3 = o1; o4 = o2;
+            } else {
+                o1 = o3; o2 = o4;
+            }
+        }
+        ivec2 d1 = clamp(ip + o1, ivec2(0), hi);
+        ivec2 d2 = clamp(ip + o2, ivec2(0), hi);
+        ivec2 d3 = clamp(ip + o3, ivec2(0), hi);
+        ivec2 d4 = clamp(ip + o4, ivec2(0), hi);
         float t1 = imageLoad(tOut, d1).r;
         float t2 = imageLoad(tOut, d2).r;
         float t3 = imageLoad(tOut, d3).r;
@@ -171,10 +198,30 @@ void main() {
         tEst = tNear4;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
-            h = fetchHistory(ro, dir, tNear4, pixCenter, res, motion);
+            h = fetchHistory(dir, tNear4, pixCenter, res, motion);
             if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
-                h = fetchHistory(ro, dir, tFar4, pixCenter, res, motion);
+                h = fetchHistory(dir, tFar4, pixCenter, res, motion);
                 if (h.a >= 0.0) tEst = tFar4;
+            }
+            if (h.a < 0.0) {
+                // neither: something its neighbours do not show (a thin
+                // thing between them). What this pixel itself showed last
+                // frame is the next best guess at its depth.
+                float fw = dot(dir, pc.prevForward.xyz);
+                if (fw > 1e-3) {
+                    vec2 q0 = (vec2(dot(dir, pc.prevRight.xyz) / (fw * pc.params.x * pc.params.y),
+                                    -dot(dir, pc.prevUp.xyz) / (fw * pc.params.x)) * 0.5 + 0.5)
+                        * res;
+                    if (all(greaterThanEqual(q0, vec2(0.0))) && all(lessThan(q0, res))) {
+                        float tOwn = imageLoad(tPrev, ivec2(q0)).r - pc.tops.z;
+                        if (tOwn < 1e29 && tOwn > 0.0
+                            && (tOwn < tNear4 * 0.94 - 4.0 || tOwn > tFar4 * 1.06 + 4.0
+                                || (tOwn > tNear4 * 1.06 + 4.0 && tOwn < tFar4 * 0.94 - 4.0))) {
+                            h = fetchHistory(dir, tOwn, pixCenter, res, motion);
+                            if (h.a >= 0.0) tEst = tOwn;
+                        }
+                    }
+                }
             }
         }
         if (h.a >= 0.0) {
