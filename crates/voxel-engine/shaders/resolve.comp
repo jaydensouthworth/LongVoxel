@@ -107,12 +107,22 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
         vec4 hc = imageLoad(colorPrev, nearest);
         return vec4(hc.rgb, hc.a * trust);
     }
+    vec2 f = fpos - vec2(ip0);
+    if (t > 1e29 && tp > 1e29) {
+        // Sky then and sky now: nothing in it is fine enough to be worn
+        // down by resampling, and four taps are a quarter of the reads.
+        vec4 a = imageLoad(colorPrev, ip0);
+        vec4 b = imageLoad(colorPrev, ip0 + ivec2(1, 0));
+        vec4 c = imageLoad(colorPrev, ip0 + ivec2(0, 1));
+        vec4 d = imageLoad(colorPrev, ip0 + ivec2(1, 1));
+        vec3 col = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
+        return vec4(col, imageLoad(colorPrev, nearest).a * trust);
+    }
     // Catmull-Rom over the 4x4 history pixels around the point. History is
     // resampled again every frame the camera moves; bilinear, applied that
     // often, wears fine detail down to mush, and the less often a pixel
     // gets a fresh sample the further it wears. The cubic keeps it, held
     // to the range of the four nearest so it cannot ring.
-    vec2 f = fpos - vec2(ip0);
     vec4 wx = vec4(((-0.5 * f.x + 1.0) * f.x - 0.5) * f.x,
                    (1.5 * f.x - 2.5) * f.x * f.x + 1.0,
                    ((-1.5 * f.x + 2.0) * f.x + 0.5) * f.x,
