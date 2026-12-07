@@ -110,8 +110,10 @@ struct Hit {
 // level. Going down a level reads the next two bits - nothing is
 // recomputed; stepping out of a cell is one subtraction on the axis
 // crossed, and the highest bit that changes says how many levels up the
-// next cell is, in one go. Depths and cell planes are computed in voxel
-// units from the cell's integer corner, as exact as floats allow here.
+// next cell is, in one go. An empty 2x2x2 group of cells is stepped over
+// whole. Depths and where the ray is within a cell are worked out
+// relative to the cell's integer corner, so their error is a ten-
+// millionth of the distance from the eye, not of the size of the world.
 //
 // (What bounds this loop is the work in one turn of it, not memory: the
 // same rays traced twice over, everything warm, take exactly twice as
@@ -152,7 +154,13 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 
     // mirrored: every axis the ray climbs is turned round
     bvec3 flip = greaterThan(rdz, vec3(0.0));
-    vec3 om = mix(ro, vec3(S) - ro, flip);
+    // The eye, mirrored: the voxel it is in and where in that voxel. Kept
+    // apart, because together they do not fit a float exactly (S - ro
+    // has one bit less after the point than ro, and the mirrored half of
+    // the image would be drawn from a camera a millimetre or two off).
+    vec3 roFloor = floor(ro);
+    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
     uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
@@ -160,7 +168,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2; // bits of the root's cell index
 
-    ivec3 ip = clamp(ivec3(floor(om + dm * t)), ivec3(0), top);
+    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
     bool oct = false;      // ... which is being walked as 2x2x2 octants
     uint nodeIdx = rootIdx;
@@ -175,7 +183,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             t = max(t, tGap1);
             tGap0 = 1e30;
             if (t1 <= t || t > tLimit) return h;
-            ip = clamp(ivec3(floor(om + dm * t)), ivec3(0), top);
+            ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
             e = rootExp;
             oct = false;
             nodeIdx = rootIdx;
@@ -191,16 +199,26 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
             occupied = maskHas(node.mask, bit);
         }
+        if (!occupied && !oct) {
+            // an empty 2x2x2 group of cells is left in one step
+            uint g = bit & 42u;
+            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
+            if ((w & 0x00330033u) == 0u) ae = e + 1;
+        }
         ivec3 cminI = (ip >> ae) << ae;
-        vec3 cmin = vec3(cminI);
         float cV = float(1 << ae);
+        // From the cell's low corner to the eye. Everything about the
+        // cell is worked out from this, not from positions in the world:
+        // those are good to a millimetre or two this far from the
+        // origin, this to a ten-millionth of the distance looked across.
+        vec3 rel = vec3(omI - cminI) + omF;
         if (occupied) {
             bool isLeaf = (node.meta & META_LEAF) != 0u;
             bool isHomog = (node.meta & META_HOMOG) != 0u;
             // where the ray enters this cell (through its high sides) -
             // whether it walked in or began inside: what it returns must
             // not depend on where it started
-            vec3 te = (cmin + cV - om) * inv;
+            vec3 te = (cV - rel) * inv;
             float tc = max(max(te.x, te.y), max(te.z, 0.0));
             float F = tc * lodK; // footprint at this depth
             if (!oct && !isLeaf && !isHomog && cV > F) {
@@ -223,7 +241,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             h.normal = vec3(0.0);
             h.normal[axis] = flip[axis] ? -1.0 : 1.0;
             h.cellSize = cV;
-            h.cellPos = mix(cmin, vec3(S) - cmin - cV, flip);
+            h.cellPos = mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
             h.normalIdx = nodeIdx;
             if (isHomog) {
                 h.matId = node.base;
@@ -254,11 +272,11 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             return h;
         }
         // on, out through the low sides of this cell
-        vec3 sd = (cmin - om) * inv;
+        vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
         bvec3 crossed = equal(sd, vec3(t));
-        ivec3 q = clamp(ivec3(floor(om + dm * t)), cminI, cminI + ((1 << ae) - 1));
-        ip = mix(q, cminI - 1, crossed);
+        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
 #ifdef TRACE_STATS
         stepped = true;
 #endif
@@ -332,7 +350,13 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     if (t1 <= t) return h;
 
     bvec3 flip = greaterThan(rdz, vec3(0.0));
-    vec3 om = mix(ro, vec3(S) - ro, flip);
+    // The eye, mirrored: the voxel it is in and where in that voxel. Kept
+    // apart, because together they do not fit a float exactly (S - ro
+    // has one bit less after the point than ro, and the mirrored half of
+    // the image would be drawn from a camera a millimetre or two off).
+    vec3 roFloor = floor(ro);
+    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
     uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
@@ -340,7 +364,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2;
 
-    ivec3 ip = clamp(ivec3(floor(om + dm * t)), ivec3(0), top);
+    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;
     bool oct = false;
     uint nodeIdx = rootIdx;
@@ -365,7 +389,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             bool isHomog = (node.meta & META_HOMOG) != 0u;
             ivec3 cI = (ip >> ae) << ae;
             float cV = float(1 << ae);
-            vec3 te = (vec3(cI) + cV - om) * inv;
+            vec3 te = (cV - (vec3(omI - cI) + omF)) * inv;
             float tc = max(max(te.x, te.y), max(te.z, 0.0));
             float F = tc * lodK; // footprint at this depth
             int axis = 1;
@@ -448,10 +472,16 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             // (in a node that is one transparent material through and
             // through, the whole node is left at once)
             if (isHomog) ae = e + 2;
+        } else if (!oct) {
+            // an empty 2x2x2 group of cells is left in one step
+            uint g = bit & 42u;
+            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
+            if ((w & 0x00330033u) == 0u) ae = e + 1;
         }
         // on, out through the low sides of this cell
         ivec3 cminI = (ip >> ae) << ae;
-        vec3 sd = (vec3(cminI) - om) * inv;
+        vec3 rel = vec3(omI - cminI) + omF;
+        vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
         if (inClear) {
             clearLen += t - clearIn;
@@ -460,8 +490,8 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             if (clearLen > maxLen) return h;
         }
         bvec3 crossed = equal(sd, vec3(t));
-        ivec3 q = clamp(ivec3(floor(om + dm * t)), cminI, cminI + ((1 << ae) - 1));
-        ip = mix(q, cminI - 1, crossed);
+        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
         if (any(lessThan(ip, ivec3(0)))) return h; // out of the tree
         ivec3 df = ip ^ cminI;
         int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
@@ -496,7 +526,13 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     if (t1 <= t) return 1.0;
 
     bvec3 flip = greaterThan(rdz, vec3(0.0));
-    vec3 om = mix(ro, vec3(S) - ro, flip);
+    // The eye, mirrored: the voxel it is in and where in that voxel. Kept
+    // apart, because together they do not fit a float exactly (S - ro
+    // has one bit less after the point than ro, and the mirrored half of
+    // the image would be drawn from a camera a millimetre or two off).
+    vec3 roFloor = floor(ro);
+    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
     uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
@@ -504,7 +540,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2;
 
-    ivec3 ip = clamp(ivec3(floor(om + dm * t)), ivec3(0), top);
+    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;
     bool oct = false;
     uint nodeIdx = rootIdx;
@@ -549,13 +585,19 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 clear = (nodes[node.base + popBelow(node.mask, bit)].meta & META_CLEAR) != 0u;
             }
             if (!clear) return 0.0;
+        } else if (!oct) {
+            // an empty 2x2x2 group of cells is left in one step
+            uint g = bit & 42u;
+            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
+            if ((w & 0x00330033u) == 0u) ae = e + 1;
         }
         ivec3 cminI = (ip >> ae) << ae;
-        vec3 sd = (vec3(cminI) - om) * inv;
+        vec3 rel = vec3(omI - cminI) + omF;
+        vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
         bvec3 crossed = equal(sd, vec3(t));
-        ivec3 q = clamp(ivec3(floor(om + dm * t)), cminI, cminI + ((1 << ae) - 1));
-        ip = mix(q, cminI - 1, crossed);
+        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
         if (any(lessThan(ip, ivec3(0)))) return 1.0;
         ivec3 df = ip ^ cminI;
         int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
