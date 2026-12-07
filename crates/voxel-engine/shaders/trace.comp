@@ -215,6 +215,10 @@ void main() {
     uint lvl = uint(log2(s) + 0.5);
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
+    // what the shade pass is to light the pixel with: the texel's slot,
+    // or - once the texel has all the samples it will get - its value
+    uint lightWord = slot;
+    uint settled = 0u;
 
     if (slot != LC_NONE) {
         lcTouch(slot);
@@ -237,6 +241,13 @@ void main() {
             }
         }
         float want = nearTexel ? pc.light.z : max(pc.light.z * 0.125, 3.0);
+        if (float(cnt) >= want) {
+            // nothing more will be asked of the lighting pass for it this
+            // frame: the value just read is the one to shade with, and the
+            // shade pass is spared reading it again
+            lightWord = v.x;
+            settled = GBUF_LIGHT_INLINE;
+        }
         if (float(cnt) < want) {
             // aim for a few samples per texel per frame however many
             // pixels it covers
@@ -271,6 +282,6 @@ void main() {
 
     imageStore(gbuf, ip, uvec4(
         packAlbedo(albedo, hit.foliage ? KIND_FOLIAGE : KIND_SURFACE),
-        packNormal(n), slot, min(iters, 0xFFFFu)));
+        packNormal(n), lightWord, min(iters, 0xFFFFu) | settled));
     imageStore(tOut, ip, vec4(hit.t * scale));
 }

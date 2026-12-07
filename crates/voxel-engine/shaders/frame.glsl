@@ -117,6 +117,11 @@ bool isTraced(uvec2 pix) {
     return true;
 }
 
+// G-buffer, fourth word: the ray's iteration count in the low half, and
+// this bit when the third word is the pixel's lighting itself (sun
+// visibility | sky visibility << 16) rather than its lighting-cache slot.
+const uint GBUF_LIGHT_INLINE = 1u << 31;
+
 uint pcgHash(uint v) {
     v = v * 747796405u + 2891336453u;
     v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
