@@ -51,6 +51,21 @@
 //   both branches every turn as it is): the same image, 2.25 ms against
 //   1.52. Loops nested inside the walk cost this compiler more than the
 //   turns they save.
+// - Lanes that take several rays each, one after another, from their
+//   group's share of the list, in one flat loop: a lane whose ray has
+//   ended waits for the next service turn (every 16th), writes it out
+//   and takes the next. The walk alone then takes 1.07 ms against 1.26
+//   (256 rays to a group of 64; the flat form itself costs 0.16, 1.42
+//   with one ray a lane). But the work on a hit would run at those
+//   service turns with half its lanes idle, which costs what the walk
+//   saves; to keep it at full strength it would have to move to a pass
+//   after the trace (a dispatch between trace and light, or into the
+//   shade pass with lighting requests a frame late). 0.15 ms at best,
+//   for the whole pipeline rearranged.
+// - The near and far walks as one loop instead of two: nothing to gain.
+//   A subgroup's turns in the two, one after the other, are 53.2; the
+//   longest total of any of its rays is 53.1 (30.8 and 30.5 in the long
+//   view): rays that go on into the far tree do so together.
 // - Lanes that take their next ray from one global queue as soon as
 //   theirs ends: 2.43 ms against 2.95 for the loop as it then stood, but
 //   1.2 ms more for the per-hit work once it is a pass of its own (3.0 ms
