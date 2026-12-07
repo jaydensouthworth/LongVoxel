@@ -47,8 +47,7 @@ void main() {
     uvec2 pix = uvec2(packed & 0xFFFu, packed >> 16);
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x < res.x && pix.y < res.y && !isTraced(pix)) {
-        uint predicted;
-        rayStart(pix, res, e.tStart, e.tGap0, e.tGap1, predicted);
+        rayStart(pix, res, e.tStart, e.tGap0, e.tGap1);
         e.pix = packed;
     }
     rays[holeBase() + i] = e;

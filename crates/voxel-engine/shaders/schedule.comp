@@ -1,10 +1,19 @@
 #version 460
-// Ray scheduling. Every group of 32 rays on a GPU runs as long as its
-// slowest member, so rays of mixed length waste most of the machine. This
-// pass gives each traced pixel its start depth and a cost prediction (its
-// own iteration count the last time it was traced), then counting-sorts
-// the rays of each 32x32 tile by predicted cost into the ray list the
-// trace pass consumes - neighbours in the list are rays of similar length.
+// Ray scheduling: each traced pixel's start depth, written to the ray list
+// the trace pass consumes - a 32x32 tile of traced pixels at a time, in
+// Morton order within the tile, so that every 64 consecutive rays (a work
+// group of the trace pass) are an 8x8 block of neighbours and every 32 a
+// 4x8 one.
+//
+// Neighbours walk the same nodes of the tree, and fetching nodes is what
+// the trace pass spends its time on: in this order it is 7-10% faster
+// than in any order that scatters a tile's rays (1.75 against 1.89 ms on
+// the benchmark flight, 1.60 against 1.78 walking through forest).
+// The list used to be sorted by each ray's predicted cost - its iteration
+// count the last time round - on the reasoning that a group of 32 runs as
+// long as its slowest member. With the walk as it is now that buys
+// nothing at all: sorted or in the order rays happened to arrive, the
+// pass takes the same time.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -15,44 +24,29 @@ layout(local_size_x = 32, local_size_y = 32) in;
 
 #include "raystart.glsl"
 
-const uint BINS = 17u; // 0..15 by predicted cost, 16 = empty slots
-shared uint binCount[BINS];
-
 void main() {
-    if (gl_LocalInvocationIndex < BINS) binCount[gl_LocalInvocationIndex] = 0u;
-    barrier();
-
     uvec2 pix = tracedPixel(gl_GlobalInvocationID.xy);
     uvec2 res = uvec2(pc.params.zw);
-    bool valid = pix.x < res.x && pix.y < res.y;
-    float tStart = 0.0;
-    float tGap0 = 1e30;
-    float tGap1 = 1e30;
-    uint bin = 16u;
-
-    if (valid) {
-        uint predicted;
-        rayStart(pix, res, tStart, tGap0, tGap1, predicted);
-        // cost bins a third of an octave wide: 8, 10, 13, 16, ... 256+
-        bin = uint(clamp(log2(float(max(predicted, 8u))) * 3.0 - 9.0, 0.0, 15.0));
+    RayEntry e;
+    e.pix = 0xFFFFFFFFu;
+    e.tStart = 0.0;
+    e.tGap0 = 1e30;
+    e.tGap1 = 1e30;
+    if (pix.x < res.x && pix.y < res.y) {
+        rayStart(pix, res, e.tStart, e.tGap0, e.tGap1);
+        e.pix = pix.x | (pix.y << 16);
     }
-
-    uint rank = atomicAdd(binCount[bin], 1u);
-    barrier();
-
-    uint before = 0u;
-    for (uint b = 0u; b < bin; b++) before += binCount[b];
 
     // tiles per row of the traced grid: the full width, half of it, or
     // (mode 3) a quarter
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
-    RayEntry e;
-    // (x in 12 bits, the cost bin - for statistics - in the next four)
-    e.pix = valid ? (pix.x | (bin << 12) | (pix.y << 16)) : 0xFFFFFFFFu;
-    e.tStart = tStart;
-    e.tGap0 = tGap0;
-    e.tGap1 = tGap1;
-    rays[tile * 1024u + before + rank] = e;
+    // the place in the tile: the bits of x and y interleaved
+    uvec2 l = gl_LocalInvocationID.xy;
+    uint slot = 0u;
+    for (uint b = 0u; b < 5u; b++) {
+        slot |= ((l.x >> b) & 1u) << (2u * b) | ((l.y >> b) & 1u) << (2u * b + 1u);
+    }
+    rays[tile * 1024u + slot] = e;
 }

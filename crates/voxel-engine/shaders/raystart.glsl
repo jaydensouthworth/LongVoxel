@@ -3,22 +3,19 @@
 // the tile scheduler and the hole scheduler. Requires frame.glsl and
 // depthpyr.glsl.
 
-layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
 layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
 
 struct RayEntry {
-    uint pix;     // x | cost bin << 12 | y << 16, or 0xFFFFFFFF for an empty slot
+    uint pix;     // x | y << 16, or 0xFFFFFFFF for an empty slot
     float tStart; // near-voxel units
     float tGap0;  // known-empty stretch to skip: from here ...
     float tGap1;  // ... to here (tGap0 >= 1e30: none)
 };
 layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
 
-// `predicted`: the iteration count of the ray that last went this way.
-void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float tGap1,
-              out uint predicted) {
+void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float tGap1) {
     tStart = 0.0;
     tGap0 = 1e30;
     tGap1 = 1e30;
@@ -37,7 +34,6 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
         }
     }
 
-    predicted = 48u; // no history: assume a middling ray
     float fwd = dot(dir, pc.prevForward.xyz);
     if (pc.misc.x > 0.5 && fwd > 1e-3) {
         // where this ray's direction was on screen last frame
@@ -45,9 +41,6 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                         -dot(dir, pc.prevUp.xyz) / (fwd * pc.params.x)) * 0.5 + 0.5)
             * vec2(res);
         float rB = min(min(pp.x, float(res.x) - pp.x), min(pp.y, float(res.y) - pp.y));
-        if (rB > 0.0) {
-            predicted = imageLoad(gbuf, ivec2(pp)).a & GBUF_ITERS_MASK;
-        }
 
         // Temporal start: begin the ray at the depth earlier rays
         // returned here instead of re-walking everything in front.
@@ -201,11 +194,8 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                     tGap0 = gapFrom;
                     tGap1 = cand;
                 }
-                predicted = max(predicted, 48u);
             } else if (have && cand > tStart) {
                 tStart = cand;
-            } else {
-                predicted = max(predicted, 48u); // no start from history: its cost is stale
             }
         }
     }

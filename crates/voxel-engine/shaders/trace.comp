@@ -16,7 +16,9 @@
 // the walk as it is now (1.96 ms): the descent from the root to the cell
 // a ray starts in - 4.5 of its 25 iterations - done by a loop of its own
 // that only tests a bit and fetches the child, 1.97 ms, the same image.
-// Fewer node fetches per ray, or fewer rays, is what would help.
+// Fewer node fetches per ray, or fewer rays, is what would help - or
+// the same fetches by neighbours: see schedule.comp for the order rays
+// are traced in.
 
 #extension GL_GOOGLE_include_directive : enable
 #ifdef TRACE_STATS
@@ -220,10 +222,6 @@ void main() {
                 atomicAdd(traceStats[112], 1u);
                 atomicAdd(traceStats[113], stThrough);
             }
-            // what the scheduler expected of it
-            uint pb = (entry.pix >> 12) & 15u;
-            atomicAdd(traceStats[80u + pb], 1u);
-            atomicAdd(traceStats[96u + pb], it);
         }
     }
 #endif

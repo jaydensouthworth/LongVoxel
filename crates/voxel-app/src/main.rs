@@ -954,10 +954,6 @@ fn main() -> Result<()> {
                 "by how far short of the hit the ray started, in footprints (<2, <4, ... >=128), share:iterations {}",
                 pair(8, 64, 72)
             );
-            log::info!(
-                "by the scheduler's cost bin (8, 10, 13, 16, ... 256+), share:iterations {}",
-                pair(16, 80, 96)
-            );
         }
         let s = steady(&times);
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
