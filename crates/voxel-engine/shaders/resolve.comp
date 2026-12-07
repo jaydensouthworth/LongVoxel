@@ -29,6 +29,12 @@ layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 14, rgba16f) uniform readonly image2D shaded;
 layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
+// pixels to trace out of turn next frame (see holes.comp)
+layout(std430, binding = 20) buffer HolesOut {
+    uint holeCountOut;
+    uint holePadOut[3];
+    uint holesOut[];
+};
 
 const float MAX_SAMPLES = 48.0;
 
@@ -122,13 +128,35 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
         return imageLoad(colorPrev, nearest);
     }
+    // Catmull-Rom over the 4x4 history pixels around the point. History is
+    // resampled again every frame the camera moves; bilinear, applied that
+    // often, wears fine detail down to mush, and the less often a pixel
+    // gets a fresh sample the further it wears. The cubic keeps it, held
+    // to the range of the four nearest so it cannot ring.
     vec2 f = fpos - vec2(ip0);
-    vec3 h00 = imageLoad(colorPrev, ip0).rgb;
-    vec3 h10 = imageLoad(colorPrev, ip0 + ivec2(1, 0)).rgb;
-    vec3 h01 = imageLoad(colorPrev, ip0 + ivec2(0, 1)).rgb;
-    vec3 h11 = imageLoad(colorPrev, ip0 + ivec2(1, 1)).rgb;
+    vec4 wx = vec4(((-0.5 * f.x + 1.0) * f.x - 0.5) * f.x,
+                   (1.5 * f.x - 2.5) * f.x * f.x + 1.0,
+                   ((-1.5 * f.x + 2.0) * f.x + 0.5) * f.x,
+                   (0.5 * f.x - 0.5) * f.x * f.x);
+    vec4 wy = vec4(((-0.5 * f.y + 1.0) * f.y - 0.5) * f.y,
+                   (1.5 * f.y - 2.5) * f.y * f.y + 1.0,
+                   ((-1.5 * f.y + 2.0) * f.y + 0.5) * f.y,
+                   (0.5 * f.y - 0.5) * f.y * f.y);
+    vec3 sum = vec3(0.0);
+    vec3 lo = vec3(1e30);
+    vec3 top = vec3(-1e30);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec3 c = imageLoad(colorPrev, clamp(ip0 + ivec2(i - 1, j - 1), ivec2(0), hi)).rgb;
+            sum += c * (wx[i] * wy[j]);
+            if (i >= 1 && i <= 2 && j >= 1 && j <= 2) {
+                lo = min(lo, c);
+                top = max(top, c);
+            }
+        }
+    }
     float n = imageLoad(colorPrev, nearest).a;
-    return vec4(mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y), n);
+    return vec4(clamp(sum, lo, top), n);
 }
 
 void main() {
@@ -136,7 +164,8 @@ void main() {
     uvec2 resu = uvec2(pc.params.zw);
     if (pix.x >= resu.x || pix.y >= resu.y) return;
     vec2 res = vec2(resu);
-    bool traced = isTraced(pix);
+    // traced by the pattern, or out of turn as one of last frame's holes
+    bool traced = isTraced(pix) || imageLoad(shaded, ivec2(pix)).a == tracedStamp();
     bool haveHistory = pc.misc.x > 0.5;
 
     ivec2 ip = ivec2(pix);
@@ -160,7 +189,14 @@ void main() {
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear
-            float aMin = mix(0.04, 0.12, clamp(motion * 4.0, 0.0, 1.0));
+            // ... and by as much as the frames this pixel waited for its
+            // sample: the image should respond as fast in time whatever
+            // share of it is traced each frame
+            // (both the weight and how soon it applies: what counts is
+            // how far the image has moved since this pixel's last sample)
+            float interval = exp2(float(traceMode()));
+            float moving = 1.0 - pow(0.88, interval);
+            float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
@@ -231,6 +267,10 @@ void main() {
             col = (imageLoad(shaded, d1).rgb + imageLoad(shaded, d2).rgb
                    + imageLoad(shaded, d3).rgb + imageLoad(shaded, d4).rgb) * 0.25;
             count = 0.0;
+            // a guess: have it traced next frame instead of waiting for
+            // the pattern to come round
+            uint k = atomicAdd(holeCountOut, 1u);
+            if (k < HOLE_CAP) holesOut[k] = pix.x | (pix.y << 16);
         }
     }
 

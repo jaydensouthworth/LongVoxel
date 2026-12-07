@@ -14,10 +14,30 @@ layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
 layout(std430, binding = 11) readonly buffer LcVals { uvec2 lcVals[]; };
 
+struct RayEntry {
+    uint pix;
+    float tStart;
+    float tGap0;
+    float tGap1;
+};
+layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+layout(push_constant) uniform PassParams {
+    uint rayBase; // list mode: first entry to shade
+    uint list;    // 0: the traced grid; 1: a ray list (the holes)
+} pp;
+
 const uint LC_NONE = 0xFFFFFFFFu;
 
 void main() {
-    uvec2 pix = tracedPixel(gl_GlobalInvocationID.xy);
+    uvec2 pix;
+    if (pp.list != 0u) {
+        uint e = rays[pp.rayBase + gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+                      + gl_LocalInvocationIndex].pix;
+        if (e == 0xFFFFFFFFu) return;
+        pix = uvec2(e & 0xFFFFu, e >> 16);
+    } else {
+        pix = tracedPixel(gl_GlobalInvocationID.xy);
+    }
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x >= res.x || pix.y >= res.y) return;
     ivec2 ip = ivec2(pix);
@@ -33,7 +53,7 @@ void main() {
     if (kind == 0u) {
         col = skyRadiance(dir);
     } else if (kind == 3u) {
-        imageStore(shaded, ip, vec4(pow(albedo, vec3(1.0 / 2.2)), 1.0));
+        imageStore(shaded, ip, vec4(pow(albedo, vec3(1.0 / 2.2)), tracedStamp()));
         return;
     } else {
         vec3 n = unpackNormal(g.g);
@@ -70,11 +90,11 @@ void main() {
         else if (mode == 8.0) col = albedo;
         else if (mode == 9.0) col = n * 0.5 + 0.5;
         if (mode >= 5.0) {
-            imageStore(shaded, ip, vec4(pow(col, vec3(1.0 / 2.2)), 1.0));
+            imageStore(shaded, ip, vec4(pow(col, vec3(1.0 / 2.2)), tracedStamp()));
             return;
         }
         float t = imageLoad(tImg, ip).r;
         col = aerialPerspective(col, dir, t * VOXEL_M);
     }
-    imageStore(shaded, ip, vec4(tonemap(col), 1.0));
+    imageStore(shaded, ip, vec4(tonemap(col), tracedStamp()));
 }

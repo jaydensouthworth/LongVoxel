@@ -22,6 +22,10 @@ struct RayEntry {
     float tGap1;
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+layout(push_constant) uniform PassParams {
+    uint rayBase; // first entry of the list this dispatch traces
+    uint unused;
+} pp;
 
 const uint KIND_SKY = 0u;
 const uint KIND_SURFACE = 1u;
@@ -34,7 +38,7 @@ uint packAlbedo(vec3 a, uint kind) {
 }
 
 void main() {
-    RayEntry entry = rays[gl_GlobalInvocationID.x];
+    RayEntry entry = rays[pp.rayBase + gl_GlobalInvocationID.x];
     if (entry.pix == 0xFFFFFFFFu) return;
     uvec2 pix = uvec2(entry.pix & 0xFFFFu, entry.pix >> 16);
     uvec2 res = uvec2(pc.params.zw);

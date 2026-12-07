@@ -81,7 +81,21 @@ uvec2 tracedPixel(uvec2 gid) {
     return gid;
 }
 
-// Is this pixel traced this frame?
+// What a pixel's shaded colour carries in alpha when it was traced this
+// frame (by the pattern or out of turn, as a hole).
+float tracedStamp() {
+    return float(uint(pc.misc.x) & 1023u) + 1.0;
+}
+
+// Pixels history could not supply are queued and traced the next frame,
+// whatever the pattern says. Their rays live after the tile list.
+const uint HOLE_CAP = 1u << 18;
+uint holeBase() {
+    uvec2 res = uvec2(pc.params.zw);
+    return ((res.x + 31u) / 32u) * ((res.y + 31u) / 32u) * 1024u;
+}
+
+// Is this pixel traced this frame by the pattern?
 bool isTraced(uvec2 pix) {
     int mode = traceMode();
     if (mode == 1) return ((pix.x + pix.y) & 1u) == (uint(pc.misc2.z) & 1u);

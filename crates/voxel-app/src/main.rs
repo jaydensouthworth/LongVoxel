@@ -42,7 +42,9 @@ struct Args {
     gen_bias: f32,
     view: bool,
     no_cb: bool,
-    quarter: bool,
+    /// Trace a checkerboard (every pixel every 2nd frame) instead of one
+    /// pixel of every 2x2 block.
+    half: bool,
     no_far: bool,
     fullscreen: bool,
     bench_secs: f32,
@@ -82,7 +84,7 @@ fn parse_args() -> Args {
         gen_bias: 1.0,
         view: false,
         no_cb: false,
-        quarter: false,
+        half: false,
         no_far: false,
         fullscreen: false,
         bench_secs: 0.0,
@@ -126,7 +128,8 @@ fn parse_args() -> Args {
             "--beam" => a.beam = true,
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
-            "--quarter" => a.quarter = true,
+            "--half" => a.half = true,
+            "--quarter" => a.half = false, // the default
             "--no-far" => a.no_far = true,
             "--fullscreen" => a.fullscreen = true,
             "--bench" => a.bench_secs = val().parse().unwrap(),
@@ -630,7 +633,7 @@ fn main() -> Result<()> {
                 debug: args.debug,
                 beam: args.beam,
                 checkerboard: !args.no_cb,
-                quarter: args.quarter,
+                quarter: !args.half,
                 temporal_start: !args.no_ts,
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
@@ -702,7 +705,7 @@ fn main() -> Result<()> {
         debug: args.debug,
         beam: args.beam,
         checkerboard: !args.no_cb,
-        quarter: args.quarter,
+        quarter: !args.half,
         temporal_start: !args.no_ts,
         clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
     };

@@ -39,6 +39,9 @@ const PYR_LEVELS: u32 = 8;
 /// history holds everything each pixel can ever return (must cover the
 /// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl).
 const REST_WARMUP: u32 = 18;
+/// Most pixels that can be traced out of turn in one frame (HOLE_CAP in
+/// frame.glsl).
+const HOLE_CAP: u32 = 1 << 18;
 /// The same with one pixel of every 2x2 traced per frame (a 32-frame
 /// cycle; NEAR_HOLD is 40 there).
 const REST_WARMUP_QUARTER: u32 = 34;
@@ -106,6 +109,9 @@ pub struct TraceRenderer {
     req_buf: Buffer,
     pyr_buf: Buffer,
     ray_buf: Buffer,
+    holes: [Buffer; 2],
+    hole_args: Buffer,
+    holes_pipeline: vk::Pipeline,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     dsets: [vk::DescriptorSet; 2],
@@ -208,16 +214,33 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
-            // one 8-byte entry per traced pixel, in 1024-ray tiles
+            // one 16-byte entry per traced pixel, in 1024-ray tiles, then
+            // the rays of pixels traced out of turn (holes)
             let ray_buf = gpu.create_buffer(
                 "ray-list",
-                (width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024 * 16,
+                ((width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024
+                    + HOLE_CAP as u64)
+                    * 16,
                 storage,
+                MemoryLocation::GpuOnly,
+            )?;
+            // hole queues (one filled by this frame's resolve, the other
+            // read by this frame's scheduler) and the dispatch sizes the
+            // scheduler works out for the passes that follow
+            let hole_usage = storage | vk::BufferUsageFlags::TRANSFER_DST;
+            let holes = [
+                gpu.create_buffer("holes-0", 16 + HOLE_CAP as u64 * 4, hole_usage, MemoryLocation::GpuOnly)?,
+                gpu.create_buffer("holes-1", 16 + HOLE_CAP as u64 * 4, hole_usage, MemoryLocation::GpuOnly)?,
+            ];
+            let hole_args = gpu.create_buffer(
+                "hole-dispatch",
+                32,
+                hole_usage | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
 
             let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16, 19, 20, 21];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -305,6 +328,9 @@ impl TraceRenderer {
                     (13, buf(&req_buf)),
                     (15, buf(&pyr_buf)),
                     (16, buf(&ray_buf)),
+                    (19, buf(&holes[1 - s])),
+                    (20, buf(&holes[s])),
+                    (21, buf(&hole_args)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -389,6 +415,7 @@ impl TraceRenderer {
             let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
             let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (8, 8))?;
             let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (32, 32))?;
+            let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
             let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
@@ -421,6 +448,9 @@ impl TraceRenderer {
                 req_buf,
                 pyr_buf,
                 ray_buf,
+                holes,
+                hole_args,
+                holes_pipeline,
                 dset_layout,
                 dpool,
                 dsets,
@@ -595,7 +625,8 @@ impl TraceRenderer {
                 self.height as f32,
             ],
             misc: [
-                (self.frame_index & 0xFFFF) as f32,
+                // 0 only on the very first frame (it means "no history")
+                if self.frame_index == 0 { 0.0 } else { ((self.frame_index - 1) % 0xFFFF + 1) as f32 },
                 self.world.root_size_vox,
                 setup.lod_bias,
                 setup.debug,
@@ -698,16 +729,31 @@ impl TraceRenderer {
                 let mem = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                    )
                     .dst_access_mask(
                         vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                            | vk::AccessFlags2::INDIRECT_COMMAND_READ,
                     );
                 d.cmd_pipeline_barrier2(
                     cb,
                     &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
                 );
             };
+            // which part of the ray list a trace or shade dispatch works on
+            let list_params = |ray_base: u32, list: u32| {
+                d.cmd_push_constants(
+                    cb,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&[ray_base, list]),
+                );
+            };
+            let hole_base = self.width.div_ceil(32) * self.height.div_ceil(32) * 1024;
 
             if !self.initialized {
                 // everything lives in GENERAL from here on; history and the
@@ -756,8 +802,13 @@ impl TraceRenderer {
                 d.cmd_fill_buffer(cb, self.lc_keys.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.lc_vals.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
+                d.cmd_fill_buffer(cb, self.holes[0].raw, 0, 16, 0);
+                d.cmd_fill_buffer(cb, self.holes[1].raw, 0, 16, 0);
+                d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
             }
+            // this frame's hole queue starts empty
+            d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);
             // empty the request queue (the rest of the header persists)
             d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
             transfer_to_compute();
@@ -824,9 +875,18 @@ impl TraceRenderer {
             compute_to_compute();
             stamp(3);
 
-            // trace the list, 64 rays a group (1024 / 64 groups per tile)
+            // rays for the pixels last frame's resolve had to guess
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.holes_pipeline);
+            d.cmd_dispatch(cb, HOLE_CAP.div_ceil(64), 1, 1);
+            compute_to_compute();
+
+            // trace the list, 64 rays a group (1024 / 64 groups per tile),
+            // then the holes
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_pipeline);
+            list_params(0, 0);
             d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
+            list_params(hole_base, 1);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
             stamp(4);
 
@@ -836,7 +896,10 @@ impl TraceRenderer {
             stamp(5);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
+            list_params(0, 0);
             d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
+            list_params(hole_base, 1);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
             compute_to_compute();
             stamp(6);
 
@@ -908,6 +971,7 @@ impl TraceRenderer {
                 self.light_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
+                self.holes_pipeline,
             ] {
                 gpu.device.destroy_pipeline(p, None);
             }
@@ -931,9 +995,13 @@ impl TraceRenderer {
             self.req_buf,
             self.pyr_buf,
             self.ray_buf,
+            self.hole_args,
         ] {
             gpu.destroy_buffer(buf);
         }
+        let [h0, h1] = self.holes;
+        gpu.destroy_buffer(h0);
+        gpu.destroy_buffer(h1);
         if let Some(b) = self.materials_buf {
             gpu.destroy_buffer(b);
         }
