@@ -99,6 +99,20 @@ fn hash2i(x: i64, z: i64, seed: u64) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Smooth noise in [0,1] with features about 0.8 m across: where the
+/// grass stands in tufts.
+fn tuft_noise(x: f64, z: f64, seed: u64) -> f64 {
+    let (gx, gz) = (x * 1.25, z * 1.25);
+    let (ix, iz) = (gx.floor(), gz.floor());
+    let (fx, fz) = (gx - ix, gz - iz);
+    let (sx, sz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+    let (ix, iz) = (ix as i64, iz as i64);
+    let at = |dx: i64, dz: i64| hashf(hash2i(ix + dx, iz + dz, seed ^ 0x7F17));
+    let a = at(0, 0) + (at(1, 0) - at(0, 0)) * sx;
+    let b = at(0, 1) + (at(1, 1) - at(0, 1)) * sx;
+    a + (b - a) * sz
+}
+
 fn hashf(h: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
@@ -1758,8 +1772,26 @@ impl VoxelSource for AlpineSource {
                         (z / v).floor() as i64,
                         self.seed ^ 0x6A55,
                     );
-                    if hashf(hv) < 0.30 {
-                        0.05 + 0.18 * hashf(hv.rotate_left(23))
+                    // A turf, not a field of pegs: more than half the
+                    // ground carries a blade, most of them one voxel
+                    // high, in tufts the best part of a metre across
+                    // where they stand thicker and taller. (Sparse tall
+                    // blades leave the ground between them in a well of
+                    // shadow, and the meadow reads as black with green
+                    // dots on it.)
+                    let tuft = tuft_noise(x, z, self.seed);
+                    if hashf(hv) < 0.42 + 0.40 * tuft {
+                        let r = hashf(hv.rotate_left(23));
+                        let tall = 0.10 + 0.22 * tuft; // share over one voxel
+                        if r < 1.0 - tall {
+                            0.06
+                        } else if r < 1.0 - tall * 0.35 {
+                            0.12
+                        } else if r < 1.0 - tall * 0.08 {
+                            0.18
+                        } else {
+                            0.23
+                        }
                     } else {
                         0.0
                     }
@@ -1827,7 +1859,7 @@ impl VoxelSource for AlpineSource {
                         );
                         let r = hashf(bh);
                         let top = y_mid + v >= hc + blade_h;
-                        mats[bit] = if top && r < 0.045 && hc < snow - 150.0 {
+                        mats[bit] = if top && r < 0.022 && hc < snow - 150.0 {
                             match bh >> 61 {
                                 0..=3 => mat::FLOWER_YELLOW,
                                 4 | 5 => mat::FLOWER_WHITE,

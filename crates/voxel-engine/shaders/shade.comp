@@ -78,6 +78,12 @@ void main() {
         if (kind == 2u) {
             // foliage: wrapped diffuse plus light leaking through from behind
             diff = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0);
+            // Leaves pass on some of the light that falls on them, and
+            // what they shade is lit by them in turn: under a canopy, or
+            // down between grass blades, it is dim and green, not black.
+            // A share of what is blocked arrives anyway.
+            sunVis += (1.0 - sunVis) * 0.07;
+            skyVis += (1.0 - skyVis) * 0.22;
         } else {
             diff = max(ndl, 0.0);
         }
