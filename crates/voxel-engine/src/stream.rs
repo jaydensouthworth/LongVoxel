@@ -74,6 +74,91 @@ pub enum Target {
     Normals,
 }
 
+/// A batch of GPU writes ready to record: one blob for the staging buffer
+/// and, per target (nodes, materials, normals), copy regions that do not
+/// overlap one another - so a frame records it with one copy command per
+/// target and no bookkeeping. Packets must be applied in order.
+#[derive(Default)]
+pub struct Packet {
+    pub blob: Vec<u8>,
+    /// (offset in `blob`, destination byte offset, length)
+    pub regions: [Vec<(u32, u64, u32)>; 3],
+}
+
+/// Largest packet: a frame takes whole packets, so this is the grain of
+/// the per-frame upload budget.
+const PACKET_BYTES: usize = 512 << 10;
+
+/// Packs the streamer's writes into packets. Later writes do overwrite
+/// earlier ones (a block, then one node of it; a freed block's address
+/// reused): inside one packet the later bytes simply replace the earlier
+/// ones, so the order of a packet's regions never matters.
+#[derive(Default)]
+struct Packer {
+    blob: Vec<u8>,
+    /// per target: destination offset -> (length, offset in blob)
+    spans: [std::collections::BTreeMap<u64, (u32, u32)>; 3],
+    done: Vec<Packet>,
+}
+
+impl Packer {
+    fn push(&mut self, w: &Write) {
+        let t = match w.target {
+            Target::Nodes => 0,
+            Target::Mats => 1,
+            Target::Normals => 2,
+        };
+        let (lo, n) = (w.offset, w.data.len() as u64);
+        if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() {
+            self.close();
+        }
+        // an earlier region that covers the start of this one?
+        if let Some((&d, &(len, src))) = self.spans[t].range(..=lo).next_back() {
+            if lo < d + len as u64 {
+                if lo + n <= d + len as u64 {
+                    // inside it: replace those bytes
+                    let at = src as usize + (lo - d) as usize;
+                    self.blob[at..at + w.data.len()].copy_from_slice(&w.data);
+                    return;
+                }
+                self.close(); // straddles its end: start afresh
+            }
+        }
+        // earlier regions that start inside this one
+        let inside: Vec<(u64, u32)> = self.spans[t]
+            .range(lo..lo + n)
+            .map(|(&d, &(len, _))| (d, len))
+            .collect();
+        if inside.iter().any(|&(d, len)| d + len as u64 > lo + n) {
+            self.close();
+        } else {
+            for (d, _) in inside {
+                self.spans[t].remove(&d); // superseded: its bytes are dead
+            }
+        }
+        let src = self.blob.len() as u32;
+        self.blob.extend_from_slice(&w.data);
+        self.spans[t].insert(lo, (n as u32, src));
+    }
+
+    fn close(&mut self) {
+        if self.blob.is_empty() {
+            return;
+        }
+        let mut p = Packet {
+            blob: std::mem::take(&mut self.blob),
+            regions: Default::default(),
+        };
+        for t in 0..3 {
+            p.regions[t] = std::mem::take(&mut self.spans[t])
+                .into_iter()
+                .map(|(d, (len, src))| (src, d, len))
+                .collect();
+        }
+        self.done.push(p);
+    }
+}
+
 /// Bytes to copy into one of the world's GPU buffers.
 pub struct Write {
     pub target: Target,
@@ -188,7 +273,7 @@ struct Shared {
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
     planned_gen: AtomicU64,
-    queue: Mutex<VecDeque<Write>>,
+    queue: Mutex<VecDeque<Packet>>,
     stop: AtomicBool,
     idle: AtomicBool,
     stats: StreamStats,
@@ -257,6 +342,7 @@ impl Streamer {
             gen_angle: init.gen_angle,
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             pending: HashMap::new(),
+            pending_coarsen: HashMap::new(),
             recheck: Vec::new(),
             last_cam: init.built_for,
             seen_out_of_space: 0,
@@ -282,18 +368,18 @@ impl Streamer {
         }
     }
 
-    /// Take queued GPU writes, oldest first, up to about `max_bytes`
-    /// (always at least one if any are waiting). They must be applied in
-    /// the order returned, before the next frame traces.
-    pub fn drain(&self, max_bytes: usize) -> Vec<Write> {
+    /// Take queued GPU updates, oldest first, up to about `max_bytes`
+    /// (always at least one packet if any are waiting). They must be
+    /// applied in the order returned, before the next frame traces.
+    pub fn drain(&self, max_bytes: usize) -> Vec<Packet> {
         let mut q = self.shared.queue.lock().unwrap();
         let mut out = Vec::new();
         let mut bytes = 0usize;
-        while let Some(w) = q.front() {
-            if !out.is_empty() && bytes + w.data.len() > max_bytes {
+        while let Some(p) = q.front() {
+            if !out.is_empty() && bytes + p.blob.len() > max_bytes {
                 break;
             }
-            bytes += w.data.len();
+            bytes += p.blob.len();
             out.push(q.pop_front().unwrap());
         }
         self.shared.stats.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -475,6 +561,10 @@ struct Worker {
     gen_angle: f64,
     hysteresis: f64,
     pending: HashMap<Key, Task>,
+    /// Coarsening waits apart from everything else: there is usually a lot
+    /// of it, none of it urgent, and the urgent work must not have to wade
+    /// through it every pass.
+    pending_coarsen: HashMap<Key, Task>,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
@@ -539,7 +629,10 @@ impl Worker {
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
             self.shared.stats.select_us.fetch_add(us(t1, t2), Ordering::Relaxed);
-            self.shared.stats.pending.store(self.pending.len(), Ordering::Relaxed);
+            self.shared
+                .stats
+                .pending
+                .store(self.pending.len() + self.pending_coarsen.len(), Ordering::Relaxed);
             if batch.is_empty() {
                 self.shared.planned_gen.store(cam_gen, Ordering::Relaxed);
                 self.shared.idle.store(true, Ordering::Relaxed);
@@ -699,9 +792,16 @@ impl Worker {
                 .stats
                 .apply_us
                 .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
-            let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
+            // pack this pass's writes for the render thread, here, where
+            // the time is free
+            let mut packer = Packer::default();
+            for w in &writes {
+                packer.push(w);
+            }
+            packer.close();
+            let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
             self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.shared.queue.lock().unwrap().extend(writes);
+            self.shared.queue.lock().unwrap().extend(packer.done);
             self.shared
                 .stats
                 .nodes_top
@@ -751,7 +851,13 @@ impl Worker {
         }
         drop(nodes);
         for t in found {
-            self.pending.insert(t.key, t);
+            if t.kind == Kind::Coarsen {
+                self.pending.remove(&t.key);
+                self.pending_coarsen.insert(t.key, t);
+            } else {
+                self.pending_coarsen.remove(&t.key);
+                self.pending.insert(t.key, t);
+            }
         }
         self.last_cam = cam;
     }
@@ -897,16 +1003,16 @@ impl Worker {
         // A big backlog is worked off in bigger batches: each pass costs a
         // scan of everything pending, and with the camera far ahead of the
         // tree the order within a batch matters less than getting through.
-        let batch_size = (self.pending.len() / 6).clamp(BATCH, BATCH * 5);
-        let mut refine: Vec<Task> = Vec::new();
-        let mut coarsen: Vec<Task> = Vec::new();
-        for t in self.pending.values() {
-            if t.kind != Kind::Coarsen {
-                refine.push(*t);
-            } else if coarsen.len() < batch_size * 2 {
-                coarsen.push(*t); // any will do: coarsening has no order
-            }
-        }
+        let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
+            .clamp(BATCH, BATCH * 5);
+        let mut refine: Vec<Task> = self.pending.values().copied().collect();
+        // any will do: coarsening has no order
+        let coarsen: Vec<Task> = self
+            .pending_coarsen
+            .values()
+            .take(batch_size * 2)
+            .copied()
+            .collect();
         // only the head of the list is needed in order (twice a batch, as
         // some will turn out to be stale)
         let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
@@ -916,10 +1022,12 @@ impl Worker {
         }
         refine.sort_unstable_by(by_prio);
         let mut batch = Vec::with_capacity(batch_size);
-        // refinement first, but a quarter of the batch is kept for
+        // refinement first, but a third of the batch is kept for
         // coarsening (all of it when memory ran out), which also takes
-        // whatever refinement leaves unused
-        let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 4 });
+        // whatever refinement leaves unused: a coarsening is one sampled
+        // block against a refinement's dozen, and it is what hands memory
+        // back
+        let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 3 });
         for mut t in refine {
             if batch.len() >= batch_size - coarsen_share {
                 break;
@@ -933,7 +1041,7 @@ impl Worker {
             if batch.len() >= batch_size {
                 break;
             }
-            self.pending.remove(&t.key);
+            self.pending_coarsen.remove(&t.key);
             if valid(&mut t) {
                 batch.push(t);
             }

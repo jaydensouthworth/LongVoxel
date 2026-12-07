@@ -212,11 +212,35 @@ void main() {
             float stored = imageLoad(tNearPrev, ivec2(q)).r;
             age = floatBitsToUint(stored) & NEAR_AGE_MASK;
             held = nearDepth(stored) - pc.tops.z; // the camera may have closed in
+            // The depth was fetched where this pixel's *direction* was,
+            // which is where its content was only if that content is far
+            // enough not to have shifted. Something near has moved on by
+            // its parallax: holding its depth here would leave a trail of
+            // "something close" behind every silhouette for as long as
+            // the hold lasts, and every ray in the trail would start far
+            // too early. (The temporal start looks for near content where
+            // it actually came from; see schedule.comp.)
+            vec3 dv = (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
+            vec3 v = dv + dir * max(held, 1.0);
+            float fz = dot(v, pc.prevForward.xyz);
+            if (fz > 1e-3) {
+                vec2 was = (vec2(dot(v, pc.prevRight.xyz) / (fz * pc.params.x * pc.params.y),
+                                 -dot(v, pc.prevUp.xyz) / (fz * pc.params.x)) * 0.5 + 0.5) * res;
+                if (dot(was - q, was - q) > 1.0) age = NEAR_HOLD;
+            } else {
+                age = NEAR_HOLD;
+            }
         }
     }
     float keep;
     uint keepAge;
-    if (age < NEAR_HOLD && held < seen) {
+    if (traced && age < NEAR_HOLD && seen <= held * 1.0005 + 0.05) {
+        // a ray has reached the held depth again (to within rounding: a
+        // ray that started somewhere else arrives at the same surface a
+        // few bits off) - confirmed, and good for another cycle
+        keep = min(held, seen);
+        keepAge = 0u;
+    } else if (age < NEAR_HOLD && held < seen) {
         keep = held;
         keepAge = age + 1u;
     } else if (traced) {

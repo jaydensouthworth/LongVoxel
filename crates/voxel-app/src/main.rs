@@ -27,6 +27,11 @@ struct Args {
     out: std::path::PathBuf,
     frames: u32,
     pos: Option<Vec3>,
+    /// Camera position, when not the point the world was built around
+    /// (the streamer brings the detail there).
+    view_pos: Option<Vec3>,
+    /// Put the camera this many meters above the ground under it.
+    agl: Option<f32>,
     yaw_deg: f32,
     pitch_deg: f32,
     depth: u32,
@@ -64,6 +69,8 @@ fn parse_args() -> Args {
         out: "out.png".into(),
         frames: 48,
         pos: None,
+        view_pos: None,
+        agl: None,
         yaw_deg: 180.0,
         pitch_deg: -6.0,
         depth: 10,
@@ -106,6 +113,8 @@ fn parse_args() -> Args {
             "--out" => a.out = val().into(),
             "--frames" => a.frames = val().parse().unwrap(),
             "--pos" => a.pos = Some(vec3(val())),
+            "--view-pos" => a.view_pos = Some(vec3(val())),
+            "--agl" => a.agl = Some(val().parse().unwrap()),
             "--yaw" => a.yaw_deg = val().parse().unwrap(),
             "--pitch" => a.pitch_deg = val().parse().unwrap(),
             "--depth" => a.depth = val().parse().unwrap(),
@@ -295,7 +304,7 @@ fn stream_test(
         bytes += streamer
             .drain(usize::MAX)
             .iter()
-            .map(|w| w.data.len())
+            .map(|p| p.blob.len())
             .sum::<usize>();
         if streamer.settled() {
             break;
@@ -427,6 +436,14 @@ fn main() -> Result<()> {
         Vec3::new(best.0 as f32, y, best.1 as f32)
     });
     let gen_angle = (pix_angle * args.gen_bias) as f64;
+    // where the camera starts: the build anchor unless told otherwise
+    let cam_pos = {
+        let mut p = args.view_pos.unwrap_or(pos);
+        if let Some(agl) = args.agl {
+            p.y = near_src.height_m(p.x as f64, p.z as f64, 0.1).0 as f32 + agl;
+        }
+        p
+    };
 
     let mut world = cached_world(
         &format!(
@@ -623,7 +640,7 @@ fn main() -> Result<()> {
                 materials: registry,
                 env,
                 light_budget: args.light_budget,
-                spawn: pos,
+                spawn: cam_pos,
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
             },
@@ -643,7 +660,7 @@ fn main() -> Result<()> {
     renderer.inner.light_budget = args.light_budget;
 
     let cam = Camera {
-        pos,
+        pos: cam_pos,
         yaw: args.yaw_deg.to_radians(),
         pitch: args.pitch_deg.to_radians(),
         fov_y,

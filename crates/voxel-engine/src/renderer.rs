@@ -120,6 +120,8 @@ pub struct TraceRenderer {
     last_parity: usize,
     prev_cam: Option<[[f32; 4]; 4]>,
     rest_frames: u32,
+    /// The world's buffers were edited since the last frame.
+    world_dirty: bool,
     world: WorldInfo,
     env: Environment,
     /// Refinement samples per frame the lighting cache aims for. Texels
@@ -433,6 +435,7 @@ impl TraceRenderer {
                 last_parity: 0,
                 prev_cam: None,
                 rest_frames: 0,
+                world_dirty: false,
                 world: WorldInfo {
                     root_size_vox: 0.0,
                     far: [0.0; 4],
@@ -528,6 +531,14 @@ impl TraceRenderer {
         &self.color[self.last_parity]
     }
 
+    /// Tell the renderer that the world it traces has just been edited
+    /// (streamed updates applied). Depth history describes the world as it
+    /// was: until the edits stop, the image is treated like one in motion,
+    /// and the exact resting image is rebuilt once they have.
+    pub fn note_world_changed(&mut self) {
+        self.world_dirty = true;
+    }
+
     /// Is the temporal start in effect for the frame about to be recorded?
     /// While moving it always is. Once the camera rests it pauses for one
     /// jitter cycle so every pixel's history is rebuilt from unaccelerated
@@ -598,7 +609,13 @@ impl TraceRenderer {
                 self.light_samples as f32,
                 if ts { 1.0 } else { 0.0 },
             ],
-            light2: [self.light_budget as f32, 0.0, 0.0, 0.0],
+            light2: [
+                self.light_budget as f32,
+                // the camera has not moved at all since the last frame
+                if prev == cam && !self.world_dirty { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
             tops: [
                 self.world.near_top_vox,
                 self.world.far_top,
@@ -628,7 +645,7 @@ impl TraceRenderer {
             b.y_axis.extend(0.0).to_array(),
             b.z_axis.extend(0.0).to_array(),
         ];
-        let moved = self.prev_cam.is_some_and(|p| p != pose);
+        let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
         let ts = self.temporal_start_active(setup, moved);
         let fp = self.frame_params(setup, parity, ts);
         let off = parity * UBO_SLOT as usize;
@@ -827,6 +844,7 @@ impl TraceRenderer {
         }
 
         self.rest_frames = if moved { 0 } else { self.rest_frames + 1 };
+        self.world_dirty = false;
         self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
         self.last_parity = parity;
         self.frame_index += 1;

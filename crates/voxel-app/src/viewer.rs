@@ -90,6 +90,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         time0: Instant::now(),
         needs_recreate: false,
         gpu_times: Vec::with_capacity(4096),
+        phases: Vec::with_capacity(4096),
         exit_requested: false,
     };
     app.cam.pos = app.cfg.spawn;
@@ -118,6 +119,11 @@ struct App {
     speed: f32, // m/s
     last_frame: Instant,
     dts: Vec<f32>,
+    /// Per frame, in step with `dts`: CPU milliseconds spent before the
+    /// fence (camera, stream drain), waiting on the fence (GPU backlog),
+    /// acquiring the swapchain image, recording world uploads, recording
+    /// the render passes, submitting and presenting; and upload bytes.
+    phases: Vec<[f32; 7]>,
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
@@ -355,6 +361,7 @@ impl App {
             streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
         }
         let stream_writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
+        let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let frame = &self.frames[slot];
@@ -384,6 +391,7 @@ impl App {
                     }
                     Err(e) => return Err(e.into()),
                 };
+            let t_acquire = Instant::now();
             d.reset_fences(&[fence])?;
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(
@@ -395,8 +403,13 @@ impl App {
             self.world
                 .as_mut()
                 .unwrap()
-                .record_writes(d, cb, slot, &stream_writes)?;
+                .record_packets(d, cb, slot, &stream_writes)?;
+            if !stream_writes.is_empty() {
+                renderer.note_world_changed();
+            }
+            let t_writes = Instant::now();
             renderer.record(d, cb, &setup, true)?;
+            let t_record = Instant::now();
             let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
@@ -494,6 +507,18 @@ impl App {
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
                 Err(e) => return Err(e.into()),
+            }
+            if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+                let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
+                self.phases.push([
+                    ms(now, t_begin),
+                    ms(t_begin, t_fence),
+                    ms(t_fence, t_acquire),
+                    ms(t_acquire, t_writes),
+                    ms(t_writes, t_record),
+                    ms(t_record, Instant::now()),
+                    upload_bytes as f32 / 1e6,
+                ]);
             }
             // hitch forensics: when a frame blew past 40 ms, say which
             // phase ate it (CPU-side; the fence wait covers GPU backlog)
@@ -758,6 +783,28 @@ impl ApplicationHandler for App {
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
                 );
+                // CPU-side view: what the frame loop spent its time on,
+                // on average and in the slowest 1% of frames (dt is the
+                // time since the previous frame started, so a slow frame
+                // shows in the phases of the frame before it)
+                if self.phases.len() == self.dts.len() {
+                    let dts = &self.dts[skip..];
+                    let ph = &self.phases[skip..];
+                    let mut order: Vec<usize> = (1..dts.len()).collect();
+                    order.sort_by(|&a, &b| dts[b].partial_cmp(&dts[a]).unwrap());
+                    let worst = &order[..(order.len() / 100).max(1)];
+                    let mean_all = |k: usize| ph.iter().map(|p| p[k]).sum::<f32>() / ph.len() as f32;
+                    let mean_worst =
+                        |k: usize| worst.iter().map(|&i| ph[i - 1][k]).sum::<f32>() / worst.len() as f32;
+                    let line = |f: &dyn Fn(usize) -> f32| {
+                        format!(
+                            "pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} submit+present {:.2} ms, {:.2} MB uploaded",
+                            f(0), f(1), f(2), f(3), f(4), f(5), f(6)
+                        )
+                    };
+                    log::info!("BENCH cpu, all frames:  {}", line(&mean_all));
+                    log::info!("BENCH cpu, slowest 1%:  {}", line(&mean_worst));
+                }
                 // GPU-side view of the same frames: where the time goes
                 let g = &self.gpu_times[skip.min(self.gpu_times.len())..];
                 if g.len() > 100 {

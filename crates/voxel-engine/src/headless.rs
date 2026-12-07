@@ -43,14 +43,17 @@ impl HeadlessRenderer {
         &mut self,
         gpu: &Gpu,
         world: &mut crate::gpu_world::GpuWorld,
-        writes: &[crate::stream::Write],
+        packets: &[crate::stream::Packet],
         setup: &FrameSetup,
     ) -> Result<PassTimes> {
         let inner = &mut self.inner;
+        if !packets.is_empty() {
+            inner.note_world_changed();
+        }
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             recorded = world
-                .record_writes(d, cb, 0, writes)
+                .record_packets(d, cb, 0, packets)
                 .and_then(|()| inner.record(d, cb, setup, true));
         })?;
         let parity = recorded?;

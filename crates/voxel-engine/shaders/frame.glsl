@@ -20,7 +20,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ambSide;     // ... on a vertical surface
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)
     vec4 light;       // x = cache stamp, y = request queue capacity, z = samples to converge, w = temporal start enabled
-    vec4 light2;      // x = refinement samples per frame (budget)
+    vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest
     vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)
 } pc;
 
