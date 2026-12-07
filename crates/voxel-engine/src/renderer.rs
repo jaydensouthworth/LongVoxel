@@ -163,6 +163,12 @@ pub struct TraceRenderer {
     pub light_samples: u32,
 }
 
+/// The resolve pass's work groups: wide and flat. In flight the stage
+/// takes 0.54 ms with 32x4, 64x2 or 128x1, 0.56-0.58 with 32x8 and 16x8,
+/// 0.60 and more with 16x16 or larger - and 0.91 with 8x4. (The shapes of
+/// the hold and shade passes make no difference that can be measured.)
+const RESOLVE_GROUP: (u32, u32) = (32, 4);
+
 /// A number for shader experiments (`pc.atmo.w`), from `LV_KNOB`: lets
 /// variants of a pass be compared without rebuilding. 0 when unset.
 fn experiment_knob() -> f32 {
@@ -508,7 +514,7 @@ impl TraceRenderer {
             let trace_stats_pipeline = make_pipeline(gpu, shaders::TRACE_STATS, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
-            let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, (16, 8))?;
+            let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
 
             let mut query_pools = [vk::QueryPool::null(); 2];
             for qp in &mut query_pools {
@@ -1064,7 +1070,12 @@ impl TraceRenderer {
                 compute_to_compute();
             }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
-            d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
+            d.cmd_dispatch(
+                cb,
+                self.width.div_ceil(RESOLVE_GROUP.0),
+                self.height.div_ceil(RESOLVE_GROUP.1),
+                1,
+            );
             stamp(7);
 
             // make the result readable by blits/copies
