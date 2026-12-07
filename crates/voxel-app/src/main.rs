@@ -201,6 +201,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         light: m(|t| t.light),
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
+        setup: m(|t| t.setup),
     }
 }
 

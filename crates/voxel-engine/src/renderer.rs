@@ -32,7 +32,7 @@ const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
 const UBO_SLOT: u64 = 512;
-const TIMESTAMPS: u32 = 8;
+const TIMESTAMPS: u32 = 9;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -84,6 +84,9 @@ pub struct PassTimes {
     pub light: f64,
     pub shade: f64,
     pub resolve: f64,
+    /// What the frame does before its first pass (resets, clears): not a
+    /// pass, and not in `total`.
+    pub setup: f64,
 }
 
 impl PassTimes {
@@ -769,6 +772,7 @@ impl TraceRenderer {
                     d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, i);
                 }
             };
+            stamp(8);
             let transfer_to_compute = || {
                 let mem = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
@@ -1067,6 +1071,7 @@ impl TraceRenderer {
             light: ms(4, 5),
             shade: ms(5, 6),
             resolve: ms(6, 7),
+            setup: ms(8, 0),
         }))
     }
 

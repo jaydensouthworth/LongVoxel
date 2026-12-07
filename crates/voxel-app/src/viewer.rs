@@ -940,7 +940,8 @@ impl ApplicationHandler for App {
                     let mut totals: Vec<f64> = g.iter().map(|t| t.total()).collect();
                     totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     log::info!(
-                        "BENCH gpu ms: pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} | total avg {:.2}, p99 {:.2}, max {:.2}",
+                        "BENCH gpu ms: before the passes {:.2} | pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} | total avg {:.2}, p99 {:.2}, max {:.2}",
+                        mean(|t| t.setup),
                         mean(|t| t.pyramid), mean(|t| t.beam), mean(|t| t.schedule), mean(|t| t.trace), mean(|t| t.light),
                         mean(|t| t.shade), mean(|t| t.resolve),
                         totals.iter().sum::<f64>() / m,
