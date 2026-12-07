@@ -870,6 +870,19 @@ fn main() -> Result<()> {
             let px = renderer.read_pixels(&gpu)?;
             save_png(std::path::Path::new(&pre), args.width, args.height, &px)?;
         }
+        if let (Ok(frozen), true) = (std::env::var("LV_FROZEN"), streaming) {
+            // diagnostic: the view the motion ends on, drawn to convergence
+            // with the tree as the streamer had left it at that moment.
+            // Against the settled frame, that is exactly what its lag
+            // costs on screen.
+            streamer.pause(true);
+            for _ in 0..300 {
+                frame(&mut renderer, camera)?;
+            }
+            let px = renderer.read_pixels(&gpu)?;
+            save_png(std::path::Path::new(&frozen), args.width, args.height, &px)?;
+            streamer.pause(false);
+        }
         if args.settle && streaming {
             // hold the final view until the LOD has caught up, then long
             // enough for lighting and the temporal resolve to converge

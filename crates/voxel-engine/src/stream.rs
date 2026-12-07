@@ -375,6 +375,8 @@ struct Shared {
     planned_gen: AtomicU64,
     queue: Mutex<VecDeque<Packet>>,
     stop: AtomicBool,
+    /// The worker does nothing while this is set (see `Streamer::pause`).
+    paused: AtomicBool,
     idle: AtomicBool,
     stats: StreamStats,
     near_root_size: u64,
@@ -425,6 +427,7 @@ impl Streamer {
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             idle: AtomicBool::new(false),
             stats: StreamStats::default(),
             near_root_size,
@@ -519,6 +522,13 @@ impl Streamer {
     /// goes first.
     pub fn set_view(&self, forward: [f64; 3]) {
         *self.shared.view.lock().unwrap() = Some(forward);
+    }
+
+    /// Hold the tree as it is (once the pass in hand is done) or let it
+    /// follow the camera again. For looking at what the streamer has and
+    /// has not got to: nothing an application needs.
+    pub fn pause(&self, on: bool) {
+        self.shared.paused.store(on, Ordering::Relaxed);
     }
 
     /// Take queued GPU updates, oldest first, up to about `max_bytes`
@@ -996,6 +1006,10 @@ impl Worker {
             .and_then(|v| v.parse().ok())
             .unwrap_or(LOOKAHEAD_S);
         while !self.shared.stop.load(Ordering::Relaxed) {
+            if self.shared.paused.load(Ordering::Relaxed) {
+                std::thread::sleep(nap);
+                continue;
+            }
             let (eye, cam_gen) = {
                 let c = self.shared.camera.lock().unwrap();
                 (*c, self.shared.cam_gen.load(Ordering::Relaxed))
@@ -1443,7 +1457,10 @@ impl Worker {
                 return None;
             }
             // in view: within a generous cone of the view direction, or
-            // close enough that a turn of the head would show it
+            // close enough that a turn of the head would show it. (The
+            // frustum itself instead, widened by 15 degrees, changes
+            // nothing at 160 or 320 m/s: what is on screen alone is more
+            // than can be built - tools/measure/lod_lag.sh.)
             let half = t.key.size as f64 * 0.5;
             let v = [0, 1, 2].map(|i| t.key.origin[i] as f64 + half - a[i]);
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

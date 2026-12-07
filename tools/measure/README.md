@@ -16,3 +16,7 @@ window; check that no other instance of the viewer holds the GPU first.
   of the above for sharp turns, a ridge line against the sky, and the forest.
 - `ray_stats.sh <vista|ground|flight|walk|strafe|turn>...` - what the trace
   pass's rays do (`--debug 2`): iterations, start slack, water, farthest hit.
+- `lod_lag.sh <label> <bench speed>` - what the streamer's lag costs on
+  screen: the view a fast flight ends on, with the tree frozen as the
+  streamer left it, against the same view once it has caught up. Prints
+  the speed actually flown (the path advances per frame).
