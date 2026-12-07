@@ -814,10 +814,13 @@ fn main() -> Result<()> {
                 // what the rays did, over the second half of the run
                 let st = renderer.take_trace_stats();
                 if i >= args.frames / 2 {
+                    let far_before = ray_stats[126];
                     for (a, b) in ray_stats.iter_mut().zip(st) {
                         *a += b as u64;
                     }
+                    ray_stats[126] = far_before;
                     ray_stats[127] = st[127] as u64;
+                    ray_stats[126] = ray_stats[126].max(st[126] as u64);
                     ray_frames += 1;
                 }
             }
@@ -920,6 +923,12 @@ fn main() -> Result<()> {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
+            let far_m = f32::from_bits(ray_stats[126] as u32) as f64 * VOXEL_SIZE_M as f64;
+            log::info!(
+                "farthest surface on screen: {:.0} km ({:.0} miles)",
+                far_m / 1000.0,
+                far_m / 1609.344
+            );
             log::info!(
                 "by how far short of the hit the ray started, in footprints (<2, <4, ... >=128), share:iterations {}",
                 pair(8, 64, 72)

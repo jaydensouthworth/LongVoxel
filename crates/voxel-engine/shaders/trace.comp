@@ -135,6 +135,9 @@ void main() {
         atomicAdd(traceStats[b + 8u + min(it / 8u, 23u)], 1u);
         if (b == 0u) {
             traceStats[127] = gl_SubgroupSize;
+            // the farthest surface any ray reached (near voxels; positive
+            // floats order as their bits do)
+            if (hit.valid) atomicMax(traceStats[126], floatBitsToUint(hit.t * scale));
             // how far short of the hit the ray started, in footprints,
             // and what such rays cost
             if (stT > 0.0 && tStart > 0.0) {
