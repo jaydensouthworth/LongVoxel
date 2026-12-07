@@ -566,6 +566,19 @@ impl Streamer {
         out
     }
 
+    /// What to copy to the GPU this frame: a share of what is waiting,
+    /// not all of it. The streamer lands a pass's changes at once, every
+    /// few frames, and a frame that takes megabytes of them is the slow
+    /// one - the copies, and then every ray that meets what changed. A
+    /// twelfth of the queue a frame keeps up with any rate the streamer
+    /// can produce (the queue settles at twelve frames' worth, 40 ms)
+    /// and takes the peaks off: flying at 160 m/s the slowest 1% of
+    /// frames went from 6.9 to 6.0 ms. At 40 m/s it changes nothing.
+    pub fn drain_some(&self, most: usize) -> Vec<Packet> {
+        let waiting = self.shared.stats.queued_bytes.load(Ordering::Relaxed);
+        self.drain((waiting / 12).clamp(192 << 10, most))
+    }
+
     /// Nothing to do and nothing waiting: the tree matches the camera.
     pub fn settled(&self) -> bool {
         self.shared.idle.load(Ordering::Relaxed)
@@ -1065,6 +1078,20 @@ const PLAN_STEP_WAIT: std::time::Duration = std::time::Duration::from_millis(50)
 /// from scratch as a check.
 const PLAN_CHECK_REST: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Called on each of the streamer's worker threads as it starts: they
+/// take what the machine has left, never a core the thread drawing frames
+/// is waiting for.
+fn yield_to_rendering() {
+    #[cfg(target_os = "linux")]
+    {
+        // (a thread may always lower its own priority)
+        unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+        }
+    }
+}
+
 impl Worker {
     fn run(&mut self) {
         let threads = std::thread::available_parallelism()
@@ -1073,18 +1100,29 @@ impl Worker {
         // Generation runs beside planning and selection (below), each on
         // threads of its own: work handed to a busy pool from outside
         // waits until the pool has nothing else to do.
-        // (Of 14: six to plan, eight to generate. With three planning, the
-        // plan becomes what everything waits for.)
+        // (Of 14: six to plan. With three planning, the plan becomes what
+        // everything waits for.)
         let plan_threads = (threads * 3 / 7).max(1);
-        let gen_threads = threads.saturating_sub(plan_threads).max(1);
+        // ... and generation, which is what the streamer waits for at
+        // speed, on all but four of the machine's threads: planning is
+        // busy a tenth of the time, and its threads are otherwise idle.
+        // (Of 16: twelve. Eight, one to a core, leave the second thread
+        // of each unused: 9% slower over a fast flight, and a fifth more
+        // of the screen still waiting for its detail when it ends.)
+        let gen_threads = std::env::var("LV_GEN_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or((threads + 2).saturating_sub(4).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(plan_threads)
             .thread_name(|i| format!("lod-plan-{i}"))
+            .start_handler(|_| yield_to_rendering())
             .build()
             .expect("stream pool");
         let gen_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(gen_threads)
             .thread_name(|i| format!("lod-gen-{i}"))
+            .start_handler(|_| yield_to_rendering())
             .build()
             .expect("stream pool");
         // What a pass changed is packed for the render thread on a thread

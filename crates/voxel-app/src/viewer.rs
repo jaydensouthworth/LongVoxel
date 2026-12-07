@@ -428,7 +428,7 @@ impl App {
             let f = self.cam.basis().z_axis;
             streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
         }
-        let stream_writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
+        let stream_writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
         let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;

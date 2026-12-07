@@ -1759,6 +1759,7 @@ dependencies = [
  "fastnoise-lite",
  "glam",
  "gpu-allocator",
+ "libc",
  "log",
  "png",
  "rayon",

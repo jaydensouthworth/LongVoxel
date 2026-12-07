@@ -768,7 +768,7 @@ fn main() -> Result<()> {
             streamer.set_camera(vec_f64(camera.pos));
             streamer.set_view(vec_f64(camera.basis().z_axis));
         }
-        let writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
+        let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
         renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))
     };
 
