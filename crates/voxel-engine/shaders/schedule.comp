@@ -21,6 +21,8 @@ layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
 struct RayEntry {
     uint pix;     // x | y << 16, or 0xFFFFFFFF for an empty slot
     float tStart; // near-voxel units
+    float tGap0;  // known-empty stretch to skip: from here ...
+    float tGap1;  // ... to here (tGap0 >= 1e30: none)
 };
 layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
 
@@ -35,6 +37,8 @@ void main() {
     uvec2 res = uvec2(pc.params.zw);
     bool valid = pix.x < res.x && pix.y < res.y;
     float tStart = 0.0;
+    float tGap0 = 1e30;
+    float tGap1 = 1e30;
     uint bin = 16u;
 
     if (valid) {
@@ -98,82 +102,113 @@ void main() {
             // soon as the camera moves.
             if (pc.light.w > 0.5) {
                 float travel = pc.tops.z;
-                vec3 dv = (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
-                float c0 = dot(dv, pc.prevForward.xyz);
                 float clearance = max(pc.tops.w - travel, 0.0);
-                // parallax of the nearest thing there can be: fixes the
-                // line's direction and the scale G = parallax x depth
-                float d1 = max(clearance, 16.0);
-                vec3 v1 = dv + dir * d1;
-                float f1 = dot(v1, pc.prevForward.xyz);
-                vec2 off = vec2(0.0);
-                if (f1 > 1e-3) {
-                    off = (vec2(dot(v1, pc.prevRight.xyz) / (f1 * pc.params.x * pc.params.y),
-                                -dot(v1, pc.prevUp.xyz) / (f1 * pc.params.x)) * 0.5 + 0.5)
-                        * vec2(res) - pp;
-                }
-                float par1 = length(off);
-                vec2 u = par1 > 1e-4 ? off / par1 : vec2(0.0);
-                float G = par1 * max(f1, 0.0);
-                // largest parallax anything can have: content at the clearance
-                float sMax = clearance > 0.0 && fwd * clearance + c0 > 1e-3
-                    ? G / (fwd * clearance + c0) : (G > 0.0 ? 1e9 : 0.0);
-                float reach = min(rB, 256.0) - 1.5;
-                if (f1 > 1e-3 && reach > 0.0 && sMax + 1.5 < reach) {
+                ivec2 hi = ivec2(res) - 1;
+                #define NEAR_AT(p) nearDepth(imageLoad(tNearPrev, clamp(p, ivec2(0), hi)).r)
+                float cand;
+                float gapFrom = 0.0; // > 0: the ray's first stretch is not vouched for
+                bool have = true;
+                if (pc.light2.y > 0.5) {
+                    // The camera is exactly at rest: this pixel's own
+                    // history is the nearest depth any of its rays can
+                    // return (see resolve.comp).
+                    cand = NEAR_AT(ivec2(pix)) * 0.996 - 2.5;
+                } else {
+                    // parallax of a near point on this ray: fixes the
+                    // line's direction and the scale G = parallax x depth
+                    vec3 dv = (pc.pos.xyz - pc.prevPos.xyz) / VOXEL_M;
+                    float c0 = dot(dv, pc.prevForward.xyz);
+                    float d1 = max(clearance, 16.0);
+                    vec3 v1 = dv + dir * d1;
+                    float f1 = dot(v1, pc.prevForward.xyz);
+                    vec2 off = vec2(0.0);
+                    if (f1 > 1e-3 && travel > 0.0) {
+                        off = (vec2(dot(v1, pc.prevRight.xyz) / (f1 * pc.params.x * pc.params.y),
+                                    -dot(v1, pc.prevUp.xyz) / (f1 * pc.params.x)) * 0.5 + 0.5)
+                            * vec2(res) - pp;
+                    }
+                    float par1 = length(off);
+                    vec2 u = par1 > 1e-4 ? off / par1 : vec2(0.0);
+                    float G = par1 > 1e-4 ? par1 * f1 : 0.0;
+                    have = f1 > 1e-3;
                     // depth along this ray of the point with parallax s
                     #define DEPTH_AT(s) ((G / (s) - c0) / fwd)
-                    #define NEAR_AT(p) nearDepth(imageLoad(tNearPrev, clamp(p, ivec2(0), hi)).r)
-                    ivec2 hi = ivec2(res) - 1;
-                    float cand;
-                    bool ok = true;
-                    if (pc.light2.y > 0.5) {
-                        // The camera is exactly at rest: this pixel's own
-                        // history is the nearest depth any of its rays can
-                        // return (see resolve.comp).
-                        cand = NEAR_AT(ivec2(pix)) * 0.996 - 2.5;
-                    } else {
-                        // parallax under a pixel: around where the ray pointed
-                        ivec2 ip = ivec2(pp);
-                        float m = 1e30;
-                        for (int dy = -1; dy <= 1; dy++) {
-                            for (int dx = -1; dx <= 1; dx++) {
-                                m = min(m, NEAR_AT(ip + ivec2(dx, dy)));
-                            }
+
+                    // parallax under a pixel: around where the ray pointed
+                    ivec2 ip = ivec2(pp);
+                    float m = 1e30;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            m = min(m, NEAR_AT(ip + ivec2(dx, dy)));
                         }
-                        cand = max(m * 0.996 - travel - 2.5, G > 0.0 ? DEPTH_AT(1.0) : 0.0);
-                        if (sMax > 1.0) {
-                            // the nearest depth anywhere content could have
-                            // come from: nothing farther up the line than
-                            // its parallax can be in the ray's way
-                            int L = clamp(int(ceil(log2(sMax + 1.5))), 1, PYR_LEVELS);
-                            ivec2 sz = pyrSize(L);
-                            ivec2 b = clamp(ip >> L, ivec2(0), sz - 1);
-                            float mNear = pyr[pyrOffset(L, true) + b.y * sz.x + b.x] * 0.996 - 2.5;
-                            float sLoc = min(sMax, G / max(fwd * max(mNear - travel, clearance) + c0, 1e-3));
+                    }
+                    cand = max(m * 0.996 - travel - 2.5, G > 0.0 ? DEPTH_AT(1.0) : 0.0);
+
+                    if (G > 0.0) {
+                        // How much of the line history can speak for: up
+                        // to the screen's edge. And how much of it matters:
+                        // up to the parallax of the nearest thing there can
+                        // be (at least the clearance away, never nearer
+                        // than a voxel).
+                        vec2 toEdge = mix(pp, vec2(res) - pp, greaterThan(u, vec2(0.0)))
+                            / max(abs(u), vec2(1e-6));
+                        float sEdge = max(min(toEdge.x, toEdge.y) - 1.5, 0.0);
+                        float sMax = G / max(fwd * max(clearance, 1.0) + c0, 0.25);
+                        float sKnown = min(min(sMax, sEdge), 768.0);
+                        if (sKnown > 1.0) {
+                            // the first 24 px a pixel at a time, three wide;
+                            // one coarse read first says how far that walk
+                            // need go (nothing nearer than the nearest
+                            // depth around can be in the way)
+                            float sFine = min(sKnown, 24.0);
+                            ivec2 sz = pyrSize(5);
+                            ivec2 b = clamp(ivec2(pp + u * 12.0) >> 5, ivec2(0), sz - 1);
+                            float mNear = pyr[pyrOffset(5, true) + b.y * sz.x + b.x] * 0.996 - 2.5;
+                            float sLoc = min(sFine, G / max(fwd * max(mNear - travel, 1.0) + c0, 0.25));
                             int steps = int(ceil(sLoc - 1.0));
-                            if (steps > 48) {
-                                ok = false; // something very close: not worth the walk
-                            } else {
-                                vec2 nrm = vec2(-u.y, u.x);
-                                for (int i = 0; i < steps; i++) {
-                                    float s0 = 1.0 + float(i); // this step: parallax s0 .. s0 + 1
-                                    vec2 c = pp + u * (s0 + 0.5);
-                                    float ms = min(NEAR_AT(ivec2(c)),
-                                                   min(NEAR_AT(ivec2(c + nrm)), NEAR_AT(ivec2(c - nrm))))
-                                        * 0.996 - 2.5;
-                                    if (DEPTH_AT(s0) + travel < ms) continue; // open space
-                                    cand = min(cand, max(DEPTH_AT(s0 + 1.0), ms - travel));
-                                }
+                            vec2 nrm = vec2(-u.y, u.x);
+                            for (int i = 0; i < steps; i++) {
+                                float s0 = 1.0 + float(i); // this step: parallax s0 .. s0 + 1
+                                vec2 c = pp + u * (s0 + 0.5);
+                                float ms = min(NEAR_AT(ivec2(c)),
+                                               min(NEAR_AT(ivec2(c + nrm)), NEAR_AT(ivec2(c - nrm))))
+                                    * 0.996 - 2.5;
+                                if (DEPTH_AT(s0) + travel < ms) continue; // open space
+                                cand = min(cand, max(DEPTH_AT(s0 + 1.0), ms - travel));
+                            }
+                            // beyond that, in bands of doubling length, each
+                            // one read of a pyramid level wide enough to
+                            // cover it (level l reaches 2^l px around)
+                            for (int l = 4; l <= PYR_LEVELS; l++) {
+                                float s0 = 24.0 * float(1 << (l - 4));
+                                if (s0 >= sKnown) break;
+                                ivec2 sl = pyrSize(l);
+                                ivec2 bl = clamp(ivec2(pp + u * (1.5 * s0)) >> l, ivec2(0), sl - 1);
+                                float ml = pyr[pyrOffset(l, true) + bl.y * sl.x + bl.x] * 0.996 - 2.5;
+                                if (DEPTH_AT(s0) + travel < ml) continue;
+                                cand = min(cand, max(DEPTH_AT(2.0 * s0), ml - travel));
                             }
                         }
+                        // Nearer than history reaches - content that was
+                        // off screen, or closer than anything on record -
+                        // the ray is on its own: it traces that stretch,
+                        // and only then skips ahead.
+                        if (sKnown < sMax) gapFrom = max(DEPTH_AT(max(sKnown, 0.5)), 0.0);
                     }
-                    #undef NEAR_AT
                     #undef DEPTH_AT
-                    if (ok && cand > tStart) {
-                        tStart = cand;
-                    } else {
-                        predicted = max(predicted, 48u); // beam start: history cost is stale
+                }
+                #undef NEAR_AT
+                if (have && gapFrom > 0.0) {
+                    tStart = max(tStart, clearance - 2.5);
+                    if (cand > gapFrom + 8.0 && gapFrom > tStart) {
+                        tGap0 = gapFrom;
+                        tGap1 = cand;
                     }
+                    predicted = max(predicted, 48u);
+                } else if (have && cand > tStart) {
+                    tStart = cand;
+                } else {
+                    predicted = max(predicted, 48u); // no start from history: its cost is stale
                 }
             }
         }
@@ -193,5 +228,7 @@ void main() {
     RayEntry e;
     e.pix = valid ? (pix.x | (pix.y << 16)) : 0xFFFFFFFFu;
     e.tStart = tStart;
+    e.tGap0 = tGap0;
+    e.tGap1 = tGap1;
     rays[tile * 1024u + before + rank] = e;
 }

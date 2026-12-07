@@ -665,6 +665,33 @@ fn main() -> Result<()> {
         pitch: args.pitch_deg.to_radians(),
         fov_y,
     };
+    // diagnostic: LV_REPLAY=file renders the exact cameras a viewer run
+    // recorded (hex f32 bits: pos xyz, yaw, pitch, clearance per line)
+    let replay: Vec<(Camera, f32)> = std::env::var("LV_REPLAY")
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let v: Vec<f32> = l
+                        .split_whitespace()
+                        .filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits))
+                        .collect();
+                    (v.len() == 6).then(|| {
+                        (
+                            Camera {
+                                pos: Vec3::new(v[0], v[1], v[2]),
+                                yaw: v[3],
+                                pitch: v[4],
+                                fov_y,
+                            },
+                            v[5],
+                        )
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let setup_for = |camera: Camera, streamer: &Streamer| FrameSetup {
         camera,
         lod_bias: args.lod_bias,
@@ -687,6 +714,20 @@ fn main() -> Result<()> {
         renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))
     };
 
+    if !replay.is_empty() {
+        for (i, (camera, clr)) in replay.iter().enumerate() {
+            let mut setup = setup_for(*camera, &streamer);
+            setup.clearance_vox = *clr;
+            let t = renderer.render_streamed(&gpu, &mut gpu_world, &[], &setup)?;
+            log::info!(
+                "replay frame {i}: pos {:?} yaw {:.4} pitch {:.4} clearance {:.2} -> trace {:.2} ms (total {:.2})",
+                camera.pos, camera.yaw.to_degrees(), camera.pitch.to_degrees(), clr, t.trace, t.total()
+            );
+        }
+        let pixels = renderer.read_pixels(&gpu)?;
+        save_png(&args.out, args.width, args.height, &pixels)?;
+        return Ok(());
+    }
     if args.yaw_sweep {
         for yaw_deg in (0..360).step_by(45) {
             let camera = Camera {
@@ -708,11 +749,43 @@ fn main() -> Result<()> {
         let mut camera = cam;
         let mut worst_px: Vec<f32> = Vec::new();
         let t_path = std::time::Instant::now();
+        let stop_slow: f64 = std::env::var("LV_STOP_SLOW_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(f64::MAX);
         for i in 0..args.frames.max(1) {
             if let Some(p) = &args.path {
-                camera = path_camera(cam, p, i);
+                if let Some(speed) = p.strip_prefix("bench:") {
+                    // the viewer's benchmark flight, at a fixed 100 fps:
+                    // forward with a slow weave, following the terrain
+                    let (speed, step): (f32, f32) = (speed.parse().unwrap_or(40.0), 0.010);
+                    let t = i as f32 * step;
+                    camera.yaw = cam.yaw + 0.45 * (t * 0.17).sin();
+                    let (sy, cy) = camera.yaw.sin_cos();
+                    let heading = Vec3::new(cy, 0.0, sy);
+                    camera.pos += heading * speed * step;
+                    let q = camera.pos;
+                    let mut g = near_src.height_m(q.x as f64, q.z as f64, 1.0).0;
+                    for ahead in [40.0f32, 90.0, 160.0] {
+                        let a = q + heading * ahead;
+                        g = g.max(near_src.height_m(a.x as f64, a.z as f64, 1.0).0);
+                    }
+                    camera.pos.y += (g as f32 + 34.0 - camera.pos.y) * (step * 1.5).min(1.0);
+                    camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
+                } else {
+                    camera = path_camera(cam, p, i);
+                }
             }
             times.push(frame(&mut renderer, camera)?);
+            if times.last().unwrap().total() > stop_slow {
+                log::warn!(
+                    "frame {i} took {:.1} ms at --view-pos {:.3},{:.3},{:.3} --yaw {:.4} --pitch {:.4}: stopping here",
+                    times.last().unwrap().total(),
+                    camera.pos.x, camera.pos.y, camera.pos.z,
+                    camera.yaw.to_degrees(), camera.pitch.to_degrees()
+                );
+                break;
+            }
             worst_px.push(
                 streamer.stats().worst_px_milli.load(std::sync::atomic::Ordering::Relaxed) as f32
                     / 1000.0,

@@ -18,6 +18,8 @@ layout(binding = 8, rgba32ui) uniform writeonly uimage2D gbuf;
 struct RayEntry {
     uint pix;
     float tStart;
+    float tGap0;
+    float tGap1;
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
 
@@ -55,7 +57,8 @@ void main() {
     float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
     bool farOnly = pc.misc.w == 3.0;
 
-    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop));
+    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop),
+                       entry.tGap0, entry.tGap1);
     uint iters = hit.iters;
 
     float scale = 1.0;   // hit-space units -> near-voxel units
@@ -73,9 +76,10 @@ void main() {
         float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
         float tCont = farOnly
             ? 0.0
-            : max(min(min(tExit, tHand), max(tTop, 0.0)), tStart) / farScale;
+            : max(min(min(tExit, tHand), max(tTop, 0.0)),
+                  entry.tGap0 < 1e29 ? entry.tGap1 : tStart) / farScale;
         float tTopF = dir.y > 0.0 ? (pc.tops.y - roF.y) / dir.y : 1e30;
-        hit = traceSVO(farRoot, farS, roF, dir, lodK, tCont, tTopF);
+        hit = traceSVO(farRoot, farS, roF, dir, lodK, tCont, tTopF, 1e30, 1e30);
         iters += hit.iters;
         scale = farScale;
         roHit = roF;

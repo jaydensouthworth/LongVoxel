@@ -91,6 +91,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         needs_recreate: false,
         gpu_times: Vec::with_capacity(4096),
         phases: Vec::with_capacity(4096),
+        recent: std::collections::VecDeque::new(),
+        dumped: false,
         exit_requested: false,
     };
     app.cam.pos = app.cfg.spawn;
@@ -124,6 +126,9 @@ struct App {
     /// acquiring the swapchain image, recording world uploads, recording
     /// the render passes, submitting and presenting; and upload bytes.
     phases: Vec<[f32; 7]>,
+    /// The last few frames' cameras and clearances (diagnostics).
+    recent: std::collections::VecDeque<(voxel_engine::types::Camera, f32)>,
+    dumped: bool,
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
@@ -152,14 +157,20 @@ impl App {
                 })
                 .copied()
                 .unwrap_or(formats[0]);
-            let present_mode = [
-                vk::PresentModeKHR::IMMEDIATE,
-                vk::PresentModeKHR::MAILBOX,
-                vk::PresentModeKHR::FIFO,
-            ]
-            .into_iter()
-            .find(|m| modes.contains(m))
-            .unwrap();
+            // LV_PRESENT=fifo|mailbox|immediate overrides the choice
+            let wanted = match std::env::var("LV_PRESENT").as_deref() {
+                Ok("fifo") => vec![vk::PresentModeKHR::FIFO],
+                Ok("mailbox") => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
+                _ => vec![
+                    vk::PresentModeKHR::IMMEDIATE,
+                    vk::PresentModeKHR::MAILBOX,
+                    vk::PresentModeKHR::FIFO,
+                ],
+            };
+            let present_mode = wanted
+                .into_iter()
+                .find(|m| modes.contains(m))
+                .unwrap_or(vk::PresentModeKHR::FIFO);
             let extent = if caps.current_extent.width != u32::MAX {
                 caps.current_extent
             } else {
@@ -353,6 +364,10 @@ impl App {
                     .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
             },
         };
+        self.recent.push_back((setup.camera, setup.clearance_vox));
+        if self.recent.len() > 12 {
+            self.recent.pop_front();
+        }
         // LOD follows the camera; whatever the streamer has ready is copied
         // in at the top of this frame
         let streamer = self.streamer.as_ref().unwrap();
@@ -376,6 +391,36 @@ impl App {
             // this slot's previous frame is done: collect its pass timings
             if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
                 if let Some(t) = renderer.read_times(gpu, slot, false)? {
+                    if t.total() > 100.0 && !self.dumped {
+                        // diagnostic: LV_DUMP_SLOW=file records the exact
+                        // cameras of the frames leading up to a stall, for
+                        // LV_REPLAY in the headless renderer
+                        self.dumped = true;
+                        let lines: Vec<String> = self
+                            .recent
+                            .iter()
+                            .map(|(c, clr)| {
+                                format!(
+                                    "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                                    c.pos.x.to_bits(),
+                                    c.pos.y.to_bits(),
+                                    c.pos.z.to_bits(),
+                                    c.yaw.to_bits(),
+                                    c.pitch.to_bits(),
+                                    clr.to_bits()
+                                )
+                            })
+                            .collect();
+                        if let Ok(path) = std::env::var("LV_DUMP_SLOW") {
+                            let _ = std::fs::write(path, lines.join("\n"));
+                        }
+                    }
+                    if t.total() > 100.0 {
+                        log::warn!(
+                            "slow GPU frame: pyramid {:.1} schedule {:.1} trace {:.1} light {:.1} shade {:.1} resolve {:.1} ms",
+                            t.pyramid, t.schedule, t.trace, t.light, t.shade, t.resolve
+                        );
+                    }
                     self.gpu_times.push(t);
                 }
             }
@@ -490,6 +535,10 @@ impl App {
                     .signal_semaphore_infos(&signal)],
                 fence,
             )?;
+            if std::env::var_os("LV_SYNC").is_some() {
+                // diagnostic: one frame in flight
+                d.wait_for_fences(&[fence], true, u64::MAX)?;
+            }
             let swapchains = [swap.swapchain];
             let indices = [img_idx];
             let waits = [render_done];
@@ -527,8 +576,10 @@ impl App {
                 let total = total_s * 1e3;
                 let fence_ms = (t_fence - t_begin).as_secs_f32() * 1e3;
                 log::warn!(
-                    "hitch: dt {:.1} ms | this frame: fence {:.1} ms, rest {:.1} ms",
-                    dt * 1e3, fence_ms, total - fence_ms
+                    "hitch: dt {:.1} ms | this frame: fence {:.1} ms, rest {:.1} ms | camera {:.2},{:.2},{:.2} yaw {:.3} pitch {:.3}",
+                    dt * 1e3, fence_ms, total - fence_ms,
+                    self.cam.pos.x, self.cam.pos.y, self.cam.pos.z,
+                    self.cam.yaw.to_degrees(), self.cam.pitch.to_degrees()
                 );
             }
         }

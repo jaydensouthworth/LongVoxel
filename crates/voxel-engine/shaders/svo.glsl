@@ -85,8 +85,11 @@ struct Hit {
 // Because a 64-tree level is a 4x step, a child whose cells would be at
 // most half a footprint is walked as 2x2x2 octants instead - LOD then
 // advances in 2x steps and no ray ever marches cells below half a pixel.
+//
+// (tGap0, tGap1) is a stretch of the ray known to be empty: on reaching
+// tGap0 the ray continues from tGap1. Pass tGap0 >= 1e30 for none.
 Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             float tLimit) {
+             float tLimit, float tGap0, float tGap1) {
     Hit h;
     h.valid = false;
     h.iters = 0u;
@@ -148,6 +151,25 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     for (uint iter = 0u; iter < 2048u; iter++) {
         h.iters = iter + 1u;
         if (t > tLimit) return h; // caller continues in a coarser tree
+        if (t > tGap0) {
+            // the known-empty stretch: start again beyond it
+            t = max(t, tGap1);
+            tGap0 = 1e30;
+            if (t1 <= t || t > tLimit) return h;
+            sp = 0;
+            nodeIdx = rootIdx;
+            origin = vec3(0.0);
+            c = S * 0.25;
+            oct = false;
+            gmax = 3;
+            tDelta = abs(vec3(c) * inv);
+            p = ro + rd * t;
+            cell = clamp(ivec3(floor((p - origin) / c)), ivec3(0), ivec3(3));
+            tMax = ((vec3(cell) + step01) * c + origin - ro) * inv;
+            node = nodes[nodeIdx];
+            onFace = false;
+            fresh = true;
+        }
         bool occupied;
         uint bit = 0u;
         if (oct) {

@@ -107,33 +107,13 @@ const SPRUCE: u8 = 0;
 const LARCH_K: u8 = 1;
 const AROLLA: u8 = 2;
 
-/// Per-species shape: (crown fullness, tier depth, lobe sectors).
-/// Fullness 0 is a straight cone, 1 a dome; tier depth is how far each
-/// branch tier narrows before the next one flares out again.
-fn species(kind: u8) -> (f64, f64, f64) {
-    match kind {
-        LARCH_K => (0.0, 0.62, 6.0),
-        AROLLA => (0.9, 0.40, 5.0),
-        _ => (0.25, 0.50, 7.0),
-    }
-}
-
+/// A placed tree: where its axis stands, and which model it is.
 #[derive(Clone, Copy)]
 struct Tree {
     x: f64,
     z: f64,
-    /// Base of the trunk (slightly below the surface).
-    ground: f64,
-    h: f64,
-    /// Envelope radius where the crown starts.
+    /// How far the crown reaches from the axis (for shading normals).
     crown_r: f64,
-    /// Height above `ground` where the crown starts.
-    crown_base: f64,
-    /// Vertical pitch of the branch tiers.
-    tier_h: f64,
-    trunk_r: f64,
-    kind: u8,
-    seed: u64,
     /// Which model this tree is a placement of.
     model: u32,
     /// Voxel coordinates of the model's corner (multiples of an instance
@@ -145,14 +125,7 @@ impl Tree {
     const NONE: Tree = Tree {
         x: 0.0,
         z: 0.0,
-        ground: 0.0,
-        h: 0.0,
         crown_r: 0.0,
-        crown_base: 0.0,
-        tier_h: 1.0,
-        trunk_r: 0.0,
-        kind: 0,
-        seed: 0,
         model: 0,
         org: [0; 3],
     };
@@ -205,51 +178,6 @@ impl Tree {
         }
     }
 
-    /// Crown envelope radius at height `dy` above the base (dy >= crown_base).
-    #[inline]
-    fn envelope(&self, dy: f64) -> f64 {
-        let frac = ((dy - self.crown_base) / (self.h - self.crown_base)).clamp(0.0, 1.0);
-        // (1 - f)(1 + k f): decreasing in f for k <= 1, so the envelope is
-        // widest at the lowest height of any range
-        self.crown_r * (1.0 - frac) * (1.0 + species(self.kind).0 * frac) + 0.10
-    }
-
-    /// Conservative: could any cell center inside this box belong to the
-    /// tree, at any sampling cell up to `max_cell_m`? Mirrors
-    /// `tree_cell_mat` (tapered trunk, lobed tiers inside the envelope).
-    #[allow(clippy::too_many_arguments)]
-    fn may_touch(
-        &self,
-        x0: f64,
-        x1: f64,
-        y0: f64,
-        y1: f64,
-        z0: f64,
-        z1: f64,
-        max_cell_m: f64,
-    ) -> bool {
-        let lo = y0.max(self.ground);
-        let hi = y1.min(self.ground + self.h);
-        if lo > hi {
-            return false;
-        }
-        let dx = (x0 - self.x).max(self.x - x1).max(0.0);
-        let dz = (z0 - self.z).max(self.z - z1).max(0.0);
-        let d2 = dx * dx + dz * dz;
-        // trunk runs the full height, widest (and LOD-widened) at the bottom
-        let mut r = self.trunk_r.max(if lo - self.ground < self.crown_base {
-            0.55 * max_cell_m
-        } else {
-            0.0
-        });
-        if hi - self.ground >= self.crown_base {
-            // envelope is widest at the lowest crown height in range;
-            // lobes reach 1.2x the envelope
-            let dy = (lo - self.ground).max(self.crown_base);
-            r = r.max(self.envelope(dy) * 1.2);
-        }
-        d2 <= r * r
-    }
 }
 
 /// Trees are placed as prefabs in blocks of this many voxels (1 m).
@@ -285,90 +213,341 @@ pub struct TreeModel {
     tree: Tree,
 }
 
-impl TreeModel {
-    fn build(kind: u8, hidx: usize, var: usize) -> TreeModel {
-        let h = H_CLASS_MIN + H_CLASS_STEP * hidx as f64;
-        let j = (var as f64 + 0.5) / VARIANTS as f64;
-        let (crown_r, crown_base, tier_h) = crown_shape(kind, h, j);
-        let reach = (crown_r + 0.10) * 1.2 + 0.1;
-        let half = reach.ceil() as u32;
-        let dims = [2 * half, (h + 0.1).ceil() as u32, 2 * half];
-        let tree = Tree {
-            x: half as f64,
-            z: half as f64,
-            ground: 0.0,
-            h,
-            crown_r,
-            crown_base,
-            tier_h,
-            trunk_r: 0.07 + 0.0115 * h,
-            kind,
-            seed: hash2i(kind as i64 * 97 + hidx as i64, var as i64, 0x7EE0_5EED),
-            model: 0,
-            org: [0; 3],
-        };
-        let foliage = match kind {
-            LARCH_K => mat::LARCH,
-            AROLLA => mat::PINE,
-            _ => mat::LEAF,
-        };
-        let v = VOXEL_SIZE_M as f64;
-        let mut blocks = Vec::with_capacity((dims[0] * dims[1] * dims[2]) as usize);
-        for bz in 0..dims[2] {
-            for by in 0..dims[1] {
-                for bx in 0..dims[0] {
-                    let (x0, y0, z0) = (bx as f64, by as f64, bz as f64);
-                    if !tree.may_touch(x0, x0 + 1.0, y0, y0 + 1.0, z0, z0 + 1.0, v) {
-                        blocks.push(None);
-                        continue;
-                    }
-                    let mut b = Box::new(ModelBlock {
-                        vox: [0; 4096],
-                        mask25: 0,
-                        mat25: [0; 64],
-                        mat1: 0,
-                    });
-                    let mut leafy = [false; 64];
-                    let mut any_leaf = false;
-                    for z in 0..16usize {
-                        for y in 0..16usize {
-                            for x in 0..16usize {
-                                let m = tree_cell_mat(
-                                    &tree,
-                                    x0 + (x as f64 + 0.5) * v,
-                                    y0 + (y as f64 + 0.5) * v,
-                                    z0 + (z as f64 + 0.5) * v,
-                                    v,
-                                );
-                                if let Some(m) = m {
-                                    b.vox[x + 16 * (y + 16 * z)] = m;
-                                    let bit = (x >> 2) + 4 * (y >> 2) + 16 * (z >> 2);
-                                    b.mask25 |= 1u64 << bit;
-                                    if m != mat::BARK {
-                                        leafy[bit] = true;
-                                        any_leaf = true;
-                                    }
-                                }
+/// A model being drawn: voxels by instance block, allocated on first use.
+struct Canvas {
+    dims: [u32; 3],
+    blocks: Vec<Option<Box<ModelBlock>>>,
+}
+
+impl Canvas {
+    fn new(dims: [u32; 3]) -> Self {
+        let n = (dims[0] * dims[1] * dims[2]) as usize;
+        Canvas {
+            dims,
+            blocks: (0..n).map(|_| None).collect(),
+        }
+    }
+
+    /// Set a voxel (model voxel coordinates); `over` replaces what is
+    /// there, otherwise only empty space is filled.
+    fn set(&mut self, x: i32, y: i32, z: i32, m: u8, over: bool) {
+        let d = self.dims;
+        if x < 0 || y < 0 || z < 0 {
+            return;
+        }
+        let (bx, by, bz) = ((x >> 4) as u32, (y >> 4) as u32, (z >> 4) as u32);
+        if bx >= d[0] || by >= d[1] || bz >= d[2] {
+            return;
+        }
+        let b = self.blocks[(bx + d[0] * (by + d[1] * bz)) as usize].get_or_insert_with(|| {
+            Box::new(ModelBlock {
+                vox: [0; 4096],
+                mask25: 0,
+                mat25: [0; 64],
+                mat1: 0,
+            })
+        });
+        let i = (x & 15) as usize + 16 * ((y & 15) as usize + 16 * (z & 15) as usize);
+        if over || b.vox[i] == 0 {
+            b.vox[i] = m;
+        }
+    }
+
+    /// Work out what each block reads as at 25 cm and at 1 m, and wrap up.
+    fn finish(mut self, tree: Tree, foliage: u8) -> TreeModel {
+        for slot in self.blocks.iter_mut() {
+            let Some(b) = slot else { continue };
+            let mut leafy = [false; 64];
+            let mut any_leaf = false;
+            for z in 0..16usize {
+                for y in 0..16usize {
+                    for x in 0..16usize {
+                        let m = b.vox[x + 16 * (y + 16 * z)];
+                        if m != 0 {
+                            let bit = (x >> 2) + 4 * (y >> 2) + 16 * (z >> 2);
+                            b.mask25 |= 1u64 << bit;
+                            if m != mat::BARK {
+                                leafy[bit] = true;
+                                any_leaf = true;
                             }
                         }
                     }
-                    if b.mask25 == 0 {
-                        blocks.push(None);
-                        continue;
+                }
+            }
+            if b.mask25 == 0 {
+                *slot = None;
+                continue;
+            }
+            // coarse cells take the species' middle tone, so a far tree
+            // averages to the colour of a near one
+            for bit in 0..64 {
+                if b.mask25 >> bit & 1 == 1 {
+                    b.mat25[bit] = if leafy[bit] { foliage } else { mat::BARK };
+                }
+            }
+            b.mat1 = if any_leaf { foliage } else { mat::BARK };
+        }
+        TreeModel {
+            dims: self.dims,
+            blocks: self.blocks,
+            tree,
+        }
+    }
+}
+
+impl TreeModel {
+    /// Grow one tree: a tapered, slightly wandering trunk; whorls of
+    /// branches up the crown, each carrying a bough of needles shaped by
+    /// its species (spruce boughs droop and hang, larch is open and
+    /// horizontal, arolla pine ascends and ends in dense tufts); a dark
+    /// core around the trunk so the crown reads as deep, not hollow; dead
+    /// stubs on the bare trunk below.
+    fn build(kind: u8, hidx: usize, var: usize) -> TreeModel {
+        let h = H_CLASS_MIN + H_CLASS_STEP * hidx as f64;
+        let j = (var as f64 + 0.5) / VARIANTS as f64;
+        let (crown_r, crown_base) = crown_shape(kind, h, j);
+        let seed = hash2i(kind as i64 * 97 + hidx as i64, var as i64, 0x7EE0_5EED);
+        let mut rs = seed;
+        let mut rnd = move || {
+            rs = rs.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rs;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let half = (crown_r * 1.3 + 0.7).ceil() as u32;
+        let dims = [2 * half, (h + 0.6).ceil() as u32, 2 * half];
+        let tree = Tree {
+            x: half as f64,
+            z: half as f64,
+            crown_r,
+            model: 0,
+            org: [0; 3],
+        };
+        let (mid, inner, tip) = match kind {
+            LARCH_K => (mat::LARCH, mat::LEAF, mat::LARCH_TIP),
+            AROLLA => (mat::PINE, mat::LEAF_DARK, mat::PINE_TIP),
+            _ => (mat::LEAF, mat::LEAF_DARK, mat::LEAF_TIP),
+        };
+        const V: f64 = 16.0; // voxels per meter
+        let mut canvas = Canvas::new(dims);
+        let vh = |x: i32, y: i32, z: i32, salt: u64| -> f64 {
+            hashf(hash2i(
+                x as i64 ^ ((y as i64) << 20),
+                z as i64 ^ ((y as i64) << 9),
+                seed ^ salt,
+            ))
+        };
+
+        // the trunk's centre line: a slight lean and a slow wander
+        let lean = ((rnd() - 0.5) * 0.03, (rnd() - 0.5) * 0.03);
+        let (wa, wb) = (rnd() * 6.28, rnd() * 6.28);
+        let wamp = 0.012 * h;
+        let axis = |y: f64| -> (f64, f64) {
+            let t = y / h;
+            (
+                half as f64 + lean.0 * y + wamp * (t * 5.0 + wa).sin() * t,
+                half as f64 + lean.1 * y + wamp * (t * 4.3 + wb).sin() * t,
+            )
+        };
+        let trunk_r = |y: f64| -> f64 {
+            let base = 0.055 + 0.0125 * h;
+            (base * (1.0 - 0.88 * (y / h).min(1.0)) * (1.0 + 0.5 * (-y / 0.6).exp())).max(0.03)
+        };
+
+        // the ground is 0.4 - 1.4 m above the model's base (see placement)
+        let crown_lo = (crown_base + 0.9).min(h * 0.6);
+        let crown_len = (h - crown_lo).max(0.5);
+        // how far a branch reaches at height y, by species
+        let reach = |y: f64| -> f64 {
+            let t = ((y - crown_lo) / crown_len).clamp(0.0, 1.0);
+            match kind {
+                // a dome that holds its width, then rounds over
+                AROLLA => crown_r * (1.0 - t.powf(2.4)).max(0.0).powf(0.55) * (0.55 + 0.45 * (t * 6.0).min(1.0)),
+                // a narrow, open cone
+                LARCH_K => crown_r * (1.0 - t).powf(0.8) * (0.6 + 0.4 * (t * 5.0).min(1.0)),
+                // spruce: a long cone, widest just above its base
+                _ => crown_r * (1.0 - t).powf(0.9) * (0.7 + 0.3 * (t * 8.0).min(1.0)),
+            }
+        };
+
+        // --- boughs ---
+        let (pitch, per_whorl, hang_k, width_k, density) = match kind {
+            LARCH_K => (0.46 + 0.012 * h, 4.0, 0.45, 0.70, 0.80),
+            AROLLA => (0.50 + 0.012 * h, 5.0, 0.55, 1.00, 0.93),
+            _ => (0.34 + 0.010 * h, 5.0, 1.00, 0.85, 0.90),
+        };
+        let mut y = crown_lo;
+        let mut turn = rnd() * 6.283;
+        while y < h - 0.35 {
+            let n = (per_whorl + (rnd() * 2.0).floor()) as usize;
+            turn += 2.4 + rnd() * 0.6; // golden-angle-ish, never aligned
+            let l0 = reach(y);
+            for k in 0..n {
+                let phi = turn + (k as f64 + (rnd() - 0.5) * 0.5) * 6.283 / n as f64;
+                let len = l0 * (0.72 + 0.5 * rnd());
+                if len < 0.18 {
+                    continue;
+                }
+                let (dx, dz) = (phi.cos(), phi.sin());
+                let y0 = y + (rnd() - 0.5) * pitch * 0.6;
+                let t = ((y - crown_lo) / crown_len).clamp(0.0, 1.0);
+                // the branch's sag: lower, longer spruce branches droop
+                // and lift again at the tip; pine ascends; larch is level
+                let (rise, droop, lift) = match kind {
+                    AROLLA => (0.42, 0.10, 0.0),
+                    LARCH_K => (0.10, 0.22 * (1.0 - t), 0.10),
+                    _ => (0.18 * t, 0.50 * (1.0 - 0.6 * t), 0.16),
+                };
+                let steps = (len * V * 2.0).ceil() as i32;
+                for i in 0..=steps {
+                    let s = i as f64 / steps as f64;
+                    let (ax, az) = axis(y0);
+                    let r = s * len;
+                    let by = y0 + len * (rise * s - droop * s * s + lift * s.powi(4));
+                    let (bx, bz) = (ax + dx * r, az + dz * r);
+                    // the limb itself, visible from below near the trunk
+                    if s < 0.7 {
+                        canvas.set((bx * V) as i32, (by * V) as i32, (bz * V) as i32, mat::BARK, true);
                     }
-                    // coarse cells take the species' middle tone, so a far
-                    // tree averages to the colour of a near one
-                    for bit in 0..64 {
-                        if b.mask25 >> bit & 1 == 1 {
-                            b.mat25[bit] = if leafy[bit] { foliage } else { mat::BARK };
+                    if s < 0.12 {
+                        continue; // bare next to the trunk
+                    }
+                    // the bough's cross-section here: wide and flat on top,
+                    // hanging below; pine carries its needles in tufts
+                    let swell = (std::f64::consts::PI * s.powf(0.75)).sin().max(0.0);
+                    let tuft = if kind == AROLLA {
+                        0.55 + 0.45 * ((s * len * 3.2).sin().abs())
+                    } else {
+                        1.0
+                    };
+                    let w = (0.10 + 0.34 * swell * (len / 3.0).sqrt().min(1.2)) * width_k * tuft;
+                    let top = 0.07 + 0.05 * swell;
+                    let hang = (0.08 + 0.34 * swell * hang_k * (0.4 + 0.6 * (1.0 - t))) * tuft;
+                    let (wv, tv, hv) = (w * V, top * V, hang * V);
+                    let (cx, cy, cz) = (bx * V, by * V, bz * V);
+                    let iu = wv.ceil() as i32;
+                    for u in -iu..=iu {
+                        let fu = u as f64 / wv;
+                        if fu.abs() > 1.0 {
+                            continue;
+                        }
+                        // thinner toward the sides
+                        let edge = (1.0 - fu * fu).sqrt();
+                        let (lo, hi) = (-(hv * edge) as i32, (tv * edge) as i32);
+                        for v in lo..=hi {
+                            let (x, yy, z) = (
+                                (cx - dz * u as f64) as i32,
+                                cy as i32 + v,
+                                (cz + dx * u as f64) as i32,
+                            );
+                            let rv = vh(x, yy, z, 0x1EAF);
+                            // ragged where it ends, solid within
+                            let rim = fu.abs() > 0.78 || v == lo || s > 0.93;
+                            if rv > if rim { density * 0.62 } else { density } {
+                                continue;
+                            }
+                            let m = if (s > 0.74 && rv < 0.5) || (v == hi && rv < 0.32) {
+                                tip // fresh growth at the ends and on top
+                            } else if v < lo / 2 || s < 0.32 {
+                                inner // shaded underside and inner bough
+                            } else {
+                                mid
+                            };
+                            canvas.set(x, yy, z, m, false);
                         }
                     }
-                    b.mat1 = if any_leaf { foliage } else { mat::BARK };
-                    blocks.push(Some(b));
+                }
+            }
+            y += pitch * (0.8 + 0.4 * rnd());
+        }
+
+        // --- the dark core: needles and twigs crowding the trunk ---
+        let y0v = (crown_lo * V) as i32 + 4;
+        let y1v = ((h - 0.5) * V) as i32;
+        for yv in y0v..y1v {
+            let yy = yv as f64 / V;
+            let rc = (reach(yy) * if kind == LARCH_K { 0.16 } else { 0.30 }).min(0.75);
+            if rc < 0.12 {
+                continue;
+            }
+            let (ax, az) = axis(yy);
+            let ir = (rc * V).ceil() as i32;
+            for dzv in -ir..=ir {
+                for dxv in -ir..=ir {
+                    let d = ((dxv * dxv + dzv * dzv) as f64).sqrt() / (rc * V);
+                    if d > 1.0 {
+                        continue;
+                    }
+                    let (x, z) = ((ax * V) as i32 + dxv, (az * V) as i32 + dzv);
+                    if vh(x, yv, z, 0xC02E) < 0.80 - 0.45 * d {
+                        canvas.set(x, yv, z, inner, false);
+                    }
                 }
             }
         }
-        TreeModel { dims, blocks, tree }
+
+        // --- the leader: a spire above the last whorl ---
+        let spire = if kind == AROLLA { 0.5 } else { 1.0 };
+        let top0 = ((h - 0.9 * spire).max(crown_lo) * V) as i32;
+        let top1 = (h * V) as i32;
+        for yv in top0..top1 {
+            let f = (yv - top0) as f64 / (top1 - top0).max(1) as f64;
+            let rr = (0.30 * (1.0 - f) + 0.03) * if kind == AROLLA { 1.6 } else { 1.0 };
+            let (ax, az) = axis(yv as f64 / V);
+            let ir = (rr * V).ceil() as i32;
+            for dzv in -ir..=ir {
+                for dxv in -ir..=ir {
+                    if ((dxv * dxv + dzv * dzv) as f64).sqrt() > rr * V {
+                        continue;
+                    }
+                    let (x, z) = ((ax * V) as i32 + dxv, (az * V) as i32 + dzv);
+                    let rv = vh(x, yv, z, 0x70B5);
+                    if rv < 0.85 {
+                        canvas.set(x, yv, z, if rv < 0.4 { tip } else { mid }, false);
+                    }
+                }
+            }
+        }
+
+        // --- dead stubs on the bare trunk ---
+        let mut ys = 1.6 + rnd();
+        while ys < crown_lo - 0.2 {
+            let phi = rnd() * 6.283;
+            let len = 0.25 + 0.55 * rnd();
+            let (ax, az) = axis(ys);
+            for i in 0..(len * V * 2.0) as i32 {
+                let r = i as f64 / (V * 2.0);
+                canvas.set(
+                    ((ax + phi.cos() * r) * V) as i32,
+                    ((ys - 0.25 * r) * V) as i32,
+                    ((az + phi.sin() * r) * V) as i32,
+                    mat::BARK,
+                    true,
+                );
+            }
+            ys += 0.5 + 0.9 * rnd();
+        }
+
+        // --- the trunk, over everything ---
+        for yv in 0..((h - 0.2) * V) as i32 {
+            let yy = yv as f64 / V;
+            let (ax, az) = axis(yy);
+            let r = trunk_r(yy) * V;
+            let ir = r.ceil() as i32;
+            let (cx, cz) = (ax * V, az * V);
+            for dzv in -ir..=ir {
+                for dxv in -ir..=ir {
+                    let (x, z) = (cx as i32 + dxv, cz as i32 + dzv);
+                    let (ddx, ddz) = (x as f64 + 0.5 - cx, z as f64 + 0.5 - cz);
+                    if ddx * ddx + ddz * ddz <= r * r || (dxv == 0 && dzv == 0) {
+                        canvas.set(x, yv, z, mat::BARK, true);
+                    }
+                }
+            }
+        }
+
+        canvas.finish(tree, mid)
     }
 
     #[inline]
@@ -432,13 +611,13 @@ fn crown_normal(t: &Tree, x: f64, z: f64) -> [f32; 3] {
     [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32]
 }
 
-/// Crown radius, height of the crown's base and branch tier pitch for a
-/// tree `h` tall; `j` in 0..1 varies where the crown starts.
-fn crown_shape(kind: u8, h: f64, j: f64) -> (f64, f64, f64) {
+/// Crown radius and height of the crown's base for a tree `h` tall; `j`
+/// in 0..1 varies where the crown starts.
+fn crown_shape(kind: u8, h: f64, j: f64) -> (f64, f64) {
     match kind {
-        LARCH_K => (0.75 + 0.088 * h, (0.24 + 0.12 * j) * h, 1.05 + 0.040 * h),
-        AROLLA => (0.95 + 0.118 * h, (0.20 + 0.10 * j) * h, 1.25 + 0.040 * h),
-        _ => (0.85 + 0.104 * h, (0.13 + 0.11 * j) * h, 0.90 + 0.036 * h),
+        LARCH_K => (0.75 + 0.088 * h, (0.24 + 0.12 * j) * h),
+        AROLLA => (0.95 + 0.118 * h, (0.20 + 0.10 * j) * h),
+        _ => (0.85 + 0.104 * h, (0.13 + 0.11 * j) * h),
     }
 }
 
@@ -1273,7 +1452,6 @@ impl AlpineSource {
         Some(Tree {
             x: ax,
             z: az,
-            ground: base,
             model: model as u32,
             org,
             ..m.tree
@@ -1836,91 +2014,6 @@ impl VoxelSource for AlpineSource {
             None
         }
     }
-}
-
-/// Material of a cell inside a conifer, or None.
-///
-/// The crown is a stack of branch tiers inside a tapering envelope: each
-/// tier flares to the envelope at its lower lip and narrows toward the next
-/// one, with a few angular lobes per tier so no two read alike. Cells too
-/// coarse to resolve a tier get the mean cone instead, which keeps the
-/// volume (and therefore the far-field silhouette) the same.
-fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64) -> Option<u8> {
-    let dy = y_mid - t.ground;
-    if dy < 0.0 || dy > t.h {
-        return None;
-    }
-    let dx = x - t.x;
-    let dz = z - t.z;
-    let d2 = dx * dx + dz * dz;
-    // tapered trunk; widened below the crown so coarse cells don't lose it
-    let mut tr = t.trunk_r * (1.0 - 0.75 * dy / t.h);
-    if dy < t.crown_base {
-        tr = tr.max(0.55 * cell_m);
-    }
-    if d2 < tr * tr {
-        return Some(mat::BARK);
-    }
-    if dy < t.crown_base {
-        return None;
-    }
-    let (_, tier_depth, sectors) = species(t.kind);
-    let env = t.envelope(dy);
-    if d2 >= (env * 1.2) * (env * 1.2) {
-        return None; // outside even the longest lobe
-    }
-    let fine = cell_m * 3.0 <= t.tier_h;
-    let r = if fine {
-        let u = (dy - t.crown_base) / t.tier_h;
-        let k = u.floor();
-        let f = u - k; // 0 at the tier's lower lip, 1 just under the next
-        // angular lobes, re-rolled and rotated per tier. The angle is the
-        // "diamond" one (monotone in the true angle, no trigonometry).
-        let th = hash2i(k as i64, 0x51, t.seed);
-        let p = dx / (dx.abs() + dz.abs()).max(1e-9);
-        let turn = if dz >= 0.0 { 1.0 - p } else { 3.0 + p } * 0.25;
-        let a = (turn + hashf(th)) * sectors;
-        let s0 = a.floor();
-        let fa = a - s0;
-        let n = |i: f64| hashf(hash2i(k as i64, (i.rem_euclid(sectors)) as i64, t.seed ^ 0x10BE));
-        let (n0, n1) = (n(s0), n(s0 + 1.0));
-        let w = fa * fa * (3.0 - 2.0 * fa);
-        let lobe = 0.80 + 0.40 * (n0 + (n1 - n0) * w);
-        env * (1.0 - tier_depth * f) * lobe
-    } else {
-        env * (1.0 - tier_depth * 0.5)
-    };
-    if d2 >= r * r {
-        return None;
-    }
-    let edge = d2.sqrt() / r; // 0 on the axis .. 1 at the surface
-    let vh = hash2i(
-        ((x / cell_m).floor() as i64) ^ (((y_mid / cell_m).floor() as i64) << 21),
-        ((z / cell_m).floor() as i64) ^ (((y_mid / cell_m).floor() as i64) << 13),
-        t.seed ^ 0x1EAF,
-    );
-    let rv = hashf(vh);
-    // ragged surface at true voxel scale (kept shallow: a deep porous
-    // shell costs every ray that grazes the crown)
-    if cell_m < 0.1 && edge > 0.90 && rv < 0.30 {
-        return None;
-    }
-    let (mid, inner, tip) = match t.kind {
-        LARCH_K => (mat::LARCH, mat::LEAF, mat::LARCH_TIP),
-        AROLLA => (mat::PINE, mat::LEAF_DARK, mat::PINE_TIP),
-        _ => (mat::LEAF, mat::LEAF_DARK, mat::LEAF_TIP),
-    };
-    // fresh growth outside, shaded needles deep inside; coarse cells take
-    // the middle tone so far trees average to the same colour
-    Some(if !fine {
-        mid
-    } else if edge > 0.80 && rv > 0.45 {
-        tip
-    } else if edge < 0.55 {
-        inner
-    } else {
-        mid
-    })
 }
 
 #[cfg(test)]

@@ -25,6 +25,6 @@ void main() {
     vec3 ro = pc.pos.xyz / VOXEL_M;
     float pixAngle = 2.0 * pc.params.x / pc.params.w;
     // stop at nodes about the size of the beam (8 px) for a conservative t
-    Hit h = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * 8.0, 0.0, 1e30);
+    Hit h = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * 8.0, 0.0, 1e30, 1e30, 1e30);
     beamT[gid.y * gridW + gid.x] = h.valid ? h.t : 1e30;
 }

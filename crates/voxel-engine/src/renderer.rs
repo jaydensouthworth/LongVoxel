@@ -208,7 +208,7 @@ impl TraceRenderer {
             // one 8-byte entry per traced pixel, in 1024-ray tiles
             let ray_buf = gpu.create_buffer(
                 "ray-list",
-                (width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024 * 8,
+                (width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024 * 16,
                 storage,
                 MemoryLocation::GpuOnly,
             )?;
