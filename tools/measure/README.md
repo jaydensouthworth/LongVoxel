@@ -1,0 +1,18 @@
+# Measurement scripts
+
+Run from the repository root inside `nix develop`, after `cargo build --release`.
+Output goes to `$LV_SCRATCH` (default `/tmp/longvoxel-measure`). Each opens no
+window; check that no other instance of the viewer holds the GPU first.
+
+- `exact_tests.sh <label>` - the start-depth acceleration must not change the
+  image: the same moving path rendered with and without it (`--debug 8`), and
+  the share of pixels that differ by more than 24/255. Expect 0.002-0.07%.
+- `ab_time.sh <binary> <label>` - steady frame time and p99, per pass, on the
+  benchmark flight, a walk and a strafe at ground level, and a fast turn.
+- `one_motion.sh <label> <vista|ground> <path> <frames> [args]` - a frame at
+  the end of a moving path against the converged still of the same camera:
+  ghosts, missing geometry, mean error, sharpness (`skydiff.py`).
+- `motion_tests.sh`, `ridge_tests.sh`, `ground_tests.sh <label> [args]` - sets
+  of the above for sharp turns, a ridge line against the sky, and the forest.
+- `ray_stats.sh <vista|ground|flight|walk|strafe|turn>...` - what the trace
+  pass's rays do (`--debug 2`): iterations, start slack, water, farthest hit.
