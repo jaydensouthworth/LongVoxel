@@ -345,7 +345,7 @@ void main() {
 
     if (slot != LC_NONE) {
         lcTouch(slot);
-        uvec2 v = lcVals[slot];
+        uvec2 v = lcValue(slot);
         uint cnt = v.y & 0xFFu;
         bool seeded = (v.y & LC_SEEDED) != 0u;
         if (claimed) {
@@ -356,9 +356,10 @@ void main() {
                 ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
                 uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
                 if (ps == LC_NONE) continue;
-                uvec2 pv = lcVals[ps];
+                uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
-                    lcVals[slot] = uvec2(pv.x, (v.y & 0x00FFFF00u) | LC_SEEDED);
+                    LC_X(slot) = pv.x;
+                    LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                     seeded = true;
                 }
             }

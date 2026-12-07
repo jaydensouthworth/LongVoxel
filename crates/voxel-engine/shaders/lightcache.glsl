@@ -10,9 +10,25 @@
 // Keys: 4-slot buckets of 32-bit fingerprints (0 = empty).
 // Values: x = sun visibility (lo 16) | sky visibility (hi 16), both UNORM16
 //         y = sample count (lo 8) | last-used stamp (next 16) | seeded (bit 24).
+//
+// A bucket is 64 bytes: its four keys, then its four values (and a
+// quarter left over). Looking a texel up reads its bucket's keys and then
+// its value - both in the one cache line. (As two tables, keys in one and
+// values in the other, every hit of every ray missed the cache twice:
+// a fifth of the trace pass at rest.)
 
-layout(std430, binding = 10) buffer LcKeys { uint lcKeys[]; };
-layout(std430, binding = 11) buffer LcVals { uvec2 lcVals[]; };
+#ifdef LC_READONLY
+layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
+#else
+layout(std430, binding = 10) buffer LightCache { uint lc[]; };
+#endif
+// a slot's key, and the two words of its value
+#define LC_KEY(slot) lc[((slot) >> 2) * 16u + ((slot) & 3u)]
+#define LC_X(slot) lc[((slot) >> 2) * 16u + 4u + ((slot) & 3u) * 2u]
+#define LC_Y(slot) lc[((slot) >> 2) * 16u + 5u + ((slot) & 3u) * 2u]
+uvec2 lcValue(uint slot) {
+    return uvec2(LC_X(slot), LC_Y(slot));
+}
 
 const uint LC_SLOTS_LOG2 = 24u;
 const uint LC_BUCKET_MASK = (1u << (LC_SLOTS_LOG2 - 2u)) - 1u;
@@ -40,13 +56,14 @@ uint lcAge(uint y, uint slot) {
     return (lcStamp(slot) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
 }
 
+#ifndef LC_READONLY
 // Look a texel up without creating it.
 uint lcFind(ivec3 q, uint tag) {
     uint bucket, fp;
     lcHash(q, tag, bucket, fp);
     uint base = bucket * 4u;
     for (uint i = 0u; i < 4u; i++) {
-        if (lcKeys[base + i] == fp) return base + i;
+        if (LC_KEY(base + i) == fp) return base + i;
     }
     return LC_NONE;
 }
@@ -60,14 +77,15 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     lcHash(q, tag, bucket, fp);
     uint base = bucket * 4u;
     for (uint i = 0u; i < 4u; i++) {
-        if (lcKeys[base + i] == fp) return base + i;
+        if (LC_KEY(base + i) == fp) return base + i;
     }
     for (uint i = 0u; i < 4u; i++) {
-        uint k = lcKeys[base + i];
-        if (k != 0u && lcAge(lcVals[base + i].y, base + i) < LC_STALE) continue;
-        uint prev = atomicCompSwap(lcKeys[base + i], k, fp);
+        uint k = LC_KEY(base + i);
+        if (k != 0u && lcAge(LC_Y(base + i), base + i) < LC_STALE) continue;
+        uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
-            lcVals[base + i] = uvec2(0u, lcStamp(base + i) << 8);
+            LC_X(base + i) = 0u;
+            LC_Y(base + i) = lcStamp(base + i) << 8;
             claimed = true;
             return base + i;
         }
@@ -77,12 +95,13 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
 }
 
 void lcTouch(uint slot) {
-    uint y = lcVals[slot].y;
+    uint y = LC_Y(slot);
     uint stamp = lcStamp(slot);
     if (((y >> 8) & 0xFFFFu) != stamp) {
-        lcVals[slot].y = (y & 0xFF0000FFu) | (stamp << 8);
+        LC_Y(slot) = (y & 0xFF0000FFu) | (stamp << 8);
     }
 }
+#endif
 
 // One queued lighting sample (48 bytes).
 struct LightReq {

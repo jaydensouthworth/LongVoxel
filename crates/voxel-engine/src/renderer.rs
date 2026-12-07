@@ -108,8 +108,7 @@ pub struct TraceRenderer {
     beam_buf: Buffer,
     frame_ubo: Buffer,
     materials_buf: Option<Buffer>,
-    lc_keys: Buffer,
-    lc_vals: Buffer,
+    lc_buf: Buffer,
     req_buf: Buffer,
     pyr_buf: Buffer,
     ray_buf: Buffer,
@@ -207,15 +206,10 @@ impl TraceRenderer {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?;
-            let lc_keys = gpu.create_buffer(
-                "light-cache-keys",
-                LC_SLOTS * 4,
-                storage | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
-            let lc_vals = gpu.create_buffer(
-                "light-cache-values",
-                LC_SLOTS * 8,
+            // (64 bytes to a bucket of four slots: lightcache.glsl)
+            let lc_buf = gpu.create_buffer(
+                "light-cache",
+                LC_SLOTS / 4 * 64,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -273,7 +267,7 @@ impl TraceRenderer {
             )?;
 
             let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18, 22];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16, 19, 20, 21, 23];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -357,8 +351,7 @@ impl TraceRenderer {
                 };
                 let buffers = [
                     (3u32, buf(&beam_buf)),
-                    (10, buf(&lc_keys)),
-                    (11, buf(&lc_vals)),
+                    (10, buf(&lc_buf)),
                     (13, buf(&req_buf)),
                     (15, buf(&pyr_buf)),
                     (16, buf(&ray_buf)),
@@ -480,8 +473,7 @@ impl TraceRenderer {
                 beam_buf,
                 frame_ubo,
                 materials_buf: None,
-                lc_keys,
-                lc_vals,
+                lc_buf,
                 req_buf,
                 pyr_buf,
                 ray_buf,
@@ -852,8 +844,7 @@ impl TraceRenderer {
                         &[COLOR_SUBRANGE],
                     );
                 }
-                d.cmd_fill_buffer(cb, self.lc_keys.raw, 0, vk::WHOLE_SIZE, 0);
-                d.cmd_fill_buffer(cb, self.lc_vals.raw, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, self.lc_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
                 d.cmd_fill_buffer(cb, self.holes[0].raw, 0, 16, 0);
                 d.cmd_fill_buffer(cb, self.holes[1].raw, 0, 16, 0);
@@ -1097,8 +1088,7 @@ impl TraceRenderer {
         for buf in [
             self.beam_buf,
             self.frame_ubo,
-            self.lc_keys,
-            self.lc_vals,
+            self.lc_buf,
             self.req_buf,
             self.pyr_buf,
             self.ray_buf,

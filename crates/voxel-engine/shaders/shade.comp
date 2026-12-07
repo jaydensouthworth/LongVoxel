@@ -14,7 +14,7 @@ layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
-layout(std430, binding = 11) readonly buffer LcVals { uvec2 lcVals[]; };
+layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
 struct MaterialDef {
     vec3 albedo;
     float variation;
@@ -282,7 +282,9 @@ void main() {
             sunVis = float(g.b & 0xFFFFu) * (1.0 / 65535.0);
             skyVis = float(g.b >> 16) * (1.0 / 65535.0);
         } else if (g.b != LC_NONE) {
-            uvec2 v = lcVals[g.b];
+            // (a slot's value: see lightcache.glsl)
+            uvec2 v = uvec2(lc[(g.b >> 2) * 16u + 4u + (g.b & 3u) * 2u],
+                            lc[(g.b >> 2) * 16u + 5u + (g.b & 3u) * 2u]);
             cnt = v.y & 0xFFu;
             if (cnt > 0u || (v.y & (1u << 24)) != 0u) {
                 sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);

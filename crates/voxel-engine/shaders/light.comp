@@ -91,7 +91,7 @@ void main() {
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
     float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl);
 
-    uvec2 v = lcVals[r.slot];
+    uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;
     float want = (perFace || volumetric) ? pc.light.z : max(pc.light.z * 0.125, 3.0);
     // an inherited value counts as two samples, then fades as real ones arrive
@@ -104,5 +104,6 @@ void main() {
     v.x = uint(clamp(sunAvg, 0.0, 65535.0) + 0.5)
         | (uint(clamp(skyAvg, 0.0, 65535.0) + 0.5) << 16);
     v.y = (v.y & 0xFFFFFF00u) | min(cnt + 1u, 255u);
-    lcVals[r.slot] = v;
+    LC_X(r.slot) = v.x;
+    LC_Y(r.slot) = v.y;
 }
