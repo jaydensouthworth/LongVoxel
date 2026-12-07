@@ -3,6 +3,17 @@
 // through the near tree, continuing in the far tree; writes a G-buffer,
 // resolves each hit to its lighting-cache texel and queues lighting
 // samples for texels that still need them.
+//
+// What bounds this pass is fetching nodes, not arithmetic: a subgroup
+// runs as long as its slowest ray and its lanes are busy only 33-42% of
+// the time (--debug 2), yet keeping them busy buys nothing. Measured on
+// the benchmark flight, against 2.95 ms for this loop as it stands:
+// lanes that take their next ray from one global queue as soon as theirs
+// ends, 2.43 ms for the loop but 1.2 ms more for the per-hit work below
+// once it is a pass of its own (3.0 ms with that work inline); a queue
+// per tile, up to twice as slow; a stack that holds the nodes rather
+// than their indices, 4.6 ms; no stack array at all, 3.2 ms. Fewer node
+// fetches per ray, or fewer rays, is what would help.
 
 #extension GL_GOOGLE_include_directive : enable
 #ifdef TRACE_STATS
