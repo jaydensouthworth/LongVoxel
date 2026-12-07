@@ -12,8 +12,11 @@
 // ends, 2.43 ms for the loop but 1.2 ms more for the per-hit work below
 // once it is a pass of its own (3.0 ms with that work inline); a queue
 // per tile, up to twice as slow; a stack that holds the nodes rather
-// than their indices, 4.6 ms; no stack array at all, 3.2 ms. Fewer node
-// fetches per ray, or fewer rays, is what would help.
+// than their indices, 4.6 ms; no stack array at all, 3.2 ms. And with
+// the walk as it is now (1.96 ms): the descent from the root to the cell
+// a ray starts in - 4.5 of its 25 iterations - done by a loop of its own
+// that only tests a bit and fetches the child, 1.97 ms, the same image.
+// Fewer node fetches per ray, or fewer rays, is what would help.
 
 #extension GL_GOOGLE_include_directive : enable
 #ifdef TRACE_STATS
