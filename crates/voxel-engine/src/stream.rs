@@ -237,12 +237,49 @@ impl Alloc {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Key {
     tree: u8,
     origin: [i64; 3],
     size: i64,
 }
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.origin[0] as u64 ^ ((self.tree as u64) << 56));
+        h.write_u64(self.origin[1] as u64);
+        h.write_u64(self.origin[2] as u64);
+        h.write_u64(self.size as u64);
+    }
+}
+
+/// Keys are looked up millions of times a second and nobody chooses them
+/// to collide: a multiply and a rotate per word, mixed once at the end.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -289,6 +326,9 @@ pub struct StreamStats {
     /// cell among blocks still waiting to be refined, in pixels (x1000).
     /// 1000 or less means every block is at or below a pixel.
     pub worst_px_milli: AtomicU64,
+    /// Tasks found by planning the whole tree from scratch that the
+    /// incremental planning should already have had: zero, if it is right.
+    pub replanned: AtomicU64,
     /// Time spent per stage, microseconds (planning, choosing a batch,
     /// generating content, patching the tree).
     pub plan_us: AtomicU64,
@@ -376,12 +416,18 @@ impl Streamer {
             registry: init.registry,
             gen_angle: init.gen_angle,
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
-            pending: HashMap::new(),
-            pending_coarsen: HashMap::new(),
+            pending: KeyMap::default(),
+            pending_coarsen: KeyMap::default(),
             recheck: Vec::new(),
             last_cam: init.built_for,
             seen_out_of_space: 0,
             rebuild: Vec::new(),
+            shortlist: Vec::new(),
+            fresh: Vec::new(),
+            since_scan: 0,
+            plan_all: false,
+            checked_all: false,
+            last_walk: std::time::Instant::now(),
         };
         let thread = std::thread::Builder::new()
             .name("lod-stream".into())
@@ -597,21 +643,49 @@ fn trace_key() -> Option<Key> {
 /// What the planner's walk needs to know, apart from the tree: shareable
 /// between threads.
 #[derive(Clone)]
-struct PlanCtx {
+struct PlanCtx<'a> {
     ga: f64,
     hyst: f64,
     links: std::ops::Range<u32>,
+    /// What is already waiting: found again, it is not reported again.
+    pending: &'a KeyMap,
+    pending_coarsen: &'a KeyMap,
+    /// Every distance at which a decision changes, with the cell size it
+    /// is about: s/ga (refine) and s/(ga*hyst) (coarsen), s a power of
+    /// four.
+    thresholds: Vec<(f64, f64)>,
+}
+
+fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
+    (0..16)
+        .flat_map(|k| {
+            let s = 4f64.powi(k);
+            [(s / ga, s), (s / (ga * hyst), s)]
+        })
+        .collect()
 }
 
 /// Subtrees this size (tree units) or smaller are walked by one thread
 /// each.
 const PLAN_FRONTIER: i64 = 4096;
 
-impl PlanCtx {
+impl PlanCtx<'_> {
     /// Examine the children of interior node `idx`. `delta` is how far the
-    /// anchor moved since this subtree was last consistent: a subtree with
-    /// no LOD boundary within `delta` of it cannot have changed and is
-    /// skipped whole.
+    /// anchor moved since this subtree was last consistent, and `near` the
+    /// thresholds (of `self.thresholds`) that may lie within `delta` of
+    /// it: a subtree with no LOD boundary that close cannot have changed
+    /// and is skipped whole.
+    ///
+    /// Every decision about a block and anything inside it compares a
+    /// distance with a threshold: s/ga to refine, s/(ga*hyst) to coarsen,
+    /// s a power of four no larger than the block. Those distances lie
+    /// between the block's nearest and farthest points and have changed
+    /// by at most delta, so nothing is decided differently unless a
+    /// threshold lies within delta of that range - which is settled
+    /// before the block is so much as read, in squared distances. (The
+    /// two families of thresholds are tested apart: the band between a
+    /// refine threshold and its coarsen threshold, where nothing happens,
+    /// is kilometres wide far out.)
     #[allow(clippy::too_many_arguments)]
     fn visit(
         &self,
@@ -622,35 +696,96 @@ impl PlanCtx {
         size: i64,
         anchor: &[f64; 3],
         delta: f64,
+        near: &[(f64, f64)],
         out: &mut Vec<Task>,
         frontier: &mut Option<&mut Vec<(u32, [i64; 3], i64)>>,
     ) {
         let n = &nodes[idx as usize];
         let cell = size / 4;
+        let ccell = (cell / 4) as f64;
         let mask = mask_of(n);
-        let mut rank = 0u32;
         let ga = self.ga;
-        for bit in 0..64i64 {
-            let co = [
-                origin[0] + (bit & 3) * cell,
-                origin[1] + ((bit >> 2) & 3) * cell,
-                origin[2] + ((bit >> 4) & 3) * cell,
-            ];
-            if mask & (1u64 << bit) == 0 {
-                // Empty stays empty. A block that refining removed (a
-                // conservative coarse cell with nothing in it, the buried
-                // part of the thicker coarse shell) is not brought back
-                // when the camera retreats: what is empty at a finer
-                // resolution has every neighbouring surface above it, so it
-                // is never an exposed face at a coarser one.
+        let incremental = delta.is_finite();
+        // squared distance to the nearest and farthest point of each
+        // child, an axis at a time
+        let mut near2 = [[0f64; 4]; 3];
+        let mut far2 = [[0f64; 4]; 3];
+        let (mut node_near2, mut node_far2) = (0.0, 0.0);
+        for a in 0..3 {
+            let (mut lo_min, mut hi_max) = (f64::INFINITY, 0f64);
+            for i in 0..4 {
+                let lo = (origin[a] + i as i64 * cell) as f64;
+                let hi = lo + cell as f64;
+                let dn = (lo - anchor[a]).max(anchor[a] - hi).max(0.0);
+                let df = (anchor[a] - lo).max(hi - anchor[a]);
+                near2[a][i] = dn * dn;
+                far2[a][i] = df * df;
+                lo_min = lo_min.min(dn * dn);
+                hi_max = hi_max.max(df * df);
+            }
+            node_near2 += lo_min;
+            node_far2 += hi_max;
+        }
+        // the thresholds within delta of this node: (lowest, highest
+        // squared distance of a block that one can have crossed, its cell)
+        let mut mine = [(0f64, 0f64, 0f64); 32];
+        let mut sub = [(0f64, 0f64); 32];
+        let mut nm = 0;
+        if incremental {
+            for &(t, s) in near {
+                if s > cell as f64 {
+                    continue;
+                }
+                let lo = (t - delta).max(0.0);
+                let hi = t + delta;
+                let (lo2, hi2) = (lo * lo * (1.0 - 1e-9), hi * hi * (1.0 + 1e-9));
+                if node_near2 <= hi2 && node_far2 >= lo2 {
+                    mine[nm] = (lo2, hi2, s);
+                    sub[nm] = (t, s);
+                    nm += 1;
+                }
+            }
+            if nm == 0 {
+                return;
+            }
+        }
+        let mut left = mask;
+        while left != 0 {
+            // Only what is there: empty stays empty. A block that refining
+            // removed (a conservative coarse cell with nothing in it, the
+            // buried part of the thicker coarse shell) is not brought back
+            // when the camera retreats: what is empty at a finer
+            // resolution has every neighbouring surface above it, so it
+            // is never an exposed face at a coarser one.
+            let bit = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let (i, j, k) = (bit & 3, (bit >> 2) & 3, (bit >> 4) & 3);
+            // can anything about this block, or (deep) inside it, have
+            // been decided differently?
+            let (mut any, mut deep) = (!incremental, !incremental);
+            if incremental {
+                let d2 = near2[0][i] + near2[1][j] + near2[2][k];
+                let f2 = far2[0][i] + far2[1][j] + far2[2][k];
+                for &(lo2, hi2, s) in &mine[..nm] {
+                    if d2 <= hi2 && f2 >= lo2 {
+                        any = true;
+                        deep |= s <= ccell;
+                    }
+                }
+            }
+            if !any {
                 continue;
             }
-            let cidx = n.base + rank;
-            rank += 1;
+            let cidx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
             let c = &nodes[cidx as usize];
             if is_link(c, &self.links) {
                 continue; // a prefab block: complete at every distance
             }
+            let co = [
+                origin[0] + i as i64 * cell,
+                origin[1] + j as i64 * cell,
+                origin[2] + k as i64 * cell,
+            ];
             let d = aabb_dist(anchor, co, cell);
             let key = Key {
                 tree: tree as u8,
@@ -658,8 +793,27 @@ impl PlanCtx {
                 size: cell,
             };
             if is_inner(c) {
-                let ccell = (cell / 4) as f64;
                 if ccell < d * ga * self.hyst {
+                    if !self.pending_coarsen.contains_key(&key) {
+                        out.push(Task {
+                            key,
+                            kind: Kind::Coarsen,
+                            prio: 0.0,
+                            levels: 0,
+                            cell: 0.0,
+                        });
+                    }
+                } else if deep {
+                    match frontier {
+                        // small enough to hand to another thread whole
+                        Some(f) if cell <= PLAN_FRONTIER => f.push((cidx, co, cell)),
+                        _ => self.visit(
+                            nodes, tree, cidx, co, cell, anchor, delta, &sub[..nm], out, frontier,
+                        ),
+                    }
+                }
+            } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hyst {
+                if !self.pending_coarsen.contains_key(&key) {
                     out.push(Task {
                         key,
                         kind: Kind::Coarsen,
@@ -667,42 +821,25 @@ impl PlanCtx {
                         levels: 0,
                         cell: 0.0,
                     });
-                } else if delta.is_infinite() || {
-                    // sampling cells in this subtree are powers of four up
-                    // to cell/4; one of them must have a boundary - between
-                    // "refine" at s/ga and "coarsen" at s/(ga*hyst) - within
-                    // delta of the subtree's distance range
-                    let lo = ((d - delta).max(0.0) * ga * self.hyst).max(1.0);
-                    let hi = (d + cell as f64 * 1.7321 + delta) * ga;
-                    let s = 4f64.powi((lo.ln() / 4f64.ln()).ceil() as i32);
-                    s <= hi && s <= ccell
-                } {
-                    match frontier {
-                        // small enough to hand to another thread whole
-                        Some(f) if cell <= PLAN_FRONTIER => f.push((cidx, co, cell)),
-                        _ => self.visit(nodes, tree, cidx, co, cell, anchor, delta, out, frontier),
-                    }
                 }
-            } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hyst {
-                out.push(Task {
-                    key,
-                    kind: Kind::Coarsen,
-                    prio: 0.0,
-                    levels: 0,
-                    cell: 0.0,
-                });
             } else if let Some(sc) = sampled_cell(c, cell) {
                 if sc as f64 >= d * ga {
                     // rebuild down to one level finer than it is known at
                     let have = (sc.trailing_zeros() / 2) as i64;
                     let node_lvl = (cell.trailing_zeros() / 2) as i64;
-                    out.push(Task {
-                        key,
-                        kind: Kind::Refine,
-                        prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
-                        levels: (node_lvl - have).clamp(1, 2) as u32,
-                        cell: sc as f32,
+                    let levels = (node_lvl - have).clamp(1, 2) as u32;
+                    let waiting = self.pending.get(&key).is_some_and(|w| {
+                        w.kind == Kind::Refine && w.levels == levels && w.cell == sc as f32
                     });
+                    if !waiting {
+                        out.push(Task {
+                            key,
+                            kind: Kind::Refine,
+                            prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
+                            levels,
+                            cell: sc as f32,
+                        });
+                    }
                 }
             }
         }
@@ -718,11 +855,11 @@ struct Worker {
     registry: MaterialRegistry,
     gen_angle: f64,
     hysteresis: f64,
-    pending: HashMap<Key, Task>,
+    pending: KeyMap,
     /// Coarsening waits apart from everything else: there is usually a lot
     /// of it, none of it urgent, and the urgent work must not have to wade
     /// through it every pass.
-    pending_coarsen: HashMap<Key, Task>,
+    pending_coarsen: KeyMap,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
@@ -735,7 +872,31 @@ struct Worker {
     /// Slots left empty because the last thing known about them vanished
     /// (see `apply`): to be derived from the source again.
     rebuild: Vec<Key>,
+    /// The most urgent of what is pending as of the last scan of all of it
+    /// (a backlog of millions is not read through every pass), ...
+    shortlist: Vec<Key>,
+    /// ... and what has been added since.
+    fresh: Vec<Key>,
+    since_scan: u32,
+    /// The whole tree is to be planned from scratch: nothing is assumed
+    /// about what earlier plans found. Set when work was lost (no memory
+    /// for it), and once whenever the streamer runs out of things to do,
+    /// as a check on the incremental planning.
+    plan_all: bool,
+    checked_all: bool,
+    /// When the trees were last walked for a camera that had moved.
+    last_walk: std::time::Instant,
 }
+
+/// The camera moves this far (metres) before the trees are walked again
+/// for it, or keeps still this long: a walk costs the same however little
+/// has changed, and a block that waits half a metre is, at the distance
+/// of the nearest LOD boundary, a thousandth of a pixel late.
+const PLAN_STEP_M: f64 = 0.5;
+const PLAN_STEP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long the camera has been still before the whole tree is planned
+/// from scratch as a check.
+const PLAN_CHECK_REST: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Worker {
     fn run(&mut self) {
@@ -748,6 +909,7 @@ impl Worker {
             .build()
             .expect("stream pool");
         let nap = std::time::Duration::from_millis(2);
+        let check_plans = std::env::var_os("LV_PLAN_CHECK").is_some();
         while !self.shared.stop.load(Ordering::Relaxed) {
             let (cam, cam_gen) = {
                 let c = self.shared.camera.lock().unwrap();
@@ -763,8 +925,14 @@ impl Worker {
             }
             let t0 = std::time::Instant::now();
             self.plan(cam, &pool);
+            if check_plans {
+                // (diagnostic) whatever a plan from scratch adds, the
+                // incremental plan missed
+                self.plan_all = true;
+                self.plan(cam, &pool);
+            }
             let t1 = std::time::Instant::now();
-            let batch = self.select(cam);
+            let batch = self.select(cam, &pool);
             let t2 = std::time::Instant::now();
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
@@ -774,6 +942,18 @@ impl Worker {
                 .pending
                 .store(self.pending.len() + self.pending_coarsen.len(), Ordering::Relaxed);
             if batch.is_empty() {
+                if !self.checked_all && self.last_walk.elapsed() > PLAN_CHECK_REST {
+                    // Nothing left to do, and the camera is still - or so
+                    // the incremental planning says. Plan everything from
+                    // scratch once: it should find nothing.
+                    self.checked_all = true;
+                    self.plan_all = true;
+                    continue;
+                }
+                if !self.checked_all {
+                    std::thread::sleep(nap);
+                    continue;
+                }
                 self.shared.planned_gen.store(cam_gen, Ordering::Relaxed);
                 self.shared.idle.store(true, Ordering::Relaxed);
                 std::thread::sleep(nap);
@@ -864,20 +1044,32 @@ impl Worker {
                         continue;
                     }
                     self.merge_up(&mut nodes, t.key, &mut writes);
+                    let tree = &self.trees[t.key.tree as usize];
+                    // The new content was cut by the LOD rule, or where its
+                    // levels ran out. Only in the second case can any of it
+                    // want refining again (a camera that jumped is several
+                    // levels behind): when the finest cell it could reach
+                    // is still a pixel or more at the block's near side.
+                    let finest = t.key.size as f64 / 4f64.powi(t.levels.min(24) as i32 + 1);
+                    let short = finest
+                        >= aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size) * ga * 0.999;
                     match t.kind {
                         Kind::Refine => {
-                            self.recheck.push(t.key);
+                            if short {
+                                self.recheck.push(t.key);
+                            }
                             shared.stats.refined.fetch_add(1, Ordering::Relaxed);
                         }
                         Kind::Coarsen => {
                             shared.stats.coarsened.fetch_add(1, Ordering::Relaxed);
                         }
                         Kind::Probe => {
-                            self.recheck.push(t.key);
+                            if short {
+                                self.recheck.push(t.key);
+                            }
                             shared.stats.probed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    let tree = &self.trees[t.key.tree as usize];
                     for (f, _) in touched.iter().enumerate().filter(|(_, &on)| on) {
                         let mut o = t.key.origin;
                         o[f / 2] += if f % 2 == 0 { -t.key.size } else { t.key.size };
@@ -899,6 +1091,7 @@ impl Worker {
                                 levels: t.levels.saturating_add(extra),
                                 cell: 0.0,
                             });
+                            self.fresh.push(key);
                         }
                     }
                 }
@@ -918,6 +1111,7 @@ impl Worker {
                 });
                 if !inside_one {
                     kept.push(key);
+                    self.fresh.push(key);
                     self.pending.insert(
                         key,
                         Task {
@@ -966,10 +1160,14 @@ impl Worker {
         use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
+        let all = std::mem::take(&mut self.plan_all);
         let ctx = PlanCtx {
             ga: self.gen_angle,
             hyst: self.hysteresis,
             links: self.links.clone(),
+            pending: &self.pending,
+            pending_coarsen: &self.pending_coarsen,
+            thresholds: lod_thresholds(self.gen_angle, self.hysteresis),
         };
         // The top of each tree is walked here; subtrees below the frontier
         // size are collected and walked on the generation threads, which
@@ -978,14 +1176,27 @@ impl Worker {
         // LOD boundary, every pass, on one thread.)
         let mut found = Vec::new();
         let mut jobs: Vec<(usize, u32, [i64; 3], i64, [f64; 3], f64)> = Vec::new();
+        let moved_m = (0..3)
+            .map(|a| (cam[a] - self.last_cam[a]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let walk = all
+            || moved_m >= PLAN_STEP_M
+            || (moved_m > 0.0 && self.last_walk.elapsed() >= PLAN_STEP_WAIT);
+        let mut moved = false;
         for (ti, tree) in self.trees.iter().enumerate() {
             let anchor = tree.anchor(cam);
             let prev = tree.anchor(self.last_cam);
-            let delta = (0..3)
-                .map(|a| (anchor[a] - prev[a]).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if delta > 0.0 {
+            let delta = if all {
+                f64::INFINITY
+            } else {
+                (0..3)
+                    .map(|a| (anchor[a] - prev[a]).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            if walk && delta > 0.0 {
+                moved |= !all;
                 let mut frontier = Vec::new();
                 ctx.visit(
                     &nodes,
@@ -995,6 +1206,7 @@ impl Worker {
                     tree.size(),
                     &anchor,
                     delta,
+                    &ctx.thresholds,
                     &mut found,
                     &mut Some(&mut frontier),
                 );
@@ -1020,35 +1232,54 @@ impl Worker {
         let nodes_ref: &[GpuNode] = &nodes;
         let more: Vec<Vec<Task>> = pool.install(|| {
             jobs.par_iter()
+                .with_min_len(16)
                 .map(|&(ti, idx, o, sz, anchor, delta)| {
                     let mut out = Vec::new();
-                    ctx.visit(nodes_ref, ti, idx, o, sz, &anchor, delta, &mut out, &mut None);
+                    ctx.visit(
+                        nodes_ref, ti, idx, o, sz, &anchor, delta, &ctx.thresholds, &mut out, &mut None,
+                    );
                     out
                 })
                 .collect()
         });
         drop(nodes);
+        let mut new = 0usize;
         for t in found.into_iter().chain(more.into_iter().flatten()) {
+            new += 1;
             if t.kind == Kind::Coarsen {
                 self.pending.remove(&t.key);
                 self.pending_coarsen.insert(t.key, t);
             } else {
                 self.pending_coarsen.remove(&t.key);
                 self.pending.insert(t.key, t);
+                self.fresh.push(t.key);
             }
         }
-        self.last_cam = cam;
+        if all {
+            // what a plan from scratch finds that was not already waiting,
+            // the incremental planning had lost
+            self.shared.stats.replanned.fetch_add(new as u64, Ordering::Relaxed);
+        }
+        if moved {
+            self.checked_all = false;
+            self.last_walk = std::time::Instant::now();
+        }
+        if walk {
+            self.last_cam = cam;
+        }
     }
 
     /// Take the most urgent batch, checking each candidate against the
     /// current tree and camera (the tree has moved on since it was planned).
-    fn select(&mut self, cam: [f64; 3]) -> Vec<Task> {
+    fn select(&mut self, cam: [f64; 3], pool: &rayon::ThreadPool) -> Vec<Task> {
+        use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
         let (ga, hyst) = (self.gen_angle, self.hysteresis);
         let trees = &self.trees;
         let links = &self.links;
         // still wanted? refresh the priority while at it
+        let nodes: &[GpuNode] = &nodes;
         let valid = |t: &mut Task| -> bool {
             let tree = &trees[t.key.tree as usize];
             if t.kind == Kind::Probe {
@@ -1086,58 +1317,99 @@ impl Worker {
         let oos = self.shared.stats.out_of_space.load(Ordering::Relaxed);
         let starved = oos != self.seen_out_of_space;
         self.seen_out_of_space = oos;
+        if starved {
+            // work was dropped for want of memory: nothing remembers it
+            self.checked_all = false;
+        }
         // A big backlog is worked off in bigger batches: each pass costs a
         // scan of everything pending, and with the camera far ahead of the
         // tree the order within a batch matters less than getting through.
         let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
             .clamp(BATCH, BATCH * 5);
-        // Everything waiting to be refined, with its priority as it is
-        // *now*: how many pixels its cells span from where the camera is,
-        // less if it is out of view. What the camera has left behind and
-        // no longer needs refining is dropped (it is found again if the
-        // camera comes back).
+        // What is waiting to be refined, with its priority as it is *now*:
+        // how many pixels its cells span from where the camera is, less if
+        // it is out of view. What the camera has left behind and no longer
+        // needs refining is dropped (it is found again if the camera comes
+        // back).
         let anchors: Vec<[f64; 3]> = trees.iter().map(|t| t.anchor(cam)).collect();
         let view = *shared.view.lock().unwrap();
-        let mut refine: Vec<Task> = Vec::with_capacity(self.pending.len());
-        let mut stale: Vec<Key> = Vec::new();
-        let mut worst = 1.0f32;
-        for t in self.pending.values() {
-            let mut t = *t;
-            if t.kind == Kind::Refine && t.cell > 0.0 {
-                let tree = &trees[t.key.tree as usize];
-                let a = &anchors[t.key.tree as usize];
-                let d = aabb_dist(a, t.key.origin, t.key.size);
-                let px = t.cell as f64 / (d * ga).max(1e-9);
-                if px < 0.98 {
-                    stale.push(t.key);
-                    continue;
-                }
-                // in view: within a generous cone of the view direction,
-                // or close enough that a turn of the head would show it
-                let half = t.key.size as f64 * 0.5;
-                let v = [0, 1, 2].map(|i| t.key.origin[i] as f64 + half - a[i]);
-                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                let seen = match view {
-                    Some(f) => {
-                        len < 40.0 * tree.units_per_m
-                            || (v[0] * f[0] + v[1] * f[1] + v[2] * f[2]) > 0.45 * len
-                    }
-                    None => true,
-                };
-                if seen {
-                    worst = worst.max(px as f32);
-                }
-                t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
+        // None: no longer needed. Otherwise whether it is in view.
+        let rescore = |t: &mut Task| -> Option<bool> {
+            if t.kind != Kind::Refine || t.cell <= 0.0 {
+                return Some(false);
             }
-            refine.push(t);
+            let tree = &trees[t.key.tree as usize];
+            let a = &anchors[t.key.tree as usize];
+            let d = aabb_dist(a, t.key.origin, t.key.size);
+            let px = t.cell as f64 / (d * ga).max(1e-9);
+            if px < 0.98 {
+                return None;
+            }
+            // in view: within a generous cone of the view direction, or
+            // close enough that a turn of the head would show it
+            let half = t.key.size as f64 * 0.5;
+            let v = [0, 1, 2].map(|i| t.key.origin[i] as f64 + half - a[i]);
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let seen = match view {
+                Some(f) => {
+                    len < 40.0 * tree.units_per_m
+                        || (v[0] * f[0] + v[1] * f[1] + v[2] * f[2]) > 0.45 * len
+                }
+                None => true,
+            };
+            t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
+            Some(seen)
+        };
+        let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
+        // All of it is read through only every few passes: in between, the
+        // best of the last reading and whatever has turned up since stand
+        // in for it (priorities change by the metres the camera moves in a
+        // pass; the order of a backlog does not turn over that fast).
+        const SHORTLIST: usize = 8;
+        let full = self.since_scan >= 4 || self.shortlist.len() < batch_size * 3;
+        let mut refine: Vec<Task>;
+        let mut stale: Vec<Key> = Vec::new();
+        if full {
+            self.since_scan = 0;
+            refine = Vec::with_capacity(self.pending.len());
+            let mut worst = 1.0f32;
+            for t in self.pending.values() {
+                let mut t = *t;
+                match rescore(&mut t) {
+                    None => stale.push(t.key),
+                    Some(seen) => {
+                        if seen {
+                            worst = worst.max(t.prio);
+                        }
+                        refine.push(t);
+                    }
+                }
+            }
+            shared
+                .stats
+                .worst_px_milli
+                .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
+            if refine.len() > batch_size * SHORTLIST {
+                refine.select_nth_unstable_by(batch_size * SHORTLIST, by_prio);
+                refine.truncate(batch_size * SHORTLIST);
+            }
+        } else {
+            self.since_scan += 1;
+            refine = Vec::with_capacity(self.shortlist.len() + self.fresh.len());
+            for k in self.shortlist.iter().chain(self.fresh.iter()) {
+                if let Some(t) = self.pending.get(k) {
+                    let mut t = *t;
+                    match rescore(&mut t) {
+                        None => stale.push(t.key),
+                        Some(_) => refine.push(t),
+                    }
+                }
+            }
         }
+        self.fresh.clear();
         for k in stale {
             self.pending.remove(&k);
         }
-        shared
-            .stats
-            .worst_px_milli
-            .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
         // any will do: coarsening has no order
         let coarsen: Vec<Task> = self
             .pending_coarsen
@@ -1147,12 +1419,12 @@ impl Worker {
             .collect();
         // only the head of the list is needed in order (twice a batch, as
         // some will turn out to be stale)
-        let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
         if refine.len() > batch_size * 2 {
             refine.select_nth_unstable_by(batch_size * 2, by_prio);
-            refine.truncate(batch_size * 2);
+            refine[..batch_size * 2].sort_unstable_by(by_prio);
+        } else {
+            refine.sort_unstable_by(by_prio);
         }
-        refine.sort_unstable_by(by_prio);
         let mut batch = Vec::with_capacity(batch_size);
         // refinement first, but a third of the batch is kept for
         // coarsening (all of it when memory ran out), which also takes
@@ -1160,21 +1432,44 @@ impl Worker {
         // block against a refinement's dozen, and it is what hands memory
         // back
         let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 3 });
-        for mut t in refine {
+        // (each check is a walk down the tree: the head of the list is
+        // checked on all threads at once)
+        let check = |list: &mut [Task]| -> Vec<bool> {
+            pool.install(|| {
+                list.par_iter_mut()
+                    .with_min_len(64)
+                    .map(|t| {
+                        let prio = t.prio;
+                        let ok = valid(t);
+                        t.prio = prio;
+                        ok
+                    })
+                    .collect()
+            })
+        };
+        let head = refine.len().min(batch_size * 2);
+        let ok = check(&mut refine[..head]);
+        let mut left = Vec::with_capacity(refine.len());
+        for (i, mut t) in refine.into_iter().enumerate() {
             if batch.len() >= batch_size - coarsen_share {
-                break;
+                left.push(t.key);
+                continue;
             }
-            self.pending.remove(&t.key);
-            if valid(&mut t) {
+            // (listed twice, it is taken once)
+            if self.pending.remove(&t.key).is_none() {
+                continue;
+            }
+            if if i < head { ok[i] } else { valid(&mut t) } {
                 batch.push(t);
             }
         }
-        for mut t in coarsen {
-            if batch.len() >= batch_size {
-                break;
-            }
+        self.shortlist = left;
+        let mut coarsen = coarsen;
+        coarsen.truncate(batch_size - batch.len());
+        let ok = check(&mut coarsen);
+        for (t, ok) in coarsen.into_iter().zip(ok) {
             self.pending_coarsen.remove(&t.key);
-            if valid(&mut t) {
+            if ok {
                 batch.push(t);
             }
         }

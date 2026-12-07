@@ -343,7 +343,7 @@ fn stream_test(
         use std::sync::atomic::Ordering::Relaxed;
         let st = streamer.stats();
         log::info!(
-            "settled in {:.2}s (plan {:.2} select {:.2} generate {:.2} apply {:.2}): {} refined, {} coarsened, {} probes found content, {:.1} MB of GPU writes, {} passes, {} out-of-space",
+            "settled in {:.2}s (plan {:.2} select {:.2} generate {:.2} apply {:.2}): {} refined, {} coarsened, {} probes found content, {:.1} MB of GPU writes, {} passes, {} out-of-space, {} missed by incremental planning",
             t0.elapsed().as_secs_f32(),
             st.plan_us.load(Relaxed) as f32 * 1e-6,
             st.select_us.load(Relaxed) as f32 * 1e-6,
@@ -354,7 +354,8 @@ fn stream_test(
             st.probed.load(Relaxed),
             bytes as f64 / 1e6,
             st.passes.load(Relaxed),
-            st.out_of_space.load(Relaxed)
+            st.out_of_space.load(Relaxed),
+            st.replanned.load(Relaxed)
         );
     }
     let _ = far_root;
@@ -906,7 +907,7 @@ fn main() -> Result<()> {
             let st = streamer.stats();
             if st.refined.load(Relaxed) + st.coarsened.load(Relaxed) > 0 {
                 log::info!(
-                    "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space | streamer time: plan {:.2} select {:.2} generate {:.2} apply {:.2} pack {:.2} s over {} passes",
+                    "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space | streamer time: plan {:.2} select {:.2} generate {:.2} apply {:.2} pack {:.2} s over {} passes, {} missed by incremental planning",
                     st.refined.load(Relaxed),
                     st.coarsened.load(Relaxed),
                     st.pending.load(Relaxed),
@@ -917,6 +918,7 @@ fn main() -> Result<()> {
                     st.apply_us.load(Relaxed) as f32 * 1e-6,
                     st.pack_us.load(Relaxed) as f32 * 1e-6,
                     st.passes.load(Relaxed),
+                    st.replanned.load(Relaxed),
                 );
             }
         }
