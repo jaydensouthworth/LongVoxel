@@ -27,6 +27,7 @@ pub struct ViewerConfig {
     pub beam: bool,
     pub checkerboard: bool,
     pub quarter: bool,
+    pub eighth: bool,
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
@@ -357,6 +358,7 @@ impl App {
             beam: self.cfg.beam,
             checkerboard: self.cfg.checkerboard,
             quarter: self.cfg.quarter,
+            eighth: self.cfg.eighth,
             temporal_start: self.cfg.temporal_start,
             clearance_vox: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
@@ -762,6 +764,16 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyQ => el.exit(),
+                                KeyCode::KeyE => {
+                                    // an eighth of the image traced per
+                                    // frame instead of a quarter: faster,
+                                    // less exact in motion
+                                    self.cfg.eighth = !self.cfg.eighth;
+                                    log::info!(
+                                        "tracing {} of the image per frame",
+                                        if self.cfg.eighth { "an eighth" } else { "a quarter" }
+                                    );
+                                }
                                 _ => {}
                             }
                             self.keys.insert(code);

@@ -199,6 +199,26 @@ void main() {
             } else {
                 o1 = o3; o2 = o4;
             }
+        } else if (traceMode() == 3) {
+            // where the sample of this pixel's 2x2 block is, or would be
+            ivec2 q = ip >> 1;
+            ivec2 smp = q * 2 + ivec2(quadOffset()) - ip;
+            if (((q.x + q.y) & 1) == int(quadParity())) {
+                // the block was traced: its own sample, and those of the
+                // diagonal blocks on this pixel's side (the blocks beside
+                // it were not traced)
+                ivec2 sd = ivec2(smp.x > 0 ? -2 : 2, smp.y > 0 ? -2 : 2);
+                o1 = smp;
+                o2 = smp + sd;
+                o3 = smp + ivec2(sd.x, -sd.y);
+                o4 = smp + ivec2(-sd.x, sd.y);
+            } else {
+                // it was not: the samples of the four blocks beside it
+                o1 = smp + ivec2(-2, 0);
+                o2 = smp + ivec2(2, 0);
+                o3 = smp + ivec2(0, -2);
+                o4 = smp + ivec2(0, 2);
+            }
         }
         ivec2 d1 = clamp(ip + o1, ivec2(0), hi);
         ivec2 d2 = clamp(ip + o2, ivec2(0), hi);

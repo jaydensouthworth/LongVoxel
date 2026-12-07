@@ -20,7 +20,7 @@ pub struct FrameParams {
     /// x = frame index, y = near root size in voxels, z = lod bias, w = debug mode
     pub misc: [f32; 4],
     /// x = beam grid width, y = beam grid height (0 disables the beam skip),
-    /// z = frame index mod 4, w = trace mode (0 all, 1 checkerboard, 2 quarter)
+    /// z = frame index mod 8, w = trace mode (0 all, 1 checkerboard, 2 quarter, 3 eighth)
     pub misc2: [f32; 4],
     /// far tree: x = root index (f32 bit-cast of u32), y = near-origin offset
     /// in far units, z = far/near voxel scale, w = enabled
@@ -83,6 +83,10 @@ pub struct FrameSetup {
     /// checkerboard (needs `checkerboard`): half the rays again, each
     /// pixel refreshed every fourth frame.
     pub quarter: bool,
+    /// Trace one pixel of every other 2x2 block per frame (needs
+    /// `quarter`): half the rays once more, each pixel refreshed every
+    /// eighth frame.
+    pub eighth: bool,
     /// Start rays at the depth earlier rays returned (conservatively
     /// reprojected). Purely an acceleration.
     pub temporal_start: bool,

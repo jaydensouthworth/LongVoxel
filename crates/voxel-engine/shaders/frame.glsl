@@ -11,7 +11,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 prevForward;
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
-    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 4, w = trace mode (see traceMode)
+    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 8, w = trace mode (see traceMode)
     vec4 misc3;       // far tree: x = root index (bits), y = near-origin offset (far units), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
@@ -35,18 +35,26 @@ vec3 cameraRay(vec2 uv) {
 
 // How much of the image is traced each frame: 0 = every pixel, 1 = a
 // checkerboard (each pixel every second frame), 2 = one pixel of every 2x2
-// block (each pixel every fourth frame). The rest is carried over from
-// history by the resolve pass, which validates it by geometry.
+// block (each pixel every fourth frame), 3 = one pixel of every other 2x2
+// block, the blocks themselves in a checkerboard (each pixel every eighth
+// frame). The rest is carried over from history by the resolve pass,
+// which validates it by geometry.
 int traceMode() {
     return int(pc.misc2.w + 0.5);
 }
 
-// Mode 2: which pixel of each 2x2 block this frame traces. Over four
-// frames: (0,0), (1,1), (1,0), (0,1) - diagonal first, so two frames
-// already make a checkerboard.
+// Modes 2 and 3: which pixel of a 2x2 block is traced, when the block is.
+// Over four turns: (0,0), (1,1), (1,0), (0,1) - diagonal first, so two
+// turns already make a checkerboard. (Mode 3 takes two frames a turn.)
 uvec2 quadOffset() {
-    uint ph = uint(pc.misc2.z) & 3u;
+    uint f = uint(pc.misc2.z);
+    uint ph = (traceMode() == 3 ? f >> 1 : f) & 3u;
     return uvec2(((ph + 1u) >> 1) & 1u, ph & 1u);
+}
+
+// Mode 3: which 2x2 blocks are traced this frame ((x + y) & 1 of the block).
+uint quadParity() {
+    return uint(pc.misc2.z) & 1u;
 }
 
 // Sub-pixel jitter (Halton 2,3) used by the temporal accumulation.
@@ -77,6 +85,8 @@ uvec2 tracedPixel(uvec2 gid) {
         gid.x = gid.x * 2u + ((parity + gid.y) & 1u);
     } else if (mode == 2) {
         gid = gid * 2u + quadOffset();
+    } else if (mode == 3) {
+        gid = uvec2(gid.x * 2u + ((quadParity() + gid.y) & 1u), gid.y) * 2u + quadOffset();
     }
     return gid;
 }
@@ -100,6 +110,10 @@ bool isTraced(uvec2 pix) {
     int mode = traceMode();
     if (mode == 1) return ((pix.x + pix.y) & 1u) == (uint(pc.misc2.z) & 1u);
     if (mode == 2) return (pix & 1u) == quadOffset();
+    if (mode == 3) {
+        return (pix & 1u) == quadOffset()
+            && (((pix.x >> 1) + (pix.y >> 1)) & 1u) == quadParity();
+    }
     return true;
 }
 

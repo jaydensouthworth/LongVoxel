@@ -43,8 +43,10 @@ void main() {
     uint before = 0u;
     for (uint b = 0u; b < bin; b++) before += binCount[b];
 
-    // tiles per row of the traced grid (half width unless every pixel is traced)
+    // tiles per row of the traced grid: the full width, half of it, or
+    // (mode 3) a quarter
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
+    if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
     RayEntry e;
     // (x in 12 bits, the cost bin - for statistics - in the next four)
