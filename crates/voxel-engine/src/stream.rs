@@ -194,49 +194,6 @@ pub struct Write {
     pub data: Vec<u8>,
 }
 
-/// Exact-size free lists over a bump region: blocks are 1..=64 units.
-struct Alloc {
-    free: Vec<Vec<u32>>,
-    top: u32,
-    cap: u32,
-}
-
-impl Alloc {
-    fn new(top: u32, cap: u32) -> Self {
-        Self {
-            free: vec![Vec::new(); 65],
-            top,
-            cap,
-        }
-    }
-
-    fn alloc(&mut self, n: usize) -> Option<u32> {
-        debug_assert!((1..=64).contains(&n));
-        if let Some(o) = self.free[n].pop() {
-            return Some(o);
-        }
-        if self.top as u64 + n as u64 <= self.cap as u64 {
-            let o = self.top;
-            self.top += n as u32;
-            return Some(o);
-        }
-        // out of fresh space: split the smallest larger free block
-        for m in n + 1..=64 {
-            if let Some(o) = self.free[m].pop() {
-                self.free[m - n].push(o + n as u32);
-                return Some(o);
-            }
-        }
-        None
-    }
-
-    fn free(&mut self, off: u32, n: usize) {
-        if n > 0 {
-            self.free[n].push(off);
-        }
-    }
-}
-
 /// A set of page numbers that can say which of its members is nearest a
 /// given page: a bit a page, and a bit for each word of those that has
 /// any.
@@ -332,7 +289,7 @@ impl PageSet {
 /// the node it will hang from. Rays walk parent to child and neighbour to
 /// neighbour, and what that costs them is how far apart in memory those
 /// are. Lists of freed blocks by size, the last freed taken first (as
-/// `Alloc` does, and as the nodes were kept at first), scatter every
+/// the nodes were kept at first), scatter every
 /// refinement over the whole buffer: after a flight of 1700 m the same
 /// view from the same place took 2.59 ms to trace where a tree laid out
 /// afresh takes 1.50.
@@ -565,6 +522,93 @@ impl NodeAlloc {
     }
 }
 
+/// Bytes in a unit of the material buffer's space.
+const MAT_UNIT: usize = 64;
+
+/// Space for leaves' materials (a byte a voxel), in runs of up to 4096
+/// bytes: the leaves of one block get one run, in the order they hang in
+/// it, as near as there is room to where their parent's materials were.
+///
+/// A ray that hits reads one byte here, and the rays beside it read the
+/// leaves beside its own. Lists of freed blocks by size, the last freed
+/// taken first (as this was kept at first), put every leaf of a block
+/// wherever a leaf of its size was last given up: with the nodes already
+/// kept together, after a flight of 1700 m the same view took 1.47 ms to
+/// trace where a tree laid out afresh takes 1.30.
+///
+/// Space is kept in units of 64 bytes, in a `NodeAlloc`, with a count of
+/// the bytes in use in each: a leaf's bytes are given back one leaf at a
+/// time, and a unit is free again when none of its bytes is in use. So a
+/// run costs one search however many leaves share it (a search a leaf, as
+/// the nodes have it, cost the streamer four times its apply time: there
+/// are nine leaves to a block of nodes), and giving a leaf back costs a
+/// subtraction.
+struct MatAlloc {
+    units: NodeAlloc,
+    /// Bytes in use in each unit.
+    live: Vec<u8>,
+}
+
+impl MatAlloc {
+    fn new(used: u32, cap: u32) -> Self {
+        let n_units = cap as usize / MAT_UNIT;
+        let used = (used as usize).min(n_units * MAT_UNIT);
+        let mut live = vec![0u8; n_units];
+        // (the tree as it was built: every byte below `used` is some leaf's)
+        live[..used / MAT_UNIT].fill(MAT_UNIT as u8);
+        if used % MAT_UNIT != 0 {
+            live[used / MAT_UNIT] = (used % MAT_UNIT) as u8;
+        }
+        Self {
+            // (pages of 1024 units: 64 kB)
+            units: NodeAlloc::new(used.div_ceil(MAT_UNIT) as u32, n_units as u32, 10),
+            live,
+        }
+    }
+
+    /// The end of the highest run ever given out, in bytes.
+    fn top(&self) -> usize {
+        self.units.top as usize * MAT_UNIT
+    }
+
+    /// `n` bytes (1..=4096) near byte `hint`.
+    fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
+        debug_assert!((1..=64 * MAT_UNIT).contains(&n));
+        let k = n.div_ceil(MAT_UNIT);
+        let at = self.units.alloc(k, hint / MAT_UNIT as u32)? as usize;
+        self.live[at..at + k].fill(MAT_UNIT as u8);
+        self.live[at + k - 1] = (n - (k - 1) * MAT_UNIT) as u8;
+        Some((at * MAT_UNIT) as u32)
+    }
+
+    /// Give back `n` bytes at `off`: a leaf's, or a whole run's.
+    fn free(&mut self, off: u32, n: usize) {
+        let (mut at, end) = (off as usize, off as usize + n);
+        // units emptied, in a row: (the first, how many)
+        let mut emptied = (0usize, 0usize);
+        while at < end {
+            let u = at / MAT_UNIT;
+            let stop = end.min((u + 1) * MAT_UNIT);
+            debug_assert!(self.live[u] as usize >= stop - at);
+            self.live[u] = self.live[u].saturating_sub((stop - at) as u8);
+            if self.live[u] == 0 {
+                if emptied.1 > 0 && emptied.0 + emptied.1 == u {
+                    emptied.1 += 1;
+                } else {
+                    if emptied.1 > 0 {
+                        self.units.free(emptied.0 as u32, emptied.1);
+                    }
+                    emptied = (u, 1);
+                }
+            }
+            at = stop;
+        }
+        if emptied.1 > 0 {
+            self.units.free(emptied.0 as u32, emptied.1);
+        }
+    }
+}
+
 /// The camera's velocity, as the worker is to use it.
 #[derive(Default)]
 struct Motion {
@@ -784,7 +828,9 @@ impl Streamer {
             normals,
             // (pages of 4096 nodes: 64 kB)
             node_alloc: NodeAlloc::new(used, init.node_cap, 12),
-            mat_alloc: Alloc::new(init.mats_used, init.mat_cap),
+            mat_alloc: MatAlloc::new(init.mats_used, init.mat_cap),
+            lists: Default::default(),
+            mats_per_node: init.mat_cap as f64 / init.node_cap as f64,
             trees: Arc::new(init.trees),
             registry: Arc::new(init.registry),
             flying: Default::default(),
@@ -1347,7 +1393,12 @@ struct Worker {
     shared: Arc<Shared>,
     normals: Vec<u16>,
     node_alloc: NodeAlloc,
-    mat_alloc: Alloc,
+    mat_alloc: MatAlloc,
+    /// Scratch for `apply`: what a task took and what it replaces.
+    lists: [Vec<(u32, usize)>; 4],
+    /// The material buffer's size against the node buffer's: where to
+    /// look for room for the materials of a node that had none near it.
+    mats_per_node: f64,
     trees: Arc<Vec<TreeDesc>>,
     registry: Arc<MaterialRegistry>,
     gen_angle: f64,
@@ -1862,7 +1913,7 @@ impl Worker {
         self.shared
             .stats
             .mats_top
-            .store(self.mat_alloc.top as usize, Ordering::Relaxed);
+            .store(self.mat_alloc.top(), Ordering::Relaxed);
         self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
         self.flying.clear();
     }
@@ -2310,7 +2361,9 @@ impl Worker {
 
     /// Write `node` at index `idx`, allocating whatever hangs below it.
     /// Returns false (having allocated nothing that is not recorded in
-    /// `taken`) when space ran out.
+    /// `taken`) when space ran out. A leaf's materials go to `mats_at`,
+    /// if its block has taken room for them already, or else near
+    /// `mat_hint` - as do those of the leaves below an inner node.
     #[allow(clippy::too_many_arguments)]
     fn emplace(
         &mut self,
@@ -2320,6 +2373,8 @@ impl Worker {
         writes: &mut Vec<Write>,
         taken_nodes: &mut Vec<(u32, usize)>,
         taken_mats: &mut Vec<(u32, usize)>,
+        mats_at: Option<u32>,
+        mat_hint: u32,
     ) -> bool {
         self.normals[idx as usize] = oct_encode(node.normal());
         match node {
@@ -2329,10 +2384,16 @@ impl Worker {
                 self.normals[idx as usize] = link.normal;
             }
             BNode::Leaf { mask, mats, avg, class, .. } => {
-                let Some(off) = self.mat_alloc.alloc(mats.len()) else {
-                    return false;
+                let off = match mats_at {
+                    Some(off) => off,
+                    None => {
+                        let Some(off) = self.mat_alloc.alloc(mats.len(), mat_hint) else {
+                            return false;
+                        };
+                        taken_mats.push((off, mats.len()));
+                        off
+                    }
                 };
-                taken_mats.push((off, mats.len()));
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: off,
@@ -2357,8 +2418,33 @@ impl Worker {
                     return false;
                 };
                 taken_nodes.push((base, n));
+                // one run for the materials of the leaves among them
+                let total: usize = children
+                    .iter()
+                    .map(|c| match c {
+                        BNode::Leaf { mats, .. } => mats.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let mut run = mat_hint;
+                if total > 0 {
+                    let Some(off) = self.mat_alloc.alloc(total, mat_hint) else {
+                        return false;
+                    };
+                    taken_mats.push((off, total));
+                    run = off;
+                }
+                let mut next = run;
                 for (i, child) in children.into_iter().enumerate() {
-                    if !self.emplace(nodes, base + i as u32, child, writes, taken_nodes, taken_mats) {
+                    let at = match &child {
+                        BNode::Leaf { mats, .. } => {
+                            next += mats.len() as u32;
+                            Some(next - mats.len() as u32)
+                        }
+                        _ => None,
+                    };
+                    // (what hangs below the children goes near this run)
+                    if !self.emplace(nodes, base + i as u32, child, writes, taken_nodes, taken_mats, at, run) {
                         return false;
                     }
                 }
@@ -2474,6 +2560,25 @@ impl Worker {
     /// Replace the subtree at the task's region with `new`. Returns whether
     /// anything changed.
     fn apply(&mut self, nodes: &mut [GpuNode], t: &Task, new: Option<BNode>, writes: &mut Vec<Write>) -> bool {
+        // (lists every task fills and empties: kept, not made anew each time)
+        let mut lists = std::mem::take(&mut self.lists);
+        for l in &mut lists {
+            l.clear();
+        }
+        let done = self.apply_with(nodes, t, new, writes, &mut lists);
+        self.lists = lists;
+        done
+    }
+
+    fn apply_with(
+        &mut self,
+        nodes: &mut [GpuNode],
+        t: &Task,
+        new: Option<BNode>,
+        writes: &mut Vec<Write>,
+        lists: &mut [Vec<(u32, usize)>; 4],
+    ) -> bool {
+        let [tn, tm, old_nodes, old_mats] = lists;
         let tree = &self.trees[t.key.tree as usize];
         let (root, root_size) = (tree.root, tree.size());
         if t.kind == Kind::Probe {
@@ -2498,13 +2603,15 @@ impl Worker {
                 return false;
             };
             let mark = writes.len();
-            let (mut tn, mut tm) = (Vec::new(), Vec::new());
-            if !self.emplace(nodes, nb + rank as u32, node, writes, &mut tn, &mut tm) {
+            // (no materials of its own to be near: those of its siblings
+            // are wherever the block's address suggests)
+            let hint = (nb as f64 * self.mats_per_node) as u32;
+            if !self.emplace(nodes, nb + rank as u32, node, writes, tn, tm, None, hint) {
                 writes.truncate(mark);
-                for (o, n) in tn {
+                for &(o, n) in tn.iter() {
                     self.node_alloc.free(o, n);
                 }
-                for (o, n) in tm {
+                for &(o, n) in tm.iter() {
                     self.mat_alloc.free(o, n);
                 }
                 self.node_alloc.free(nb, count + 1);
@@ -2537,23 +2644,28 @@ impl Worker {
         }
         // an interior node emptied out by a coarsening sample would leave
         // its parent's slot empty: that is a removal, handled below
-        let mut old_nodes = Vec::new();
-        let mut old_mats = Vec::new();
-        Self::collect(nodes, &self.links, idx, &mut old_nodes, &mut old_mats);
+        Self::collect(nodes, &self.links, idx, old_nodes, old_mats);
 
         match new {
             Some(node) => {
                 let mark = writes.len();
                 let old_normal = self.normals[idx as usize];
-                let (mut tn, mut tm) = (Vec::new(), Vec::new());
-                if !self.emplace(nodes, idx, node, writes, &mut tn, &mut tm) {
+                // near the materials it had, or those below it
+                let hint = if cur.meta & META_LEAF != 0 {
+                    cur.base
+                } else if let Some(&(o, _)) = old_mats.first() {
+                    o
+                } else {
+                    (idx as f64 * self.mats_per_node) as u32
+                };
+                if !self.emplace(nodes, idx, node, writes, tn, tm, None, hint) {
                     self.normals[idx as usize] = old_normal;
                     // no room: undo and leave the old subtree in place
                     writes.truncate(mark);
-                    for (o, n) in tn {
+                    for &(o, n) in tn.iter() {
                         self.node_alloc.free(o, n);
                     }
-                    for (o, n) in tm {
+                    for &(o, n) in tm.iter() {
                         self.mat_alloc.free(o, n);
                     }
                     nodes[idx as usize] = cur;
@@ -2629,12 +2741,168 @@ impl Worker {
             }
         }
         // only now may the replaced blocks be reused (see module docs)
-        for (o, n) in old_nodes {
+        for &(o, n) in old_nodes.iter() {
             self.node_alloc.free(o, n);
         }
-        for (o, n) in old_mats {
+        for &(o, n) in old_mats.iter() {
             self.mat_alloc.free(o, n);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::*;
+
+    /// A stream of numbers that is the same every run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % below
+        }
+    }
+
+    /// Every unit of a `NodeAlloc` is either in a block given out or free,
+    /// never both; what it says of each page's longest run is true.
+    fn check(a: &NodeAlloc, held: &[(u32, usize)], cap: usize, fixed: usize) {
+        let mut owned = vec![false; cap];
+        owned[..fixed].fill(true);
+        for &(o, n) in held {
+            for u in o as usize..o as usize + n {
+                assert!(!owned[u], "unit {u} given out twice");
+                owned[u] = true;
+            }
+        }
+        for (u, &o) in owned.iter().enumerate() {
+            assert_eq!(a.bits[u / 64] >> (u % 64) & 1 == 1, o, "unit {u}");
+        }
+        for page in 0..a.run.len() {
+            assert_eq!(a.scan(page, 0).1.min(u16::MAX as usize) as u16, a.run[page], "page {page}");
+        }
+    }
+
+    #[test]
+    fn node_blocks_never_overlap_and_all_come_back() {
+        let (cap, fixed) = (10_000usize, 1_500usize);
+        let mut a = NodeAlloc::new(fixed as u32, cap as u32, 9);
+        let mut rng = Rng(7);
+        let mut held: Vec<(u32, usize)> = Vec::new();
+        for step in 0..60_000 {
+            if held.is_empty() || rng.next(100) < 55 {
+                let n = 1 + rng.next(64);
+                if let Some(o) = a.alloc(n, rng.next(cap) as u32) {
+                    assert!(o as usize >= fixed && o as usize + n <= cap);
+                    held.push((o, n));
+                }
+            } else {
+                let (o, n) = held.swap_remove(rng.next(held.len()));
+                a.free(o, n);
+            }
+            if step % 2_000 == 0 {
+                check(&a, &held, cap, fixed);
+            }
+        }
+        check(&a, &held, cap, fixed);
+        // a block lands in its hint's page when there is room there
+        for (o, n) in held.drain(..) {
+            a.free(o, n);
+        }
+        check(&a, &held, cap, fixed);
+        let o = a.alloc(64, 5_000).unwrap();
+        assert_eq!(o >> 9, 5_000 >> 9);
+        // and when everything is given back, everything can be had again
+        a.free(o, 64);
+        let mut got = 0;
+        while a.alloc(64, 0).is_some() {
+            got += 64;
+        }
+        // (a page holds 512 units; the last is cut short by the buffer's end)
+        assert!(got >= (cap - fixed) / 512 * 512 - 512, "{got}");
+    }
+
+    #[test]
+    fn a_built_block_across_pages_is_freed_whole() {
+        // the tree as built is not laid out in pages
+        let mut a = NodeAlloc::new(2_000, 4_096, 10);
+        a.free(500, 60); // within a page
+        a.free(1_000, 48); // across the boundary at 1024
+        for u in 0..4_096usize {
+            let want = (500..560).contains(&u) || (1_000..1_048).contains(&u) || u >= 2_000;
+            assert_eq!(a.bits[u / 64] >> (u % 64) & 1 == 0, want, "unit {u}");
+        }
+        // each page's longest run: the 60; the 48 the build left at the
+        // second page's end (24 of the freed block lie before them, apart);
+        // a page untouched
+        assert_eq!(a.run[0], 60);
+        assert_eq!(a.run[1], 48);
+        assert_eq!(a.run[2], 1_024);
+        // and the pieces are found again: one of 24 in each of two pages
+        assert_eq!(a.alloc(24, 1_000), Some(1_000));
+        assert_eq!(a.alloc(24, 1_024), Some(1_024));
+    }
+
+    #[test]
+    fn materials_come_back_a_leaf_at_a_time() {
+        let cap = 64 * 4_000u32;
+        // (the build ends part of the way into a unit)
+        let used = 64 * 1_000 + 20;
+        let mut a = MatAlloc::new(used, cap);
+        let mut rng = Rng(11);
+        // runs given out: each a list of its leaves (offset, bytes)
+        let mut runs: Vec<Vec<(u32, usize)>> = Vec::new();
+        let mut owner = vec![false; cap as usize];
+        owner[..used as usize].fill(true);
+        for _ in 0..40_000 {
+            if runs.is_empty() || rng.next(100) < 50 {
+                // a block's leaves: one run, cut into leaves of 1..=64
+                let leaves = 1 + rng.next(24);
+                let sizes: Vec<usize> = (0..leaves).map(|_| 1 + rng.next(64)).collect();
+                let total: usize = sizes.iter().sum();
+                if let Some(off) = a.alloc(total, rng.next(cap as usize) as u32) {
+                    assert_eq!(off % 64, 0);
+                    assert!(off >= used.div_ceil(64) * 64 && off as usize + total <= cap as usize);
+                    let mut at = off;
+                    let mut run = Vec::new();
+                    for n in sizes {
+                        for b in at as usize..at as usize + n {
+                            assert!(!owner[b], "byte {b} given out twice");
+                            owner[b] = true;
+                        }
+                        run.push((at, n));
+                        at += n as u32;
+                    }
+                    runs.push(run);
+                }
+            } else {
+                // a leaf goes (it was refined), or a whole block does
+                let r = rng.next(runs.len());
+                let k = if rng.next(3) == 0 { runs[r].len() } else { 1 };
+                for _ in 0..k {
+                    let i = rng.next(runs[r].len());
+                    let (o, n) = runs[r].swap_remove(i);
+                    a.free(o, n);
+                    owner[o as usize..o as usize + n].fill(false);
+                }
+                if runs[r].is_empty() {
+                    runs.swap_remove(r);
+                }
+            }
+        }
+        // a unit is held exactly while any byte of it is some leaf's
+        let held = |a: &MatAlloc, u: usize| a.units.bits[u / 64] >> (u % 64) & 1 == 1;
+        for u in 0..(cap as usize / 64) {
+            let bytes = owner[u * 64..(u + 1) * 64].iter().filter(|&&o| o).count();
+            assert_eq!(a.live[u] as usize, bytes, "unit {u}");
+            assert_eq!(held(&a, u), bytes > 0, "unit {u}");
+        }
+        // the build's own bytes go the same way: leaf by leaf
+        a.free(64 * 10 + 5, 59);
+        assert!(held(&a, 10));
+        a.free(64 * 10, 5);
+        assert!(!held(&a, 10));
+        a.free(64 * 1_000, 20);
+        assert!(!held(&a, 1_000));
     }
 }
