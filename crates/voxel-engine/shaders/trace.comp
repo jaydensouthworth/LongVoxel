@@ -18,7 +18,11 @@
 // that only tests a bit and fetches the child, 1.97 ms, the same image.
 // Fewer node fetches per ray, or fewer rays, is what would help - or
 // the same fetches by neighbours: see schedule.comp for the order rays
-// are traced in.
+// are traced in. Fewer *deep* fetches, that is: beginning each tile's
+// rays in the deepest node that holds all their start points takes 1.9
+// iterations off every ray (the top of the way down, which all the
+// neighbours fetch too) and 1% off the pass - less than finding the
+// node costs the scheduler.
 
 #extension GL_GOOGLE_include_directive : enable
 #ifdef TRACE_STATS
