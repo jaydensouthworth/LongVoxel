@@ -1675,12 +1675,19 @@ impl VoxelSource for AlpineSource {
                 .max((c - s2).abs())
                 / cell_m;
             // how far the surface strays from the centre sample inside the
-            // footprint: half a cell of slope each way, plus the detail
-            // this sampling step cannot see
+            // footprint: half a cell of slope each way; what the slope
+            // itself changes by across a cell (ground that steepens
+            // towards a corner stands higher there than a straight line
+            // from the centre says - at a cliff's edge, metres higher);
+            // and the detail this sampling step cannot see
             let stray = if exact {
                 0.0
             } else {
-                0.25 * ((e - w).abs() + (s2 - n).abs()) + skipped
+                let (kx, kz) = ((i % 4).clamp(1, 2), (i / 4).clamp(1, 2));
+                let (rx, rz) = ((i / 4) * 4 + kx, kz * 4 + i % 4);
+                let bend = (h[rx - 1] + h[rx + 1] - 2.0 * h[rx]).abs()
+                    + (h[rz - 4] + h[rz + 4] - 2.0 * h[rz]).abs();
+                0.25 * ((e - w).abs() + (s2 - n).abs()) + 0.25 * bend + skipped
             };
             hf[i] = c + stray;
             hlo[i] = c - stray;
@@ -1793,8 +1800,15 @@ impl VoxelSource for AlpineSource {
                 };
                 let surface = self.material_for(hc, hc, slope, snow, shell);
                 let grassy = surface == mat::GRASS || surface == mat::MEADOW;
-                // coarse cells stand in for the grass blades above them too
-                let fill = if !exact && grassy {
+                // Coarse cells stand in for the grass blades above them too:
+                // wherever a blade can stand, which at voxel scale is any
+                // ground not under water - not only where this cell's
+                // centre happens to be turf. (Where it was litter or rock
+                // with blades at its edge, the cell above read empty at
+                // 25 cm, the engine dropped the block, and the blades in
+                // it were never asked for again.)
+                let _ = grassy;
+                let fill = if !exact && hf[col] >= self.water_level {
                     hf[col] + 0.23
                 } else {
                     hf[col]
@@ -2126,6 +2140,90 @@ mod lattice_tests {
     /// cleared child is sampled the slow way and must come back with
     /// nothing. Columns of blocks from under the ground to above the
     /// treetops, in forest all over the world.
+    /// A block sampled empty at any resolution holds no voxel and no
+    /// prefab. The engine relies on it: a child that comes back empty when
+    /// its parent is refined is dropped, and nothing looks there again.
+    /// (Single cells may differ between resolutions - a block that exists
+    /// is sampled afresh, all of it, when it is refined.)
+    #[test]
+    fn empty_blocks_are_empty() {
+        // any voxel, or a prefab block, in the cube of `size` at `o`? (What.)
+        fn holds(src: &AlpineSource, o: [i64; 3], size: i64) -> Option<String> {
+            if size == 16 && src.instance_at(o).is_some() {
+                return Some(format!("a prefab block at {o:?}"));
+            }
+            if size == 4 {
+                let (mut m, mut n) = ([0u8; 64], [0f32; 3]);
+                let mask = src.sample_block(o, 1, &mut m, &mut n);
+                return (mask != 0).then(|| {
+                    format!(
+                        "voxels at {o:?} ({mask:016x}, material {}), ground there {:.2} m",
+                        m[mask.trailing_zeros() as usize],
+                        src.height_m((o[0] + 2) as f64 / 16.0, (o[2] + 2) as f64 / 16.0, 0.0625).0
+                    )
+                });
+            }
+            if src.classify(o, size) == RegionClass::Empty {
+                return None;
+            }
+            let sub = size / 4;
+            let maybe = src.child_mask(o, size);
+            (0..64i64).find_map(|b| {
+                (maybe >> b & 1 == 1)
+                    .then(|| holds(src, [o[0] + (b & 3) * sub, o[1] + ((b >> 2) & 3) * sub, o[2] + (b >> 4) * sub], sub))
+                    .flatten()
+            })
+        }
+        let src = AlpineSource::new(1);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut blocks, mut empty, mut spots) = (0u64, 0u64, 0);
+        let mut bad: Vec<String> = Vec::new();
+        while spots < 1500 {
+            let (x, z) = (4000.0 + rnd() * 56000.0, 4000.0 + rnd() * 56000.0);
+            let g = src.height_m(x, z, 1.0).0;
+            if src.forest_density(x, z, g) < 0.3 && spots % 3 != 0 {
+                continue; // mostly forest, some open ground
+            }
+            spots += 1;
+            for (cell, layers) in [(4i64, 40), (16, 12), (64, 4)] {
+                let size = cell * 4;
+                let ox = ((x * 16.0) as i64).div_euclid(size) * size;
+                let oz = ((z * 16.0) as i64).div_euclid(size) * size;
+                let y_lo = (((g - 2.0) * 16.0) as i64).div_euclid(size) * size;
+                for k in 0..layers {
+                    let o = [ox, y_lo + k * size, oz];
+                    blocks += 1;
+                    if size == 16 && src.instance_at(o).is_some() {
+                        continue; // linked, not sampled
+                    }
+                    let (mut m, mut n) = ([0u8; 64], [0f32; 3]);
+                    if src.sample_block(o, cell, &mut m, &mut n) != 0 {
+                        continue;
+                    }
+                    empty += 1;
+                    if let Some(what) = holds(&src, o, size) {
+                        if bad.len() < 12 {
+                            let mut hs = [0f64; 16];
+                            let skipped = src.block_heights(o[0], o[2], cell, &mut hs);
+                            bad.push(format!(
+                                "block {o:?} of {cell}-voxel cells (from {:.2} m up) is sampled empty but holds {what}; its columns stand at {:.2}..{:.2} m, unseen {skipped:.2}",
+                                o[1] as f64 / 16.0,
+                                hs.iter().cloned().fold(f64::MAX, f64::min),
+                                hs.iter().cloned().fold(f64::MIN, f64::max),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        println!("empty blocks: {blocks} sampled, {empty} empty and searched voxel by voxel");
+        assert!(bad.is_empty(), "blocks sampled empty hold content:\n{}", bad.join("\n"));
+    }
+
     #[test]
     fn child_mask_is_conservative() {
         let src = AlpineSource::new(1);
