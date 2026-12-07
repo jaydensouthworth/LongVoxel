@@ -94,7 +94,14 @@ pub trait VoxelSource: Sync {
     /// (x,y,z) at `origin + (x,y,z)*cell_vox`. Write a material per occupied
     /// cell into `mats[x + 4y + 16z]` and return the occupancy mask with the
     /// same bit layout. `cell_vox == 1` samples true voxels; larger cells are
-    /// the source's own idea of its content at that resolution.
+    /// the source's own idea of its content at that resolution - with one
+    /// obligation: a block that comes back empty (mask 0) must hold nothing
+    /// at any finer resolution either, down to its voxels and any prefab
+    /// placed in it. The engine drops such a block and does not look there
+    /// again; content that shows only up close would never appear. (Single
+    /// cells may come and go between resolutions: a block that exists is
+    /// sampled afresh, all of it, when it is refined.) The usual way to
+    /// meet it is to fill a coarse cell if anything inside it may be.
     /// `normal` receives the average surface normal of the block's content
     /// (used for smooth far-field shading); leave it as written if unknown.
     fn sample_block(
