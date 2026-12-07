@@ -652,6 +652,16 @@ impl TraceRenderer {
 
     /// 0: every pixel traced each frame; 1: a checkerboard; 2: one pixel
     /// of every 2x2 block; 3: one pixel of every other 2x2 block.
+    ///
+    /// (3 takes a third off the trace pass - in the window, over the
+    /// forest, 378 fps with a 1% low of 264 where 2 gives 308 and 220 -
+    /// and a moving frame is then about a fifth further from the
+    /// converged image, so it is the viewer's to choose, not the default.
+    /// Tracing only the distant part of the image that sparsely does not
+    /// escape the trade: screen tiles with nothing nearer than 500 m are
+    /// 43% of the pass over the forest and 60% in the long view, but far
+    /// forest is as fine-grained on screen as near, and measured
+    /// separately its error in motion rises by the same fifth.)
     fn trace_mode(setup: &FrameSetup) -> u32 {
         match (setup.checkerboard, setup.quarter, setup.eighth) {
             (false, _, _) => 0,
