@@ -47,7 +47,8 @@ void main() {
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
     RayEntry e;
-    e.pix = valid ? (pix.x | (pix.y << 16)) : 0xFFFFFFFFu;
+    // (x in 12 bits, the cost bin - for statistics - in the next four)
+    e.pix = valid ? (pix.x | (bin << 12) | (pix.y << 16)) : 0xFFFFFFFFu;
     e.tStart = tStart;
     e.tGap0 = tGap0;
     e.tGap1 = tGap1;

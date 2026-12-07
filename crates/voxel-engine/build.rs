@@ -38,5 +38,19 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to run {glslc}: {e} (is glslc on PATH? use `nix develop`)"))?;
         anyhow::ensure!(status.success(), "glslc failed on {}", path.display());
     }
+    // the trace pass again, counting what its rays do (debug mode 2)
+    let status = Command::new(&glslc)
+        .args([
+            "--target-env=vulkan1.3",
+            "-O",
+            "-DTRACE_STATS",
+            "-I",
+            shader_dir.to_str().unwrap(),
+        ])
+        .arg(shader_dir.join("trace.comp"))
+        .arg("-o")
+        .arg(out_dir.join("trace_stats.comp.spv"))
+        .status()?;
+    anyhow::ensure!(status.success(), "glslc failed on trace.comp (statistics)");
     Ok(())
 }

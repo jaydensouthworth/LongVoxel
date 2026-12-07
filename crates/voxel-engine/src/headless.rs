@@ -60,6 +60,11 @@ impl HeadlessRenderer {
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
+    /// See [`Renderer::take_trace_stats`].
+    pub fn take_trace_stats(&mut self) -> [u32; 128] {
+        self.inner.take_trace_stats()
+    }
+
     /// The last rendered frame as rgba8.
     pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);

@@ -75,6 +75,11 @@ struct Hit {
     uint matId;     // material of the hit element (0 = an averaged LOD cell)
     bool foliage;   // hit element is (mostly) foliage
     vec3 cellPos;   // hit element origin (voxels, tree space)
+#ifdef TRACE_STATS
+    uint descents;  // iterations that went down a level
+    uint lead;      // ... before the ray's first step
+    uint pops;      // levels climbed
+#endif
 };
 
 // Trace one ray through a 64-tree rooted at rootIdx (S voxels wide),
@@ -101,6 +106,11 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     h.matId = 0u;
     h.foliage = false;
     h.cellPos = vec3(0.0);
+#ifdef TRACE_STATS
+    h.descents = 0u;
+    h.lead = 0u;
+    h.pops = 0u;
+#endif
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 inv = 1.0 / rdz;
@@ -192,6 +202,10 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             float F = tc * lodK; // footprint at this depth
             if (!oct && !isLeaf && !isHomog && c > F) {
                 // interior child still larger than the footprint: descend
+#ifdef TRACE_STATS
+                h.descents++;
+                if (fresh) h.lead++;
+#endif
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 stkNode[sp] = nodeIdx;
                 sp++;
@@ -250,6 +264,9 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             if (uint(cell[axis]) <= uint(gmax)) break;
             if (sp == 0) return h;
             sp--;
+#ifdef TRACE_STATS
+            h.pops++;
+#endif
             nodeIdx = stkNode[sp];
             // the node being left is one parent cell wide
             c = oct ? c * 2.0 : c * 4.0;

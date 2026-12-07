@@ -9,7 +9,7 @@ layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
 layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
 
 struct RayEntry {
-    uint pix;     // x | y << 16, or 0xFFFFFFFF for an empty slot
+    uint pix;     // x | cost bin << 12 | y << 16, or 0xFFFFFFFF for an empty slot
     float tStart; // near-voxel units
     float tGap0;  // known-empty stretch to skip: from here ...
     float tGap1;  // ... to here (tGap0 >= 1e30: none)

@@ -34,7 +34,7 @@ void main() {
         uint e = rays[pp.rayBase + gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
                       + gl_LocalInvocationIndex].pix;
         if (e == 0xFFFFFFFFu) return;
-        pix = uvec2(e & 0xFFFFu, e >> 16);
+        pix = uvec2(e & 0xFFFu, e >> 16);
     } else {
         pix = tracedPixel(gl_GlobalInvocationID.xy);
     }

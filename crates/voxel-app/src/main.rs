@@ -771,6 +771,8 @@ fn main() -> Result<()> {
             );
         }
     } else {
+        let mut ray_stats = [0u64; 128];
+        let mut ray_frames = 0u32;
         let mut times = Vec::with_capacity(args.frames as usize);
         let mut camera = cam;
         let mut worst_px: Vec<f32> = Vec::new();
@@ -803,6 +805,17 @@ fn main() -> Result<()> {
                 }
             }
             times.push(frame(&mut renderer, camera)?);
+            if args.debug == 2.0 {
+                // what the rays did, over the second half of the run
+                let st = renderer.take_trace_stats();
+                if i >= args.frames / 2 {
+                    for (a, b) in ray_stats.iter_mut().zip(st) {
+                        *a += b as u64;
+                    }
+                    ray_stats[127] = st[127] as u64;
+                    ray_frames += 1;
+                }
+            }
             if times.last().unwrap().total() > stop_slow {
                 log::warn!(
                     "frame {i} took {:.1} ms at --view-pos {:.3},{:.3},{:.3} --yaw {:.4} --pitch {:.4}: stopping here",
@@ -865,6 +878,50 @@ fn main() -> Result<()> {
                 "LOD settled after {} more frames ({:.2} s)",
                 extra,
                 t0.elapsed().as_secs_f32()
+            );
+        }
+        if ray_frames > 0 {
+            let f = ray_frames as f64;
+            for (name, b) in [("pattern rays", 0usize), ("hole rays", 32)] {
+                let r = &ray_stats[b..];
+                let rays = (r[0] as f64).max(1.0);
+                let hist: Vec<String> = (0..24)
+                    .map(|k| format!("{:.1}", r[8 + k] as f64 / rays * 100.0))
+                    .collect();
+                log::info!(
+                    "{name}: {:.0} per frame, {:.1} iterations each ({:.1} going down a level, {:.1} of those before the first step; {:.1} levels climbed), lanes busy {:.0}% (subgroups of {}), {:.1}% continued in the far tree, {:.1}% with a gap",
+                    r[0] as f64 / f,
+                    r[1] as f64 / rays,
+                    r[3] as f64 / rays,
+                    r[4] as f64 / rays,
+                    r[5] as f64 / rays,
+                    r[1] as f64 / (r[2] as f64).max(1.0) * 100.0,
+                    ray_stats[127],
+                    r[6] as f64 / rays * 100.0,
+                    r[7] as f64 / rays * 100.0,
+                );
+                log::info!("{name}: % of rays by iterations, eight to a bin: {}", hist.join(" "));
+            }
+            let pair = |n: usize, c: usize, s: usize| -> String {
+                let total: u64 = ray_stats[c..c + n].iter().sum();
+                (0..n)
+                    .map(|k| {
+                        format!(
+                            "{:.0}%:{:.0}",
+                            ray_stats[c + k] as f64 / (total as f64).max(1.0) * 100.0,
+                            ray_stats[s + k] as f64 / (ray_stats[c + k] as f64).max(1.0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            log::info!(
+                "by how far short of the hit the ray started, in footprints (<2, <4, ... >=128), share:iterations {}",
+                pair(8, 64, 72)
+            );
+            log::info!(
+                "by the scheduler's cost bin (8, 10, 13, 16, ... 256+), share:iterations {}",
+                pair(16, 80, 96)
             );
         }
         let s = steady(&times);

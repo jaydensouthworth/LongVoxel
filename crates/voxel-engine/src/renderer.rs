@@ -122,6 +122,8 @@ pub struct TraceRenderer {
     beam_pipeline: vk::Pipeline,
     schedule_pipeline: vk::Pipeline,
     trace_pipeline: vk::Pipeline,
+    trace_stats_pipeline: vk::Pipeline,
+    stats_buf: Buffer,
     light_pipeline: vk::Pipeline,
     shade_pipeline: vk::Pipeline,
     resolve_pipeline: vk::Pipeline,
@@ -140,6 +142,18 @@ pub struct TraceRenderer {
     pub light_budget: u32,
     /// Samples a face texel accumulates before it is left alone.
     pub light_samples: u32,
+}
+
+/// A number for shader experiments (`pc.atmo.w`), from `LV_KNOB`: lets
+/// variants of a pass be compared without rebuilding. 0 when unset.
+fn experiment_knob() -> f32 {
+    static KNOB: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *KNOB.get_or_init(|| {
+        std::env::var("LV_KNOB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    })
 }
 
 impl TraceRenderer {
@@ -244,8 +258,16 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
+            // what the trace pass's rays did (debug mode 2), read here
+            let stats_buf = gpu.create_buffer(
+                "trace-stats",
+                512,
+                storage,
+                MemoryLocation::CpuToGpu,
+            )?;
+
             let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18, 22];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16, 19, 20, 21];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 11, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -337,6 +359,7 @@ impl TraceRenderer {
                     (19, buf(&holes[1 - s])),
                     (20, buf(&holes[s])),
                     (21, buf(&hole_args)),
+                    (23, buf(&stats_buf)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -424,6 +447,7 @@ impl TraceRenderer {
             let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
             let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
             let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
+            let trace_stats_pipeline = make_pipeline(gpu, shaders::TRACE_STATS, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
             let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, (16, 8))?;
@@ -468,6 +492,8 @@ impl TraceRenderer {
                 beam_pipeline,
                 schedule_pipeline,
                 trace_pipeline,
+                trace_stats_pipeline,
+                stats_buf,
                 light_pipeline,
                 shade_pipeline,
                 resolve_pipeline,
@@ -653,7 +679,7 @@ impl TraceRenderer {
                 self.env.haze,
                 self.env.haze_height,
                 self.env.sun_intensity,
-                0.0,
+                experiment_knob(),
             ],
             amb_up: sky.amb_up.extend(0.0).to_array(),
             amb_side: sky.amb_side.extend(0.0).to_array(),
@@ -903,7 +929,12 @@ impl TraceRenderer {
 
             // trace the list, 64 rays a group (1024 / 64 groups per tile),
             // then the holes
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_pipeline);
+            let trace_pipeline = if setup.debug == 2.0 {
+                self.trace_stats_pipeline
+            } else {
+                self.trace_pipeline
+            };
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
             list_params(0, 0);
             d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
             list_params(hole_base, 1);
@@ -954,6 +985,19 @@ impl TraceRenderer {
         Ok(parity)
     }
 
+    /// What the trace pass's rays have done since the last call (frames
+    /// rendered in debug mode 2 only): 128 counters, see trace.comp.
+    pub fn take_trace_stats(&mut self) -> [u32; 128] {
+        let mut out = [0u32; 128];
+        if let Some(m) = self.stats_buf.mapped_slice_mut() {
+            for (o, c) in out.iter_mut().zip(m.chunks_exact(4)) {
+                *o = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            m[..512].fill(0);
+        }
+        out
+    }
+
     /// Per-pass GPU times of the last timed frame recorded with `parity`.
     /// `wait` blocks until the results exist; otherwise returns None when
     /// the frame has not finished.
@@ -995,6 +1039,7 @@ impl TraceRenderer {
                 self.beam_pipeline,
                 self.schedule_pipeline,
                 self.trace_pipeline,
+                self.trace_stats_pipeline,
                 self.light_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
@@ -1024,6 +1069,7 @@ impl TraceRenderer {
             self.pyr_buf,
             self.ray_buf,
             self.hole_args,
+            self.stats_buf,
         ] {
             gpu.destroy_buffer(buf);
         }

@@ -44,7 +44,7 @@ void main() {
         return;
     }
     uint packed = holesIn[i];
-    uvec2 pix = uvec2(packed & 0xFFFFu, packed >> 16);
+    uvec2 pix = uvec2(packed & 0xFFFu, packed >> 16);
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x < res.x && pix.y < res.y && !isTraced(pix)) {
         uint predicted;

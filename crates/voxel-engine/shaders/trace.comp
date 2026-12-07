@@ -5,6 +5,10 @@
 // samples for texels that still need them.
 
 #extension GL_GOOGLE_include_directive : enable
+#ifdef TRACE_STATS
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -27,6 +31,11 @@ layout(push_constant) uniform PassParams {
     uint unused;
 } pp;
 
+#ifdef TRACE_STATS
+// What the rays did, summed (see TraceStats in renderer.rs).
+layout(std430, binding = 23) buffer TraceStatsBuf { uint traceStats[128]; };
+#endif
+
 const uint KIND_SKY = 0u;
 const uint KIND_SURFACE = 1u;
 const uint KIND_FOLIAGE = 2u;
@@ -40,7 +49,7 @@ uint packAlbedo(vec3 a, uint kind) {
 void main() {
     RayEntry entry = rays[pp.rayBase + gl_GlobalInvocationID.x];
     if (entry.pix == 0xFFFFFFFFu) return;
-    uvec2 pix = uvec2(entry.pix & 0xFFFFu, entry.pix >> 16);
+    uvec2 pix = uvec2(entry.pix & 0xFFFu, entry.pix >> 16);
     uvec2 res = uvec2(pc.params.zw);
     // share of the image traced per frame
     float traceShare = exp2(-float(traceMode()));
@@ -65,6 +74,11 @@ void main() {
     Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop),
                        entry.tGap0, entry.tGap1);
     uint iters = hit.iters;
+#ifdef TRACE_STATS
+    uint stDesc = hit.descents, stLead = hit.lead, stPops = hit.pops;
+    uint stNear = hit.iters;
+    float stT = hit.valid ? hit.t : -1.0;
+#endif
 
     float scale = 1.0;   // hit-space units -> near-voxel units
     vec3 roHit = ro;     // ray origin in hit space
@@ -89,7 +103,42 @@ void main() {
         scale = farScale;
         roHit = roF;
         tree = 1u;
+#ifdef TRACE_STATS
+        stDesc += hit.descents;
+        stPops += hit.pops;
+#endif
     }
+#ifdef TRACE_STATS
+    {
+        uint it = min(iters, 4096u);
+        uint b = pp.rayBase == 0u ? 0u : 32u; // the main list, the holes
+        atomicAdd(traceStats[b + 0u], 1u);
+        atomicAdd(traceStats[b + 1u], it);
+        atomicAdd(traceStats[b + 2u], subgroupMax(it));
+        atomicAdd(traceStats[b + 3u], stDesc);
+        atomicAdd(traceStats[b + 4u], stLead);
+        atomicAdd(traceStats[b + 5u], stPops);
+        atomicAdd(traceStats[b + 6u], tree == 1u ? 1u : 0u);
+        atomicAdd(traceStats[b + 7u], entry.tGap0 < 1e29 ? 1u : 0u);
+        // rays by iteration count, eight to a bin
+        atomicAdd(traceStats[b + 8u + min(it / 8u, 23u)], 1u);
+        if (b == 0u) {
+            traceStats[127] = gl_SubgroupSize;
+            // how far short of the hit the ray started, in footprints,
+            // and what such rays cost
+            if (stT > 0.0 && tStart > 0.0) {
+                float slack = (stT - tStart) / max(stT * lodK, 1.0);
+                uint sb = uint(clamp(log2(max(slack, 1.0)), 0.0, 7.0));
+                atomicAdd(traceStats[64u + sb], 1u);
+                atomicAdd(traceStats[72u + sb], it);
+            }
+            // what the scheduler expected of it
+            uint pb = (entry.pix >> 12) & 15u;
+            atomicAdd(traceStats[80u + pb], 1u);
+            atomicAdd(traceStats[96u + pb], it);
+        }
+    }
+#endif
 
     ivec2 ip = ivec2(pix);
     if (pc.misc.w == 1.0) {
