@@ -12,8 +12,13 @@ pub const MAT_FOLIAGE: u32 = 1 << 0;
 /// Shade as crisp cubes (face normals) instead of following the smooth
 /// surface normal: bark, built blocks.
 pub const MAT_HARD_FACES: u32 = 1 << 1;
+/// Light passes through (water, ice, glass): rays go on to what lies
+/// behind, which is seen through as much of the material as they crossed -
+/// dimmed by `absorb`, tinted by `albedo` (the colour of light the body
+/// of it scatters back) - under a reflection off its surface.
+pub const MAT_TRANSPARENT: u32 = 1 << 2;
 
-/// GPU layout (std430 `MaterialDef`, 32 bytes).
+/// GPU layout (std430 `MaterialDef`, 48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct GpuMaterial {
@@ -26,6 +31,10 @@ pub struct GpuMaterial {
     pub roughness: f32,
     pub emission: f32,
     pub flags: u32,
+    /// Transparent materials: extinction per metre, per colour.
+    pub absorb: [f32; 3],
+    /// Reflectance of the surface seen head on.
+    pub f0: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +46,9 @@ pub struct Material {
     pub emission: f32,
     pub foliage: bool,
     pub hard_faces: bool,
+    pub transparent: bool,
+    pub absorb: [f32; 3],
+    pub f0: f32,
 }
 
 impl Material {
@@ -49,6 +61,9 @@ impl Material {
             emission: 0.0,
             foliage: false,
             hard_faces: false,
+            transparent: false,
+            absorb: [0.0; 3],
+            f0: 0.04,
         }
     }
 
@@ -61,6 +76,27 @@ impl Material {
             emission: 0.0,
             foliage: true,
             hard_faces: false,
+            transparent: false,
+            absorb: [0.0; 3],
+            f0: 0.04,
+        }
+    }
+
+    /// A clear medium: `scatter` is the colour a deep body of it shows
+    /// under white light, `absorb` what a metre of it takes from light
+    /// passing through (1/m, per colour).
+    pub const fn clear(scatter: [f32; 3], absorb: [f32; 3], f0: f32) -> Self {
+        Self {
+            albedo: scatter,
+            variation: 0.0,
+            macro_variation: 0.0,
+            roughness: 0.02,
+            emission: 0.0,
+            foliage: false,
+            hard_faces: false,
+            transparent: true,
+            absorb,
+            f0,
         }
     }
 
@@ -74,6 +110,9 @@ impl Material {
             emission: 0.0,
             foliage: false,
             hard_faces: true,
+            transparent: false,
+            absorb: [0.0; 3],
+            f0: 0.04,
         }
     }
 }
@@ -114,7 +153,10 @@ impl MaterialRegistry {
             roughness: m.roughness,
             emission: m.emission,
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
-                | if m.hard_faces { MAT_HARD_FACES } else { 0 },
+                | if m.hard_faces { MAT_HARD_FACES } else { 0 }
+                | if m.transparent { MAT_TRANSPARENT } else { 0 },
+            absorb: m.absorb,
+            f0: m.f0,
         };
         self.names[i] = name.into();
     }
@@ -156,6 +198,12 @@ impl MaterialRegistry {
         self.mats
             .get(id as usize)
             .is_some_and(|m| m.flags & MAT_FOLIAGE != 0)
+    }
+
+    pub fn is_transparent(&self, id: u8) -> bool {
+        self.mats
+            .get(id as usize)
+            .is_some_and(|m| m.flags & MAT_TRANSPARENT != 0)
     }
 
     /// Table bytes for upload (std430 array of `MaterialDef`).

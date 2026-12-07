@@ -360,6 +360,13 @@ impl App {
             quarter: self.cfg.quarter,
             eighth: self.cfg.eighth,
             temporal_start: self.cfg.temporal_start,
+            eye_submerged: {
+                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
+                self.streamer
+                    .as_ref()
+                    .unwrap()
+                    .submerged([p.x as f64, p.y as f64, p.z as f64])
+            },
             clearance_vox: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
                 self.streamer

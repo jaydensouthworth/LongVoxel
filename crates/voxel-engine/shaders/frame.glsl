@@ -117,10 +117,28 @@ bool isTraced(uvec2 pix) {
     return true;
 }
 
-// G-buffer, fourth word: the ray's iteration count in the low half, and
-// this bit when the third word is the pixel's lighting itself (sun
-// visibility | sky visibility << 16) rather than its lighting-cache slot.
+// G-buffer, fourth word:
+//   [11:0]  the ray's iteration count
+//   [21:12] transparent matter in front of the surface: 0 for none, else
+//           1 + 64 * log2(1 + how far the ray went through it, voxels)
+//   [29:22] ... and its material
+//   [30]    ... entered through a face that looks up (it mirrors the sky)
+//   [31]    the third word is the pixel's lighting itself (sun visibility
+//           | sky visibility << 16) rather than its lighting-cache slot
+const uint GBUF_ITERS_MASK = 0xFFFu;
 const uint GBUF_LIGHT_INLINE = 1u << 31;
+
+uint packClear(float clearT, float lenVox, uint mat, bool top) {
+    if (clearT < 0.0) return 0u;
+    uint code = 1u + min(uint(log2(1.0 + max(lenVox, 0.0)) * 64.0), 1022u);
+    return (code << 12) | ((mat & 0xFFu) << 22) | (top ? 1u << 30 : 0u);
+}
+
+// Metres of transparent matter the word records (0: none).
+float clearMetres(uint word, float voxelM) {
+    uint code = (word >> 12) & 1023u;
+    return code == 0u ? 0.0 : (exp2(float(code - 1u) / 64.0) - 1.0) * voxelM;
+}
 
 uint pcgHash(uint v) {
     v = v * 747796405u + 2891336453u;

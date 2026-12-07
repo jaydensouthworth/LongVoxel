@@ -46,7 +46,7 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
             * vec2(res);
         float rB = min(min(pp.x, float(res.x) - pp.x), min(pp.y, float(res.y) - pp.y));
         if (rB > 0.0) {
-            predicted = imageLoad(gbuf, ivec2(pp)).a & 0xFFFFu;
+            predicted = imageLoad(gbuf, ivec2(pp)).a & GBUF_ITERS_MASK;
         }
 
         // Temporal start: begin the ray at the depth earlier rays

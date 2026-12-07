@@ -45,6 +45,8 @@ const HOLE_CAP: u32 = 1 << 18;
 /// The same with one pixel of every 2x2 traced per frame (a 32-frame
 /// cycle; NEAR_HOLD is 40 there).
 const REST_WARMUP_QUARTER: u32 = 34;
+/// Frames the temporal start stays off after the camera leaves the water.
+const DRY_WARMUP: u32 = 20;
 /// ... and with one pixel of every other 2x2 (a 64-frame cycle).
 const REST_WARMUP_EIGHTH: u32 = 66;
 
@@ -135,6 +137,8 @@ pub struct TraceRenderer {
     last_parity: usize,
     prev_cam: Option<[[f32; 4]; 4]>,
     rest_frames: u32,
+    /// Frames since the camera was last inside transparent matter.
+    dry_frames: u32,
     /// The world's buffers were edited since the last frame.
     world_dirty: bool,
     world: WorldInfo,
@@ -505,6 +509,7 @@ impl TraceRenderer {
                 last_parity: 0,
                 prev_cam: None,
                 rest_frames: 0,
+                dry_frames: DRY_WARMUP,
                 world_dirty: false,
                 world: WorldInfo {
                     root_size_vox: 0.0,
@@ -616,6 +621,10 @@ impl TraceRenderer {
     fn temporal_start_active(&self, setup: &FrameSetup, moved: bool) -> bool {
         setup.temporal_start
             && self.frame_index > 0
+            // not under water, nor until every pixel has been traced
+            // afresh after surfacing: depths seen from inside the water
+            // are no place for a ray from outside it to start
+            && self.dry_frames >= DRY_WARMUP
             && (moved
                 || self.rest_frames
                     >= match Self::trace_mode(setup) {
@@ -734,6 +743,7 @@ impl TraceRenderer {
             b.z_axis.extend(0.0).to_array(),
         ];
         let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
+        self.dry_frames = if setup.eye_submerged { 0 } else { self.dry_frames.saturating_add(1) };
         let ts = self.temporal_start_active(setup, moved);
         let fp = self.frame_params(setup, ts);
         let off = parity * UBO_SLOT as usize;

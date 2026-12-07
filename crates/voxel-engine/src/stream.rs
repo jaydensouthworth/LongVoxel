@@ -27,8 +27,8 @@ use crate::material::MaterialRegistry;
 use crate::source::VoxelSource;
 use crate::world::{
     aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
-    oct_encode, sample_cut, subdivide, BNode, BuildParams, GpuNode, PrefabTable, META_HOMOG,
-    META_LEAF, RES_EXACT,
+    oct_encode, sample_cut, subdivide, submerged, BNode, BuildParams, GpuNode, PrefabTable,
+    META_HOMOG, META_LEAF, RES_EXACT,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -365,6 +365,8 @@ struct Shared {
     camera: Mutex<Option<[f64; 3]>>,
     /// How the camera is moving (see `set_camera`).
     motion: Mutex<Motion>,
+    /// The last answer of `Streamer::submerged`.
+    submerged: AtomicBool,
     /// Unit view direction, if the application gives one.
     view: Mutex<Option<[f64; 3]>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
@@ -417,6 +419,7 @@ impl Streamer {
             nodes: RwLock::new(nodes),
             camera: Mutex::new(None),
             motion: Mutex::new(Motion::default()),
+            submerged: AtomicBool::new(false),
             view: Mutex::new(None),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
@@ -562,6 +565,17 @@ impl Streamer {
         };
         *last = (p, value);
         value
+    }
+
+    /// Is `p` (near-tree voxels) under water - inside transparent matter?
+    /// Like [`clearance_vox`](Self::clearance_vox), never waits: with the
+    /// tree busy, the last answer stands.
+    pub fn submerged(&self, p: [f64; 3]) -> bool {
+        if let Ok(nodes) = self.shared.nodes.try_read() {
+            let v = submerged(&nodes, 0, self.shared.near_root_size, p);
+            self.shared.submerged.store(v, Ordering::Relaxed);
+        }
+        self.shared.submerged.load(Ordering::Relaxed)
     }
 
     /// Run `f` over the current node array (tests, diagnostics).
@@ -885,10 +899,16 @@ impl PlanCtx<'_> {
                 }
             } else if let Some(sc) = sampled_cell(c, cell) {
                 if sc as f64 >= d * ga {
-                    // rebuild down to one level finer than it is known at
+                    // Rebuild down to one level finer than it is known at.
+                    // (For a leaf that is one level. A large block of one
+                    // material - a body of water - can be known finely for
+                    // its size and needs as many levels as lie between:
+                    // fewer would only sample it again as it is, for ever.
+                    // Most of such a block its source calls solid outright,
+                    // so the cost is in what lies along its edges.)
                     let have = (sc.trailing_zeros() / 2) as i64;
                     let node_lvl = (cell.trailing_zeros() / 2) as i64;
-                    let levels = (node_lvl - have).clamp(1, 2) as u32;
+                    let levels = (node_lvl - have).clamp(1, 6) as u32;
                     let waiting = self.pending.get(&key).is_some_and(|w| {
                         w.kind == Kind::Refine && w.levels == levels && w.cell == sc as f32
                     });
@@ -1677,6 +1697,15 @@ impl Worker {
             }
             let base = p.base as usize;
             if !nodes[base..base + 64].iter().all(|k| k.meta & META_HOMOG != 0) {
+                return;
+            }
+            // (as in the builder: never across the line between what
+            // light passes through and what it does not)
+            let clear0 = self.registry.is_transparent(nodes[base].base as u8);
+            if nodes[base..base + 64]
+                .iter()
+                .any(|k| self.registry.is_transparent(k.base as u8) != clear0)
+            {
                 return;
             }
             let mut counts = [0u16; 256];

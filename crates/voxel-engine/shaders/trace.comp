@@ -47,6 +47,11 @@ layout(push_constant) uniform PassParams {
 layout(std430, binding = 23) buffer TraceStatsBuf { uint traceStats[128]; };
 #endif
 
+// What lies under water is followed at a coarser level of detail than
+// what is seen through air: the water over it softens it more than that
+// (and a third of the detail is a third of the walk).
+const float CLEAR_LOD = 3.0;
+
 const uint KIND_SKY = 0u;
 const uint KIND_SURFACE = 1u;
 const uint KIND_FOLIAGE = 2u;
@@ -88,14 +93,39 @@ void main() {
 #ifdef TRACE_STATS
     uint stDesc = hit.descents, stLead = hit.lead, stPops = hit.pops;
     uint stNear = hit.iters;
+    uint stThrough = 0u; // iterations spent inside transparent matter
     float stT = hit.valid ? hit.t : -1.0;
 #endif
 
     float scale = 1.0;   // hit-space units -> near-voxel units
     vec3 roHit = ro;     // ray origin in hit space
     uint tree = 0u;
+    // transparent matter met on the way, in near voxels
+    float clearT = -1.0;
+    float clearLen = 0.0;
+    uint clearMat = 0u;
+    bool clearTop = false;
+    if (hit.valid && hit.clear) {
+        // Water (or the like): on through it, to what lies behind. From
+        // where it was met - unless the ray began inside it (the camera
+        // is under water): how much of it the ray has come through cannot
+        // be known from the middle, so that walk starts at the eye.
+        float from = hit.t <= tStart ? 0.0 : hit.t;
+        hit = traceThrough(0u, pc.misc.y, ro, dir, lodK * CLEAR_LOD, from, min(tHand, tTop),
+                           VOXEL_M, clearT, clearLen, clearMat, clearTop);
+        iters += hit.iters;
+#ifdef TRACE_STATS
+        stThrough += hit.iters;
+#endif
+    }
     if (farOnly) hit.valid = false;
-    if (!hit.valid && farOn) {
+    // (water too deep to see through: nothing beyond it is looked for)
+    bool deep = false;
+    if (clearT >= 0.0) {
+        vec3 ab = materials[clearMat].absorb;
+        deep = clearLen * VOXEL_M * max(min(ab.x, min(ab.y, ab.z)), 1e-4) > CLEAR_DEPTH;
+    }
+    if (!hit.valid && farOn && !deep) {
         uint farRoot = floatBitsToUint(pc.misc3.x);
         float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
         vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
@@ -114,6 +144,23 @@ void main() {
         scale = farScale;
         roHit = roF;
         tree = 1u;
+        if (hit.valid && hit.clear) {
+            float fT, fLen;
+            uint fMat;
+            bool fTop;
+            hit = traceThrough(farRoot, farS, roF, dir, lodK * CLEAR_LOD, hit.t, tTopF,
+                               VOXEL_M * farScale, fT, fLen, fMat, fTop);
+            iters += hit.iters;
+#ifdef TRACE_STATS
+            stThrough += hit.iters;
+#endif
+            if (clearT < 0.0 && fT >= 0.0) {
+                clearT = fT * farScale;
+                clearMat = fMat;
+                clearTop = fTop;
+            }
+            clearLen += fLen * farScale;
+        }
 #ifdef TRACE_STATS
         stDesc += hit.descents;
         stPops += hit.pops;
@@ -146,6 +193,12 @@ void main() {
                 atomicAdd(traceStats[64u + sb], 1u);
                 atomicAdd(traceStats[72u + sb], it);
             }
+            // rays that went through transparent matter, and what that
+            // part of the walk cost
+            if (clearT >= 0.0) {
+                atomicAdd(traceStats[112], 1u);
+                atomicAdd(traceStats[113], stThrough);
+            }
             // what the scheduler expected of it
             uint pb = (entry.pix >> 12) & 15u;
             atomicAdd(traceStats[80u + pb], 1u);
@@ -154,19 +207,42 @@ void main() {
     }
 #endif
 
+    if (!hit.valid && clearT > 0.0) {
+        vec3 ab = materials[clearMat].absorb;
+        if (clearLen * VOXEL_M * max(min(ab.x, min(ab.y, ab.z)), 1e-4) > CLEAR_DEPTH) {
+            // Nothing shows through: the water is what is seen, lit where
+            // the eye meets it. A surface of no colour stands in for the
+            // bed that is out of sight.
+            hit.valid = true;
+            hit.t = clearT / scale;
+            hit.color = vec3(0.0);
+            hit.normal = vec3(0.0, 1.0, 0.0);
+            hit.cellSize = 1.0;
+            hit.cellPos = floor(roHit + dir * hit.t);
+            hit.matId = 0u;
+            hit.foliage = false;
+            hit.normalIdx = 0u;
+        }
+    }
     ivec2 ip = ivec2(pix);
+    uint clearWord = packClear(clearT, clearLen, clearMat, clearTop);
+    uint itersWord = min(iters, GBUF_ITERS_MASK) | clearWord;
+    // What history follows, and what later rays must start in front of,
+    // is the first thing the eye meets: the surface of the water, not
+    // the bed under it. (From inside it, the bed.)
+    float tSeen = clearT > 0.0 ? clearT : (hit.valid ? hit.t * scale : 1e30);
     if (pc.misc.w == 1.0) {
         // iteration heatmap
         float v = iters >= 0x7FFFFFFFu ? 1.0 : float(iters) / 384.0;
         vec3 heat = mix(vec3(0.0, 0.03, 0.2), vec3(1.0, 0.25, 0.0), clamp(v, 0.0, 1.0));
         if (v > 1.0) heat = vec3(1.0, 1.0, 0.6);
-        imageStore(gbuf, ip, uvec4(packAlbedo(heat, KIND_DEBUG), 0u, LC_NONE, min(iters, 0xFFFFu)));
-        imageStore(tOut, ip, vec4(hit.valid ? hit.t * scale : 1e30));
+        imageStore(gbuf, ip, uvec4(packAlbedo(heat, KIND_DEBUG), 0u, LC_NONE, min(iters, GBUF_ITERS_MASK)));
+        imageStore(tOut, ip, vec4(tSeen));
         return;
     }
     if (!hit.valid) {
-        imageStore(gbuf, ip, uvec4(packAlbedo(vec3(0.0), KIND_SKY), 0u, LC_NONE, min(iters, 0xFFFFu)));
-        imageStore(tOut, ip, vec4(1e30));
+        imageStore(gbuf, ip, uvec4(packAlbedo(vec3(0.0), KIND_SKY), 0u, LC_NONE, itersWord));
+        imageStore(tOut, ip, vec4(tSeen));
         return;
     }
 
@@ -209,6 +285,29 @@ void main() {
     bool perFace = nearTexel && !hit.foliage;
     bool volumetric = nearTexel && hit.foliage;
     vec3 cellMid = hit.cellPos + 0.5 * cs;
+    // where the texel's light is gathered, and from which side
+    vec3 litAt = hp;
+    vec3 litN = n;
+    float litCs = cs;
+    float litF = F;
+    if (clearT > 0.0) {
+        // Seen through water: lit as the water's surface is, where the
+        // eye meets it - a texel there, facing up. That is the light the
+        // water itself scatters, and near enough the light on the bed
+        // under it. (The bed's own texel says whether *its* face sees the
+        // sun, and a face turned away would black out the whole column
+        // of water in front of it.)
+        float tw = clearT / scale;
+        litF = max(tw * lodK, 1.0);
+        s = exp2(ceil(log2(litF)));
+        nearTexel = false;
+        perFace = false;
+        volumetric = false;
+        litAt = roHit + dir * tw;
+        litN = vec3(0.0, 1.0, 0.0);
+        litCs = s;
+        cellMid = (floor(litAt / s) + 0.5) * s;
+    }
     ivec3 q = ivec3(floor(cellMid / s));
     uint face = 6u;
     if (perFace) {
@@ -254,7 +353,7 @@ void main() {
         if (float(cnt) < want) {
             // aim for a few samples per texel per frame however many
             // pixels it covers
-            float cover = max((s / F) * (s / F) * traceShare, 1.0);
+            float cover = max((s / litF) * (s / litF) * traceShare, 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u);
             // A texel with nothing to show is traced now, whatever the
             // load. Refinement is a lottery whose odds follow demand, so a
@@ -271,8 +370,8 @@ void main() {
                 if (!blank) atomicAdd(reqRefine, 1u);
                 if (idx < uint(pc.light.y)) {
                     LightReq r;
-                    r.posS = vec4(volumetric ? cellMid : hp, s);
-                    r.nrmC = vec4(perFace ? hit.normal : n, cs);
+                    r.posS = vec4(volumetric ? cellMid : litAt, s);
+                    r.nrmC = vec4(perFace ? hit.normal : litN, litCs);
                     r.slot = slot;
                     r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u);
                     r.seed = rng;
@@ -285,6 +384,6 @@ void main() {
 
     imageStore(gbuf, ip, uvec4(
         packAlbedo(albedo, hit.foliage ? KIND_FOLIAGE : KIND_SURFACE),
-        packNormal(n), lightWord, min(iters, 0xFFFFu) | settled));
-    imageStore(tOut, ip, vec4(hit.t * scale));
+        packNormal(n), lightWord, itersWord | settled));
+    imageStore(tOut, ip, vec4(tSeen));
 }

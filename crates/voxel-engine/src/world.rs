@@ -11,8 +11,9 @@
 //!   - Homogeneous solid: flag in `meta`, no children, `base` = material id.
 //! - `meta`: [31] leaf, [30] homog, [29:26] homogeneous nodes: resolution
 //!   they were sampled at (log4 of the cell size, 15 = exact), [25:24]
-//!   class flags (bit 24 = mostly foliage), [23:0] average albedo,
-//!   sqrt-encoded RGB888.
+//!   class flags (bit 24 = mostly foliage, bit 25 = mostly transparent),
+//!   [23:0] average albedo, sqrt-encoded RGB888 - or, for a mostly
+//!   transparent node, in its low byte the material that is.
 
 use crate::material::MaterialRegistry;
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
@@ -105,6 +106,18 @@ pub fn lod_cut(anchor_vox: &[f64; 3], gen_angle: f64, origin: [i64; 3], size: i6
 
 /// Class flag: most of the node's content is foliage.
 const CLASS_FOLIAGE: u8 = 1;
+/// Class flag: most of the node's content lets light through. A ray
+/// that takes the node whole (as an averaged LOD cell) passes through it;
+/// its "colour" names the transparent material (see [`clear_avg`]).
+const CLASS_CLEAR: u8 = 2;
+
+/// The stored colour of a mostly transparent node: nothing is ever
+/// shaded with it, so it carries the material id instead (exactly, in the
+/// red byte of the sqrt-encoded meta).
+fn clear_avg(material: u8) -> [f32; 3] {
+    let v = material as f32 / 255.0;
+    [v * v, 0.0, 0.0]
+}
 /// `res` of a homogeneous node known to be solid at every resolution.
 pub const RES_EXACT: u8 = 15;
 
@@ -182,6 +195,13 @@ impl BNode {
             | BNode::Shared { class, .. } => *class,
         }
     }
+    /// The transparent material of a node whose class is CLASS_CLEAR.
+    fn clear_material(&self) -> u8 {
+        match self {
+            BNode::Homog { material, .. } => *material,
+            _ => (self.avg()[0].max(0.0).sqrt() * 255.0 + 0.5) as u8,
+        }
+    }
 }
 
 fn albedo_f(mats: &MaterialRegistry, m: u8) -> [f32; 3] {
@@ -189,11 +209,8 @@ fn albedo_f(mats: &MaterialRegistry, m: u8) -> [f32; 3] {
 }
 
 pub(crate) fn class_of(mats: &MaterialRegistry, m: u8) -> u8 {
-    if mats.is_foliage(m) {
-        CLASS_FOLIAGE
-    } else {
-        0
-    }
+    (if mats.is_foliage(m) { CLASS_FOLIAGE } else { 0 })
+        | (if mats.is_transparent(m) { CLASS_CLEAR } else { 0 })
 }
 
 /// Octahedral-encode a (y-up) unit normal into 8+8 bits.
@@ -290,7 +307,10 @@ pub(crate) fn sample_cut(
     // Fully solid block -> homogeneous node. Interior material variation
     // is invisible; keep the dominant material of the top layer (the one
     // plausibly exposed).
-    if mask == u64::MAX {
+    // (A block of water over its bed is full too, and is no one thing:
+    // what light passes through and what it does not stay apart.)
+    let clear_cells = mats.iter().filter(|&&m| reg.is_transparent(m)).count();
+    if mask == u64::MAX && (clear_cells == 0 || clear_cells == 64) {
         let mut counts = [0u16; 256];
         for z in 0..4 {
             for x in 0..4 {
@@ -309,22 +329,30 @@ pub(crate) fn sample_cut(
     let mut compact = Vec::with_capacity(mask.count_ones() as usize);
     let mut acc = [0f32; 3];
     let mut foliage = 0u32;
+    let (mut clear, mut clear_mat) = (0u32, 0u8);
     for bit in 0..64 {
         if mask & (1u64 << bit) != 0 {
             let c = albedo_f(reg, mats[bit]);
             acc[0] += c[0];
             acc[1] += c[1];
             acc[2] += c[2];
-            foliage += class_of(reg, mats[bit]) as u32;
+            let class = class_of(reg, mats[bit]);
+            foliage += (class & CLASS_FOLIAGE) as u32;
+            if class & CLASS_CLEAR != 0 {
+                clear += 1;
+                clear_mat = mats[bit];
+            }
             compact.push(mats[bit]);
         }
     }
     let n = compact.len() as f32;
+    let mostly_clear = clear as f32 * 2.0 > n;
     Some(BNode::Leaf {
         mask,
-        class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 },
+        class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
+            | if mostly_clear { CLASS_CLEAR } else { 0 },
         mats: compact,
-        avg: [acc[0] / n, acc[1] / n, acc[2] / n],
+        avg: if mostly_clear { clear_avg(clear_mat) } else { [acc[0] / n, acc[1] / n, acc[2] / n] },
         normal,
     })
 }
@@ -385,13 +413,20 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
     let mut acc = [0f32; 3];
     let mut nsum = [0.0f32; 3];
     let mut foliage = 0u32;
+    let (mut clear, mut clear_mat) = (0u32, 0u8);
     for (i, r) in results.into_iter().enumerate() {
         if let Some(child) = r {
             mask |= 1u64 << i;
-            let a = child.avg();
-            acc[0] += a[0];
-            acc[1] += a[1];
-            acc[2] += a[2];
+            if child.class() & CLASS_CLEAR != 0 {
+                clear += 1;
+                clear_mat = child.clear_material();
+            } else {
+                // (a transparent child's colour is not a colour)
+                let a = child.avg();
+                acc[0] += a[0];
+                acc[1] += a[1];
+                acc[2] += a[2];
+            }
             let cn = child.normal();
             nsum[0] += cn[0];
             nsum[1] += cn[1];
@@ -404,8 +439,15 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
         return None;
     }
     let n = children.len() as f32;
-    let avg = [acc[0] / n, acc[1] / n, acc[2] / n];
-    let class = if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 };
+    let mostly_clear = clear as f32 * 2.0 > n;
+    let opaque = (n - clear as f32).max(1.0);
+    let avg = if mostly_clear {
+        clear_avg(clear_mat)
+    } else {
+        [acc[0] / opaque, acc[1] / opaque, acc[2] / opaque]
+    };
+    let class = if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
+        | if mostly_clear { CLASS_CLEAR } else { 0 };
     let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
         .sqrt()
         .max(1e-6);
@@ -417,7 +459,10 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
         let all_homog = children
             .iter()
             .all(|c| matches!(c, BNode::Homog { .. }));
-        if all_homog {
+        // (never across the line between what light passes through and
+        // what it does not: the dominant one would swallow the other)
+        let one_kind = clear == 0 || clear == 64;
+        if all_homog && one_kind {
             let mut counts = [0u16; 256];
             let mut res = 0u8;
             let mut exact = true;
@@ -433,7 +478,7 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
             let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
             return Some(BNode::Homog {
                 material: dominant,
-                avg,
+                avg: if mostly_clear { albedo_f(reg, dominant) } else { avg },
                 normal,
                 class: class_of(reg, dominant),
                 res: if exact { RES_EXACT } else { res },
@@ -841,6 +886,32 @@ fn cell_occupied(nodes: &[GpuNode], root: u32, s: f64, o: [f64; 3], c: f64) -> b
 /// `p` in the tree rooted at `root`: found from the deepest empty cell
 /// containing `p` and its 26 neighbours. Zero inside content or outside
 /// the tree.
+/// Is the point inside transparent matter - under water? (More exactly:
+/// in an occupied cell of a block that is mostly transparent.)
+pub fn submerged(nodes: &[GpuNode], root: u32, root_size: u64, p: [f64; 3]) -> bool {
+    let s = root_size as f64;
+    if p.iter().any(|&v| v < 0.0 || v >= s) {
+        return false;
+    }
+    let (mut idx, mut origin, mut size) = (root, [0f64; 3], s);
+    loop {
+        let n = &nodes[idx as usize];
+        let cell = size / 4.0;
+        let ci = [0, 1, 2].map(|a| (((p[a] - origin[a]) / cell) as u64).min(3));
+        let bit = ci[0] + ci[1] * 4 + ci[2] * 16;
+        let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+        if mask & (1 << bit) == 0 {
+            return false;
+        }
+        if n.meta & (META_LEAF | META_HOMOG) != 0 {
+            return (n.meta >> 24) as u8 & CLASS_CLEAR != 0;
+        }
+        idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+        origin = [0, 1, 2].map(|a| origin[a] + ci[a] as f64 * cell);
+        size = cell;
+    }
+}
+
 pub fn clearance(nodes: &[GpuNode], root: u32, root_size: u64, p: [f64; 3]) -> f32 {
     let s = root_size as f64;
     if p.iter().any(|&v| v < 0.0 || v >= s) {
@@ -981,6 +1052,16 @@ pub fn compare_trees(
         let inner = na.meta & (META_LEAF | META_HOMOG) == 0;
         let care = if inner {
             META_LEAF | META_HOMOG
+        } else if na.meta & nb.meta & META_HOMOG != 0 && {
+            let (ra, rb) = (homog_res(na.meta), homog_res(nb.meta));
+            ra == RES_EXACT || (rb != RES_EXACT && ra <= rb)
+        } {
+            // Both hold the block to be one material; `a` knows it at a
+            // finer resolution than `b` sampled it at (it was merged from
+            // finer blocks, or its source called the region solid, when
+            // the camera was nearer). The same block, and `a` the better
+            // informed: kind and class have to agree.
+            0xC300_0000
         } else if na.meta & META_HOMOG != 0 {
             0xFF00_0000 // kind, resolution, class; colour checked below
         } else {

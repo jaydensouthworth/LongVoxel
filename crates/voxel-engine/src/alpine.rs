@@ -31,6 +31,7 @@ pub mod mat {
     pub const GRASS_DRY: u8 = 21;
     pub const PINE: u8 = 22;
     pub const PINE_TIP: u8 = 23;
+    pub const LAKEBED: u8 = 24;
 }
 
 /// The alpine scene's material table (linear albedo).
@@ -42,7 +43,9 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::STONE, "stone", M::solid([0.220, 0.220, 0.230], 0.16, 0.20));
     r.set(mat::SNOW, "snow", M::solid([0.860, 0.890, 0.940], 0.03, 0.05));
     r.set(mat::SAND, "sand", M::solid([0.450, 0.400, 0.280], 0.12, 0.15));
-    r.set(mat::WATER, "water", M::solid([0.060, 0.160, 0.320], 0.0, 0.0));
+    // a mountain lake: clear to a few metres, then the green-blue of its
+    // own depth (what a metre takes from red, green and blue light)
+    r.set(mat::WATER, "water", M::clear([0.020, 0.090, 0.095], [0.42, 0.085, 0.060], 0.02));
     r.set(mat::ROCK, "rock", M::solid([0.265, 0.250, 0.235], 0.22, 0.30));
     r.set(mat::MEADOW, "meadow", M::foliage([0.150, 0.200, 0.060], 0.28, 0.40));
     r.set(mat::SCREE, "scree", M::solid([0.330, 0.310, 0.290], 0.28, 0.25));
@@ -60,6 +63,7 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::GRASS_DRY, "grass-dry", M::foliage([0.290, 0.260, 0.105], 0.25, 0.20));
     r.set(mat::PINE, "arolla", M::foliage([0.028, 0.076, 0.048], 0.40, 0.25));
     r.set(mat::PINE_TIP, "arolla-tip", M::foliage([0.055, 0.125, 0.070], 0.35, 0.25));
+    r.set(mat::LAKEBED, "lakebed", M::solid([0.210, 0.200, 0.165], 0.25, 0.25));
     r
 }
 
@@ -832,7 +836,21 @@ pub struct AlpineSource {
     warp_octs: Vec<Octave>,     // domain warp field
     mask_wavelength: f64,
     lattice: std::sync::Arc<HeightLattice>,
+    /// Altitude of the water table (metres): every hollow below it holds
+    /// a lake. `f64::NEG_INFINITY` for a dry world.
+    water_level: f64,
 }
+
+/// Where the test scene's water stands: low enough to leave the valleys
+/// their forests, high enough to fill the hollows of the lowland. On a
+/// multiple of 64 m, so that the tree's blocks do not straddle the
+/// surface: a deep lake is then a few large blocks of one material from
+/// the surface down, which a ray crosses a block at a stride, instead of
+/// a pavement of metre cubes under every wave.
+pub const LAKE_LEVEL_M: f64 = 1152.0;
+/// How far above the highest the ground can be a region must begin to
+/// count as water through and through.
+const WATER_MARGIN_M: f64 = 0.05;
 
 impl AlpineSource {
     pub fn new(seed: u64) -> Self {
@@ -858,6 +876,7 @@ impl AlpineSource {
             warp_octs: make_octaves(4_000.0, 450.0, 3, 2.0, 0.5),
             mask_wavelength: 30_000.0,
             lattice: std::sync::Arc::new(HeightLattice::new()),
+            water_level: LAKE_LEVEL_M,
         }
     }
 
@@ -869,6 +888,17 @@ impl AlpineSource {
     pub fn with_carve(mut self, aabb: [f64; 4]) -> Self {
         self.carve = Some(aabb);
         self
+    }
+
+    /// Fill every hollow below this altitude with water (`NEG_INFINITY`:
+    /// none). Sources that sample one world must agree on it.
+    pub fn with_water_level(mut self, level_m: f64) -> Self {
+        self.water_level = level_m;
+        self
+    }
+
+    pub fn water_level(&self) -> f64 {
+        self.water_level
     }
 
     /// Terrain height in meters. `step_m` is the sampling resolution hint —
@@ -1229,7 +1259,7 @@ impl AlpineSource {
     /// Forest density in [0,1] at a point with known ground height.
     fn forest_at(&self, x: f64, z: f64, ground: f64) -> f64 {
         let treeline = self.snow_line(x, z) - 520.0;
-        if ground > treeline || ground < 460.0 {
+        if ground > treeline || ground < 460.0 || ground < self.water_level + 0.6 {
             return 0.0;
         }
         let s = self.seed;
@@ -1502,6 +1532,10 @@ impl AlpineSource {
             return if slope > 1.1 { mat::STONE } else { mat::DIRT };
         }
         // surface shell
+        if h < self.water_level + 0.45 && slope < 0.9 {
+            // under the lake, silt; along it, a strand
+            return if h < self.water_level - 0.2 { mat::LAKEBED } else { mat::SAND };
+        }
         if h > snow && slope < 0.95 {
             return mat::SNOW;
         }
@@ -1533,6 +1567,22 @@ impl VoxelSource for AlpineSource {
             }
         }
         let (mn, mx, var) = self.region_bounds(origin_vox, size_vox);
+        // (`mx` is already widened by all the surface can stray; nothing
+        // grows under water to need the vegetation's margin as well)
+        if y0 >= mx + WATER_MARGIN_M && y0 < self.water_level {
+            // Above the ground and below the water table: water, all of
+            // it if the surface is higher still (and none of it is
+            // another tree's to hold).
+            let (x1, z1) = (x0 + size_m, z0 + size_m);
+            let shared = self
+                .carve
+                .is_some_and(|c| x1 > c[0] && z1 > c[1] && x0 < c[2] && z0 < c[3]);
+            return if y1 <= self.water_level && !shared {
+                RegionClass::Solid(mat::WATER)
+            } else {
+                RegionClass::Mixed
+            };
+        }
         if y0 >= mx + 0.7 {
             // Above the terrain (0.7 m: grass blades + slack): only
             // vegetation can reach in here.
@@ -1689,6 +1739,11 @@ impl VoxelSource for AlpineSource {
         }
         let trees = &trees[..n_trees];
 
+        // (where the ground lies under the water table, the water is the
+        // top of what the block can hold)
+        if h_min < self.water_level {
+            top_max = top_max.max(self.water_level - 0.25);
+        }
         // entirely above, or entirely below, anything this block could hold
         if trees.is_empty() && (y_lo >= top_max + 0.25 || y_hi <= floor_min) {
             return 0;
@@ -1766,7 +1821,9 @@ impl VoxelSource for AlpineSource {
                     surface
                 };
                 // grass blades: tiny columns above the surface at voxel scale
-                let blade_h = if exact && y_hi > hc && y_lo < hc + 0.25 {
+                // (none in the water: a blade rooted under it would leave
+                // its tip afloat)
+                let blade_h = if exact && y_hi > hc && y_lo < hc + 0.25 && hc >= self.water_level {
                     let hv = hash2i(
                         (x / v).floor() as i64,
                         (z / v).floor() as i64,
@@ -1847,6 +1904,11 @@ impl VoxelSource for AlpineSource {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
                         mats[bit] = canopy_mat;
+                    } else if (if exact { y_mid } else { y_bot }) < self.water_level {
+                        // above the ground, below the water table
+                        mask |= 1u64 << bit;
+                        terrain_cells += 1;
+                        mats[bit] = mat::WATER;
                     } else if blade_h > 0.0 && y_mid < hc + blade_h {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
@@ -1933,9 +1995,15 @@ impl VoxelSource for AlpineSource {
                         // sample_block keeps a voxel block between the
                         // shell floor and the grass tips
                         let floor = lo - (3.0 * v).max(hi - lo + v);
+                        // ... or the water over it
+                        let top = if lo < self.water_level {
+                            (hi + 0.25).max(self.water_level)
+                        } else {
+                            hi + 0.25
+                        };
                         for cy in 0..4usize {
                             let (yl, yh) = (y0 + cy as f64 * 0.25, y0 + (cy as f64 + 1.0) * 0.25);
-                            if yl < hi + 0.25 && yh > floor {
+                            if yl < top && yh > floor {
                                 mask |= 1u64 << (cx + cy * 4 + cz * 16);
                             }
                         }
@@ -1974,7 +2042,9 @@ impl VoxelSource for AlpineSource {
                         for cy in 0..4usize {
                             let bit = 1u64 << (cx + cy * 4 + cz * 16);
                             let (yl, yh) = (y0 + cy as f64, y0 + cy as f64 + 1.0);
-                            if yl >= mx + 0.7 {
+                            if yl >= mx + WATER_MARGIN_M && yl < self.water_level {
+                                mask |= bit; // water
+                            } else if yl >= mx + 0.7 {
                                 // above the terrain: only a tree can be here
                                 if yl >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
                                     continue;

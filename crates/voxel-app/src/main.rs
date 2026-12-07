@@ -723,6 +723,7 @@ fn main() -> Result<()> {
         quarter: !args.half,
                 eighth: args.eighth,
         temporal_start: !args.no_ts,
+        eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
         clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
     };
     log::info!(
@@ -923,6 +924,13 @@ fn main() -> Result<()> {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
+            if ray_stats[112] > 0 {
+                log::info!(
+                    "{:.1}% of rays went through transparent matter, {:.1} iterations each inside it",
+                    ray_stats[112] as f64 / (ray_stats[0] as f64).max(1.0) * 100.0,
+                    ray_stats[113] as f64 / ray_stats[112] as f64
+                );
+            }
             let far_m = f32::from_bits(ray_stats[126] as u32) as f64 * VOXEL_SIZE_M as f64;
             log::info!(
                 "farthest surface on screen: {:.0} km ({:.0} miles)",

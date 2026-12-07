@@ -90,6 +90,10 @@ pub struct FrameSetup {
     /// Start rays at the depth earlier rays returned (conservatively
     /// reprojected). Purely an acceleration.
     pub temporal_start: bool,
+    /// The camera is inside transparent matter (`Streamer::submerged`).
+    /// Rays then start at the eye: how much water one has come through
+    /// cannot be told from where an earlier ray ended.
+    pub eye_submerged: bool,
     /// A distance (voxels) around the camera known to be empty
     /// (`World::clearance_vox`); bounds how far unseen content can have
     /// moved on screen. Zero is always safe.
