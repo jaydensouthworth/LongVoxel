@@ -148,17 +148,30 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
                    (1.5 * f.y - 2.5) * f.y * f.y + 1.0,
                    ((-1.5 * f.y + 2.0) * f.y + 0.5) * f.y,
                    (0.5 * f.y - 0.5) * f.y * f.y);
-    // Twelve reads for the sixteen (and the pixel count comes with one of
-    // them: the nearest pixel is one of the middle four). The four
-    // nearest as they are, since their range is wanted. Of the twelve
-    // around them, the two beside each edge of that square have weights
-    // of one sign, and a filtered read between them, at the point that
-    // divides them as their weights do, returns their weighted mean; the
-    // corners are read singly. (Each read costs about 0.012 ms a frame
-    // whatever it reads: 0.06 ms for the five. The filter places its
-    // point to 1/256 of a pixel, which moves the result by at most
-    // 0.0003 of the difference between two neighbours - a third of the
-    // step the result is then rounded to.)
+    // Eight reads, not seventeen: a read of the history costs this pass
+    // 0.01-0.02 ms a frame whatever it reads. The four nearest are read
+    // as they are, since their range is wanted (and the pixel count comes
+    // with one of them: the nearest pixel is one of the four). Of the
+    // twelve around them, the two beside each edge of that square have
+    // weights of one sign, and a filtered read between them, at the point
+    // that divides them as their weights do, returns their weighted mean.
+    // (The filter places its point to 1/256 of a pixel, which moves the
+    // result by at most 0.0003 of the difference between two neighbours:
+    // a third of the step the result is then rounded to. Against sixteen
+    // single reads, after 240 frames of motion no pixel differed by more
+    // than 1/255.)
+    //
+    // The four corners are left out and the rest weighed to a whole
+    // again. Their weights are products of two small negative ones - at
+    // most 0.4% each, and positive: a little of the blur a diagonal
+    // neighbour brings. Without them the moving image is, by every
+    // measure kept of it (tools/measure/motion_tests.sh), slightly nearer
+    // the still it converges to and a point sharper (sharpness 82.1,
+    // 86.0, 78.5, 82.8% on the four paths against 81.0, 85.3, 77.4,
+    // 81.9; mean error 3.95, 5.17, 3.49, 3.89 against 3.97, 5.18, 3.51,
+    // 3.89), and 0.04 ms cheaper. (Reading the neighbours' depths below,
+    // or the depth pyramid's, four at a time with a gather saves nothing:
+    // those are small and already near each other.)
     ivec2 q0 = max(ip0, ivec2(0));
     ivec2 q1 = min(ip0 + 1, hi);
     vec4 c11 = imageLoad(colorPrev, q0);
@@ -176,12 +189,7 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
         + textureLod(colorPrevLin, vec2(mid.x, outer3.y), 0.0).rgb * (mx * wy[3])
         + textureLod(colorPrevLin, vec2(outer0.x, mid.y), 0.0).rgb * (wx[0] * my)
         + textureLod(colorPrevLin, vec2(outer3.x, mid.y), 0.0).rgb * (wx[3] * my);
-    ivec2 e0 = max(ip0 - 1, ivec2(0));
-    ivec2 e3 = min(ip0 + 2, hi);
-    sum += imageLoad(colorPrev, e0).rgb * (wx[0] * wy[0])
-        + imageLoad(colorPrev, ivec2(e3.x, e0.y)).rgb * (wx[3] * wy[0])
-        + imageLoad(colorPrev, ivec2(e0.x, e3.y)).rgb * (wx[0] * wy[3])
-        + imageLoad(colorPrev, e3).rgb * (wx[3] * wy[3]);
+    sum /= 1.0 - (wx[0] + wx[3]) * (wy[0] + wy[3]);
     float n = nearest.y == q0.y ? (nearest.x == q0.x ? c11.a : c21.a)
                                 : (nearest.x == q0.x ? c12.a : c22.a);
     return vec4(clamp(sum, lo, top), n * trust);
