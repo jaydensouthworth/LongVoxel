@@ -10,8 +10,31 @@ fn hash2(ix: i64, iz: i64, seed: u64) -> u64 {
     h ^ (h >> 31)
 }
 
+/// The corner gradients of the lattice cell a call landed in. Samples
+/// taken close together - a tile of terrain heights - mostly land in the
+/// same cell of every octave but the finest, and hashing its four corners
+/// is more than half of a call: `grad2_at` keeps them from one call to
+/// the next. What it returns does not depend on what the cell held.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    ix: i64,
+    iz: i64,
+    seed: u64,
+    g: [u8; 4],
+}
+
+impl Cell {
+    pub const NONE: Cell = Cell { ix: i64::MIN, iz: i64::MIN, seed: 0, g: [0; 4] };
+}
+
 /// 2D gradient noise, output in about [-1, 1].
 pub fn grad2(x: f64, z: f64, seed: u64) -> f64 {
+    grad2_at(x, z, seed, &mut Cell::NONE.clone())
+}
+
+/// `grad2`, with the cell it lands in kept in (or taken from) `cell`.
+#[inline]
+pub fn grad2_at(x: f64, z: f64, seed: u64, cell: &mut Cell) -> f64 {
     let x0 = x.floor();
     let z0 = z.floor();
     let (ix, iz) = (x0 as i64, z0 as i64);
@@ -21,9 +44,9 @@ pub fn grad2(x: f64, z: f64, seed: u64) -> f64 {
     let v = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
 
     #[inline]
-    fn g(h: u64, fx: f64, fz: f64) -> f64 {
+    fn g(h: u8, fx: f64, fz: f64) -> f64 {
         // 8 gradient directions
-        match h & 7 {
+        match h {
             0 => fx + fz,
             1 => fx - fz,
             2 => -fx + fz,
@@ -34,10 +57,23 @@ pub fn grad2(x: f64, z: f64, seed: u64) -> f64 {
             _ => -std::f64::consts::SQRT_2 * fz,
         }
     }
-    let n00 = g(hash2(ix, iz, seed), fx, fz);
-    let n10 = g(hash2(ix + 1, iz, seed), fx - 1.0, fz);
-    let n01 = g(hash2(ix, iz + 1, seed), fx, fz - 1.0);
-    let n11 = g(hash2(ix + 1, iz + 1, seed), fx - 1.0, fz - 1.0);
+    if cell.ix != ix || cell.iz != iz || cell.seed != seed {
+        *cell = Cell {
+            ix,
+            iz,
+            seed,
+            g: [
+                (hash2(ix, iz, seed) & 7) as u8,
+                (hash2(ix + 1, iz, seed) & 7) as u8,
+                (hash2(ix, iz + 1, seed) & 7) as u8,
+                (hash2(ix + 1, iz + 1, seed) & 7) as u8,
+            ],
+        };
+    }
+    let n00 = g(cell.g[0], fx, fz);
+    let n10 = g(cell.g[1], fx - 1.0, fz);
+    let n01 = g(cell.g[2], fx, fz - 1.0);
+    let n11 = g(cell.g[3], fx - 1.0, fz - 1.0);
     let nx0 = n00 + u * (n10 - n00);
     let nx1 = n01 + u * (n11 - n01);
     (nx0 + v * (nx1 - nx0)) * 0.7071
@@ -54,6 +90,19 @@ pub struct Octave {
 /// Returns (value, skipped_amplitude) — callers add skipped_amplitude to
 /// any conservative bound they compute.
 pub fn fbm(x: f64, z: f64, seed: u64, octaves: &[Octave], step: f64) -> (f64, f64) {
+    let mut cells = [Cell::NONE; 16];
+    fbm_at(x, z, seed, octaves, step, &mut cells[..octaves.len()])
+}
+
+/// `fbm`, with a `Cell` kept for each octave.
+pub fn fbm_at(
+    x: f64,
+    z: f64,
+    seed: u64,
+    octaves: &[Octave],
+    step: f64,
+    cells: &mut [Cell],
+) -> (f64, f64) {
     let mut v = 0.0;
     let mut skipped = 0.0;
     for (i, o) in octaves.iter().enumerate() {
@@ -61,13 +110,27 @@ pub fn fbm(x: f64, z: f64, seed: u64, octaves: &[Octave], step: f64) -> (f64, f6
             skipped += o.amp;
             continue;
         }
-        v += o.amp * grad2(x * o.freq, z * o.freq, seed.wrapping_add(i as u64 * 1013));
+        let octave_seed = seed.wrapping_add(i as u64 * 1013);
+        v += o.amp * grad2_at(x * o.freq, z * o.freq, octave_seed, &mut cells[i]);
     }
     (v, skipped)
 }
 
 /// Ridged variant: each octave contributes amp * (1 - |noise|)  (sharp crests).
 pub fn ridged(x: f64, z: f64, seed: u64, octaves: &[Octave], step: f64) -> (f64, f64) {
+    let mut cells = [Cell::NONE; 16];
+    ridged_at(x, z, seed, octaves, step, &mut cells[..octaves.len()])
+}
+
+/// `ridged`, with a `Cell` kept for each octave.
+pub fn ridged_at(
+    x: f64,
+    z: f64,
+    seed: u64,
+    octaves: &[Octave],
+    step: f64,
+    cells: &mut [Cell],
+) -> (f64, f64) {
     let mut v = 0.0;
     let mut skipped = 0.0;
     let mut weight = 1.0;
@@ -76,7 +139,8 @@ pub fn ridged(x: f64, z: f64, seed: u64, octaves: &[Octave], step: f64) -> (f64,
             skipped += o.amp * weight;
             continue;
         }
-        let n = grad2(x * o.freq, z * o.freq, seed.wrapping_add(i as u64 * 2027));
+        let octave_seed = seed.wrapping_add(i as u64 * 2027);
+        let n = grad2_at(x * o.freq, z * o.freq, octave_seed, &mut cells[i]);
         let r = 1.0 - n.abs();
         let r = r * r;
         v += o.amp * r * weight;

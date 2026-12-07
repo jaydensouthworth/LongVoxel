@@ -3,7 +3,7 @@
 //! a maximal stress scene, and doubles as the reference VoxelSource impl.
 
 use crate::material::MaterialRegistry;
-use crate::noise::{fbm, grad2, make_octaves, ridged, Octave};
+use crate::noise::{fbm_at, grad2, grad2_at, make_octaves, ridged_at, Cell, Octave};
 use crate::source::{RegionClass, VoxelSource};
 use crate::VOXEL_SIZE_M;
 
@@ -747,6 +747,9 @@ thread_local! {
     static HCACHE: std::cell::RefCell<Vec<HEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static LTILES: std::cell::RefCell<Vec<LEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static TCACHE: std::cell::RefCell<Vec<TEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    // the noise cells the last height evaluated on this thread landed in,
+    // one for each octave of each field (see noise::Cell)
+    static GCELLS: std::cell::RefCell<Vec<Cell>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Catmull-Rom through p1 and p2 at parameter t.
@@ -1150,24 +1153,61 @@ impl AlpineSource {
     }
 
     fn height_uncached(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
+        GCELLS.with(|c| {
+            let mut c = c.borrow_mut();
+            let (nw, nb, nm, nd) = (
+                self.warp_octs.len(),
+                self.base_octs.len(),
+                self.mountain_octs.len(),
+                self.detail_octs.len(),
+            );
+            let need = 2 * nw + nb + nm + nd + 2;
+            if c.len() != need {
+                c.clear();
+                c.resize(need, Cell::NONE);
+            }
+            self.height_with(x, z, step_m, &mut c)
+        })
+    }
+
+    /// Heights are asked for in runs of neighbours - a tile of them, the
+    /// columns of a block - and neighbours share the noise cells of all
+    /// but the finest octaves: `cells` carries them from one call to the
+    /// next (a third of the streamer's generation time was hashing the
+    /// same cell corners again). The result does not depend on it.
+    fn height_with(&self, x: f64, z: f64, step_m: f64, cells: &mut [Cell]) -> (f64, f64) {
         let s = self.seed;
+        let (nw, nb, nm, nd) = (
+            self.warp_octs.len(),
+            self.base_octs.len(),
+            self.mountain_octs.len(),
+            self.detail_octs.len(),
+        );
+        let (warp1, cells) = cells.split_at_mut(nw);
+        let (warp2, cells) = cells.split_at_mut(nw);
+        let (basec, cells) = cells.split_at_mut(nb);
+        let (ridgec, cells) = cells.split_at_mut(nm);
+        let (detailc, cells) = cells.split_at_mut(nd);
+        let (maskc, valleyc) = cells.split_at_mut(1);
         // domain warp
-        let (wx, skw1) = fbm(x, z, s ^ 0xA1, &self.warp_octs, step_m);
-        let (wz, skw2) = fbm(x + 7777.0, z - 3333.0, s ^ 0xB2, &self.warp_octs, step_m);
+        let (wx, skw1) = fbm_at(x, z, s ^ 0xA1, &self.warp_octs, step_m, warp1);
+        let (wz, skw2) =
+            fbm_at(x + 7777.0, z - 3333.0, s ^ 0xB2, &self.warp_octs, step_m, warp2);
         let (xw, zw) = (x + wx, z + wz);
 
         // where mountains are
-        let m = grad2(
+        let m = grad2_at(
             xw / self.mask_wavelength,
             zw / self.mask_wavelength,
             s ^ 0xC3,
+            &mut maskc[0],
         );
         let mask = ((m + 0.55) * 1.1).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
 
-        let (base, skb) = fbm(xw, zw, s ^ 0xD4, &self.base_octs, step_m);
-        let (ridge, skr) = ridged(xw, zw, s ^ 0xE5, &self.mountain_octs, step_m);
-        let (detail, skd) = fbm(x, z, s ^ 0xF6, &self.detail_octs, step_m);
+        let (base, skb) = fbm_at(xw, zw, s ^ 0xD4, &self.base_octs, step_m, basec);
+        let (ridge, skr) = ridged_at(xw, zw, s ^ 0xE5, &self.mountain_octs, step_m, ridgec);
+        let (detail, skd) = fbm_at(x, z, s ^ 0xF6, &self.detail_octs, step_m, detailc);
 
         // sharpen crests: ridged noise amplified toward its peaks makes
         // Swiss-style steep upper walls while valleys stay broad
@@ -1177,7 +1217,7 @@ impl AlpineSource {
         let mut h = 620.0 + base + ridge * mask + detail;
         // U-shaped glacial valleys cut through the massif: smooth channels
         // in a long-wavelength field pull terrain toward a valley floor
-        let vc = grad2(xw / 10_000.0, zw / 10_000.0, s ^ 0x3D);
+        let vc = grad2_at(xw / 10_000.0, zw / 10_000.0, s ^ 0x3D, &mut valleyc[0]);
         let vw = 1.0 - (vc.abs() * 2.2).min(1.0);
         let vw = vw * vw * (3.0 - 2.0 * vw);
         let floor = 820.0 + base * 0.25;
