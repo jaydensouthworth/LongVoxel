@@ -70,10 +70,15 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     vec3 dv = camDelta();
     if (!toPrev(dv + dir * min(t, 5e8), res, pp, dist)) return NONE;
     motion = length(pp - pixCenter);
+    // History ends where the image does. (Not half a pixel inside it,
+    // where the four pixels around the point stop all being in the
+    // image: the outermost row and column then never have a history,
+    // and show one sample or a guess, in turn, for ever.) A tap beyond
+    // the edge is the edge pixel.
+    if (any(lessThan(pp, vec2(0.0))) || any(greaterThanEqual(pp, res))) return NONE;
     vec2 fpos = pp - 0.5;
     ivec2 ip0 = ivec2(floor(fpos));
     ivec2 hi = ivec2(res) - 1;
-    if (any(lessThan(ip0, ivec2(0))) || any(greaterThanEqual(ip0, hi))) return NONE;
     ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
     float tp = imageLoad(tPrev, nearest).r;
     bool sameSurface = (tp > 1e29 && t > 1e29) || abs(tp - dist) < 0.06 * dist + 4.0;
@@ -111,10 +116,12 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     if (t > 1e29 && tp > 1e29) {
         // Sky then and sky now: nothing in it is fine enough to be worn
         // down by resampling, and four taps are a quarter of the reads.
-        vec4 a = imageLoad(colorPrev, ip0);
-        vec4 b = imageLoad(colorPrev, ip0 + ivec2(1, 0));
-        vec4 c = imageLoad(colorPrev, ip0 + ivec2(0, 1));
-        vec4 d = imageLoad(colorPrev, ip0 + ivec2(1, 1));
+        ivec2 q0 = max(ip0, ivec2(0));
+        ivec2 q1 = min(ip0 + 1, hi);
+        vec4 a = imageLoad(colorPrev, q0);
+        vec4 b = imageLoad(colorPrev, ivec2(q1.x, q0.y));
+        vec4 c = imageLoad(colorPrev, ivec2(q0.x, q1.y));
+        vec4 d = imageLoad(colorPrev, q1);
         vec3 col = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
         return vec4(col, imageLoad(colorPrev, nearest).a * trust);
     }
@@ -163,10 +170,10 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, vec2 pixCenter, vec2 res, out 
     vec3 dv = camDelta();
     if (!toPrev(dv + dir * min(tImage, 5e8), res, pp, dist)) return NONE;
     motion = length(pp - pixCenter);
+    if (any(lessThan(pp, vec2(0.0))) || any(greaterThanEqual(pp, res))) return NONE;
     vec2 fpos = pp - 0.5;
     ivec2 ip0 = ivec2(floor(fpos));
     ivec2 hi = ivec2(res) - 1;
-    if (any(lessThan(ip0, ivec2(0))) || any(greaterThanEqual(ip0, hi))) return NONE;
     ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
     // The pixel found must have been looking at something at the
     // surface's level. (Level, not distance: at a flat look the distance
@@ -182,12 +189,18 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, vec2 pixCenter, vec2 res, out 
         return imageLoad(colorPrev, nearest);
     }
     vec2 f = fpos - vec2(ip0);
-    vec4 a = imageLoad(colorPrev, ip0);
-    vec4 b = imageLoad(colorPrev, ip0 + ivec2(1, 0));
-    vec4 c = imageLoad(colorPrev, ip0 + ivec2(0, 1));
-    vec4 d = imageLoad(colorPrev, ip0 + ivec2(1, 1));
+    ivec2 q0 = max(ip0, ivec2(0));
+    ivec2 q1 = min(ip0 + 1, hi);
+    vec4 a = imageLoad(colorPrev, q0);
+    vec4 b = imageLoad(colorPrev, ivec2(q1.x, q0.y));
+    vec4 c = imageLoad(colorPrev, ivec2(q0.x, q1.y));
+    vec4 d = imageLoad(colorPrev, q1);
     vec3 col = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
     return vec4(col, imageLoad(colorPrev, nearest).a);
+}
+
+ivec2 within(ivec2 p, ivec2 hi, ivec2 period) {
+    return p + period * (ivec2(lessThan(p, ivec2(0))) - ivec2(greaterThan(p, hi)));
 }
 
 void main() {
@@ -283,10 +296,16 @@ void main() {
                 o4 = smp + ivec2(0, 2);
             }
         }
-        ivec2 d1 = clamp(ip + o1, ivec2(0), hi);
-        ivec2 d2 = clamp(ip + o2, ivec2(0), hi);
-        ivec2 d3 = clamp(ip + o3, ivec2(0), hi);
-        ivec2 d4 = clamp(ip + o4, ivec2(0), hi);
+        // (beyond the image's edge there is no sample: the one a period
+        // of the pattern further in stands for it. Clamped to the edge
+        // instead, the position named a pixel that was not traced - a
+        // depth two frames old, or this pass's own guess at it, as the
+        // order of execution had it - and the edge column never settled.)
+        ivec2 period = ivec2(traceMode() == 3 ? 4 : 2);
+        ivec2 d1 = within(ip + o1, hi, period);
+        ivec2 d2 = within(ip + o2, hi, period);
+        ivec2 d3 = within(ip + o3, hi, period);
+        ivec2 d4 = within(ip + o4, hi, period);
         float t1 = imageLoad(tOut, d1).r;
         float t2 = imageLoad(tOut, d2).r;
         float t3 = imageLoad(tOut, d3).r;
