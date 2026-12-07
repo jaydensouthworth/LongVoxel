@@ -54,6 +54,32 @@ struct SwapCtx {
     images: Vec<vk::Image>,
     extent: vk::Extent2D,
     render_done: Vec<vk::Semaphore>, // per swapchain image
+    /// Can two images be held at once - one being drawn to while the one
+    /// before it waits to be presented? (More images than the surface's
+    /// minimum.) If not, each frame is presented as soon as it is
+    /// submitted.
+    two_held: bool,
+}
+
+/// Hand a drawn image to the screen. True if the swapchain should be made
+/// anew.
+fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32) -> Result<bool> {
+    let swapchains = [swap.swapchain];
+    let indices = [idx];
+    let waits = [swap.render_done[idx as usize]];
+    match unsafe {
+        swap.loader.queue_present(
+            queue,
+            &vk::PresentInfoKHR::default()
+                .wait_semaphores(&waits)
+                .swapchains(&swapchains)
+                .image_indices(&indices),
+        )
+    } {
+        Ok(suboptimal) => Ok(suboptimal),
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
 }
 
 struct Frame {
@@ -91,6 +117,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         last_report: Instant::now(),
         time0: Instant::now(),
         needs_recreate: false,
+        pending_present: None,
         gpu_times: Vec::with_capacity(4096),
         phases: Vec::with_capacity(4096),
         recent: std::collections::VecDeque::new(),
@@ -127,13 +154,17 @@ struct App {
     /// fence (camera, stream drain), waiting on the fence (GPU backlog),
     /// acquiring the swapchain image, recording world uploads, recording
     /// the render passes, submitting and presenting; and upload bytes.
-    phases: Vec<[f32; 7]>,
+    phases: Vec<[f32; 8]>,
     /// The last few frames' cameras and clearances (diagnostics).
     recent: std::collections::VecDeque<(voxel_engine::types::Camera, f32)>,
     dumped: bool,
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
+    /// The frame submitted last, not yet handed to the screen: its
+    /// swapchain image, and whether acquiring it called the swapchain
+    /// suboptimal (see `draw`).
+    pending_present: Option<(u32, bool)>,
     gpu_times: Vec<PassTimes>,
     exit_requested: bool,
 }
@@ -225,12 +256,14 @@ impl App {
                 present_mode,
                 images.len()
             );
+            let two_held = images.len() > caps.min_image_count as usize;
             self.swap = Some(SwapCtx {
                 loader,
                 swapchain,
                 images,
                 extent,
                 render_done,
+                two_held,
             });
         }
         Ok(())
@@ -268,6 +301,8 @@ impl App {
     fn recreate(&mut self) -> Result<()> {
         let gpu = self.gpu.as_ref().unwrap();
         unsafe { gpu.device.device_wait_idle()? };
+        // (a frame still waiting to be presented goes with its swapchain)
+        self.pending_present = None;
         self.destroy_swapchain();
         if let Some(r) = self.renderer.take() {
             r.destroy(self.gpu.as_mut().unwrap());
@@ -467,7 +502,6 @@ impl App {
             }
             let t_writes = Instant::now();
             renderer.record(d, cb, &setup, true)?;
-            let t_record = Instant::now();
             let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
@@ -531,6 +565,23 @@ impl App {
                     .image_memory_barriers(std::slice::from_ref(&to_present)),
             );
             d.end_command_buffer(cb)?;
+            let t_recorded = Instant::now();
+
+            // Now the frame before this one goes to the screen. Presenting
+            // returns only when the GPU has finished the frame presented
+            // (measured: about a frame's time, every frame), so it is
+            // called here, after this frame has been recorded while that
+            // one was being drawn, and this frame is submitted the moment
+            // it returns. Presented straight after its own submit, each
+            // frame's uploads and recording were time the GPU stood idle:
+            // a sixth of a millisecond on average, half a millisecond in
+            // the frames that carry the most streamed data - the slowest.
+            if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+                if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
+                    self.needs_recreate = true;
+                }
+            }
+            let t_presented = Instant::now();
 
             let render_done = swap.render_done[img_idx as usize];
             let wait = [vk::SemaphoreSubmitInfo::default()
@@ -548,27 +599,14 @@ impl App {
                     .signal_semaphore_infos(&signal)],
                 fence,
             )?;
+            if swap.two_held {
+                self.pending_present = Some((img_idx, suboptimal));
+            } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {
+                self.needs_recreate = true;
+            }
             if std::env::var_os("LV_SYNC").is_some() {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
-            }
-            let swapchains = [swap.swapchain];
-            let indices = [img_idx];
-            let waits = [render_done];
-            match swap.loader.queue_present(
-                gpu.queue,
-                &vk::PresentInfoKHR::default()
-                    .wait_semaphores(&waits)
-                    .swapchains(&swapchains)
-                    .image_indices(&indices),
-            ) {
-                Ok(sub) => {
-                    if sub || suboptimal {
-                        self.needs_recreate = true;
-                    }
-                }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
-                Err(e) => return Err(e.into()),
             }
             if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
@@ -577,9 +615,10 @@ impl App {
                     ms(t_begin, t_fence),
                     ms(t_fence, t_acquire),
                     ms(t_acquire, t_writes),
-                    ms(t_writes, t_record),
-                    ms(t_record, Instant::now()),
+                    ms(t_writes, t_recorded),
+                    ms(t_presented, Instant::now()),
                     upload_bytes as f32 / 1e6,
+                    ms(t_recorded, t_presented),
                 ]);
             }
             // hitch forensics: when a frame blew past 40 ms, say which
@@ -872,8 +911,8 @@ impl ApplicationHandler for App {
                         |k: usize| worst.iter().map(|&i| ph[i - 1][k]).sum::<f32>() / worst.len() as f32;
                     let line = |f: &dyn Fn(usize) -> f32| {
                         format!(
-                            "pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} submit+present {:.2} ms, {:.2} MB uploaded",
-                            f(0), f(1), f(2), f(3), f(4), f(5), f(6)
+                            "pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} submit {:.2} present (of the frame before) {:.2} ms, {:.2} MB uploaded",
+                            f(0), f(1), f(2), f(3), f(4), f(5), f(7), f(6)
                         )
                     };
                     log::info!("BENCH cpu, all frames:  {}", line(&mean_all));
