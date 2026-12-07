@@ -174,7 +174,11 @@ void main() {
             // (both the weight and how soon it applies: what counts is
             // how far the image has moved since this pixel's last sample)
             float interval = exp2(float(traceMode()));
-            float moving = 1.0 - pow(0.88, interval);
+            // (0.80 a frame, measured: against the converged still, a
+            // moving frame is 3-7% closer and visibly sharper than at
+            // 0.88, which kept more of a history that every resampling
+            // had worn; lower still and single samples start to show)
+            float moving = 1.0 - pow(0.80, interval);
             float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
