@@ -116,6 +116,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         speed: 40.0,
         last_frame: Instant::now(),
         dts: Vec::with_capacity(4096),
+        clocks: Vec::with_capacity(4096),
         last_report: Instant::now(),
         time0: Instant::now(),
         needs_recreate: false,
@@ -153,6 +154,8 @@ struct App {
     speed: f32, // m/s
     last_frame: Instant,
     dts: Vec<f32>,
+    /// When each of those frames began (seconds since the epoch).
+    clocks: Vec<f64>,
     /// Per frame, in step with `dts`: CPU milliseconds spent before the
     /// fence (camera, stream drain), waiting on the fence (GPU backlog),
     /// acquiring the swapchain image, recording world uploads, recording
@@ -388,6 +391,12 @@ impl App {
         }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             self.dts.push(dt);
+            self.clocks.push(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
+            );
         }
 
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
@@ -905,6 +914,16 @@ impl ApplicationHandler for App {
                     })
                     .unwrap_or(0)
                     .min(n - 101);
+                if let Ok(path) = std::env::var("LV_DUMP_CLOCK") {
+                    // diagnostic: each measured frame's start and length,
+                    // to set against what else the machine was doing
+                    let text: String = self.dts[skip..]
+                        .iter()
+                        .zip(&self.clocks[skip..])
+                        .map(|(dt, c)| format!("{c:.6} {:.4}\n", dt * 1e3))
+                        .collect();
+                    let _ = std::fs::write(path, text);
+                }
                 let mut sorted = self.dts[skip..].to_vec();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;

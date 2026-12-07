@@ -25,3 +25,9 @@ window; check that no other instance of the viewer holds the GPU first.
   should be the same (it was 3.43 ms against 2.23 before nodes were placed
   near their parents). Also reports refinements turned away for want of
   room, which should be none. Takes three minutes.
+- `desktop_load.sh <seconds> <process name>...` - what on the desktop costs
+  the viewer frames (this one opens a window): the windowed benchmark with
+  the named programs' CPU time sampled beside it, and how the frames went
+  when each was busy and when it was idle. On the machine this was written
+  on, the terminal the benchmark was started from and the compositor were
+  busy in most of the slow frames.
