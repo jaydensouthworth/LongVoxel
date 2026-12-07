@@ -1013,6 +1013,35 @@ pub fn append_world(near: &mut World, far: &World) -> u32 {
     node_off
 }
 
+/// The finest cell size anything in the subtree of node `idx` (of `size`)
+/// was sampled at; -1 if it holds what no closer look at one block of
+/// `mat` could have missed: a prefab link, or a block its source called
+/// solid something else.
+fn finest_sampled(t: &[GpuNode], prefabs: Option<&PrefabTable>, idx: u32, size: i64, mat: u32) -> i64 {
+    let n = &t[idx as usize];
+    if prefabs.is_some_and(|p| p.is_link(n)) {
+        return -1;
+    }
+    if n.meta & META_LEAF != 0 {
+        return size / 4;
+    }
+    if n.meta & META_HOMOG != 0 {
+        let r = homog_res(n.meta);
+        return if r != RES_EXACT {
+            4i64.pow(r as u32)
+        } else if n.base == mat {
+            i64::MAX
+        } else {
+            -1
+        };
+    }
+    let m = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+    (0..m.count_ones())
+        .map(|i| finest_sampled(t, prefabs, n.base + i, size / 4, mat))
+        .min()
+        .unwrap_or(i64::MAX)
+}
+
 /// Compare a streamed tree `a` with a freshly built one `b`, node for node:
 /// kind everywhere; colour, class, sampled resolution and material of every
 /// block (a leaf's material bytes are summarised by its average colour).
@@ -1047,6 +1076,22 @@ pub fn compare_trees(
             }
             continue;
         }
+        // `a` holds as one block of one kind what `b` has structure in,
+        // and knows it at a resolution no coarser than anything `b`
+        // sampled there. A coarse cell stands for whatever reaches into
+        // it - a metre of lake with the bed just under it is lakebed at
+        // one metre and water at 25 cm - and `a`, which has seen the
+        // block from nearer, is the better informed.
+        if na.meta & META_HOMOG != 0
+            && nb.meta & META_HOMOG == 0
+            && (na.meta ^ nb.meta) & 0x0300_0000 == 0
+        {
+            let ra = homog_res(na.meta);
+            let known = if ra == RES_EXACT { 0 } else { 4i64.pow(ra as u32) };
+            if finest_sampled(b, b_prefabs, ib, size, na.base) >= known {
+                continue;
+            }
+        }
         // an interior node's average colour summarises the subtree as it
         // was when the node was written; only its kind has to agree
         let inner = na.meta & (META_LEAF | META_HOMOG) == 0;
@@ -1071,7 +1116,26 @@ pub fn compare_trees(
             ((na.meta >> (c * 8)) & 0xFF).abs_diff((nb.meta >> (c * 8)) & 0xFF) > 1
         });
         if (na.meta ^ nb.meta) & care != 0 || (!inner && colour_off) {
-            return Err(format!("meta differs {}: {:08x} vs {:08x}", at(), na.meta, nb.meta));
+            let kids = |t: &[GpuNode], n: &GpuNode| -> String {
+                if n.meta & (META_LEAF | META_HOMOG) != 0 {
+                    return format!("base {}", n.base);
+                }
+                let m = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+                (0..m.count_ones())
+                    .map(|i| {
+                        let c = &t[(n.base + i) as usize];
+                        format!("{:08x}/{:x}", c.meta, c.mask[0] as u64 | ((c.mask[1] as u64) << 32))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            return Err(format!(
+                "meta differs {}: {:08x} vs {:08x}; masks {:016x} vs {:016x}; streamed [{}] fresh [{}]",
+                at(), na.meta, nb.meta,
+                na.mask[0] as u64 | ((na.mask[1] as u64) << 32),
+                nb.mask[0] as u64 | ((nb.mask[1] as u64) << 32),
+                kids(a, na), kids(b, nb)
+            ));
         }
         let ma = na.mask[0] as u64 | ((na.mask[1] as u64) << 32);
         let mb = nb.mask[0] as u64 | ((nb.mask[1] as u64) << 32);
