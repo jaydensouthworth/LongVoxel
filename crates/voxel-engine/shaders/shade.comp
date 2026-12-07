@@ -10,6 +10,8 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "atmo.glsl"
 
 layout(binding = 5, r32f) uniform readonly image2D tImg;
+layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
+layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
 layout(std430, binding = 11) readonly buffer LcVals { uvec2 lcVals[]; };
@@ -60,10 +62,121 @@ vec2 rippleSlope(vec2 p, float grain) {
     return g;
 }
 
+// Display colour back to radiance: tonemap() undone.
+vec3 untonemap(vec3 y) {
+    vec3 x = min(pow(max(y, 0.0), vec3(2.2)), 0.98);
+    vec3 a = 2.51 - 2.43 * x;
+    vec3 b = 0.03 - 0.59 * x;
+    return (-b + sqrt(b * b + 0.56 * a * x)) / (2.0 * a) / max(pc.sunColor.w, 1e-6);
+}
+
+// Where last frame's image shows the point `x` (metres), and how far it
+// was from that frame's eye (voxels). False if it was above or below the
+// screen, or behind the eye. Past the sides, the nearest column stands in
+// for it: what lies just off screen there is more of what lies just on.
+bool prevScreen(vec3 x, out vec2 px, out float dist) {
+    vec3 v = x - pc.prevPos.xyz;
+    float f = dot(v, pc.prevForward.xyz);
+    px = vec2(-1.0);
+    dist = 0.0;
+    if (f < 1e-3) return false;
+    vec2 res = pc.params.zw;
+    px = (vec2(dot(v, pc.prevRight.xyz) / (f * pc.params.x * pc.params.y),
+               -dot(v, pc.prevUp.xyz) / (f * pc.params.x)) * 0.5 + 0.5) * res;
+    dist = length(v) / VOXEL_M;
+    px.x = clamp(px.x, 0.5, res.x - 0.5);
+    return px.y >= 0.0 && px.y < res.y;
+}
+
+// How high (metres) the surface last frame drew at pixel `px` stands.
+float prevHeight(vec2 px) {
+    vec2 res = pc.params.zw;
+    vec2 t = (px / res * 2.0 - 1.0) * vec2(pc.params.x * pc.params.y, -pc.params.x);
+    vec3 v = normalize(pc.prevForward.xyz + pc.prevRight.xyz * t.x + pc.prevUp.xyz * t.y);
+    return pc.prevPos.y + v.y * imageLoad(tPrev, ivec2(px)).r * VOXEL_M;
+}
+
+// What a still surface at `p` (metres; `d` metres from the eye) mirrors
+// along `r`: the scene where the mirrored ray meets it, as last frame
+// drew it - lit, hazed and converged, for the price of a few reads. A ray
+// sent through the world for it would skim the water for most of its
+// way, and cost what an unaccelerated ray into the scene does.
+// rgb = radiance, a = how far to believe it (0: the ray left the screen
+// without meeting anything; the caller has the sky for that). `strength`
+// is how much of what is seen the mirror image will be; `image` comes
+// back as the distance (metres) from the surface to what was met.
+vec4 mirrored(vec3 p, vec3 r, float d, float strength, out float image) {
+    image = 1e9;
+    if (pc.misc.x < 1.5) return vec4(0.0); // no last frame
+    vec2 res = pc.params.zw;
+    // The ray's image runs from the surface's own pixel to the point its
+    // direction vanishes at (half way there at s = d). A step every 16
+    // pixels of it - a short streak at a flat look, where the mirror is
+    // strong. At a steep look the streak is long and the mirror faint:
+    // there a few steps find the mountainside, and what stands where the
+    // ray vanishes serves for the rest. (Each step is a read somewhere
+    // else on the screen, and that is what this costs.)
+    vec2 from, to;
+    float unused;
+    prevScreen(p, from, unused);
+    bool ends = prevScreen(pc.prevPos.xyz + r * 1e7, to, unused);
+    float most = 3.0 + 17.0 * smoothstep(0.08, 0.35, strength);
+    int steps = int(clamp(ceil(length(to - from) / 16.0), 2.0, most));
+    float s0 = 0.0;
+    vec2 q = vec2(0.0);
+    bool met = false;
+    for (int k = 1; k <= steps && !met; k++) {
+        float u = float(k) / float(steps + 1);
+        float s1 = d * u / (1.0 - u);
+        vec2 px;
+        float dist;
+        if (!prevScreen(p + r * s1, px, dist)) return vec4(0.0);
+        if (dist > imageLoad(tPrev, ivec2(px)).r) {
+            // behind what is drawn there: where did it go in?
+            float lo = s0, hi = s1;
+            for (int i = 0; i < 4; i++) {
+                float m = 0.5 * (lo + hi);
+                vec2 qm;
+                float dm;
+                prevScreen(p + r * m, qm, dm);
+                if (dm > imageLoad(tPrev, ivec2(qm)).r) hi = m; else lo = m;
+            }
+            float dq;
+            prevScreen(p + r * hi, q, dq);
+            // Into a surface, or merely behind something that stands
+            // nearer (a tree on this shore)? Then on, out the far side.
+            // And never into the mirror itself: while the eye moves,
+            // last frame's depths are a little off, the ray skims the
+            // water, and water would be mirrored in water.
+            float dq0 = imageLoad(tPrev, ivec2(q)).r;
+            met = dq - dq0 < 0.02 * dq + 16.0
+                && prevHeight(q) > p.y + 0.3 + 0.002 * dq0 * VOXEL_M;
+            image = hi;
+        }
+        s0 = s1;
+    }
+    if (!met) {
+        image = 1e9;
+        // all the way out: whatever stands where its direction vanishes
+        if (!ends || imageLoad(tPrev, ivec2(to)).r > 1e29) return vec4(0.0);
+        if (prevHeight(to) <= p.y + 0.3) return vec4(0.0);
+        q = to;
+    }
+    vec4 h = imageLoad(colorPrev, ivec2(q));
+    // (nothing drawn there yet; and towards the top of the screen, where
+    // the mirror runs out of image, it gives way to the sky by degrees)
+    vec2 e = min(q, res - q) / res;
+    float w = h.a < 0.0 ? 0.0 : smoothstep(0.0, 0.06, e.y);
+    return vec4(untonemap(h.rgb), w);
+}
+
 // What is seen through transparent matter and off its surface: `col` is
 // the radiance of what lies behind (already lit), `light` the light that
 // falls on the surface.
-vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light) {
+// `code` comes back as the pixel's `mirrorCode` (0: it shows no mirror
+// image to speak of).
+vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out float code) {
+    code = 0.0;
     MaterialDef m = materials[(word >> 22) & 0xFFu];
     float len = clearMetres(word, VOXEL_M);
     // dimmed by as much of it as the eye looks through, and veiled by
@@ -71,8 +184,8 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light) {
     vec3 trans = exp(-m.absorb * len);
     col = col * trans + m.albedo * light * (1.0 - trans);
     if ((word & (1u << 30)) != 0u && dir.y < 0.0) {
-        // a surface seen from above mirrors the sky, more the flatter
-        // the look (no terrain in the mirror yet)
+        // a surface seen from above mirrors the sky and what stands
+        // against it, more the flatter the look
         float dist = tSurface * VOXEL_M;
         vec3 p = pc.pos.xyz + dir * dist;
         // a pixel's reach across the surface, long at a flat look
@@ -86,6 +199,20 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light) {
         // (the sun's own image is far brighter than anything a frame of
         // jittered samples can average: hold its glitter down)
         vec3 sky = min(skyRadiance(r), pc.sunColor.rgb * 6.0);
+        // (at a steep look the mirror is too faint for its image to
+        // matter: the sky serves)
+        float show = smoothstep(0.04, 0.08, fres);
+        if (show > 0.0) {
+            float image;
+            vec4 mi = mirrored(p, r, dist, fres, image);
+            sky = mix(sky, mi.rgb, mi.a * show);
+            // where the image is most of what the pixel shows - the look
+            // is flat, or the water too deep to see into - the pixel is
+            // to be followed from frame to frame as its image moves
+            if (mi.a > 0.0 && (fres > 0.3 || max(trans.r, max(trans.g, trans.b)) < 0.25)) {
+                code = mirrorCode(dist + image);
+            }
+        }
         col = mix(col, sky, fres);
     }
     return col;
@@ -128,13 +255,14 @@ void main() {
 
     bool clear = ((g.a >> 12) & 1023u) != 0u;
     vec3 col;
+    float code = 0.0;
     if (kind == 0u) {
         col = skyRadiance(dir);
         if (clear) {
             // sky seen through water (from under it, or past a corner)
             float tS = imageLoad(tImg, ip).r;
             col = throughClear(col, g.a, dir, tS < 1e29 ? tS : 0.0,
-                               pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb);
+                               pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb, code);
         }
     } else if (kind == 3u) {
         imageStore(shaded, ip, vec4(pow(albedo, vec3(1.0 / 2.2)), tracedStamp()));
@@ -194,9 +322,9 @@ void main() {
             // water is what reaches the bed's own texel
             col = throughClear(col, g.a, dir, t,
                                pc.sunColor.rgb * (max(pc.sun.y, 0.0) * sunVis)
-                                   + pc.ambUp.rgb * skyVis);
+                                   + pc.ambUp.rgb * skyVis, code);
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
     }
-    imageStore(shaded, ip, vec4(tonemap(col), tracedStamp()));
+    imageStore(shaded, ip, vec4(tonemap(col), tracedStamp() + code / 64.0));
 }

@@ -93,8 +93,26 @@ uvec2 tracedPixel(uvec2 gid) {
 
 // What a pixel's shaded colour carries in alpha when it was traced this
 // frame (by the pattern or out of turn, as a hole).
+// (A whole number; a pixel is never left more than eight frames, so
+// sixteen values tell this frame's from any it could still hold. The
+// fraction beside it is `mirrorCode`.)
 float tracedStamp() {
-    return float(uint(pc.misc.x) & 1023u) + 1.0;
+    return float(uint(pc.misc.x) & 15u) + 1.0;
+}
+
+// A pixel that shows mostly a mirror image says how far away that image
+// is, in 64ths beside its stamp: what it mirrors moves across the screen
+// as things at that distance do, not as the mirror's own surface does,
+// and its history has to be looked for accordingly (resolve.comp).
+// 0: no mirror. 63: too far to matter. Else 8 m * 1.16^code.
+float mirrorCode(float metres) {
+    return metres > 9e4 ? 63.0 : clamp(floor(log(max(metres, 8.0) / 8.0) / log(1.16) + 0.5), 1.0, 62.0);
+}
+// The distance (voxels) such a pixel's image lies at, or 0.
+float mirrorDepth(float alpha) {
+    float c = floor(fract(alpha) * 64.0 + 0.5);
+    if (c < 0.5) return 0.0;
+    return c > 62.5 ? 5e8 : 8.0 * pow(1.16, c) / VOXEL_M;
 }
 
 // Pixels history could not supply are queued and traced the next frame,
