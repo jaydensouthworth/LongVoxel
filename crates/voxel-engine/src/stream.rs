@@ -237,6 +237,28 @@ impl Alloc {
     }
 }
 
+/// The camera's velocity, as the worker is to use it.
+#[derive(Default)]
+struct Motion {
+    /// Where the camera last moved to, and when.
+    last: Option<([f64; 3], std::time::Instant)>,
+    /// Smoothed velocity (m/s).
+    vel: [f64; 3],
+    /// The velocity the worker last heard of (it is told of changes, not
+    /// of every wobble).
+    reported: [f64; 3],
+}
+
+/// Detail is prepared for where the camera will be this many seconds from
+/// now, at its present velocity: about what it takes a block to get from
+/// being planned to being on screen. A block the camera is flying towards
+/// is then refined as it comes due, not that much later. (What is left
+/// behind coarsens that much sooner - a few percent in size, at the
+/// nearest LOD boundary, and behind the direction of travel.)
+const LOOKAHEAD_S: f64 = 0.2;
+/// ... but never for further ahead than this (metres).
+const LOOKAHEAD_MAX_M: f64 = 64.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Key {
     tree: u8,
@@ -341,6 +363,8 @@ pub struct StreamStats {
 struct Shared {
     nodes: RwLock<Vec<GpuNode>>,
     camera: Mutex<Option<[f64; 3]>>,
+    /// How the camera is moving (see `set_camera`).
+    motion: Mutex<Motion>,
     /// Unit view direction, if the application gives one.
     view: Mutex<Option<[f64; 3]>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
@@ -392,6 +416,7 @@ impl Streamer {
         let shared = Arc::new(Shared {
             nodes: RwLock::new(nodes),
             camera: Mutex::new(None),
+            motion: Mutex::new(Motion::default()),
             view: Mutex::new(None),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
@@ -440,11 +465,47 @@ impl Streamer {
         }
     }
 
-    /// Tell the streamer where the camera is (meters). Never blocks.
+    /// Tell the streamer where the camera is (meters), every frame. Never
+    /// blocks. Its velocity is taken from successive calls: detail is
+    /// prepared for where the camera is about to be (see `LOOKAHEAD_S`).
     pub fn set_camera(&self, pos_m: [f64; 3]) {
+        let now = std::time::Instant::now();
+        let mut changed = false;
+        {
+            let mut m = self.shared.motion.lock().unwrap();
+            let vel = match m.last {
+                Some((p, t)) => {
+                    let dt = (now - t).as_secs_f64();
+                    if p == pos_m {
+                        // standing still: forget the velocity after a moment
+                        if dt > 0.05 { [0.0; 3] } else { m.vel }
+                    } else if dt > 1e-4 && dt < 0.5 {
+                        [0, 1, 2].map(|i| {
+                            let v = ((pos_m[i] - p[i]) / dt).clamp(-2000.0, 2000.0);
+                            m.vel[i] + (v - m.vel[i]) * 0.25
+                        })
+                    } else {
+                        [0.0; 3] // a jump, or the first move after a pause
+                    }
+                }
+                None => [0.0; 3],
+            };
+            if m.last.map(|(p, _)| p) != Some(pos_m) {
+                m.last = Some((pos_m, now));
+            }
+            let still = vel == [0.0; 3];
+            if (0..3).any(|i| (vel[i] - m.reported[i]).abs() > 0.5) || (still && m.reported != vel) {
+                m.reported = vel;
+                changed = true;
+            }
+            m.vel = vel;
+        }
         let mut cam = self.shared.camera.lock().unwrap();
         if *cam != Some(pos_m) {
             *cam = Some(pos_m);
+            changed = true;
+        }
+        if changed {
             self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -910,14 +971,26 @@ impl Worker {
             .expect("stream pool");
         let nap = std::time::Duration::from_millis(2);
         let check_plans = std::env::var_os("LV_PLAN_CHECK").is_some();
+        let lookahead = std::env::var("LV_LOOKAHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(LOOKAHEAD_S);
         while !self.shared.stop.load(Ordering::Relaxed) {
-            let (cam, cam_gen) = {
+            let (eye, cam_gen) = {
                 let c = self.shared.camera.lock().unwrap();
                 (*c, self.shared.cam_gen.load(Ordering::Relaxed))
             };
-            let Some(cam) = cam else {
+            let Some(eye) = eye else {
                 std::thread::sleep(nap);
                 continue;
+            };
+            // everything below works for where the camera is about to be
+            let cam = {
+                let v = self.shared.motion.lock().unwrap().reported;
+                let ahead = [0, 1, 2].map(|i| v[i] * lookahead);
+                let len = ahead.iter().map(|a| a * a).sum::<f64>().sqrt();
+                let k = if len > LOOKAHEAD_MAX_M { LOOKAHEAD_MAX_M / len } else { 1.0 };
+                [0, 1, 2].map(|i| eye[i] + ahead[i] * k)
             };
             if self.shared.stats.queued_bytes.load(Ordering::Relaxed) > QUEUE_HIGH_WATER {
                 std::thread::sleep(nap);
@@ -932,7 +1005,7 @@ impl Worker {
                 self.plan(cam, &pool);
             }
             let t1 = std::time::Instant::now();
-            let batch = self.select(cam, &pool);
+            let batch = self.select(cam, eye, &pool);
             let t2 = std::time::Instant::now();
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
@@ -1271,7 +1344,7 @@ impl Worker {
 
     /// Take the most urgent batch, checking each candidate against the
     /// current tree and camera (the tree has moved on since it was planned).
-    fn select(&mut self, cam: [f64; 3], pool: &rayon::ThreadPool) -> Vec<Task> {
+    fn select(&mut self, cam: [f64; 3], eye: [f64; 3], pool: &rayon::ThreadPool) -> Vec<Task> {
         use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
@@ -1332,11 +1405,15 @@ impl Worker {
         // needs refining is dropped (it is found again if the camera comes
         // back).
         let anchors: Vec<[f64; 3]> = trees.iter().map(|t| t.anchor(cam)).collect();
+        // (where the camera is now: what is reported as waiting is what
+        // is too coarse on screen, not what will be)
+        let eyes: Vec<[f64; 3]> = trees.iter().map(|t| t.anchor(eye)).collect();
         let view = *shared.view.lock().unwrap();
-        // None: no longer needed. Otherwise whether it is in view.
-        let rescore = |t: &mut Task| -> Option<bool> {
+        // None: no longer needed. Otherwise the pixels its cells span on
+        // screen now, if it is in view (else 0).
+        let rescore = |t: &mut Task| -> Option<f32> {
             if t.kind != Kind::Refine || t.cell <= 0.0 {
-                return Some(false);
+                return Some(0.0);
             }
             let tree = &trees[t.key.tree as usize];
             let a = &anchors[t.key.tree as usize];
@@ -1358,7 +1435,11 @@ impl Worker {
                 None => true,
             };
             t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
-            Some(seen)
+            if !seen {
+                return Some(0.0);
+            }
+            let d_now = aabb_dist(&eyes[t.key.tree as usize], t.key.origin, t.key.size);
+            Some((t.cell as f64 / (d_now * ga).max(1e-9)) as f32)
         };
         let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
         // All of it is read through only every few passes: in between, the
@@ -1377,10 +1458,8 @@ impl Worker {
                 let mut t = *t;
                 match rescore(&mut t) {
                     None => stale.push(t.key),
-                    Some(seen) => {
-                        if seen {
-                            worst = worst.max(t.prio);
-                        }
+                    Some(on_screen) => {
+                        worst = worst.max(on_screen);
                         refine.push(t);
                     }
                 }
