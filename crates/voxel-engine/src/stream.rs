@@ -464,6 +464,8 @@ impl Streamer {
             pending: KeyMap::default(),
             pending_coarsen: KeyMap::default(),
             recheck: Vec::new(),
+            recheck_moved: Vec::new(),
+            flying_cam: init.built_for,
             last_cam: init.built_for,
             seen_out_of_space: 0,
             rebuild: Vec::new(),
@@ -750,6 +752,11 @@ struct PlanCtx<'a> {
     links: std::ops::Range<u32>,
     /// What is already waiting: found again, it is not reported again.
     pending: &'a KeyMap,
+    /// ... nor what is being built this moment. (The tree still shows it
+    /// as it was, so every walk found it again; the duplicates sat among
+    /// what is waiting until they came up to be checked, and counted as
+    /// blocks still too coarse on screen.)
+    flying: &'a KeyMap,
     pending_coarsen: &'a KeyMap,
     /// Every distance at which a decision changes, with the cell size it
     /// is about: s/ga (refine) and s/(ga*hyst) (coarsen), s a power of
@@ -962,9 +969,11 @@ impl PlanCtx<'_> {
                         g.prio = g.prio.max(prio);
                         continue;
                     }
-                    let waiting = self.pending.get(&key).is_some_and(|w| {
+                    let same = |w: &Task| {
                         w.kind == Kind::Refine && w.levels == levels && w.cell == sc as f32
-                    });
+                    };
+                    let waiting = self.pending.get(&key).is_some_and(same)
+                        || self.flying.get(&key).is_some_and(same);
                     if !waiting {
                         out.push(Task {
                             key,
@@ -980,7 +989,7 @@ impl PlanCtx<'_> {
         }
         if let Some(mut g) = group {
             // (what is already waiting is not reported again)
-            if let Some(w) = self.pending.get(&own) {
+            for w in [self.pending.get(&own), self.flying.get(&own)].into_iter().flatten() {
                 if w.kind == Kind::RefineKids && w.levels == g.levels && w.cell == g.cell {
                     g.kids &= !w.kids;
                 }
@@ -1003,7 +1012,7 @@ struct Worker {
     hysteresis: f64,
     /// What is being generated right now (see `run`): not handed out
     /// again until it has arrived.
-    flying: std::collections::HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>,
+    flying: KeyMap,
     pending: KeyMap,
     /// Coarsening waits apart from everything else: there is usually a lot
     /// of it, none of it urgent, and the urgent work must not have to wade
@@ -1012,6 +1021,13 @@ struct Worker {
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
+    /// Regions to plan again for the distance the camera travelled while
+    /// what is in them was being built: the region, and where the camera
+    /// was when it was built for (see `land`).
+    recheck_moved: Vec<(Key, [f64; 3])>,
+    /// Where the camera was (about to be) when the batch now being
+    /// generated was sent off: what its content is cut for.
+    flying_cam: [f64; 3],
     last_cam: [f64; 3],
     seen_out_of_space: u64,
     /// Node indices of the shared prefab subtrees: an interior node whose
@@ -1195,8 +1211,9 @@ impl Worker {
             // applied, and what is still too coarse afterwards is asked for
             // again.
             self.flying.clear();
-            self.flying.extend(batch.iter().map(|t| t.key));
+            self.flying.extend(batch.iter().map(|t| (t.key, *t)));
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.flying_cam = cam;
             let (trees, reg, ga) = (self.trees.clone(), self.registry.clone(), self.gen_angle);
             let shared = self.shared.clone();
             gen_pool.spawn(move || {
@@ -1300,6 +1317,20 @@ impl Worker {
         let t3 = std::time::Instant::now();
         let ga = self.gen_angle;
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+        // What is taken in was cut for where the camera was when the batch
+        // was sent off, and the camera has travelled since - by the time
+        // the planner next walks, a pass or two's worth: two metres at
+        // 65 m/s, seventeen at 140. A block whose threshold lies inside
+        // that stretch is never seen to cross it: the walk only looks at
+        // what the camera's last step can have changed, and this block was
+        // not there, or not like this, when the step was taken. It stayed
+        // as coarse as it arrived until some other threshold swept over
+        // it, a hundred metres out, at three pixels to the cell. So every
+        // region taken in that has a threshold within the distance
+        // travelled is handed to the planner to look at again, as far
+        // back as that.
+        let thresholds = lod_thresholds(ga, self.hysteresis);
+        let built_for = self.flying_cam;
         let mut writes = Vec::new();
         let shared = self.shared.clone();
         let mut results = results.into_iter().peekable();
@@ -1339,6 +1370,31 @@ impl Worker {
                 }
                 self.merge_up(&mut nodes, t.key, &mut writes);
                 let tree = &self.trees[t.key.tree as usize];
+                {
+                    let (now, then) = (tree.anchor(cam), tree.anchor(built_for));
+                    let travelled = (0..3).map(|a| (now[a] - then[a]).powi(2)).sum::<f64>().sqrt();
+                    if travelled > 0.0 {
+                        let size = t.key.size as f64;
+                        let near = aabb_dist(&now, t.key.origin, t.key.size);
+                        let far = near + size * 1.7321;
+                        if thresholds
+                            .iter()
+                            .any(|&(d, s)| s <= size && near - travelled <= d && d <= far + travelled)
+                        {
+                            // (its parent: the walk examines a node's
+                            // children, and the block itself is one)
+                            let ps = (t.key.size * 4).min(tree.size());
+                            self.recheck_moved.push((
+                                Key {
+                                    tree: t.key.tree,
+                                    origin: t.key.origin.map(|o| o.div_euclid(ps) * ps),
+                                    size: ps,
+                                },
+                                built_for,
+                            ));
+                        }
+                    }
+                }
                 // The new content was cut by the LOD rule, or where its
                 // levels ran out. Only in the second case can any of it
                 // want refining again (a camera that jumped is several
@@ -1455,6 +1511,7 @@ impl Worker {
             hyst: self.hysteresis,
             links: self.links.clone(),
             pending: &self.pending,
+            flying: &self.flying,
             pending_coarsen: &self.pending_coarsen,
             thresholds: lod_thresholds(self.gen_angle, self.hysteresis),
         };
@@ -1502,21 +1559,51 @@ impl Worker {
                 jobs.extend(frontier.into_iter().map(|(idx, o, sz)| (ti, idx, o, sz, anchor, delta)));
             }
         }
-        for key in std::mem::take(&mut self.recheck) {
-            let tree = &self.trees[key.tree as usize];
-            if let Some(path) = locate(&nodes, tree.root, tree.size(), key.origin, key.size) {
-                let idx = *path.last().unwrap();
-                if is_inner(&nodes[idx as usize]) {
-                    jobs.push((
-                        key.tree as usize,
-                        idx,
-                        key.origin,
-                        key.size,
-                        tree.anchor(cam),
-                        f64::INFINITY,
-                    ));
+        // Regions to look at again: the walk examines the children of a
+        // node, so a region that is one block (it came back uniform, or
+        // has been merged into one since) is looked at from the node
+        // above it. (Asked for by its own key alone, such a block was
+        // never looked at: a slab of lake that still wanted another
+        // level waited for the camera to stop.)
+        let trees = &self.trees;
+        let look = |mut key: Key, delta: f64, jobs: &mut Vec<(usize, u32, [i64; 3], i64, [f64; 3], f64)>| {
+            let tree = &trees[key.tree as usize];
+            for _ in 0..3 {
+                match locate(&nodes, tree.root, tree.size(), key.origin, key.size) {
+                    Some(path) if is_inner(&nodes[*path.last().unwrap() as usize]) => {
+                        jobs.push((
+                            key.tree as usize,
+                            *path.last().unwrap(),
+                            key.origin,
+                            key.size,
+                            tree.anchor(cam),
+                            delta,
+                        ));
+                        return;
+                    }
+                    _ if key.size < tree.size() => {
+                        let ps = (key.size * 4).min(tree.size());
+                        key = Key {
+                            tree: key.tree,
+                            origin: key.origin.map(|o| o.div_euclid(ps) * ps),
+                            size: ps,
+                        };
+                    }
+                    _ => return,
                 }
             }
+        };
+        for key in std::mem::take(&mut self.recheck) {
+            look(key, f64::INFINITY, &mut jobs);
+        }
+        let mut again = std::mem::take(&mut self.recheck_moved);
+        again.sort_unstable_by_key(|(k, _)| (k.tree, k.size, k.origin));
+        again.dedup_by_key(|(k, _)| *k);
+        for (key, built_for) in again {
+            let tree = &trees[key.tree as usize];
+            let (anchor, then) = (tree.anchor(cam), tree.anchor(built_for));
+            let travelled = (0..3).map(|a| (anchor[a] - then[a]).powi(2)).sum::<f64>().sqrt();
+            look(key, travelled + 1.0, &mut jobs);
         }
         let nodes_ref: &[GpuNode] = &nodes;
         let more: Vec<Vec<Task>> = pool.install(|| {
@@ -1805,7 +1892,7 @@ impl Worker {
                 continue;
             }
             // (what is being built is left until it has arrived)
-            if self.flying.contains(&t.key) {
+            if self.flying.contains_key(&t.key) {
                 left.push(t.key);
                 continue;
             }
@@ -1823,7 +1910,7 @@ impl Worker {
         coarsen.truncate(batch_size.saturating_sub(load).max(coarsen_share));
         let ok = check(&mut coarsen);
         for (t, ok) in coarsen.into_iter().zip(ok) {
-            if self.flying.contains(&t.key) {
+            if self.flying.contains_key(&t.key) {
                 continue;
             }
             self.pending_coarsen.remove(&t.key);
