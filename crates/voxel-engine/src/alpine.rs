@@ -43,9 +43,14 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::STONE, "stone", M::solid([0.220, 0.220, 0.230], 0.16, 0.20));
     r.set(mat::SNOW, "snow", M::solid([0.860, 0.890, 0.940], 0.03, 0.05));
     r.set(mat::SAND, "sand", M::solid([0.450, 0.400, 0.280], 0.12, 0.15));
-    // a mountain lake: clear to a few metres, then the green-blue of its
-    // own depth (what a metre takes from red, green and blue light)
-    r.set(mat::WATER, "water", M::clear([0.020, 0.090, 0.095], [0.42, 0.085, 0.060], 0.02));
+    // A mountain lake: clear to a few metres, then the green-blue of its
+    // own depth (what a metre takes from red, green and blue light). The
+    // light that enters it goes steeply down - a look across the lake is
+    // bent to forty degrees or more on the way in - so what is seen has
+    // come through little more water than lies above it, and a metre has
+    // to colour it as much as the long skimming paths of an unbent ray
+    // once did.
+    r.set(mat::WATER, "water", M::clear([0.026, 0.117, 0.124], [1.05, 0.21, 0.15], 0.02));
     r.set(mat::ROCK, "rock", M::solid([0.265, 0.250, 0.235], 0.22, 0.30));
     r.set(mat::MEADOW, "meadow", M::foliage([0.150, 0.200, 0.060], 0.28, 0.40));
     r.set(mat::SCREE, "scree", M::solid([0.330, 0.310, 0.290], 0.28, 0.25));

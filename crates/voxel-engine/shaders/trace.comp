@@ -114,6 +114,24 @@ void main() {
         // is under water): how much of it the ray has come through cannot
         // be known from the middle, so that walk starts at the eye.
         float from = hit.t <= tStart ? 0.0 : hit.t;
+        if (from > 0.0) {
+            // Going in, the ray bends towards the normal of the face it
+            // enters by: Snell's law, with the index the material's
+            // reflectance at normal incidence implies (water's 2% is
+            // 1.33). The rest of this pixel's way is along the bent ray,
+            // from an origin that puts the point of entry at the same
+            // distance - what is seen through the water lies where it
+            // would from above, shallower than it is. And a flat look no
+            // longer skims the water for tens of metres: bent, the ray
+            // goes down to the bed at forty degrees or steeper.
+            float sq = sqrt(clamp(materials[hit.matId].f0, 0.0, 0.5));
+            vec3 bent = refract(dir, hit.normal, (1.0 - sq) / (1.0 + sq));
+            if (dot(bent, bent) > 0.5) {
+                ro += (dir - bent) * hit.t;
+                roHit = ro;
+                dir = bent;
+            }
+        }
         hit = traceThrough(0u, pc.misc.y, ro, dir, lodK * CLEAR_LOD, from, min(tHand, tTop),
                            VOXEL_M, clearT, clearLen, clearMat, clearTop);
         iters += hit.iters;

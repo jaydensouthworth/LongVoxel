@@ -254,6 +254,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.color = metaColor(node.meta);
                 h.foliage = ((node.meta >> 24) & 1u) != 0u;
                 h.clear = (node.meta & META_CLEAR) != 0u;
+                if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
             } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
                 h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
@@ -267,6 +268,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.color = metaColor(cm);
                 h.foliage = ((cm >> 24) & 1u) != 0u;
                 h.clear = (cm & META_CLEAR) != 0u;
+                if (h.clear) h.matId = cm & 0xFFu;
                 h.normalIdx = childIdx;
             }
             return h;
