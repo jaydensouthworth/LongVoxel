@@ -80,7 +80,17 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
         // from - not, as a window would have it, in every direction at
         // once, which puts a costly halo around each silhouette as
         // soon as the camera moves.
-        if (pc.light.w > 0.5) {
+        // History can speak for this ray only if the ray's direction was on
+        // screen last frame (with room for the 3x3 around it). A ray that
+        // has just swung into view has none: reading the nearest edge
+        // pixel instead would start it wherever that pixel's surface is,
+        // which may well be beyond what this ray should hit - and a ray
+        // started beyond the terrain reports sky, which then becomes the
+        // history of everything that follows.
+        if (pc.light.w > 0.5 && rB <= 1.5) {
+            tStart = max(tStart, max(pc.tops.w - pc.tops.z, 0.0) - 2.5);
+        }
+        if (pc.light.w > 0.5 && rB > 1.5) {
             float travel = pc.tops.z;
             float clearance = max(pc.tops.w - travel, 0.0);
             ivec2 hi = ivec2(res) - 1;

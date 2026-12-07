@@ -116,17 +116,35 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
     float tp = imageLoad(tPrev, nearest).r;
     bool sameSurface = (tp > 1e29 && t > 1e29) || abs(tp - dist) < 0.06 * dist + 4.0;
+    float trust = 1.0;
     if (!sameSurface) {
-        // does what history shows there still cover this pixel? (sky has
-        // no parallax, so any far point along its direction will do)
+        // History shows another surface than the one assumed. Does it
+        // still cover this pixel? (sky has no parallax, so any far point
+        // along its direction will do)
+        vec3 pr = prevRay(vec2(nearest) + 0.5, res);
         vec2 back;
-        if (!toCur(prevRay(vec2(nearest) + 0.5, res) * min(tp, 4e8) - dv, res, back)
-            || length(back - pixCenter) > 1.0) return NONE;
+        if (!toCur(pr * min(tp, 4e8) - dv, res, back) || length(back - pixCenter) > 1.0) {
+            return NONE;
+        }
+        // ... and has it stayed put against the assumed one? With the
+        // camera at rest or only turning, the two surfaces of a silhouette
+        // pixel keep their places and its history is what anti-aliases
+        // the edge. Once the camera travels they slide apart, and history
+        // of the one that is leaving is a ghost in the making: trusted
+        // less the further it has slid this frame, not at all past a
+        // quarter of a pixel.
+        vec2 backT;
+        if (toCur(pr * min(dist, 4e8) - dv, res, backT)) {
+            float slid = length(back - backT) * 4.0;
+            if (slid > 1.0) return NONE;
+            trust = (1.0 - slid) * (1.0 - slid);
+        }
     }
     // history that lands on a pixel centre is that pixel, not a blend of
     // four that happens to weigh one of them 0.999
     if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
-        return imageLoad(colorPrev, nearest);
+        vec4 hc = imageLoad(colorPrev, nearest);
+        return vec4(hc.rgb, hc.a * trust);
     }
     // Catmull-Rom over the 4x4 history pixels around the point. History is
     // resampled again every frame the camera moves; bilinear, applied that
@@ -156,7 +174,7 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
         }
     }
     float n = imageLoad(colorPrev, nearest).a;
-    return vec4(clamp(sum, lo, top), n);
+    return vec4(clamp(sum, lo, top), n * trust);
 }
 
 void main() {
@@ -231,10 +249,11 @@ void main() {
         float t4 = imageLoad(tOut, d4).r;
         float tNear4 = min(min(t1, t2), min(t3, t4));
         float tFar4 = max(max(t1, t2), max(t3, t4));
-        tEst = tNear4;
+        float tFirst = tNear4;
+        tEst = tFirst;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
-            h = fetchHistory(dir, tNear4, pixCenter, res, motion);
+            h = fetchHistory(dir, tFirst, pixCenter, res, motion);
             if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
                 h = fetchHistory(dir, tFar4, pixCenter, res, motion);
                 if (h.a >= 0.0) tEst = tFar4;

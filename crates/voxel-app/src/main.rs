@@ -238,6 +238,16 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
         "forward" => cam.pos += b.z_axis * step,
         "rise" => cam.pos += Vec3::Y * step,
         "pan" => cam.yaw += 0.3f32.to_radians() * frame as f32,
+        // a whip of the mouse: `speed` degrees a frame
+        "turn" => cam.yaw += speed.to_radians() * frame as f32,
+        // looking around while climbing: a swing of the view with the
+        // camera rising `speed` m/s (parallax against a ridge line)
+        "sweep" => {
+            let f = frame as f32;
+            cam.yaw += 0.6 * (f * 0.05).sin();
+            cam.pitch += 0.12 * (f * 0.037).sin();
+            cam.pos += Vec3::Y * step + b.x_axis * step * 0.5;
+        }
         "fly" => {
             // forward flight with a slow turn and a gentle weave
             let f = frame as f32;
@@ -246,7 +256,7 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
             cam.pos += b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
                 + Vec3::Y * (f * 0.02).sin() * 0.8;
         }
-        other => panic!("unknown path {other} (strafe|forward|rise|pan|fly)[:speed]"),
+        other => panic!("unknown path {other} (strafe|forward|rise|pan|turn|sweep|fly)[:speed]"),
     }
     cam
 }
@@ -710,7 +720,13 @@ fn main() -> Result<()> {
         clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
     };
     log::info!(
-        "camera at {pos:?}, world {world_m:.0} m, clearance {:.2} m",
+        "camera at {:.3},{:.3},{:.3} (world built around {:.0},{:.0},{:.0}), world {world_m:.0} m, clearance {:.2} m",
+        cam.pos.x,
+        cam.pos.y,
+        cam.pos.z,
+        pos.x,
+        pos.y,
+        pos.z,
         setup_for(cam, &streamer).clearance_vox * VOXEL_SIZE_M
     );
     // one frame: tell the streamer where we are, apply what it has, render
