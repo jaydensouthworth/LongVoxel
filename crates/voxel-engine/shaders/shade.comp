@@ -234,19 +234,23 @@ const uint LC_NONE = 0xFFFFFFFFu;
 
 void main() {
     uvec2 pix;
+    ivec2 gAt; // where the trace pass left this ray's G-buffer entry
     if (pp.list != 0u) {
-        uint e = rays[pp.rayBase + gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
-                      + gl_LocalInvocationIndex].pix;
+        uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+            + gl_LocalInvocationIndex;
+        uint e = rays[pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) return;
         pix = uvec2(e & 0xFFFu, e >> 16);
+        gAt = gbufHole(i);
     } else {
         pix = tracedPixel(gl_GlobalInvocationID.xy);
+        gAt = ivec2(gl_GlobalInvocationID.xy);
     }
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x >= res.x || pix.y >= res.y) return;
     ivec2 ip = ivec2(pix);
 
-    uvec4 g = imageLoad(gbuf, ip);
+    uvec4 g = imageLoad(gbuf, gAt);
     uint kind = g.r >> 30;
     vec3 dir = pixelRay(pix);
     vec3 a = vec3(float(g.r & 1023u), float((g.r >> 10) & 1023u),

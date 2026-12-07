@@ -91,6 +91,30 @@ uvec2 tracedPixel(uvec2 gid) {
     return gid;
 }
 
+// The G-buffer holds an entry for every ray of a frame and is read only by
+// that frame's shading, so the entries are kept together and not at their
+// pixels - where three texels in four would lie idle and every write land
+// in a cache line of its own (a tenth of a millisecond of the trace pass,
+// twice that on a frame of sky). The pattern's rays go by their cell of
+// the traced grid; rays traced out of turn (the holes: none when every
+// pixel is traced) in the part of the image the grid leaves free - to its
+// right in a checkerboard, below it otherwise.
+ivec2 gbufCell(uvec2 pix) {
+    int mode = traceMode();
+    if (mode == 1) return ivec2(pix.x >> 1, pix.y);
+    if (mode == 2) return ivec2(pix >> 1);
+    if (mode == 3) return ivec2(pix.x >> 2, pix.y >> 1);
+    return ivec2(pix);
+}
+ivec2 gbufHole(uint i) {
+    ivec2 res = ivec2(pc.params.zw);
+    if (traceMode() == 1) {
+        int w = res.x / 2;
+        return ivec2((res.x + 1) / 2 + int(i) % w, int(i) / w);
+    }
+    return ivec2(int(i) % res.x, (res.y + 1) / 2 + int(i) / res.x);
+}
+
 // What a pixel's shaded colour carries in alpha when it was traced this
 // frame (by the pattern or out of turn, as a hole).
 // (A whole number; a pixel is never left more than eight frames, so
