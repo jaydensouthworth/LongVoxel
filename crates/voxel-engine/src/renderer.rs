@@ -907,11 +907,24 @@ impl TraceRenderer {
                         1,
                     );
                 };
-                for level in 1..=PYR_LEVELS {
-                    run(if level == 1 { 0 } else { 1 }, level);
+                // level 4 (16 px blocks) straight from the depth image, a
+                // work group to a block; the levels above from it; then
+                // each of them dilated. Nothing reads the levels below.
+                let pc = [3i32, 4];
+                d.cmd_push_constants(
+                    cb,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&pc),
+                );
+                d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(16), 1);
+                compute_to_compute();
+                for level in 5..=PYR_LEVELS {
+                    run(1, level);
                     compute_to_compute();
                 }
-                for level in 1..=PYR_LEVELS {
+                for level in 4..=PYR_LEVELS {
                     run(2, level);
                 }
                 compute_to_compute();

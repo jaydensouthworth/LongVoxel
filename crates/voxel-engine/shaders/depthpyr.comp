@@ -1,8 +1,12 @@
 #version 460
 // Builds the min-depth pyramid of last frame's sticky near depth (see
 // depthpyr.glsl and the history notes in resolve.comp).
-// mode 0: raw level 1 from the depth image; mode 1: raw level N from raw
-// level N-1; mode 2: dilated level N from raw level N.
+// mode 3: raw level 4 straight from the depth image (a work group to a
+// block: 64 invocations, four pixels each); mode 1: raw level N from raw
+// level N-1; mode 2: dilated level N from raw level N. (mode 0: raw
+// level 1 from the depth image - no longer run. Nothing reads a level
+// below 4, raw or dilated, and built one from the next with each dilated
+// in turn they were three quarters of this pass's reads.)
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -18,7 +22,30 @@ layout(push_constant) uniform PassParams {
     int level;
 } pp;
 
+shared float part[64];
+
 void main() {
+    if (pp.mode == 3) {
+        ivec2 res = ivec2(pc.params.zw);
+        ivec2 block = ivec2(gl_WorkGroupID.xy);
+        float m = 1e30;
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                ivec2 q = block * 16 + ivec2(gl_LocalInvocationID.xy) * 2 + ivec2(dx, dy);
+                if (q.x < res.x && q.y < res.y) m = min(m, nearDepth(imageLoad(tNearPrev, q).r));
+            }
+        }
+        part[gl_LocalInvocationIndex] = m;
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            for (int i = 1; i < 64; i++) m = min(m, part[i]);
+            ivec2 size = pyrSize(4);
+            if (block.x < size.x && block.y < size.y) {
+                pyr[pyrOffset(4, false) + block.y * size.x + block.x] = m;
+            }
+        }
+        return;
+    }
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = pyrSize(pp.level);
     if (gid.x >= size.x || gid.y >= size.y) return;
