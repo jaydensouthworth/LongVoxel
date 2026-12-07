@@ -20,3 +20,8 @@ window; check that no other instance of the viewer holds the GPU first.
   screen: the view a fast flight ends on, with the tree frozen as the
   streamer left it, against the same view once it has caught up. Prints
   the speed actually flown (the path advances per frame).
+- `long_flight.sh <label>` - the tree after 1700 m of streaming against the
+  tree streamed in at one jump to the same place: the frame's cost at rest
+  should be the same (it was 3.43 ms against 2.23 before nodes were placed
+  near their parents). Also reports refinements turned away for want of
+  room, which should be none. Takes three minutes.

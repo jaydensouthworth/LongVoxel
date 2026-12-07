@@ -923,6 +923,19 @@ fn main() -> Result<()> {
             for _ in 0..240 {
                 frame(&mut renderer, camera)?;
             }
+            if std::env::var_os("LV_REST_COST").is_some() {
+                // diagnostic: what a frame costs at rest in the tree as
+                // streaming has left it (tools/measure/long_flight.sh)
+                let mut ts = Vec::new();
+                for _ in 0..300 {
+                    ts.push(frame(&mut renderer, camera)?);
+                }
+                let m = steady(&ts);
+                log::info!(
+                    "at rest where the path ended: {:.2} ms (schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2})",
+                    m.total(), m.schedule, m.trace, m.light, m.shade, m.resolve
+                );
+            }
             log::info!(
                 "LOD settled after {} more frames ({:.2} s)",
                 extra,

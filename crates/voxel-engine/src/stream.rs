@@ -237,6 +237,334 @@ impl Alloc {
     }
 }
 
+/// A set of page numbers that can say which of its members is nearest a
+/// given page: a bit a page, and a bit for each word of those that has
+/// any.
+#[derive(Clone, Default)]
+struct PageSet {
+    bits: Vec<u64>,
+    words: Vec<u64>,
+}
+
+impl PageSet {
+    fn new(pages: usize) -> Self {
+        let n = pages.div_ceil(64);
+        Self { bits: vec![0; n], words: vec![0; n.div_ceil(64)] }
+    }
+
+    fn insert(&mut self, i: u32) {
+        let w = i as usize / 64;
+        self.bits[w] |= 1u64 << (i % 64);
+        self.words[w / 64] |= 1u64 << (w % 64);
+    }
+
+    fn remove(&mut self, i: u32) {
+        let w = i as usize / 64;
+        self.bits[w] &= !(1u64 << (i % 64));
+        if self.bits[w] == 0 {
+            self.words[w / 64] &= !(1u64 << (w % 64));
+        }
+    }
+
+    /// The first member at or after bit `from` of level `level`.
+    fn up(level: &[u64], from: usize) -> Option<usize> {
+        let mut w = from / 64;
+        let mut word = *level.get(w)? & (u64::MAX << (from % 64));
+        loop {
+            if word != 0 {
+                return Some(w * 64 + word.trailing_zeros() as usize);
+            }
+            w += 1;
+            word = *level.get(w)?;
+        }
+    }
+
+    /// The last member before bit `before` of level `level`.
+    fn down(level: &[u64], before: usize) -> Option<usize> {
+        if before == 0 {
+            return None;
+        }
+        let last = before - 1;
+        let mut w = last / 64;
+        let mut word = level[w.min(level.len() - 1)];
+        if w >= level.len() {
+            w = level.len() - 1;
+        } else {
+            word &= u64::MAX >> (63 - last % 64);
+        }
+        loop {
+            if word != 0 {
+                return Some(w * 64 + 63 - word.leading_zeros() as usize);
+            }
+            if w == 0 {
+                return None;
+            }
+            w -= 1;
+            word = level[w];
+        }
+    }
+
+    /// The member nearest page `p`.
+    fn nearest(&self, p: u32) -> Option<u32> {
+        let p = p as usize;
+        let w = p / 64;
+        // in p's own word, else in the nearest word that has any
+        let up = match Self::up(&self.bits[w..=w], p % 64) {
+            Some(b) => Some(w * 64 + b),
+            None => Self::up(&self.words, w + 1)
+                .map(|x| x * 64 + self.bits[x].trailing_zeros() as usize),
+        };
+        let down = match Self::down(&self.bits[w..=w], p % 64) {
+            Some(b) => Some(w * 64 + b),
+            None => Self::down(&self.words, w)
+                .map(|x| x * 64 + 63 - self.bits[x].leading_zeros() as usize),
+        };
+        match (up, down) {
+            (Some(u), Some(d)) => Some(if u - p <= p - d { u } else { d } as u32),
+            (u, d) => u.or(d).map(|x| x as u32),
+        }
+    }
+}
+
+/// Space for the tree's nodes, in blocks of 1..=64: a bitmap, in pages.
+///
+/// A block is put as near its `hint` as there is room - the address of
+/// the node it will hang from. Rays walk parent to child and neighbour to
+/// neighbour, and what that costs them is how far apart in memory those
+/// are. Lists of freed blocks by size, the last freed taken first (as
+/// `Alloc` does, and as the nodes were kept at first), scatter every
+/// refinement over the whole buffer: after a flight of 1700 m the same
+/// view from the same place took 2.59 ms to trace where a tree laid out
+/// afresh takes 1.50.
+///
+/// Here what is freed is free for any size again and joins what is free
+/// beside it, so that where detail has been given up there is room for
+/// the detail that comes next, all of it together. (Keeping freed blocks
+/// by size and page instead, and taking the nearest of the size wanted,
+/// spreads a parent's children over as many pages as they have sizes:
+/// 1.91 ms. Preferring unused room to those holes: 1.54 ms, and out of
+/// room within the flight, 380,000 refinements turned away.)
+struct NodeAlloc {
+    /// One bit a unit, set when in use.
+    bits: Vec<u64>,
+    /// For each page, the longest run of free units in it.
+    run: Vec<u16>,
+    /// The pages whose longest run is 2^k units or more but under
+    /// 2^(k+1), for k = 0..=6 (the last: 64 or more, room for anything).
+    by_run: [PageSet; 7],
+    /// log2 of a page's units.
+    shift: u32,
+    /// The end of the highest block ever given out.
+    top: u32,
+}
+
+impl NodeAlloc {
+    fn new(used: u32, cap: u32, shift: u32) -> Self {
+        let pages = (cap as usize + (1usize << shift) - 1) >> shift;
+        let mut a = Self {
+            bits: vec![0u64; (pages << shift) / 64],
+            run: vec![0; pages],
+            by_run: std::array::from_fn(|_| PageSet::new(pages)),
+            shift,
+            top: used,
+        };
+        // what the tree was built with, and what lies beyond the buffer
+        a.set(0, used as usize, true);
+        a.set(cap as usize, (pages << shift) - cap as usize, true);
+        for page in 0..pages {
+            a.rescan(page);
+        }
+        a
+    }
+
+    fn set(&mut self, from: usize, n: usize, used: bool) {
+        let (mut i, end) = (from, from + n);
+        while i < end {
+            let (w, b) = (i / 64, i % 64);
+            let len = (64 - b).min(end - i);
+            let mask = if len == 64 { u64::MAX } else { ((1u64 << len) - 1) << b };
+            if used {
+                self.bits[w] |= mask;
+            } else {
+                self.bits[w] &= !mask;
+            }
+            i += len;
+        }
+    }
+
+    fn class(run: u16) -> Option<usize> {
+        (run > 0).then(|| (15 - run.leading_zeros() as usize).min(6))
+    }
+
+    /// The shortest run of at least `n` free units in `page` (where it
+    /// starts and how long it is; n = 0: none is looked for), and the
+    /// two longest free runs in the page.
+    fn scan(&self, page: usize, n: usize) -> (Option<(usize, usize)>, usize, usize) {
+        let words = 1usize << (self.shift - 6);
+        let base = page * words;
+        let (mut found, mut run) = (None::<(usize, usize)>, 0usize);
+        let (mut longest, mut second) = (0usize, 0usize);
+        // a run has ended at `end` (exclusive, in units from the buffer's start)
+        let mut ended = |run: usize, end: usize, found: &mut Option<(usize, usize)>| {
+            if n > 0 && run >= n && found.is_none_or(|(_, len)| run < len) {
+                *found = Some((end - run, run));
+            }
+            if run > longest {
+                second = longest;
+                longest = run;
+            } else if run > second {
+                second = run;
+            }
+        };
+        for w in 0..words {
+            let mut free = !self.bits[base + w];
+            if free == u64::MAX {
+                run += 64;
+            } else {
+                let mut at = 0usize;
+                while at < 64 {
+                    if free & 1 == 1 {
+                        let len = (free.trailing_ones() as usize).min(64 - at);
+                        run += len;
+                        at += len;
+                        free = if len == 64 { 0 } else { free >> len };
+                    } else {
+                        ended(run, base * 64 + w * 64 + at, &mut found);
+                        run = 0;
+                        let len = (free.trailing_zeros() as usize).min(64 - at);
+                        at += len;
+                        free = if len == 64 { 0 } else { free >> len };
+                    }
+                }
+            }
+        }
+        ended(run, (base + words) * 64, &mut found);
+        (found, longest, second)
+    }
+
+    /// Free units directly before unit `at`, as far as its page's start.
+    fn free_before(&self, at: usize) -> usize {
+        let start = (at >> self.shift) << self.shift;
+        let (mut i, mut n) = (at, 0);
+        while i > start {
+            let (w, b) = ((i - 1) / 64, (i - 1) % 64);
+            // (unit i - 1 at the top bit)
+            let run = ((!self.bits[w] << (63 - b)).leading_ones() as usize).min(b + 1);
+            n += run;
+            i -= run;
+            if run < b + 1 {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Free units from unit `at` on, as far as `end`.
+    fn free_from(&self, at: usize, end: usize) -> usize {
+        let (mut i, mut n) = (at, 0);
+        while i < end {
+            let b = i % 64;
+            let run = ((!self.bits[i / 64] >> b).trailing_ones() as usize).min(64 - b);
+            n += run;
+            i += run;
+            if run < 64 - b {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Bring a page's record up to date with its bits.
+    fn rescan(&mut self, page: usize) {
+        let run = self.scan(page, 0).1;
+        self.note(page, run);
+    }
+
+    /// Record that the longest free run of `page` is `run`.
+    fn note(&mut self, page: usize, run: usize) {
+        let run = run.min(u16::MAX as usize) as u16;
+        let (was, is) = (Self::class(self.run[page]), Self::class(run));
+        if was != is {
+            if let Some(c) = was {
+                self.by_run[c].remove(page as u32);
+            }
+            if let Some(c) = is {
+                self.by_run[c].insert(page as u32);
+            }
+        }
+        self.run[page] = run;
+    }
+
+    fn take(&mut self, page: usize, n: usize) -> Option<u32> {
+        if (self.run[page] as usize) < n {
+            return None;
+        }
+        let (found, longest, second) = self.scan(page, n);
+        let (at, len) = found?;
+        self.set(at, n, true);
+        // (what is left of the page's runs: the one taken from is shorter)
+        self.note(page, if len == longest { second.max(len - n) } else { longest });
+        self.top = self.top.max((at + n) as u32);
+        Some(at as u32)
+    }
+
+    fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
+        debug_assert!((1..=64).contains(&n));
+        let last = self.run.len() - 1;
+        let p = ((hint >> self.shift) as usize).min(last);
+        for page in [p, p.saturating_sub(1), (p + 1).min(last)] {
+            if let Some(at) = self.take(page, n) {
+                return Some(at);
+            }
+        }
+        // else the nearest page with room: of the classes whose pages are
+        // sure to hold n units, or of the one below them, if its run does
+        let sure = ((usize::BITS - (n - 1).leading_zeros()) as usize).min(6); // ceil(log2 n)
+        let mut best: Option<usize> = None;
+        let mut nearer = |page: usize| {
+            if best.is_none_or(|b| page.abs_diff(p) < b.abs_diff(p)) {
+                best = Some(page);
+            }
+        };
+        for set in &self.by_run[sure..] {
+            if let Some(page) = set.nearest(p as u32) {
+                nearer(page as usize);
+            }
+        }
+        let below = if (1usize << sure) > n { sure - 1 } else { sure };
+        if let Some(page) = self.by_run[below].nearest(p as u32) {
+            if self.run[page as usize] as usize >= n {
+                nearer(page as usize);
+            }
+        }
+        if best.is_none() {
+            // (nothing a class vouches for: any page that will do)
+            best = self.run.iter().position(|&r| r as usize >= n);
+        }
+        self.take(best?, n)
+    }
+
+    fn free(&mut self, off: u32, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.set(off as usize, n, false);
+        let (mut at, end) = (off as usize, off as usize + n);
+        while at < end {
+            // (a block of the tree as it was built may lie across pages)
+            let page = at >> self.shift;
+            let page_end = (page + 1) << self.shift;
+            let stop = end.min(page_end);
+            // what was freed joins what is free on either side of it
+            let joined = self.free_before(at) + (stop - at) + self.free_from(stop, page_end);
+            if joined > self.run[page] as usize {
+                self.note(page, joined);
+            }
+            at = stop;
+        }
+    }
+}
+
 /// The camera's velocity, as the worker is to use it.
 #[derive(Default)]
 struct Motion {
@@ -454,7 +782,8 @@ impl Streamer {
             links,
             shared: shared.clone(),
             normals,
-            node_alloc: Alloc::new(used, init.node_cap),
+            // (pages of 4096 nodes: 64 kB)
+            node_alloc: NodeAlloc::new(used, init.node_cap, 12),
             mat_alloc: Alloc::new(init.mats_used, init.mat_cap),
             trees: Arc::new(init.trees),
             registry: Arc::new(init.registry),
@@ -1017,7 +1346,7 @@ impl PlanCtx<'_> {
 struct Worker {
     shared: Arc<Shared>,
     normals: Vec<u16>,
-    node_alloc: Alloc,
+    node_alloc: NodeAlloc,
     mat_alloc: Alloc,
     trees: Arc<Vec<TreeDesc>>,
     registry: Arc<MaterialRegistry>,
@@ -2024,7 +2353,7 @@ impl Worker {
             }
             BNode::Inner { mask, children, avg, class, .. } => {
                 let n = children.len();
-                let Some(base) = self.node_alloc.alloc(n) else {
+                let Some(base) = self.node_alloc.alloc(n, idx) else {
                     return false;
                 };
                 taken_nodes.push((base, n));
@@ -2164,7 +2493,7 @@ impl Worker {
             let pmask = mask_of(&p);
             let count = pmask.count_ones() as usize;
             let rank = (pmask & ((1u64 << bit) - 1)).count_ones() as usize;
-            let Some(nb) = self.node_alloc.alloc(count + 1) else {
+            let Some(nb) = self.node_alloc.alloc(count + 1, p.base) else {
                 self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
                 return false;
             };
@@ -2277,7 +2606,7 @@ impl Worker {
                         m &= m - 1;
                     }
                     let bit = m.trailing_zeros();
-                    let Some(nb) = self.node_alloc.alloc(count - 1) else {
+                    let Some(nb) = self.node_alloc.alloc(count - 1, p.base) else {
                         self.shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
                         return false;
                     };
