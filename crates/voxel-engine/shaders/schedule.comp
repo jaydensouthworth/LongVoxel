@@ -16,6 +16,13 @@
 // neighbours, and buys nothing at all: sorted or in the order rays
 // happened to arrive, the pass takes the same time.
 
+//
+// (This pass costs 0.10-0.15 ms, and the list it writes is 15 MB out and
+// in again. Having each ray of the trace pass work out its own start
+// instead gives the same image and saves nothing: the search along the
+// epipolar line costs there what the whole of this pass does, 2.72 ms a
+// frame against 2.73.)
+
 #extension GL_GOOGLE_include_directive : enable
 
 layout(local_size_x = 32, local_size_y = 32) in;
