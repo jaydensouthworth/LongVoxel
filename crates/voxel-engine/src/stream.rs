@@ -98,6 +98,10 @@ struct Packer {
     blob: Vec<u8>,
     /// per target: destination offset -> (length, offset in blob)
     spans: [std::collections::BTreeMap<u64, (u32, u32)>; 3],
+    /// Material writes, which are most of them, never overlap in part:
+    /// each is one leaf's whole allocation, and an address is only ever
+    /// reused for the same size. A hash of their starts is all they need.
+    mats: HashMap<u64, (u32, u32)>,
     done: Vec<Packet>,
 }
 
@@ -111,6 +115,28 @@ impl Packer {
         let (lo, n) = (w.offset, w.data.len() as u64);
         if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() {
             self.close();
+        }
+        if t == 1 {
+            match self.mats.get(&lo) {
+                Some(&(len, src)) if len as u64 == n => {
+                    let at = src as usize;
+                    self.blob[at..at + w.data.len()].copy_from_slice(&w.data);
+                }
+                Some(_) => {
+                    // same start, another size: cannot happen with exact-size
+                    // reuse, but a new packet is always right
+                    self.close();
+                    let src = self.blob.len() as u32;
+                    self.blob.extend_from_slice(&w.data);
+                    self.mats.insert(lo, (n as u32, src));
+                }
+                None => {
+                    let src = self.blob.len() as u32;
+                    self.blob.extend_from_slice(&w.data);
+                    self.mats.insert(lo, (n as u32, src));
+                }
+            }
+            return;
         }
         // an earlier region that covers the start of this one?
         if let Some((&d, &(len, src))) = self.spans[t].range(..=lo).next_back() {
@@ -143,6 +169,7 @@ impl Packer {
 
     fn close(&mut self) {
         if self.blob.is_empty() {
+            self.mats.clear();
             return;
         }
         let mut p = Packet {
@@ -155,6 +182,7 @@ impl Packer {
                 .map(|(d, (len, src))| (src, d, len))
                 .collect();
         }
+        p.regions[1].extend(self.mats.drain().map(|(d, (len, src))| (src, d, len)));
         self.done.push(p);
     }
 }
@@ -239,6 +267,9 @@ struct Task {
     prio: f32,
     /// Levels to build below the node (refine).
     levels: u32,
+    /// Refine: the cell size (tree units) the block is known at - with
+    /// the block's distance, how wrong it is now.
+    cell: f32,
 }
 
 /// Counters the application can show.
@@ -264,11 +295,14 @@ pub struct StreamStats {
     pub select_us: AtomicU64,
     pub gen_us: AtomicU64,
     pub apply_us: AtomicU64,
+    pub pack_us: AtomicU64,
 }
 
 struct Shared {
     nodes: RwLock<Vec<GpuNode>>,
     camera: Mutex<Option<[f64; 3]>>,
+    /// Unit view direction, if the application gives one.
+    view: Mutex<Option<[f64; 3]>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
@@ -318,6 +352,7 @@ impl Streamer {
         let shared = Arc::new(Shared {
             nodes: RwLock::new(nodes),
             camera: Mutex::new(None),
+            view: Mutex::new(None),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
@@ -366,6 +401,14 @@ impl Streamer {
             *cam = Some(pos_m);
             self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Tell the streamer which way the camera looks (a unit vector).
+    /// Everything around the camera is kept at pixel detail either way;
+    /// when there is more to do than can be done at once, what is in view
+    /// goes first.
+    pub fn set_view(&self, forward: [f64; 3]) {
+        *self.shared.view.lock().unwrap() = Some(forward);
     }
 
     /// Take queued GPU updates, oldest first, up to about `max_bytes`
@@ -551,6 +594,121 @@ fn trace_key() -> Option<Key> {
     })
 }
 
+/// What the planner's walk needs to know, apart from the tree: shareable
+/// between threads.
+#[derive(Clone)]
+struct PlanCtx {
+    ga: f64,
+    hyst: f64,
+    links: std::ops::Range<u32>,
+}
+
+/// Subtrees this size (tree units) or smaller are walked by one thread
+/// each.
+const PLAN_FRONTIER: i64 = 4096;
+
+impl PlanCtx {
+    /// Examine the children of interior node `idx`. `delta` is how far the
+    /// anchor moved since this subtree was last consistent: a subtree with
+    /// no LOD boundary within `delta` of it cannot have changed and is
+    /// skipped whole.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &self,
+        nodes: &[GpuNode],
+        tree: usize,
+        idx: u32,
+        origin: [i64; 3],
+        size: i64,
+        anchor: &[f64; 3],
+        delta: f64,
+        out: &mut Vec<Task>,
+        frontier: &mut Option<&mut Vec<(u32, [i64; 3], i64)>>,
+    ) {
+        let n = &nodes[idx as usize];
+        let cell = size / 4;
+        let mask = mask_of(n);
+        let mut rank = 0u32;
+        let ga = self.ga;
+        for bit in 0..64i64 {
+            let co = [
+                origin[0] + (bit & 3) * cell,
+                origin[1] + ((bit >> 2) & 3) * cell,
+                origin[2] + ((bit >> 4) & 3) * cell,
+            ];
+            if mask & (1u64 << bit) == 0 {
+                // Empty stays empty. A block that refining removed (a
+                // conservative coarse cell with nothing in it, the buried
+                // part of the thicker coarse shell) is not brought back
+                // when the camera retreats: what is empty at a finer
+                // resolution has every neighbouring surface above it, so it
+                // is never an exposed face at a coarser one.
+                continue;
+            }
+            let cidx = n.base + rank;
+            rank += 1;
+            let c = &nodes[cidx as usize];
+            if is_link(c, &self.links) {
+                continue; // a prefab block: complete at every distance
+            }
+            let d = aabb_dist(anchor, co, cell);
+            let key = Key {
+                tree: tree as u8,
+                origin: co,
+                size: cell,
+            };
+            if is_inner(c) {
+                let ccell = (cell / 4) as f64;
+                if ccell < d * ga * self.hyst {
+                    out.push(Task {
+                        key,
+                        kind: Kind::Coarsen,
+                        prio: 0.0,
+                        levels: 0,
+                        cell: 0.0,
+                    });
+                } else if delta.is_infinite() || {
+                    // sampling cells in this subtree are powers of four up
+                    // to cell/4; one of them must have a boundary - between
+                    // "refine" at s/ga and "coarsen" at s/(ga*hyst) - within
+                    // delta of the subtree's distance range
+                    let lo = ((d - delta).max(0.0) * ga * self.hyst).max(1.0);
+                    let hi = (d + cell as f64 * 1.7321 + delta) * ga;
+                    let s = 4f64.powi((lo.ln() / 4f64.ln()).ceil() as i32);
+                    s <= hi && s <= ccell
+                } {
+                    match frontier {
+                        // small enough to hand to another thread whole
+                        Some(f) if cell <= PLAN_FRONTIER => f.push((cidx, co, cell)),
+                        _ => self.visit(nodes, tree, cidx, co, cell, anchor, delta, out, frontier),
+                    }
+                }
+            } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hyst {
+                out.push(Task {
+                    key,
+                    kind: Kind::Coarsen,
+                    prio: 0.0,
+                    levels: 0,
+                    cell: 0.0,
+                });
+            } else if let Some(sc) = sampled_cell(c, cell) {
+                if sc as f64 >= d * ga {
+                    // rebuild down to one level finer than it is known at
+                    let have = (sc.trailing_zeros() / 2) as i64;
+                    let node_lvl = (cell.trailing_zeros() / 2) as i64;
+                    out.push(Task {
+                        key,
+                        kind: Kind::Refine,
+                        prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
+                        levels: (node_lvl - have).clamp(1, 2) as u32,
+                        cell: sc as f32,
+                    });
+                }
+            }
+        }
+    }
+}
+
 struct Worker {
     shared: Arc<Shared>,
     normals: Vec<u16>,
@@ -604,28 +762,10 @@ impl Worker {
                 continue;
             }
             let t0 = std::time::Instant::now();
-            self.plan(cam);
+            self.plan(cam, &pool);
             let t1 = std::time::Instant::now();
             let batch = self.select(cam);
             let t2 = std::time::Instant::now();
-            {
-                // what is left waiting after this batch was taken
-                let worst = self
-                    .pending
-                    .values()
-                    .filter(|t| t.kind == Kind::Refine)
-                    .map(|t| t.prio)
-                    .fold(1.0f32, f32::max);
-                let worst = batch
-                    .iter()
-                    .filter(|t| t.kind == Kind::Refine)
-                    .map(|t| t.prio)
-                    .fold(worst, f32::max);
-                self.shared
-                    .stats
-                    .worst_px_milli
-                    .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
-            }
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
             self.shared.stats.select_us.fetch_add(us(t1, t2), Ordering::Relaxed);
@@ -757,6 +897,7 @@ impl Worker {
                                 kind: Kind::Probe,
                                 prio: t.prio,
                                 levels: t.levels.saturating_add(extra),
+                                cell: 0.0,
                             });
                         }
                     }
@@ -784,6 +925,7 @@ impl Worker {
                             kind: Kind::Probe,
                             prio: f32::MAX,
                             levels: u32::MAX,
+                            cell: 0.0,
                         },
                     );
                 }
@@ -794,6 +936,7 @@ impl Worker {
                 .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
             // pack this pass's writes for the render thread, here, where
             // the time is free
+            let t4 = std::time::Instant::now();
             let mut packer = Packer::default();
             for w in &writes {
                 packer.push(w);
@@ -802,6 +945,10 @@ impl Worker {
             let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
             self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.shared.queue.lock().unwrap().extend(packer.done);
+            self.shared
+                .stats
+                .pack_us
+                .fetch_add(us(t4, std::time::Instant::now()), Ordering::Relaxed);
             self.shared
                 .stats
                 .nodes_top
@@ -815,10 +962,22 @@ impl Worker {
     }
 
     /// Find blocks whose LOD decision changed since the last plan.
-    fn plan(&mut self, cam: [f64; 3]) {
+    fn plan(&mut self, cam: [f64; 3], pool: &rayon::ThreadPool) {
+        use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
+        let ctx = PlanCtx {
+            ga: self.gen_angle,
+            hyst: self.hysteresis,
+            links: self.links.clone(),
+        };
+        // The top of each tree is walked here; subtrees below the frontier
+        // size are collected and walked on the generation threads, which
+        // have nothing else to do while this runs. (Planning was most of
+        // the streamer's time in flight: a walk of everything near any
+        // LOD boundary, every pass, on one thread.)
         let mut found = Vec::new();
+        let mut jobs: Vec<(usize, u32, [i64; 3], i64, [f64; 3], f64)> = Vec::new();
         for (ti, tree) in self.trees.iter().enumerate() {
             let anchor = tree.anchor(cam);
             let prev = tree.anchor(self.last_cam);
@@ -827,7 +986,19 @@ impl Worker {
                 .sum::<f64>()
                 .sqrt();
             if delta > 0.0 {
-                self.visit(&nodes, ti, tree.root, [0; 3], tree.size(), &anchor, delta, &mut found);
+                let mut frontier = Vec::new();
+                ctx.visit(
+                    &nodes,
+                    ti,
+                    tree.root,
+                    [0; 3],
+                    tree.size(),
+                    &anchor,
+                    delta,
+                    &mut found,
+                    &mut Some(&mut frontier),
+                );
+                jobs.extend(frontier.into_iter().map(|(idx, o, sz)| (ti, idx, o, sz, anchor, delta)));
             }
         }
         for key in std::mem::take(&mut self.recheck) {
@@ -835,22 +1006,29 @@ impl Worker {
             if let Some(path) = locate(&nodes, tree.root, tree.size(), key.origin, key.size) {
                 let idx = *path.last().unwrap();
                 if is_inner(&nodes[idx as usize]) {
-                    let anchor = tree.anchor(cam);
-                    self.visit(
-                        &nodes,
+                    jobs.push((
                         key.tree as usize,
                         idx,
                         key.origin,
                         key.size,
-                        &anchor,
+                        tree.anchor(cam),
                         f64::INFINITY,
-                        &mut found,
-                    );
+                    ));
                 }
             }
         }
+        let nodes_ref: &[GpuNode] = &nodes;
+        let more: Vec<Vec<Task>> = pool.install(|| {
+            jobs.par_iter()
+                .map(|&(ti, idx, o, sz, anchor, delta)| {
+                    let mut out = Vec::new();
+                    ctx.visit(nodes_ref, ti, idx, o, sz, &anchor, delta, &mut out, &mut None);
+                    out
+                })
+                .collect()
+        });
         drop(nodes);
-        for t in found {
+        for t in found.into_iter().chain(more.into_iter().flatten()) {
             if t.kind == Kind::Coarsen {
                 self.pending.remove(&t.key);
                 self.pending_coarsen.insert(t.key, t);
@@ -860,98 +1038,6 @@ impl Worker {
             }
         }
         self.last_cam = cam;
-    }
-
-    /// Examine the children of interior node `idx`. `delta` is how far the
-    /// anchor moved since this subtree was last consistent: a subtree with
-    /// no LOD boundary within `delta` of it cannot have changed and is
-    /// skipped whole.
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        &self,
-        nodes: &[GpuNode],
-        tree: usize,
-        idx: u32,
-        origin: [i64; 3],
-        size: i64,
-        anchor: &[f64; 3],
-        delta: f64,
-        out: &mut Vec<Task>,
-    ) {
-        let n = &nodes[idx as usize];
-        let cell = size / 4;
-        let mask = mask_of(n);
-        let mut rank = 0u32;
-        let ga = self.gen_angle;
-        for bit in 0..64i64 {
-            let co = [
-                origin[0] + (bit & 3) * cell,
-                origin[1] + ((bit >> 2) & 3) * cell,
-                origin[2] + ((bit >> 4) & 3) * cell,
-            ];
-            if mask & (1u64 << bit) == 0 {
-                // Empty stays empty. A block that refining removed (a
-                // conservative coarse cell with nothing in it, the buried
-                // part of the thicker coarse shell) is not brought back
-                // when the camera retreats: what is empty at a finer
-                // resolution has every neighbouring surface above it, so it
-                // is never an exposed face at a coarser one.
-                continue;
-            }
-            let cidx = n.base + rank;
-            rank += 1;
-            let c = &nodes[cidx as usize];
-            if is_link(c, &self.links) {
-                continue; // a prefab block: complete at every distance
-            }
-            let d = aabb_dist(anchor, co, cell);
-            let key = Key {
-                tree: tree as u8,
-                origin: co,
-                size: cell,
-            };
-            if is_inner(c) {
-                let ccell = (cell / 4) as f64;
-                if ccell < d * ga * self.hysteresis {
-                    out.push(Task {
-                        key,
-                        kind: Kind::Coarsen,
-                        prio: 0.0,
-                        levels: 0,
-                    });
-                } else if delta.is_infinite() || {
-                    // sampling cells in this subtree are powers of four up
-                    // to cell/4; one of them must have a boundary - between
-                    // "refine" at s/ga and "coarsen" at s/(ga*hyst) - within
-                    // delta of the subtree's distance range
-                    let lo = ((d - delta).max(0.0) * ga * self.hysteresis).max(1.0);
-                    let hi = (d + cell as f64 * 1.7321 + delta) * ga;
-                    let s = 4f64.powi((lo.ln() / 4f64.ln()).ceil() as i32);
-                    s <= hi && s <= ccell
-                } {
-                    self.visit(nodes, tree, cidx, co, cell, anchor, delta, out);
-                }
-            } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hysteresis {
-                out.push(Task {
-                    key,
-                    kind: Kind::Coarsen,
-                    prio: 0.0,
-                    levels: 0,
-                });
-            } else if let Some(sc) = sampled_cell(c, cell) {
-                if sc as f64 >= d * ga {
-                    // rebuild down to one level finer than it is known at
-                    let have = (sc.trailing_zeros() / 2) as i64;
-                    let node_lvl = (cell.trailing_zeros() / 2) as i64;
-                    out.push(Task {
-                        key,
-                        kind: Kind::Refine,
-                        prio: (sc as f64 / (d * ga).max(1e-9)) as f32,
-                        levels: (node_lvl - have).clamp(1, 2) as u32,
-                    });
-                }
-            }
-        }
     }
 
     /// Take the most urgent batch, checking each candidate against the
@@ -1005,7 +1091,53 @@ impl Worker {
         // tree the order within a batch matters less than getting through.
         let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
             .clamp(BATCH, BATCH * 5);
-        let mut refine: Vec<Task> = self.pending.values().copied().collect();
+        // Everything waiting to be refined, with its priority as it is
+        // *now*: how many pixels its cells span from where the camera is,
+        // less if it is out of view. What the camera has left behind and
+        // no longer needs refining is dropped (it is found again if the
+        // camera comes back).
+        let anchors: Vec<[f64; 3]> = trees.iter().map(|t| t.anchor(cam)).collect();
+        let view = *shared.view.lock().unwrap();
+        let mut refine: Vec<Task> = Vec::with_capacity(self.pending.len());
+        let mut stale: Vec<Key> = Vec::new();
+        let mut worst = 1.0f32;
+        for t in self.pending.values() {
+            let mut t = *t;
+            if t.kind == Kind::Refine && t.cell > 0.0 {
+                let tree = &trees[t.key.tree as usize];
+                let a = &anchors[t.key.tree as usize];
+                let d = aabb_dist(a, t.key.origin, t.key.size);
+                let px = t.cell as f64 / (d * ga).max(1e-9);
+                if px < 0.98 {
+                    stale.push(t.key);
+                    continue;
+                }
+                // in view: within a generous cone of the view direction,
+                // or close enough that a turn of the head would show it
+                let half = t.key.size as f64 * 0.5;
+                let v = [0, 1, 2].map(|i| t.key.origin[i] as f64 + half - a[i]);
+                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let seen = match view {
+                    Some(f) => {
+                        len < 40.0 * tree.units_per_m
+                            || (v[0] * f[0] + v[1] * f[1] + v[2] * f[2]) > 0.45 * len
+                    }
+                    None => true,
+                };
+                if seen {
+                    worst = worst.max(px as f32);
+                }
+                t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
+            }
+            refine.push(t);
+        }
+        for k in stale {
+            self.pending.remove(&k);
+        }
+        shared
+            .stats
+            .worst_px_milli
+            .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
         // any will do: coarsening has no order
         let coarsen: Vec<Task> = self
             .pending_coarsen

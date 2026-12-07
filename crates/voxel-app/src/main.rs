@@ -733,6 +733,7 @@ fn main() -> Result<()> {
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         if streaming {
             streamer.set_camera(vec_f64(camera.pos));
+            streamer.set_view(vec_f64(camera.basis().z_axis));
         }
         let writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
         renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))
@@ -875,16 +876,47 @@ fn main() -> Result<()> {
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
             s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve
         );
+        if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
+            // diagnostic: per-frame pass times, one line a frame
+            let text: String = times
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                        t.schedule, t.trace, t.light, t.shade, t.resolve, t.total()
+                    )
+                })
+                .collect();
+            let _ = std::fs::write(path, text);
+        }
+        if times.len() >= 200 {
+            // the slowest 1% of frames, pass by pass
+            let tail = &times[times.len() / 4..];
+            let mut order: Vec<usize> = (0..tail.len()).collect();
+            order.sort_by(|&a, &b| tail[b].total().partial_cmp(&tail[a].total()).unwrap());
+            let worst = &order[..(order.len() / 100).max(1)];
+            let m = |f: fn(&PassTimes) -> f64| worst.iter().map(|&i| f(&tail[i])).sum::<f64>() / worst.len() as f64;
+            log::info!(
+                "slowest 1% of frames: total {:.2} ms (pyramid {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2})",
+                m(|t| t.total()), m(|t| t.pyramid), m(|t| t.schedule), m(|t| t.trace), m(|t| t.light), m(|t| t.shade), m(|t| t.resolve)
+            );
+        }
         {
             use std::sync::atomic::Ordering::Relaxed;
             let st = streamer.stats();
             if st.refined.load(Relaxed) + st.coarsened.load(Relaxed) > 0 {
                 log::info!(
-                    "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space",
+                    "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space | streamer time: plan {:.2} select {:.2} generate {:.2} apply {:.2} pack {:.2} s over {} passes",
                     st.refined.load(Relaxed),
                     st.coarsened.load(Relaxed),
                     st.pending.load(Relaxed),
-                    st.out_of_space.load(Relaxed)
+                    st.out_of_space.load(Relaxed),
+                    st.plan_us.load(Relaxed) as f32 * 1e-6,
+                    st.select_us.load(Relaxed) as f32 * 1e-6,
+                    st.gen_us.load(Relaxed) as f32 * 1e-6,
+                    st.apply_us.load(Relaxed) as f32 * 1e-6,
+                    st.pack_us.load(Relaxed) as f32 * 1e-6,
+                    st.passes.load(Relaxed),
                 );
             }
         }

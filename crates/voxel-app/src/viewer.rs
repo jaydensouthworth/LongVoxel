@@ -376,6 +376,8 @@ impl App {
         if self.cfg.streaming {
             let p = self.cam.pos;
             streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
+            let f = self.cam.basis().z_axis;
+            streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
         }
         let stream_writes = streamer.drain(UPLOAD_SEGMENT as usize / 2);
         let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
