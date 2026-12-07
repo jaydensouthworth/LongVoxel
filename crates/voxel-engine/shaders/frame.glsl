@@ -150,11 +150,17 @@ vec3 unpackNormal(uint p) {
 // Age counts the rays that went through the pixel since and did not reach
 // that depth: frames in which nothing looked do not count against it.
 const uint NEAR_AGE_MASK = 63u;
-// Misses a held depth survives: two full jitter cycles. (At rest the ray
-// that found it comes round again within one; in motion a thin thing is
-// hit only now and then, and what is held costs nothing but an earlier
-// start for the rays near it.)
-const uint NEAR_HOLD = 16u;
+// Misses a held depth survives. At rest: two full jitter cycles - the
+// ray that found it comes round again within one, and until then every
+// other ray of the pixel must still start in front of it. In motion a
+// held depth is only a caution (a thin thing is hit now and then, and
+// should not be forgotten between hits), and every one of them makes the
+// rays around it start early: a few misses are enough.
+const uint NEAR_HOLD_REST = 16u;
+const uint NEAR_HOLD_MOVING = 6u;
+#define NEAR_HOLD (pc.light2.y > 0.5 ? NEAR_HOLD_REST : NEAR_HOLD_MOVING)
+// The age of what is not held at all (a guess, or nothing).
+const uint NEAR_EXPIRED = NEAR_AGE_MASK;
 
 float nearDepth(float stored) {
     return uintBitsToFloat(floatBitsToUint(stored) & ~NEAR_AGE_MASK);

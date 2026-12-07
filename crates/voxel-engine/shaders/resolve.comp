@@ -296,7 +296,7 @@ void main() {
     // the pixel's own entry; otherwise the entries were carried to where
     // their content now is.
     float held = 1e30;
-    uint age = NEAR_HOLD;
+    uint age = NEAR_EXPIRED;
     if (haveHistory) {
         if (pc.light2.y > 0.5) {
             float stored = imageLoad(tNearPrev, ip).r;
@@ -327,7 +327,7 @@ void main() {
         keepAge = 0u;
     } else {
         keep = tEst; // nothing known: the neighbours' nearest, unconfirmed
-        keepAge = NEAR_HOLD;
+        keepAge = NEAR_EXPIRED;
     }
     imageStore(tNearOut, ip,
                vec4(uintBitsToFloat((floatBitsToUint(max(keep, 0.0)) & ~NEAR_AGE_MASK) | keepAge)));
