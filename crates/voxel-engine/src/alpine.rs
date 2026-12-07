@@ -134,6 +134,11 @@ struct Tree {
     trunk_r: f64,
     kind: u8,
     seed: u64,
+    /// Which model this tree is a placement of.
+    model: u32,
+    /// Voxel coordinates of the model's corner (multiples of an instance
+    /// block: a placed tree is the model, moved by whole blocks).
+    org: [i64; 3],
 }
 
 impl Tree {
@@ -148,7 +153,57 @@ impl Tree {
         trunk_r: 0.0,
         kind: 0,
         seed: 0,
+        model: 0,
+        org: [0; 3],
     };
+
+    /// Does the tree have anything in the cube `[o, o + size)^3` (voxels,
+    /// `size` a multiple of an instance block)? Exact at block resolution.
+    fn reaches(&self, o: [i64; 3], size: i64) -> bool {
+        let m = &tree_models()[self.model as usize];
+        let (mut lo, mut hi) = ([0i64; 3], [0i64; 3]);
+        for a in 0..3 {
+            lo[a] = ((o[a] - self.org[a]) >> 4).max(0);
+            hi[a] = ((o[a] + size - 1 - self.org[a]) >> 4).min(m.dims[a] as i64 - 1);
+            if lo[a] > hi[a] {
+                return false;
+            }
+        }
+        for bz in lo[2]..=hi[2] {
+            for by in lo[1]..=hi[1] {
+                for bx in lo[0]..=hi[0] {
+                    if m.block([bx, by, bz]).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The tree's material in the cell at voxel `o`, `cell_vox` (1, 4 or
+    /// 16) wide: a voxel of the model, or what the model holds anywhere in
+    /// a coarser cell.
+    #[inline]
+    fn cell(&self, o: [i64; 3], cell_vox: i64) -> Option<u8> {
+        let l = [o[0] - self.org[0], o[1] - self.org[1], o[2] - self.org[2]];
+        if l[0] < 0 || l[1] < 0 || l[2] < 0 {
+            return None;
+        }
+        let blk = tree_models()[self.model as usize].block([l[0] >> 4, l[1] >> 4, l[2] >> 4])?;
+        let (x, y, z) = ((l[0] & 15) as usize, (l[1] & 15) as usize, (l[2] & 15) as usize);
+        match cell_vox {
+            1 => {
+                let v = blk.vox[x + 16 * (y + 16 * z)];
+                (v != 0).then_some(v)
+            }
+            4 => {
+                let bit = (x >> 2) + 4 * (y >> 2) + 16 * (z >> 2);
+                (blk.mask25 >> bit & 1 == 1).then(|| blk.mat25[bit])
+            }
+            _ => Some(blk.mat1),
+        }
+    }
 
     /// Crown envelope radius at height `dy` above the base (dy >= crown_base).
     #[inline]
@@ -197,12 +252,231 @@ impl Tree {
     }
 }
 
+/// Trees are placed as prefabs in blocks of this many voxels (1 m).
+const INST_VOX: i64 = 16;
+/// Tree heights come in classes this far apart, from the smallest up.
+const H_CLASS_MIN: f64 = 2.5;
+const H_CLASS_STEP: f64 = 1.5;
+const H_CLASSES: usize = 15;
+/// Shapes per species and height class.
+const VARIANTS: usize = 4;
+
+/// One instance block of a tree model.
+struct ModelBlock {
+    /// Voxel materials, x + 16 * (y + 16 * z); 0 = empty.
+    vox: [u8; 4096],
+    /// 25 cm cells holding any voxel, and what they read as.
+    mask25: u64,
+    mat25: [u8; 64],
+    /// What the whole block reads as.
+    mat1: u8,
+}
+
+/// A tree, voxel for voxel: one of a fixed set of shapes (species x height
+/// class x variant) that every tree in the world is a placement of. The
+/// engine builds each once and links it wherever it stands, so a forest is
+/// neither generated nor stored per tree; this side keeps the voxels for
+/// the blocks that cannot be linked (a trunk in the ground, two crowns
+/// meeting) and for the coarse cells a distant tree is sampled as.
+pub struct TreeModel {
+    dims: [u32; 3],
+    blocks: Vec<Option<Box<ModelBlock>>>,
+    /// The tree in model coordinates (meters, base at y = 0).
+    tree: Tree,
+}
+
+impl TreeModel {
+    fn build(kind: u8, hidx: usize, var: usize) -> TreeModel {
+        let h = H_CLASS_MIN + H_CLASS_STEP * hidx as f64;
+        let j = (var as f64 + 0.5) / VARIANTS as f64;
+        let (crown_r, crown_base, tier_h) = crown_shape(kind, h, j);
+        let reach = (crown_r + 0.10) * 1.2 + 0.1;
+        let half = reach.ceil() as u32;
+        let dims = [2 * half, (h + 0.1).ceil() as u32, 2 * half];
+        let tree = Tree {
+            x: half as f64,
+            z: half as f64,
+            ground: 0.0,
+            h,
+            crown_r,
+            crown_base,
+            tier_h,
+            trunk_r: 0.07 + 0.0115 * h,
+            kind,
+            seed: hash2i(kind as i64 * 97 + hidx as i64, var as i64, 0x7EE0_5EED),
+            model: 0,
+            org: [0; 3],
+        };
+        let foliage = match kind {
+            LARCH_K => mat::LARCH,
+            AROLLA => mat::PINE,
+            _ => mat::LEAF,
+        };
+        let v = VOXEL_SIZE_M as f64;
+        let mut blocks = Vec::with_capacity((dims[0] * dims[1] * dims[2]) as usize);
+        for bz in 0..dims[2] {
+            for by in 0..dims[1] {
+                for bx in 0..dims[0] {
+                    let (x0, y0, z0) = (bx as f64, by as f64, bz as f64);
+                    if !tree.may_touch(x0, x0 + 1.0, y0, y0 + 1.0, z0, z0 + 1.0, v) {
+                        blocks.push(None);
+                        continue;
+                    }
+                    let mut b = Box::new(ModelBlock {
+                        vox: [0; 4096],
+                        mask25: 0,
+                        mat25: [0; 64],
+                        mat1: 0,
+                    });
+                    let mut leafy = [false; 64];
+                    let mut any_leaf = false;
+                    for z in 0..16usize {
+                        for y in 0..16usize {
+                            for x in 0..16usize {
+                                let m = tree_cell_mat(
+                                    &tree,
+                                    x0 + (x as f64 + 0.5) * v,
+                                    y0 + (y as f64 + 0.5) * v,
+                                    z0 + (z as f64 + 0.5) * v,
+                                    v,
+                                );
+                                if let Some(m) = m {
+                                    b.vox[x + 16 * (y + 16 * z)] = m;
+                                    let bit = (x >> 2) + 4 * (y >> 2) + 16 * (z >> 2);
+                                    b.mask25 |= 1u64 << bit;
+                                    if m != mat::BARK {
+                                        leafy[bit] = true;
+                                        any_leaf = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if b.mask25 == 0 {
+                        blocks.push(None);
+                        continue;
+                    }
+                    // coarse cells take the species' middle tone, so a far
+                    // tree averages to the colour of a near one
+                    for bit in 0..64 {
+                        if b.mask25 >> bit & 1 == 1 {
+                            b.mat25[bit] = if leafy[bit] { foliage } else { mat::BARK };
+                        }
+                    }
+                    b.mat1 = if any_leaf { foliage } else { mat::BARK };
+                    blocks.push(Some(b));
+                }
+            }
+        }
+        TreeModel { dims, blocks, tree }
+    }
+
+    #[inline]
+    fn block(&self, b: [i64; 3]) -> Option<&ModelBlock> {
+        let d = self.dims;
+        if b[0] < 0
+            || b[1] < 0
+            || b[2] < 0
+            || b[0] >= d[0] as i64
+            || b[1] >= d[1] as i64
+            || b[2] >= d[2] as i64
+        {
+            return None;
+        }
+        self.blocks[(b[0] + d[0] as i64 * (b[1] + d[1] as i64 * b[2])) as usize].as_deref()
+    }
+}
+
+impl crate::source::Prefab for TreeModel {
+    fn dims(&self) -> [u32; 3] {
+        self.dims
+    }
+
+    fn sample_block(
+        &self,
+        o: [i64; 3],
+        cell_vox: i64,
+        mats: &mut [u8; 64],
+        normal: &mut [f32; 3],
+    ) -> u64 {
+        debug_assert_eq!(cell_vox, 1);
+        let Some(blk) = self.block([o[0] >> 4, o[1] >> 4, o[2] >> 4]) else {
+            return 0;
+        };
+        let (x0, y0, z0) = ((o[0] & 15) as usize, (o[1] & 15) as usize, (o[2] & 15) as usize);
+        let mut mask = 0u64;
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let m = blk.vox[x0 + x + 16 * (y0 + y + 16 * (z0 + z))];
+                    if m != 0 {
+                        let bit = x + 4 * y + 16 * z;
+                        mask |= 1u64 << bit;
+                        mats[bit] = m;
+                    }
+                }
+            }
+        }
+        if mask != 0 {
+            *normal = crown_normal(&self.tree, (o[0] + 2) as f64 / 16.0, (o[2] + 2) as f64 / 16.0);
+        }
+        mask
+    }
+}
+
+/// Smooth shading normal for a block of crown: outward from the axis,
+/// tilted up.
+fn crown_normal(t: &Tree, x: f64, z: f64) -> [f32; 3] {
+    let (nx, ny, nz) = (x - t.x, 0.55 * t.crown_r, z - t.z);
+    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+    [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32]
+}
+
+/// Crown radius, height of the crown's base and branch tier pitch for a
+/// tree `h` tall; `j` in 0..1 varies where the crown starts.
+fn crown_shape(kind: u8, h: f64, j: f64) -> (f64, f64, f64) {
+    match kind {
+        LARCH_K => (0.75 + 0.088 * h, (0.24 + 0.12 * j) * h, 1.05 + 0.040 * h),
+        AROLLA => (0.95 + 0.118 * h, (0.20 + 0.10 * j) * h, 1.25 + 0.040 * h),
+        _ => (0.85 + 0.104 * h, (0.13 + 0.11 * j) * h, 0.90 + 0.036 * h),
+    }
+}
+
+fn model_index(kind: u8, hidx: usize, var: usize) -> usize {
+    (kind as usize * H_CLASSES + hidx) * VARIANTS + var
+}
+
+/// Every tree model, built on first use (in parallel; a few seconds).
+fn tree_models() -> &'static [std::sync::Arc<TreeModel>] {
+    static MODELS: std::sync::OnceLock<Vec<std::sync::Arc<TreeModel>>> = std::sync::OnceLock::new();
+    MODELS.get_or_init(|| {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let models: Vec<_> = (0..3 * H_CLASSES * VARIANTS)
+            .into_par_iter()
+            .map(|i| {
+                let (kind, rest) = (i / (H_CLASSES * VARIANTS), i % (H_CLASSES * VARIANTS));
+                std::sync::Arc::new(TreeModel::build(kind as u8, rest / VARIANTS, rest % VARIANTS))
+            })
+            .collect();
+        let blocks: usize = models.iter().map(|m| m.blocks.iter().flatten().count()).sum();
+        log::info!(
+            "{} tree models in {:.2}s: {} blocks, {:.0} MB of voxels",
+            models.len(),
+            t0.elapsed().as_secs_f32(),
+            blocks,
+            blocks as f64 * 4200.0 / 1e6
+        );
+        models
+    })
+}
+
 // Thread-local direct-mapped memo tables. The 64-tree build re-visits the
 // same columns at every y level and siblings share samples, with reuse
 // distances of a few thousand entries - a small overwrite-on-collision
 // table catches nearly all of it without hashing or allocation costs.
 const HCACHE_BITS: u32 = 17;
-const TCACHE_BITS: u32 = 13;
+const TCACHE_BITS: u32 = 15;
 
 #[derive(Clone, Copy)]
 struct HEntry {
@@ -313,6 +587,8 @@ const TILE_SHARD_CAP: usize = 480;
 
 struct HTile {
     h: Box<[f32]>,
+    /// Amplitude of the octaves too fine for this tile's spacing.
+    skipped: f64,
 }
 
 /// Shared store of height tiles. Columns are revisited by every block
@@ -320,8 +596,13 @@ struct HTile {
 /// tile is computed once.
 struct HeightLattice {
     id: u64,
-    shards: Vec<std::sync::Mutex<std::collections::HashMap<(i64, i64), std::sync::Arc<HTile>>>>,
+    shards: Vec<std::sync::Mutex<std::collections::HashMap<(u8, i64, i64), std::sync::Arc<HTile>>>>,
 }
+
+/// Lattices four times coarser each (1 m, 4 m, 16 m) hold the samples the
+/// next LOD levels take at their cell centres: the same sharing, without
+/// the interpolation. Coarser levels than these ask too rarely to matter.
+const LAT_LEVELS: u8 = 4;
 
 impl HeightLattice {
     fn new() -> Self {
@@ -333,10 +614,11 @@ impl HeightLattice {
     }
 }
 
-const LTILE_BITS: u32 = 7;
+const LTILE_BITS: u32 = 8;
 
 struct LEntry {
     id: u64,
+    lvl: u8,
     tx: i64,
     tz: i64,
     tile: Option<std::sync::Arc<HTile>>,
@@ -366,6 +648,12 @@ impl AlpineSource {
 
     /// Same terrain sampled on a coarser voxel lattice (far-field tree).
     pub fn with_voxel_size(seed: u64, voxel_m: f64) -> Self {
+        if voxel_m < 0.1 {
+            // Build the tree models now, on every core. Left to first use
+            // they are built from inside a generation task, with the rest
+            // of that thread pool parked behind the lock.
+            tree_models();
+        }
         Self {
             seed,
             voxel_m,
@@ -409,7 +697,7 @@ impl AlpineSource {
         let (tx, tz) = (i.div_euclid(TILE), j.div_euclid(TILE));
         let (lx, lz) = ((i - tx * TILE) as usize, (j - tz * TILE) as usize);
         let (a, b) = ((u - fu) as f32, (w - fw) as f32);
-        self.with_tile(tx, tz, |t| {
+        self.with_tile(0, tx, tz, |t, _| {
             // stored index 0 is lattice point -1 of the tile
             let row = |r: usize| -> f32 {
                 let o = (lz + r) * TILE_SPAN + lx;
@@ -427,69 +715,169 @@ impl AlpineSource {
         })
     }
 
-    /// Run `f` on the height tile (tx, tz), computing it if nobody has.
-    fn with_tile<R>(&self, tx: i64, tz: i64, f: impl FnOnce(&[f32]) -> R) -> R {
+    /// Run `f` on the height tile (tx, tz) of lattice level `lvl`,
+    /// computing it if nobody has. (`f` must not ask for another tile.)
+    fn with_tile<R>(&self, lvl: u8, tx: i64, tz: i64, f: impl FnOnce(&[f32], f64) -> R) -> R {
         let id = self.lattice.id;
-        let slot = (mix3(tx as u64, tz as u64, id) >> (64 - LTILE_BITS)) as usize;
-        // this thread's recent tiles: no lock, no reference counting
-        let local = LTILES.with(|c| {
-            let c = c.borrow();
-            match c.get(slot) {
-                Some(e) if e.id == id && e.tx == tx && e.tz == tz => e.tile.clone(),
-                _ => None,
-            }
-        });
-        let tile = match local {
-            Some(t) => t,
-            None => {
-                let shard = &self.lattice.shards[(mix3(tz as u64, tx as u64, 7) >> 58) as usize];
-                let found = shard.lock().unwrap().get(&(tx, tz)).cloned();
-                let t = match found {
-                    Some(t) => t,
-                    None => {
-                        // computed outside the lock; if two threads race,
-                        // both get the same numbers
-                        let t = std::sync::Arc::new(self.compute_tile(tx, tz));
-                        let mut m = shard.lock().unwrap();
-                        if m.len() >= TILE_SHARD_CAP {
-                            m.clear();
-                        }
-                        m.entry((tx, tz)).or_insert(t).clone()
-                    }
-                };
-                LTILES.with(|c| {
-                    let mut c = c.borrow_mut();
-                    if c.is_empty() {
-                        c.resize_with(1 << LTILE_BITS, || LEntry {
-                            id: 0,
-                            tx: 0,
-                            tz: 0,
-                            tile: None,
-                        });
-                    }
-                    c[slot] = LEntry {
-                        id,
-                        tx,
-                        tz,
-                        tile: Some(t.clone()),
-                    };
+        let slot =
+            (mix3(tx as u64, tz as u64, id ^ ((lvl as u64) << 56)) >> (64 - LTILE_BITS)) as usize;
+        LTILES.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                c.resize_with(1 << LTILE_BITS, || LEntry {
+                    id: 0,
+                    lvl: 0,
+                    tx: 0,
+                    tz: 0,
+                    tile: None,
                 });
-                t
             }
-        };
-        f(&tile.h)
+            // this thread's recent tiles: no lock, no reference counting
+            let e = &mut c[slot];
+            if !(e.id == id && e.lvl == lvl && e.tx == tx && e.tz == tz && e.tile.is_some()) {
+                *e = LEntry {
+                    id,
+                    lvl,
+                    tx,
+                    tz,
+                    tile: Some(self.shared_tile(lvl, tx, tz)),
+                };
+            }
+            let t = e.tile.as_ref().unwrap();
+            f(&t.h, t.skipped)
+        })
     }
 
-    fn compute_tile(&self, tx: i64, tz: i64) -> HTile {
-        let mut h = vec![0f32; TILE_SPAN * TILE_SPAN].into_boxed_slice();
-        for r in 0..TILE_SPAN {
-            let z = ((tz * TILE + r as i64 - 1) as f64 + 0.5) * LAT_M;
-            for c in 0..TILE_SPAN {
-                let x = ((tx * TILE + c as i64 - 1) as f64 + 0.5) * LAT_M;
-                h[r * TILE_SPAN + c] = self.height_uncached(x, z, LAT_M).0 as f32;
+    fn shared_tile(&self, lvl: u8, tx: i64, tz: i64) -> std::sync::Arc<HTile> {
+        let shard = &self.lattice.shards
+            [(mix3(tz as u64, tx as u64, 7 + lvl as u64) >> 58) as usize];
+        if let Some(t) = shard.lock().unwrap().get(&(lvl, tx, tz)) {
+            return t.clone();
+        }
+        // computed outside the lock; if two threads race, both get the
+        // same numbers
+        let t = std::sync::Arc::new(self.compute_tile(lvl, tx, tz));
+        let mut m = shard.lock().unwrap();
+        if m.len() >= TILE_SHARD_CAP {
+            m.clear();
+        }
+        m.entry((lvl, tx, tz)).or_insert(t).clone()
+    }
+
+    /// Lattice heights of level `lvl` at indices `[i0, i0 + n) x [j0, j0 +
+    /// n)` into `out` (row-major, n * n): one or a few tile visits for a
+    /// whole patch. Returns the level's skipped amplitude.
+    fn lattice_patch(&self, lvl: u8, i0: i64, j0: i64, n: usize, out: &mut [f32]) -> f64 {
+        let mut skipped = 0.0;
+        let mut j = j0;
+        while j < j0 + n as i64 {
+            let tz = j.div_euclid(TILE);
+            let rows = ((tz + 1) * TILE - j).min(j0 + n as i64 - j);
+            let mut i = i0;
+            while i < i0 + n as i64 {
+                let tx = i.div_euclid(TILE);
+                let cols = ((tx + 1) * TILE - i).min(i0 + n as i64 - i);
+                skipped = self.with_tile(lvl, tx, tz, |t, sk| {
+                    for r in 0..rows {
+                        // stored index 0 is lattice point -1 of the tile
+                        let src = ((j + r - tz * TILE + 1) * TILE_SPAN as i64 + (i - tx * TILE + 1))
+                            as usize;
+                        let dst = ((j + r - j0) * n as i64 + (i - i0)) as usize;
+                        out[dst..dst + cols as usize].copy_from_slice(&t[src..src + cols as usize]);
+                    }
+                    sk
+                });
+                i += cols;
+            }
+            j += rows;
+        }
+        skipped
+    }
+
+    /// Is this source on the grid the height lattice is built for (true
+    /// 6.25 cm voxels, no offset)? Then blocks line up with lattice cells
+    /// and whole patches can be read at once.
+    #[inline]
+    fn on_lattice(&self) -> bool {
+        self.voxel_m == VOXEL_SIZE_M as f64 && self.off_m == (0.0, 0.0)
+    }
+
+    /// The 16 column heights `sample_block` and `region_bounds` take for a
+    /// block at (ox, oz) with cells `cell_vox` wide. Returns the largest
+    /// skipped amplitude.
+    fn block_heights(&self, ox: i64, oz: i64, cell_vox: i64, h: &mut [f64; 16]) -> f64 {
+        let v = self.voxel_m;
+        if self.on_lattice() && cell_vox >= 4 && ox % cell_vox == 0 && oz % cell_vox == 0 {
+            let lvl = (cell_vox.trailing_zeros() / 2 - 1) as u8;
+            if lvl < LAT_LEVELS {
+                // cell centres are lattice points of this level
+                let mut p = [0f32; 16];
+                let skipped = self.lattice_patch(lvl, ox / cell_vox, oz / cell_vox, 4, &mut p);
+                for i in 0..16 {
+                    h[i] = p[i] as f64;
+                }
+                return skipped;
             }
         }
-        HTile { h }
+        if self.on_lattice() && cell_vox == 1 && ox & 3 == 0 && oz & 3 == 0 {
+            // voxel columns of one lattice cell: the same interpolation
+            // `height_fine` does, from one 5x5 patch
+            let (i0, j0) = ((ox >> 2) - 2, (oz >> 2) - 2);
+            let mut p = [0f32; 25];
+            self.lattice_patch(0, i0, j0, 5, &mut p);
+            for cz in 0..4 {
+                let w = (oz as f64 + cz as f64 + 0.5) * v / LAT_M - 0.5;
+                let fw = w.floor();
+                let (rj, b) = ((fw as i64 - j0) as usize, (w - fw) as f32);
+                for cx in 0..4 {
+                    let u = (ox as f64 + cx as f64 + 0.5) * v / LAT_M - 0.5;
+                    let fu = u.floor();
+                    let (ri, a) = ((fu as i64 - i0) as usize, (u - fu) as f32);
+                    let row = |r: usize| -> f32 {
+                        let o = (rj + r - 1) * 5 + ri - 1;
+                        if a == 0.0 {
+                            p[o + 1]
+                        } else {
+                            cubic(p[o], p[o + 1], p[o + 2], p[o + 3], a)
+                        }
+                    };
+                    h[cz * 4 + cx] = if b == 0.0 {
+                        row(1) as f64
+                    } else {
+                        cubic(row(0), row(1), row(2), row(3), b) as f64
+                    };
+                }
+            }
+            return 0.0;
+        }
+        let step = cell_vox as f64 * v;
+        let mut skipped: f64 = 0.0;
+        for cz in 0..4 {
+            for cx in 0..4 {
+                let x = (ox as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v + self.off_m.0;
+                let z = (oz as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v + self.off_m.1;
+                let (hh, sk) = self.height_m(x, z, step);
+                h[cz * 4 + cx] = hh;
+                skipped = skipped.max(sk);
+            }
+        }
+        skipped
+    }
+
+    fn compute_tile(&self, lvl: u8, tx: i64, tz: i64) -> HTile {
+        let step = LAT_M * 4f64.powi(lvl as i32);
+        let mut h = vec![0f32; TILE_SPAN * TILE_SPAN].into_boxed_slice();
+        let mut skipped = 0.0;
+        for r in 0..TILE_SPAN {
+            let z = ((tz * TILE + r as i64 - 1) as f64 + 0.5) * step;
+            for c in 0..TILE_SPAN {
+                let x = ((tx * TILE + c as i64 - 1) as f64 + 0.5) * step;
+                let (hh, sk) = self.height_uncached(x, z, step);
+                h[r * TILE_SPAN + c] = hh as f32;
+                skipped = sk;
+            }
+        }
+        HTile { h, skipped }
     }
 
     /// The terrain function itself at one point, octaves finer than
@@ -612,18 +1000,13 @@ impl AlpineSource {
         let cell_vox = size_vox / 4;
         let step = cell_vox as f64 * v;
         let mut hs = [0f64; 16];
-        let mut skipped: f64 = 0.0;
-        for cz in 0..4 {
-            for cx in 0..4 {
-                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v
-                    + self.off_m.0;
-                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v
-                    + self.off_m.1;
-                let (hh, sk) = self.height_m(x, z, step);
-                hs[cz * 4 + cx] = hh;
-                skipped = skipped.max(sk);
-            }
-        }
+        let skipped = self.block_heights(origin_vox[0], origin_vox[2], cell_vox, &mut hs);
+        Self::bounds_of(&hs, skipped + self.unresolved(step))
+    }
+
+    /// (min, max, steepest step) of 16 block samples, min and max widened
+    /// by half a cell of slope, `unseen` and a quarter meter.
+    fn bounds_of(hs: &[f64; 16], unseen: f64) -> (f64, f64, f64) {
         let (mut mn, mut mx, mut var) = (f64::MAX, f64::MIN, 0.0f64);
         for i in 0..16 {
             mn = mn.min(hs[i]);
@@ -637,7 +1020,7 @@ impl AlpineSource {
         }
         // half a cell from the outer samples to the region's edge, plus
         // everything this sampling step under-resolves
-        let m = 0.5 * var + skipped + self.unresolved(step) + 0.25;
+        let m = 0.5 * var + unseen + 0.25;
         (mn - m, mx + m, var)
     }
 
@@ -854,7 +1237,6 @@ impl AlpineSource {
         if ((hx - g4).abs() + (hz - g4).abs()) / 3.0 > 0.9 {
             return None;
         }
-        // root at the true (full-detail) surface so trunks meet the ground
         // (the terrain function itself, not the lattice surface: they
         // agree to a centimetre or two, and a tile per distant tree would
         // cost a thousand times the answer)
@@ -871,23 +1253,30 @@ impl AlpineSource {
         } else {
             SPRUCE
         };
-        let j = hashf(hsh.rotate_left(23));
-        let (crown_r, crown_base, tier_h) = match kind {
-            LARCH_K => (0.75 + 0.088 * h, (0.24 + 0.12 * j) * h, 1.05 + 0.040 * h),
-            AROLLA => (0.95 + 0.118 * h, (0.20 + 0.10 * j) * h, 1.25 + 0.040 * h),
-            _ => (0.85 + 0.104 * h, (0.13 + 0.11 * j) * h, 0.90 + 0.036 * h),
-        };
+        // the tree is a placement of the nearest model: its height class,
+        // one of a few shapes, moved by whole instance blocks. The trunk
+        // starts 0.4 - 1.4 m under the surface, so it always meets it.
+        let hidx = (((h - H_CLASS_MIN) / H_CLASS_STEP).round() as i64).clamp(0, H_CLASSES as i64 - 1)
+            as usize;
+        let var = (hsh.rotate_left(23) >> 40) as usize % VARIANTS;
+        let model = model_index(kind, hidx, var);
+        let m = &tree_models()[model];
+        let v = self.voxel_m;
+        let (ax, az) = (x.round(), z.round());
+        let base = (ground - 0.9).round();
+        let blocks_of = |meters: f64| (meters / (INST_VOX as f64 * v)).round() as i64;
+        let org = [
+            (blocks_of(ax - self.off_m.0) - m.dims[0] as i64 / 2) * INST_VOX,
+            blocks_of(base) * INST_VOX,
+            (blocks_of(az - self.off_m.1) - m.dims[2] as i64 / 2) * INST_VOX,
+        ];
         Some(Tree {
-            x,
-            z,
-            ground: ground - 0.4, // root slightly below surface
-            h,
-            crown_r,
-            crown_base,
-            tier_h,
-            trunk_r: 0.07 + 0.0115 * h,
-            kind,
-            seed: hsh,
+            x: ax,
+            z: az,
+            ground: base,
+            model: model as u32,
+            org,
+            ..m.tree
         })
     }
 
@@ -969,7 +1358,7 @@ impl VoxelSource for AlpineSource {
             let (x1, z1) = (x0 + size_m, z0 + size_m);
             let mut any = false;
             self.for_trees_near(x0, z0, x1, z1, |t| {
-                any |= t.may_touch(x0, x1, y0, y1, z0, z1, size_m / 4.0);
+                any = any || t.reaches(origin_vox, size_vox);
             });
             return if any {
                 RegionClass::Mixed
@@ -1003,18 +1392,7 @@ impl VoxelSource for AlpineSource {
 
         // column heights at the 16 xz cell centres
         let mut h = [0f64; 16];
-        let mut skipped: f64 = 0.0;
-        for cz in 0..4 {
-            for cx in 0..4 {
-                let x = (origin_vox[0] as f64 + (cx as f64 + 0.5) * cell_vox as f64) * v
-                    + self.off_m.0;
-                let z = (origin_vox[2] as f64 + (cz as f64 + 0.5) * cell_vox as f64) * v
-                    + self.off_m.1;
-                let (hh, sk) = self.height_m(x, z, cell_m);
-                h[cz * 4 + cx] = hh;
-                skipped = skipped.max(sk);
-            }
-        }
+        let skipped = self.block_heights(origin_vox[0], origin_vox[2], cell_vox, &mut h);
         // each column against its four neighbours; a neighbour outside the
         // block is extrapolated from the one opposite it
         let nb = |i: usize| -> [f64; 4] {
@@ -1111,9 +1489,7 @@ impl VoxelSource for AlpineSource {
         let mut n_trees = 0usize;
         if !far_forest && forest_alt && y_hi > floor_min && y_lo < top_max + TREE_H_MAX {
             self.for_trees_near(bx0, bz0, bx0 + span, bz0 + span, |t| {
-                if n_trees < 16
-                    && t.may_touch(bx0, bx0 + span, y_lo, y_hi, bz0, bz0 + span, cell_m)
-                {
+                if n_trees < 16 && t.reaches(origin_vox, 4 * cell_vox) {
                     trees[n_trees] = *t;
                     n_trees += 1;
                 }
@@ -1140,6 +1516,7 @@ impl VoxelSource for AlpineSource {
         }
 
         let block_snow = self.snow_line(bx0 + span * 0.5, bz0 + span * 0.5);
+        let mut block_density = f64::NAN;
         let mut mask = 0u64;
         let mut tree_cells = 0u32;
         let mut terrain_cells = 0u32;
@@ -1224,7 +1601,20 @@ impl VoxelSource for AlpineSource {
                         let mut m = self.material_for(hc, y_top.min(hc), slope, snow, shell);
                         if !far_forest && forestable && (m == mat::GRASS || m == mat::MEADOW) {
                             if density.is_nan() {
-                                density = self.forest_at(x, z, hc);
+                                // the stand varies over hundreds of
+                                // meters: one value serves a small block
+                                density = if span <= 4.0 {
+                                    if block_density.is_nan() {
+                                        block_density = self.forest_at(
+                                            bx0 + span * 0.5,
+                                            bz0 + span * 0.5,
+                                            h[5],
+                                        );
+                                    }
+                                    block_density
+                                } else {
+                                    self.forest_at(x, z, hc)
+                                };
                             }
                             // dithered edge: litter thins out into meadow
                             // instead of ending on a noise contour
@@ -1271,37 +1661,13 @@ impl VoxelSource for AlpineSource {
                             mat::GRASS
                         };
                     } else {
-                        let half = cell_m * 0.5;
+                        let o = [
+                            origin_vox[0] + cx as i64 * cell_vox,
+                            origin_vox[1] + cy as i64 * cell_vox,
+                            origin_vox[2] + cz as i64 * cell_vox,
+                        ];
                         for t in trees {
-                            let m = if exact {
-                                tree_cell_mat(t, x, y_mid, z, cell_m)
-                            } else if t.may_touch(
-                                x - half,
-                                x + half,
-                                y_bot,
-                                y_top,
-                                z - half,
-                                z + half,
-                                cell_m,
-                            ) {
-                                // the tree reaches into this cell: take the
-                                // centre's material, or the part of the
-                                // tree at this height if the centre misses
-                                Some(tree_cell_mat(t, x, y_mid, z, cell_m).unwrap_or(
-                                    if y_mid - t.ground < t.crown_base {
-                                        mat::BARK
-                                    } else {
-                                        match t.kind {
-                                            LARCH_K => mat::LARCH,
-                                            AROLLA => mat::PINE,
-                                            _ => mat::LEAF,
-                                        }
-                                    },
-                                ))
-                            } else {
-                                None
-                            };
-                            if let Some(m) = m {
+                            if let Some(m) = t.cell(o, cell_vox) {
                                 mask |= 1u64 << bit;
                                 tree_cells += 1;
                                 mats[bit] = m;
@@ -1318,14 +1684,157 @@ impl VoxelSource for AlpineSource {
             if let Some(t) = hit_tree {
                 let bx = (origin_vox[0] + 2 * cell_vox) as f64 * v + self.off_m.0;
                 let bz = (origin_vox[2] + 2 * cell_vox) as f64 * v + self.off_m.1;
-                let (mut nx, ny, mut nz) = (bx - t.x, 0.55 * t.crown_r, bz - t.z);
-                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                nx /= len;
-                nz /= len;
-                *normal = [nx as f32, (ny / len) as f32, nz as f32];
+                *normal = crown_normal(&t, bx, bz);
             }
         }
         mask
+    }
+
+    fn child_mask(&self, origin_vox: [i64; 3], size_vox: i64) -> u64 {
+        if !self.on_lattice() || origin_vox[0] & 15 != 0 || origin_vox[2] & 15 != 0 {
+            return u64::MAX;
+        }
+        let v = self.voxel_m;
+        let y0 = origin_vox[1] as f64 * v;
+        let (li, lj) = (origin_vox[0] >> 2, origin_vox[2] >> 2);
+        let mut mask = 0u64;
+        // trees standing in or over this block
+        let mut trees = [Tree::NONE; 24];
+        let mut n_trees = 0;
+        let span = size_vox as f64 * v;
+        let (x0, z0) = (origin_vox[0] as f64 * v, origin_vox[2] as f64 * v);
+        match size_vox {
+            // children are blocks of true voxels: one lattice point under
+            // each column of them
+            16 => {
+                let mut p = [0f32; 36];
+                self.lattice_patch(0, li - 1, lj - 1, 6, &mut p);
+                for cz in 0..4usize {
+                    for cx in 0..4usize {
+                        let at = |dx: usize, dz: usize| p[(cz + dz) * 6 + cx + dx] as f64;
+                        let (c, w, e, n, s2) = (at(1, 1), at(0, 1), at(2, 1), at(1, 0), at(1, 2));
+                        // the surface over this quarter-meter: the sample,
+                        // half a cell of slope, and what the spline can
+                        // add to that where the ground curves
+                        let stray = 0.25 * ((e - w).abs() + (s2 - n).abs())
+                            + 0.25 * ((e - 2.0 * c + w).abs() + (n - 2.0 * c + s2).abs())
+                            + 0.02;
+                        let (lo, hi) = (c - stray, c + stray);
+                        // sample_block keeps a voxel block between the
+                        // shell floor and the grass tips
+                        let floor = lo - (3.0 * v).max(hi - lo + v);
+                        for cy in 0..4usize {
+                            let (yl, yh) = (y0 + cy as f64 * 0.25, y0 + (cy as f64 + 1.0) * 0.25);
+                            if yl < hi + 0.25 && yh > floor {
+                                mask |= 1u64 << (cx + cy * 4 + cz * 16);
+                            }
+                        }
+                    }
+                }
+                self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
+                    let l = [0, 1, 2].map(|a| (origin_vox[a] - t.org[a]) >> 4);
+                    if let Some(b) = tree_models()[t.model as usize].block(l) {
+                        mask |= b.mask25;
+                    }
+                });
+                mask
+            }
+            // children are instance-sized blocks: exactly what `classify`
+            // would say of each, from one patch instead of 64 x 16 lookups
+            64 => {
+                let mut p = [0f32; 256];
+                self.lattice_patch(0, li, lj, 16, &mut p);
+                self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
+                    if n_trees < trees.len() && t.reaches(origin_vox, size_vox) {
+                        trees[n_trees] = *t;
+                        n_trees += 1;
+                    }
+                });
+                let full = n_trees == trees.len(); // too many to list: assume any
+                let unseen = self.unresolved(LAT_M);
+                for cz in 0..4usize {
+                    for cx in 0..4usize {
+                        let mut hs = [0f64; 16];
+                        for r in 0..4 {
+                            for q in 0..4 {
+                                hs[r * 4 + q] = p[(cz * 4 + r) * 16 + cx * 4 + q] as f64;
+                            }
+                        }
+                        let (mn, mx, var) = Self::bounds_of(&hs, unseen);
+                        for cy in 0..4usize {
+                            let bit = 1u64 << (cx + cy * 4 + cz * 16);
+                            let (yl, yh) = (y0 + cy as f64, y0 + cy as f64 + 1.0);
+                            if yl >= mx + 0.7 {
+                                // above the terrain: only a tree can be here
+                                if yl >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
+                                    continue;
+                                }
+                                let o = [
+                                    origin_vox[0] + cx as i64 * 16,
+                                    origin_vox[1] + cy as i64 * 16,
+                                    origin_vox[2] + cz as i64 * 16,
+                                ];
+                                if full || trees[..n_trees].iter().any(|t| t.reaches(o, 16)) {
+                                    mask |= bit;
+                                }
+                            } else if yh > mn - (SHELL_CELLS + 2.0) * 0.25 - 1.5 * var {
+                                mask |= bit;
+                            }
+                        }
+                    }
+                }
+                mask
+            }
+            _ => u64::MAX,
+        }
+    }
+
+    fn instance_block(&self) -> i64 {
+        if self.voxel_m < 0.1 {
+            INST_VOX
+        } else {
+            0 // the far field has no tree geometry
+        }
+    }
+
+    fn prefabs(&self) -> Vec<std::sync::Arc<dyn crate::source::Prefab>> {
+        if self.voxel_m >= 0.1 {
+            return Vec::new();
+        }
+        tree_models()
+            .iter()
+            .map(|m| m.clone() as std::sync::Arc<dyn crate::source::Prefab>)
+            .collect()
+    }
+
+    fn instance_at(&self, origin_vox: [i64; 3]) -> Option<crate::source::InstanceRef> {
+        // clear of the terrain and everything growing on it (the same test
+        // `classify` uses), and inside exactly one tree
+        let (mn, mx, _) = self.region_bounds(origin_vox, INST_VOX);
+        let v = self.voxel_m;
+        let y0 = origin_vox[1] as f64 * v;
+        if y0 < mx + 0.7 || mn >= FOREST_MAX_ALT_M {
+            return None;
+        }
+        let x0 = origin_vox[0] as f64 * v + self.off_m.0;
+        let z0 = origin_vox[2] as f64 * v + self.off_m.1;
+        let span = INST_VOX as f64 * v;
+        let mut found: Option<crate::source::InstanceRef> = None;
+        let mut count = 0;
+        self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
+            if t.reaches(origin_vox, INST_VOX) {
+                count += 1;
+                found = Some(crate::source::InstanceRef {
+                    prefab: t.model,
+                    block: [0, 1, 2].map(|a| ((origin_vox[a] - t.org[a]) >> 4) as u32),
+                });
+            }
+        });
+        if count == 1 {
+            found
+        } else {
+            None
+        }
     }
 }
 
@@ -1417,6 +1926,58 @@ fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64) -> Option<u8
 #[cfg(test)]
 mod lattice_tests {
     use super::*;
+
+    /// `child_mask` may only clear children that really are empty: every
+    /// cleared child is sampled the slow way and must come back with
+    /// nothing. Columns of blocks from under the ground to above the
+    /// treetops, in forest all over the world.
+    #[test]
+    fn child_mask_is_conservative() {
+        let src = AlpineSource::new(1);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut cleared, mut kept, mut kept_empty, mut spots) = (0u64, 0u64, 0u64, 0);
+        while spots < 300 {
+            let (x, z) = (4000.0 + rnd() * 56000.0, 4000.0 + rnd() * 56000.0);
+            let g = src.height_m(x, z, 1.0).0;
+            if src.forest_density(x, z, g) < 0.3 && spots % 3 != 0 {
+                continue; // mostly forest, some open ground
+            }
+            spots += 1;
+            for size in [16i64, 64] {
+                let ox = ((x * 16.0) as i64).div_euclid(size) * size;
+                let oz = ((z * 16.0) as i64).div_euclid(size) * size;
+                let y_lo = (((g - 3.0) * 16.0) as i64).div_euclid(size) * size;
+                let layers = if size == 16 { 30 } else { 8 };
+                for k in 0..layers {
+                    let o = [ox, y_lo + k * size, oz];
+                    let mask = src.child_mask(o, size);
+                    let cell = size / 4;
+                    for bit in 0..64i64 {
+                        let co = [o[0] + (bit & 3) * cell, o[1] + ((bit >> 2) & 3) * cell, o[2] + (bit >> 4) * cell];
+                        let empty = if cell == 4 {
+                            let (mut m, mut n) = ([0u8; 64], [0f32; 3]);
+                            src.sample_block(co, 1, &mut m, &mut n) == 0
+                        } else {
+                            src.instance_at(co).is_none() && src.classify(co, cell) == RegionClass::Empty
+                        };
+                        if mask >> bit & 1 == 0 {
+                            cleared += 1;
+                            assert!(empty, "child {co:?} of block {o:?} size {size} was cleared but holds content");
+                        } else {
+                            kept += 1;
+                            kept_empty += empty as u64;
+                        }
+                    }
+                }
+            }
+        }
+        println!("child_mask: {cleared} children cleared, {kept} kept of which {kept_empty} turned out empty");
+        assert!(cleared > kept, "the mask should clear most children");
+    }
 
     /// How far the lattice surface strays from the terrain function, and
     /// that it is exact at lattice points.

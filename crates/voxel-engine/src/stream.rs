@@ -27,8 +27,8 @@ use crate::material::MaterialRegistry;
 use crate::source::VoxelSource;
 use crate::world::{
     aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
-    oct_encode, sample_cut, subdivide, BNode, BuildParams, GpuNode, META_HOMOG, META_LEAF,
-    RES_EXACT,
+    oct_encode, sample_cut, subdivide, BNode, BuildParams, GpuNode, PrefabTable, META_HOMOG,
+    META_LEAF, RES_EXACT,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -54,6 +54,8 @@ pub struct TreeDesc {
     pub units_per_m: f64,
     /// Tree coordinates of the world origin.
     pub offset: [f64; 3],
+    /// Shared subtrees this tree links to (see `PrefabTable`).
+    pub prefabs: Option<Arc<PrefabTable>>,
 }
 
 impl TreeDesc {
@@ -167,6 +169,10 @@ pub struct StreamStats {
     pub mats_top: AtomicUsize,
     pub out_of_space: AtomicU64,
     pub passes: AtomicU64,
+    /// How far behind the tree is where it is worst: the largest sampled
+    /// cell among blocks still waiting to be refined, in pixels (x1000).
+    /// 1000 or less means every block is at or below a pixel.
+    pub worst_px_milli: AtomicU64,
     /// Time spent per stage, microseconds (planning, choosing a batch,
     /// generating content, patching the tree).
     pub plan_us: AtomicU64,
@@ -235,7 +241,13 @@ impl Streamer {
             stats: StreamStats::default(),
             near_root_size,
         });
+        let links = init
+            .trees
+            .iter()
+            .find_map(|t| t.prefabs.as_ref().map(|p| p.nodes.clone()))
+            .unwrap_or(0..0);
         let mut worker = Worker {
+            links,
             shared: shared.clone(),
             normals,
             node_alloc: Alloc::new(used, init.node_cap),
@@ -352,6 +364,11 @@ fn over_resolved(n: &GpuNode, size: i64) -> bool {
     }
 }
 
+/// Is this node a link to a shared prefab subtree?
+fn is_link(n: &GpuNode, links: &std::ops::Range<u32>) -> bool {
+    is_inner(n) && links.contains(&n.base)
+}
+
 /// Cell size (tree units) a cut block of `size` is known at, or None when
 /// it cannot be refined further.
 fn sampled_cell(n: &GpuNode, size: i64) -> Option<i64> {
@@ -401,6 +418,7 @@ fn locate(nodes: &[GpuNode], root: u32, root_size: i64, origin: [i64; 3], size: 
 /// its parent exists, otherwise a larger empty region that contains it.
 fn locate_slot(
     nodes: &[GpuNode],
+    links: &std::ops::Range<u32>,
     root: u32,
     root_size: i64,
     origin: [i64; 3],
@@ -412,8 +430,10 @@ fn locate_slot(
     let (mut idx, mut o, mut s) = (root, [0i64; 3], root_size);
     loop {
         let n = &nodes[idx as usize];
-        if !is_inner(n) {
-            return None; // inside a block: its own refinement covers this
+        if !is_inner(n) || is_link(n, links) {
+            // inside a block (its own refinement covers this) or inside a
+            // prefab (complete, and not ours to edit)
+            return None;
         }
         let cell = s / 4;
         let ci = [0, 1, 2].map(|a| (origin[a] - o[a]) / cell);
@@ -460,6 +480,10 @@ struct Worker {
     recheck: Vec<Key>,
     last_cam: [f64; 3],
     seen_out_of_space: u64,
+    /// Node indices of the shared prefab subtrees: an interior node whose
+    /// children lie in here is a link, and neither it nor anything below
+    /// it is ever refined, coarsened, edited or freed.
+    links: std::ops::Range<u32>,
     /// Slots left empty because the last thing known about them vanished
     /// (see `apply`): to be derived from the source again.
     rebuild: Vec<Key>,
@@ -494,6 +518,24 @@ impl Worker {
             let t1 = std::time::Instant::now();
             let batch = self.select(cam);
             let t2 = std::time::Instant::now();
+            {
+                // what is left waiting after this batch was taken
+                let worst = self
+                    .pending
+                    .values()
+                    .filter(|t| t.kind == Kind::Refine)
+                    .map(|t| t.prio)
+                    .fold(1.0f32, f32::max);
+                let worst = batch
+                    .iter()
+                    .filter(|t| t.kind == Kind::Refine)
+                    .map(|t| t.prio)
+                    .fold(worst, f32::max);
+                self.shared
+                    .stats
+                    .worst_px_milli
+                    .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
+            }
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
             self.shared.stats.select_us.fetch_add(us(t1, t2), Ordering::Relaxed);
@@ -520,6 +562,7 @@ impl Worker {
                                     depth: tree.depth,
                                     anchor_vox: tree.anchor(cam),
                                     gen_angle: ga,
+                                    prefabs: tree.prefabs.clone(),
                                 },
                                 reg,
                                 t.key.origin,
@@ -535,6 +578,7 @@ impl Worker {
                                     depth: tree.depth,
                                     anchor_vox: tree.anchor(cam),
                                     gen_angle: ga,
+                                    prefabs: tree.prefabs.clone(),
                                 },
                                 reg,
                                 t.key.origin,
@@ -574,6 +618,7 @@ impl Worker {
                         Some(BNode::Inner { .. }) => "inner",
                         Some(BNode::Leaf { .. }) => "leaf",
                         Some(BNode::Homog { .. }) => "homog",
+                        Some(BNode::Shared { .. }) => "prefab link",
                     };
                     let applied = self.apply(&mut nodes, &t, node, &mut writes);
                     if traced {
@@ -605,7 +650,7 @@ impl Worker {
                         o[f / 2] += if f % 2 == 0 { -t.key.size } else { t.key.size };
                         // the empty slot (possibly a larger one) on that side
                         if let Some((_, _, so, ss, false)) =
-                            locate_slot(&nodes, tree.root, tree.size(), o, t.key.size)
+                            locate_slot(&nodes, &self.links, tree.root, tree.size(), o, t.key.size)
                         {
                             // deep enough to reach the level just built
                             let extra = ((ss / t.key.size).trailing_zeros() / 2).min(2);
@@ -750,6 +795,9 @@ impl Worker {
             let cidx = n.base + rank;
             rank += 1;
             let c = &nodes[cidx as usize];
+            if is_link(c, &self.links) {
+                continue; // a prefab block: complete at every distance
+            }
             let d = aabb_dist(anchor, co, cell);
             let key = Key {
                 tree: tree as u8,
@@ -807,13 +855,14 @@ impl Worker {
         let nodes = shared.nodes.read().unwrap();
         let (ga, hyst) = (self.gen_angle, self.hysteresis);
         let trees = &self.trees;
+        let links = &self.links;
         // still wanted? refresh the priority while at it
         let valid = |t: &mut Task| -> bool {
             let tree = &trees[t.key.tree as usize];
             if t.kind == Kind::Probe {
                 // still exactly an empty slot
                 return matches!(
-                    locate_slot(&nodes, tree.root, tree.size(), t.key.origin, t.key.size),
+                    locate_slot(&nodes, links, tree.root, tree.size(), t.key.origin, t.key.size),
                     Some((_, _, so, ss, false)) if so == t.key.origin && ss == t.key.size
                 );
             }
@@ -845,28 +894,34 @@ impl Worker {
         let oos = self.shared.stats.out_of_space.load(Ordering::Relaxed);
         let starved = oos != self.seen_out_of_space;
         self.seen_out_of_space = oos;
+        // A big backlog is worked off in bigger batches: each pass costs a
+        // scan of everything pending, and with the camera far ahead of the
+        // tree the order within a batch matters less than getting through.
+        let batch_size = (self.pending.len() / 6).clamp(BATCH, BATCH * 5);
         let mut refine: Vec<Task> = Vec::new();
         let mut coarsen: Vec<Task> = Vec::new();
-        let coarsen_cap = if starved { BATCH } else { BATCH / 4 };
         for t in self.pending.values() {
             if t.kind != Kind::Coarsen {
                 refine.push(*t);
-            } else if coarsen.len() < coarsen_cap * 2 {
+            } else if coarsen.len() < batch_size * 2 {
                 coarsen.push(*t); // any will do: coarsening has no order
             }
         }
         // only the head of the list is needed in order (twice a batch, as
         // some will turn out to be stale)
         let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
-        if refine.len() > BATCH * 2 {
-            refine.select_nth_unstable_by(BATCH * 2, by_prio);
-            refine.truncate(BATCH * 2);
+        if refine.len() > batch_size * 2 {
+            refine.select_nth_unstable_by(batch_size * 2, by_prio);
+            refine.truncate(batch_size * 2);
         }
         refine.sort_unstable_by(by_prio);
-        let mut batch = Vec::with_capacity(BATCH);
-        let coarsen_share = coarsen.len().min(coarsen_cap);
+        let mut batch = Vec::with_capacity(batch_size);
+        // refinement first, but a quarter of the batch is kept for
+        // coarsening (all of it when memory ran out), which also takes
+        // whatever refinement leaves unused
+        let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 4 });
         for mut t in refine {
-            if batch.len() >= BATCH - coarsen_share {
+            if batch.len() >= batch_size - coarsen_share {
                 break;
             }
             self.pending.remove(&t.key);
@@ -875,7 +930,7 @@ impl Worker {
             }
         }
         for mut t in coarsen {
-            if batch.len() >= BATCH {
+            if batch.len() >= batch_size {
                 break;
             }
             self.pending.remove(&t.key);
@@ -887,15 +942,21 @@ impl Worker {
     }
 
     /// Blocks owned by the subtree of node `idx` (not `idx` itself).
-    fn collect(nodes: &[GpuNode], idx: u32, node_blocks: &mut Vec<(u32, usize)>, mat_blocks: &mut Vec<(u32, usize)>) {
+    fn collect(
+        nodes: &[GpuNode],
+        links: &std::ops::Range<u32>,
+        idx: u32,
+        node_blocks: &mut Vec<(u32, usize)>,
+        mat_blocks: &mut Vec<(u32, usize)>,
+    ) {
         let n = &nodes[idx as usize];
         let count = mask_of(n).count_ones() as usize;
         if n.meta & META_LEAF != 0 {
             mat_blocks.push((n.base, count));
-        } else if n.meta & META_HOMOG == 0 {
+        } else if n.meta & META_HOMOG == 0 && !links.contains(&n.base) {
             node_blocks.push((n.base, count));
             for i in 0..count as u32 {
-                Self::collect(nodes, n.base + i, node_blocks, mat_blocks);
+                Self::collect(nodes, links, n.base + i, node_blocks, mat_blocks);
             }
         }
     }
@@ -915,6 +976,11 @@ impl Worker {
     ) -> bool {
         self.normals[idx as usize] = oct_encode(node.normal());
         match node {
+            BNode::Shared { link, .. } => {
+                // the instance is this record; everything below is shared
+                nodes[idx as usize] = link.node;
+                self.normals[idx as usize] = link.normal;
+            }
             BNode::Leaf { mask, mats, avg, class, .. } => {
                 let Some(off) = self.mat_alloc.alloc(mats.len()) else {
                     return false;
@@ -1059,7 +1125,7 @@ impl Worker {
                 return false; // the slot really is empty
             };
             let Some((pidx, bit, so, ss, false)) =
-                locate_slot(nodes, root, root_size, t.key.origin, t.key.size)
+                locate_slot(nodes, &self.links, root, root_size, t.key.origin, t.key.size)
             else {
                 return false;
             };
@@ -1117,7 +1183,7 @@ impl Worker {
         // its parent's slot empty: that is a removal, handled below
         let mut old_nodes = Vec::new();
         let mut old_mats = Vec::new();
-        Self::collect(nodes, idx, &mut old_nodes, &mut old_mats);
+        Self::collect(nodes, &self.links, idx, &mut old_nodes, &mut old_mats);
 
         match new {
             Some(node) => {

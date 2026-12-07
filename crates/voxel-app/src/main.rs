@@ -264,11 +264,13 @@ fn stream_test(
                     depth: t.depth,
                     anchor_vox: [0, 1, 2].map(|i| a[i] * t.units_per_m + t.offset[i]),
                     gen_angle,
+                    prefabs: None,
                 },
             )
         })
         .collect();
     let roots: Vec<(u32, i64)> = trees.iter().map(|t| (t.root, 4i64.pow(t.depth))).collect();
+    let tables: Vec<_> = trees.iter().map(|t| t.prefabs.clone()).collect();
     let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);
     let mat_cap = (world.material_count as f64 * 1.5) as u32 + (64 << 20);
     let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
@@ -343,7 +345,18 @@ fn stream_test(
         // resolution; anything else the fresh build has must be there
         let mut padding =
             |origin: [i64; 3], size: i64| empty_when_refined(src.as_ref(), registry, origin, size, 4);
-        match streamer.with_nodes(|n| compare_trees(n, *root, &fresh.nodes, 0, *size, &mut padding)) {
+        match streamer.with_nodes(|n| {
+            compare_trees(
+                n,
+                *root,
+                tables[i].as_deref(),
+                &fresh.nodes,
+                0,
+                fresh.prefabs.as_deref(),
+                *size,
+                &mut padding,
+            )
+        }) {
             Ok((n, skipped)) => log::info!(
                 "{name} tree: streamed matches a fresh build ({n} nodes identical; {skipped} blocks of coarse padding the streamer had already resolved to empty)"
             ),
@@ -431,6 +444,7 @@ fn main() -> Result<()> {
                 (pos.z / VOXEL_SIZE_M) as f64,
             ],
             gen_angle,
+            prefabs: None,
         },
         &registry,
     );
@@ -440,6 +454,7 @@ fn main() -> Result<()> {
         source: near_src.clone(),
         units_per_m: 1.0 / VOXEL_SIZE_M as f64,
         offset: [0.0; 3],
+        prefabs: world.prefabs.clone(),
     }];
 
     // Far field: the same terrain at 16 m voxels over 4194 km, the near
@@ -474,6 +489,7 @@ fn main() -> Result<()> {
                     pos.z as f64 / FAR_VOXEL_M + far_offset,
                 ],
                 gen_angle,
+                prefabs: None,
             },
             &registry,
         );
@@ -486,6 +502,7 @@ fn main() -> Result<()> {
             source: far_src,
             units_per_m: 1.0 / FAR_VOXEL_M,
             offset: [far_offset, 0.0, far_offset],
+            prefabs: None,
         });
         [
             f32::from_bits(idx),
@@ -672,11 +689,33 @@ fn main() -> Result<()> {
     } else {
         let mut times = Vec::with_capacity(args.frames as usize);
         let mut camera = cam;
+        let mut worst_px: Vec<f32> = Vec::new();
+        let t_path = std::time::Instant::now();
         for i in 0..args.frames.max(1) {
             if let Some(p) = &args.path {
                 camera = path_camera(cam, p, i);
             }
             times.push(frame(&mut renderer, camera)?);
+            worst_px.push(
+                streamer.stats().worst_px_milli.load(std::sync::atomic::Ordering::Relaxed) as f32
+                    / 1000.0,
+            );
+        }
+        if args.path.is_some() && streaming {
+            // how far behind the LOD ran while the camera moved
+            let secs = t_path.elapsed().as_secs_f32();
+            let moved = (camera.pos - cam.pos).length();
+            let mut w = worst_px[worst_px.len() / 4..].to_vec();
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            log::info!(
+                "flight: {:.0} m in {:.2} s = {:.0} m/s; coarsest waiting block: median {:.2} px, p95 {:.2} px, max {:.2} px",
+                moved,
+                secs,
+                moved / secs,
+                w[w.len() / 2],
+                w[w.len() * 95 / 100],
+                w[w.len() - 1]
+            );
         }
         if args.path.is_some() {
             log::info!(

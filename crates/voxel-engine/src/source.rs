@@ -19,11 +19,76 @@ pub enum RegionClass {
     Mixed,
 }
 
+/// One block of a prefab, as a source has placed it in the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceRef {
+    /// Index into [`VoxelSource::prefabs`].
+    pub prefab: u32,
+    /// Which block of the prefab, in instance blocks from its corner.
+    pub block: [u32; 3],
+}
+
+/// A voxel model a source places many times: a tree, a boulder, a wall
+/// segment. The engine builds it once at full detail and every placement
+/// *points at* that one copy - a forest costs a pointer per block of each
+/// tree, whatever the trees are made of, and never has to be generated,
+/// refined or coarsened as the camera moves.
+///
+/// A prefab is a box of instance blocks (see
+/// [`VoxelSource::instance_block`]) in its own voxel coordinates, origin at
+/// its corner.
+pub trait Prefab: Send + Sync {
+    /// Size in instance blocks.
+    fn dims(&self) -> [u32; 3];
+
+    /// As [`VoxelSource::sample_block`], in the prefab's coordinates. Only
+    /// true voxels are asked for (`cell_vox == 1`).
+    fn sample_block(
+        &self,
+        origin_vox: [i64; 3],
+        cell_vox: i64,
+        mats: &mut [u8; 64],
+        normal: &mut [f32; 3],
+    ) -> u64;
+}
+
 pub trait VoxelSource: Sync {
+    /// Edge length in voxels of the blocks prefabs are placed in: a power
+    /// of four, at least 16. Placements are aligned to the world grid of
+    /// that size. 0: this source places no prefabs.
+    fn instance_block(&self) -> i64 {
+        0
+    }
+
+    /// The prefabs this source places.
+    fn prefabs(&self) -> Vec<std::sync::Arc<dyn Prefab>> {
+        Vec::new()
+    }
+
+    /// If the instance block at `origin_vox` holds exactly one block of one
+    /// prefab and nothing else - no terrain, no second prefab reaching in -
+    /// say which. The engine then links the shared copy instead of
+    /// sampling. Whatever is returned must be voxel for voxel what
+    /// `sample_block` would produce there.
+    fn instance_at(&self, _origin_vox: [i64; 3]) -> Option<InstanceRef> {
+        None
+    }
+
     /// Classify region [origin, origin + size)³. Must be *conservative*:
     /// returning Empty/Solid when the region is not is a content bug that
     /// produces holes; returning Mixed is always safe (just slower).
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass;
+
+    /// Which of the 64 child regions of `[origin, origin + size)³` (bit =
+    /// x + 4y + 16z) can hold anything at all? A source that can answer for
+    /// all 64 at once - from one look at its terrain under the block, say -
+    /// saves the engine asking about each: in open country most of a
+    /// block's children are plain air or buried rock. Must be
+    /// conservative: a cleared bit means the child is empty at every
+    /// resolution. The default knows nothing.
+    fn child_mask(&self, _origin_vox: [i64; 3], _size_vox: i64) -> u64 {
+        u64::MAX
+    }
 
     /// Sample a 4×4×4 block of cells, each `cell_vox` voxels wide, with cell
     /// (x,y,z) at `origin + (x,y,z)*cell_vox`. Write a material per occupied

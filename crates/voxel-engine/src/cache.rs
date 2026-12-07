@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-const MAGIC: u64 = 0x4C56_5758_0006; // LVWX v6
+const MAGIC: u64 = 0x4C56_5758_0007; // LVWX v6
 
 /// Fingerprint of the code that decides what a built world contains: the
 /// content generator, its noise, the tree builder and the material table.
@@ -52,6 +52,33 @@ pub fn save(world: &World, path: &PathBuf) -> Result<()> {
     f.write_all(bytemuck::cast_slice(&world.nodes))?;
     f.write_all(bytemuck::cast_slice(&world.materials_packed))?;
     f.write_all(bytemuck::cast_slice(&world.normals_packed))?;
+    // prefab table: block size, ranges, then per prefab its dims and one
+    // (present, node, normal) record per block
+    let w64 = |f: &mut std::io::BufWriter<std::fs::File>, v: u64| f.write_all(&v.to_le_bytes());
+    match world.prefabs.as_deref() {
+        None => w64(&mut f, 0)?,
+        Some(t) => {
+            w64(&mut f, t.block as u64)?;
+            for v in [t.nodes.start, t.nodes.end, t.mats.start, t.mats.end] {
+                w64(&mut f, v as u64)?;
+            }
+            w64(&mut f, t.dims.len() as u64)?;
+            for (d, blocks) in t.dims.iter().zip(&t.blocks) {
+                for v in d {
+                    w64(&mut f, *v as u64)?;
+                }
+                for b in blocks {
+                    let mut rec = [0u8; 20];
+                    if let Some(b) = b {
+                        rec[0] = 1;
+                        rec[2..4].copy_from_slice(&b.normal.to_le_bytes());
+                        rec[4..20].copy_from_slice(bytemuck::bytes_of(&b.node));
+                    }
+                    f.write_all(&rec)?;
+                }
+            }
+        }
+    }
     f.into_inner()?;
     std::fs::rename(tmp, path)?;
     Ok(())
@@ -76,11 +103,43 @@ pub fn load(path: &PathBuf) -> Result<World> {
     f.read_exact(bytemuck::cast_slice_mut(&mut materials_packed))?;
     let mut normals_packed = vec![0u32; n_normals];
     f.read_exact(bytemuck::cast_slice_mut(&mut normals_packed))?;
+    let block = rd(&mut f)? as i64;
+    let prefabs = if block == 0 {
+        None
+    } else {
+        let (n0, n1, m0, m1) = (rd(&mut f)?, rd(&mut f)?, rd(&mut f)?, rd(&mut f)?);
+        let count = rd(&mut f)? as usize;
+        let (mut dims, mut blocks) = (Vec::new(), Vec::new());
+        for _ in 0..count {
+            let d = [rd(&mut f)? as u32, rd(&mut f)? as u32, rd(&mut f)? as u32];
+            let mut recs = vec![[0u8; 20]; (d[0] * d[1] * d[2]) as usize];
+            f.read_exact(bytemuck::cast_slice_mut(&mut recs))?;
+            blocks.push(
+                recs.iter()
+                    .map(|r| {
+                        (r[0] == 1).then(|| crate::world::SharedNode {
+                            node: bytemuck::pod_read_unaligned(&r[4..20]),
+                            normal: u16::from_le_bytes([r[2], r[3]]),
+                        })
+                    })
+                    .collect(),
+            );
+            dims.push(d);
+        }
+        Some(std::sync::Arc::new(crate::world::PrefabTable {
+            block,
+            dims,
+            blocks,
+            nodes: n0 as u32..n1 as u32,
+            mats: m0 as u32..m1 as u32,
+        }))
+    };
     Ok(World {
         nodes,
         materials_packed,
         normals_packed,
         root_size_vox,
         material_count,
+        prefabs,
     })
 }

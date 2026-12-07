@@ -15,7 +15,8 @@
 //!   sqrt-encoded RGB888.
 
 use crate::material::MaterialRegistry;
-use crate::source::{RegionClass, VoxelSource};
+use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
+use std::sync::Arc;
 use crate::VOXEL_SIZE_M;
 use bytemuck::{Pod, Zeroable};
 
@@ -38,6 +39,49 @@ pub struct World {
     pub normals_packed: Vec<u32>,
     pub root_size_vox: u64,
     pub material_count: usize,
+    /// Shared subtrees of the source's prefabs, if it has any.
+    pub prefabs: Option<Arc<PrefabTable>>,
+}
+
+/// The node record every placement of one prefab block carries. Copying
+/// these 16 bytes into a parent *is* the instance: its `base` leads to the
+/// one shared copy of everything below.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedNode {
+    pub node: GpuNode,
+    pub normal: u16,
+}
+
+/// Shared, immutable subtrees: every prefab block built once at full
+/// detail. They live in a fixed range of the node and material arrays that
+/// streaming never edits or frees.
+pub struct PrefabTable {
+    /// Edge of an instance block, voxels.
+    pub block: i64,
+    /// Per prefab: its size in blocks.
+    pub dims: Vec<[u32; 3]>,
+    /// Per prefab: one record per block (x + dx * (y + dy * z)).
+    pub blocks: Vec<Vec<Option<SharedNode>>>,
+    /// Node indices and material bytes the shared subtrees occupy.
+    pub nodes: std::ops::Range<u32>,
+    pub mats: std::ops::Range<u32>,
+}
+
+impl PrefabTable {
+    pub fn get(&self, r: InstanceRef) -> Option<SharedNode> {
+        let d = *self.dims.get(r.prefab as usize)?;
+        if r.block[0] >= d[0] || r.block[1] >= d[1] || r.block[2] >= d[2] {
+            return None;
+        }
+        let i = r.block[0] + d[0] * (r.block[1] + d[1] * r.block[2]);
+        self.blocks[r.prefab as usize][i as usize]
+    }
+
+    /// Is this node record a link into the shared range? (An interior
+    /// node whose children are a prefab's.)
+    pub fn is_link(&self, n: &GpuNode) -> bool {
+        n.meta & (META_LEAF | META_HOMOG) == 0 && self.nodes.contains(&n.base)
+    }
 }
 
 pub struct BuildParams {
@@ -48,6 +92,8 @@ pub struct BuildParams {
     /// Generation cut: stop subdividing when a child cell subtends less than
     /// this angle (radians) from the anchor. 0 disables the cut (full detail).
     pub gen_angle: f64,
+    /// Shared subtrees to link where the source places prefab blocks.
+    pub prefabs: Option<Arc<PrefabTable>>,
 }
 
 /// Should the node `[origin, origin + size)^3` be sampled as one block
@@ -73,6 +119,8 @@ fn log4(cell: i64) -> u8 {
 }
 
 pub(crate) enum BNode {
+    /// A link to a prefab block (see [`PrefabTable`]).
+    Shared { link: SharedNode, avg: [f32; 3], normal: [f32; 3], class: u8 },
     Leaf { mask: u64, mats: Vec<u8>, avg: [f32; 3], normal: [f32; 3], class: u8 },
     /// `res`: see [`homog_res`]. A block that sampled as full at a coarse
     /// resolution may still have structure at a finer one.
@@ -85,7 +133,7 @@ impl BNode {
     /// content reaches.
     pub(crate) fn faces(&self) -> [bool; 6] {
         match self {
-            BNode::Homog { .. } => [true; 6],
+            BNode::Homog { .. } | BNode::Shared { .. } => [true; 6],
             BNode::Leaf { mask, .. } => FACE_CELLS.map(|f| mask & f != 0),
             BNode::Inner { mask, children, .. } => {
                 let mut out = [false; 6];
@@ -112,21 +160,26 @@ impl BNode {
 
     fn avg(&self) -> [f32; 3] {
         match self {
-            BNode::Leaf { avg, .. } | BNode::Homog { avg, .. } | BNode::Inner { avg, .. } => *avg,
+            BNode::Leaf { avg, .. }
+            | BNode::Homog { avg, .. }
+            | BNode::Inner { avg, .. }
+            | BNode::Shared { avg, .. } => *avg,
         }
     }
     pub(crate) fn normal(&self) -> [f32; 3] {
         match self {
             BNode::Leaf { normal, .. }
             | BNode::Homog { normal, .. }
-            | BNode::Inner { normal, .. } => *normal,
+            | BNode::Inner { normal, .. }
+            | BNode::Shared { normal, .. } => *normal,
         }
     }
     fn class(&self) -> u8 {
         match self {
-            BNode::Leaf { class, .. } | BNode::Homog { class, .. } | BNode::Inner { class, .. } => {
-                *class
-            }
+            BNode::Leaf { class, .. }
+            | BNode::Homog { class, .. }
+            | BNode::Inner { class, .. }
+            | BNode::Shared { class, .. } => *class,
         }
     }
 }
@@ -183,6 +236,19 @@ pub(crate) fn build_node(
     size: i64,
     budget: u32,
 ) -> Option<BNode> {
+    if let Some(table) = p.prefabs.as_deref() {
+        if size == table.block {
+            if let Some(r) = src.instance_at(origin) {
+                // one block of one prefab and nothing else: link it
+                return table.get(r).map(|link| BNode::Shared {
+                    link,
+                    avg: meta_avg(link.node.meta),
+                    normal: oct_decode(link.normal),
+                    class: ((link.node.meta >> 24) & 3) as u8,
+                });
+            }
+        }
+    }
     // size-4 nodes skip classify: sample_block below decides emptiness anyway
     if size > 4 {
         CLASSIFY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -274,7 +340,11 @@ pub(crate) fn subdivide(
     budget: u32,
 ) -> Option<BNode> {
     let cell = size / 4;
+    let may_hold = src.child_mask(origin, size);
     let build_child = |i: usize| -> Option<BNode> {
+        if may_hold >> i & 1 == 0 {
+            return None;
+        }
         let (cx, cy, cz) = ((i & 3) as i64, ((i >> 2) & 3) as i64, ((i >> 4) & 3) as i64);
         let o = [
             origin[0] + cx * cell,
@@ -414,30 +484,41 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
         | q(avg[0])
 }
 
-fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>, Vec<u16>) {
-    let mut nodes = vec![GpuNode::zeroed()];
-    let mut mats: Vec<u8> = Vec::new();
-    let mut normals: Vec<u16> = vec![oct_encode([0.0, 1.0, 0.0])];
-    let mut stack: Vec<(usize, BNode)> = vec![(0, root)];
+/// Append a subtree's descendants to the arrays and return the record of
+/// its root (which the caller stores: in a parent's children, or as the
+/// tree's root).
+fn emit(
+    root: BNode,
+    nodes: &mut Vec<GpuNode>,
+    mats: &mut Vec<u8>,
+    normals: &mut Vec<u16>,
+) -> SharedNode {
+    let mut out = SharedNode {
+        node: GpuNode::zeroed(),
+        normal: 0,
+    };
+    let mut stack: Vec<(usize, BNode)> = vec![(usize::MAX, root)];
     while let Some((idx, node)) = stack.pop() {
-        normals.resize(nodes.len().max(normals.len()), 0);
-        normals[idx] = oct_encode(node.normal());
-        match node {
+        let mut normal = oct_encode(node.normal());
+        let rec = match node {
+            BNode::Shared { link, .. } => {
+                normal = link.normal;
+                link.node
+            }
             BNode::Leaf { mask, mats: m, avg, class, .. } => {
-                nodes[idx] = GpuNode {
-                    mask: [mask as u32, (mask >> 32) as u32],
-                    base: mats.len() as u32,
-                    meta: meta_of(avg, META_LEAF, class, 0),
-                };
+                let base = mats.len() as u32;
                 mats.extend_from_slice(&m);
+                GpuNode {
+                    mask: [mask as u32, (mask >> 32) as u32],
+                    base,
+                    meta: meta_of(avg, META_LEAF, class, 0),
+                }
             }
-            BNode::Homog { material, avg, class, res, .. } => {
-                nodes[idx] = GpuNode {
-                    mask: [u32::MAX, u32::MAX],
-                    base: material as u32,
-                    meta: meta_of(avg, META_HOMOG, class, res),
-                };
-            }
+            BNode::Homog { material, avg, class, res, .. } => GpuNode {
+                mask: [u32::MAX, u32::MAX],
+                base: material as u32,
+                meta: meta_of(avg, META_HOMOG, class, res),
+            },
             BNode::Inner {
                 mask,
                 children,
@@ -447,19 +528,124 @@ fn flatten(root: BNode) -> (Vec<GpuNode>, Vec<u8>, Vec<u16>) {
             } => {
                 let base = nodes.len();
                 nodes.resize(base + children.len(), GpuNode::zeroed());
-                nodes[idx] = GpuNode {
-                    mask: [mask as u32, (mask >> 32) as u32],
-                    base: base as u32,
-                    meta: meta_of(avg, 0, class, 0),
-                };
+                normals.resize(nodes.len(), 0);
                 for (i, child) in children.into_iter().enumerate() {
                     stack.push((base + i, child));
                 }
+                GpuNode {
+                    mask: [mask as u32, (mask >> 32) as u32],
+                    base: base as u32,
+                    meta: meta_of(avg, 0, class, 0),
+                }
             }
+        };
+        if idx == usize::MAX {
+            out = SharedNode { node: rec, normal };
+        } else {
+            nodes[idx] = rec;
+            normals[idx] = normal;
         }
     }
-    normals.resize(nodes.len(), 0);
-    (nodes, mats, normals)
+    out
+}
+
+/// A prefab seen as a content source in its own coordinates.
+struct PrefabSource<'a>(&'a dyn Prefab);
+
+impl VoxelSource for PrefabSource<'_> {
+    fn classify(&self, _origin: [i64; 3], _size: i64) -> RegionClass {
+        RegionClass::Mixed
+    }
+    fn sample_block(
+        &self,
+        origin_vox: [i64; 3],
+        cell_vox: i64,
+        mats: &mut [u8; 64],
+        normal: &mut [f32; 3],
+    ) -> u64 {
+        self.0.sample_block(origin_vox, cell_vox, mats, normal)
+    }
+}
+
+/// Build every block of every prefab of `src` at full detail into the
+/// arrays (after whatever they already hold).
+fn build_prefabs(
+    src: &dyn VoxelSource,
+    reg: &MaterialRegistry,
+    nodes: &mut Vec<GpuNode>,
+    mats: &mut Vec<u8>,
+    normals: &mut Vec<u16>,
+) -> Option<Arc<PrefabTable>> {
+    let block = src.instance_block();
+    let prefabs = src.prefabs();
+    if block == 0 || prefabs.is_empty() {
+        return None;
+    }
+    assert!(block >= 16 && (block as u64).is_power_of_two() && block.trailing_zeros() % 2 == 0);
+    let t0 = std::time::Instant::now();
+    let full = BuildParams {
+        depth: 0,
+        anchor_vox: [0.0; 3],
+        gen_angle: 0.0,
+        prefabs: None,
+    };
+    let (n0, m0) = (nodes.len() as u32, mats.len() as u32);
+    let mut dims = Vec::new();
+    let mut blocks = Vec::new();
+    for pf in &prefabs {
+        use rayon::prelude::*;
+        let d = pf.dims();
+        let count = (d[0] * d[1] * d[2]) as usize;
+        let built: Vec<Option<BNode>> = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let i = i as u32;
+                let b = [i % d[0], (i / d[0]) % d[1], i / (d[0] * d[1])];
+                build_node(
+                    &PrefabSource(pf.as_ref()),
+                    &full,
+                    reg,
+                    [b[0] as i64 * block, b[1] as i64 * block, b[2] as i64 * block],
+                    block,
+                    u32::MAX,
+                )
+            })
+            .collect();
+        blocks.push(
+            built
+                .into_iter()
+                .map(|b| {
+                    b.map(|b| {
+                        let mut rec = emit(b, nodes, mats, normals);
+                        if rec.node.meta & META_HOMOG != 0 {
+                            // solid in true voxels: there is nothing finer
+                            // to learn about it, at any distance
+                            rec.node.meta |= (RES_EXACT as u32) << 26;
+                        }
+                        rec
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        dims.push(d);
+    }
+    let table = PrefabTable {
+        block,
+        dims,
+        blocks,
+        nodes: n0..nodes.len() as u32,
+        mats: m0..mats.len() as u32,
+    };
+    log::info!(
+        "{} prefabs built in {:.2}s: {} blocks, {} nodes ({:.1} MB), {:.1} MB of voxels",
+        prefabs.len(),
+        t0.elapsed().as_secs_f32(),
+        table.blocks.iter().map(|b| b.iter().flatten().count()).sum::<usize>(),
+        table.nodes.len(),
+        table.nodes.len() as f64 * 16.0 / 1e6,
+        table.mats.len() as f64 / 1e6,
+    );
+    Some(Arc::new(table))
 }
 
 /// Nodes at least this many voxels wide build their children in parallel.
@@ -471,6 +657,17 @@ pub static SAMPLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistry) -> World {
     let size = 4i64.pow(p.depth);
     let t0 = std::time::Instant::now();
+    // node 0 is the root; prefabs follow it, then the world itself
+    let mut nodes = vec![GpuNode::zeroed()];
+    let mut mats: Vec<u8> = Vec::new();
+    let mut normals: Vec<u16> = vec![oct_encode([0.0, 1.0, 0.0])];
+    let prefabs = build_prefabs(src, reg, &mut nodes, &mut mats, &mut normals);
+    let p = &BuildParams {
+        depth: p.depth,
+        anchor_vox: p.anchor_vox,
+        gen_angle: p.gen_angle,
+        prefabs: prefabs.clone(),
+    };
     use std::sync::atomic::Ordering::Relaxed;
     let (c0, s0) = (CLASSIFY_CALLS.load(Relaxed), SAMPLE_CALLS.load(Relaxed));
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -502,10 +699,14 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
         SAMPLE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
     );
     let t_flatten = std::time::Instant::now();
-    let (nodes, mats, normals) = flatten(root);
+    let rec = emit(root, &mut nodes, &mut mats, &mut normals);
+    nodes[0] = rec.node;
+    normals[0] = rec.normal;
+    normals.resize(nodes.len(), 0);
     let t_flatten = t_flatten.elapsed().as_secs_f32();
     // exact per-level histogram of the final tree
     let mut hist = vec![[0u64; 3]; p.depth as usize + 1];
+    let mut links = 0u64;
     let mut stack: Vec<(u32, u32)> = vec![(0, 0)]; // (node idx, level)
     while let Some((idx, lvl)) = stack.pop() {
         let n = &nodes[idx as usize];
@@ -517,6 +718,10 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
             2
         };
         hist[lvl as usize][kind] += 1;
+        if kind == 2 && prefabs.as_deref().is_some_and(|t| t.is_link(n)) {
+            links += 1;
+            continue; // shared: counted once, where it was built
+        }
         if kind == 2 {
             let count = n.mask[0].count_ones() + n.mask[1].count_ones();
             for i in 0..count {
@@ -534,6 +739,9 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
                 h[2]
             );
         }
+    }
+    if links > 0 {
+        log::info!("  {links} prefab blocks placed");
     }
     log::info!(
         "built in {:.2}s (flatten {:.2}s): {} nodes ({:.1} MB), {} mats ({:.1} MB), world {:.1} km",
@@ -560,6 +768,7 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
         normals_packed,
         root_size_vox: size as u64,
         material_count,
+        prefabs,
     }
 }
 
@@ -741,11 +950,14 @@ pub fn append_world(near: &mut World, far: &World) -> u32 {
 /// so (blocks the streamer rightly dropped because they are empty at a
 /// finer resolution); `a` may never hold anything `b` lacks. Returns
 /// (nodes compared, padding blocks skipped) or the first real difference.
+#[allow(clippy::too_many_arguments)]
 pub fn compare_trees(
     a: &[GpuNode],
     a_root: u32,
+    a_prefabs: Option<&PrefabTable>,
     b: &[GpuNode],
     b_root: u32,
+    b_prefabs: Option<&PrefabTable>,
     root_size: i64,
     padding: &mut dyn FnMut([i64; 3], i64) -> bool,
 ) -> Result<(u64, u64), String> {
@@ -755,6 +967,15 @@ pub fn compare_trees(
         let (na, nb) = (&a[ia as usize], &b[ib as usize]);
         count += 1;
         let at = || format!("at {origin:?} size {size}");
+        // links to prefab blocks: the same block of the same prefab?
+        let la = a_prefabs.filter(|t| t.is_link(na)).map(|t| na.base - t.nodes.start);
+        let lb = b_prefabs.filter(|t| t.is_link(nb)).map(|t| nb.base - t.nodes.start);
+        if la.is_some() || lb.is_some() {
+            if la != lb || na.mask != nb.mask || na.meta != nb.meta {
+                return Err(format!("prefab link differs {}: {la:?} vs {lb:?}", at()));
+            }
+            continue;
+        }
         // an interior node's average colour summarises the subtree as it
         // was when the node was written; only its kind has to agree
         let inner = na.meta & (META_LEAF | META_HOMOG) == 0;
@@ -823,6 +1044,7 @@ pub fn empty_when_refined(
         depth: 0,
         anchor_vox: [0.0; 3],
         gen_angle: 0.0, // no LOD cut: only the level budget stops it
+        prefabs: None,
     };
     let mut cell = size / 4;
     for levels in 1..=max_levels {

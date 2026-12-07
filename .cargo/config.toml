@@ -1,4 +1,4 @@
 # AVX2/FMA baseline: the generator is floor/multiply-add bound, and without
 # this `f64::floor` is a libm call.
 [build]
-rustflags = ["-C", "target-cpu=x86-64-v3"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "force-frame-pointers=yes"]
