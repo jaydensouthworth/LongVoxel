@@ -6,10 +6,12 @@
 //!  0 colour out (rgba16f)   1 nodes             2 material bytes
 //!  3 beam depths            4 node normals      5 depth out
 //!  6 colour history         7 depth history     8 G-buffer (rgba32ui)
-//!  9 material table        10 lighting keys    11 lighting values
-//! 12 frame uniforms        13 lighting requests 14 shaded colour (rgba16f)
+//!  9 material table        10 lighting cache   11 shaded colour of each
+//! 12 frame uniforms        13 lighting requests    pattern ray (rgba16f)
+//! 14 shaded colour of the rays traced out of turn (rgba16f)
 //! 15 min-depth pyramid of the previous frame   16 scheduled ray list
 //! 17 sticky near depth out   18 sticky near depth history
+//! 24 when each pixel was last traced, and what it mirrors (r16f)
 
 use crate::atmosphere::{sky_terms, Environment};
 use crate::gpu::{Buffer, Gpu, Image};
@@ -103,7 +105,12 @@ pub struct TraceRenderer {
     color: [Image; 2],
     t_img: [Image; 2],
     t_near: [Image; 2],
+    /// Colours of the pattern's rays, laid out as the G-buffer is.
+    ray_color: Image,
+    /// Colours of the rays traced out of turn, at their pixels.
     shaded: Image,
+    /// Per pixel: the frame it was last traced in, and its mirror code.
+    stamp: Image,
     gbuf: Image,
     beam_buf: Buffer,
     frame_ubo: Buffer,
@@ -182,6 +189,9 @@ impl TraceRenderer {
                 gpu.create_storage_image("near-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
             ];
             let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
+            let ray_color = gpu.create_storage_image("ray-colour", width, height, hdr, t_usage)?;
+            let stamp =
+                gpu.create_storage_image("stamp", width, height, vk::Format::R16_SFLOAT, t_usage)?;
             // held near depths carried into this frame (depth bits | age)
             let t_hold =
                 gpu.create_storage_image("near-hold", width, height, vk::Format::R32_UINT, t_usage)?;
@@ -266,7 +276,7 @@ impl TraceRenderer {
                 MemoryLocation::CpuToGpu,
             )?;
 
-            let img_bindings = [0u32, 5, 6, 7, 8, 14, 17, 18, 22];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
@@ -339,7 +349,9 @@ impl TraceRenderer {
                     (6, img(color[1 - s].view)),
                     (7, img(t_img[1 - s].view)),
                     (8, img(gbuf.view)),
+                    (11, img(ray_color.view)),
                     (14, img(shaded.view)),
+                    (24, img(stamp.view)),
                     (17, img(t_near[s].view)),
                     (18, img(t_near[1 - s].view)),
                     (22, img(t_hold.view)),
@@ -468,7 +480,9 @@ impl TraceRenderer {
                 color,
                 t_img,
                 t_near,
+                ray_color,
                 shaded,
+                stamp,
                 gbuf,
                 beam_buf,
                 frame_ubo,
@@ -810,6 +824,8 @@ impl TraceRenderer {
                     &self.t_near[0],
                     &self.t_near[1],
                     &self.shaded,
+                    &self.ray_color,
+                    &self.stamp,
                     &self.gbuf,
                     &self.t_hold,
                 ];
@@ -1082,7 +1098,19 @@ impl TraceRenderer {
         let [c0, c1] = self.color;
         let [t0, t1] = self.t_img;
         let [n0, n1] = self.t_near;
-        for img in [c0, c1, t0, t1, n0, n1, self.shaded, self.gbuf, self.t_hold] {
+        for img in [
+            c0,
+            c1,
+            t0,
+            t1,
+            n0,
+            n1,
+            self.shaded,
+            self.ray_color,
+            self.stamp,
+            self.gbuf,
+            self.t_hold,
+        ] {
             gpu.destroy_image(img);
         }
         for buf in [

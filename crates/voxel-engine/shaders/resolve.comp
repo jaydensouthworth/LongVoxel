@@ -27,7 +27,11 @@ layout(binding = 0, rgba16f) uniform writeonly image2D outImage;
 layout(binding = 5, r32f) uniform image2D tOut;
 layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
+// this frame's colours: of the pattern's rays, laid out as the G-buffer
+// is; of the rays traced out of turn, at their pixels (shade.comp)
+layout(binding = 11, rgba16f) uniform readonly image2D rayColor;
 layout(binding = 14, rgba16f) uniform readonly image2D shaded;
+layout(binding = 24, r16f) uniform readonly image2D stampImg;
 layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 // last frame's held near depths, carried to where their content is now
@@ -209,8 +213,9 @@ void main() {
     if (pix.x >= resu.x || pix.y >= resu.y) return;
     vec2 res = vec2(resu);
     // traced by the pattern, or out of turn as one of last frame's holes
-    float stamp = imageLoad(shaded, ivec2(pix)).a;
-    bool traced = isTraced(pix) || floor(stamp) == tracedStamp();
+    float stamp = imageLoad(stampImg, ivec2(pix)).r;
+    bool pattern = isTraced(pix);
+    bool traced = pattern || floor(stamp) == tracedStamp();
     // (what the pixel said of itself when it was last traced: this frame,
     // or a few ago)
     float tImage = mirrorDepth(stamp);
@@ -230,7 +235,7 @@ void main() {
     float motion = 0.0;
 
     if (traced) {
-        vec3 cur = imageLoad(shaded, ip).rgb;
+        vec3 cur = pattern ? imageLoad(rayColor, gbufCell(pix)).rgb : imageLoad(shaded, ip).rgb;
         tEst = imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
@@ -350,8 +355,12 @@ void main() {
             col = h.rgb;
             count = h.a;
         } else {
-            col = (imageLoad(shaded, d1).rgb + imageLoad(shaded, d2).rgb
-                   + imageLoad(shaded, d3).rgb + imageLoad(shaded, d4).rgb) * 0.25;
+            // (at the image's edge a neighbour may be no pattern pixel:
+            // its cell holds the sample of the one beside it)
+            col = (imageLoad(rayColor, gbufCell(uvec2(d1))).rgb
+                   + imageLoad(rayColor, gbufCell(uvec2(d2))).rgb
+                   + imageLoad(rayColor, gbufCell(uvec2(d3))).rgb
+                   + imageLoad(rayColor, gbufCell(uvec2(d4))).rgb) * 0.25;
             count = 0.0;
             // a guess: have it traced next frame instead of waiting for
             // the pattern to come round
@@ -376,7 +385,7 @@ void main() {
     // behind every silhouette, and dropped it would let a thin thing that
     // went unsampled for a frame or two be forgotten - and skipped from
     // then on.
-    float seen = traced ? imageLoad(tOut, ip).r : 1e30;
+    float seen = traced ? tEst : 1e30;
     // What was held for this pixel, and how many rays have missed it so
     // far. With the camera exactly at rest that is
     // the pixel's own entry; otherwise the entries were carried to where

@@ -128,7 +128,9 @@ impl Gpu {
                 .maintenance4(true);
             let feats = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
-                .shader_int16(true);
+                .shader_int16(true)
+                // (r16f storage images: the per-pixel stamps)
+                .shader_storage_image_extended_formats(true);
 
             let prios = [1.0f32];
             let qinfos = [vk::DeviceQueueCreateInfo::default()

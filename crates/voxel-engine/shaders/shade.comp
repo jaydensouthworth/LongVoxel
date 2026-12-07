@@ -13,7 +13,14 @@ layout(binding = 5, r32f) uniform readonly image2D tImg;
 layout(binding = 6, rgba16f) uniform readonly image2D colorPrev;
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
+// The colour of a pattern ray goes where its G-buffer entry is, beside
+// its neighbours'; of a ray traced out of turn, to its pixel. (One image
+// for both, written at the pixels, was half this pass's time: every ray
+// a cache line of its own.)
+layout(binding = 11, rgba16f) uniform writeonly image2D rayColor;
 layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
+// ... and each pixel says when it was traced, and what it mirrors
+layout(binding = 24, r16f) uniform writeonly image2D stampImg;
 layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
 struct MaterialDef {
     vec3 albedo;
@@ -232,9 +239,17 @@ layout(push_constant) uniform PassParams {
 
 const uint LC_NONE = 0xFFFFFFFFu;
 
+ivec2 ip;  // the ray's pixel
+ivec2 gAt; // where the trace pass left its G-buffer entry
+
+void emit(vec3 col, float code) {
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, 0.0));
+    else imageStore(rayColor, gAt, vec4(col, 0.0));
+    imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
+}
+
 void main() {
     uvec2 pix;
-    ivec2 gAt; // where the trace pass left this ray's G-buffer entry
     if (pp.list != 0u) {
         uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
             + gl_LocalInvocationIndex;
@@ -248,7 +263,7 @@ void main() {
     }
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x >= res.x || pix.y >= res.y) return;
-    ivec2 ip = ivec2(pix);
+    ip = ivec2(pix);
 
     uvec4 g = imageLoad(gbuf, gAt);
     uint kind = g.r >> 30;
@@ -269,7 +284,7 @@ void main() {
                                pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb, code);
         }
     } else if (kind == 3u) {
-        imageStore(shaded, ip, vec4(pow(albedo, vec3(1.0 / 2.2)), tracedStamp()));
+        emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
     } else {
         vec3 n = unpackNormal(g.g);
@@ -319,7 +334,7 @@ void main() {
         else if (mode == 8.0) col = albedo;
         else if (mode == 9.0) col = n * 0.5 + 0.5;
         if (mode >= 5.0) {
-            imageStore(shaded, ip, vec4(pow(col, vec3(1.0 / 2.2)), tracedStamp()));
+            emit(pow(col, vec3(1.0 / 2.2)), 0.0);
             return;
         }
         float t = imageLoad(tImg, ip).r;
@@ -332,5 +347,5 @@ void main() {
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
     }
-    imageStore(shaded, ip, vec4(tonemap(col), tracedStamp() + code / 64.0));
+    emit(tonemap(col), code);
 }
