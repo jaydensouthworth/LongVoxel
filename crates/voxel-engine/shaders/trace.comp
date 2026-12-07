@@ -4,25 +4,53 @@
 // resolves each hit to its lighting-cache texel and queues lighting
 // samples for texels that still need them.
 //
-// What bounds this pass is fetching nodes, not arithmetic: a subgroup
-// runs as long as its slowest ray and its lanes are busy only 33-42% of
-// the time (--debug 2), yet keeping them busy buys nothing. Measured on
-// the benchmark flight, against 2.95 ms for this loop as it stands:
-// lanes that take their next ray from one global queue as soon as theirs
-// ends, 2.43 ms for the loop but 1.2 ms more for the per-hit work below
-// once it is a pass of its own (3.0 ms with that work inline); a queue
-// per tile, up to twice as slow; a stack that holds the nodes rather
-// than their indices, 4.6 ms; no stack array at all, 3.2 ms. And with
-// the walk as it is now (1.96 ms): the descent from the root to the cell
-// a ray starts in - 4.5 of its 25 iterations - done by a loop of its own
-// that only tests a bit and fetches the child, 1.97 ms, the same image.
-// Fewer node fetches per ray, or fewer rays, is what would help - or
-// the same fetches by neighbours: see schedule.comp for the order rays
-// are traced in. Fewer *deep* fetches, that is: beginning each tile's
-// rays in the deepest node that holds all their start points takes 1.9
-// iterations off every ray (the top of the way down, which all the
-// neighbours fetch too) and 1% off the pass - less than finding the
-// node costs the scheduler.
+// What the walk costs. On the benchmark flight (921,600 rays, 23.7 turns
+// of the loop each) the pass takes 1.52 ms, and the time of its first N
+// turns alone, for several N, fits
+//     0.08 ms + 0.018 ms x W + 0.021 ms x R
+// where R is the turns a ray takes (23.7) and W the turns its subgroup of
+// 32 takes - those of the longest walk in it (53.1: lanes are busy 45% of
+// the time, and past turn 32, 20%). Five eighths of the pass is the
+// instructions of turns a subgroup runs whether one lane needs them or
+// all (fifty instructions added to a turn add 13%); a third is what each
+// lane does for itself, its fetches; the rest is per ray, with 0.13 ms
+// more for the work on the hit below (0.10 of that the lighting cache).
+// And a walk is a chain: alone on the machine it still takes 2-3
+// microseconds a turn, so a dispatch of a few long walks takes as long
+// as the longest (the rays traced out of turn, on their own: 0.1 ms).
+//
+// Tried against that, and not in:
+// - Regrouping. The pattern's rays walked to a set turn, the walks not
+//   done by then written out side by side (where each stands, exactly:
+//   the node and its ancestors are found again from the cell's address)
+//   and taken up by a second dispatch of just their number. The same
+//   image bit for bit, and 4-6% off the pass with one regrouping at turn
+//   40 (1.52 -> 1.46 ms flying, 1.43 -> 1.35 walking through forest) -
+//   not more, because taking a walk up again costs ten of its turns, the
+//   walks set aside are the long-tailed ones and keep each other waiting
+//   too, and every dispatch ends with the machine running empty: two or
+//   three regroupings were slower than none (1.59 ms at turns 32, 64,
+//   128). But in the windowed viewer, for stretches of minutes at a
+//   time, the trace then took 6-8 ms for five frames in every hundred or
+//   so, with the same rays doing the same work - never without the
+//   second dispatch (0 runs of 13, against 24 of 54), and never
+//   headless. What on the desktop it collides with was not found; 2% of
+//   a frame is not worth an 8 ms frame.
+// - Lanes that take their next ray from one global queue as soon as
+//   theirs ends: 2.43 ms against 2.95 for the loop as it then stood, but
+//   1.2 ms more for the per-hit work once it is a pass of its own (3.0 ms
+//   with that work inline). A queue per tile: up to twice as slow.
+// - A stack that holds the nodes rather than their indices, 4.6 ms; no
+//   stack array at all, 3.2 ms (against 2.95).
+// - Rays sorted by the turns their pixels took last time: no faster.
+//   What that gains in W it loses by scattering neighbours (see
+//   schedule.comp), and long walks side by side wait for the longest.
+// - The descent from the root to the cell a ray starts in - 4.5 of its 25
+//   turns - done by a loop of its own that only tests a bit and fetches
+//   the child: the same time. Each tile's rays begun in the deepest node
+//   that holds all their start points: 1.9 turns off every ray and 1% off
+//   the pass, less than finding the node costs the scheduler (the top of
+//   the way down is the cheapest part of it).
 
 #extension GL_GOOGLE_include_directive : enable
 #ifdef TRACE_STATS

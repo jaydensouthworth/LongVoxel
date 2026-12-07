@@ -920,6 +920,20 @@ impl ApplicationHandler for App {
                 }
                 // GPU-side view of the same frames: where the time goes
                 let g = &self.gpu_times[skip.min(self.gpu_times.len())..];
+                if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
+                    // diagnostic: per-frame pass times, one line a frame
+                    // (as the headless renderer writes them)
+                    let text: String = g
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                                t.schedule, t.trace, t.light, t.shade, t.resolve, t.total()
+                            )
+                        })
+                        .collect();
+                    let _ = std::fs::write(path, text);
+                }
                 if g.len() > 100 {
                     let m = g.len() as f64;
                     let mean = |f: fn(&PassTimes) -> f64| g.iter().map(f).sum::<f64>() / m;

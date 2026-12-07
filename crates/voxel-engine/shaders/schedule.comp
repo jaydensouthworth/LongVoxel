@@ -5,15 +5,16 @@
 // group of the trace pass) are an 8x8 block of neighbours and every 32 a
 // 4x8 one.
 //
-// Neighbours walk the same nodes of the tree, and fetching nodes is what
-// the trace pass spends its time on: in this order it is 7-10% faster
-// than in any order that scatters a tile's rays (1.75 against 1.89 ms on
-// the benchmark flight, 1.60 against 1.78 walking through forest).
+// Neighbours walk the same nodes of the tree and take about as many
+// turns to do it, and both count (trace.comp): in this order the trace
+// pass is 7-10% faster than in any order that scatters a tile's rays
+// (1.75 against 1.89 ms on the benchmark flight, 1.60 against 1.78
+// walking through forest).
 // The list used to be sorted by each ray's predicted cost - its iteration
 // count the last time round - on the reasoning that a group of 32 runs as
-// long as its slowest member. With the walk as it is now that buys
-// nothing at all: sorted or in the order rays happened to arrive, the
-// pass takes the same time.
+// long as its slowest member. That is so, but sorting scatters
+// neighbours, and buys nothing at all: sorted or in the order rays
+// happened to arrive, the pass takes the same time.
 
 #extension GL_GOOGLE_include_directive : enable
 
