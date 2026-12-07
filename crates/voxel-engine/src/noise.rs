@@ -43,19 +43,15 @@ pub fn grad2_at(x: f64, z: f64, seed: u64, cell: &mut Cell) -> f64 {
     let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
     let v = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
 
+    // The 8 gradient directions, taken from a table: which of them a
+    // corner has is as good as random, and a branch on it is mispredicted
+    // most of the time - four times a call.
     #[inline]
     fn g(h: u8, fx: f64, fz: f64) -> f64 {
-        // 8 gradient directions
-        match h {
-            0 => fx + fz,
-            1 => fx - fz,
-            2 => -fx + fz,
-            3 => -fx - fz,
-            4 => std::f64::consts::SQRT_2 * fx,
-            5 => -std::f64::consts::SQRT_2 * fx,
-            6 => std::f64::consts::SQRT_2 * fz,
-            _ => -std::f64::consts::SQRT_2 * fz,
-        }
+        const R: f64 = std::f64::consts::SQRT_2;
+        const GX: [f64; 8] = [1.0, 1.0, -1.0, -1.0, R, -R, 0.0, 0.0];
+        const GZ: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 0.0, 0.0, R, -R];
+        GX[h as usize & 7] * fx + GZ[h as usize & 7] * fz
     }
     if cell.ix != ix || cell.iz != iz || cell.seed != seed {
         *cell = Cell {
@@ -169,4 +165,79 @@ pub fn make_octaves(base_wavelength_m: f64, base_amp_m: f64, n: usize, lacunarit
         amp *= gain;
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gradient as it was first written, a branch for each direction.
+    fn g_ref(h: u64, fx: f64, fz: f64) -> f64 {
+        match h & 7 {
+            0 => fx + fz,
+            1 => fx - fz,
+            2 => -fx + fz,
+            3 => -fx - fz,
+            4 => std::f64::consts::SQRT_2 * fx,
+            5 => -std::f64::consts::SQRT_2 * fx,
+            6 => std::f64::consts::SQRT_2 * fz,
+            _ => -std::f64::consts::SQRT_2 * fz,
+        }
+    }
+
+    fn grad2_ref(x: f64, z: f64, seed: u64) -> f64 {
+        let x0 = x.floor();
+        let z0 = z.floor();
+        let (ix, iz) = (x0 as i64, z0 as i64);
+        let (fx, fz) = (x - x0, z - z0);
+        let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+        let v = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+        let n00 = g_ref(hash2(ix, iz, seed), fx, fz);
+        let n10 = g_ref(hash2(ix + 1, iz, seed), fx - 1.0, fz);
+        let n01 = g_ref(hash2(ix, iz + 1, seed), fx, fz - 1.0);
+        let n11 = g_ref(hash2(ix + 1, iz + 1, seed), fx - 1.0, fz - 1.0);
+        let nx0 = n00 + u * (n10 - n00);
+        let nx1 = n01 + u * (n11 - n01);
+        (nx0 + v * (nx1 - nx0)) * 0.7071
+    }
+
+    /// The table of gradients and the remembered cell give the values the
+    /// first form gave (a zero may differ in sign, which no sum keeps):
+    /// the terrain built on this function must not move.
+    #[test]
+    fn grad2_is_what_it_was() {
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut cell = Cell::NONE;
+        let (mut x, mut z) = (0.0f64, 0.0f64);
+        for i in 0..2_000_000u32 {
+            // runs of neighbours (the cell is reused), jumps, lattice
+            // points exactly on cell corners and edges
+            match i % 7 {
+                0 => {
+                    x = (next() - 0.5) * 2.0e6;
+                    z = (next() - 0.5) * 2.0e6;
+                }
+                1 => {
+                    x = x.floor();
+                }
+                2 => {
+                    z = z.floor() + 0.5;
+                }
+                _ => {
+                    x += (next() - 0.5) * 0.3;
+                    z += (next() - 0.5) * 0.3;
+                }
+            }
+            let seed = if i % 1000 < 500 { 42 } else { 43 };
+            let a = grad2_ref(x, z, seed);
+            let b = grad2_at(x, z, seed, &mut cell);
+            let c = grad2(x, z, seed);
+            assert!(a == b && a == c, "{x} {z}: {a} {b} {c}");
+            assert!(a.to_bits() == b.to_bits() || a == 0.0, "{x} {z}: {a:e} {b:e}");
+        }
+    }
 }
