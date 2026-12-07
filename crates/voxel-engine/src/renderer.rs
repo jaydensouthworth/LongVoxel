@@ -12,7 +12,6 @@
 //! 15 min-depth pyramid of the previous frame   16 scheduled ray list
 //! 17 sticky near depth out   18 sticky near depth history
 //! 24 when each pixel was last traced, and what it mirrors (r16f)
-//! 25 walks to take up again   26 how many, and their dispatches
 
 use crate::atmosphere::{sky_terms, Environment};
 use crate::gpu::{Buffer, Gpu, Image};
@@ -34,14 +33,6 @@ const REQ_HEADER: u64 = 16;
 /// minUniformBufferOffsetAlignment).
 const UBO_SLOT: u64 = 512;
 const TIMESTAMPS: u32 = 8;
-/// The turn of its walk at which a ray of the pattern that is not done is
-/// set aside, to go on in a second round among others like it. A group of
-/// 32 rays is busy as long as its slowest, and after forty turns three in
-/// four are done: measured, one regrouping there takes 4-6% off the trace
-/// pass, and a second or third costs more than it saves (trace.comp).
-const ROUND_TURNS: &[u32] = &[40];
-/// Rounds the trace pass can be asked for (the round index has 4 bits).
-const MAX_ROUNDS: usize = 16;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -130,14 +121,6 @@ pub struct TraceRenderer {
     ray_buf: Buffer,
     holes: [Buffer; 2],
     hole_args: Buffer,
-    /// Walks a round of the trace pass left unfinished, for the next
-    /// (two halves of `cont_cap` entries, written and read in turn), and
-    /// for each round how many there are and the dispatch for them.
-    cont_buf: Buffer,
-    cont_ctl: Buffer,
-    cont_cap: u32,
-    /// The turns of their walks at which the pattern's rays are regrouped.
-    round_turns: Vec<u32>,
     holes_pipeline: vk::Pipeline,
     t_hold: Image,
     hold_pipeline: vk::Pipeline,
@@ -285,26 +268,6 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
 
-            let cont_cap =
-                width.div_ceil(2).div_ceil(32) * height.div_ceil(2).div_ceil(32) * 1024;
-            let cont_buf = gpu.create_buffer(
-                "walks",
-                2 * cont_cap as u64 * 32,
-                storage,
-                MemoryLocation::GpuOnly,
-            )?;
-            let cont_ctl = gpu.create_buffer(
-                "walk-rounds",
-                MAX_ROUNDS as u64 * 16,
-                hole_usage | vk::BufferUsageFlags::INDIRECT_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
-            // (`LV_ROUNDS=16,48` to try other turns; `LV_ROUNDS=` for none)
-            let round_turns: Vec<u32> = match std::env::var("LV_ROUNDS") {
-                Ok(v) => v.split(',').filter_map(|c| c.parse().ok()).collect(),
-                Err(_) => ROUND_TURNS.to_vec(),
-            };
-
             // what the trace pass's rays did (debug mode 2), read here
             let stats_buf = gpu.create_buffer(
                 "trace-stats",
@@ -314,7 +277,7 @@ impl TraceRenderer {
             )?;
 
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 25, 26];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -408,8 +371,6 @@ impl TraceRenderer {
                     (20, buf(&holes[s])),
                     (21, buf(&hole_args)),
                     (23, buf(&stats_buf)),
-                    (25, buf(&cont_buf)),
-                    (26, buf(&cont_ctl)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -532,10 +493,6 @@ impl TraceRenderer {
                 ray_buf,
                 holes,
                 hole_args,
-                cont_buf,
-                cont_ctl,
-                cont_cap,
-                round_turns,
                 holes_pipeline,
                 t_hold,
                 hold_pipeline,
@@ -912,10 +869,6 @@ impl TraceRenderer {
             }
             // this frame's hole queue starts empty
             d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);
-            // ... and no round of the trace has left walks unfinished
-            // (count 0, a dispatch of 0 x 1 x 1 groups)
-            let rounds: [u32; MAX_ROUNDS * 4] = std::array::from_fn(|i| u32::from(i % 4 >= 2));
-            d.cmd_update_buffer(cb, self.cont_ctl.raw, 0, bytemuck::cast_slice(&rounds));
             // ... and nothing is held yet
             let carry_hold = self.frame_index > 0 && fp.light2[1] < 0.5;
             if carry_hold {
@@ -1015,39 +968,18 @@ impl TraceRenderer {
             d.cmd_dispatch(cb, HOLE_CAP.div_ceil(64), 1, 1);
             compute_to_compute();
 
-            // Trace: the rays traced out of turn, then the pattern's list,
-            // 64 rays a group (1024 / 64 groups per tile). The few hundred
-            // out-of-turn rays are long walks in a handful of groups; on
-            // their own they take as long as the longest of them, 0.1 ms
-            // with the machine idle around them. Issued first, with nothing
-            // to wait for between, they run alongside the pattern's.
+            // trace the list, 64 rays a group (1024 / 64 groups per tile),
+            // then the holes
             let trace_pipeline = if setup.debug == 2.0 {
                 self.trace_stats_pipeline
             } else {
                 self.trace_pipeline
             };
-            // The pattern's rays in rounds (see trace.comp): each walk is
-            // taken a number of turns, and those not done by then are
-            // regrouped for the next round. (Not while the rays' statistics
-            // are gathered - they describe whole walks - nor for a pattern
-            // with more rays than the list of unfinished walks has room.)
-            let turns: &[u32] = if setup.debug == 2.0 || tiles_x * tiles_y * 1024 > self.cont_cap
-            {
-                &[]
-            } else {
-                &self.round_turns[..self.round_turns.len().min(MAX_ROUNDS - 1)]
-            };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
-            list_params(hole_base, 2048);
-            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
-            list_params(0, turns.first().copied().unwrap_or(2048));
+            list_params(0, 0);
             d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
-            for k in 0..turns.len() {
-                compute_to_compute();
-                let end = turns.get(k + 1).copied().unwrap_or(2048);
-                list_params(0, end | ((k as u32 + 1) << 13));
-                d.cmd_dispatch_indirect(cb, self.cont_ctl.raw, k as u64 * 16 + 4);
-            }
+            list_params(hole_base, 1);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
             stamp(4);
 
@@ -1189,8 +1121,6 @@ impl TraceRenderer {
             self.pyr_buf,
             self.ray_buf,
             self.hole_args,
-            self.cont_buf,
-            self.cont_ctl,
             self.stats_buf,
         ] {
             gpu.destroy_buffer(buf);

@@ -85,7 +85,6 @@ struct Hit {
     bool foliage;   // hit element is (mostly) foliage
     vec3 cellPos;   // hit element origin (voxels, tree space)
     bool clear;     // hit element lets light through (see traceThrough)
-    bool paused;    // not a hit: the walk stopped at its turn limit (see Walk)
 #ifdef TRACE_STATS
     uint descents;  // iterations that went down a level
     uint lead;      // ... before the ray's first step
@@ -121,25 +120,8 @@ struct Hit {
 // long. This form of the walk is a quarter faster than the one it
 // replaced, which kept a cell's origin and exit depths and climbed a
 // level at a time.)
-// Where a walk stood when it reached its turn limit: everything another
-// call needs to take it up at exactly that point (the node and its
-// ancestors are found again from the cell's address).
-struct Walk {
-    float t;
-    ivec3 ip;
-    int e;
-    bool oct;
-    float tGap0; // 1e30 once the gap has been taken
-    uint iter;   // turns done
-};
-
-// The walk does turns [w.iter, iterEnd) of its 2048 - from the start, or
-// taking up `w` where an earlier call left it (`resume`) - and if it is
-// not done by then, leaves where it stands in `w` and returns `paused`.
-// Whether a walk is done in one call or several, it is the same walk.
 Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             float tLimit, float tGap0, float tGap1, uint iterEnd, bool resume,
-             inout Walk w) {
+             float tLimit, float tGap0, float tGap1) {
     Hit h;
     h.valid = false;
     h.iters = 0u;
@@ -152,7 +134,6 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     h.foliage = false;
     h.cellPos = vec3(0.0);
     h.clear = false;
-    h.paused = false;
 #ifdef TRACE_STATS
     h.descents = 0u;
     h.lead = 0u;
@@ -169,7 +150,7 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
     float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
     float t = max(max(t0, 0.0), tStart);
-    if (!resume && t1 <= t) return h;
+    if (t1 <= t) return h;
 
     // mirrored: every axis the ray climbs is turned round
     bvec3 flip = greaterThan(rdz, vec3(0.0));
@@ -187,36 +168,14 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2; // bits of the root's cell index
 
-    ivec3 ip;
+    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
     bool oct = false;      // ... which is being walked as 2x2x2 octants
     uint nodeIdx = rootIdx;
     Node node = nodes[nodeIdx];
     uint stk[MAX_LEVELS];  // ancestors, by level (e / 2)
-    uint iter = 0u;
-    if (resume) {
-        t = w.t;
-        ip = w.ip;
-        oct = w.oct;
-        tGap0 = w.tGap0;
-        iter = w.iter;
-        // down to the node it was in, by the address of its cell
-        while (e > w.e) {
-            ivec3 c3 = (ip >> e) & 3;
-            stk[e >> 1] = nodeIdx;
-            nodeIdx = node.base
-                + popBelow(node.mask, uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror);
-            node = nodes[nodeIdx];
-            e -= 2;
-        }
-#ifdef TRACE_STATS
-        stepped = true;
-#endif
-    } else {
-        ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
-    }
 
-    for (; iter < iterEnd; iter++) {
+    for (uint iter = 0u; iter < 2048u; iter++) {
         h.iters = iter + 1u;
         if (t > tLimit) return h; // caller continues in a coarser tree
         if (t > tGap0) {
@@ -338,31 +297,8 @@ Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             node = nodes[nodeIdx];
         }
     }
-    if (iterEnd < 2048u) {
-        h.paused = true;
-        w.t = t;
-        w.ip = ip;
-        w.e = e;
-        w.oct = oct;
-        w.tGap0 = tGap0;
-        w.iter = iterEnd;
-        return h;
-    }
     h.iters = 0xFFFFFFFFu;
     return h;
-}
-
-// ... in one go.
-Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             float tLimit, float tGap0, float tGap1) {
-    Walk w;
-    w.t = 0.0;
-    w.ip = ivec3(0);
-    w.e = 0;
-    w.oct = false;
-    w.tGap0 = 1e30;
-    w.iter = 0u;
-    return traceSVO(rootIdx, S, ro, rd, lodK, tStart, tLimit, tGap0, tGap1, 2048u, false, w);
 }
 
 // The same walk for a ray that has met something transparent: it goes on
@@ -389,7 +325,6 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     h.foliage = false;
     h.cellPos = vec3(0.0);
     h.clear = false;
-    h.paused = false;
 #ifdef TRACE_STATS
     h.descents = 0u;
     h.lead = 0u;
