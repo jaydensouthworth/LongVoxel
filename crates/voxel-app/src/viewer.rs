@@ -32,6 +32,10 @@ pub struct ViewerConfig {
     pub world: WorldInfo,
     /// Keep the LOD centred on the camera (off: the world stays as built).
     pub streaming: bool,
+    /// Terrain height at (x, z) in meters, for the benchmark flight.
+    pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
+    /// Benchmark flight speed, m/s.
+    pub bench_speed: f32,
     pub materials: voxel_engine::material::MaterialRegistry,
     pub env: Environment,
     pub light_budget: u32,
@@ -297,17 +301,26 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         if self.cfg.bench_secs > 0.0 {
-            // orbit the spawn point at constant altitude, sweeping the view:
-            // ~63 m/s tangential, all directions covered, stays in the
-            // finely generated region
+            // Benchmark flight: forward over the forest at treetop height
+            // with a slow weave, following the terrain. This is the stress
+            // case - near geometry streaming in at speed, the whole valley
+            // in view - and it never points the camera into a hillside.
             let t = self.time0.elapsed().as_secs_f32();
-            let ang = t * 0.1;
-            self.cam.pos = self.cfg.spawn
-                + Vec3::new(ang.cos() * 350.0, 160.0, ang.sin() * 350.0);
-            // hold the vista bearing (forest slope, snowfield, far ranges)
-            // with a slow sway instead of turning with the orbit
-            self.cam.yaw = 3.93 + 0.38 * (t * 0.09).sin();
-            self.cam.pitch = -0.07 + 0.05 * (t * 0.11).sin();
+            let step = dt.min(0.05);
+            self.cam.yaw = self.cfg.yaw + 0.45 * (t * 0.17).sin();
+            let (sy, cy) = self.cam.yaw.sin_cos();
+            let heading = Vec3::new(cy, 0.0, sy);
+            self.cam.pos += heading * self.cfg.bench_speed * step;
+            // stay above the highest ground on the way ahead
+            let p = self.cam.pos;
+            let mut g: f64 = (self.cfg.ground)(p.x as f64, p.z as f64);
+            for ahead in [40.0f32, 90.0, 160.0] {
+                let q = p + heading * ahead;
+                g = g.max((self.cfg.ground)(q.x as f64, q.z as f64));
+            }
+            let want = g as f32 + 34.0;
+            self.cam.pos.y += (want - self.cam.pos.y) * (step * 1.5).min(1.0);
+            self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
             if t > self.cfg.bench_secs {
                 self.exit_requested = true;
             }

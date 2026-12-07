@@ -52,6 +52,8 @@ struct Args {
     flicker: u32,
     no_stream: bool,
     settle: bool,
+    exact_stream: bool,
+    bench_speed: f32,
     stream_test: Option<Vec3>,
 }
 
@@ -87,6 +89,8 @@ fn parse_args() -> Args {
         flicker: 0,
         no_stream: false,
         settle: false,
+        exact_stream: false,
+        bench_speed: 40.0,
         stream_test: None,
     };
     let vec3 = |s: String| {
@@ -127,6 +131,8 @@ fn parse_args() -> Args {
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
             "--settle" => a.settle = true,
+            "--exact-stream" => a.exact_stream = true,
+            "--bench-speed" => a.bench_speed = val().parse().unwrap(),
             "--stream-test" => a.stream_test = Some(vec3(val())),
             other => panic!("unknown flag {other}"),
         }
@@ -310,8 +316,12 @@ fn stream_test(
         use std::sync::atomic::Ordering::Relaxed;
         let st = streamer.stats();
         log::info!(
-            "settled in {:.2}s: {} refined, {} coarsened, {} probes found content, {:.1} MB of GPU writes, {} passes, {} out-of-space",
+            "settled in {:.2}s (plan {:.2} select {:.2} generate {:.2} apply {:.2}): {} refined, {} coarsened, {} probes found content, {:.1} MB of GPU writes, {} passes, {} out-of-space",
             t0.elapsed().as_secs_f32(),
+            st.plan_us.load(Relaxed) as f32 * 1e-6,
+            st.select_us.load(Relaxed) as f32 * 1e-6,
+            st.gen_us.load(Relaxed) as f32 * 1e-6,
+            st.apply_us.load(Relaxed) as f32 * 1e-6,
             st.refined.load(Relaxed),
             st.coarsened.load(Relaxed),
             st.probed.load(Relaxed),
@@ -321,6 +331,9 @@ fn stream_test(
         );
     }
     let _ = far_root;
+    if std::env::var_os("LV_STREAM_ONLY").is_some() {
+        return Ok(()); // timing run: skip the comparison builds
+    }
     let mut ok = true;
     for (i, ((src, p), (root, size))) in params.iter().zip(&roots).enumerate() {
         let name = if i == 0 { "near" } else { "far" };
@@ -404,7 +417,8 @@ fn main() -> Result<()> {
 
     let mut world = cached_world(
         &format!(
-            "alpine14n|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+            "alpine|{:016x}|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
+            voxel_engine::cache::content_fingerprint(),
             args.seed, args.depth, gen_angle, pos.x, pos.y, pos.z
         ),
         "near",
@@ -446,7 +460,8 @@ fn main() -> Result<()> {
         );
         let far_world = cached_world(
             &format!(
-                "alpine14far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+                "alpine|{:016x}|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
+                voxel_engine::cache::content_fingerprint(),
                 args.seed, gen_angle, pos.x, pos.y, pos.z, far_offset
             ),
             "far",
@@ -541,8 +556,8 @@ fn main() -> Result<()> {
 
     // The world goes to the GPU with room for the streamer to work in; the
     // CPU keeps the node tree (planning, camera clearance) and the normals.
-    let node_cap = (world.nodes.len() as f64 * 1.15) as u32 + (2 << 20);
-    let mat_cap = (world.material_count as f64 * 1.15) as u32 + (32 << 20);
+    let node_cap = (world.nodes.len() as f64 * 1.2) as u32 + (2 << 20);
+    let mat_cap = (world.material_count as f64 * 1.2) as u32 + (32 << 20);
     let mut gpu_world = GpuWorld::new(&mut gpu, &world, node_cap, mat_cap)?;
     log::info!(
         "world on GPU: {:.2} GB in use, {:.2} GB reserved",
@@ -560,7 +575,8 @@ fn main() -> Result<()> {
         registry: registry.clone(),
         gen_angle,
         built_for: vec_f64(pos),
-        hysteresis: None,
+        // without hysteresis a settled tree is exactly a fresh build
+        hysteresis: args.exact_stream.then_some(1.0),
     });
     drop(world);
     let streaming = !args.no_stream;
@@ -582,6 +598,11 @@ fn main() -> Result<()> {
                 bench_secs: args.bench_secs,
                 world: world_info,
                 streaming,
+                ground: {
+                    let src = near_src.clone();
+                    Arc::new(move |x, z| src.height_m(x, z, 1.0).0)
+                },
+                bench_speed: args.bench_speed,
                 materials: registry,
                 env,
                 light_budget: args.light_budget,
@@ -657,16 +678,32 @@ fn main() -> Result<()> {
             }
             times.push(frame(&mut renderer, camera)?);
         }
+        if args.path.is_some() {
+            log::info!(
+                "path ends at --pos {:.3},{:.3},{:.3} --yaw {:.4} --pitch {:.4}",
+                camera.pos.x,
+                camera.pos.y,
+                camera.pos.z,
+                camera.yaw.to_degrees(),
+                camera.pitch.to_degrees()
+            );
+        }
+        if let Ok(pre) = std::env::var("LV_PRE_SETTLE") {
+            // diagnostic: the frame as it is when the motion stops
+            let px = renderer.read_pixels(&gpu)?;
+            save_png(std::path::Path::new(&pre), args.width, args.height, &px)?;
+        }
         if args.settle && streaming {
             // hold the final view until the LOD has caught up, then long
             // enough for lighting and the temporal resolve to converge
+            // (history weighs 0.96 per traced frame: 240 frames leave 0.7%)
             let t0 = std::time::Instant::now();
             let mut extra = 0;
             while !streamer.settled() {
                 frame(&mut renderer, camera)?;
                 extra += 1;
             }
-            for _ in 0..64 {
+            for _ in 0..240 {
                 frame(&mut renderer, camera)?;
             }
             log::info!(

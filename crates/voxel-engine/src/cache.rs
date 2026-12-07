@@ -8,6 +8,29 @@ use std::path::PathBuf;
 
 const MAGIC: u64 = 0x4C56_5758_0006; // LVWX v6
 
+/// Fingerprint of the code that decides what a built world contains: the
+/// content generator, its noise, the tree builder and the material table.
+/// It is part of every cache key, so a world built by an older version of
+/// any of them is never loaded as if it were current. (A stale world looks
+/// plausible on its own and only shows up as streamed and fresh trees
+/// disagreeing in places the streamer never touched.)
+pub fn content_fingerprint() -> u64 {
+    const SOURCES: [&str; 5] = [
+        include_str!("alpine.rs"),
+        include_str!("noise.rs"),
+        include_str!("world.rs"),
+        include_str!("material.rs"),
+        include_str!("source.rs"),
+    ];
+    let mut h = 0xcbf2_9ce4_8422_2325u64; // FNV-1a
+    for src in SOURCES {
+        for b in src.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub fn cache_path(key: &str) -> PathBuf {
     let mut h = 0xcbf29ce484222325u64;
     for b in key.bytes() {

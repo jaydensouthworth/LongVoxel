@@ -269,10 +269,19 @@ const RCACHE_BITS: u32 = 15;
 thread_local! {
     static RCACHE: std::cell::RefCell<Vec<REntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static HCACHE: std::cell::RefCell<Vec<HEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LTILES: std::cell::RefCell<Vec<LEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static TCACHE: std::cell::RefCell<Vec<TEntry>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Catmull-Rom through p1 and p2 at parameter t.
 #[inline]
+fn cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    ((a * t + b) * t + c) * t + p1
+}
+
 fn mix3(a: u64, b: u64, c: u64) -> u64 {
     let mut k = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ b.rotate_left(32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
@@ -280,6 +289,57 @@ fn mix3(a: u64, b: u64, c: u64) -> u64 {
     k ^= k >> 32;
     k = k.wrapping_mul(0xD6E8_FEB8_6659_FD93);
     k ^ (k >> 32)
+}
+
+/// Spacing of the fine height lattice, meters: the centres of 4-voxel
+/// cells. The terrain's shortest wavelength is about 1.5 m (the 2.56 m
+/// detail octave under the strongest domain warp), so sampling it per
+/// 6.25 cm voxel column evaluates ~28 noise octaves 256 times a square
+/// meter for a surface that 16 samples describe to within a millimetre
+/// (a voxel at worst, where the knife-edge crest of a ridged octave is
+/// rounded). Below this spacing the terrain *is* the Catmull-Rom surface
+/// through the lattice: exact at lattice points (so 25 cm cells and
+/// voxels agree there), smooth between, and the same for every thread
+/// that asks.
+const LAT_M: f64 = 0.25;
+/// Lattice points per tile side (a tile covers 8 m x 8 m).
+const TILE: i64 = 32;
+/// Stored span: one extra point before and two after, so any point inside
+/// the tile interpolates without touching a neighbour.
+const TILE_SPAN: usize = TILE as usize + 3;
+/// Tiles kept per shard before the shard starts over (64 shards; a tile
+/// is 4.9 KB, so this is at most ~150 MB of recomputable data).
+const TILE_SHARD_CAP: usize = 480;
+
+struct HTile {
+    h: Box<[f32]>,
+}
+
+/// Shared store of height tiles. Columns are revisited by every block
+/// stacked above them and by every thread generating nearby blocks; the
+/// tile is computed once.
+struct HeightLattice {
+    id: u64,
+    shards: Vec<std::sync::Mutex<std::collections::HashMap<(i64, i64), std::sync::Arc<HTile>>>>,
+}
+
+impl HeightLattice {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            shards: (0..64).map(|_| Default::default()).collect(),
+        }
+    }
+}
+
+const LTILE_BITS: u32 = 7;
+
+struct LEntry {
+    id: u64,
+    tx: i64,
+    tz: i64,
+    tile: Option<std::sync::Arc<HTile>>,
 }
 
 pub struct AlpineSource {
@@ -296,6 +356,7 @@ pub struct AlpineSource {
     detail_octs: Vec<Octave>,   // fine surface detail
     warp_octs: Vec<Octave>,     // domain warp field
     mask_wavelength: f64,
+    lattice: std::sync::Arc<HeightLattice>,
 }
 
 impl AlpineSource {
@@ -315,6 +376,7 @@ impl AlpineSource {
             detail_octs: make_octaves(60.0, 5.0, 5, 2.2, 0.5),
             warp_octs: make_octaves(4_000.0, 450.0, 3, 2.0, 0.5),
             mask_wavelength: 30_000.0,
+            lattice: std::sync::Arc::new(HeightLattice::new()),
         }
     }
 
@@ -332,6 +394,107 @@ impl AlpineSource {
     /// octaves finer than it are skipped. Returns (height, skipped_amp).
     /// Thread-locally memoized on the exact sample point.
     pub fn height_m(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
+        if step_m <= LAT_M {
+            // every octave is resolved at the lattice spacing
+            return (self.height_fine(x, z), 0.0);
+        }
+        self.height_analytic(x, z, step_m)
+    }
+
+    /// The fine terrain surface: Catmull-Rom through the height lattice.
+    fn height_fine(&self, x: f64, z: f64) -> f64 {
+        let (u, w) = (x / LAT_M - 0.5, z / LAT_M - 0.5);
+        let (fu, fw) = (u.floor(), w.floor());
+        let (i, j) = (fu as i64, fw as i64);
+        let (tx, tz) = (i.div_euclid(TILE), j.div_euclid(TILE));
+        let (lx, lz) = ((i - tx * TILE) as usize, (j - tz * TILE) as usize);
+        let (a, b) = ((u - fu) as f32, (w - fw) as f32);
+        self.with_tile(tx, tz, |t| {
+            // stored index 0 is lattice point -1 of the tile
+            let row = |r: usize| -> f32 {
+                let o = (lz + r) * TILE_SPAN + lx;
+                if a == 0.0 {
+                    t[o + 1]
+                } else {
+                    cubic(t[o], t[o + 1], t[o + 2], t[o + 3], a)
+                }
+            };
+            if b == 0.0 {
+                row(1) as f64
+            } else {
+                cubic(row(0), row(1), row(2), row(3), b) as f64
+            }
+        })
+    }
+
+    /// Run `f` on the height tile (tx, tz), computing it if nobody has.
+    fn with_tile<R>(&self, tx: i64, tz: i64, f: impl FnOnce(&[f32]) -> R) -> R {
+        let id = self.lattice.id;
+        let slot = (mix3(tx as u64, tz as u64, id) >> (64 - LTILE_BITS)) as usize;
+        // this thread's recent tiles: no lock, no reference counting
+        let local = LTILES.with(|c| {
+            let c = c.borrow();
+            match c.get(slot) {
+                Some(e) if e.id == id && e.tx == tx && e.tz == tz => e.tile.clone(),
+                _ => None,
+            }
+        });
+        let tile = match local {
+            Some(t) => t,
+            None => {
+                let shard = &self.lattice.shards[(mix3(tz as u64, tx as u64, 7) >> 58) as usize];
+                let found = shard.lock().unwrap().get(&(tx, tz)).cloned();
+                let t = match found {
+                    Some(t) => t,
+                    None => {
+                        // computed outside the lock; if two threads race,
+                        // both get the same numbers
+                        let t = std::sync::Arc::new(self.compute_tile(tx, tz));
+                        let mut m = shard.lock().unwrap();
+                        if m.len() >= TILE_SHARD_CAP {
+                            m.clear();
+                        }
+                        m.entry((tx, tz)).or_insert(t).clone()
+                    }
+                };
+                LTILES.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.is_empty() {
+                        c.resize_with(1 << LTILE_BITS, || LEntry {
+                            id: 0,
+                            tx: 0,
+                            tz: 0,
+                            tile: None,
+                        });
+                    }
+                    c[slot] = LEntry {
+                        id,
+                        tx,
+                        tz,
+                        tile: Some(t.clone()),
+                    };
+                });
+                t
+            }
+        };
+        f(&tile.h)
+    }
+
+    fn compute_tile(&self, tx: i64, tz: i64) -> HTile {
+        let mut h = vec![0f32; TILE_SPAN * TILE_SPAN].into_boxed_slice();
+        for r in 0..TILE_SPAN {
+            let z = ((tz * TILE + r as i64 - 1) as f64 + 0.5) * LAT_M;
+            for c in 0..TILE_SPAN {
+                let x = ((tx * TILE + c as i64 - 1) as f64 + 0.5) * LAT_M;
+                h[r * TILE_SPAN + c] = self.height_uncached(x, z, LAT_M).0 as f32;
+            }
+        }
+        HTile { h }
+    }
+
+    /// The terrain function itself at one point, octaves finer than
+    /// `step_m` skipped. Thread-locally memoized on the exact sample point.
+    fn height_analytic(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
         let (xb, zb) = (x.to_bits(), z.to_bits());
         let tag = step_m.to_bits() ^ self.seed.wrapping_mul(0x1656_67B1_9E37_79F9);
         let idx = (mix3(xb, zb, tag) >> (64 - HCACHE_BITS)) as usize;
@@ -692,7 +855,10 @@ impl AlpineSource {
             return None;
         }
         // root at the true (full-detail) surface so trunks meet the ground
-        let (ground, _) = self.height_m(x, z, VOXEL_SIZE_M as f64);
+        // (the terrain function itself, not the lattice surface: they
+        // agree to a centimetre or two, and a tile per distant tree would
+        // cost a thousand times the answer)
+        let (ground, _) = self.height_analytic(x, z, LAT_M);
         // species mix shifts with altitude: spruce stands in the valleys,
         // larch and arolla pine toward the treeline
         let treeline = self.snow_line(x, z) - 520.0;
@@ -1246,4 +1412,47 @@ fn tree_cell_mat(t: &Tree, x: f64, y_mid: f64, z: f64, cell_m: f64) -> Option<u8
     } else {
         mid
     })
+}
+
+#[cfg(test)]
+mod lattice_tests {
+    use super::*;
+
+    /// How far the lattice surface strays from the terrain function, and
+    /// that it is exact at lattice points.
+    #[test]
+    fn lattice_error() {
+        let src = AlpineSource::new(1);
+        let mut worst: f64 = 0.0;
+        let mut sum = 0.0;
+        let mut n = 0u32;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for patch in 0..400 {
+            // patches all over the world, a few meters each
+            let (px, pz) = (2000.0 + rnd() * 60000.0, 2000.0 + rnd() * 60000.0);
+            for _ in 0..500 {
+                let (x, z) = (px + rnd() * 6.0, pz + rnd() * 6.0);
+                let fine = src.height_m(x, z, VOXEL_SIZE_M as f64).0;
+                let exact = src.height_uncached(x, z, LAT_M).0;
+                let e = (fine - exact).abs();
+                worst = worst.max(e);
+                sum += e;
+                n += 1;
+            }
+            // on the lattice the two are the same number (to f32)
+            let x = ((px / LAT_M).floor() + 0.5) * LAT_M;
+            let z = ((pz / LAT_M).floor() + 0.5) * LAT_M;
+            let d = (src.height_m(x, z, LAT_M).0 - src.height_uncached(x, z, LAT_M).0).abs();
+            assert!(d < 1e-3, "patch {patch}: lattice point off by {d}");
+        }
+        println!("lattice error: worst {:.4} m, mean {:.5} m over {n} samples", worst, sum / n as f64);
+        // a millimetre on open ground; up to a voxel where a ridged
+        // octave's knife-edge crest is rounded over one lattice step
+        assert!(sum / (n as f64) < 0.002, "lattice surface is off by {} m on average", sum / n as f64);
+        assert!(worst < 0.10, "lattice surface strays {worst} m from the terrain function");
+    }
 }

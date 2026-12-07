@@ -32,6 +32,24 @@ layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 
 const float MAX_SAMPLES = 48.0;
 
+// The history image keeps 11 significant bits per channel. A blend that
+// moves a value by less than half of its last bit would round straight
+// back, and with a blend weight of 0.04 that happens once history is
+// within 1.5/255 of the truth: it stops converging and whatever the pixel
+// showed before stays as a faint ghost. Rounding up or down at random in
+// proportion to the remainder is right on average, so the mean keeps
+// moving however small the steps. The rounding is done here, onto values
+// the image can hold exactly: how a driver rounds on store is its own
+// business (truncation, as it turns out, which on its own drags every
+// pixel 1.5/255 dark).
+vec3 unbiasedHalf(vec3 c, uvec2 pix) {
+    uint h = pcgHash(pix.x + pix.y * 8192u + uint(pc.misc2.z) * 67108864u);
+    vec3 rnd = vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u))
+        * (1.0 / 1024.0);
+    vec3 stepSize = exp2(floor(log2(max(c, vec3(1e-4)))) - 10.0);
+    return floor(c / stepSize + rnd) * stepSize;
+}
+
 vec3 prevRay(vec2 pixelCenter, vec2 res) {
     vec2 uv = pixelCenter / res * 2.0 - 1.0;
     uv.y = -uv.y;
@@ -131,7 +149,7 @@ void main() {
             // while the image is moving so resampled history cannot smear
             float aMin = mix(0.04, 0.12, clamp(motion * 4.0, 0.0, 1.0));
             float a = max(1.0 / (h.a + 1.0), aMin);
-            col = mix(h.rgb, cur, a);
+            col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
         } else {
             col = cur;

@@ -81,6 +81,35 @@ pub(crate) enum BNode {
 }
 
 impl BNode {
+    /// Which faces of its region (-x, +x, -y, +y, -z, +z) the node's
+    /// content reaches.
+    pub(crate) fn faces(&self) -> [bool; 6] {
+        match self {
+            BNode::Homog { .. } => [true; 6],
+            BNode::Leaf { mask, .. } => FACE_CELLS.map(|f| mask & f != 0),
+            BNode::Inner { mask, children, .. } => {
+                let mut out = [false; 6];
+                let mut rank = 0;
+                for bit in 0..64 {
+                    if mask & (1u64 << bit) == 0 {
+                        continue;
+                    }
+                    let child = &children[rank];
+                    rank += 1;
+                    for (f, face) in FACE_CELLS.iter().enumerate() {
+                        if face & (1u64 << bit) != 0 {
+                            out[f] |= match child {
+                                BNode::Leaf { mask: m, .. } => m & face != 0,
+                                _ => true,
+                            };
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
     fn avg(&self) -> [f32; 3] {
         match self {
             BNode::Leaf { avg, .. } | BNode::Homog { avg, .. } | BNode::Inner { avg, .. } => *avg,
@@ -266,6 +295,21 @@ pub(crate) fn subdivide(
         (0..64usize).map(build_child).collect()
     };
 
+    assemble(reg, results)
+}
+
+/// Cells of a 4x4x4 mask lying on each face: -x, +x, -y, +y, -z, +z.
+pub(crate) const FACE_CELLS: [u64; 6] = [
+    0x1111_1111_1111_1111,
+    0x8888_8888_8888_8888,
+    0x000F_000F_000F_000F,
+    0xF000_F000_F000_F000,
+    0x0000_0000_0000_FFFF,
+    0xFFFF_0000_0000_0000,
+];
+
+/// One interior node from its 64 child regions' results.
+fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode> {
     let mut mask = 0u64;
     let mut children = Vec::new();
     let mut acc = [0f32; 3];

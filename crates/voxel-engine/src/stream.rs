@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 /// Coarsen only once a node's cells are this much smaller than a pixel, so
 /// a camera hovering at a boundary does not make blocks flip back and forth.
-const COARSEN_HYSTERESIS: f64 = 0.8;
+const COARSEN_HYSTERESIS: f64 = 0.88;
 /// Tasks generated per pass. Small enough that a pass takes tens of
 /// milliseconds and the next one sees the camera's new position.
 const BATCH: usize = 3072;
@@ -167,6 +167,12 @@ pub struct StreamStats {
     pub mats_top: AtomicUsize,
     pub out_of_space: AtomicU64,
     pub passes: AtomicU64,
+    /// Time spent per stage, microseconds (planning, choosing a batch,
+    /// generating content, patching the tree).
+    pub plan_us: AtomicU64,
+    pub select_us: AtomicU64,
+    pub gen_us: AtomicU64,
+    pub apply_us: AtomicU64,
 }
 
 struct Shared {
@@ -186,6 +192,8 @@ struct Shared {
 pub struct Streamer {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Position and result of the last clearance query.
+    last_clearance: Mutex<([f64; 3], f32)>,
 }
 
 /// Everything the streamer needs to take over a built world.
@@ -239,6 +247,8 @@ impl Streamer {
             pending: HashMap::new(),
             recheck: Vec::new(),
             last_cam: init.built_for,
+            seen_out_of_space: 0,
+            rebuild: Vec::new(),
         };
         let thread = std::thread::Builder::new()
             .name("lod-stream".into())
@@ -247,6 +257,7 @@ impl Streamer {
         Self {
             shared,
             thread: Some(thread),
+            last_clearance: Mutex::new(([0.0; 3], 0.0)),
         }
     }
 
@@ -290,9 +301,19 @@ impl Streamer {
     }
 
     /// Empty distance around `p` (near-tree voxels); see [`clearance`].
+    /// Never waits for the streamer: if it is in the middle of changing
+    /// the tree, the last answer is reused, shrunk by how far `p` moved.
     pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
-        let nodes = self.shared.nodes.read().unwrap();
-        clearance(&nodes, 0, self.shared.near_root_size, p)
+        let mut last = self.last_clearance.lock().unwrap();
+        let value = match self.shared.nodes.try_read() {
+            Ok(nodes) => clearance(&nodes, 0, self.shared.near_root_size, p),
+            Err(_) => {
+                let moved = (0..3).map(|a| (p[a] - last.0[a]).powi(2)).sum::<f64>().sqrt();
+                (last.1 - moved as f32).max(0.0)
+            }
+        };
+        *last = (p, value);
+        value
     }
 
     /// Run `f` over the current node array (tests, diagnostics).
@@ -409,40 +430,19 @@ fn locate_slot(
     }
 }
 
-/// Which faces of its region (-x, +x, -y, +y, -z, +z) does a freshly built
-/// interior node's content touch?
-fn faces_touched(node: &BNode) -> [bool; 6] {
-    // cells of a 4x4x4 mask lying on each face
-    const FACE: [u64; 6] = [
-        0x1111_1111_1111_1111, // x = 0
-        0x8888_8888_8888_8888, // x = 3
-        0x000F_000F_000F_000F, // y = 0
-        0xF000_F000_F000_F000, // y = 3
-        0x0000_0000_0000_FFFF, // z = 0
-        0xFFFF_0000_0000_0000, // z = 3
-    ];
-    let mut out = [false; 6];
-    let BNode::Inner { mask, children, .. } = node else {
-        return out;
-    };
-    let mut rank = 0;
-    for bit in 0..64 {
-        if mask & (1u64 << bit) == 0 {
-            continue;
-        }
-        let child = &children[rank];
-        rank += 1;
-        for (f, face) in FACE.iter().enumerate() {
-            if face & (1u64 << bit) == 0 {
-                continue;
-            }
-            out[f] |= match child {
-                BNode::Leaf { mask: m, .. } => m & face != 0,
-                _ => true,
-            };
-        }
-    }
-    out
+/// Diagnostic: LV_TRACE_KEY="tree,x,y,z,size" logs every change the
+/// streamer makes to that region, the regions inside it and around it.
+fn trace_key() -> Option<Key> {
+    static KEY: std::sync::OnceLock<Option<Key>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        let v = std::env::var("LV_TRACE_KEY").ok()?;
+        let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 5).then(|| Key {
+            tree: n[0] as u8,
+            origin: [n[1], n[2], n[3]],
+            size: n[4],
+        })
+    })
 }
 
 struct Worker {
@@ -459,6 +459,10 @@ struct Worker {
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
     last_cam: [f64; 3],
+    seen_out_of_space: u64,
+    /// Slots left empty because the last thing known about them vanished
+    /// (see `apply`): to be derived from the source again.
+    rebuild: Vec<Key>,
 }
 
 impl Worker {
@@ -485,8 +489,14 @@ impl Worker {
                 std::thread::sleep(nap);
                 continue;
             }
+            let t0 = std::time::Instant::now();
             self.plan(cam);
+            let t1 = std::time::Instant::now();
             let batch = self.select(cam);
+            let t2 = std::time::Instant::now();
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+            self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
+            self.shared.stats.select_us.fetch_add(us(t1, t2), Ordering::Relaxed);
             self.shared.stats.pending.store(self.pending.len(), Ordering::Relaxed);
             if batch.is_empty() {
                 self.shared.planned_gen.store(cam_gen, Ordering::Relaxed);
@@ -537,17 +547,42 @@ impl Worker {
                     .collect()
             });
 
+            let t3 = std::time::Instant::now();
+            self.shared.stats.gen_us.fetch_add(us(t2, t3), Ordering::Relaxed);
             let mut writes = Vec::new();
-            {
-                let shared = self.shared.clone();
+            let shared = self.shared.clone();
+            let mut results = results.into_iter().peekable();
+            // the tree is locked for a few dozen patches at a time, so a
+            // reader (the renderer's clearance query) is never held off
+            // for more than a fraction of a millisecond
+            while results.peek().is_some() {
                 let mut nodes = shared.nodes.write().unwrap();
-                for (t, node) in results {
+                for (t, node) in results.by_ref().take(48) {
                     // where does the new content reach the edge of its region?
                     let touched = match (&node, t.kind) {
-                        (Some(n), Kind::Refine | Kind::Probe) => faces_touched(n),
+                        (Some(n), Kind::Refine | Kind::Probe) => n.faces(),
                         _ => [false; 6],
                     };
-                    if !self.apply(&mut nodes, &t, node, &mut writes) {
+                    let traced = trace_key().is_some_and(|k| {
+                        k.tree == t.key.tree && {
+                            let (a, b) = if k.size <= t.key.size { (k, t.key) } else { (t.key, k) };
+                            (0..3).all(|i| a.origin[i] >= b.origin[i] && a.origin[i] + a.size <= b.origin[i] + b.size)
+                        }
+                    });
+                    let what = match &node {
+                        None => "nothing",
+                        Some(BNode::Inner { .. }) => "inner",
+                        Some(BNode::Leaf { .. }) => "leaf",
+                        Some(BNode::Homog { .. }) => "homog",
+                    };
+                    let applied = self.apply(&mut nodes, &t, node, &mut writes);
+                    if traced {
+                        log::info!(
+                            "trace: {:?} {:?} size {} levels {} -> {what}, applied {applied}",
+                            t.kind, t.key.origin, t.key.size, t.levels
+                        );
+                    }
+                    if !applied {
                         continue;
                     }
                     self.merge_up(&mut nodes, t.key, &mut writes);
@@ -583,12 +618,42 @@ impl Worker {
                                 key,
                                 kind: Kind::Probe,
                                 prio: t.prio,
-                                levels: t.levels + extra,
+                                levels: t.levels.saturating_add(extra),
                             });
                         }
                     }
                 }
             }
+            // emptied regions: the outermost of each chain, built by the
+            // full LOD rule, ahead of everything else
+            let mut rebuild = std::mem::take(&mut self.rebuild);
+            rebuild.sort_unstable_by_key(|k| std::cmp::Reverse(k.size));
+            let mut kept: Vec<Key> = Vec::new();
+            for key in rebuild {
+                let inside_one = kept.iter().any(|k| {
+                    k.tree == key.tree
+                        && (0..3).all(|a| {
+                            key.origin[a] >= k.origin[a]
+                                && key.origin[a] + key.size <= k.origin[a] + k.size
+                        })
+                });
+                if !inside_one {
+                    kept.push(key);
+                    self.pending.insert(
+                        key,
+                        Task {
+                            key,
+                            kind: Kind::Probe,
+                            prio: f32::MAX,
+                            levels: u32::MAX,
+                        },
+                    );
+                }
+            }
+            self.shared
+                .stats
+                .apply_us
+                .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
             let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
             self.shared.stats.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.shared.queue.lock().unwrap().extend(writes);
@@ -776,14 +841,30 @@ impl Worker {
         };
         // worst refinements first; a quarter of a full batch is coarsening,
         // so memory is handed back even while the camera keeps moving
-        let (mut refine, coarsen): (Vec<Task>, Vec<Task>) = self
-            .pending
-            .values()
-            .copied()
-            .partition(|t| t.kind != Kind::Coarsen);
-        refine.sort_unstable_by(|a, b| b.prio.partial_cmp(&a.prio).unwrap());
+        // out of room: hand memory back before asking for more
+        let oos = self.shared.stats.out_of_space.load(Ordering::Relaxed);
+        let starved = oos != self.seen_out_of_space;
+        self.seen_out_of_space = oos;
+        let mut refine: Vec<Task> = Vec::new();
+        let mut coarsen: Vec<Task> = Vec::new();
+        let coarsen_cap = if starved { BATCH } else { BATCH / 4 };
+        for t in self.pending.values() {
+            if t.kind != Kind::Coarsen {
+                refine.push(*t);
+            } else if coarsen.len() < coarsen_cap * 2 {
+                coarsen.push(*t); // any will do: coarsening has no order
+            }
+        }
+        // only the head of the list is needed in order (twice a batch, as
+        // some will turn out to be stale)
+        let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
+        if refine.len() > BATCH * 2 {
+            refine.select_nth_unstable_by(BATCH * 2, by_prio);
+            refine.truncate(BATCH * 2);
+        }
+        refine.sort_unstable_by(by_prio);
         let mut batch = Vec::with_capacity(BATCH);
-        let coarsen_share = coarsen.len().min(BATCH / 4);
+        let coarsen_share = coarsen.len().min(coarsen_cap);
         for mut t in refine {
             if batch.len() >= BATCH - coarsen_share {
                 break;
@@ -1065,6 +1146,21 @@ impl Worker {
                 // and any ancestor that empties with it
                 let mut level = path.len() - 1;
                 loop {
+                    if level < path.len() - 1 && level > 0 {
+                        // An ancestor is going with it. Its other slots were
+                        // empty because finer sampling had found nothing in
+                        // them, and with its last child gone nothing is
+                        // known about the region at any resolution: at the
+                        // level it is now seen at, the source may well put
+                        // something there. Ask it again.
+                        let up = (path.len() - 1 - level) as u32;
+                        let size = t.key.size * 4i64.pow(up);
+                        self.rebuild.push(Key {
+                            tree: t.key.tree,
+                            origin: t.key.origin.map(|o| o.div_euclid(size) * size),
+                            size,
+                        });
+                    }
                     if level == 0 {
                         // the root has nothing left
                         nodes[root as usize].mask = [0, 0];
