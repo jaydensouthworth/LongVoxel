@@ -30,6 +30,10 @@ const STEP_MS: [f32; RATES - 1] = [0.9, 0.5];
 /// (seconds); the wait doubles each time it fails again, up to the most.
 const RETRY_S: f32 = 4.0;
 const RETRY_MOST_S: f32 = 60.0;
+/// The first seconds are not judged: pipelines warming, the world's first
+/// uploads. (Judged, they sent every run down a rate in its first half
+/// second, to stay there.)
+const WARM_S: f32 = 3.0;
 
 pub struct Governor {
     /// No more than one frame in a hundred is to take longer (ms).
@@ -51,6 +55,8 @@ pub struct Governor {
     /// (for the record)
     frames: [u64; RATES],
     switches: u32,
+    /// How long it has been at work (seconds).
+    age_s: f32,
 }
 
 impl Governor {
@@ -70,6 +76,7 @@ impl Governor {
             retry_s: [RETRY_S; RATES - 1],
             frames: [0; RATES],
             switches: 0,
+            age_s: 0.0,
         }
     }
 
@@ -93,6 +100,10 @@ impl Governor {
     /// quarter of the image, 1: an eighth, 2: a sixteenth)?
     pub fn frame(&mut self, dt_s: f32) -> usize {
         self.frames[self.rate] += 1;
+        if self.age_s < WARM_S {
+            self.age_s += dt_s;
+            return self.rate;
+        }
         self.since_switch_s += dt_s;
         self.recent.push_back(dt_s * 1e3);
         self.span_s += dt_s;
@@ -163,11 +174,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_seconds_are_not_judged() {
+        // three seconds of frames far under the floor, then frames that
+        // hold a quarter: it has not gone down for the first
+        let mut g = Governor::new(250.0);
+        run(&mut g, [9.0, 9.0, 9.0], 5.0, 2.9);
+        assert_eq!((g.rate, g.record().1), (1, 0));
+        run(&mut g, [3.0, 2.2, 1.8], 0.5, 30.0);
+        assert_eq!(g.rate, 0);
+    }
+
+    #[test]
     fn a_quarter_where_it_holds_the_floor() {
         // quarter frames of 3.0 ms, the slowest 3.5: inside a floor of 250
         let mut g = Governor::new(250.0);
-        let share = run(&mut g, [3.0, 2.2, 1.8], 0.5, 30.0);
-        // (it begins at an eighth and is at a quarter after the first wait)
+        let share = run(&mut g, [3.0, 2.2, 1.8], 0.5, 60.0);
+        // (it begins at an eighth and is at a quarter after its first
+        // seconds and the first wait)
         assert!(share[0] > 0.8 && share[2] == 0.0, "{share:?}");
         assert_eq!(g.record().1, 1);
     }
@@ -186,7 +209,7 @@ mod tests {
         // an eighth's slowest frames are 4.2 ms; a sixteenth's, 3.7
         let mut g = Governor::new(250.0);
         let share = run(&mut g, [3.3, 2.5, 2.0], 1.7, 60.0);
-        assert!(share[2] > 0.97, "{share:?}");
+        assert!(share[2] > 0.9, "{share:?}");
         assert!(g.record().1 <= 2, "{}", g.record().1);
     }
 

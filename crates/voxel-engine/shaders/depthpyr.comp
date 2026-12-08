@@ -81,8 +81,15 @@ void main() {
         if (pc.wind.z > 0.0 && pc.misc.x >= 1.5) {
             // (and every tile takes a turn there, one frame in sixteen:
             // how the pass comes to hear of grass that has just come
-            // within reach)
-            if (((uint(pc.misc.x) + tile * 7u) & 15u) == 0u) pass = 1u;
+            // within reach - if anything in or around the tile is that
+            // near at all: over the treetops nothing is, and the turns
+            // were a twentieth of a millisecond for nothing)
+            if (((uint(pc.misc.x) + tile * 7u) & 15u) == 0u) {
+                uvec2 px = (uvec2(gid) * 2u + 1u) * (res / (tilesAcross * 2u) + 1u);
+                ivec2 s7 = pyrSize(7);
+                ivec2 b7 = clamp(ivec2(px) >> 7, ivec2(0), s7 - 1);
+                if (pyr[pyrOffset(7, true) + b7.y * s7.x + b7.x] < pc.wind2.x * 1.15 + 32.0) pass = 1u;
+            }
             // ... or in a tile beside it: a ray of the sway pass that
             // comes among voxels the wind moves marks its tile with the
             // frame's number (trace.comp). And for a while after: a
