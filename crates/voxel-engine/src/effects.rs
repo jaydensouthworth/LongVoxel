@@ -611,11 +611,43 @@ impl Effects {
             let steep = [to_sun[0], to_sun[1] + 2.0, to_sun[2]];
             let sl = (steep[0] * steep[0] + steep[1] * steep[1] + steep[2] * steep[2]).sqrt();
             let light = steep.map(|v| v / sl);
-            for z in 0..cells[2] {
-                for x in 0..cells[0] {
+            let (nx, nz) = (cells[0], cells[2]);
+            let mut shade = vec![1.0f32; nx * nz];
+            for z in 0..nz {
+                for x in 0..nx {
                     let foot = [(x as f32 + 0.5) * cell - r, -0.5 * cell, (z as f32 + 0.5) * cell - r];
-                    let through = (-0.45 * along(foot, light)).exp();
-                    rgba[at(ci, x, gy - 1, z) + 3] = (through * 255.0).round() as u8;
+                    shade[x + nx * z] = (-0.45 * along(foot, light)).exp();
+                }
+            }
+            // A cloud's edge is wisps, and what lies under it is lit by
+            // more than one point of the sky: its shadow has no outline.
+            // Each column's is spread over the columns about it, three
+            // times over (seven columns from side to side: 35 m of a
+            // cloud in 5 m cells).
+            for _ in 0..3 {
+                let before = shade.clone();
+                let get = |x: i64, z: i64| {
+                    if x < 0 || z < 0 || x >= nx as i64 || z >= nz as i64 {
+                        1.0
+                    } else {
+                        before[x as usize + nx * z as usize]
+                    }
+                };
+                for z in 0..nz as i64 {
+                    for x in 0..nx as i64 {
+                        let mut sum = 0.0;
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                sum += get(x + dx, z + dz);
+                            }
+                        }
+                        shade[x as usize + nx * z as usize] = sum / 9.0;
+                    }
+                }
+            }
+            for z in 0..nz {
+                for x in 0..nx {
+                    rgba[at(ci, x, gy - 1, z) + 3] = (shade[x + nx * z] * 255.0).round() as u8;
                 }
             }
         }

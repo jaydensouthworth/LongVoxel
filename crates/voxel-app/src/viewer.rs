@@ -777,12 +777,19 @@ impl App {
             // frame's uploads and recording were time the GPU stood idle:
             // a sixth of a millisecond on average, half a millisecond in
             // the frames that carry the most streamed data - the slowest.
-            if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
-                if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
-                    self.needs_recreate = true;
+            // (experiment, LV_SUBMIT_FIRST: this frame is handed to the GPU
+            // before the last is presented, so that the GPU has it the
+            // moment the last is done)
+            let submit_first = std::env::var_os("LV_SUBMIT_FIRST").is_some() && swap.two_held;
+            let mut t_presented = Instant::now();
+            if !submit_first {
+                if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+                    if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
+                        self.needs_recreate = true;
+                    }
                 }
+                t_presented = Instant::now();
             }
-            let t_presented = Instant::now();
 
             let render_done = swap.render_done[img_idx as usize];
             let wait = [vk::SemaphoreSubmitInfo::default()
@@ -800,6 +807,14 @@ impl App {
                     .signal_semaphore_infos(&signal)],
                 fence,
             )?;
+            if submit_first {
+                if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+                    if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
+                        self.needs_recreate = true;
+                    }
+                }
+                t_presented = Instant::now();
+            }
             if swap.two_held {
                 self.pending_present = Some((img_idx, suboptimal));
             } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {

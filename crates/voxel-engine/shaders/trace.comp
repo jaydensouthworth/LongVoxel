@@ -136,10 +136,16 @@ layout(push_constant) uniform PassParams {
 layout(std430, binding = 23) buffer TraceStatsBuf { uint traceStats[128]; };
 #endif
 
-// What lies under water is followed at a coarser level of detail than
-// what is seen through air: the water over it softens it more than that
-// (and a third of the detail is a third of the walk).
-const float CLEAR_LOD = 3.0;
+// What lies under water is followed at the same level of detail as what
+// is seen through air (1: no coarser). It was followed at a third of it,
+// "the water over it softens it" - but a bed in cells three pixels high
+// is a bed in steps, each step a jump in how much water the eye looks
+// through, and on a gently shelving shore the steps are thirty pixels
+// apart: the lake's bed drawn on its surface in contour lines. (At 2 the
+// lines are gone from one view and there at another distance: levels of
+// the tree are four to one.) It costs the trace pass 0.1 ms where the
+// view is mostly shallow water, and nothing elsewhere.
+const float CLEAR_LOD = 1.0;
 
 const uint KIND_SKY = 0u;
 const uint KIND_SURFACE = 1u;

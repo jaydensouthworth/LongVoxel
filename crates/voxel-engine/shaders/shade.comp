@@ -372,6 +372,7 @@ void main() {
         }
         float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
         float wet = 0.0;
+        vec2 open = vec2(1.0); // the share of the sun and of the sky that clouds leave, here
         if (pc.cloudN.x > 0.0) {
             // under a cloud less of the sun arrives, and less of the sky
             vec3 at = pc.pos.xyz + dir * (t * VOXEL_M);
@@ -379,6 +380,9 @@ void main() {
             // water is no wetter for it)
             wet = clear ? 0.0 : cloudWet(at) * smoothstep(0.15, 0.6, skyVis);
             vec2 under = cloudShade(at);
+            // (what reaches the water over a bed turned from the sun: see
+            // below)
+            open = under;
             sunVis *= under.x;
             skyVis *= under.y;
         }
@@ -434,11 +438,21 @@ void main() {
             return;
         }
         if (clear) {
-            // the bed, seen through the water over it; the light on the
-            // water is what reaches the bed's own texel
+            // The bed, seen through the water over it. The light the
+            // water scatters back is what falls on the water: the sky's,
+            // less what clouds take of it, and the sun's where the bed
+            // under it has the sun - which a level bed's texel knows
+            // (a tree's shadow lies on the shallows), and one turned from
+            // the sun does not: it is dark for facing away, whatever
+            // reaches the water over it. Lit by the bed's own texel in
+            // everything, the water was a shade darker over every riser
+            // of the bed's steps and over every texel that sees less sky:
+            // the bed's contours, drawn on the lake in stripes - plainest
+            // in a cloud's shadow, where the sky's light is most of it.
+            float sunOnWater = n.y > 0.7 ? sunVis : open.x;
             col = throughClear(col, g.a, dir, t,
-                               pc.sunColor.rgb * (max(pc.sun.y, 0.0) * sunVis)
-                                   + pc.ambUp.rgb * skyVis, code);
+                               pc.sunColor.rgb * (max(pc.sun.y, 0.0) * sunOnWater)
+                                   + pc.ambUp.rgb * open.y, code);
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
         if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, t * VOXEL_M);
