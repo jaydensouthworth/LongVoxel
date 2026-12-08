@@ -63,6 +63,17 @@
 //   than they are. What is left to pay is their longest walk: limited to
 //   48 turns (as an experiment: it loses what lies further) the flight
 //   pays 0.09.
+// - Nor these: walked last of all, after the barrier the frame's own
+//   results wait on, so that only the next frame waits for them - a
+//   frame is not presented until it is done, and that made each 0.15 ms
+//   longer in the window than walking them beside the resolve. One ray
+//   in sixteen walked from the water, not one in eight, while the image
+//   slides slowly; cells up to sixteen times the size where a ripple
+//   scatters the image anyway: neither could be seen, in the picture or
+//   in the frame's time.
+// - In a window (tiled, 2026-12-08, a quarter of the image traced): the
+//   flight's frames come 3.82 ms apart where they came 3.53 before the
+//   image was traced, and the slowest in a hundred at 201 fps for 219.
 // - Not the cause, though it looked it: a ray off a lake at a degree or
 //   less running along inside the nodes that hold the water. Begun eight
 //   metres up, past all of that, the walks cost the same. They cost
