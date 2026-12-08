@@ -196,14 +196,20 @@ vec4 mirrored(vec3 p, vec3 r, float d, float strength, out float image) {
         // the caller sees to. They are taken off again by the sum that
         // put them on, to leave what stands there itself. (Left on, a
         // mountain behind a cloud is mirrored white: the cloud's colour
-        // on the mountain's shape.) Where too little showed through to
-        // tell what was behind, the mirror has nothing to show.
+        // on the mountain's shape.) Only where next to nothing showed
+        // through - the cloud's own body - has the mirror nothing to
+        // show, and there what the caller puts along the mirrored ray is
+        // the same cloud. Through rain a good deal shows, and is to be
+        // mirrored: with a quarter showing for the least of it, the far
+        // shore's image was cut away wherever the mirror looked through
+        // the rain, in the shape of the rain - a bubble of plain water.
         vec2 t = (q / res * 2.0 - 1.0) * vec2(pc.params.x * pc.params.y, -pc.params.x);
         vec3 pd = normalize(pc.prevForward.xyz + pc.prevRight.xyz * t.x + pc.prevUp.xyz * t.y);
         float keep;
         vec3 add;
         cloudAffine(pc.prevPos.xyz, pd, imageLoad(tPrev, ivec2(q)).r * VOXEL_M, keep, add);
-        if (keep < 0.25) return vec4(0.0);
+        w *= smoothstep(0.03, 0.1, keep);
+        if (w <= 0.0) return vec4(0.0);
         seen = max((seen - add) / keep, vec3(0.0));
     }
     return vec4(seen, w);
@@ -320,13 +326,27 @@ void main() {
     float code = 0.0;
     if (kind == 0u) {
         col = skyRadiance(dir);
+        float far = 1e9; // how far the eye sees along this ray, for what clouds lie over it
         if (clear) {
-            // sky seen through water (from under it, or past a corner)
+            // Water with nothing found behind it: too deep to see its
+            // bed, or sky seen through it (from under it, or past a
+            // corner). The light on it is the sun's and the sky's - less
+            // of both under a cloud, as for water whose bed is seen. (It
+            // was all of both: a cloud's shadow fell on a lake's shallows
+            // and stopped where the bed went out of sight, along the
+            // bed's own contours.)
             float tS = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
+            vec2 under = vec2(1.0);
+            if (pc.cloudN.x > 0.0 && tS < 1e29) {
+                under = cloudShade(pc.pos.xyz + dir * (tS * VOXEL_M));
+                // (and the clouds between are those this side of it)
+                if (dir.y < 0.0) far = tS * VOXEL_M;
+            }
             col = throughClear(col, g.a, dir, tS < 1e29 ? tS : 0.0,
-                               pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb, code);
+                               pc.sunColor.rgb * (max(pc.sun.y, 0.0) * under.x) + pc.ambUp.rgb * under.y,
+                               code);
         }
-        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, 1e9);
+        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, far);
     } else if (kind == 3u) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
