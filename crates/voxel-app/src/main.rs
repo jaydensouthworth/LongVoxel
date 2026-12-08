@@ -125,7 +125,10 @@ fn parse_args() -> Args {
         half: false,
         eighth: false,
         sixteenth: false,
-        floor: 250.0,
+        // (280, not the 250 the engine is to hold in the end: the thirty are
+        // kept in hand for physics and simulation, which are to come out of
+        // them - asked for on 2026-12-08. `--floor 250` is the target itself.)
+        floor: 280.0,
         rate_fixed: false,
         no_far: false,
         fullscreen: false,
