@@ -840,7 +840,6 @@ impl Streamer {
             pending_coarsen: KeyMap::default(),
             recheck: Vec::new(),
             recheck_moved: Vec::new(),
-            flying_cam: init.built_for,
             last_cam: init.built_for,
             seen_out_of_space: 0,
             rebuild: Vec::new(),
@@ -1420,7 +1419,6 @@ struct Worker {
     recheck_moved: Vec<(Key, [f64; 3])>,
     /// Where the camera was (about to be) when the batch now being
     /// generated was sent off: what its content is cut for.
-    flying_cam: [f64; 3],
     last_cam: [f64; 3],
     seen_out_of_space: u64,
     /// Node indices of the shared prefab subtrees: an interior node whose
@@ -1531,7 +1529,10 @@ impl Worker {
             })
             .expect("spawn pack thread");
         // the batch being generated, if any
-        let mut landing: Option<std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>> = None;
+        // (with it: what it was cut for - where the camera was - and its
+        // tasks' keys, which leave `flying` when it has been taken in)
+        type Flight = (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>);
+        let mut landing: Option<Flight> = None;
         let nap = std::time::Duration::from_millis(2);
         let check_plans = std::env::var_os("LV_PLAN_CHECK").is_some();
         let lookahead = std::env::var("LV_LOOKAHEAD")
@@ -1540,9 +1541,12 @@ impl Worker {
             .unwrap_or(LOOKAHEAD_S);
         while !self.shared.stop.load(Ordering::Relaxed) {
             if self.shared.paused.load(Ordering::Relaxed) {
-                if let Some(rx) = landing.take() {
+                if let Some((rx, built_for, keys)) = landing.take() {
                     if let Ok(results) = rx.recv() {
-                        self.land(results, self.last_cam);
+                        self.land(results, self.last_cam, built_for);
+                    }
+                    for k in &keys {
+                        self.flying.remove(k);
                     }
                 }
                 std::thread::sleep(nap);
@@ -1557,8 +1561,9 @@ impl Worker {
                 continue;
             };
             // everything below works for where the camera is about to be
+            let v = self.shared.motion.lock().unwrap().reported;
+            let travelling = v.iter().map(|a| a * a).sum::<f64>() > 4.0; // (2 m/s)
             let cam = {
-                let v = self.shared.motion.lock().unwrap().reported;
                 let ahead = [0, 1, 2].map(|i| v[i] * lookahead);
                 let len = ahead.iter().map(|a| a * a).sum::<f64>().sqrt();
                 let k = if len > LOOKAHEAD_MAX_M { LOOKAHEAD_MAX_M / len } else { 1.0 };
@@ -1587,15 +1592,45 @@ impl Worker {
                 .pending
                 .store(self.pending.len() + self.pending_coarsen.len(), Ordering::Relaxed);
             // The batch sent off a pass ago was generated while this one
-            // was planned and selected: take it in.
+            // was planned and selected: it is taken in, and this one sent
+            // off - in which order, depends on whether the camera travels.
+            //
+            // Taking a batch in is this thread's work alone, and the
+            // generation threads stand idle through it: two fifths of a
+            // pass. With the camera at rest - after a jump, or a stop -
+            // all that matters is when the last block is there, so this
+            // batch is sent off first and generated while that one is
+            // taken in: a jump of 316 m is settled in 3.3 s, where it
+            // took 4.4. But both then go slower for sharing the machine
+            // (twelve threads generating on eight cores, and this one),
+            // and what a moving camera waits for is the block it needs
+            // next, not the last: at 195 m/s the coarsest block still
+            // waiting showed cells of 2.6 pixels so, against 2.0 with the
+            // batch taken in first and the machine to itself. So in
+            // flight that is the order. (Never sent off while the one
+            // before is still being generated: two batches in the pool
+            // at once share it, and the earlier - the more urgent - is
+            // the later for it. 2.9 pixels.)
+            let arrived = landing.take().map(|(rx, built_for, keys)| (rx.recv().ok(), built_for, keys));
+            let mut next = None;
+            let mut batch = Some(batch).filter(|b| !b.is_empty());
+            if !travelling {
+                next = batch.take().map(|b| self.send_off(b, cam, &gen_pool));
+            }
             let mut landed = false;
-            if let Some(rx) = landing.take() {
-                if let Ok(results) = rx.recv() {
-                    self.land(results, cam);
+            if let Some((results, built_for, keys)) = arrived {
+                if let Some(results) = results {
+                    self.land(results, cam, built_for);
                     landed = true;
                 }
+                for k in &keys {
+                    self.flying.remove(k);
+                }
             }
-            if batch.is_empty() {
+            if let Some(b) = batch.take() {
+                next = Some(self.send_off(b, cam, &gen_pool));
+            }
+            let Some(next) = next else {
                 if landed {
                     // what arrived may want more: look again before
                     // calling anything settled
@@ -1617,121 +1652,124 @@ impl Worker {
                 self.shared.idle.store(true, Ordering::Relaxed);
                 std::thread::sleep(nap);
                 continue;
-            }
+            };
             self.shared.idle.store(false, Ordering::Relaxed);
-
-            // The batch is built in the background. This thread goes on to
-            // plan and select the next one meanwhile and takes this one in
-            // when that is done: the generation threads used to stand idle
-            // three quarters of the time, waiting for it. Planning so sees
-            // the tree one batch behind - as, within a batch, it always
-            // could: what a result no longer fits is found when it is
-            // applied, and what is still too coarse afterwards is asked for
-            // again.
-            self.flying.clear();
-            self.flying.extend(batch.iter().map(|t| (t.key, *t)));
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            self.flying_cam = cam;
-            let (trees, reg, ga) = (self.trees.clone(), self.registry.clone(), self.gen_angle);
-            let shared = self.shared.clone();
-            gen_pool.spawn(move || {
-                use rayon::prelude::*;
-                let t0 = std::time::Instant::now();
-                let (trees, reg): (&[TreeDesc], &MaterialRegistry) = (&trees, &reg);
-                // (Every task a job of its own: the list runs from the
-                // heaviest - a parent's worth of blocks to build - to
-                // coarsenings that take microseconds, and split by
-                // position alone it leaves one thread with all the work.)
-                let results: Vec<(Task, Option<BNode>)> = batch
-                    .into_par_iter()
-                    .with_max_len(1)
-                    .flat_map_iter(|t| {
-                        let tree = &trees[t.key.tree as usize];
-                        if t.kind == Kind::RefineKids {
-                            // each child named, as a refinement of its own
-                            let cs = t.key.size / 4;
-                            return (0..64i64)
-                                .filter(|b| t.kids >> b & 1 == 1)
-                                .map(|b| {
-                                    let o = [
-                                        t.key.origin[0] + (b & 3) * cs,
-                                        t.key.origin[1] + ((b >> 2) & 3) * cs,
-                                        t.key.origin[2] + (b >> 4) * cs,
-                                    ];
-                                    let kid = Task {
-                                        key: Key {
-                                            tree: t.key.tree,
-                                            origin: o,
-                                            size: cs,
-                                        },
-                                        kind: Kind::Refine,
-                                        kids: 0,
-                                        ..t
-                                    };
-                                    let node = subdivide(
-                                        tree.source.as_ref(),
-                                        &BuildParams {
-                                            depth: tree.depth,
-                                            anchor_vox: tree.anchor(cam),
-                                            gen_angle: ga,
-                                            prefabs: tree.prefabs.clone(),
-                                        },
-                                        reg,
-                                        o,
-                                        cs,
-                                        t.levels,
-                                    );
-                                    (kid, node)
-                                })
-                                .collect::<Vec<_>>();
-                        }
-                        let node = match t.kind {
-                            Kind::RefineKids => unreachable!(),
-                            Kind::Refine => subdivide(
-                                tree.source.as_ref(),
-                                &BuildParams {
-                                    depth: tree.depth,
-                                    anchor_vox: tree.anchor(cam),
-                                    gen_angle: ga,
-                                    prefabs: tree.prefabs.clone(),
-                                },
-                                reg,
-                                t.key.origin,
-                                t.key.size,
-                                t.levels,
-                            ),
-                            Kind::Coarsen => {
-                                sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
-                            }
-                            Kind::Probe => build_node(
-                                tree.source.as_ref(),
-                                &BuildParams {
-                                    depth: tree.depth,
-                                    anchor_vox: tree.anchor(cam),
-                                    gen_angle: ga,
-                                    prefabs: tree.prefabs.clone(),
-                                },
-                                reg,
-                                t.key.origin,
-                                t.key.size,
-                                t.levels,
-                            ),
-                        };
-                        vec![(t, node)]
-                    })
-                    .collect();
-                shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                let _ = tx.send(results);
-            });
-            landing = Some(rx);
+            landing = Some(next);
         }
         self.pack_tx = None;
         let _ = packer.join();
     }
 
+    /// Send a batch off to be generated in the background, and say how
+    /// to take it in: where its results will arrive, where the camera
+    /// was when it was cut, and its tasks' keys (in `flying` from now
+    /// until it has been taken in).
+    fn send_off(
+        &mut self,
+        batch: Vec<Task>,
+        cam: [f64; 3],
+        gen_pool: &rayon::ThreadPool,
+    ) -> (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>) {
+        let keys: Vec<Key> = batch.iter().map(|t| t.key).collect();
+        self.flying.extend(batch.iter().map(|t| (t.key, *t)));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (trees, reg, ga) = (self.trees.clone(), self.registry.clone(), self.gen_angle);
+        let shared = self.shared.clone();
+        gen_pool.spawn(move || {
+            use rayon::prelude::*;
+            let t0 = std::time::Instant::now();
+            let (trees, reg): (&[TreeDesc], &MaterialRegistry) = (&trees, &reg);
+            // (Every task a job of its own: the list runs from the
+            // heaviest - a parent's worth of blocks to build - to
+            // coarsenings that take microseconds, and split by
+            // position alone it leaves one thread with all the work.)
+            let results: Vec<(Task, Option<BNode>)> = batch
+                .into_par_iter()
+                .with_max_len(1)
+                .flat_map_iter(|t| {
+                    let tree = &trees[t.key.tree as usize];
+                    if t.kind == Kind::RefineKids {
+                        // each child named, as a refinement of its own
+                        let cs = t.key.size / 4;
+                        return (0..64i64)
+                            .filter(|b| t.kids >> b & 1 == 1)
+                            .map(|b| {
+                                let o = [
+                                    t.key.origin[0] + (b & 3) * cs,
+                                    t.key.origin[1] + ((b >> 2) & 3) * cs,
+                                    t.key.origin[2] + (b >> 4) * cs,
+                                ];
+                                let kid = Task {
+                                    key: Key {
+                                        tree: t.key.tree,
+                                        origin: o,
+                                        size: cs,
+                                    },
+                                    kind: Kind::Refine,
+                                    kids: 0,
+                                    ..t
+                                };
+                                let node = subdivide(
+                                    tree.source.as_ref(),
+                                    &BuildParams {
+                                        depth: tree.depth,
+                                        anchor_vox: tree.anchor(cam),
+                                        gen_angle: ga,
+                                        prefabs: tree.prefabs.clone(),
+                                    },
+                                    reg,
+                                    o,
+                                    cs,
+                                    t.levels,
+                                );
+                                (kid, node)
+                            })
+                            .collect::<Vec<_>>();
+                    }
+                    let node = match t.kind {
+                        Kind::RefineKids => unreachable!(),
+                        Kind::Refine => subdivide(
+                            tree.source.as_ref(),
+                            &BuildParams {
+                                depth: tree.depth,
+                                anchor_vox: tree.anchor(cam),
+                                gen_angle: ga,
+                                prefabs: tree.prefabs.clone(),
+                            },
+                            reg,
+                            t.key.origin,
+                            t.key.size,
+                            t.levels,
+                        ),
+                        Kind::Coarsen => {
+                            sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
+                        }
+                        Kind::Probe => build_node(
+                            tree.source.as_ref(),
+                            &BuildParams {
+                                depth: tree.depth,
+                                anchor_vox: tree.anchor(cam),
+                                gen_angle: ga,
+                                prefabs: tree.prefabs.clone(),
+                            },
+                            reg,
+                            t.key.origin,
+                            t.key.size,
+                            t.levels,
+                        ),
+                    };
+                    vec![(t, node)]
+                })
+                .collect();
+            shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let _ = tx.send(results);
+        });
+        (rx, cam, keys)
+    }
+
     /// Take a generated batch into the tree, and queue what that changed
     /// for the GPU.
-    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3]) {
+    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3]) {
         let t3 = std::time::Instant::now();
         let ga = self.gen_angle;
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
@@ -1748,7 +1786,6 @@ impl Worker {
         // travelled is handed to the planner to look at again, as far
         // back as that.
         let thresholds = lod_thresholds(ga, self.hysteresis);
-        let built_for = self.flying_cam;
         let mut writes = Vec::new();
         let shared = self.shared.clone();
         let mut results = results.into_iter().peekable();
