@@ -55,6 +55,14 @@
 //   the rest showing the cell beside them: at rest the image was drawn
 //   out in streaks. A walk no longer than 128 turns: it loses the image
 //   of a far shore's foot.
+// - Not kept either: these rays walked beside the next frame's own (the
+//   longest stretch of a frame in which nothing waits), from a list that
+//   needs nothing else of the frame it was made in. Beside the resolve
+//   they add 0.24 ms to it on the flight; beside the trace, 0.28 - and
+//   0.5 at a sixteenth of the image traced, where the trace is shorter
+//   than they are. What is left to pay is their longest walk: limited to
+//   48 turns (as an experiment: it loses what lies further) the flight
+//   pays 0.09.
 // - Not the cause, though it looked it: a ray off a lake at a degree or
 //   less running along inside the nodes that hold the water. Begun eight
 //   metres up, past all of that, the walks cost the same. They cost
