@@ -1215,10 +1215,8 @@ fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
 }
 
 /// Subtrees this size (tree units) or smaller are walked by one thread
-/// each. (Smaller ones - 1024, 256 - and every one a job of its own
-/// make the plan a tenth quicker and the flight no different: in flight
-/// the machine's eight cores are all taken, and planning waits its turn
-/// behind generation whatever the jobs' size.)
+/// each. (Smaller ones - 1024, 256 - make the plan a tenth quicker and
+/// the flight no different.)
 const PLAN_FRONTIER: i64 = 4096;
 
 impl PlanCtx<'_> {
@@ -2122,8 +2120,15 @@ impl Worker {
         }
         let nodes_ref: &[GpuNode] = &nodes;
         let more: Vec<Vec<Task>> = pool.install(|| {
+            // (A few at a time: the subtrees near the camera are the
+            // heavy ones and lie side by side in the list, and handed
+            // out in long runs they were one thread's - which did half
+            // of the walking while five waited, and the generation
+            // threads with them. At 300 m/s the walks of a plan took
+            // 56 ms and take 30; the streamer makes 121 passes in ten
+            // seconds where it made 88.)
             jobs.par_iter()
-                .with_min_len(16)
+                .with_max_len(4)
                 .map(|&(ti, idx, o, sz, anchor, delta)| {
                     let mut out = Vec::new();
                     ctx.visit(

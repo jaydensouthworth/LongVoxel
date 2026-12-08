@@ -929,6 +929,10 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(f64::MAX);
+        let slow_last: Option<(u32, u64)> = std::env::var("LV_SLOW_LAST").ok().and_then(|v| {
+            let (n, ms) = v.split_once(':')?;
+            Some((n.parse().ok()?, ms.parse().ok()?))
+        });
         for i in 0..args.frames.max(1) {
             if let Some(p) = &args.path {
                 if let Some(speed) = p.strip_prefix("bench:") {
@@ -958,6 +962,15 @@ fn main() -> Result<()> {
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);
+                }
+            }
+            if let Some((n, ms)) = slow_last {
+                // (diagnostic, LV_SLOW_LAST=<frames>:<ms>: the last frames
+                // of the path with a pause before each - the same steps
+                // of the camera, and a streamer with all the time it
+                // wants: the moving picture as it is with no lag)
+                if i + n >= args.frames {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
             }
             times.push(frame(&mut renderer, camera)?);

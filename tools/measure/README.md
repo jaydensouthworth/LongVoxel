@@ -20,6 +20,13 @@ window; check that no other instance of the viewer holds the GPU first.
   screen: the view a fast flight ends on, with the tree frozen as the
   streamer left it, against the same view once it has caught up. Prints
   the speed actually flown (the path advances per frame).
+- `lod_lag_moving.sh <label> <bench speed>` - the same in the moving
+  picture: the flight's last frame as it is, against the last frame of the
+  same flight with a pause before each of its last 400 frames, so that the
+  tree is never behind (`LV_SLOW_LAST=<frames>:<ms>`). Run twice, the
+  reference differs from itself in 2 pixels. With what rays meet too
+  coarse refined first: 0.10% of the picture at 48 m/s, 0.05% at 100,
+  6% at 180, 39% at 300 (without: 0.8% at 100, 7.9% at 190).
 - `long_flight.sh <label>` - the tree after 1700 m of streaming against the
   tree streamed in at one jump to the same place: the frame's cost at rest
   should be the same (it was 3.43 ms against 2.23 before nodes were placed
