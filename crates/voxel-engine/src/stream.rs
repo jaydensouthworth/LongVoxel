@@ -680,8 +680,9 @@ type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 /// as wrong that none has: it counts as this many times its pixels.
 /// (tools/measure/lod_lag.sh, the share of the screen that differs from
 /// the settled picture at the end of a low flight - at 104 m/s 0.54%
-/// without, 0.01-0.03% with; at 185 m/s, where what is on screen alone
-/// is more than can be built, 5.6% and 4.3%. Seen blocks before all
+/// without, 0.002% with, which is what a flight at 49 m/s leaves; at
+/// 185 m/s, where what is on screen alone is more than can be built,
+/// 5.6% and 4.6%. Seen blocks before all
 /// others whatever their size does no better on screen and leaves
 /// blocks in view but hidden waiting at 21 px, for 7 px so: those are
 /// what comes out from behind a ridge next.)

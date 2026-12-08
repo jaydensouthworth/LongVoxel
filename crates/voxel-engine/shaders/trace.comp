@@ -410,10 +410,14 @@ void main() {
     }
     ivec2 ip = ivec2(pix);
     // A cell larger than the ray's footprint is one the walk could not
-    // go into: the tree has nothing finer there yet. (Cells are powers
-    // of four across; the octants of a block walked at half its cells'
-    // size are never larger than the footprint.)
-    if (hit.valid && hit.cellSize >= 4.0 && hit.cellSize > hit.t * lodK) {
+    // go into: the tree has nothing finer there yet. Cells are told of
+    // from seven tenths of a footprint - the streamer builds for where
+    // the camera will be, and has the finer block waiting by then; told
+    // of only once they were a footprint across, a block was that large
+    // on screen for as long as building it took. (Cells are powers of
+    // four across; the octants of a block walked at half its cells'
+    // size are never so large.)
+    if (hit.valid && hit.cellSize >= 4.0 && hit.cellSize > hit.t * lodK * 0.7) {
         uint lv = uint(findMSB(uint(hit.cellSize)));
         if ((lv & 1u) == 0u) {
             uvec3 c = uvec3(hit.cellPos) >> lv;
