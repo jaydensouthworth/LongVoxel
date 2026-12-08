@@ -324,7 +324,6 @@ impl App {
     fn create_renderer(&mut self) -> Result<()> {
         let gpu = self.gpu.as_mut().unwrap();
         let mut renderer = TraceRenderer::new(gpu, self.cfg.width, self.cfg.height)?;
-        renderer.set_effects(&self.cfg.effects);
         renderer.bind_world(
             gpu,
             &self.world.as_ref().unwrap().nodes,
@@ -334,6 +333,7 @@ impl App {
         );
         renderer.set_materials(gpu, &self.cfg.materials)?;
         renderer.set_environment(self.cfg.env);
+        renderer.set_effects(gpu, &self.cfg.effects)?;
         renderer.light_budget = self.cfg.light_budget;
         self.renderer = Some(renderer);
         Ok(())

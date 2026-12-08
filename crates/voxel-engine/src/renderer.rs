@@ -136,8 +136,11 @@ pub struct TraceRenderer {
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     history_sampler: vk::Sampler,
-    /// The scene's clouds (see `set_effects`).
+    volume_sampler: vk::Sampler,
+    /// The scene's clouds (see `set_effects`): what the shaders are told
+    /// of them, and the volume they march through.
     clouds: crate::types::CloudParams,
+    cloud_volume: Image,
     /// ... and its wind.
     wind: Option<crate::effects::Wind>,
     dsets: [vk::DescriptorSet; 2],
@@ -326,14 +329,29 @@ impl TraceRenderer {
                         .stage_flags(stages),
                 );
             }
-            // last frame's colour again, through a sampler (resolve.comp)
-            bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(28)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-            );
+            // last frame's colour again, through a sampler (resolve.comp),
+            // and the scene's clouds, a volume (weather.glsl)
+            for b in [28u32, 31] {
+                bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(stages),
+                );
+            }
+            let volume_sampler = gpu.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::NEAREST)
+                    .min_filter(vk::Filter::NEAREST)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            // (no clouds until a scene gives some: one empty cell)
+            let cloud_volume = gpu.create_volume_rgba8("clouds", [1, 1, 1], &[0, 0, 0, 0])?;
             // Addressed in pixels, a tap beyond the edge is the edge pixel.
             let history_sampler = gpu.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -372,7 +390,7 @@ impl TraceRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: 2,
+                    descriptor_count: 4,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -466,6 +484,17 @@ impl TraceRenderer {
                         .dst_binding(28)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&history),
+                );
+                let clouds = [vk::DescriptorImageInfo::default()
+                    .sampler(volume_sampler)
+                    .image_view(cloud_volume.view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(31)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&clouds),
                 );
                 gpu.device.update_descriptor_sets(&writes, &[]);
             }
@@ -565,6 +594,8 @@ impl TraceRenderer {
                 dset_layout,
                 dpool,
                 history_sampler,
+                volume_sampler,
+                cloud_volume,
                 clouds: Default::default(),
                 wind: None,
                 dsets,
@@ -679,9 +710,31 @@ impl TraceRenderer {
     /// display-referred rgba16f).
     /// What the scene has besides voxels: of it, the passes here draw
     /// the clouds (particles are drawn over the frame: `particles.rs`).
-    pub fn set_effects(&mut self, effects: &crate::effects::Effects) {
+    ///
+    /// The clouds are worked out here, once, for the sun as it stands: to
+    /// be called after `set_environment`, and when nothing is being drawn.
+    pub fn set_effects(&mut self, gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
         self.clouds = effects.cloud_params();
+        let volume = effects.cloud_volume(self.env.sun_dir.to_array());
+        let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(self.volume_sampler)
+            .image_view(image.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let writes = self.dsets.map(|set| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(31)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&info)
+        });
+        unsafe {
+            gpu.device.device_wait_idle()?;
+            gpu.device.update_descriptor_sets(&writes, &[]);
+        }
+        gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
         self.wind = effects.wind.filter(|w| w.strength > 0.0);
+        Ok(())
     }
 
     /// Record what is drawn over the frame `record` returned `parity`
@@ -857,8 +910,6 @@ impl TraceRenderer {
             cloud_a: self.clouds.a,
             cloud_b: self.clouds.b,
             cloud_c: self.clouds.c,
-            puff_a: self.clouds.puff_a,
-            puff_b: self.clouds.puff_b,
             wind: match self.wind {
                 Some(w) => {
                     let len = (w.direction[0].hypot(w.direction[1])).max(1e-6);
@@ -1256,6 +1307,7 @@ impl TraceRenderer {
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             gpu.device.destroy_descriptor_pool(self.dpool, None);
             gpu.device.destroy_sampler(self.history_sampler, None);
+            gpu.device.destroy_sampler(self.volume_sampler, None);
             gpu.device
                 .destroy_descriptor_set_layout(self.dset_layout, None);
         }
@@ -1269,6 +1321,7 @@ impl TraceRenderer {
             t1,
             n0,
             n1,
+            self.cloud_volume,
             self.shaded,
             self.ray_color,
             self.ray_t,

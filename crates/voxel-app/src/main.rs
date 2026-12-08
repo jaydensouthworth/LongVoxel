@@ -711,7 +711,6 @@ fn main() -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
-    renderer.set_effects(effects);
     renderer.inner.bind_world(
         &gpu,
         &gpu_world.nodes,
@@ -721,6 +720,7 @@ fn main() -> Result<()> {
     );
     renderer.inner.set_materials(&mut gpu, &registry)?;
     renderer.inner.set_environment(env);
+    renderer.set_effects(&mut gpu, effects)?;
     renderer.inner.light_budget = args.light_budget;
 
     let cam = Camera {

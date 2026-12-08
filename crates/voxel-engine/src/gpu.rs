@@ -287,6 +287,128 @@ impl Gpu {
         }
     }
 
+    /// A 3D image of `dims` cells holding `data` (rgba8), to be sampled:
+    /// left in the layout SHADER_READ_ONLY_OPTIMAL.
+    pub fn create_volume_rgba8(&mut self, name: &str, dims: [u32; 3], data: &[u8]) -> Result<Image> {
+        anyhow::ensure!(data.len() == (dims[0] * dims[1] * dims[2] * 4) as usize, "volume data size");
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let extent = vk::Extent3D {
+            width: dims[0],
+            height: dims[1],
+            depth: dims[2],
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut staging = self.create_buffer(
+            "volume-staging",
+            data.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        staging
+            .mapped_slice_mut()
+            .ok_or_else(|| anyhow::anyhow!("staging not mapped"))?[..data.len()]
+            .copy_from_slice(data);
+        let (image, allocation, view) = unsafe {
+            let image = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_3D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+                name,
+                requirements,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })?;
+            self.device
+                .bind_image_memory(image, allocation.memory(), allocation.offset())?;
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_3D)
+                    .format(format)
+                    .subresource_range(range),
+                None,
+            )?;
+            (image, allocation, view)
+        };
+        let src = staging.raw;
+        self.one_shot(|d, cb| unsafe {
+            let to = |old, new, sa, da, ss, ds| {
+                let b = [vk::ImageMemoryBarrier2::default()
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(sa)
+                    .dst_access_mask(da)
+                    .src_stage_mask(ss)
+                    .dst_stage_mask(ds)
+                    .image(image)
+                    .subresource_range(range)];
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b));
+            };
+            to(
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags2::NONE,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::NONE,
+                vk::PipelineStageFlags2::COPY,
+            );
+            d.cmd_copy_buffer_to_image(
+                cb,
+                src,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: extent,
+                }],
+            );
+            to(
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::AccessFlags2::SHADER_READ,
+                vk::PipelineStageFlags2::COPY,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+            );
+        })?;
+        self.destroy_buffer(staging);
+        Ok(Image {
+            raw: image,
+            view,
+            allocation: Some(allocation),
+            width: dims[0],
+            height: dims[1],
+            format,
+        })
+    }
+
     pub fn destroy_buffer(&mut self, mut buf: Buffer) {
         unsafe {
             if let Some(a) = buf.allocation.take() {

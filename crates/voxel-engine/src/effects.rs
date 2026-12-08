@@ -130,47 +130,238 @@ pub struct Effects {
     pub wind: Option<Wind>,
 }
 
-/// Heaps to a cloud (CLOUD_PUFFS in weather.glsl).
+/// A cloud's volume is at most this many cells (CLOUD_GRID in
+/// weather.glsl); clouds lie side by side along x in one image.
+pub const CLOUD_GRID: [u32; 3] = [96, 40, 96];
+
+/// The scene's clouds worked out once, cell by cell: what the shaders
+/// march through (see `Effects::cloud_volume`).
+pub struct CloudVolume {
+    pub dims: [u32; 3],
+    pub rgba: Vec<u8>,
+}
+
+/// Heaps to a cloud.
 const PUFFS: usize = 8;
 
+/// A heap: its centre from the middle of the cloud's base (m), its radius
+/// and its height above its centre.
+type Puff = ([f32; 3], f32, f32);
+
+/// A cloud's heaps (ellipsoids standing on or over its base), set out from
+/// its seed: one in the middle as high as the cloud, four around it
+/// filling out its radius, three smaller ones riding on top.
+fn cloud_puffs(c: &Cloud) -> [Puff; PUFFS] {
+    let (r, h) = (c.radius_m, c.height_m);
+    let mut state = c.seed.wrapping_mul(747796405).wrapping_add(2891336453);
+    let mut rnd = move || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let mut puffs = [([0.0f32; 3], 1.0f32, 1.0f32); PUFFS];
+    puffs[0] = ([0.0, 0.18 * h, 0.0], 0.52 * r, 0.80 * h);
+    let turn = rnd() * std::f32::consts::TAU;
+    for k in 0..4 {
+        let a = turn + (k as f32 + 0.5 * rnd()) * std::f32::consts::FRAC_PI_2;
+        let rh = r * (0.36 + 0.10 * rnd());
+        let out = (r - rh) * (0.92 + 0.08 * rnd());
+        puffs[1 + k] = ([a.cos() * out, 0.06 * h, a.sin() * out], rh, h * (0.38 + 0.26 * rnd()));
+    }
+    for k in 0..3 {
+        let a = rnd() * std::f32::consts::TAU;
+        let out = r * (0.18 + 0.30 * rnd());
+        let y = h * (0.38 + 0.14 * rnd());
+        let rh = r * (0.20 + 0.10 * rnd());
+        puffs[5 + k] = ([a.cos() * out, y, a.sin() * out], rh, (h - y) * (0.80 + 0.2 * rnd()));
+    }
+    puffs
+}
+
+fn hash3(x: i32, y: i32, z: i32) -> f32 {
+    let mut v = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (z as u32).wrapping_mul(83492791);
+    v = v.wrapping_mul(747796405).wrapping_add(2891336453);
+    v = ((v >> ((v >> 28) + 4)) ^ v).wrapping_mul(277803737);
+    (((v >> 22) ^ v) & 1023) as f32 / 1023.0
+}
+
+/// What makes a heap of ellipsoids a cloud: 0..1, smooth over `breadth`.
+fn lump(q: [f32; 3], breadth: f32) -> f32 {
+    let p = q.map(|c| c / breadth);
+    let i = p.map(|c| c.floor());
+    let f: [f32; 3] = std::array::from_fn(|a| {
+        let t = p[a] - i[a];
+        t * t * (3.0 - 2.0 * t)
+    });
+    let at = |dx: i32, dy: i32, dz: i32| hash3(i[0] as i32 + dx, i[1] as i32 + dy, i[2] as i32 + dz);
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    mix(
+        mix(mix(at(0, 0, 0), at(1, 0, 0), f[0]), mix(at(0, 1, 0), at(1, 1, 0), f[0]), f[1]),
+        mix(mix(at(0, 0, 1), at(1, 0, 1), f[0]), mix(at(0, 1, 1), at(1, 1, 1), f[0]), f[1]),
+        f[2],
+    )
+}
+
+/// How many cells cloud `c` is in each direction.
+fn cloud_cells(c: &Cloud) -> [usize; 3] {
+    let across = ((2.0 * c.radius_m / c.cell_m).ceil() as usize).clamp(1, CLOUD_GRID[0] as usize);
+    // (the top layer of the image is kept for its shadow)
+    let up = ((c.height_m / c.cell_m).ceil() as usize).clamp(1, CLOUD_GRID[1] as usize - 1);
+    [across, up, across]
+}
+
 impl Effects {
-    /// The clouds as the shaders take them: each a few heaps (ellipsoids
-    /// standing on or over its base) set out from its seed - one in the
-    /// middle as high as the cloud, four around it filling out its
-    /// radius, three smaller ones riding on top.
+    /// The clouds as the shaders take them.
     pub fn cloud_params(&self) -> crate::types::CloudParams {
         let mut p = crate::types::CloudParams::default();
         for (i, c) in self.clouds.iter().take(MAX_CLOUDS).enumerate() {
+            let cells = cloud_cells(c);
             p.n[0] = (i + 1) as f32;
             p.a[i] = [c.base[0] as f32, c.base[1] as f32, c.base[2] as f32, c.radius_m];
-            p.b[i] = [c.height_m, c.sun_through, c.veil_per_m, 0.0];
+            p.b[i] = [c.height_m, c.sun_through, c.veil_per_m, cells[1] as f32];
             p.c[i] = [c.color[0], c.color[1], c.color[2], c.cell_m];
-            let (r, h) = (c.radius_m, c.height_m);
-            let mut state = c.seed.wrapping_mul(747796405).wrapping_add(2891336453);
-            let mut rnd = move || {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                (state >> 8) as f32 / (1u32 << 24) as f32
-            };
-            let mut puff = |k: usize, at: [f32; 3], rh: f32, rv: f32| {
-                p.puff_a[i * PUFFS + k] = [at[0], at[1], at[2], rh];
-                p.puff_b[i * PUFFS + k] = [rv, 0.0, 0.0, 0.0];
-            };
-            puff(0, [0.0, 0.18 * h, 0.0], 0.52 * r, 0.80 * h);
-            let turn = rnd() * std::f32::consts::TAU;
-            for k in 0..4 {
-                let a = turn + (k as f32 + 0.5 * rnd()) * std::f32::consts::FRAC_PI_2;
-                let rh = r * (0.36 + 0.10 * rnd());
-                let out = (r - rh) * (0.92 + 0.08 * rnd());
-                puff(1 + k, [a.cos() * out, 0.06 * h, a.sin() * out], rh, h * (0.38 + 0.26 * rnd()));
-            }
-            for k in 0..3 {
-                let a = rnd() * std::f32::consts::TAU;
-                let out = r * (0.18 + 0.30 * rnd());
-                let y = h * (0.38 + 0.14 * rnd());
-                let rh = r * (0.20 + 0.10 * rnd());
-                puff(5 + k, [a.cos() * out, y, a.sin() * out], rh, (h - y) * (0.80 + 0.2 * rnd()));
-            }
         }
         p
+    }
+
+    /// The clouds worked out cell by cell, for light from `sun` (the
+    /// direction to it): a volume the shaders march through, a read a
+    /// cell, where working each cell out from the cloud's shape as the
+    /// ray came to it made the cloud the dearest thing in the frame.
+    ///
+    /// Of each cell: how thick its mist is (0: none), how much of the
+    /// sun's light reaches it through the rest of the cloud, and how far
+    /// it is to the nearest cell that has any (so that empty cells are
+    /// passed over several at a time). Of each column, in the image's
+    /// top layer: how much light comes down through the cloud to its
+    /// foot (its shadow on the ground).
+    pub fn cloud_volume(&self, sun: [f32; 3]) -> CloudVolume {
+        let [gx, gy, gz] = CLOUD_GRID.map(|v| v as usize);
+        let dims = [(gx * MAX_CLOUDS) as u32, gy as u32, gz as u32];
+        let mut rgba = vec![0u8; gx * MAX_CLOUDS * gy * gz * 4];
+        let at = |cloud: usize, x: usize, y: usize, z: usize| ((z * gy + y) * gx * MAX_CLOUDS + cloud * gx + x) * 4;
+        for (ci, c) in self.clouds.iter().take(MAX_CLOUDS).enumerate() {
+            let cells = cloud_cells(c);
+            let (r, cell) = (c.radius_m, c.cell_m);
+            let puffs = cloud_puffs(c);
+            // (how far the lumps move its surface, at most, and how broad
+            // they are: broad enough that none comes away from the body)
+            let (bump, breadth) = (0.055 * r, 0.2 * r);
+            let dist = |q: [f32; 3]| -> f32 {
+                let mut d = f32::MAX;
+                for (centre, rh, rv) in &puffs {
+                    let v = [q[0] - centre[0], (q[1] - centre[1]) * rh / rv, q[2] - centre[2]];
+                    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    d = d.min((len - rh) * (rv / rh).min(1.0));
+                }
+                d.max(-q[1])
+            };
+            let centre = |x: usize, y: usize, z: usize| {
+                [(x as f32 + 0.5) * cell - r, (y as f32 + 0.5) * cell, (z as f32 + 0.5) * cell - r]
+            };
+            // how thick each cell is: thin at the cloud's edge, thick two
+            // cells in
+            let mut thick = vec![0f32; cells[0] * cells[1] * cells[2]];
+            let idx = |x: usize, y: usize, z: usize| (z * cells[1] + y) * cells[0] + x;
+            for z in 0..cells[2] {
+                for y in 0..cells[1] {
+                    for x in 0..cells[0] {
+                        let q = centre(x, y, z);
+                        let d = dist(q);
+                        if d < bump {
+                            let inside = -(d + bump * (1.0 - 2.0 * lump(q, breadth)));
+                            if inside > 0.0 {
+                                thick[idx(x, y, z)] = (0.3 + inside / (2.0 * cell)).clamp(0.3, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+            // how much mist lies along a way through the cloud (in cells
+            // of full thickness)
+            let along = |from: [f32; 3], dir: [f32; 3]| -> f32 {
+                let mut sum = 0.0;
+                let mut p = from;
+                for _ in 0..(cells[0] + cells[1] + cells[2]) {
+                    p = [p[0] + dir[0] * cell, p[1] + dir[1] * cell, p[2] + dir[2] * cell];
+                    let g = [(p[0] + r) / cell, p[1] / cell, (p[2] + r) / cell];
+                    if g.iter().zip(&cells).any(|(v, n)| *v < 0.0 || *v >= *n as f32) {
+                        if g[1] >= cells[1] as f32 || dir[1] <= 0.0 {
+                            break;
+                        }
+                        continue; // (not yet in it: a way that starts under the cloud)
+                    }
+                    sum += thick[idx(g[0] as usize, g[1] as usize, g[2] as usize)];
+                }
+                sum
+            };
+            let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt().max(1e-6);
+            let to_sun = [sun[0] / len, sun[1] / len, sun[2] / len];
+            // how far to the nearest cell with mist, in cells (each pass
+            // lets a distance reach one cell further)
+            let mut far = vec![255u8; thick.len()];
+            for (f, t) in far.iter_mut().zip(&thick) {
+                if *t > 0.0 {
+                    *f = 0;
+                }
+            }
+            for pass in 0..24u8 {
+                let before = far.clone();
+                let mut changed = false;
+                for z in 0..cells[2] {
+                    for y in 0..cells[1] {
+                        for x in 0..cells[0] {
+                            if before[idx(x, y, z)] != 255 {
+                                continue;
+                            }
+                            let near = (z.saturating_sub(1)..=(z + 1).min(cells[2] - 1)).any(|zz| {
+                                (y.saturating_sub(1)..=(y + 1).min(cells[1] - 1)).any(|yy| {
+                                    (x.saturating_sub(1)..=(x + 1).min(cells[0] - 1))
+                                        .any(|xx| before[idx(xx, yy, zz)] == pass)
+                                })
+                            });
+                            if near {
+                                far[idx(x, y, z)] = pass + 1;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for z in 0..cells[2] {
+                for y in 0..cells[1] {
+                    for x in 0..cells[0] {
+                        let t = thick[idx(x, y, z)];
+                        let o = at(ci, x, y, z);
+                        rgba[o] = (t * 255.0).round() as u8;
+                        if t > 0.0 {
+                            // (a cloud passes light around inside itself:
+                            // it darkens by cells, not by metres)
+                            let sunlit = (-0.42 * along(centre(x, y, z), to_sun)).exp();
+                            rgba[o + 1] = (sunlit * 255.0).round() as u8;
+                        }
+                        rgba[o + 2] = far[idx(x, y, z)].min(25);
+                    }
+                }
+            }
+            // its shadow: what comes down each column's way to the light.
+            // (To a light that stands a good deal higher than the sun: a
+            // cloud that rains is the foot of something tall, and it is
+            // dark where the rain falls, not a field away from it. The
+            // shaders look the shadow up along the same direction.)
+            let steep = [to_sun[0], to_sun[1] + 2.0, to_sun[2]];
+            let sl = (steep[0] * steep[0] + steep[1] * steep[1] + steep[2] * steep[2]).sqrt();
+            let light = steep.map(|v| v / sl);
+            for z in 0..cells[2] {
+                for x in 0..cells[0] {
+                    let foot = [(x as f32 + 0.5) * cell - r, -0.5 * cell, (z as f32 + 0.5) * cell - r];
+                    let through = (-0.45 * along(foot, light)).exp();
+                    rgba[at(ci, x, gy - 1, z) + 3] = (through * 255.0).round() as u8;
+                }
+            }
+        }
+        CloudVolume { dims, rgba }
     }
 }

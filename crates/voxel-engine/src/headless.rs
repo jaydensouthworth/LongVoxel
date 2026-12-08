@@ -141,9 +141,12 @@ impl HeadlessRenderer {
     }
 
     /// What the scene has to draw over each frame (see `effects.rs`).
-    pub fn set_effects(&mut self, effects: Effects) {
-        self.inner.set_effects(&effects);
+    /// (After the renderer has its environment: see
+    /// `TraceRenderer::set_effects`.)
+    pub fn set_effects(&mut self, gpu: &mut Gpu, effects: Effects) -> Result<()> {
+        self.inner.set_effects(gpu, &effects)?;
         self.effects = effects;
+        Ok(())
     }
 
     fn draws(&mut self, setup: &FrameSetup) -> Vec<ParticleDraw> {
