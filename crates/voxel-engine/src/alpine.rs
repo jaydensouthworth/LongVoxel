@@ -1105,6 +1105,53 @@ impl AlpineSource {
         let step = LAT_M * 4f64.powi(lvl as i32);
         let mut h = vec![0f32; TILE_SPAN * TILE_SPAN].into_boxed_slice();
         let mut skipped = 0.0;
+        if lvl == 0 {
+            // The finest lattice, a point every 25 cm, is ten points to
+            // the shortest wave the terrain function has (2.56 m): every
+            // other point is asked of the function, and the ones between
+            // are Catmull-Rom through those - within three centimetres,
+            // half a voxel, of what the function says there (its
+            // shortest wave, 31 cm high, comes out a twentieth lower:
+            // lattice_tests::fine_lattice), for 441 evaluations of its
+            // 28 octaves a tile and not 1225. In a fast low flight the
+            // finest lattice was three quarters of all the heights
+            // worked out: 87 million of them in ten seconds, now 44.
+            // (The lattice is the surface: every
+            // tile takes the points between from the same neighbours,
+            // whichever tile they lie in.)
+            const N: usize = TILE_SPAN.div_ceil(2) + 3;
+            let at = |k: usize, t: i64| ((t * TILE + 2 * k as i64 - 4) as f64 + 0.5) * step;
+            let mut e = [0f32; N * N];
+            for r in 0..N {
+                for c in 0..N {
+                    let (hh, sk) = self.height_uncached(at(c, tx), at(r, tz), step);
+                    e[r * N + c] = hh as f32;
+                    skipped = sk;
+                }
+            }
+            // (stored index c is lattice point c - 1 of the tile: the
+            // odd ones were evaluated, as e[(c + 3) / 2]; an even one
+            // lies between e[k] and e[k + 1], k = (c + 2) / 2)
+            let mid = |p0: f32, p1: f32, p2: f32, p3: f32| (9.0 * (p1 + p2) - (p0 + p3)) * (1.0 / 16.0);
+            let mut rows = [0f32; N * TILE_SPAN];
+            for r in 0..N {
+                let e = &e[r * N..(r + 1) * N];
+                for c in 0..TILE_SPAN {
+                    let k = (c + 2) / 2;
+                    rows[r * TILE_SPAN + c] =
+                        if c % 2 == 1 { e[k + 1] } else { mid(e[k - 1], e[k], e[k + 1], e[k + 2]) };
+                }
+            }
+            for r in 0..TILE_SPAN {
+                let k = (r + 2) / 2;
+                for c in 0..TILE_SPAN {
+                    let at = |k: usize| rows[k * TILE_SPAN + c];
+                    h[r * TILE_SPAN + c] =
+                        if r % 2 == 1 { at(k + 1) } else { mid(at(k - 1), at(k), at(k + 1), at(k + 2)) };
+                }
+            }
+            return HTile { h, skipped };
+        }
         for r in 0..TILE_SPAN {
             let z = ((tz * TILE + r as i64 - 1) as f64 + 0.5) * step;
             for c in 0..TILE_SPAN {
@@ -2187,6 +2234,47 @@ impl VoxelSource for AlpineSource {
 mod lattice_tests {
     use super::*;
 
+    /// The finest height lattice is the terrain function at every other
+    /// point and Catmull-Rom between: how far that is from the function
+    /// itself, and that neighbouring tiles agree where they overlap.
+    #[test]
+    fn fine_lattice() {
+        let src = AlpineSource::new(1);
+        let mut worst = 0.0f64;
+        // (around the spawn valley, on the massif, in the lowland)
+        for (tx, tz) in [(3766i64, 3848i64), (3900, 4100), (1200, 900), (-40, 77)] {
+            let a = src.compute_tile(0, tx, tz);
+            let b = src.compute_tile(0, tx + 1, tz);
+            let c = src.compute_tile(0, tx, tz + 1);
+            for r in 0..TILE_SPAN {
+                for k in 0..3 {
+                    assert_eq!(
+                        a.h[r * TILE_SPAN + TILE as usize + k].to_bits(),
+                        b.h[r * TILE_SPAN + k].to_bits()
+                    );
+                    assert_eq!(
+                        a.h[(TILE as usize + k) * TILE_SPAN + r].to_bits(),
+                        c.h[k * TILE_SPAN + r].to_bits()
+                    );
+                }
+            }
+            for r in 0..TILE_SPAN {
+                let z = ((tz * TILE + r as i64 - 1) as f64 + 0.5) * LAT_M;
+                for col in 0..TILE_SPAN {
+                    let x = ((tx * TILE + col as i64 - 1) as f64 + 0.5) * LAT_M;
+                    let exact = src.height_uncached(x, z, LAT_M).0;
+                    let got = a.h[r * TILE_SPAN + col] as f64;
+                    if r % 2 == 1 && col % 2 == 1 {
+                        assert!((got - exact).abs() < 1e-3, "{got} {exact}");
+                    }
+                    worst = worst.max((got - exact).abs());
+                }
+            }
+        }
+        eprintln!("fine lattice: at most {:.1} mm from the terrain function", worst * 1e3);
+        assert!(worst < 0.04, "{worst}");
+    }
+
     /// `child_mask` may only clear children that really are empty: every
     /// cleared child is sampled the slow way and must come back with
     /// nothing. Columns of blocks from under the ground to above the
@@ -2348,16 +2436,20 @@ mod lattice_tests {
                 sum += e;
                 n += 1;
             }
-            // on the lattice the two are the same number (to f32)
-            let x = ((px / LAT_M).floor() + 0.5) * LAT_M;
-            let z = ((pz / LAT_M).floor() + 0.5) * LAT_M;
+            // at the lattice points that are asked of the function
+            // (every other one: `compute_tile`) the two are the same
+            // number (to f32)
+            let x = (2.0 * (px / (2.0 * LAT_M)).floor() + 0.5) * LAT_M;
+            let z = (2.0 * (pz / (2.0 * LAT_M)).floor() + 0.5) * LAT_M;
             let d = (src.height_m(x, z, LAT_M).0 - src.height_uncached(x, z, LAT_M).0).abs();
             assert!(d < 1e-3, "patch {patch}: lattice point off by {d}");
         }
         println!("lattice error: worst {:.4} m, mean {:.5} m over {n} samples", worst, sum / n as f64);
-        // a millimetre on open ground; up to a voxel where a ridged
-        // octave's knife-edge crest is rounded over one lattice step
-        assert!(sum / (n as f64) < 0.002, "lattice surface is off by {} m on average", sum / n as f64);
-        assert!(worst < 0.10, "lattice surface strays {worst} m from the terrain function");
+        // two millimetres on open ground; up to two and a half voxels
+        // where a ridged octave's knife-edge crest is rounded over the
+        // half metre between two points asked of the function (0.064 m
+        // and 0.6 mm when every lattice point was)
+        assert!(sum / (n as f64) < 0.003, "lattice surface is off by {} m on average", sum / n as f64);
+        assert!(worst < 0.20, "lattice surface strays {worst} m from the terrain function");
     }
 }
