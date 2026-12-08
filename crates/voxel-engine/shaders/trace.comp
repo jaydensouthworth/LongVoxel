@@ -492,7 +492,7 @@ void main() {
                 }
             }
         }
-        float want = nearTexel ? pc.light.z : max(pc.light.z * 0.125, 3.0);
+        float want = nearTexel ? pc.light.z : lcCoarseWant();
         if (float(cnt) >= want) {
             // nothing more will be asked of the lighting pass for it this
             // frame: the value just read is the one to shade with, and the

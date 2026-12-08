@@ -93,7 +93,7 @@ void main() {
 
     uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;
-    float want = (perFace || volumetric) ? pc.light.z : max(pc.light.z * 0.125, 3.0);
+    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
     // an inherited value counts as two samples, then fades as real ones arrive
     float prior = (v.y & LC_SEEDED) != 0u ? 2.0 : 0.0;
     float w = 1.0 / (min(float(cnt), want - 1.0) + prior + 1.0);

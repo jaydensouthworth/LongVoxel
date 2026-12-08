@@ -103,6 +103,26 @@ void lcTouch(uint slot) {
 }
 #endif
 
+// How many samples a coarse texel - a pixel-sized cell of what is far
+// off - is given before it is left alone (a near one, a voxel's face,
+// gets pc.light.z of them).
+//
+// While the camera travels, an eighth as many, three at the least: far
+// texels come into view all the time then, and are gone again. But three
+// samples of a sky half hidden by trees say 0, 1/3, 2/3 or 1, and that is
+// what a far forest's light was made of: at rest, 5.9% of the image's
+// pixels more than 8/255 from what many samples give them - noise in the
+// far trees, new noise at every change of detail. So once the camera
+// stands or walks (less than half a voxel a frame: 9 m/s at 300 frames
+// a second), far texels go on to as many samples as near ones: 0.25% of
+// pixels off, a second or so after stopping, and nothing more to pay
+// once they have them. (Twelve for every far texel all the time: 1.3%
+// off, and 0.08 ms more of the lighting pass in flight, which a smaller
+// budget of samples a frame does not take back.)
+float lcCoarseWant() {
+    return pc.tops.z < 0.5 ? pc.light.z : max(pc.light.z * 0.125, 3.0);
+}
+
 // One queued lighting sample (48 bytes).
 struct LightReq {
     vec4 posS;  // xyz = surface point (voxels, tree space), w = texel size
