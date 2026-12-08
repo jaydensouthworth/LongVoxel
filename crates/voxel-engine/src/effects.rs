@@ -120,6 +120,16 @@ pub struct Wind {
     /// voxel is a few pixels and its sliding part of one is not missed;
     /// within it, the rays of the tiles that show such voxels are walked
     /// a second time, for the ones that move: what sway costs.
+    ///
+    /// (That cost is by the tile, so it matters how much of the screen
+    /// near the camera shows something that sways. Grass does at head
+    /// height and not from the air. With the alpine scene's tree foliage
+    /// marked as swaying too, every near tile in a forest did: 0.1 ms
+    /// more walking through it, 0.3-0.4 ms standing in a meadow or under
+    /// the storm, 0.75 ms strafing between trunks (2.95 -> 3.69 ms) -
+    /// for boughs within these twenty metres sliding part of a voxel,
+    /// which three stills a third of a second apart barely show. Its
+    /// foliage keeps the gust bands and stands still. 2026-12-08.)
     pub reach_m: f32,
 }
 
