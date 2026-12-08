@@ -158,6 +158,18 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
                         m = min(m, NEAR_AT(ip + ivec2(dx, dy)));
                     }
                 }
+                if (traceMode() == 4) {
+                    // With one pixel in sixteen traced, what the pixels
+                    // around hold is mostly guessed from samples four
+                    // pixels apart: a thin thing known at one pixel is
+                    // not known a pixel and a half away. The nearest
+                    // depth of the 16x16 block this one is in (the
+                    // finest level the pyramid has) stands in for the
+                    // nine pixels.
+                    ivec2 s4 = pyrSize(4);
+                    ivec2 b4 = clamp(ip >> 4, ivec2(0), s4 - 1);
+                    m = min(m, pyr[pyrOffset(4, false) + b4.y * s4.x + b4.x]);
+                }
                 // (a surface recorded up to a pixel and a half from where
                 // the ray pointed may be one this ray meets with up to
                 // three pixels of parallax: no later than that depth)

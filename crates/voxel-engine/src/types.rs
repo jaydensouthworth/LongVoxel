@@ -116,6 +116,10 @@ pub struct FrameSetup {
     /// `quarter`): half the rays once more, each pixel refreshed every
     /// eighth frame.
     pub eighth: bool,
+    /// Trace one pixel of one 2x2 block in four per frame (needs
+    /// `eighth`): half the rays a third time, each pixel refreshed every
+    /// sixteenth frame.
+    pub sixteenth: bool,
     /// Start rays at the depth earlier rays returned (conservatively
     /// reprojected). Purely an acceleration.
     pub temporal_start: bool,

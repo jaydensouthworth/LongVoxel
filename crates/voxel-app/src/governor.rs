@@ -2,14 +2,16 @@
 //!
 //! The engine traces a share of the image each frame and carries the rest
 //! over (resolve.comp): a quarter by default, which is the better picture
-//! in motion, or an eighth, which is the faster frame - three quarters of
-//! a millisecond of a three-millisecond frame at 1440p. Which it should
-//! be depends on what the frame costs here and now: the view, and what
-//! else the machine is doing. The governor decides it from the frames
-//! themselves: an eighth while a quarter would leave more than one frame
-//! in a hundred slower than the floor, a quarter while it would not.
-//! (Standing still the two come to the same picture; the difference is
-//! in how exact the moving one is.)
+//! in motion; an eighth, three quarters of a millisecond quicker of a
+//! three-millisecond frame at 1440p; or a sixteenth, half a millisecond
+//! quicker again. Which it should be depends on what the frame costs
+//! here and now: the view, and what else the machine is doing. The
+//! governor decides it from the frames themselves: the largest share that
+//! leaves no more than one frame in a hundred slower than the floor.
+//! (Standing still all three come to the same picture; the difference is
+//! in how exact the moving one is: mean error against the converged
+//! still, over tools/measure's eight motion paths, 24 at a quarter, 30
+//! at an eighth, 36 at a sixteenth.)
 
 use std::collections::VecDeque;
 
@@ -18,76 +20,79 @@ const WINDOW_S: f32 = 2.0;
 /// ... once there are this many of them, every so often.
 const ENOUGH: usize = 150;
 const CHECK_S: f32 = 0.25;
-/// What going from an eighth back to a quarter is taken to cost a frame
-/// (milliseconds) until it has been measured here.
-const STEP_MS: f32 = 0.9;
-/// A quarter is tried again no sooner than this after it failed (seconds);
-/// the wait doubles each time it fails again, up to the most.
+/// The rates, most of the image first: a quarter, an eighth, a sixteenth.
+pub const RATES: usize = 3;
+/// What going up a rate is taken to cost a frame (milliseconds) until it
+/// has been measured here: from an eighth to a quarter, and from a
+/// sixteenth to an eighth.
+const STEP_MS: [f32; RATES - 1] = [0.9, 0.5];
+/// A larger share is tried again no sooner than this after it failed
+/// (seconds); the wait doubles each time it fails again, up to the most.
 const RETRY_S: f32 = 4.0;
 const RETRY_MOST_S: f32 = 60.0;
 
 pub struct Governor {
     /// No more than one frame in a hundred is to take longer (ms).
     floor_ms: f32,
-    eighth: bool,
+    /// 0: a quarter of the image traced each frame; 1: an eighth; 2: a
+    /// sixteenth.
+    rate: usize,
     /// The frames of the last `WINDOW_S` at the present rate (ms).
     recent: VecDeque<f32>,
     span_s: f32,
     since_switch_s: f32,
     until_check_s: f32,
-    /// What an eighth saves a frame against a quarter (ms): the mean
-    /// frame before the last change, less the mean frame after.
-    step_ms: f32,
-    mean_at_switch_ms: Option<f32>,
-    retry_s: f32,
+    /// What each rate saves a frame against the one above it (ms): the
+    /// mean frame before a change between the two, less the mean after.
+    step_ms: [f32; RATES - 1],
+    /// The mean frame before the last change, and the rate it was at.
+    at_switch: Option<(f32, usize)>,
+    retry_s: [f32; RATES - 1],
     /// (for the record)
-    frames: u64,
-    frames_eighth: u64,
+    frames: [u64; RATES],
     switches: u32,
 }
 
 impl Governor {
     /// `floor_fps`: the frame rate the slowest frame in a hundred is to
-    /// keep. It begins at an eighth, and goes to a quarter when the
-    /// frames have shown there is room: a floor is held from the first
-    /// frame, not found out by going through it.
+    /// keep. It begins at an eighth - the middle - and goes from there
+    /// as the frames say.
     pub fn new(floor_fps: f32) -> Self {
         Self {
             floor_ms: 1000.0 / floor_fps.max(1.0),
-            eighth: true,
+            rate: 1,
             recent: VecDeque::new(),
             span_s: 0.0,
             since_switch_s: 0.0,
             until_check_s: CHECK_S,
             step_ms: STEP_MS,
-            mean_at_switch_ms: None,
-            retry_s: RETRY_S,
-            frames: 0,
-            frames_eighth: 0,
+            at_switch: None,
+            retry_s: [RETRY_S; RATES - 1],
+            frames: [0; RATES],
             switches: 0,
         }
     }
 
-    /// The share of frames so far traced at an eighth, and how often the
-    /// rate has changed.
-    pub fn record(&self) -> (f32, u32) {
-        (self.frames_eighth as f32 / self.frames.max(1) as f32, self.switches)
+    /// The share of frames so far traced at each rate (a quarter, an
+    /// eighth, a sixteenth of the image), and how often the rate changed.
+    pub fn record(&self) -> ([f32; RATES], u32) {
+        let all = self.frames.iter().sum::<u64>().max(1) as f32;
+        (self.frames.map(|n| n as f32 / all), self.switches)
     }
 
-    fn switch(&mut self, mean_ms: f32) {
-        self.eighth = !self.eighth;
+    fn switch(&mut self, to: usize, mean_ms: f32) {
+        self.at_switch = Some((mean_ms, self.rate));
+        self.rate = to;
         self.switches += 1;
-        self.mean_at_switch_ms = Some(mean_ms);
         self.recent.clear();
         self.span_s = 0.0;
         self.since_switch_s = 0.0;
     }
 
-    /// A frame took `dt_s`. Is the next to trace an eighth of the image
-    /// (true) or a quarter?
-    pub fn frame(&mut self, dt_s: f32) -> bool {
-        self.frames += 1;
-        self.frames_eighth += self.eighth as u64;
+    /// A frame took `dt_s`. Which rate is the next to be traced at (0: a
+    /// quarter of the image, 1: an eighth, 2: a sixteenth)?
+    pub fn frame(&mut self, dt_s: f32) -> usize {
+        self.frames[self.rate] += 1;
         self.since_switch_s += dt_s;
         self.recent.push_back(dt_s * 1e3);
         self.span_s += dt_s;
@@ -96,7 +101,7 @@ impl Governor {
         }
         self.until_check_s -= dt_s;
         if self.until_check_s > 0.0 || self.recent.len() < ENOUGH {
-            return self.eighth;
+            return self.rate;
         }
         self.until_check_s = CHECK_S;
         let mut sorted: Vec<f32> = self.recent.iter().copied().collect();
@@ -107,31 +112,32 @@ impl Governor {
         let mean = sorted.iter().sum::<f32>() / sorted.len() as f32;
         // what the last change of rate did to the mean frame, once the
         // frames since are enough to say
-        if let Some(before) = self.mean_at_switch_ms.take() {
-            let step = if self.eighth { before - mean } else { mean - before };
+        if let Some((before, from)) = self.at_switch.take() {
+            let (upper, step) = if from < self.rate { (from, before - mean) } else { (self.rate, mean - before) };
             // (between a tenth of a millisecond and three: the view may
             // have changed meanwhile)
-            self.step_ms = step.clamp(0.1, 3.0);
+            self.step_ms[upper] = step.clamp(0.1, 3.0);
         }
-        if !self.eighth {
-            if low > self.floor_ms {
-                // A quarter does not hold the floor. (If it was tried only
-                // just now, it is tried again later than last time.)
-                self.retry_s = if self.since_switch_s < 3.0 * RETRY_S {
-                    (self.retry_s * 2.0).min(RETRY_MOST_S)
-                } else {
-                    RETRY_S
-                };
-                self.switch(mean);
-            }
-        } else if self.since_switch_s >= self.retry_s
-            && low + 1.15 * self.step_ms < 0.96 * self.floor_ms
+        if low > self.floor_ms && self.rate + 1 < RATES {
+            // This rate does not hold the floor: the next one down. (If
+            // this one was tried only just now, it is tried again later
+            // than last time.)
+            let b = self.rate;
+            self.retry_s[b] = if self.since_switch_s < 3.0 * RETRY_S {
+                (self.retry_s[b] * 2.0).min(RETRY_MOST_S)
+            } else {
+                RETRY_S
+            };
+            self.switch(self.rate + 1, mean);
+        } else if self.rate > 0
+            && self.since_switch_s >= self.retry_s[self.rate - 1]
+            && low + 1.15 * self.step_ms[self.rate - 1] < 0.96 * self.floor_ms
         {
-            // at a quarter the slowest frames would still be inside the
-            // floor, with a little to spare
-            self.switch(mean);
+            // at the rate above, the slowest frames would still be inside
+            // the floor, with a little to spare
+            self.switch(self.rate - 1, mean);
         }
-        self.eighth
+        self.rate
     }
 }
 
@@ -139,29 +145,30 @@ impl Governor {
 mod tests {
     use super::*;
 
-    /// Frames of `quarter_ms` or `eighth_ms` as the governor chooses, one
+    /// Frames that take `ms[rate]` at the rate the governor chooses, one
     /// in fifty of them `spike_ms` slower, for `seconds`. Returns the
-    /// share of them at an eighth.
-    fn run(g: &mut Governor, quarter_ms: f32, eighth_ms: f32, spike_ms: f32, seconds: f32) -> f32 {
-        let (mut t, mut n, mut e) = (0.0f32, 0u32, 0u32);
-        let mut eighth = true;
+    /// share of them at each rate.
+    fn run(g: &mut Governor, ms: [f32; RATES], spike_ms: f32, seconds: f32) -> [f32; RATES] {
+        let (mut t, mut n) = (0.0f32, 0u32);
+        let mut at = [0u32; RATES];
+        let mut rate = g.rate;
         while t < seconds {
-            let dt = (if eighth { eighth_ms } else { quarter_ms } + if n % 50 == 49 { spike_ms } else { 0.0 }) * 1e-3;
-            e += eighth as u32;
-            eighth = g.frame(dt);
+            let dt = (ms[rate] + if n % 50 == 49 { spike_ms } else { 0.0 }) * 1e-3;
+            at[rate] += 1;
+            rate = g.frame(dt);
             t += dt;
             n += 1;
         }
-        e as f32 / n as f32
+        at.map(|a| a as f32 / n as f32)
     }
 
     #[test]
     fn a_quarter_where_it_holds_the_floor() {
         // quarter frames of 3.0 ms, the slowest 3.5: inside a floor of 250
         let mut g = Governor::new(250.0);
-        let share = run(&mut g, 3.0, 2.2, 0.5, 30.0);
+        let share = run(&mut g, [3.0, 2.2, 1.8], 0.5, 30.0);
         // (it begins at an eighth and is at a quarter after the first wait)
-        assert!(share < 0.2, "{share}");
+        assert!(share[0] > 0.8 && share[2] == 0.0, "{share:?}");
         assert_eq!(g.record().1, 1);
     }
 
@@ -169,19 +176,28 @@ mod tests {
     fn an_eighth_where_a_quarter_does_not() {
         // quarter frames whose slowest are 4.4 ms; an eighth's, 3.6
         let mut g = Governor::new(250.0);
-        let share = run(&mut g, 3.4, 2.6, 1.0, 60.0);
-        assert!(share > 0.99, "{share}");
+        let share = run(&mut g, [3.4, 2.6, 2.1], 1.0, 60.0);
+        assert!(share[1] > 0.99, "{share:?}");
         assert_eq!(g.record().1, 0);
     }
 
     #[test]
-    fn a_quarter_that_fails_is_not_tried_at_once_again() {
+    fn a_sixteenth_where_an_eighth_does_not() {
+        // an eighth's slowest frames are 4.2 ms; a sixteenth's, 3.7
+        let mut g = Governor::new(250.0);
+        let share = run(&mut g, [3.3, 2.5, 2.0], 1.7, 60.0);
+        assert!(share[2] > 0.97, "{share:?}");
+        assert!(g.record().1 <= 2, "{}", g.record().1);
+    }
+
+    #[test]
+    fn a_rate_that_fails_is_not_tried_at_once_again() {
         // What an eighth saves is taken for 0.9 ms until measured, and
         // here it is 1.6: a quarter looks affordable, is tried, fails,
         // and - the step now known - is not tried again.
         let mut g = Governor::new(250.0);
-        let share = run(&mut g, 3.9, 2.3, 0.5, 60.0);
-        assert!(share > 0.95, "{share}");
+        let share = run(&mut g, [3.9, 2.3, 1.9], 0.5, 60.0);
+        assert!(share[1] > 0.95, "{share:?}");
         assert!(g.record().1 <= 2, "{}", g.record().1);
     }
 
@@ -189,14 +205,14 @@ mod tests {
     fn it_follows_the_load() {
         let mut g = Governor::new(250.0);
         // light: a quarter
-        run(&mut g, 2.8, 2.0, 0.4, 20.0);
-        assert!(!g.eighth);
+        run(&mut g, [2.8, 2.0, 1.6], 0.4, 20.0);
+        assert_eq!(g.rate, 0);
         // the view grows heavy: an eighth once the slow frames are one in
         // a hundred of the last two seconds - a second or so
-        let share = run(&mut g, 3.8, 2.9, 0.6, 10.0);
-        assert!(g.eighth && share > 0.8, "{share}");
+        let share = run(&mut g, [3.8, 2.9, 2.4], 0.6, 10.0);
+        assert!(g.rate == 1 && share[1] > 0.8, "{share:?}");
         // and light again: back to a quarter
-        run(&mut g, 2.8, 2.0, 0.4, 30.0);
-        assert!(!g.eighth);
+        run(&mut g, [2.8, 2.0, 1.6], 0.4, 30.0);
+        assert_eq!(g.rate, 0);
     }
 }

@@ -28,6 +28,7 @@ pub struct ViewerConfig {
     pub checkerboard: bool,
     pub quarter: bool,
     pub eighth: bool,
+    pub sixteenth: bool,
     /// The slowest frame in a hundred is held to this frame rate by
     /// tracing an eighth of the image where a quarter is too slow (see
     /// governor.rs). 0: the share is as `eighth` says.
@@ -556,7 +557,9 @@ impl App {
         }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             if let Some(g) = self.governor.as_mut() {
-                self.cfg.eighth = g.frame(dt);
+                let rate = g.frame(dt);
+                self.cfg.eighth = rate >= 1;
+                self.cfg.sixteenth = rate >= 2;
             }
             self.dts.push(dt);
             self.clocks.push(
@@ -576,6 +579,7 @@ impl App {
             checkerboard: self.cfg.checkerboard,
             quarter: self.cfg.quarter,
             eighth: self.cfg.eighth,
+            sixteenth: self.cfg.sixteenth,
             temporal_start: self.cfg.temporal_start,
             eye_submerged: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
@@ -1126,25 +1130,32 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyE => {
                                     // How much of the image is traced each
                                     // frame: as the frame-rate floor needs
-                                    // (if there is one), a quarter, or an
-                                    // eighth - faster, less exact in motion.
-                                    if self.governor.take().is_some() {
-                                        self.cfg.eighth = false;
-                                        log::info!("tracing a quarter of the image per frame, whatever it costs");
-                                    } else if !self.cfg.eighth {
-                                        self.cfg.eighth = true;
-                                        log::info!("tracing an eighth of the image per frame");
+                                    // (if there is one); then a quarter, an
+                                    // eighth, a sixteenth - each faster and
+                                    // less exact in motion - and round again.
+                                    let (was_governed, e, x) =
+                                        (self.governor.take().is_some(), self.cfg.eighth, self.cfg.sixteenth);
+                                    let said = if was_governed {
+                                        (self.cfg.eighth, self.cfg.sixteenth) = (false, false);
+                                        "a quarter of the image per frame, whatever it costs".to_string()
+                                    } else if !e {
+                                        (self.cfg.eighth, self.cfg.sixteenth) = (true, false);
+                                        "an eighth of the image per frame".to_string()
+                                    } else if !x {
+                                        (self.cfg.eighth, self.cfg.sixteenth) = (true, true);
+                                        "a sixteenth of the image per frame".to_string()
                                     } else if self.cfg.fps_floor > 0.0 {
                                         self.governor =
                                             Some(crate::governor::Governor::new(self.cfg.fps_floor));
-                                        log::info!(
-                                            "tracing a quarter or an eighth of the image per frame, as holding {:.0} fps needs",
+                                        format!(
+                                            "a quarter, an eighth or a sixteenth of the image per frame, as holding {:.0} fps needs",
                                             self.cfg.fps_floor
-                                        );
+                                        )
                                     } else {
-                                        self.cfg.eighth = false;
-                                        log::info!("tracing a quarter of the image per frame");
-                                    }
+                                        (self.cfg.eighth, self.cfg.sixteenth) = (false, false);
+                                        "a quarter of the image per frame".to_string()
+                                    };
+                                    log::info!("tracing {said}");
                                 }
                                 _ => {}
                             }
@@ -1234,9 +1245,11 @@ impl ApplicationHandler for App {
                 );
                 match self.governor.as_ref().map(|g| g.record()) {
                     Some((share, switches)) => log::info!(
-                        "BENCH rate: holding {:.0} fps - an eighth of the image traced in {:.0}% of frames, a quarter in the rest; changed {} time(s)",
+                        "BENCH rate: holding {:.0} fps - of the image, a quarter traced in {:.0}% of frames, an eighth in {:.0}%, a sixteenth in {:.0}%; changed {} time(s)",
                         self.cfg.fps_floor,
-                        share * 100.0,
+                        share[0] * 100.0,
+                        share[1] * 100.0,
+                        share[2] * 100.0,
                         switches
                     ),
                     None => log::info!(
@@ -1245,6 +1258,8 @@ impl ApplicationHandler for App {
                             "all"
                         } else if !self.cfg.quarter {
                             "half"
+                        } else if self.cfg.sixteenth {
+                            "a sixteenth"
                         } else if self.cfg.eighth {
                             "an eighth"
                         } else {

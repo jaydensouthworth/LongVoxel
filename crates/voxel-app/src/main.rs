@@ -53,6 +53,7 @@ struct Args {
     /// pixel of every 2x2 block.
     half: bool,
     eighth: bool,
+    sixteenth: bool,
     /// The viewer holds the slowest frame in a hundred to this frame rate
     /// by tracing an eighth of the image where a quarter is too slow
     /// (0: it does not; `--eighth` and `--quarter` fix the share).
@@ -110,6 +111,7 @@ fn parse_args() -> Args {
         no_cb: false,
         half: false,
         eighth: false,
+        sixteenth: false,
         floor: 250.0,
         rate_fixed: false,
         no_far: false,
@@ -167,6 +169,11 @@ fn parse_args() -> Args {
             }
             "--eighth" => {
                 a.eighth = true;
+                a.rate_fixed = true;
+            }
+            "--sixteenth" => {
+                a.eighth = true;
+                a.sixteenth = true;
                 a.rate_fixed = true;
             }
             "--floor" => a.floor = val().parse().unwrap(),
@@ -753,6 +760,7 @@ fn main() -> Result<()> {
                 checkerboard: !args.no_cb,
                 quarter: !args.half,
                 eighth: args.eighth,
+                sixteenth: args.sixteenth,
                 // (the floor is held between a quarter and an eighth: with
                 // any other share asked for, or one of those two fixed,
                 // there is nothing for it to choose)
@@ -833,6 +841,7 @@ fn main() -> Result<()> {
         checkerboard: !args.no_cb,
         quarter: !args.half,
                 eighth: args.eighth,
+        sixteenth: args.sixteenth,
         temporal_start: !args.no_ts,
         eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
         clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),

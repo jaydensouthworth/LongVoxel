@@ -46,9 +46,9 @@ void main() {
     }
 
     // tiles per row of the traced grid: the full width, half of it, or
-    // (mode 3) a quarter
+    // (modes 3 and 4) a quarter
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
-    if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
+    if (traceMode() >= 3) traceW = (traceW + 1u) / 2u;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
     // the place in the tile: the bits of x and y interleaved
     uvec2 l = gl_LocalInvocationID.xy;

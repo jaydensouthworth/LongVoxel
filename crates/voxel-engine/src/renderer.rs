@@ -52,6 +52,8 @@ const REST_WARMUP_QUARTER: u32 = 34;
 const DRY_WARMUP: u32 = 20;
 /// ... and with one pixel of every other 2x2 (a 64-frame cycle).
 const REST_WARMUP_EIGHTH: u32 = 66;
+/// ... and with one pixel of one 2x2 in four (a 128-frame cycle).
+const REST_WARMUP_SIXTEENTH: u32 = 130;
 
 pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -836,6 +838,7 @@ impl TraceRenderer {
             && (moved
                 || self.rest_frames
                     >= match Self::trace_mode(setup) {
+                        4 => REST_WARMUP_SIXTEENTH,
                         3 => REST_WARMUP_EIGHTH,
                         2 => REST_WARMUP_QUARTER,
                         _ => REST_WARMUP,
@@ -843,7 +846,8 @@ impl TraceRenderer {
     }
 
     /// 0: every pixel traced each frame; 1: a checkerboard; 2: one pixel
-    /// of every 2x2 block; 3: one pixel of every other 2x2 block.
+    /// of every 2x2 block; 3: one pixel of every other 2x2 block; 4: one
+    /// pixel of one 2x2 block in four.
     ///
     /// (3 takes a third off the trace pass - in the window, over the
     /// forest, 378 fps with a 1% low of 264 where 2 gives 308 and 220 -
@@ -859,7 +863,7 @@ impl TraceRenderer {
             (false, _, _) => 0,
             (true, false, _) => 1,
             (true, true, false) => 2,
-            (true, true, true) => 3,
+            (true, true, true) => 3 + setup.sixteenth as u32,
         }
     }
 
@@ -903,7 +907,7 @@ impl TraceRenderer {
             misc2: [
                 beam[0],
                 beam[1],
-                (self.frame_index & 7) as f32,
+                (self.frame_index & 15) as f32,
                 Self::trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
@@ -1251,10 +1255,14 @@ impl TraceRenderer {
             let mode = Self::trace_mode(setup);
             let trace_w = match mode {
                 0 => self.width,
-                3 => self.width.div_ceil(2).div_ceil(2),
+                3 | 4 => self.width.div_ceil(2).div_ceil(2),
                 _ => self.width.div_ceil(2),
             };
-            let trace_h = if mode > 1 { self.height.div_ceil(2) } else { self.height };
+            let trace_h = match mode {
+                0 | 1 => self.height,
+                4 => self.height.div_ceil(2).div_ceil(2),
+                _ => self.height.div_ceil(2),
+            };
             let (tiles_x, tiles_y) = (trace_w.div_ceil(32), trace_h.div_ceil(32));
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.schedule_pipeline);
             d.cmd_dispatch(cb, tiles_x, tiles_y, 1);

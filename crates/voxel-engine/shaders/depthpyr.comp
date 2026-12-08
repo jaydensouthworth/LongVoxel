@@ -71,8 +71,9 @@ void main() {
         // millisecond.)
         uvec2 res = uvec2(pc.params.zw);
         uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
-        if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
+        if (traceMode() >= 3) traceW = (traceW + 1u) / 2u;
         uint traceH = traceMode() > 1 ? (res.y + 1u) / 2u : res.y;
+        if (traceMode() == 4) traceH = (traceH + 1u) / 2u;
         uvec2 tilesAcross = (uvec2(traceW, traceH) + 31u) / 32u;
         if (uint(gid.x) >= tilesAcross.x || uint(gid.y) >= tilesAcross.y) return;
         uint tile = uint(gid.y) * tilesAcross.x + uint(gid.x);

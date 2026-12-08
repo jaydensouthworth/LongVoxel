@@ -335,6 +335,16 @@ void main() {
             } else {
                 o1 = o3; o2 = o4;
             }
+        } else if (traceMode() == 4) {
+            // One pixel of every 4x4 is traced, the same one in each:
+            // that of this pixel's 4x4, and those of the three 4x4s
+            // beside it on this pixel's side of it.
+            ivec2 smp = (ip >> 2) * 4 + ivec2(blockOffset()) * 2 + ivec2(quadOffset()) - ip;
+            ivec2 sd = ivec2(smp.x > 0 ? -4 : 4, smp.y > 0 ? -4 : 4);
+            o1 = smp;
+            o2 = smp + ivec2(sd.x, 0);
+            o3 = smp + ivec2(0, sd.y);
+            o4 = smp + sd;
         } else if (traceMode() == 3) {
             // where the sample of this pixel's 2x2 block is, or would be
             ivec2 q = ip >> 1;
@@ -361,7 +371,7 @@ void main() {
         // instead, the position named a pixel that was not traced - a
         // depth two frames old, or this pass's own guess at it, as the
         // order of execution had it - and the edge column never settled.)
-        ivec2 period = ivec2(traceMode() == 3 ? 4 : 2);
+        ivec2 period = ivec2(traceMode() >= 3 ? 4 : 2);
         ivec2 d1 = within(ip + o1, hi, period);
         ivec2 d2 = within(ip + o2, hi, period);
         ivec2 d3 = within(ip + o3, hi, period);

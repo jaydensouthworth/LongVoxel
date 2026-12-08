@@ -11,7 +11,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 prevForward;
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
-    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 8, w = trace mode (see traceMode)
+    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
     vec4 misc3;       // far tree: x = root index (bits), y = near-origin offset (far units), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
@@ -44,18 +44,27 @@ vec3 cameraRay(vec2 uv) {
 // checkerboard (each pixel every second frame), 2 = one pixel of every 2x2
 // block (each pixel every fourth frame), 3 = one pixel of every other 2x2
 // block, the blocks themselves in a checkerboard (each pixel every eighth
-// frame). The rest is carried over from history by the resolve pass,
-// which validates it by geometry.
+// frame), 4 = one pixel of one 2x2 block in four (each pixel every
+// sixteenth frame). The rest is carried over from history by the resolve
+// pass, which validates it by geometry.
 int traceMode() {
     return int(pc.misc2.w + 0.5);
 }
 
 // Modes 2 and 3: which pixel of a 2x2 block is traced, when the block is.
 // Over four turns: (0,0), (1,1), (1,0), (0,1) - diagonal first, so two
-// turns already make a checkerboard. (Mode 3 takes two frames a turn.)
+// turns already make a checkerboard. (Mode 3 takes two frames a turn,
+// mode 4 four.)
 uvec2 quadOffset() {
     uint f = uint(pc.misc2.z);
-    uint ph = (traceMode() == 3 ? f >> 1 : f) & 3u;
+    uint ph = (traceMode() == 3 ? f >> 1 : traceMode() == 4 ? f >> 2 : f) & 3u;
+    return uvec2(((ph + 1u) >> 1) & 1u, ph & 1u);
+}
+
+// Mode 4: which 2x2 block of each four (2x2 of them) is traced this
+// frame - in the same order, a turn a frame.
+uvec2 blockOffset() {
+    uint ph = uint(pc.misc2.z) & 3u;
     return uvec2(((ph + 1u) >> 1) & 1u, ph & 1u);
 }
 
@@ -94,6 +103,8 @@ uvec2 tracedPixel(uvec2 gid) {
         gid = gid * 2u + quadOffset();
     } else if (mode == 3) {
         gid = uvec2(gid.x * 2u + ((quadParity() + gid.y) & 1u), gid.y) * 2u + quadOffset();
+    } else if (mode == 4) {
+        gid = (gid * 2u + blockOffset()) * 2u + quadOffset();
     }
     return gid;
 }
@@ -111,6 +122,7 @@ ivec2 gbufCell(uvec2 pix) {
     if (mode == 1) return ivec2(pix.x >> 1, pix.y);
     if (mode == 2) return ivec2(pix >> 1);
     if (mode == 3) return ivec2(pix.x >> 2, pix.y >> 1);
+    if (mode == 4) return ivec2(pix >> 2);
     return ivec2(pix);
 }
 ivec2 gbufHole(uint i) {
@@ -124,9 +136,10 @@ ivec2 gbufHole(uint i) {
 
 // What a pixel's shaded colour carries in alpha when it was traced this
 // frame (by the pattern or out of turn, as a hole).
-// (A whole number; a pixel is never left more than eight frames, so
-// sixteen values tell this frame's from any it could still hold. The
-// fraction beside it is `mirrorCode`.)
+// (A whole number; a pixel is never left more than sixteen frames - and
+// at sixteen it is the pattern's turn for it again - so sixteen values
+// tell this frame's from any it could still hold. The fraction beside it
+// is `mirrorCode`.)
 float tracedStamp() {
     return float(uint(pc.misc.x) & 15u) + 1.0;
 }
@@ -168,6 +181,7 @@ bool isTraced(uvec2 pix) {
         return (pix & 1u) == quadOffset()
             && (((pix.x >> 1) + (pix.y >> 1)) & 1u) == quadParity();
     }
+    if (mode == 4) return (pix & 1u) == quadOffset() && ((pix >> 1) & 1u) == blockOffset();
     return true;
 }
 
