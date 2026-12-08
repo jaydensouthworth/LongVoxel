@@ -75,9 +75,12 @@ float cloudWet(vec3 p) {
     return wet;
 }
 
-// What is seen along `dir` from `origin` (m), once the clouds are in the
-// way: `col` is the radiance of what lies `len` metres along it (pass a
-// large number for the sky).
+// What the clouds do to what is seen along `dir` from `origin` (m), of
+// something `len` metres along it (a large number for the sky): its
+// radiance comes through as `keep` times itself, plus `add`. (Both are
+// given, and not the sum, because the sum can then be undone: the lake's
+// mirror reads last frame's image, which has the clouds laid over it as
+// the eye saw them, and wants what stood behind them.)
 //
 // A cloud is not a thing with a surface. Each of its cells is a block of
 // mist: it takes some of the light that comes through it from behind and
@@ -86,7 +89,9 @@ float cloudWet(vec3 p) {
 // nothing more shows through: the cloud's edge is its thin cells, its
 // body what a few of them add up to, and its underside dark because the
 // sun does not reach it.
-vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len) {
+void cloudAffine(vec3 origin, vec3 dir, float len, out float keep, out vec3 add) {
+    keep = 1.0;
+    add = vec3(0.0);
     for (int c = 0; c < int(pc.cloudN.x); c++) {
         float R = pc.cloudA[c].w;
         float H = pc.cloudB[c].x;
@@ -139,7 +144,8 @@ vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len) {
             if (first >= 0.0) {
                 // (haze between the eye and the cloud, as on anything)
                 float got = 1.0 - through;
-                col = col * through + aerialPerspective(own / max(got, 1e-3), dir, first) * got;
+                keep *= through;
+                add = add * through + aerialPerspective(own / max(got, 1e-3), dir, first) * got;
                 if (through < 0.5) seen = first;
             }
         }
@@ -170,12 +176,21 @@ vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len) {
                     float through = 1.0 - exp(-veil * (v1 - v0) * 1.5 * core);
                     vec3 grey = (skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.42 + pc.ambSide.rgb * 0.2)
                         * cloudShade(origin + dir * (0.5 * (v0 + v1))).y;
-                    col = mix(col, grey, through);
+                    keep *= 1.0 - through;
+                    add = mix(add, grey, through);
                 }
             }
         }
     }
-    return col;
+}
+
+// What is seen along `dir` from `origin`, once the clouds are in the way:
+// `col` is the radiance of what lies `len` metres along it.
+vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len) {
+    float keep;
+    vec3 add;
+    cloudAffine(origin, dir, len, keep, add);
+    return col * keep + add;
 }
 
 vec3 cloudOver(vec3 col, vec3 dir, float len) {

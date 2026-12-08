@@ -178,7 +178,24 @@ vec4 mirrored(vec3 p, vec3 r, float d, float strength, out float image) {
     // the mirror runs out of image, it gives way to the sky by degrees)
     vec2 e = min(q, res - q) / res;
     float w = h.a < 0.0 ? 0.0 : smoothstep(0.0, 0.06, e.y);
-    return vec4(untonemap(h.rgb), w);
+    vec3 seen = untonemap(h.rgb);
+    if (pc.cloudN.x > 0.0 && w > 0.0) {
+        // What was drawn there has the clouds laid over it as the eye
+        // saw them last frame - not as the mirrored ray meets them, which
+        // the caller sees to. They are taken off again by the sum that
+        // put them on, to leave what stands there itself. (Left on, a
+        // mountain behind a cloud is mirrored white: the cloud's colour
+        // on the mountain's shape.) Where too little showed through to
+        // tell what was behind, the mirror has nothing to show.
+        vec2 t = (q / res * 2.0 - 1.0) * vec2(pc.params.x * pc.params.y, -pc.params.x);
+        vec3 pd = normalize(pc.prevForward.xyz + pc.prevRight.xyz * t.x + pc.prevUp.xyz * t.y);
+        float keep;
+        vec3 add;
+        cloudAffine(pc.prevPos.xyz, pd, imageLoad(tPrev, ivec2(q)).r * VOXEL_M, keep, add);
+        if (keep < 0.25) return vec4(0.0);
+        seen = max((seen - add) / keep, vec3(0.0));
+    }
+    return vec4(seen, w);
 }
 
 // What is seen through transparent matter and off its surface: `col` is
