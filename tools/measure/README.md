@@ -28,6 +28,15 @@ window; check that no other instance of the viewer holds the GPU first.
   48 m/s, 0.05% at 100, 0.95% at 180, 7.2% at 300. (Before blocks were
   ranked by how long they stay in view: 6% and 33%; before rays said
   what they met too coarse: 0.8% at 100, 7.9% at 190.)
+- `lod_light.sh <label> <camera args>` - is a place lit the same at one
+  level of detail as at the next: the view as it is against the same view
+  a level coarser, band by band (mean colour, 0-255). A difference of more
+  than a few shows on screen as a ring around the camera. Try
+  `--view-pos 32268,0,32268 --agl 25 --yaw 160 --pitch -14` (rock),
+  `--view-pos 33268,0,31268 --agl 12 --yaw 135 --pitch -14` (meadow),
+  `--view-pos 30268,0,33768 --agl 12 --yaw 300 --pitch -14` (snow),
+  `--view-pos 30128,1500,30788 --yaw 225 --pitch -12` (forest). Builds a
+  second, coarser world in the cache the first time (11 s, 300 MB).
 - `long_flight.sh <label>` - the tree after 1700 m of streaming against the
   tree streamed in at one jump to the same place: the frame's cost at rest
   should be the same (it was 3.43 ms against 2.23 before nodes were placed

@@ -55,9 +55,14 @@ void main() {
     vec3 sd = normalize(sunD + (tx * cos(sa) + ty * sin(sa)) * sr);
     float kSun = max(pc.sun.w, 0.004);
     float sunVis = 0.0;
-    // a foliage voxel is lit as a medium: leave it on the side the ray is
-    // heading, so only *other* voxels can block
-    if (volumetric) org = r.posS.xyz + sd * (0.87 * cs + 0.5);
+    // A foliage voxel is lit as a medium - what matters is whether light
+    // reaches it, not which of its sides is seen - and, like a coarse
+    // texel, from above the steps the voxels make of the surface it is
+    // part of: a cell and a half out along that surface's normal. (It
+    // left the voxel on the side the sun's ray was heading, half a cell
+    // beyond it: turf on a slope was in the shadow of the next step up,
+    // and three quarters as sunlit as the same slope in coarser cells.)
+    if (volumetric) org = r.posS.xyz + nrm * (1.5 * max(cs, 1.0));
     // rays stop once they climb past the highest content of their tree
     float topNear = pc.tops.x;
     float topFar = pc.tops.y;
@@ -79,18 +84,18 @@ void main() {
     {
         if (farTree) {
             float cap = sd.y > 0.0 ? min(1250.0, (topFar - org.y) / sd.y) : 1250.0;
-            sunVis = traceOcc(root, S, org, sd, kSun, 0.0, cap, fl);
+            sunVis = traceOcc(root, S, org, sd, kSun, 0.0, cap, fl, true);
         } else {
             // near tree until the cone is half a far cell wide, then the
             // far tree carries it across the valley
             float tNear = 0.5 * farScale / kSun;
             float capN = sd.y > 0.0 ? min(tNear, (topNear - org.y) / sd.y) : tNear;
-            sunVis = traceOcc(0u, S, org, sd, kSun, 0.0, capN, fl);
+            sunVis = traceOcc(0u, S, org, sd, kSun, 0.0, capN, fl, true);
             if (sunVis > 0.0 && farOn) {
                 vec3 orgF = org / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
                 float capF = sd.y > 0.0 ? min(1250.0, (topFar - orgF.y) / sd.y) : 1250.0;
                 sunVis = traceOcc(farRoot, farS, orgF, sd, kSun, tNear / farScale,
-                                  capF, 0.5);
+                                  capF, 0.5, true);
             }
         }
     }
@@ -105,7 +110,7 @@ void main() {
     if (volumetric) org = r.posS.xyz + kd * (0.87 * cs + 0.5);
     float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
-    float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl);
+    float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
 
     uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;

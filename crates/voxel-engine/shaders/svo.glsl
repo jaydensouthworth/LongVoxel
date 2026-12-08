@@ -103,6 +103,15 @@ struct Hit {
 #endif
 };
 
+// The eight bytes at `at` in the material bytes: a leaf's sway mask.
+uvec2 swayMask(uint at) {
+    uint w = at >> 2, sh = (at & 3u) * 8u;
+    uint a = mats[w], b = mats[w + 1u];
+    if (sh == 0u) return uvec2(a, b);
+    uint c = mats[w + 2u];
+    return uvec2((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
+}
+
 #ifdef SVO_SWAY
 // Sway. Voxels of materials that sway (grass blades, flower heads) lean
 // with the wind where they stand on one another: all but the lowest of a
@@ -117,15 +126,6 @@ struct Hit {
 // stored. So a voxel slides as one block, smoothly, and across the edge
 // of its leaf as freely as within it. What is not looked at is not
 // swayed.
-
-// The eight bytes at `at` in the material bytes: a leaf's sway mask.
-uvec2 swayMask(uint at) {
-    uint w = at >> 2, sh = (at & 3u) * 8u;
-    uint a = mats[w], b = mats[w + 1u];
-    if (sh == 0u) return uvec2(a, b);
-    uint c = mats[w + 2u];
-    return uvec2((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
-}
 
 // Of a leaf's swaying voxels `sw`, those that move: the ones that stand
 // on another. (bit = x + 4y + 16z)
@@ -598,13 +598,27 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     return h;
 }
 
+// (traceOcc, a leaf just read: without its voxels that sway, if asked)
+#define OCC_PAST_SLIGHT \
+    if (pastSlight && (node.meta & (META_LEAF | META_SWAY)) == (META_LEAF | META_SWAY)) { \
+        node.mask &= ~swayMask(node.base + uint(bitCount(node.mask.x) + bitCount(node.mask.y))); \
+        node.meta |= META_SWAYED; \
+    }
 // Any-hit occlusion query over [tStart, tCap]. The same walk as traceSVO,
 // no material work beyond asking whether what is in the way lets light
 // through. The footprint is max(t * lodK, fFloor): a cone that starts
 // fFloor wide. Returns 0 when blocked, 1 otherwise; fails open on the
 // iteration cap (a wrongly lit texel beats a flickering black one).
+//
+// `pastSlight`: the voxels of materials that sway - grass blades, flower
+// heads - are not in the way. So it is for the sun's rays: a meadow in
+// voxels had every blade in the shadow of the next, and half the sun of
+// the same meadow in cells of 25 cm, which know of no blades; a ring
+// further out it was a third brighter, and the change lay across every
+// hillside. (For the sky's rays they stay in the way: it is dimmer down
+// between the blades, as it is.)
 float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-               float tCap, float fFloor) {
+               float tCap, float fFloor, bool pastSlight) {
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
     vec3 tA = (vec3(0.0) - ro) * invT;
@@ -658,6 +672,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 stk[e >> 1] = nodeIdx;
                 nodeIdx = node.base + popBelow(node.mask, bit);
                 node = nodes[nodeIdx];
+                OCC_PAST_SLIGHT
                 e -= 2;
                 oct = cV * 0.5 <= F;
                 continue;
@@ -669,7 +684,9 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             } else if (oct) {
                 clear = (node.meta & META_CLEAR) != 0u;
             } else if ((node.meta & META_LEAF) != 0u) {
-                uint mi = node.base + popBelow(node.mask, bit);
+                // (the materials are counted by the mask as it is stored)
+                uint mi = node.base + popBelow((node.meta & META_SWAYED) != 0u
+                                               ? nodes[nodeIdx].mask : node.mask, bit);
                 uint m = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
             } else {
@@ -702,6 +719,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     }
     return 1.0;
 }
+#undef OCC_PAST_SLIGHT
 
 // 2D value noise in [0,1], smooth-interpolated lattice hashes.
 float valueNoise2(vec2 p) {

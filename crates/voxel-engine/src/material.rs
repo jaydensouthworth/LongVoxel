@@ -20,6 +20,11 @@ pub const MAT_TRANSPARENT: u32 = 1 << 2;
 /// Moves in the wind (grass blades, flower heads): where such voxels stand
 /// on one another, all but the lowest lean with the gusts (see `Wind` in
 /// effects.rs). Only at full detail, and only near the camera.
+/// Such voxels are slight things, and are taken for that in one more way:
+/// they cast no shadow of the sun (svo.glsl, `traceOcc`). What they stand
+/// on is lit as it is from afar, where they are not drawn at all. (A
+/// scene that wants something to sway *and* to shade - a tree's foliage -
+/// needs a flag of its own for one of the two.)
 pub const MAT_SWAY: u32 = 1 << 3;
 
 /// GPU layout (std430 `MaterialDef`, 48 bytes).

@@ -1,0 +1,24 @@
+#!/bin/sh
+# usage: lod_light.sh <label> <camera args...>
+# Is a place lit the same at one level of detail as at the next? The view
+# as it is, against the same view with everything built and drawn a level
+# coarser (--gen-bias 2 --lod-bias 2): what stands at some row of the
+# screen in voxels in the one stands there in cells of 25 cm in the
+# other, and so on outwards. Prints the mean colour of six bands of rows
+# in each (0-255). Where they differ by more than a few, the change from
+# one level to the next shows as a line across the landscape - a ring
+# around the camera. Needs ImageMagick's `magick`.
+# (2026-12-08: rock slope, snow, forest from above and meadow all within
+# 1-8. Before faces turned from the sun were lit as their surface is, and
+# before grass stopped shading the turf it stands on: rock 24-31 apart,
+# meadow 17-20.)
+S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"
+label=$1; shift
+./target/release/voxel "$@" --frames 500 --settle --no-effects --out $S/lodlight_${label}_full.png 2>&1 | grep -iE 'error|panic'
+./target/release/voxel "$@" --gen-bias 2.0 --lod-bias 2.0 --frames 500 --settle --no-effects --out $S/lodlight_${label}_half.png 2>&1 | grep -iE 'error|panic'
+for r in 300 500 700 900 1100 1300; do
+  echo -n "  $label rows $r-$((r+100)): as it is "
+  magick $S/lodlight_${label}_full.png -alpha off -crop 2560x100+0+$r +repage -resize '1x1!' -format "%[fx:int(255*r)] %[fx:int(255*g)] %[fx:int(255*b)]" info:
+  echo -n " | a level coarser "
+  magick $S/lodlight_${label}_half.png -alpha off -crop 2560x100+0+$r +repage -resize '1x1!' -format "%[fx:int(255*r)] %[fx:int(255*g)] %[fx:int(255*b)]\n" info:
+done
