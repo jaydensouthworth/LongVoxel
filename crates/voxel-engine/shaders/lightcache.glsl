@@ -118,7 +118,10 @@ void lcTouch(uint slot) {
 // pixels off, a second or so after stopping, and nothing more to pay
 // once they have them. (Twelve for every far texel all the time: 1.3%
 // off, and 0.08 ms more of the lighting pass in flight, which a smaller
-// budget of samples a frame does not take back.)
+// budget of samples a frame does not take back. And the three spread
+// evenly - the k-th sample to the k-th point of a low-discrepancy
+// sequence, turned per texel - instead of at random: no better, 5.97%
+// against 5.89%; and with 24, worse, 0.55% against 0.25%.)
 float lcCoarseWant() {
     return pc.tops.z < 0.5 ? pc.light.z : max(pc.light.z * 0.125, 3.0);
 }
