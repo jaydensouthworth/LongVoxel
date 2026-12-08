@@ -121,6 +121,20 @@ pub struct Wind {
     pub reach_m: f32,
 }
 
+/// A place where the wind blows harder than the scene's: under a storm,
+/// in a pass. Full strength within six tenths of its radius.
+#[derive(Clone, Copy, Debug)]
+pub struct WindZone {
+    /// Its centre (world metres: x, z) and radius.
+    pub center: [f64; 2],
+    pub radius_m: f32,
+    /// How much harder, in multiples of the scene's wind, added to it.
+    pub extra: f32,
+}
+
+/// The most wind zones a scene can have.
+pub const MAX_WIND_ZONES: usize = 2;
+
 /// Everything of the kind a scene has.
 #[derive(Clone, Debug, Default)]
 pub struct Effects {
@@ -128,6 +142,7 @@ pub struct Effects {
     pub particle_zones: Vec<ParticleZone>,
     pub clouds: Vec<Cloud>,
     pub wind: Option<Wind>,
+    pub wind_zones: Vec<WindZone>,
 }
 
 /// A cloud's volume is at most this many cells (CLOUD_GRID in

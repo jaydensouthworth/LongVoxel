@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 
-/// Per-frame uniform block (std140, 30 vec4).
+/// Per-frame uniform block (std140, 32 vec4).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameParams {
@@ -44,7 +44,7 @@ pub struct FrameParams {
     /// (far units), z = camera travel since the previous frame (voxels),
     /// w = distance from the camera to the nearest content (voxels)
     pub tops: [f32; 4],
-    /// x = how many clouds follow
+    /// x = how many clouds follow, y = how strong the wind is at the eye
     pub cloud_n: [f32; 4],
     /// xyz = the middle of a cloud's base (m), w = its radius (m)
     pub cloud_a: [[f32; 4]; 2],
@@ -58,8 +58,12 @@ pub struct FrameParams {
     /// travelled (radians of their wave)
     pub wind: [f32; 4],
     /// x = how far from the eye sway is worked out (voxels), y = radians of
-    /// a gust's wave per voxel along the wind, w = the swell's phase
+    /// a gust's wave per voxel along the wind, z = how many wind zones,
+    /// w = the swell's phase
     pub wind2: [f32; 4],
+    /// Where the wind blows harder: xy = centre (world m: x, z), z =
+    /// radius (m), w = how much harder (in multiples, added)
+    pub wind_zone: [[f32; 4]; 2],
 }
 
 /// The clouds of a scene as the shaders take them (see [`FrameParams`]).

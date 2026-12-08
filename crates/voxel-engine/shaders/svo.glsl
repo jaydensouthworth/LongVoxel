@@ -21,9 +21,13 @@ struct MaterialDef {
     float f0;    // reflectance head on
 };
 layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[]; };
+#ifdef SVO_SWAY
+#include "wind.glsl"
+#endif
 const uint MAT_FOLIAGE = 1u;
 const uint MAT_HARD_FACES = 2u;
 const uint MAT_TRANSPARENT = 4u;
+const uint MAT_SWAY = 8u;
 // node meta, bit 25: most of the node's content is transparent (its low
 // byte then names the material)
 const uint META_CLEAR = 1u << 25;
@@ -36,6 +40,11 @@ const uint META_HOMOG = 1u << 30;
 // (on a leaf of true voxels: some of them move in the wind; which, the
 // eight bytes after its materials say)
 const uint META_SWAY = 1u << 26;
+// (never stored: the sway walk's mark, on its own copy of a leaf, that
+// the mask it holds has had its swaying voxels moved)
+const uint META_SWAYED = 1u << 27;
+// (nor this: its mark that the leaf is one whose voxels sway, near the eye)
+const uint META_SWAY_NEAR = 1u << 28;
 const int MAX_LEVELS = 12;
 
 // Octahedral 8+8 decode (y-up).
@@ -99,12 +108,13 @@ struct Hit {
 #ifdef SVO_SWAY
 // Sway. Voxels of materials that sway (grass blades, flower heads) lean
 // with the wind where they stand on one another: all but the lowest of a
-// stack move a cell downwind while a gust passes, and back. Nothing in
-// the tree changes. A leaf that has such voxels says so, and which they
-// are; a ray that enters it (near the camera, at full detail) walks a
-// mask in which they have been moved, worked out there and then from the
-// leaf's place and the time. What is not looked at is not swayed, and
-// what is costs a few dozen operations a leaf.
+// stack move a cell downwind while a gust passes - the third up and those
+// above it two cells - and back. Blades one voxel high stand still until
+// it blows hard. Nothing in the tree changes. A leaf that has such voxels
+// says so, and which they are; a ray that enters it (near the eye, at
+// full detail) walks a mask in which they have been moved, worked out
+// there and then from the leaf's place and the time. What is not looked
+// at is not swayed.
 
 // The eight bytes at `at` in the material bytes: a leaf's sway mask.
 uvec2 swayMask(uint at) {
@@ -115,43 +125,102 @@ uvec2 swayMask(uint at) {
     return uvec2((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
 }
 
-// How far the wind has the voxels of the leaf at `corner` (voxels of the
-// tree) leaning just now: cells along x and z, each -1, 0 or 1. Gusts
-// are waves that travel with the wind, ragged from leaf to leaf, in runs
-// that a longer swell across them lets through.
-ivec2 swayShift(ivec3 corner) {
-    vec2 at = vec2(corner.xz);
+// How the wind has the leaf at `corner` (voxels of the tree) just now:
+// how far its voxels lean, cells along x and z (each -1, 0 or 1), for
+// each of the two halves its columns are divided into (a leaf's blades
+// do not all give at the same moment), and whether it blows hard enough
+// to move a blade that stands alone.
+void swayOf(ivec3 corner, out ivec2 byA, out ivec2 byB, out bool hard) {
+    vec2 p = (vec2(corner.xz) + 2.0) * VOXEL_M;
     uint h = pcgHash(uint(corner.x >> 2) * 73856093u ^ uint(corner.y >> 2) * 19349663u
                      ^ uint(corner.z >> 2) * 83492791u);
-    float ph = dot(pc.wind.xy, at) * pc.wind2.y - pc.wind.w + float(h & 255u) * (1.9 / 255.0);
-    float swell = 0.55 + 0.45 * sin(dot(vec2(-pc.wind.y, pc.wind.x), at) * pc.wind2.y * 0.37
-                                    + dot(pc.wind.xy, at) * pc.wind2.y * 0.21 - pc.wind2.w);
-    float a = pc.wind.z * swell * max(sin(ph), 0.0);
-    return ivec2(round(pc.wind.xy * a));
+    // (the gust as wind.glsl has it - the shade pass shows the same one -
+    // with the wind's strength as it is at the eye: sway is worked out
+    // only near it)
+    float k = pc.wind2.y / VOXEL_M;
+    float along = dot(pc.wind.xy, p);
+    float across = dot(vec2(-pc.wind.y, pc.wind.x), p);
+    float swell = 0.55 + 0.45 * sin(across * k * 0.37 + along * k * 0.21 - pc.wind2.w);
+    float ph = along * k - pc.wind.w + float(h & 255u) * (1.2 / 255.0);
+    float sn = sin(ph), cs = cos(ph);
+    float a = pc.cloudN.y * swell * max(sn, 0.0);
+    // (the other half of its columns answers 0.9 of a radian later)
+    float b = pc.cloudN.y * swell * max(sn * 0.6216 - cs * 0.7833, 0.0);
+    byA = ivec2(round(pc.wind.xy * min(a, 1.45)));
+    byB = ivec2(round(pc.wind.xy * min(b, 1.45)));
+    hard = max(a, b) > 1.9;
 }
 
-// A leaf's mask `m` with its swaying voxels (`sw`) moved `by`. `moved`:
-// the cells that are filled by a voxel that was moved there.
-uvec2 swayed(uvec2 m, uvec2 sw, ivec2 by, out uvec2 moved) {
-    // (bit = x + 4y + 16z) the voxels that go: those with a swaying voxel
-    // under them, and those that stand alone
-    uvec2 on = (sw << 4) & uvec2(0xFFF0FFF0u);        // ... have one below
-    uvec2 under = (sw >> 4) & uvec2(0x0FFF0FFFu);     // ... have one above
-    uvec2 go = sw & (on | ~under);
-    // (one that would leave the leaf stays: the next leaf's rays would
-    // not find it)
-    if (by.x > 0) go &= uvec2(0x77777777u);
-    else if (by.x < 0) go &= uvec2(0xEEEEEEEEu);
-    if (by.y > 0) go.y &= 0x0000FFFFu;
-    else if (by.y < 0) go.x &= 0xFFFF0000u;
-    moved = go;
-    if (by.x > 0) moved <<= 1;
-    else if (by.x < 0) moved >>= 1;
-    if (by.y > 0) moved = uvec2(moved.x << 16, (moved.y << 16) | (moved.x >> 16));
-    else if (by.y < 0) moved = uvec2((moved.x >> 16) | (moved.y << 16), moved.y >> 16);
-    uvec2 kept = m & ~go;
-    moved &= ~kept;
-    return kept | moved;
+// The voxels of `g` moved one cell `by`; `stays`: those that would leave
+// the leaf by it, and so do not go (the next leaf's rays would not find
+// them).
+uvec2 swayStep(uvec2 g, ivec2 by, out uvec2 stays) {
+    // (bit = x + 4y + 16z)
+    uvec2 edge = uvec2(0u);
+    if (by.x > 0) edge |= uvec2(0x88888888u);
+    else if (by.x < 0) edge |= uvec2(0x11111111u);
+    if (by.y > 0) edge.y |= 0xFFFF0000u;
+    else if (by.y < 0) edge.x |= 0x0000FFFFu;
+    stays = g & edge;
+    uvec2 m = g & ~edge;
+    if (by.x > 0) m <<= 1;
+    else if (by.x < 0) m >>= 1;
+    if (by.y > 0) m = uvec2(m.x << 16, (m.y << 16) | (m.x >> 16));
+    else if (by.y < 0) m = uvec2((m.x >> 16) | (m.y << 16), m.y >> 16);
+    return m;
+}
+
+// The columns of a leaf, every other one: (x + z) even.
+const uvec2 SWAY_HALF = uvec2(0xAAAA5555u, 0xAAAA5555u);
+
+// A leaf's mask `m` with its swaying voxels (`sw`) moved as swayOf says.
+// `kept`: the voxels that stand where they stood.
+uvec2 swayed(uvec2 m, uvec2 sw, ivec2 byA, ivec2 byB, bool hard, out uvec2 kept) {
+    uvec2 on = (sw << 4) & uvec2(0xFFF0FFF0u);           // ... have a swaying voxel under them
+    uvec2 under = (sw >> 4) & uvec2(0x0FFF0FFFu);        // ... over them
+    uvec2 high = ((sw & on) << 4) & uvec2(0xFFF0FFF0u);  // ... two under them
+    uvec2 go = sw & (hard ? (on | ~under) : on);
+    kept = m & ~go;
+    uvec2 gone = uvec2(0u);
+    for (int side = 0; side < 2; side++) {
+        ivec2 by = side == 0 ? byA : byB;
+        uvec2 g = go & (side == 0 ? SWAY_HALF : ~SWAY_HALF);
+        if (by == ivec2(0)) {
+            kept |= g;
+            continue;
+        }
+        uvec2 st, st2;
+        gone |= swayStep(g & ~high, by, st);
+        kept |= st;
+        // the high ones: a step, and another
+        uvec2 once = swayStep(g & high, by, st);
+        kept |= st;
+        gone |= swayStep(once, by, st2) | st2;
+    }
+    return kept | gone;
+}
+
+// Which voxel stands in cell `bit` of a swayed leaf, and is not one of
+// those that kept its place: its bit in the leaf as stored, and how far
+// it was moved (cells along x and z). (The nearest swaying voxel upwind
+// in its half of the columns: a blade's voxels are much alike.)
+uint swaySource(uvec2 sw, ivec2 byA, ivec2 byB, uint bit, out ivec2 moved) {
+    ivec3 c = ivec3(int(bit & 3u), int((bit >> 2) & 3u), int(bit >> 4));
+    for (int k = 1; k <= 2; k++) {
+        for (int side = 0; side < 2; side++) {
+            ivec2 by = (side == 0 ? byA : byB) * k;
+            ivec2 s = c.xz - by;
+            if (by == ivec2(0) || any(lessThan(s, ivec2(0))) || any(greaterThan(s, ivec2(3)))) continue;
+            if (((s.x + s.y) & 1) != side) continue;
+            uint from = uint(s.x | (c.y << 2) | (s.y << 4));
+            if (maskHas(sw, from)) {
+                moved = by;
+                return from;
+            }
+        }
+    }
+    moved = ivec2(0);
+    return bit;
 }
 #endif
 

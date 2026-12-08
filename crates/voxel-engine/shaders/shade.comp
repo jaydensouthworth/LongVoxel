@@ -9,6 +9,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "frame.glsl"
 #include "atmo.glsl"
 #include "weather.glsl"
+#include "wind.glsl"
 
 // the ray's depth: beside its G-buffer entry for a pattern ray, at its
 // pixel for one traced out of turn (trace.comp)
@@ -356,6 +357,17 @@ void main() {
         if (kind == 2u) {
             // foliage: wrapped diffuse plus light leaking through from behind
             diff = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0);
+            if (pc.wind.z > 0.0) {
+                // A gust turns leaves and blades over, and their undersides
+                // are paler: wind is seen crossing a meadow, or a forest's
+                // roof, as bands of lighter green - from any distance, and
+                // for nothing (the voxels themselves lean only near the
+                // eye: svo.glsl).
+                vec2 at = pc.pos.xz + dir.xz * (t * VOXEL_M);
+                float gust = gustAt(at, 0.0) * min(windStrength(at), 2.6);
+                albedo = mix(albedo, albedo * vec3(1.22, 1.2, 1.02) + vec3(0.01, 0.012, 0.004),
+                             clamp(0.42 * gust, 0.0, 0.75));
+            }
             // Leaves pass on some of the light that falls on them, and
             // what they shade is lit by them in turn: under a canopy, or
             // down between grass blades, it is dim and green, not black.

@@ -115,11 +115,16 @@ struct RayEntry {
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
 #ifdef SWAY_PASS
-// which tiles are this pass's to trace (see raystart.glsl)
-layout(std430, binding = 32) readonly buffer Tiles {
+// Which tiles are this pass's to trace (see raystart.glsl), and - from
+// 8192 on - the number of the last frame in which a ray of each tile came
+// where swaying voxels can reach it: what next frame's tiles are divided
+// by. (Only this pass says so. The plain pass saying it of its hits - one
+// read of the hit's material and a store, after the walk - cost it 3%.)
+layout(std430, binding = 32) buffer Tiles {
     uint tileCount[4];
     uint tilePass[];
 };
+const uint TILE_MET = 8192u;
 #endif
 layout(push_constant) uniform PassParams {
     uint rayBase; // first entry of the list this dispatch traces
@@ -193,6 +198,14 @@ void main() {
     // where the ray first entered a leaf whose voxels sway (only the
     // sway pass's walk says)
     float swayT = hit.tSway;
+#ifdef SWAY_PASS
+    // (a ray of the pattern that has come where swaying voxels can reach
+    // it says so for its tile: next frame the tile is the sway pass's
+    // again)
+    if (pp.rayBase == 0u && swayT < 1e29) {
+        tilePass[TILE_MET + (gl_GlobalInvocationID.x >> 10)] = uint(pc.misc.x);
+    }
+#endif
     uint iters = hit.iters;
 #ifdef TRACE_STATS
     uint stDesc = hit.descents, stLead = hit.lead, stPops = hit.pops;

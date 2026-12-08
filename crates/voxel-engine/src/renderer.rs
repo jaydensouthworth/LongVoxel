@@ -144,6 +144,8 @@ pub struct TraceRenderer {
     cloud_volume: Image,
     /// ... and its wind.
     wind: Option<crate::effects::Wind>,
+    /// (how many, and each as the shaders take it)
+    wind_zones: (usize, [[f32; 4]; 2]),
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
     pyr_pipeline: vk::Pipeline,
@@ -322,7 +324,7 @@ impl TraceRenderer {
                 "trace-tiles",
                 // (counts; each tile's pass; what the plain pass's copy
                 // of the list holds for each tile)
-                16 + 2 * 4096 * 4,
+                16 + 3 * 4096 * 4,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -617,6 +619,7 @@ impl TraceRenderer {
                 cloud_volume,
                 clouds: Default::default(),
                 wind: None,
+                wind_zones: (0, [[0.0; 4]; 2]),
                 dsets,
                 pipeline_layout,
                 pyr_pipeline,
@@ -754,6 +757,11 @@ impl TraceRenderer {
         }
         gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
         self.wind = effects.wind.filter(|w| w.strength > 0.0);
+        self.wind_zones = (0, [[0.0; 4]; 2]);
+        for (i, z) in effects.wind_zones.iter().take(crate::effects::MAX_WIND_ZONES).enumerate() {
+            self.wind_zones.0 = i + 1;
+            self.wind_zones.1[i] = [z.center[0] as f32, z.center[1] as f32, z.radius_m, z.extra];
+        }
         Ok(())
     }
 
@@ -926,7 +934,22 @@ impl TraceRenderer {
                     / crate::VOXEL_SIZE_M,
                 setup.clearance_vox,
             ],
-            cloud_n: self.clouds.n,
+            cloud_n: {
+                // (y: how strong the wind is where the camera is - what
+                // the sway walk goes by, since it works near the eye)
+                let mut n = self.clouds.n;
+                if let Some(w) = self.wind {
+                    let (x, z) = (setup.camera.pos.x, setup.camera.pos.z);
+                    let mut s = 1.0;
+                    for zone in &self.wind_zones.1[..self.wind_zones.0] {
+                        let d = ((x - zone[0]).powi(2) + (z - zone[1]).powi(2)).sqrt();
+                        let t = ((d - 0.6 * zone[2]) / (0.4 * zone[2]).max(1e-3)).clamp(0.0, 1.0);
+                        s += zone[3] * (1.0 - t * t * (3.0 - 2.0 * t));
+                    }
+                    n[1] = w.strength * s;
+                }
+                n
+            },
             cloud_a: self.clouds.a,
             cloud_b: self.clouds.b,
             cloud_c: self.clouds.c,
@@ -947,11 +970,12 @@ impl TraceRenderer {
                 Some(w) => [
                     w.reach_m / crate::VOXEL_SIZE_M,
                     std::f32::consts::TAU * crate::VOXEL_SIZE_M / w.gust_m.max(0.1),
-                    0.0,
+                    self.wind_zones.0 as f32,
                     ((setup.time_s / 17.0).fract() * std::f64::consts::TAU) as f32,
                 ],
                 None => [0.0; 4],
             },
+            wind_zone: self.wind_zones.1,
         }
     }
 

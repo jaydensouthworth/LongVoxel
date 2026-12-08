@@ -25,6 +25,9 @@ layout(std430, binding = 32) buffer Tiles {
 // (kept from frame to frame, after the tiles' passes: 1 where the plain
 // pass's copy of the list has empty entries for the tile)
 const uint TILE_HELD = 4096u;
+// (and after those: the number of the last frame in which a ray of the
+// tile met a swaying voxel near the eye)
+const uint TILE_MET = 8192u;
 layout(push_constant) uniform PassParams {
     int mode;
     int level;
@@ -58,30 +61,37 @@ void main() {
     if (pp.mode == 5) {
         // Whose is each tile of traced pixels (32x32 of them) - the plain
         // walk's, or the walk's that moves voxels that sway? The sway
-        // pass's if anything stood within the wind's reach of the eye
-        // there last frame, or within a block of 32 pixels of there: a
-        // voxel's breadth is more pixels than that only within a metre
-        // or two of the eye. (Once a tile here, not once a ray in the
-        // scheduler, where it cost a tenth of a millisecond.)
+        // pass's if a ray of the tile came where swaying voxels can reach
+        // it, near the eye, last frame. (By what was met, not by
+        // how near things stood: at head height nearly everything
+        // stands within reach - trunks, boughs, the far side of a
+        // clearing - and four tiles in five went the slow way for the
+        // one in three that has grass in it. And once a tile here, not
+        // once a ray in the scheduler, where it cost a tenth of a
+        // millisecond.)
         uvec2 res = uvec2(pc.params.zw);
         uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
         if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
         uint traceH = traceMode() > 1 ? (res.y + 1u) / 2u : res.y;
         uvec2 tilesAcross = (uvec2(traceW, traceH) + 31u) / 32u;
         if (uint(gid.x) >= tilesAcross.x || uint(gid.y) >= tilesAcross.y) return;
+        uint tile = uint(gid.y) * tilesAcross.x + uint(gid.x);
         uint pass = 0u;
         if (pc.wind.z > 0.0 && pc.misc.x >= 1.5) {
-            ivec2 s = pyrSize(5);
-            ivec2 b0 = ivec2(tracedPixel(uvec2(gid) * 32u)) >> 5;
-            ivec2 b1 = min(ivec2(tracedPixel(uvec2(gid) * 32u + 31u)) >> 5, s - 1);
-            int off = pyrOffset(5, true);
-            float near = 1e30;
-            for (int y = b0.y; y <= b1.y; y++) {
-                for (int x = b0.x; x <= b1.x; x++) near = min(near, pyr[off + y * s.x + x]);
+            // (and every tile takes a turn there, one frame in sixteen:
+            // how the pass comes to hear of grass that has just come
+            // within reach)
+            if (((uint(pc.misc.x) + tile * 7u) & 15u) == 0u) pass = 1u;
+            // ... or in a tile beside it: a ray of either pass that
+            // meets a swaying voxel near the eye marks its tile with the
+            // frame's number (trace.comp)
+            uint last = uint(pc.misc.x) - 1u;
+            for (int y = max(gid.y - 1, 0); y <= min(gid.y + 1, int(tilesAcross.y) - 1); y++) {
+                for (int x = max(gid.x - 1, 0); x <= min(gid.x + 1, int(tilesAcross.x) - 1); x++) {
+                    if (tilePass[TILE_MET + uint(y) * tilesAcross.x + uint(x)] == last) pass = 1u;
+                }
             }
-            if (near < pc.wind2.x * 1.15 + 32.0) pass = 1u;
         }
-        uint tile = uint(gid.y) * tilesAcross.x + uint(gid.x);
         // (and does the plain pass's copy of the list still hold rays
         // for this tile, which the scheduler must then empty? Only when
         // the tile has just become the sway pass's.)

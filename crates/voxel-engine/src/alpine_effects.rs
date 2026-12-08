@@ -3,7 +3,7 @@
 //! changing it does not make a new world.)
 
 use crate::alpine::AlpineSource;
-use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone, Splash, Wind};
+use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone, Splash, Wind, WindZone};
 
 /// Where the scene's rain falls, from its spawn point: on the near shore
 /// of the lake below it, to the right of where the camera starts out
@@ -108,6 +108,12 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             speed_m_s: 3.2,
             reach_m: 20.0,
         }),
+        // ... and under the storm it blows
+        wind_zones: vec![WindZone {
+            center: [x, z],
+            radius_m: 190.0,
+            extra: 1.6,
+        }],
     }
 }
 
