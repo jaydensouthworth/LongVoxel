@@ -99,7 +99,11 @@ fn overlay(
         (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
         (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
     );
-    particles.record(d, cb, dset, parity, present.view, extent, draws);
+    let area = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent,
+    };
+    particles.record(d, cb, dset, parity, present.view, area, draws);
     layout_change(
         d,
         cb,

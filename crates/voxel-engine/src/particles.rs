@@ -441,7 +441,7 @@ impl ParticleRenderer {
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
 
-            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(16)];
+            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(24)];
             let layouts = [frame_layout, set_layout];
             let layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -902,7 +902,9 @@ impl ParticleRenderer {
     /// Draw the frame's particles onto `target`, which is in the layout
     /// COLOR_ATTACHMENT_OPTIMAL and shows the frame whose depths
     /// `frame_set` (the trace renderer's set for the frame of `parity`)
-    /// holds. `record_sim` has been recorded for the frame.
+    /// holds - on the part `area` of it, where the frame is shown (all of
+    /// it, or less: a frame shown in a window of another shape keeps its
+    /// own). `record_sim` has been recorded for the frame.
     pub fn record(
         &self,
         d: &ash::Device,
@@ -910,7 +912,7 @@ impl ParticleRenderer {
         frame_set: vk::DescriptorSet,
         parity: usize,
         target: vk::ImageView,
-        extent: vk::Extent2D,
+        area: vk::Rect2D,
         particles: &ParticleFrame,
     ) {
         if particles.is_empty() {
@@ -919,6 +921,7 @@ impl ParticleRenderer {
         let draws = &particles.draws[..particles.draws.len().min(MAX_DRAWS)];
         let sim = particles.sim;
         let base = (parity * MAX_DRAWS) as u32;
+        let extent = area.extent;
         unsafe {
             let sets = [frame_set, self.set];
             // what the compute passes wrote, the shaders here read
@@ -935,10 +938,6 @@ impl ParticleRenderer {
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)];
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent,
-            };
             d.cmd_begin_rendering(
                 cb,
                 &vk::RenderingInfo::default()
@@ -950,8 +949,8 @@ impl ParticleRenderer {
                 cb,
                 0,
                 &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
+                    x: area.offset.x as f32,
+                    y: area.offset.y as f32,
                     width: extent.width as f32,
                     height: extent.height as f32,
                     min_depth: 0.0,
@@ -961,7 +960,12 @@ impl ParticleRenderer {
             d.cmd_set_scissor(cb, 0, &[area]);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &sets, &[]);
-            let size = [extent.width as f32, extent.height as f32];
+            let size = [
+                extent.width as f32,
+                extent.height as f32,
+                area.offset.x as f32,
+                area.offset.y as f32,
+            ];
             for (index, dr) in (base..).zip(draws) {
                 let first = dr.params.cell[3] as u32;
                 // (splashes under the particles that make them)
@@ -969,7 +973,7 @@ impl ParticleRenderer {
                     if mode == 1 && !dr.splashes {
                         continue;
                     }
-                    let mut pass = [0u8; 16];
+                    let mut pass = [0u8; 24];
                     pass[..4].copy_from_slice(&index.to_ne_bytes());
                     pass[4..8].copy_from_slice(&mode.to_ne_bytes());
                     pass[8..].copy_from_slice(bytemuck::cast_slice(&size));
@@ -980,7 +984,7 @@ impl ParticleRenderer {
             if sim.window > 0 {
                 // the simulated ones (mode 2; which frame's orders they
                 // are under goes where a draw's number does)
-                let mut pass = [0u8; 16];
+                let mut pass = [0u8; 24];
                 pass[..4].copy_from_slice(&(parity as u32).to_ne_bytes());
                 pass[4..8].copy_from_slice(&2u32.to_ne_bytes());
                 pass[8..].copy_from_slice(bytemuck::cast_slice(&size));

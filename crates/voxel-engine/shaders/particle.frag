@@ -14,6 +14,7 @@ layout(push_constant) uniform Pass {
     uint draw;
     uint mode;
     vec2 target;
+    vec2 origin;
 } pp;
 
 layout(location = 0) in float vDist;
@@ -28,7 +29,7 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     // (the frame may have been traced at another size than it is shown at)
-    float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * pc.params.zw / pp.target)).r * VOXEL_M;
+    float scene = imageLoad(tOut, ivec2((gl_FragCoord.xy - pp.origin) * pc.params.zw / pp.target)).r * VOXEL_M;
     float glow = vGlow;
     float a;
     vec3 col = vColor.rgb;

@@ -72,6 +72,30 @@ struct SwapCtx {
     two_held: bool,
 }
 
+/// Where on a window of size `window` a frame `w` by `h` is shown: as
+/// large as it fits with its shape kept, in the middle.
+fn shown_area(w: u32, h: u32, window: vk::Extent2D) -> vk::Rect2D {
+    let (ww, wh) = (window.width.max(1) as u64, window.height.max(1) as u64);
+    // (the frame's shape exactly, where the window has it: no rounding)
+    let (sw, sh) = if ww * h as u64 == wh * w as u64 {
+        (ww, wh)
+    } else if ww * h as u64 > wh * w as u64 {
+        ((wh * w as u64 / h as u64).max(1), wh)
+    } else {
+        (ww, (ww * h as u64 / w as u64).max(1))
+    };
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: ((ww - sw) / 2) as i32,
+            y: ((wh - sh) / 2) as i32,
+        },
+        extent: vk::Extent2D {
+            width: sw as u32,
+            height: sh as u32,
+        },
+    }
+}
+
 /// Hand a drawn image to the screen. True if the swapchain should be made
 /// anew.
 fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32) -> Result<bool> {
@@ -685,6 +709,20 @@ impl App {
                     },
                 ]
             };
+            // The frame keeps its shape. A window of another shape (a
+            // compositor that tiles gives a window what room it has: a
+            // tall column, say) shows it as large as it fits, in the
+            // middle, with black beside it - not stretched to the window.
+            let shown_at = shown_area(renderer.width, renderer.height, swap.extent);
+            if shown_at.extent != swap.extent {
+                d.cmd_clear_color_image(
+                    cb,
+                    swap_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                    &[COLOR_SUBRANGE],
+                );
+            }
             d.cmd_blit_image(
                 cb,
                 out_img,
@@ -705,7 +743,18 @@ impl App {
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    dst_offsets: whole(swap.extent.width, swap.extent.height),
+                    dst_offsets: [
+                        vk::Offset3D {
+                            x: shown_at.offset.x,
+                            y: shown_at.offset.y,
+                            z: 0,
+                        },
+                        vk::Offset3D {
+                            x: shown_at.offset.x + shown_at.extent.width as i32,
+                            y: shown_at.offset.y + shown_at.extent.height as i32,
+                            z: 1,
+                        },
+                    ],
                 }],
                 vk::Filter::LINEAR,
             );
@@ -743,7 +792,7 @@ impl App {
                     renderer.frame_set(parity),
                     parity,
                     swap.views[img_idx as usize],
-                    swap.extent,
+                    shown_at,
                     &draws,
                 );
                 shown = (
@@ -777,19 +826,16 @@ impl App {
             // frame's uploads and recording were time the GPU stood idle:
             // a sixth of a millisecond on average, half a millisecond in
             // the frames that carry the most streamed data - the slowest.
-            // (experiment, LV_SUBMIT_FIRST: this frame is handed to the GPU
-            // before the last is presented, so that the GPU has it the
-            // moment the last is done)
-            let submit_first = std::env::var_os("LV_SUBMIT_FIRST").is_some() && swap.two_held;
-            let mut t_presented = Instant::now();
-            if !submit_first {
-                if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
-                    if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
-                        self.needs_recreate = true;
-                    }
+            // (Handing this frame to the GPU before presenting the last,
+            // so that the GPU has it the moment the last is done, is
+            // slower: the present then waits for both. 271-274 fps
+            // against 282-290, three interleaved pairs, 2026-12-07.)
+            if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+                if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
+                    self.needs_recreate = true;
                 }
-                t_presented = Instant::now();
             }
+            let t_presented = Instant::now();
 
             let render_done = swap.render_done[img_idx as usize];
             let wait = [vk::SemaphoreSubmitInfo::default()
@@ -807,14 +853,6 @@ impl App {
                     .signal_semaphore_infos(&signal)],
                 fence,
             )?;
-            if submit_first {
-                if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
-                    if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
-                        self.needs_recreate = true;
-                    }
-                }
-                t_presented = Instant::now();
-            }
             if swap.two_held {
                 self.pending_present = Some((img_idx, suboptimal));
             } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {
@@ -1220,5 +1258,28 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_keeps_its_shape_in_any_window() {
+        let ext = |width, height| vk::Extent2D { width, height };
+        // the same shape: all of the window
+        let a = shown_area(2560, 1440, ext(2560, 1440));
+        assert_eq!((a.offset.x, a.offset.y, a.extent), (0, 0, ext(2560, 1440)));
+        let a = shown_area(2560, 1440, ext(1280, 720));
+        assert_eq!((a.offset.x, a.offset.y, a.extent), (0, 0, ext(1280, 720)));
+        // a tall column: the frame across it, black above and below
+        let a = shown_area(2560, 1440, ext(1272, 1387));
+        assert_eq!((a.offset.x, a.extent), (0, ext(1272, 715)));
+        assert_eq!(a.offset.y, (1387 - 715) / 2);
+        // a wide strip: black at the sides
+        let a = shown_area(2560, 1440, ext(2560, 700));
+        assert_eq!((a.offset.y, a.extent), (0, ext(1244, 700)));
+        assert_eq!(a.offset.x, (2560 - 1244) / 2);
     }
 }

@@ -18,7 +18,8 @@
 layout(push_constant) uniform Pass {
     uint draw;   // which of `draws`
     uint mode;   // 0: the particles; 1: their splashes
-    vec2 target; // size of the image drawn to (px)
+    vec2 target; // size of the frame as it is shown, on the image drawn to (px)
+    vec2 origin; // ... and where on that image its corner is
 } pp;
 
 layout(location = 0) out float vDist;
