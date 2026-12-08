@@ -1681,6 +1681,17 @@ impl Worker {
             // before is still being generated: two batches in the pool
             // at once share it, and the earlier - the more urgent - is
             // the later for it. 2.9 pixels.)
+            //
+            // (Measured again 2026-12-08 by what shows in the moving
+            // picture, tools/measure/lod_lag_moving.sh, sent off first
+            // against taken in first: at 180 m/s 1.8-2.2% of the frame
+            // behind against 1.2-1.5%, three pairs; at 230 m/s 4.1%
+            // against 5.5%; at 300 m/s 4.8-7.0% against 7.4-8.0%, three
+            // pairs. As many blocks are refined either way, 1.7 million
+            // in ten seconds; sent off first there are a seventh more
+            // passes and a quarter more coarsening. Better only where the
+            // streamer is furthest behind, worse where it nearly keeps
+            // up: the order stays.)
             let arrived = landing.take().map(|(rx, built_for, keys)| (rx.recv().ok(), built_for, keys));
             let mut next = None;
             let mut batch = Some(batch).filter(|b| !b.is_empty());
