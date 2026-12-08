@@ -237,6 +237,12 @@ const uvec2 AHEAD_Z[8] = uvec2[8](
     uvec2(0xFFFFFFFFu, 0x0000FFFFu), uvec2(0xFFFFFFFFu, 0xFFFFFFFFu),
     uvec2(0u, 0xFFFF0000u), uvec2(0u, 0xFFFFFFFFu),
     uvec2(0xFFFF0000u, 0xFFFFFFFFu), uvec2(0xFFFFFFFFu, 0xFFFFFFFFu));
+// It is also a walk with a limit: CLEAR_TURNS turns, after which it
+// gives up for now (iters = 0xFFFFFFFF) and says in `t` how far it got.
+// A pass of walks is not done before its longest is, and these rays'
+// longest are several times their usual; cut short and taken up again
+// next frame from where they stopped, none is long.
+const uint CLEAR_TURNS = 48u;
 #define SVO_WALK traceClear
 #define SVO_WALK_CLEAR
 #include "svo_walk.glsl"

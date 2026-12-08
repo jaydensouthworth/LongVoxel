@@ -4,9 +4,9 @@
 // those rays found. After frame.glsl.
 
 #ifdef MIRROR_LIST
-// The pixels to send a mirrored ray for, in two lists: those whose ray is
-// walked from the water, from the front of the buffer, and those whose
-// walk begins part-way out (mirrorHint, below), from the back. Each list's
+// The pixels to send a mirrored ray for, in two lists: those whose walk is
+// begun just short of what the same water mirrored last - a few turns -
+// from the back of the buffer, and the rest from the front. Each list's
 // head is the dispatch of mirror.comp over it (groups of 64, 1, 1 - the
 // renderer sets the ones, and zeroes the rest, each frame), so that a
 // frame with no water in it sends none. There is room for every ray a
@@ -18,10 +18,11 @@
 // the rest part-way, left the pass exactly as long as it was.)
 struct MirrorRay {
     // which ray: its cell of the traced grid (x | y << 12), or - bit 31
-    // set - its place among the holes; and in bits 23 to 30 where its
-    // walk may begin (mirrorHint, below)
+    // set - its place among the holes; and in bits 23 and 24 what is to
+    // be kept of a walk that runs out of turns (MIRROR_SEARCH and after)
     uint ray;
-    float tS; // where it met the surface (near voxels)
+    float tS;   // where it met the surface (near voxels)
+    float from; // where its walk begins (the same measure)
 };
 layout(std430, binding = 35) buffer MirrorList {
     uint mirrorGroups;
@@ -50,18 +51,22 @@ float mirrorLevel(vec3 dir, float f0) {
 const float MIRROR_ASK = 0.024;
 const float MIRROR_SHOW = 0.025;
 
-// Where a mirrored ray's walk may begin, by what the rays off the same
-// water met last frame (mirrorlist.comp), in eight bits: 0, at the
-// surface - nothing is known; 1, nowhere - they met nothing, and nor will
-// it; else 10 cm * 1.0565^(code - 2) out, to 110 km. (Down to the code
-// below: a walk begun early costs turns, one begun late misses what it
-// began behind.)
-uint mirrorHint(float metres) {
-    return 2u + uint(clamp(floor(log(max(metres, 0.1) * 10.0) * (1.0 / 0.0549644)), 0.0, 253.0));
-}
-float mirrorHintMetres(uint code) {
-    return 0.1 * exp(float(code - 2u) * 0.0549644);
-}
+// A mirrored ray's walk has a limit of turns (svo.glsl, traceClear), and
+// may not get to what there is to meet in one frame's worth of them. So
+// two things are kept at a pixel: what the ray off its water last met
+// (below; both words 0 for nothing), which is what the pixel shows - and,
+// in an image of its own, how far a walk not yet done has got without
+// meeting anything (metres from the surface; 0: there is none in hand).
+// The next walk goes on from there, and the pixel shows what it showed
+// until one is done. Both go with the water: the pass that lists a
+// pixel's ray (mirrorlist.comp) brings them to the pixel from where its
+// water was in last frame's picture.
+//
+// What a walk that runs out of turns leaves:
+const uint MIRROR_SEARCH = 0u; // how far it got: to be gone on from
+const uint MIRROR_KEEP = 1u;   // nothing (it was only looking for something nearer than what is kept)
+const uint MIRROR_OWN = 2u;    // nothing - unless it began just short of what is kept and is now
+                               // well past it: then how far it got, for what is there instead
 
 // How far off the image stands, in nine bits: 0 for no image (the ray
 // met nothing: sky), else 5 cm * 1.03^(code - 1), to 175 km.
@@ -72,9 +77,7 @@ float mirrorDistMetres(uint code) {
     return 0.05 * exp(float(code - 1u) * 0.0295588);
 }
 
-// What a mirrored ray met, in the two words kept of it - at its pixel, for
-// whichever pixel shows the same water next (see mirror.comp: the walk is
-// a frame behind the picture):
+// What a mirrored ray met, in the two words kept of it at its pixel:
 //   r: albedo, 8 bits a channel (its square root) | sun reaching it << 24
 //   g: normal, octahedral 7 + 7 bits | sky reaching it << 14
 //      | mirrorDistCode << 22 | foliage << 31

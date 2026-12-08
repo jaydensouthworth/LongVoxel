@@ -74,7 +74,13 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     Node node = nodes[nodeIdx];
     uint stk[MAX_LEVELS];  // ancestors, by level (e / 2)
 
+#ifdef SVO_WALK_CLEAR
+    // (this walk is given so many turns and no more, and says how far it
+    // got: its ray is taken up again from there another frame - svo.glsl)
+    for (uint iter = 0u; iter < CLEAR_TURNS; iter++) {
+#else
     for (uint iter = 0u; iter < 2048u; iter++) {
+#endif
         h.iters = iter + 1u;
         if (t > tLimit) return h; // caller continues in a coarser tree
         if (t > tGap0) {
@@ -265,5 +271,8 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         }
     }
     h.iters = 0xFFFFFFFFu;
+#ifdef SVO_WALK_CLEAR
+    h.t = t;
+#endif
     return h;
 }

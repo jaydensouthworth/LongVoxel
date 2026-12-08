@@ -3,39 +3,30 @@
 // met it (mirror.glsl): what that ray met, kept at its pixel for the shade
 // pass to light.
 //
-// A frame behind. The longest of these walks is a hundred turns and more,
-// one waiting on the one before, and a pass is not done until its longest
-// ray is: with the picture waiting on it, a few rays off the far end of a
-// lake cost 0.4 ms of every frame that had them, whatever the rest did.
-// So the picture does not wait. These rays are walked while the frame is
-// being resolved, and what they meet is shown by whichever pixel sees the
-// same water next frame (shade.comp looks for it where that water was) -
-// at rest the same pixel, the next time it is traced.
-//
-// The image used to be read out of the last frame's picture, along the
-// mirrored ray's trace across the screen - a few reads, and nothing to
-// walk. But a picture holds only what the eye saw. A hillside above the
-// top of the screen had no image, and the water under it showed sky, with
-// a hard edge where the screen ran out; what stood behind something
-// nearer was mirrored as that; the steps along the trace fell between
-// thin things and left streaks; and all of it was a frame old, and half
-// traced while the camera moved. A ray through the world has none of
-// that.
-//
-// A pass of its own, and not more work for the rays that met the water.
-// Tried there first (2026-12-08): a group of rays waits for those of it
-// that have a second walk to make, and the trace pass went from 1.9 ms
-// to 2.7 with a lake in view. Here the rays that have the walk to make
-// are side by side (mirrorlist.comp lists them), and there is no
-// dispatch at all when no water is seen.
+// A frame behind, and a few turns at a time. The longest of these walks
+// is a hundred turns and more, one waiting on the one before, and a pass
+// is not done until its longest ray is: with the picture waiting on it,
+// a few rays off the far end of a lake cost 0.4 ms of every frame that
+// had them, whatever the rest did. So the picture does not wait, and no
+// walk is long. These rays are walked while the frame is being resolved;
+// each has a limit of turns (svo.glsl, traceClear), and one that is not
+// done by then is taken up next frame from where it stopped
+// (mirror.glsl). What a pixel shows is what the ray off its water last
+// met - kept with the water, and brought to the pixel by the pass that
+// lists the next ray (mirrorlist.comp) - until a walk is done and says
+// otherwise: a view that has just come into sight has its images in a
+// tenth of a second, a few at first and then the rest.
 //
 // What it costs, on the frame as a whole and at a quarter of the image
-// traced: nothing that can be measured with no water in view; 0.24 ms on
-// the benchmark flight, 0.25 to 0.5 looking across a lake at a low angle,
-// 0.2 looking down on one, 0.13 for a few lakes far off. Twice that when
-// the picture waited for these rays, every one of them walked from the
-// water (2026-12-08). What brought it down, and what did not:
+// traced: nothing that can be measured with no water in view; 0.09 ms on
+// the benchmark flight (2.82 -> 2.91; in a window its frames come 3.60 ms
+// apart for 3.51, and the slowest in a hundred at 209-213 fps for 219).
+// Five times that when the picture waited for these rays, every one of
+// them walked from the water to its end (2026-12-08). What brought it
+// down, and what did not:
 //
+// - The limit of turns: 0.14 ms of it on the flight. Without the limit,
+//   beside the resolve, the walks added 0.24 ms to it; with it, 0.10.
 // - The picture not waiting (above), and the rays in two lists by how
 //   long a walk they have (mirror.glsl): a group of lanes takes as long
 //   as its longest lane, and the pass as long as its longest group.
@@ -53,16 +44,14 @@
 //   already (a hundred steps across that picture cost more than the four
 //   turns they saved). A ray for every other cell of the traced grid,
 //   the rest showing the cell beside them: at rest the image was drawn
-//   out in streaks. A walk no longer than 128 turns: it loses the image
-//   of a far shore's foot.
+//   out in streaks. A walk simply stopped at 128 turns, with nothing to
+//   take it up again: it loses the image of a far shore's foot.
 // - Not kept either: these rays walked beside the next frame's own (the
 //   longest stretch of a frame in which nothing waits), from a list that
 //   needs nothing else of the frame it was made in. Beside the resolve
 //   they add 0.24 ms to it on the flight; beside the trace, 0.28 - and
 //   0.5 at a sixteenth of the image traced, where the trace is shorter
-//   than they are. What is left to pay is their longest walk: limited to
-//   48 turns (as an experiment: it loses what lies further) the flight
-//   pays 0.09.
+//   than they are.
 // - Nor these: walked last of all, after the barrier the frame's own
 //   results wait on, so that only the next frame waits for them - a
 //   frame is not presented until it is done, and that made each 0.15 ms
@@ -71,9 +60,6 @@
 //   slides slowly; cells up to sixteen times the size where a ripple
 //   scatters the image anyway: neither could be seen, in the picture or
 //   in the frame's time.
-// - In a window (tiled, 2026-12-08, a quarter of the image traced): the
-//   flight's frames come 3.82 ms apart where they came 3.53 before the
-//   image was traced, and the slowest in a hundred at 201 fps for 219.
 // - Not the cause, though it looked it: a ray off a lake at a degree or
 //   less running along inside the nodes that hold the water. Begun eight
 //   metres up, past all of that, the walks cost the same. They cost
@@ -92,6 +78,7 @@ layout(local_size_x = 64) in;
 #include "mirror.glsl"
 
 layout(binding = 34, rg32ui) uniform writeonly uimage2D gbufMirror;
+layout(binding = 36, r32f) uniform writeonly image2D mirrorFar;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 
 struct RayEntry {
@@ -126,8 +113,8 @@ void main() {
     }
     uvec2 res = uvec2(pc.params.zw);
     vec3 dir = pixelRay(pix);
-    // (where the walk may begin: mirror.glsl, mirrorHint)
-    uint hint = (e.ray >> 23) & 0xFFu;
+    // (what is kept if the walk runs out of turns: mirror.glsl)
+    uint keep = (e.ray >> 23) & 3u;
     float f0 = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu].f0;
     float tS = e.tS;
 
@@ -140,6 +127,7 @@ void main() {
     // the sky serves - shade.comp)
     if (fres <= 0.04) {
         imageStore(gbufMirror, ivec2(pix), uvec4(0u));
+        imageStore(mirrorFar, ivec2(pix), vec4(0.0));
         return;
     }
     vec3 r = reflect(dir, nw);
@@ -154,37 +142,43 @@ void main() {
     float farScale = pc.misc3.z;
     float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
     float tTop = r.y > 1e-6 ? (pc.tops.x - roR.y) / r.y : 1e30;
-    float from = tS + 0.02;
-    if (hint >= 2u) from = max(from, tS + mirrorHintMetres(hint) / VOXEL_M);
-    Hit h;
-    float scale; // hit-space units -> near voxels
-    vec3 roH;
-    uint tree;
-    for (int again = 0; again < 2; again++) {
-        h = traceClear(0u, pc.misc.y, roR, r, lodK, from, min(tHand, tTop), 1e30, 1e30);
-        scale = 1.0;
-        roH = roR;
-        tree = 0u;
-        if (!h.valid && farOn) {
-            // ... and on into the far tree, as the eye's rays go (trace.comp)
-            uint farRoot = floatBitsToUint(pc.misc3.x);
-            float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
-            vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
-            vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
-            vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
-            float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
-            float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), from) / farScale;
-            float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;
-            h = traceClear(farRoot, farS, roF, r, lodK, tCont, tTopF, 1e30, 1e30);
-            scale = farScale;
-            roH = roF;
-            tree = 1u;
-        }
-        // (begun inside what it met: what was known put the start too
-        // far out - again, from the water)
-        if (hint < 2u || again == 1 || !h.valid || h.t * scale >= from - 0.5) break;
-        from = tS + 0.02;
+    float from = max(e.from, tS + 0.02);
+    Hit h = traceClear(0u, pc.misc.y, roR, r, lodK, from, min(tHand, tTop), 1e30, 1e30);
+    bool spent = h.iters == 0xFFFFFFFFu;
+    float got = h.t; // (how far, if its turns are spent: near voxels)
+    float scale = 1.0; // hit-space units -> near voxels
+    vec3 roH = roR;
+    uint tree = 0u;
+    if (!h.valid && !spent && farOn) {
+        // ... and on into the far tree, as the eye's rays go (trace.comp)
+        uint farRoot = floatBitsToUint(pc.misc3.x);
+        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+        vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
+        vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
+        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+        float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), from) / farScale;
+        float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;
+        h = traceClear(farRoot, farS, roF, r, lodK, tCont, tTopF, 1e30, 1e30);
+        spent = h.iters == 0xFFFFFFFFu;
+        got = h.t * farScale;
+        scale = farScale;
+        roH = roF;
+        tree = 1u;
     }
+    if (!h.valid && spent) {
+        // Out of turns, with nothing met yet. What it knows is that the
+        // way is clear from where it began to here: to be gone on from,
+        // if it was sent to find what there is - or if it began just
+        // short of what is kept and has gone well past it without
+        // meeting it. (What is kept goes on being shown meanwhile.)
+        float clear = (got - tS) * VOXEL_M;
+        bool gone = keep == MIRROR_OWN && clear > 1.06 * (((from - tS) * VOXEL_M + 0.5) / 0.955);
+        if (keep == MIRROR_SEARCH || gone) imageStore(mirrorFar, ivec2(pix), vec4(max(clear, 0.01)));
+        return;
+    }
+    // (done: no walk in hand)
+    imageStore(mirrorFar, ivec2(pix), vec4(0.0));
     // (nothing, or more water: the sky)
     if (!h.valid || h.clear) {
         imageStore(gbufMirror, ivec2(pix), uvec4(0u));

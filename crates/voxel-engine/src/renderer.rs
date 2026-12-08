@@ -129,6 +129,10 @@ pub struct TraceRenderer {
     /// What a pixel of water mirrors, as the ray sent up off its surface
     /// found it (mirror.comp): the G-buffer's like, for the image.
     gbuf_mirror: Image,
+    /// How far the ray up off each pixel's water has been walked without
+    /// meeting anything, where its walk ran out of turns before it was
+    /// done (metres from the surface; 0: it is done). See mirror.glsl.
+    mirror_far: Image,
     /// The rays that met a mirroring surface, listed each frame for the
     /// pass that sends a ray up off it for each (mirror.glsl).
     mirror_buf: Buffer,
@@ -283,6 +287,8 @@ impl TraceRenderer {
                 vk::Format::R32G32_UINT,
                 t_usage,
             )?;
+            let mirror_far =
+                gpu.create_storage_image("mirror-search", width, height, vk::Format::R32_SFLOAT, t_usage)?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
@@ -310,12 +316,12 @@ impl TraceRenderer {
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
-            // (8 bytes for every ray a frame can trace - a pixel each, and
+            // (12 bytes for every ray a frame can trace - a pixel each, and
             // the holes - after a head of 32: the dispatches of the pass
             // over the two lists they are kept in)
             let mirror_buf = gpu.create_buffer(
                 "mirror-rays",
-                32 + (width as u64 * height as u64 + HOLE_CAP as u64) * 8,
+                32 + (width as u64 * height as u64 + HOLE_CAP as u64) * 12,
                 storage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
@@ -395,7 +401,7 @@ impl TraceRenderer {
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
-            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
@@ -518,6 +524,7 @@ impl TraceRenderer {
                     (7, img(t_img[1 - s].view)),
                     (8, img(gbuf.view)),
                     (34, img(gbuf_mirror.view)),
+                    (36, img(mirror_far.view)),
                     (11, img(ray_color.view)),
                     (27, img(ray_t.view)),
                     (14, img(shaded.view)),
@@ -684,6 +691,7 @@ impl TraceRenderer {
                 stamp,
                 gbuf,
                 gbuf_mirror,
+                mirror_far,
                 mirror_buf,
                 mirror_list_pipeline,
                 mirror_pipeline,
@@ -1227,6 +1235,7 @@ impl TraceRenderer {
                     &self.stamp,
                     &self.gbuf,
                     &self.gbuf_mirror,
+                    &self.mirror_far,
                     &self.t_hold,
                 ];
                 let barriers: Vec<vk::ImageMemoryBarrier2> = all
@@ -1678,6 +1687,7 @@ impl TraceRenderer {
             self.stamp,
             self.gbuf,
             self.gbuf_mirror,
+            self.mirror_far,
             self.t_hold,
         ] {
             gpu.destroy_image(img);

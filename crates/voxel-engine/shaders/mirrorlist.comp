@@ -41,6 +41,7 @@ layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 // nothing to meet, which it says so for at once)
 layout(binding = 7, r32f) uniform readonly image2D tPrev;
 layout(binding = 34, rg32ui) uniform uimage2D gbufMirror;
+layout(binding = 36, r32f) uniform image2D mirrorFar;
 
 struct RayEntry {
     uint pix;
@@ -86,74 +87,113 @@ void main() {
     float tS = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
     if (tS > 1e29) return;
 
-    // Where the walk may begin. A ray up off water has nothing to start
-    // it but the water - the eye's rays begin close in front of what the
-    // pixels around saw last frame, and that is most of why they are
-    // cheap: such a ray crosses a shore's forest to what it mirrors, or
-    // to nothing, in three times the turns one of the eye's takes. But
-    // what the same water mirrored last frame is known. The point of the
-    // surface this ray leaves is found in last frame's picture; if that
-    // pixel showed the surface too, what the rays off it and off the
-    // cells beside it met is where this one's walk begins - short of the
-    // nearest of them, or not at all if none met anything.
+    // Where the walk begins, and what it may overwrite. A ray up off
+    // water has nothing to start it but the water - the eye's rays begin
+    // close in front of what the pixels around saw last frame, and that
+    // is most of why they are cheap: such a ray crosses a shore's forest
+    // to what it mirrors, or to nothing, in three times the turns one of
+    // the eye's takes, and its walk has a limit of turns besides
+    // (svo.glsl, traceClear). But what the same water mirrored last frame
+    // is known. The point of the surface this ray leaves is found in last
+    // frame's picture; if that pixel showed the surface too, what is kept
+    // there says where to begin.
     //
-    // (What they met may not be what this ray would. Something new
-    // comes into an image by way of its edge - the pixels beside - but
-    // not only so: and one ray in eight is walked from the water whatever
-    // is known, more as the image slides faster over the water than the
-    // pixels beside can follow - all of them from four pixels a frame. A
-    // thing that no ray near met is in the image an eighth of a second
-    // late.)
-    //
-    // (Measured on the benchmark flight, 2026-12-08: of the rays begun
-    // part-way, a third begin less than half of the way to what they
-    // meet - a nearer thing beside them sets their start - and those
-    // take 64 turns; a sixth begin within a tenth of it, and take 31.
-    // Beginning nearer where the five agree - 5% short for 15% - changed
-    // neither the turns nor the frame: the turns are in the last stretch,
-    // through the crowns of what the ray meets, and in the rays whose
-    // neighbours do not agree, which in rippled water is all of them.)
-    uint hint = 0u;
-    if (pc.cloudN.w > 0.5) {
+    // (Measured on the benchmark flight, 2026-12-08, when every such walk
+    // began 15% short of the nearest thing that pixel's ray or the four
+    // beside it had met: a third began less than half of the way to what
+    // they met, and took 64 turns; a sixth within a tenth of it, 31.)
+    uint keep = MIRROR_SEARCH;
+    float from = tS + 0.02;
+    bool brief = false; // a walk begun just short of what it is expected to meet
+    uvec2 own = uvec2(0u); // what is kept of this water, and
+    float sofar = 0.0;     // how far a walk in hand has got
+    if (pc.misc.x > 0.5) {
         vec3 v0 = camDelta() + dir * tS;
         vec2 was;
         float dist;
         if (toPrev(v0, vec2(res), was, dist) && all(greaterThanEqual(was, vec2(0.0)))
             && all(lessThan(was, vec2(res)))) {
-            float tp = imageLoad(tPrev, ivec2(was)).r;
-            // (the surface, by its level: resolve.comp, fetchMirror)
-            if (tp < 1e29 && abs(prevRay(floor(was) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp)) {
+            // (Whatever that pixel is taken to have shown: a pixel of
+            // water seen between two trunks has, on the frames it is not
+            // traced, the depth of a trunk beside it. What is kept at a
+            // pixel that was not water is from when it last was.)
+            ivec2 c = ivec2(was);
+            own = imageLoad(gbufMirror, c).rg;
+            sofar = imageLoad(mirrorFar, c).r;
+            float tp = imageLoad(tPrev, c).r;
+            // (it showed the surface, by its level: resolve.comp, fetchMirror)
+            bool known = tp < 1e29
+                && abs(prevRay(floor(was) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp);
+            if (sofar > 0.0) {
+                // a walk in hand: on from where it stopped
+                from = tS + max(sofar - 0.5, 0.0) / VOXEL_M;
+            } else if (known && pc.cloudN.w > 0.5) {
+                // the nearest thing the rays two pixels to each side met
+                ivec2 last = ivec2(res) - 1;
+                float beside = 1e30;
+                for (int k = 0; k < 4; k++) {
+                    ivec2 cc = clamp(c + 2 * ivec2(k == 0 ? -1 : (k == 1 ? 1 : 0), k == 2 ? -1 : (k == 3 ? 1 : 0)),
+                                     ivec2(0), last);
+                    uint far = (imageLoad(gbufMirror, cc).g >> 22) & 511u;
+                    if (far != 0u) beside = min(beside, mirrorDistMetres(far));
+                }
                 float slide = pc.tops.z / max(tS * 2.0 * pc.params.x / pc.params.w, 1e-3);
                 uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x3D1u);
-                if (rand01(rng) >= clamp(0.25 * slide, 0.125, 1.0)) {
-                    // (that pixel's and those two pixels to each side of it)
-                    ivec2 c = ivec2(was);
-                    ivec2 last = ivec2(res) - 1;
-                    float near = 1e30;
-                    for (int k = 0; k < 5; k++) {
-                        ivec2 cc = clamp(c + 2 * ivec2(k == 1 ? -1 : (k == 2 ? 1 : 0), k == 3 ? -1 : (k == 4 ? 1 : 0)),
-                                         ivec2(0), last);
-                        uint far = (imageLoad(gbufMirror, cc).g >> 22) & 511u;
-                        if (far != 0u) near = min(near, mirrorDistMetres(far));
+                bool check = rand01(rng) < clamp(0.25 * slide, 0.125, 1.0);
+                float anywhere = rand01(rng);
+                anywhere *= anywhere; // (nearer the start, more often)
+                uint ownFar = (own.y >> 22) & 511u;
+                if (ownFar != 0u) {
+                    // It met something, `met` metres out. Mostly the ray
+                    // is begun just short of that, and is there in a
+                    // few turns. But something nearer may have come in
+                    // front: one time in four where a ray beside met
+                    // something much nearer, and as often as the check
+                    // falls due anyway, the walk is begun somewhere
+                    // short of all that is known - and what it does not
+                    // reach leaves what is kept as it was.
+                    float met = mirrorDistMetres(ownFar);
+                    float just = max(0.955 * met - 0.5, 0.0);
+                    bool nearer = beside < 0.8 * met && rand01(rng) < 0.25;
+                    if (check || nearer) {
+                        float least = nearer && !check ? max(0.85 * beside - 0.5, 0.0) : 0.0;
+                        from = tS + mix(least, just, anywhere) / VOXEL_M;
+                        keep = MIRROR_KEEP;
+                    } else {
+                        from = tS + just / VOXEL_M;
+                        keep = MIRROR_OWN;
+                        brief = true;
                     }
-                    hint = near > 1e29 ? 1u : mirrorHint(0.85 * near - 0.5);
+                } else if (beside < 1e29) {
+                    // met nothing - but a ray beside met something: from
+                    // short of that
+                    from = tS + max(0.85 * beside - 0.5, 0.0) / VOXEL_M;
+                } else if (check) {
+                    // nothing, and nothing beside: from the water all the
+                    // same, now and then, for what may have come
+                    keep = MIRROR_KEEP;
+                } else {
+                    // nothing to meet: no ray
+                    imageStore(gbufMirror, ivec2(pix), uvec4(0u));
+                    imageStore(mirrorFar, ivec2(pix), vec4(0.0));
+                    return;
                 }
             }
+            // (else: nothing is known of it, or nothing is to be taken on
+            // trust this frame - from the water, as far as the turns go)
         }
     }
-
-    if (hint == 1u) {
-        // nothing to meet: no ray
-        imageStore(gbufMirror, ivec2(pix), uvec4(0u));
-        return;
-    }
-    if (hint == 0u) {
-        uint at = atomicAdd(mirrorCount, 1u);
-        if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
-        mirrorRays[at] = MirrorRay(which, tS);
-    } else {
+    // What is kept goes with the water: to this pixel, for the picture to
+    // show and for the walk to add to.
+    imageStore(gbufMirror, ivec2(pix), uvec4(own, 0u, 0u));
+    imageStore(mirrorFar, ivec2(pix), vec4(sofar));
+    if (brief) {
         uint at = atomicAdd(mirrorCountB, 1u);
         if ((at & 63u) == 0u) atomicAdd(mirrorGroupsB, 1u);
-        mirrorRays[uint(mirrorRays.length()) - 1u - at] = MirrorRay(which | (hint << 23), tS);
+        mirrorRays[uint(mirrorRays.length()) - 1u - at] = MirrorRay(which | (keep << 23), tS, from);
+    } else {
+        uint at = atomicAdd(mirrorCount, 1u);
+        if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
+        mirrorRays[at] = MirrorRay(which | (keep << 23), tS, from);
     }
 }
