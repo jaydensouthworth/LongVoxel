@@ -1,0 +1,86 @@
+#version 460
+// The rays that met a mirroring surface this frame, listed for the pass
+// that sends a ray up off the surface for each (mirror.comp, where the
+// why of it is). Over the traced grid and the holes, as the shade pass
+// goes: a ray that met no water costs one read of its G-buffer entry.
+//
+// (A pass for the listing. The trace pass could list them as it meets
+// them - tried, 2026-12-08: a view with no water in it was 0.03 ms the
+// slower for the lines being in that shader, and this pass costs such a
+// view nothing that can be measured. Nor are the rays sent from here, in
+// place: the pixels of a lake seen far off are a few to a group of
+// lanes, and each such group walked as long as one that is all water.)
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+#include "frame.glsl"
+#define MIRROR_LIST
+#include "mirror.glsl"
+
+struct MaterialDef {
+    vec3 albedo;
+    float variation;
+    float macroVar;
+    float roughness;
+    float emission;
+    uint flags;
+    vec3 absorb;
+    float f0;
+};
+layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[]; };
+
+// (the ray's depth, and its G-buffer entry: as shade.comp has them)
+layout(binding = 5, r32f) uniform readonly image2D tImg;
+layout(binding = 27, r32f) uniform readonly image2D tRay;
+layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
+
+struct RayEntry {
+    uint pix;
+    float tStart;
+    float tGap0;
+    float tGap1;
+};
+layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+layout(push_constant) uniform PassParams {
+    uint rayBase; // list mode: first entry
+    uint list;    // 0: the traced grid; 1: a ray list (the holes)
+} pp;
+
+void main() {
+    uvec2 pix;
+    ivec2 gAt;
+    uint which;
+    if (pp.list != 0u) {
+        uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+            + gl_LocalInvocationIndex;
+        uint e = rays[pp.rayBase + i].pix;
+        if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
+        if (e == 0xFFFFFFFFu) return;
+        pix = uvec2(e & 0xFFFu, e >> 16);
+        gAt = gbufHole(i);
+        which = i | (1u << 31);
+    } else {
+        pix = tracedPixel(gl_GlobalInvocationID.xy);
+        gAt = ivec2(gl_GlobalInvocationID.xy);
+        which = gl_GlobalInvocationID.x | (gl_GlobalInvocationID.y << 12);
+    }
+    uvec2 res = uvec2(pc.params.zw);
+    if (pix.x >= res.x || pix.y >= res.y) return;
+
+    // a surface of transparent matter, met from above ...
+    uint word = imageLoad(gbuf, gAt).a;
+    if (((word >> 12) & 1023u) == 0u || (word & (1u << 30)) == 0u) return;
+    vec3 dir = pixelRay(pix);
+    if (dir.y >= 0.0) return;
+    // ... and not at so steep a look that it mirrors next to nothing
+    uint mat = (word >> 22) & 0xFFu;
+    if (mirrorLevel(dir, materials[mat].f0) <= MIRROR_ASK) return;
+    float tS = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
+    if (tS > 1e29) return;
+
+    uint at = atomicAdd(mirrorCount, 1u);
+    if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
+    if (at < uint(mirrorRays.length())) mirrorRays[at] = MirrorRay(which | (mat << 23), tS);
+}

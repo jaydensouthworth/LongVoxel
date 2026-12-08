@@ -1,0 +1,200 @@
+#version 460
+// What water mirrors, by a ray sent up off its surface for every ray that
+// met it (mirror.glsl): what that ray met, kept for the shade pass to
+// light.
+//
+// The image used to be read out of the last frame's picture, along the
+// mirrored ray's trace across the screen - a few reads, and nothing to
+// walk. But a picture holds only what the eye saw. A hillside above the
+// top of the screen had no image, and the water under it showed sky, with
+// a hard edge where the screen ran out; what stood behind something
+// nearer was mirrored as that; the steps along the trace fell between
+// thin things and left streaks; and all of it was a frame old, and half
+// traced while the camera moved. A ray through the world has none of
+// that.
+//
+// A pass of its own, and not more work for the rays that met the water.
+// Tried there first (2026-12-08): a group of rays waits for those of it
+// that have a second walk to make, and the trace pass went from 1.9 ms
+// to 2.7 with a lake in view. Here the rays that have the walk to make
+// are side by side (mirrorlist.comp lists them), and there is no
+// dispatch at all when no water is seen.
+//
+// What it costs, on the frame as a whole and at a quarter of the image
+// traced: nothing that can be measured with no water in view; 0.3 to
+// 0.5 ms looking down on a lake that fills a third of the picture, 0.8
+// looking across one at a low angle, and 0.25 for a few lakes far off.
+// It is the walk that costs - a ray up off a lake at a low angle is the
+// tree's worst (svo.glsl, traceClear) - and a wave of such rays takes as
+// long as its longest, however few they are. What would spare most of
+// them the walk is knowing how high things stand along their way: five
+// rays in six come clear of everything and show the sky.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 64) in;
+
+#include "frame.glsl"
+#define SVO_CLEAR
+#include "svo.glsl"
+#include "lightcache.glsl"
+#include "water.glsl"
+#define MIRROR_LIST
+#include "mirror.glsl"
+
+layout(binding = 34, rg32ui) uniform writeonly uimage2D gbufMirror;
+
+struct RayEntry {
+    uint pix;
+    float tStart;
+    float tGap0;
+    float tGap1;
+};
+layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(mirrorCount, uint(mirrorRays.length()))) return;
+    MirrorRay e = mirrorRays[i];
+    uvec2 pix;
+    ivec2 gAt;
+    if ((e.ray & (1u << 31)) != 0u) {
+        // (one of the holes: its pixel is in the ray list - the sway
+        // pass's copy, if that pass traced it)
+        uint k = e.ray & 0x7FFFFFu;
+        uint p = rays[holeBase() + k].pix;
+        if (p == 0xFFFFFFFFu) p = rays[swayBase() + holeBase() + k].pix;
+        pix = uvec2(p & 0xFFFu, p >> 16);
+        gAt = gbufHole(k);
+    } else {
+        gAt = ivec2(e.ray & 0xFFFu, (e.ray >> 12) & 0x7FFu);
+        pix = tracedPixel(uvec2(gAt));
+    }
+    uvec2 res = uvec2(pc.params.zw);
+    vec3 dir = pixelRay(pix);
+    float f0 = materials[(e.ray >> 23) & 0xFFu].f0;
+    float tS = e.tS;
+
+    vec3 ro = pc.pos.xyz / VOXEL_M;
+    float lodK = (2.0 * pc.params.x / pc.params.w) * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z);
+    vec3 pw = ro + dir * tS;
+    vec3 nw = waterNormal(pw * VOXEL_M, dir, tS * VOXEL_M);
+    float fres = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-dir, nw), 0.0, 1.0), 5.0);
+    // (at a steep look the mirror is too faint for its image to matter:
+    // the sky serves - shade.comp)
+    if (fres <= 0.04) {
+        imageStore(gbufMirror, gAt, uvec4(0u));
+        return;
+    }
+    vec3 r = reflect(dir, nw);
+    r.y = abs(r.y);
+
+    // The ray is walked as the continuation of the eye's - from the eye's
+    // image under the water, `tS` back along it - so that its footprint
+    // is the pixel's at the whole way the light has come, and what it
+    // meets is in the cells a straight look from that far would be shown.
+    vec3 roR = pw - r * tS;
+    bool farOn = pc.misc3.w > 0.5;
+    float farScale = pc.misc3.z;
+    float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
+    float tTop = r.y > 1e-6 ? (pc.tops.x - roR.y) / r.y : 1e30;
+    // (Tried, 2026-12-08: the walk begun where last frame's picture shows
+    // the eye to have looked through the ray already - the ray followed
+    // across that picture a pixel at a time, a hundred pixels at most,
+    // against the held near depths. It put the start 75 m out on a lake
+    // seen at a low angle and saved four turns of forty: by then the ray
+    // is ten metres up, and still inside the nodes of 64 m and 256 m
+    // that hold the lake. The hundred steps cost more than the turns:
+    // 0.25 ms slower with a lake in view.)
+    Hit h = traceClear(0u, pc.misc.y, roR, r, lodK, tS + 0.02, min(tHand, tTop), 1e30, 1e30);
+    float scale = 1.0; // hit-space units -> near voxels
+    vec3 roH = roR;
+    uint tree = 0u;
+    if (!h.valid && farOn) {
+        // ... and on into the far tree, as the eye's rays go (trace.comp)
+        uint farRoot = floatBitsToUint(pc.misc3.x);
+        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+        vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
+        vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
+        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+        float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), tS) / farScale;
+        float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;
+        h = traceClear(farRoot, farS, roF, r, lodK, tCont, tTopF, 1e30, 1e30);
+        scale = farScale;
+        roH = roF;
+        tree = 1u;
+    }
+    // (nothing, or more water: the sky)
+    if (!h.valid || h.clear) {
+        imageStore(gbufMirror, gAt, uvec4(0u));
+        return;
+    }
+
+    float F = max(h.t * lodK, 1e-6); // footprint, hit-space voxels
+    float cs = h.cellSize;
+    vec3 hp = roH + r * h.t;
+    vec3 n = nodeNormal(h.normalIdx);
+    vec3 albedo = h.color * voxelShade(h.matId, h.cellPos, cs, hp.xz * (VOXEL_M * scale));
+
+    // Its lighting texel is the one a straight look from as far would
+    // give it (trace.comp) - without a face of its own: an image in
+    // rippled water shows no voxel's faces - and it asks for samples as
+    // such a look would, so that a hillside seen only in the lake is lit
+    // as it is when it is seen itself.
+    float s = max(cs, exp2(ceil(log2(F))));
+    bool volumetric = s == cs && cs >= 2.0 * F && h.foliage;
+    vec3 cellMid = h.cellPos + 0.5 * cs;
+    uint lvl = uint(log2(s) + 0.5);
+    bool claimed;
+    uint slot = lcFindOrInsert(ivec3(floor(cellMid / s)), lvl | (6u << 5) | (tree << 8), claimed);
+    // (with no texel to be had: most of the sun, most of the sky)
+    uint light = 39321u | (49151u << 16);
+    if (slot != LC_NONE) {
+        lcTouch(slot);
+        uvec2 v = lcValue(slot);
+        uint cnt = v.y & 0xFFu;
+        bool seeded = (v.y & LC_SEEDED) != 0u;
+        if (claimed) {
+            // (a new texel starts from the coarser one around it, as in
+            // trace.comp)
+            for (uint k = 1u; k <= 3u && !seeded; k++) {
+                ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
+                uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
+                if (ps == LC_NONE) continue;
+                uvec2 pv = lcValue(ps);
+                if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
+                    LC_X(slot) = pv.x;
+                    LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
+                    v.x = pv.x;
+                    seeded = true;
+                }
+            }
+        }
+        if (cnt > 0u || seeded) light = v.x;
+        float want = volumetric ? pc.light.z : lcCoarseWant();
+        if (float(cnt) < want) {
+            float cover = max((s / F) * (s / F) * exp2(-float(traceMode())), 1.0);
+            uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x51EDu);
+            bool blank = cnt == 0u && !seeded;
+            float p = blank ? min(1.0, 6.0 / cover) : min(1.0, 3.0 / cover) * lcRefineScale();
+            if (blank && reqLastTotal > uint(pc.light.y)) p *= pc.light.y / float(reqLastTotal);
+            if (rand01(rng) < p) {
+                uint idx = atomicAdd(reqCount, 1u);
+                if (!blank) atomicAdd(reqRefine, 1u);
+                if (idx < uint(pc.light.y)) {
+                    LightReq q;
+                    q.posS = vec4(volumetric ? cellMid : hp, s);
+                    q.nrmC = vec4(n, cs);
+                    q.slot = slot;
+                    q.flags = tree | (volumetric ? 4u : 0u);
+                    q.seed = rng;
+                    q.pad = 0u;
+                    reqs[idx] = q;
+                }
+            }
+        }
+    }
+    imageStore(gbufMirror, gAt,
+               uvec4(packMirror(albedo, n, light, (h.t * scale - tS) * VOXEL_M, h.foliage), 0u, 0u));
+}

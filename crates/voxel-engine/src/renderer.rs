@@ -126,6 +126,14 @@ pub struct TraceRenderer {
     /// Per pixel: the frame it was last traced in, and its mirror code.
     stamp: Image,
     gbuf: Image,
+    /// What a pixel of water mirrors, as the ray sent up off its surface
+    /// found it (mirror.comp): the G-buffer's like, for the image.
+    gbuf_mirror: Image,
+    /// The rays that met a mirroring surface, listed each frame for the
+    /// pass that sends a ray up off it for each (mirror.glsl).
+    mirror_buf: Buffer,
+    mirror_list_pipeline: vk::Pipeline,
+    mirror_pipeline: vk::Pipeline,
     beam_buf: Buffer,
     frame_ubo: Buffer,
     materials_buf: Option<Buffer>,
@@ -258,6 +266,13 @@ impl TraceRenderer {
                 vk::Format::R32G32B32A32_UINT,
                 t_usage,
             )?;
+            let gbuf_mirror = gpu.create_storage_image(
+                "gbuffer-mirror",
+                width,
+                height,
+                vk::Format::R32G32_UINT,
+                t_usage,
+            )?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
@@ -283,6 +298,15 @@ impl TraceRenderer {
                 "light-requests",
                 REQ_HEADER + REQ_CAPACITY as u64 * REQ_STRIDE,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
+            // (8 bytes for every ray a frame can trace - a pixel each, and
+            // the holes - after a head of 16 that is the dispatch of the
+            // pass over them)
+            let mirror_buf = gpu.create_buffer(
+                "mirror-rays",
+                16 + (width as u64 * height as u64 + HOLE_CAP as u64) * 8,
+                storage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
 
@@ -361,8 +385,8 @@ impl TraceRenderer {
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
-            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
             let tile_lists = gpu.create_buffer(
@@ -483,6 +507,7 @@ impl TraceRenderer {
                     (6, img(color[1 - s].view)),
                     (7, img(t_img[1 - s].view)),
                     (8, img(gbuf.view)),
+                    (34, img(gbuf_mirror.view)),
                     (11, img(ray_color.view)),
                     (27, img(ray_t.view)),
                     (14, img(shaded.view)),
@@ -508,6 +533,7 @@ impl TraceRenderer {
                     (32, buf(&tile_lists)),
                     (23, buf(&stats_buf)),
                     (33, buf(&seen_buf)),
+                    (35, buf(&mirror_buf)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -620,6 +646,8 @@ impl TraceRenderer {
             let trace_stats_pipeline = make_pipeline(gpu, shaders::TRACE_STATS, (64, 1))?;
             let trace_sway_pipeline = make_pipeline(gpu, shaders::TRACE_SWAY, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
+            let mirror_list_pipeline = make_pipeline(gpu, shaders::MIRROR_LIST, (16, 8))?;
+            let mirror_pipeline = make_pipeline(gpu, shaders::MIRROR, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
             let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
 
@@ -645,6 +673,10 @@ impl TraceRenderer {
                 shaded,
                 stamp,
                 gbuf,
+                gbuf_mirror,
+                mirror_buf,
+                mirror_list_pipeline,
+                mirror_pipeline,
                 beam_buf,
                 frame_ubo,
                 materials_buf: None,
@@ -1170,6 +1202,7 @@ impl TraceRenderer {
                     &self.ray_t,
                     &self.stamp,
                     &self.gbuf,
+                    &self.gbuf_mirror,
                     &self.t_hold,
                 ];
                 let barriers: Vec<vk::ImageMemoryBarrier2> = all
@@ -1231,6 +1264,9 @@ impl TraceRenderer {
             }
             // empty the request queue (the rest of the header persists)
             d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
+            // ... and the list of mirrored rays: a dispatch of no groups
+            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 0, 16, 0);
+            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 4, 8, 1);
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -1371,6 +1407,23 @@ impl TraceRenderer {
             list_params(hole_base, 1);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
+            // What water mirrors: the rays that met such a surface are
+            // listed (over the traced grid and the holes, as the shade
+            // pass goes), and a ray is sent up off it for each - none,
+            // and no dispatch, with no water in view. Before the lighting
+            // pass, whose samples those rays ask for. From under water
+            // nothing is mirrored.
+            if !setup.eye_submerged {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_list_pipeline);
+                list_params(0, 0);
+                d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
+                list_params(hole_base, 1);
+                d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
+                compute_to_compute();
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
+                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
+                compute_to_compute();
+            }
             // what the rays met too coarse: this frame's copy, and the
             // table empty for the next
             {
@@ -1530,6 +1583,8 @@ impl TraceRenderer {
                 self.trace_stats_pipeline,
                 self.trace_sway_pipeline,
                 self.light_pipeline,
+                self.mirror_list_pipeline,
+                self.mirror_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
                 self.holes_pipeline,
@@ -1561,6 +1616,7 @@ impl TraceRenderer {
             self.ray_t,
             self.stamp,
             self.gbuf,
+            self.gbuf_mirror,
             self.t_hold,
         ] {
             gpu.destroy_image(img);
@@ -1570,6 +1626,7 @@ impl TraceRenderer {
             self.frame_ubo,
             self.lc_buf,
             self.req_buf,
+            self.mirror_buf,
             self.pyr_buf,
             self.ray_buf,
             self.hole_args,

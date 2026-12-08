@@ -195,6 +195,41 @@ float leanAt(vec2 pv) {
 #define SVO_WALK traceSVO
 #include "svo_walk.glsl"
 #undef SVO_WALK
+
+#ifdef SVO_CLEAR
+// The walk for a ray that leaves a surface at a low angle - the image in
+// a lake (mirror.comp). Such a ray is, at every level of the tree, in the
+// layer of nodes that holds the surface it left, until it has risen out
+// of that layer: nodes that are not empty, whose empty upper cells the
+// plain walk crosses one by one - fifty turns and more before a ray off a
+// lake is clear of them. This walk asks of each empty cell it comes to
+// whether anything in the node lies ahead of the ray at all, and if
+// nothing does, leaves the node at once. (A test in every turn, which the
+// eye's rays - begun close in front of what they meet - have no use for:
+// hence a walk of its own.)
+//
+// The cells of a node at or past cell c along an axis, by where they are
+// in the node as stored (its cells are numbered x + 4 y + 16 z, its mask
+// two words of 32). The walk counts c in the direction the ray goes: for
+// a ray that goes down the axis that is the stored number, and the cells
+// ahead are those up to it (the first four masks); for one that goes up
+// it, c is 3 less the stored number, and the cells ahead those from
+// there on (the last four).
+const uint AHEAD_X[8] = uint[8](0x11111111u, 0x33333333u, 0x77777777u, 0xFFFFFFFFu,
+                                0x88888888u, 0xCCCCCCCCu, 0xEEEEEEEEu, 0xFFFFFFFFu);
+const uint AHEAD_Y[8] = uint[8](0x000F000Fu, 0x00FF00FFu, 0x0FFF0FFFu, 0xFFFFFFFFu,
+                                0xF000F000u, 0xFF00FF00u, 0xFFF0FFF0u, 0xFFFFFFFFu);
+const uvec2 AHEAD_Z[8] = uvec2[8](
+    uvec2(0x0000FFFFu, 0u), uvec2(0xFFFFFFFFu, 0u),
+    uvec2(0xFFFFFFFFu, 0x0000FFFFu), uvec2(0xFFFFFFFFu, 0xFFFFFFFFu),
+    uvec2(0u, 0xFFFF0000u), uvec2(0u, 0xFFFFFFFFu),
+    uvec2(0xFFFF0000u, 0xFFFFFFFFu), uvec2(0xFFFFFFFFu, 0xFFFFFFFFu));
+#define SVO_WALK traceClear
+#define SVO_WALK_CLEAR
+#include "svo_walk.glsl"
+#undef SVO_WALK
+#undef SVO_WALK_CLEAR
+#endif
 #ifdef SVO_SWAY
 // ... and the same walk with the sway in it.
 #define SVO_WALK traceSway
@@ -734,4 +769,22 @@ float valueNoise2(vec2 p) {
     const float k = 1.0 / 4294967295.0;
     return mix(mix(float(a) * k, float(b) * k, f.x),
                mix(float(c) * k, float(d) * k, f.x), f.y);
+}
+
+// A voxel's own shade of its material: its grain, and a tint that drifts
+// over metres. `cs`: its cell's size; `wp`: where it is (world metres).
+// (As trace.comp works it out for what the eye's rays meet - in line
+// there, and not by this function: called from that pass it cost 0.2 ms
+// of a view that is mostly the far tree, whose cells have no material
+// and went round the whole of it before.)
+float voxelShade(uint matId, vec3 cellPos, float cs, vec2 wp) {
+    if (matId == 0u) return 1.0;
+    MaterialDef md = materials[matId];
+    ivec3 vc = ivec3(floor(cellPos / cs));
+    uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
+                      ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
+    float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
+    float drift = valueNoise2(wp * (1.0 / 9.0))
+        + 0.6 * valueNoise2(wp * (1.0 / 47.0) + 31.7) - 0.8;
+    return max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
 }

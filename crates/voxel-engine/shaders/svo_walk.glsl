@@ -2,6 +2,8 @@
 // each walk it needs: the function is named by SVO_WALK).
 //   SVO_WALK_SWAY: the walk that leaves the voxels the wind moves out of
 //   the leaves that have them (they are traceLean's to find).
+//   SVO_WALK_CLEAR: the walk that leaves a node in one step when nothing
+//   in it lies ahead of the ray (traceClear, below).
 //
 // (A walk of its own, for the rays that can come to such leaves, and not
 // part of the one every ray takes. This loop is all the trace pass does,
@@ -60,6 +62,10 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     ivec3 mirror1 = ivec3(flip);
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2; // bits of the root's cell index
+#ifdef SVO_WALK_CLEAR
+    // (which of AHEAD's masks are this ray's, by the way it goes)
+    ivec3 ahead = ivec3(flip) * 4;
+#endif
 
     ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
@@ -92,7 +98,23 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
             occupied = maskHas(node.mask, bit);
         }
+#ifdef SVO_WALK_CLEAR
+        bool clearAhead = false;
+        if (!occupied) {
+            // A ray goes one way along each axis: of the node's cells it
+            // can come to only those that lie, on all three, at or past
+            // the one it is in. If none of them holds anything, the node
+            // is left in one step.
+            ivec3 c3 = ((ip >> e) & 3) + ahead;
+            uint xy = AHEAD_X[c3.x] & AHEAD_Y[c3.y];
+            clearAhead = (node.mask.x & xy & AHEAD_Z[c3.z].x) == 0u
+                && (node.mask.y & xy & AHEAD_Z[c3.z].y) == 0u;
+            if (clearAhead) ae = e + 2;
+        }
+        if (!occupied && !oct && !clearAhead) {
+#else
         if (!occupied && !oct) {
+#endif
             // an empty 2x2x2 group of cells is left in one step
             uint g = bit & 42u;
             uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
@@ -114,15 +136,44 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             vec3 te = (cV - rel) * inv;
             float tc = max(max(te.x, te.y), max(te.z, 0.0));
             float F = tc * lodK; // footprint at this depth
+#ifdef SVO_WALK_CLEAR
+            // A cell the ray is to go down into, with nothing in it ahead
+            // of where the ray enters it, is as good as empty: it is
+            // passed at this level, in this turn, and not gone into to be
+            // left in the next. (Most of the nodes such a ray comes to
+            // hold the surface it left, and nothing above it.)
+            bool into = !oct && !isLeaf && !isHomog && cV > F;
+            uint below = 0u;
+            Node under;
+            if (into) {
+                below = node.base + popBelow(node.mask, bit);
+                under = nodes[below];
+                ivec3 c3 = ((ip >> (e - 2)) & 3) + ahead;
+                uint xy = AHEAD_X[c3.x] & AHEAD_Y[c3.y];
+                if ((under.meta & META_HOMOG) == 0u
+                    && (under.mask.x & xy & AHEAD_Z[c3.z].x) == 0u
+                    && (under.mask.y & xy & AHEAD_Z[c3.z].y) == 0u) {
+                    occupied = false;
+                    into = false;
+                }
+            }
+            if (into) {
+#else
             if (!oct && !isLeaf && !isHomog && cV > F) {
+#endif
                 // interior child still larger than the footprint: descend
 #ifdef TRACE_STATS
                 h.descents++;
                 if (!stepped) h.lead++;
 #endif
                 stk[e >> 1] = nodeIdx;
+#ifdef SVO_WALK_CLEAR
+                nodeIdx = below;
+                node = under;
+#else
                 nodeIdx = node.base + popBelow(node.mask, bit);
                 node = nodes[nodeIdx];
+#endif
                 e -= 2;
                 oct = cV * 0.5 <= F;
 #ifdef SVO_WALK_SWAY
@@ -140,6 +191,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #endif
                 continue;
             }
+#ifdef SVO_WALK_CLEAR
+            if (occupied) {
+#endif
             int axis = 1;
             if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
             h.valid = true;
@@ -182,6 +236,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.normalIdx = childIdx;
             }
             return h;
+#ifdef SVO_WALK_CLEAR
+            }
+#endif
         }
         // on, out through the low sides of this cell
         vec3 sd = -rel * inv;
