@@ -467,6 +467,15 @@ void main() {
         : normalize(nodeN + hit.normal * ((hit.foliage ? 0.2 : 0.4) * faceness));
 
     // per-voxel grain and meter-scale tint drift, from the material
+    // (The grain is the cell's own. Tried, 2026-12-08: a cell larger than
+    // the ray's footprint - one the streamer has not yet refined - given
+    // the grain of the cells it would be drawn in, down to the voxels'.
+    // A meadow waiting for its detail at 300 m/s then shows fine grain
+    // instead of flat 25 cm patches, and 5.2% of the moving frame is off
+    // by more than 8/255 against 7.4%. But it costs the trace pass
+    // 0.045 ms on the benchmark flight, where almost nothing waits -
+    // twenty instructions after the walk, in every subgroup that has one
+    // such ray - and at 180 m/s it changes nothing. Not kept.)
     vec3 albedo = hit.color;
     if (hit.matId != 0u) {
         MaterialDef md = materials[hit.matId];
