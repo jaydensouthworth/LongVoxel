@@ -1,0 +1,16 @@
+[package]
+name = "voxel-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+voxel-engine = { path = "../voxel-engine" }
+# The ECS on its own, without the rest of Bevy: no reflection, no async
+# executor. Systems run on the simulation's own thread.
+bevy_ecs = { version = "0.19", default-features = false, features = ["std"] }
+glam.workspace = true
+log.workspace = true
+anyhow.workspace = true
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"

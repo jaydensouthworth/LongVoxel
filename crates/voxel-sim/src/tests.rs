@@ -1,0 +1,300 @@
+use crate::app::Sim;
+use crate::data::{BodyLibrary, PhysicsDefs, BUILTIN};
+use crate::physics::*;
+use crate::runner::SimHandle;
+use crate::shape::VoxelShape;
+use crate::voxels::{Phase, WorldVoxels};
+use crate::VOXEL_M;
+use bevy_ecs::prelude::*;
+use glam::{DVec3, IVec3, Quat, Vec3};
+use std::sync::Arc;
+use voxel_engine::source::{RegionClass, VoxelSource};
+
+const STONE: u8 = 1;
+const WOOD: u8 = 2;
+const WATER: u8 = 3;
+
+/// Stone below voxel height `ground`, water from there up to `water`.
+struct Layers {
+    ground: i64,
+    water: i64,
+}
+
+impl Layers {
+    fn at(&self, y: i64) -> u8 {
+        if y < self.ground {
+            STONE
+        } else if y < self.water {
+            WATER
+        } else {
+            0
+        }
+    }
+}
+
+impl VoxelSource for Layers {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        let (lo, hi) = (o[1], o[1] + s);
+        if hi <= self.ground {
+            RegionClass::Solid(STONE)
+        } else if lo >= self.ground.max(self.water) {
+            RegionClass::Empty
+        } else if lo >= self.ground && hi <= self.water {
+            RegionClass::Solid(WATER)
+        } else {
+            RegionClass::Mixed
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64usize {
+            let m = self.at(o[1] + ((i >> 2) & 3) as i64 * cell);
+            if m != 0 {
+                mask |= 1 << i;
+                mats[i] = m;
+            }
+        }
+        mask
+    }
+}
+
+fn phases() -> [Phase; 256] {
+    let mut p = [Phase::Solid; 256];
+    p[WATER as usize] = Phase::Liquid;
+    p
+}
+
+fn sim(ground: i64, water: i64) -> Sim {
+    let mut table = Box::new([Matter::default(); 256]);
+    table[STONE as usize] = Matter { phase: Phase::Solid, density: 2600.0, friction: 0.7, restitution: 0.0 };
+    table[WOOD as usize] = Matter { phase: Phase::Solid, density: 600.0, friction: 0.5, restitution: 0.0 };
+    table[WATER as usize] = Matter { phase: Phase::Liquid, density: 1000.0, friction: 0.0, restitution: 0.0 };
+    let mut sim = Sim::new(60.0);
+    sim.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: Matters(table),
+        voxels: WorldVoxels::new(Arc::new(Layers { ground, water }), phases()),
+    });
+    sim
+}
+
+fn wood_crate() -> Arc<VoxelShape> {
+    Arc::new(VoxelShape::cuboid([12; 3], WOOD, 600.0))
+}
+
+fn stone_ball() -> Arc<VoxelShape> {
+    Arc::new(VoxelShape::ball(6.0, STONE, 2600.0))
+}
+
+fn put(sim: &mut Sim, shape: &Arc<VoxelShape>, pos: [f64; 3]) -> Entity {
+    sim.world.spawn(BodyBundle::new(shape.clone(), 0, DVec3::from(pos), Quat::IDENTITY)).id()
+}
+
+fn pose(sim: &Sim, e: Entity) -> Pose {
+    *sim.world.get::<Pose>(e).unwrap()
+}
+
+fn run(sim: &mut Sim, steps: u32) {
+    for _ in 0..steps {
+        sim.step();
+    }
+}
+
+#[test]
+fn shape_of_a_crate() {
+    let s = wood_crate();
+    let side = 12.0 * VOXEL_M;
+    assert!((s.mass - 600.0 * side.powi(3)).abs() < 0.01 * s.mass);
+    assert!((s.com - Vec3::splat(side / 2.0)).length() < 1e-4);
+    // a cube's inertia: m s² / 6
+    let i = s.mass * side * side / 6.0;
+    assert!((1.0 / s.inv_inertia.x_axis.x - i).abs() < 0.01 * i);
+    assert_eq!(s.shell.len(), 12 * 12 * 12 - 10 * 10 * 10);
+    assert!((s.samples.len() as f32 * s.sample_volume - side.powi(3)).abs() < 1e-4);
+}
+
+#[test]
+fn window_is_the_source() {
+    let mut w = WorldVoxels::new(Arc::new(Layers { ground: 3, water: 9 }), phases());
+    let win = w.window([-20, -20, -20], [30, 30, 30]);
+    for y in -20..=30i64 {
+        for (x, z) in [(-20i64, 5i64), (0, 0), (17, -3), (30, 30)] {
+            let c = IVec3::new((x - win.base[0]) as i32, (y - win.base[1]) as i32, (z - win.base[2]) as i32);
+            assert_eq!(win.solid(c), y < 3, "solid at {y}");
+            assert_eq!(win.liquid(c), (3..9).contains(&y), "liquid at {y}");
+            assert_eq!(win.material(c), if y < 3 { STONE } else if y < 9 { WATER } else { 0 });
+        }
+    }
+    assert!(win.any_solid && win.any_liquid);
+}
+
+#[test]
+fn a_crate_comes_to_rest_on_the_ground() {
+    let mut sim = sim(0, 0);
+    let e = put(&mut sim, &wood_crate(), [0.1, 1.375, 0.2]);
+    run(&mut sim, 240);
+    let p = pose(&sim, e);
+    assert!((p.pos.y - 0.375).abs() < 0.01, "rests at {}", p.pos.y);
+    assert!((p.pos.x - 0.1).abs() < 0.01 && (p.pos.z - 0.2).abs() < 0.01, "drifted to {:?}, turned {:?}", p.pos, p.rot);
+    assert!(p.rot.w.abs() > 0.9995, "turned: {:?}", p.rot);
+    assert!(sim.world.get::<Sleep>(e).unwrap().asleep, "still awake");
+}
+
+#[test]
+fn a_tilted_crate_falls_flat() {
+    let mut sim = sim(0, 0);
+    let e = put(&mut sim, &wood_crate(), [0.0, 1.0, 0.0]);
+    sim.world.get_mut::<Pose>(e).unwrap().rot = Quat::from_euler(glam::EulerRot::XYZ, 0.5, 0.3, 0.2);
+    run(&mut sim, 480);
+    let p = pose(&sim, e);
+    // on a face: its middle half its side up (edges are rounded by the
+    // balls, so a hair lower while it is on one)
+    assert!((p.pos.y - 0.375).abs() < 0.015, "rests at {}", p.pos.y);
+    assert!(sim.world.get::<Sleep>(e).unwrap().asleep, "still awake");
+}
+
+#[test]
+fn a_stack_stands() {
+    let mut sim = sim(0, 0);
+    let c = wood_crate();
+    let es: Vec<Entity> = (0..4).map(|i| put(&mut sim, &c, [0.0, 0.375 + 0.76 * i as f64 + 0.01, 0.0])).collect();
+    run(&mut sim, 600);
+    for (i, e) in es.iter().enumerate() {
+        let p = pose(&sim, *e);
+        assert!((p.pos.y - (0.375 + 0.75 * i as f64)).abs() < 0.03, "crate {i} at {}", p.pos.y);
+        assert!(p.pos.x.abs() < 0.03 && p.pos.z.abs() < 0.03, "crate {i} slid to {:?}", p.pos);
+    }
+}
+
+#[test]
+fn a_slab_slides_to_a_stop() {
+    let mut sim = sim(0, 0);
+    let slab = Arc::new(VoxelShape::cuboid([24, 5, 16], WOOD, 600.0));
+    let e = put(&mut sim, &slab, [0.0, 2.5 * VOXEL_M as f64, 0.0]);
+    sim.world.get_mut::<Velocity>(e).unwrap().lin = Vec3::new(3.0, 0.0, 0.0);
+    run(&mut sim, 300);
+    let p = pose(&sim, e);
+    // v² / (2 μ g), μ the mean of wood's and stone's
+    let expect = 9.0 / (2.0 * (0.5f64 * 0.7).sqrt() * 9.81);
+    assert!((p.pos.x - expect).abs() < 0.3 * expect, "slid {} of {expect}", p.pos.x);
+    assert!((p.pos.y - 2.5 * VOXEL_M as f64).abs() < 0.01 && p.pos.z.abs() < 0.05);
+}
+
+#[test]
+fn a_fast_fall_does_not_pass_through() {
+    let mut sim = sim(0, 0);
+    let e = put(&mut sim, &stone_ball(), [0.0, 5.0, 0.0]);
+    sim.world.get_mut::<Velocity>(e).unwrap().lin = Vec3::new(0.0, -40.0, 0.0);
+    let mut lowest = f64::MAX;
+    for _ in 0..180 {
+        sim.step();
+        lowest = lowest.min(pose(&sim, e).pos.y);
+    }
+    assert!(lowest > 0.375 - 0.2, "went down to {lowest}");
+    // (a ball of voxels has facets, and lies on whichever it came to
+    // rest on: its middle is not always the same height)
+    let y = pose(&sim, e).pos.y;
+    assert!(y > 0.36 && y < 0.42, "rests at {y}");
+}
+
+#[test]
+fn a_ball_rests_on_a_crate() {
+    let mut sim = sim(0, 0);
+    let c = put(&mut sim, &wood_crate(), [0.0, 0.375, 0.0]);
+    let b = put(&mut sim, &stone_ball(), [0.02, 0.75 + 0.375 + 0.3, 0.01]);
+    run(&mut sim, 360);
+    assert!((pose(&sim, b).pos.y - 1.125).abs() < 0.02, "ball at {}", pose(&sim, b).pos.y);
+    assert!((pose(&sim, c).pos.y - 0.375).abs() < 0.01, "crate at {}", pose(&sim, c).pos.y);
+}
+
+#[test]
+fn wood_floats_and_stone_sinks() {
+    let mut sim = sim(-64, 0);
+    let w = put(&mut sim, &wood_crate(), [0.0, 0.8, 0.0]);
+    let s = put(&mut sim, &stone_ball(), [3.0, 0.8, 0.0]);
+    run(&mut sim, 900);
+    // six tenths of it under: its middle 7.5 cm below the surface
+    let y = pose(&sim, w).pos.y;
+    assert!(y > -0.2 && y < 0.06, "wood at {y}");
+    assert!(sim.world.get::<Velocity>(w).unwrap().lin.length() < 0.2);
+    let y = pose(&sim, s).pos.y;
+    assert!((y - (-4.0 + 0.375)).abs() < 0.02, "stone at {y}");
+}
+
+#[test]
+fn the_scene_file_is_read() {
+    let defs = PhysicsDefs::parse(BUILTIN).unwrap();
+    assert!(defs.bodies.len() >= 4);
+    let reg = voxel_engine::alpine::materials();
+    let matters = defs.matters(&reg);
+    let named = |n: &str| matters.0[(1..reg.len()).find(|&i| reg.name(i as u8) == n).unwrap()];
+    assert_eq!(named("water").phase, Phase::Liquid);
+    assert_eq!(named("water").density, 1000.0);
+    assert_eq!(named("grass").phase, Phase::Solid);
+    assert_eq!(named("grass-blade").phase, Phase::Nothing);
+    assert_eq!(named("spruce").phase, Phase::Nothing);
+    assert_eq!(named("rock").density, 2700.0);
+    for name in defs.materials.keys() {
+        assert!((1..reg.len()).any(|i| reg.name(i as u8) == name), "no material {name}");
+    }
+    let lib = defs.library(&reg, &matters);
+    assert_eq!(lib.models.len(), defs.bodies.len());
+    assert!(lib.body("crate", DVec3::ZERO, Quat::IDENTITY).is_some());
+    assert!(PhysicsDefs::parse("(tick_hz: 60.0, nonsense: 1)").is_err());
+}
+
+#[test]
+fn the_thread_steps_and_publishes() {
+    let sim = sim(0, 0);
+    let handle = SimHandle::spawn(sim);
+    let c = wood_crate();
+    handle.send(move |world: &mut World| {
+        world.spawn(BodyBundle::new(c, 7, DVec3::new(0.0, 2.0, 0.0), Quat::IDENTITY));
+    });
+    let began = std::time::Instant::now();
+    loop {
+        let snap = handle.snapshot();
+        if snap.step > 12 && snap.bodies.len() == 1 {
+            let b = snap.bodies[0];
+            assert_eq!(b.model, 7);
+            assert!(b.cur.pos.y < 2.0 && b.prev.pos.y >= b.cur.pos.y);
+            let mid = b.at(0.5).pos.y;
+            assert!(mid <= b.prev.pos.y && mid >= b.cur.pos.y);
+            break;
+        }
+        assert!(began.elapsed().as_secs() < 5, "no step published");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = BodyLibrary::default();
+}
+
+/// `cargo test --release -p voxel-sim pile -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn pile() {
+    let mut sim = sim(0, 0);
+    let (c, b) = (wood_crate(), stone_ball());
+    let mut k = 0;
+    for layer in 0..8 {
+        for x in 0..5 {
+            for z in 0..5 {
+                let shape = if (x + z + layer) % 3 == 0 { &b } else { &c };
+                let jig = ((k * 37) % 11) as f64 * 0.02;
+                put(&mut sim, shape, [x as f64 * 0.9 + jig, 0.6 + layer as f64 * 1.0, z as f64 * 0.9 - jig]);
+                k += 1;
+            }
+        }
+    }
+    let (mut worst, mut total) = (0f32, 0f32);
+    for i in 0..900 {
+        sim.step();
+        let st = *sim.world.resource::<PhysStats>();
+        worst = worst.max(st.step_ms);
+        total += st.step_ms;
+        if i % 100 == 99 {
+            println!("step {i}: {} bodies, {} awake, {} contacts, {} tests, {:.2} ms", st.bodies, st.awake, st.contacts, st.tests, st.step_ms);
+        }
+    }
+    println!("mean {:.2} ms, worst {:.2} ms a step", total / 900.0, worst);
+}

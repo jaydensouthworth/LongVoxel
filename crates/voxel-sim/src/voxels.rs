@@ -1,0 +1,212 @@
+//! The world's voxels as physics sees them.
+//!
+//! Asked of the scene's [`VoxelSource`] - what the renderer's tree is
+//! built from - and not of the tree: the tree holds the world at the
+//! detail the camera needs, and a body must land on the same ground
+//! whether or not anything is looking at it. What has been asked is kept,
+//! in chunks of 16³ voxels, for as long as there is room.
+
+use bevy_ecs::prelude::Resource;
+use glam::IVec3;
+use std::collections::HashMap;
+use std::sync::Arc;
+use voxel_engine::source::{RegionClass, VoxelSource};
+
+/// Edge of a chunk, voxels.
+pub const CHUNK: i64 = 16;
+
+/// What a material is to a body that meets it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Deserialize)]
+pub enum Phase {
+    /// Stops it.
+    #[default]
+    Solid,
+    /// Lets it in, bears it up and slows it.
+    Liquid,
+    /// Is not there: a blade of grass, the needles of a tree.
+    Nothing,
+}
+
+pub struct Mixed {
+    /// A bit per voxel: row `y + 16 z`, bit `x`.
+    pub solid: [u16; 256],
+    pub liquid: [u16; 256],
+    /// Material of every solid or liquid voxel, `x + 16 (y + 16 z)`.
+    pub mats: [u8; 4096],
+}
+
+pub enum Chunk {
+    Empty,
+    Solid(u8),
+    Liquid(u8),
+    Mixed(Box<Mixed>),
+}
+
+#[derive(Resource)]
+pub struct WorldVoxels {
+    source: Arc<dyn VoxelSource + Send + Sync>,
+    phase: [Phase; 256],
+    chunks: HashMap<[i64; 3], Arc<Chunk>>,
+    /// Most chunks kept; past it, all are let go and asked for again as
+    /// they are needed.
+    pub capacity: usize,
+    /// Chunks asked of the source so far.
+    pub built: u64,
+}
+
+impl WorldVoxels {
+    pub fn new(source: Arc<dyn VoxelSource + Send + Sync>, phase: [Phase; 256]) -> Self {
+        Self { source, phase, chunks: HashMap::new(), capacity: 1 << 15, built: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Forget what was asked (the world changed).
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    fn uniform(&self, m: u8) -> Chunk {
+        match self.phase[m as usize] {
+            Phase::Solid => Chunk::Solid(m),
+            Phase::Liquid => Chunk::Liquid(m),
+            Phase::Nothing => Chunk::Empty,
+        }
+    }
+
+    fn build(&self, key: [i64; 3]) -> Chunk {
+        let o = [key[0] * CHUNK, key[1] * CHUNK, key[2] * CHUNK];
+        match self.source.classify(o, CHUNK) {
+            RegionClass::Empty => return Chunk::Empty,
+            RegionClass::Solid(m) => return self.uniform(m),
+            RegionClass::Mixed => {}
+        }
+        let mut mx = Box::new(Mixed { solid: [0; 256], liquid: [0; 256], mats: [0; 4096] });
+        let mut any = false;
+        for bz in 0..4usize {
+            for by in 0..4usize {
+                for bx in 0..4usize {
+                    let mut mats = [0u8; 64];
+                    let mut normal = [0f32; 3];
+                    let at = [o[0] + 4 * bx as i64, o[1] + 4 * by as i64, o[2] + 4 * bz as i64];
+                    let mut mask = self.source.sample_block(at, 1, &mut mats, &mut normal);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let (x, y, z) = (4 * bx + (bit & 3), 4 * by + ((bit >> 2) & 3), 4 * bz + (bit >> 4));
+                        let m = mats[bit];
+                        match self.phase[m as usize] {
+                            Phase::Solid => mx.solid[y + 16 * z] |= 1 << x,
+                            Phase::Liquid => mx.liquid[y + 16 * z] |= 1 << x,
+                            Phase::Nothing => continue,
+                        }
+                        mx.mats[x + 16 * (y + 16 * z)] = m;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            Chunk::Mixed(mx)
+        } else {
+            Chunk::Empty
+        }
+    }
+
+    fn chunk(&mut self, key: [i64; 3]) -> Arc<Chunk> {
+        if let Some(c) = self.chunks.get(&key) {
+            return c.clone();
+        }
+        if self.chunks.len() >= self.capacity {
+            self.chunks.clear();
+        }
+        let c = Arc::new(self.build(key));
+        self.built += 1;
+        self.chunks.insert(key, c.clone());
+        c
+    }
+
+    /// The voxels from `min` to `max` (voxel coordinates, both included),
+    /// to be asked about without looking anything up.
+    pub fn window(&mut self, min: [i64; 3], max: [i64; 3]) -> Window {
+        let k0 = min.map(|v| v.div_euclid(CHUNK));
+        let k1 = max.map(|v| v.div_euclid(CHUNK));
+        let n = [0, 1, 2].map(|a| (k1[a] - k0[a] + 1).max(1) as i32);
+        let mut chunks = Vec::with_capacity((n[0] * n[1] * n[2]) as usize);
+        let (mut any_solid, mut any_liquid) = (false, false);
+        for z in 0..n[2] as i64 {
+            for y in 0..n[1] as i64 {
+                for x in 0..n[0] as i64 {
+                    let c = self.chunk([k0[0] + x, k0[1] + y, k0[2] + z]);
+                    match &*c {
+                        Chunk::Empty => {}
+                        Chunk::Solid(_) => any_solid = true,
+                        Chunk::Liquid(_) => any_liquid = true,
+                        Chunk::Mixed(m) => {
+                            any_solid |= m.solid.iter().any(|&r| r != 0);
+                            any_liquid |= m.liquid.iter().any(|&r| r != 0);
+                        }
+                    }
+                    chunks.push(c);
+                }
+            }
+        }
+        Window { base: k0.map(|k| k * CHUNK), n, chunks, any_solid, any_liquid }
+    }
+}
+
+/// A box of the world's voxels. Cells are named from its corner
+/// ([`Window::base`], in voxel coordinates); a cell outside it is empty.
+pub struct Window {
+    pub base: [i64; 3],
+    n: [i32; 3],
+    chunks: Vec<Arc<Chunk>>,
+    pub any_solid: bool,
+    pub any_liquid: bool,
+}
+
+impl Window {
+    #[inline]
+    fn at(&self, c: IVec3) -> Option<(&Chunk, usize, usize)> {
+        let (kx, ky, kz) = (c.x >> 4, c.y >> 4, c.z >> 4);
+        if kx < 0 || ky < 0 || kz < 0 || kx >= self.n[0] || ky >= self.n[1] || kz >= self.n[2] {
+            return None;
+        }
+        let chunk = &*self.chunks[(kx + self.n[0] * (ky + self.n[1] * kz)) as usize];
+        Some((chunk, ((c.y & 15) + 16 * (c.z & 15)) as usize, (c.x & 15) as usize))
+    }
+
+    #[inline]
+    pub fn solid(&self, c: IVec3) -> bool {
+        match self.at(c) {
+            Some((Chunk::Solid(_), ..)) => true,
+            Some((Chunk::Mixed(m), row, x)) => (m.solid[row] >> x) & 1 != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn liquid(&self, c: IVec3) -> bool {
+        match self.at(c) {
+            Some((Chunk::Liquid(_), ..)) => true,
+            Some((Chunk::Mixed(m), row, x)) => (m.liquid[row] >> x) & 1 != 0,
+            _ => false,
+        }
+    }
+
+    /// Material of a solid or liquid cell; 0 for an empty one.
+    #[inline]
+    pub fn material(&self, c: IVec3) -> u8 {
+        match self.at(c) {
+            Some((Chunk::Solid(m), ..)) | Some((Chunk::Liquid(m), ..)) => *m,
+            Some((Chunk::Mixed(m), row, x)) => m.mats[x + 16 * row],
+            _ => 0,
+        }
+    }
+}

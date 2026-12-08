@@ -1,0 +1,911 @@
+//! Rigid bodies made of voxels, among the voxels of the world.
+//!
+//! **What touches what.** A body meets things with its surface voxels,
+//! each taken as a ball of half a voxel round its middle; what it meets -
+//! the world, or another body's grid - is taken as the cubes it is. A
+//! ball against cubes has a nearest point and a direction to it wherever
+//! it is, flat faces lie flat on flat faces exactly, and nothing but the
+//! voxels themselves has to be known about either side: any shape will
+//! do, and a body broken in two is two bodies with nothing to work out
+//! again but their mass. (What it costs: a body's edges and corners are
+//! rounded by up to a third of a voxel.) Two bodies are each tested with
+//! their balls against the other's cubes.
+//!
+//! **How it is solved.** Contacts are found once a step (more often for
+//! what moves more than a voxel in that time), reduced to the few a
+//! resting face needs, and solved as soft constraints over several
+//! sub-steps: velocities first with a pull toward no overlap, positions
+//! moved, then velocities again without the pull - the "soft step" of
+//! Box2D 3, which holds stacks up without many iterations. Impulses are
+//! remembered from step to step by which voxel touched.
+//!
+//! **Liquid.** A cell of liquid lifts the part of a body that is in it by
+//! the weight of what it displaces, and drags on it.
+
+use crate::app::{Extract, Sim, Step, StepSet, Time};
+use crate::runner::{BodyPose, SnapshotOut};
+use crate::shape::VoxelShape;
+use crate::voxels::{Phase, Window, WorldVoxels};
+use crate::VOXEL_M;
+use bevy_ecs::prelude::*;
+use glam::{DVec3, IVec3, Mat3, Quat, Vec3};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The physical side of a material.
+#[derive(Clone, Copy, Debug)]
+pub struct Matter {
+    pub phase: Phase,
+    /// kg/m³.
+    pub density: f32,
+    pub friction: f32,
+    /// How much of the speed of a blow comes back (0: none).
+    pub restitution: f32,
+}
+
+impl Default for Matter {
+    fn default() -> Self {
+        Self { phase: Phase::Solid, density: 1500.0, friction: 0.6, restitution: 0.05 }
+    }
+}
+
+/// [`Matter`] by material id.
+#[derive(Resource, Clone)]
+pub struct Matters(pub Box<[Matter; 256]>);
+
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct PhysicsConfig {
+    pub gravity: Vec3,
+    /// Sub-steps a step is solved in.
+    pub substeps: u32,
+    /// Fraction of its speed and of its spin a body loses a second to the
+    /// air.
+    pub air_drag: f32,
+    pub spin_drag: f32,
+    /// Below this (m/s, for half a second) a body is put to sleep.
+    pub sleep_speed: f32,
+    /// Lower than this (metres) and a body is taken out of the world.
+    pub floor_y: f64,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            substeps: 4,
+            air_drag: 0.02,
+            spin_drag: 0.08,
+            sleep_speed: 0.06,
+            floor_y: -1000.0,
+        }
+    }
+}
+
+/// What the last step did.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct PhysStats {
+    pub bodies: u32,
+    pub awake: u32,
+    pub contacts: u32,
+    /// Balls tested against cubes.
+    pub tests: u32,
+    /// Chunks of the world held.
+    pub chunks: u32,
+    /// Wall-clock milliseconds the step took.
+    pub step_ms: f32,
+}
+
+/// A rigid body: which voxels (and which model the renderer draws for
+/// them).
+#[derive(Component, Clone)]
+pub struct RigidBody {
+    pub shape: Arc<VoxelShape>,
+    pub model: u32,
+}
+
+/// Where a body's centre of mass is (metres, world) and how it is turned.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Pose {
+    pub pos: DVec3,
+    pub rot: Quat,
+}
+
+/// Its pose a step ago (what is shown is between the two).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct PrevPose(pub Pose);
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Velocity {
+    pub lin: Vec3,
+    pub ang: Vec3,
+}
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Sleep {
+    /// Seconds it has been all but still.
+    pub still_s: f32,
+    pub asleep: bool,
+}
+
+/// Everything a body needs, to spawn one with.
+#[derive(Bundle)]
+pub struct BodyBundle {
+    pub body: RigidBody,
+    pub pose: Pose,
+    pub prev: PrevPose,
+    pub velocity: Velocity,
+    pub sleep: Sleep,
+}
+
+impl BodyBundle {
+    pub fn new(shape: Arc<VoxelShape>, model: u32, pos: DVec3, rot: Quat) -> Self {
+        let pose = Pose { pos, rot };
+        Self {
+            body: RigidBody { shape, model },
+            pose,
+            prev: PrevPose(pose),
+            velocity: Velocity::default(),
+            sleep: Sleep::default(),
+        }
+    }
+
+    pub fn with_velocity(mut self, lin: Vec3, ang: Vec3) -> Self {
+        self.velocity = Velocity { lin, ang };
+        self
+    }
+}
+
+pub struct PhysicsPlugin {
+    pub config: PhysicsConfig,
+    pub matters: Matters,
+    pub voxels: WorldVoxels,
+}
+
+impl crate::app::Plugin for PhysicsPlugin {
+    fn build(self, sim: &mut Sim) {
+        sim.world.insert_resource(self.config);
+        sim.world.insert_resource(self.matters);
+        sim.world.insert_resource(self.voxels);
+        sim.world.insert_resource(PhysStats::default());
+        sim.world.insert_resource(SnapshotOut::default());
+        sim.add_systems(Step, step.in_set(StepSet::Physics));
+        sim.add_systems(Extract, extract);
+    }
+}
+
+// ---------------------------------------------------------------------
+// contacts
+
+/// Radius of a surface voxel's ball, voxels.
+const BALL: f32 = 0.5;
+/// A ball this near a cube (voxels, from its middle) is a contact, though
+/// it may not touch yet: what it must not pass through this step.
+const REACH: f32 = 1.0;
+/// How far into solid a ball's middle is looked for a way out, cells.
+const ESCAPE: i32 = 3;
+const WORLD: u32 = u32::MAX;
+/// Overlap left alone, metres.
+const SLOP: f32 = 0.004;
+/// Fastest two things are pushed apart, m/s.
+const PUSH_MAX: f32 = 3.0;
+/// A blow slower than this does not bounce, m/s.
+const BOUNCE_MIN: f32 = 1.0;
+
+#[derive(Clone, Copy)]
+struct Contact {
+    a: u32,
+    b: u32,
+    /// The point of contact from each centre of mass, world axes, as
+    /// found - and in each body's own axes.
+    ra: Vec3,
+    rb: Vec3,
+    la: Vec3,
+    lb: Vec3,
+    /// From b toward a.
+    n: Vec3,
+    t1: Vec3,
+    t2: Vec3,
+    /// Gap when found (negative: overlap), and how far each body had
+    /// moved this step by then.
+    sep0: f32,
+    dpa0: Vec3,
+    dpb0: Vec3,
+    mu: f32,
+    rest: f32,
+    key: u64,
+    mn: f32,
+    mt1: f32,
+    mt2: f32,
+    jn: f32,
+    jt1: f32,
+    jt2: f32,
+    jn_max: f32,
+    /// Speed along `n` when found.
+    vn0: f32,
+}
+
+/// The nearest cubes to a ball at `pv` (voxel units of the grid `solid`
+/// answers for): up to two, of different directions, given to `found` as
+/// (direction from the cube to the ball, gap in voxels, the cube's cell).
+/// A ball whose middle is inside a cube gets the nearest way out instead.
+#[inline]
+fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
+    let c = pv.floor().as_ivec3();
+    if solid(c) {
+        let mut best = (f32::MAX, Vec3::ZERO);
+        for dz in -ESCAPE..=ESCAPE {
+            for dy in -ESCAPE..=ESCAPE {
+                for dx in -ESCAPE..=ESCAPE {
+                    let n = c + IVec3::new(dx, dy, dz);
+                    if solid(n) {
+                        continue;
+                    }
+                    let lo = n.as_vec3();
+                    let q = pv.clamp(lo, lo + 1.0);
+                    let d2 = pv.distance_squared(q);
+                    if d2 < best.0 {
+                        best = (d2, q);
+                    }
+                }
+            }
+        }
+        if best.0 < f32::MAX {
+            let d = best.0.sqrt();
+            if d > 1e-5 {
+                found((best.1 - pv) / d, -(d + BALL), c);
+            }
+        }
+        return;
+    }
+    let mut first = (REACH * REACH, Vec3::ZERO, IVec3::ZERO);
+    let mut second = first;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let n = c + IVec3::new(dx, dy, dz);
+                if !solid(n) {
+                    continue;
+                }
+                let lo = n.as_vec3();
+                let q = pv.clamp(lo, lo + 1.0);
+                let d2 = pv.distance_squared(q);
+                if d2 < first.0 {
+                    second = first;
+                    first = (d2, q, n);
+                } else if d2 < second.0 {
+                    second = (d2, q, n);
+                }
+            }
+        }
+    }
+    if first.0 >= REACH * REACH {
+        return;
+    }
+    let d1 = first.0.sqrt().max(1e-5);
+    let n1 = (pv - first.1) / d1;
+    found(n1, d1 - BALL, first.2);
+    // a second one only if it holds the ball from another side (a floor
+    // and a wall), not the next cube of the same face
+    if second.0 < REACH * REACH {
+        let d2 = second.0.sqrt().max(1e-5);
+        let n2 = (pv - second.1) / d2;
+        if n1.dot(n2) < 0.5 {
+            found(n2, d2 - BALL, second.2);
+        }
+    }
+}
+
+struct Solid {
+    pos: DVec3,
+    rot: Quat,
+    lin: Vec3,
+    ang: Vec3,
+    inv_mass: f32,
+    inv_i: Mat3,
+    shape: Arc<VoxelShape>,
+    /// How far it has moved this step.
+    dp: Vec3,
+    asleep: bool,
+    wake: bool,
+    /// Finds its contacts afresh every this many sub-steps.
+    stride: u32,
+    id: u32,
+    /// Push and twist of what liquid it is in, per kilogram and through
+    /// its inertia: velocity gained a second.
+    lift: Vec3,
+    twist: Vec3,
+    /// Fraction of speed and spin lost a second to air and liquid.
+    drag: f32,
+    spin_drag: f32,
+}
+
+impl Solid {
+    #[inline]
+    fn vel_at(&self, r: Vec3) -> Vec3 {
+        self.lin + self.ang.cross(r)
+    }
+
+    #[inline]
+    fn push(&mut self, r: Vec3, j: Vec3) {
+        self.lin += j * self.inv_mass;
+        self.ang += self.inv_i * r.cross(j);
+    }
+
+    fn turned(&mut self) {
+        if self.asleep {
+            self.inv_i = Mat3::ZERO;
+            return;
+        }
+        let r = Mat3::from_quat(self.rot);
+        self.inv_i = r * self.shape.inv_inertia * r.transpose();
+    }
+}
+
+/// Contacts of body `i` with the world's voxels.
+fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut Vec<Contact>) -> u32 {
+    if !win.any_solid {
+        return 0;
+    }
+    let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
+    let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
+    let rot = Mat3::from_quat(b.rot);
+    let solid = |c: IVec3| win.solid(c);
+    for (k, p) in b.shape.shell.iter().enumerate() {
+        let w = rot * *p;
+        let pv = org + w / VOXEL_M;
+        nearest(pv, &solid, |n, gap, cell| {
+            let ma = matters.0[b.shape.shell_mat[k] as usize];
+            let mb = matters.0[win.material(cell) as usize];
+            out.push(contact(
+                i as u32,
+                WORLD,
+                w - n * (BALL * VOXEL_M),
+                Vec3::ZERO,
+                n,
+                gap * VOXEL_M,
+                (ma.friction * mb.friction).sqrt(),
+                ma.restitution.max(mb.restitution),
+                ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
+            ));
+        });
+    }
+    b.shape.shell.len() as u32
+}
+
+/// Contacts of the balls of `a` with the cubes of `b`.
+fn against_body(ai: usize, a: &Solid, bi: usize, b: &Solid, matters: &Matters, out: &mut Vec<Contact>) -> u32 {
+    let ra = Mat3::from_quat(a.rot);
+    let rb = Mat3::from_quat(b.rot);
+    let rb_inv = rb.transpose();
+    let d = (a.pos - b.pos).as_vec3();
+    let into = rb_inv * ra;
+    let org = (rb_inv * d + b.shape.com) / VOXEL_M;
+    let hi = Vec3::new(b.shape.dims[0] as f32, b.shape.dims[1] as f32, b.shape.dims[2] as f32) + REACH;
+    let solid = |c: IVec3| b.shape.solid(c);
+    let mut tests = 0;
+    for (k, p) in a.shape.shell.iter().enumerate() {
+        let g = org + (into * *p) / VOXEL_M;
+        if g.cmplt(Vec3::splat(-REACH)).any() || g.cmpgt(hi).any() {
+            continue;
+        }
+        tests += 1;
+        nearest(g, &solid, |nb, gap, cell| {
+            let n = rb * nb;
+            let ma = matters.0[a.shape.shell_mat[k] as usize];
+            let mb = matters.0[b.shape.material(cell) as usize];
+            let at_a = ra * *p - n * (BALL * VOXEL_M);
+            out.push(contact(
+                ai as u32,
+                bi as u32,
+                at_a,
+                d + at_a - n * (gap * VOXEL_M),
+                n,
+                gap * VOXEL_M,
+                (ma.friction * mb.friction).sqrt(),
+                ma.restitution.max(mb.restitution),
+                ((a.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | (b.id as u64 & 0xFFF),
+            ));
+        });
+    }
+    tests
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contact(a: u32, b: u32, ra: Vec3, rb: Vec3, n: Vec3, sep0: f32, mu: f32, rest: f32, key: u64) -> Contact {
+    let (t1, t2) = n.any_orthonormal_pair();
+    Contact {
+        a,
+        b,
+        ra,
+        rb,
+        la: Vec3::ZERO,
+        lb: Vec3::ZERO,
+        n,
+        t1,
+        t2,
+        sep0,
+        dpa0: Vec3::ZERO,
+        dpb0: Vec3::ZERO,
+        mu,
+        rest,
+        key,
+        mn: 0.0,
+        mt1: 0.0,
+        mt2: 0.0,
+        jn: 0.0,
+        jt1: 0.0,
+        jt2: 0.0,
+        jn_max: 0.0,
+        vn0: 0.0,
+    }
+}
+
+/// Of the contacts from `start` on - one body's with the world, or with
+/// one other body - keep what a resting face needs: for each direction
+/// they push in, the deepest and the outermost eight ways round.
+fn reduce(contacts: &mut Vec<Contact>, start: usize) {
+    const KEEP: usize = 9;
+    if contacts.len() - start <= KEEP {
+        return;
+    }
+    struct Group {
+        n: Vec3,
+        t1: Vec3,
+        t2: Vec3,
+        best: [(f32, usize); KEEP],
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for i in start..contacts.len() {
+        let c = &contacts[i];
+        let g = match groups.iter().position(|g| g.n.dot(c.n) > 0.9) {
+            Some(g) => g,
+            None if groups.len() < 8 => {
+                let (t1, t2) = c.n.any_orthonormal_pair();
+                groups.push(Group { n: c.n, t1, t2, best: [(f32::MAX, usize::MAX); KEEP] });
+                groups.len() - 1
+            }
+            // more directions than are kept: with the nearest
+            None => {
+                let mut near = 0;
+                for (k, g) in groups.iter().enumerate() {
+                    if g.n.dot(c.n) > groups[near].n.dot(c.n) {
+                        near = k;
+                    }
+                }
+                near
+            }
+        };
+        let g = &mut groups[g];
+        let (u, v) = (c.ra.dot(g.t1), c.ra.dot(g.t2));
+        // smaller is better in every slot: the gap, then how far out the
+        // point is each of eight ways (negated)
+        let score = [c.sep0, -u, u, -v, v, -(u + v), u + v, -(u - v), u - v];
+        for (slot, s) in score.iter().enumerate() {
+            if *s < g.best[slot].0 {
+                g.best[slot] = (*s, i);
+            }
+        }
+    }
+    let mut keep: Vec<usize> = groups.iter().flat_map(|g| g.best.iter().map(|b| b.1)).filter(|&i| i != usize::MAX).collect();
+    keep.sort_unstable();
+    keep.dedup();
+    let kept: Vec<Contact> = keep.iter().map(|&i| contacts[i]).collect();
+    contacts.truncate(start);
+    contacts.extend(kept);
+}
+
+/// Masses along the contact's three directions, and where it is in each
+/// body's own axes.
+fn prepare(c: &mut Contact, bodies: &[Solid], warm: &HashMap<u64, Vec3>) {
+    let a = &bodies[c.a as usize];
+    let along = |a: &Solid, r: Vec3, d: Vec3| a.inv_mass + d.dot((a.inv_i * r.cross(d)).cross(r));
+    let (mut kn, mut k1, mut k2) = (along(a, c.ra, c.n), along(a, c.ra, c.t1), along(a, c.ra, c.t2));
+    c.la = a.rot.inverse() * c.ra;
+    c.dpa0 = a.dp;
+    let mut v = a.vel_at(c.ra);
+    if c.b != WORLD {
+        let b = &bodies[c.b as usize];
+        kn += along(b, c.rb, c.n);
+        k1 += along(b, c.rb, c.t1);
+        k2 += along(b, c.rb, c.t2);
+        c.lb = b.rot.inverse() * c.rb;
+        c.dpb0 = b.dp;
+        v -= b.vel_at(c.rb);
+    }
+    let inv = |k: f32| if k > 1e-12 { 1.0 / k } else { 0.0 };
+    c.mn = inv(kn);
+    c.mt1 = inv(k1);
+    c.mt2 = inv(k2);
+    c.vn0 = v.dot(c.n);
+    if let Some(j) = warm.get(&c.key) {
+        c.jn = j.dot(c.n).max(0.0);
+        let lim = c.mu * c.jn;
+        c.jt1 = j.dot(c.t1).clamp(-lim, lim);
+        c.jt2 = j.dot(c.t2).clamp(-lim, lim);
+    }
+}
+
+#[inline]
+fn apply(c: &Contact, bodies: &mut [Solid], j: Vec3) {
+    bodies[c.a as usize].push(c.ra, j);
+    if c.b != WORLD {
+        bodies[c.b as usize].push(c.rb, -j);
+    }
+}
+
+#[inline]
+fn relative(c: &Contact, bodies: &[Solid]) -> Vec3 {
+    let v = bodies[c.a as usize].vel_at(c.ra);
+    if c.b != WORLD {
+        v - bodies[c.b as usize].vel_at(c.rb)
+    } else {
+        v
+    }
+}
+
+struct Soft {
+    bias_rate: f32,
+    mass_scale: f32,
+    impulse_scale: f32,
+}
+
+fn soft(hertz: f32, zeta: f32, h: f32) -> Soft {
+    let omega = 2.0 * std::f32::consts::PI * hertz;
+    let a1 = 2.0 * zeta + h * omega;
+    let a2 = h * omega * a1;
+    let a3 = 1.0 / (1.0 + a2);
+    Soft { bias_rate: omega / a1, mass_scale: a2 * a3, impulse_scale: a3 }
+}
+
+fn solve(contacts: &mut [Contact], bodies: &mut [Solid], h: f32, pull: bool) {
+    let hertz = (0.25 / h).min(30.0);
+    let (among, on_world) = (soft(hertz, 10.0, h), soft(2.0 * hertz, 10.0, h));
+    // One way through the list with the pull and the other way without:
+    // each contact is solved knowing only what those before it did, and a
+    // crate landing flat would take the blow on the corner that happens
+    // to be first, rock, and walk a centimetre or two toward it.
+    let n = contacts.len();
+    for k in 0..n {
+        let c = &mut contacts[if pull { k } else { n - 1 - k }];
+        // rubbing first: what holds a thing up is solved last and holds
+        let lim = c.mu * c.jn;
+        let v = relative(c, bodies);
+        let j1 = (c.jt1 - c.mt1 * v.dot(c.t1)).clamp(-lim, lim);
+        let j2 = (c.jt2 - c.mt2 * v.dot(c.t2)).clamp(-lim, lim);
+        let j = c.t1 * (j1 - c.jt1) + c.t2 * (j2 - c.jt2);
+        c.jt1 = j1;
+        c.jt2 = j2;
+        apply(c, bodies, j);
+
+        // the gap as it is now
+        let a = &bodies[c.a as usize];
+        let mut d = a.dp - c.dpa0 + a.rot * c.la - c.ra;
+        if c.b != WORLD {
+            let b = &bodies[c.b as usize];
+            d -= b.dp - c.dpb0 + b.rot * c.lb - c.rb;
+        }
+        let s = c.sep0 + d.dot(c.n);
+        let sf = if c.b == WORLD { &on_world } else { &among };
+        let (bias, mass_scale, impulse_scale) = if s > 0.0 {
+            // not touching yet: may close the gap this sub-step, no more
+            (s / h, 1.0, 0.0)
+        } else if pull {
+            ((sf.bias_rate * (s + SLOP).min(0.0)).max(-PUSH_MAX), sf.mass_scale, sf.impulse_scale)
+        } else {
+            (0.0, 1.0, 0.0)
+        };
+        let vn = relative(c, bodies).dot(c.n);
+        let dj = -c.mn * mass_scale * (vn + bias) - impulse_scale * c.jn;
+        let jn = (c.jn + dj).max(0.0);
+        let j = c.n * (jn - c.jn);
+        c.jn = jn;
+        c.jn_max = c.jn_max.max(jn);
+        apply(c, bodies, j);
+    }
+}
+
+/// Lift and drag of the liquid a body is in, and the drag of the air.
+fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) {
+    b.lift = Vec3::ZERO;
+    b.twist = Vec3::ZERO;
+    b.drag = cfg.air_drag;
+    b.spin_drag = cfg.spin_drag;
+    if !win.any_liquid {
+        return;
+    }
+    let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
+    let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
+    let rot = Mat3::from_quat(b.rot);
+    let (mut force, mut torque, mut wet) = (Vec3::ZERO, Vec3::ZERO, 0u32);
+    for p in &b.shape.samples {
+        let w = rot * *p;
+        let cell = (org + w / VOXEL_M).floor().as_ivec3();
+        if !win.liquid(cell) {
+            continue;
+        }
+        let rho = matters.0[win.material(cell) as usize].density;
+        let f = -cfg.gravity * (rho * b.shape.sample_volume);
+        force += f;
+        torque += w.cross(f);
+        wet += 1;
+    }
+    if wet == 0 {
+        return;
+    }
+    let part = wet as f32 / b.shape.samples.len() as f32;
+    b.lift = force * b.inv_mass;
+    b.twist = b.inv_i * torque;
+    // water takes most of a body's speed in a second, and of its spin
+    b.drag += 2.5 * part;
+    b.spin_drag += 2.5 * part;
+}
+
+#[derive(Default)]
+pub struct Scratch {
+    bodies: Vec<Solid>,
+    entities: Vec<Entity>,
+    contacts: Vec<Contact>,
+    windows: Vec<Option<Window>>,
+    pairs: Vec<(u32, u32)>,
+    order: Vec<u32>,
+    warm: HashMap<u64, Vec3>,
+}
+
+#[allow(clippy::type_complexity)]
+fn step(
+    mut commands: Commands,
+    time: Res<Time>,
+    cfg: Res<PhysicsConfig>,
+    matters: Res<Matters>,
+    mut voxels: ResMut<WorldVoxels>,
+    mut stats: ResMut<PhysStats>,
+    mut sc: Local<Scratch>,
+    mut q: Query<(Entity, &RigidBody, &mut Pose, &mut PrevPose, &mut Velocity, &mut Sleep)>,
+) {
+    let began = std::time::Instant::now();
+    let sc = &mut *sc;
+    let dt = time.dt;
+    let subs = cfg.substeps.max(1);
+    let h = dt / subs as f32;
+
+    sc.bodies.clear();
+    sc.entities.clear();
+    for (e, body, pose, mut prev, vel, sleep) in q.iter_mut() {
+        prev.0 = *pose;
+        let mut b = Solid {
+            pos: pose.pos,
+            rot: pose.rot,
+            lin: vel.lin,
+            ang: vel.ang,
+            inv_mass: if sleep.asleep { 0.0 } else { 1.0 / body.shape.mass },
+            inv_i: Mat3::ZERO,
+            shape: body.shape.clone(),
+            dp: Vec3::ZERO,
+            asleep: sleep.asleep,
+            wake: false,
+            stride: subs,
+            id: e.index_u32(),
+            lift: Vec3::ZERO,
+            twist: Vec3::ZERO,
+            drag: 0.0,
+            spin_drag: 0.0,
+        };
+        b.turned();
+        // how far its fastest point goes in a step, in voxels: more than
+        // most of one, and its contacts are found afresh within the step
+        let travel = (b.lin.length() + b.ang.length() * b.shape.radius) * dt / VOXEL_M;
+        while b.stride > 1 && travel * b.stride as f32 / subs as f32 > 0.75 {
+            b.stride /= 2;
+        }
+        sc.bodies.push(b);
+        sc.entities.push(e);
+    }
+    let n = sc.bodies.len();
+
+    // the world round each body that is awake, wide enough for the step
+    sc.windows.clear();
+    for b in sc.bodies.iter_mut() {
+        if b.asleep {
+            sc.windows.push(None);
+            continue;
+        }
+        let reach = (b.shape.radius + b.lin.length() * dt) as f64 / VOXEL_M as f64 + 2.0;
+        let c = b.pos / VOXEL_M as f64;
+        let win = voxels.window(
+            [(c.x - reach).floor() as i64, (c.y - reach).floor() as i64, (c.z - reach).floor() as i64],
+            [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
+        );
+        immerse(b, &win, &matters, &cfg);
+        sc.windows.push(Some(win));
+    }
+
+    // which bodies may touch this step: balls round each, swept along x
+    sc.order.clear();
+    sc.order.extend(0..n as u32);
+    let span = |b: &Solid| b.shape.radius + b.lin.length() * dt + VOXEL_M;
+    {
+        let bodies = &sc.bodies;
+        sc.order.sort_unstable_by(|&i, &j| {
+            let (a, b) = (&bodies[i as usize], &bodies[j as usize]);
+            (a.pos.x - span(a) as f64).total_cmp(&(b.pos.x - span(b) as f64))
+        });
+    }
+    sc.pairs.clear();
+    for (k, &i) in sc.order.iter().enumerate() {
+        let a = &sc.bodies[i as usize];
+        let (ra, far) = (span(a), a.pos.x + span(a) as f64);
+        for &j in &sc.order[k + 1..] {
+            let b = &sc.bodies[j as usize];
+            let rb = span(b);
+            if b.pos.x - rb as f64 > far {
+                break;
+            }
+            if a.asleep && b.asleep {
+                continue;
+            }
+            if a.pos.distance_squared(b.pos) < ((ra + rb) as f64).powi(2) {
+                sc.pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+
+    sc.contacts.clear();
+    let mut tests = 0;
+    for s in 0..subs {
+        // contacts: all of them at the start of the step, and again for
+        // what moves fast
+        let again = |b: &Solid| !b.asleep && s % b.stride == 0;
+        if s > 0 {
+            let (bodies, warm) = (&sc.bodies, &mut sc.warm);
+            sc.contacts.retain(|c| {
+                let stale = again(&bodies[c.a as usize]) || (c.b != WORLD && again(&bodies[c.b as usize]));
+                if stale {
+                    warm.insert(c.key, c.n * c.jn + c.t1 * c.jt1 + c.t2 * c.jt2);
+                }
+                !stale
+            });
+        }
+        let fresh = sc.contacts.len();
+        for i in 0..n {
+            let b = &sc.bodies[i];
+            if !again(b) {
+                continue;
+            }
+            let start = sc.contacts.len();
+            if let Some(win) = &sc.windows[i] {
+                tests += against_world(i, b, win, &matters, &mut sc.contacts);
+            }
+            reduce(&mut sc.contacts, start);
+        }
+        for &(i, j) in &sc.pairs {
+            let (a, b) = (&sc.bodies[i as usize], &sc.bodies[j as usize]);
+            if !(again(a) || again(b)) || (s > 0 && a.stride == subs && b.stride == subs) {
+                continue;
+            }
+            let start = sc.contacts.len();
+            tests += against_body(i as usize, a, j as usize, b, &matters, &mut sc.contacts);
+            reduce(&mut sc.contacts, start);
+            let start = sc.contacts.len();
+            tests += against_body(j as usize, b, i as usize, a, &matters, &mut sc.contacts);
+            reduce(&mut sc.contacts, start);
+        }
+        {
+            let (bodies, warm) = (&sc.bodies, &sc.warm);
+            for c in &mut sc.contacts[fresh..] {
+                prepare(c, bodies, warm);
+            }
+        }
+
+        // forces
+        for b in sc.bodies.iter_mut().filter(|b| !b.asleep) {
+            b.lin += (cfg.gravity + b.lift) * h;
+            b.ang += b.twist * h;
+            b.lin *= 1.0 / (1.0 + h * b.drag);
+            b.ang *= 1.0 / (1.0 + h * b.spin_drag);
+        }
+        // what was pushed with last time is pushed with again, to begin
+        for i in 0..sc.contacts.len() {
+            let c = sc.contacts[i];
+            apply(&c, &mut sc.bodies, c.n * c.jn + c.t1 * c.jt1 + c.t2 * c.jt2);
+        }
+        solve(&mut sc.contacts, &mut sc.bodies, h, true);
+        for b in sc.bodies.iter_mut().filter(|b| !b.asleep) {
+            let step = b.lin * h;
+            b.pos += step.as_dvec3();
+            b.dp += step;
+            let w = b.ang * (0.5 * h);
+            let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rot;
+            b.rot = Quat::from_xyzw(b.rot.x + dq.x, b.rot.y + dq.y, b.rot.z + dq.z, b.rot.w + dq.w).normalize();
+            b.turned();
+        }
+        solve(&mut sc.contacts, &mut sc.bodies, h, false);
+    }
+
+    // a blow gives back part of its speed
+    for i in 0..sc.contacts.len() {
+        let c = sc.contacts[i];
+        if c.rest <= 0.0 || c.vn0 > -BOUNCE_MIN || c.jn_max <= 0.0 {
+            continue;
+        }
+        let vn = relative(&c, &sc.bodies).dot(c.n);
+        let jn = (c.jn - c.mn * (vn + c.rest * c.vn0)).max(0.0);
+        apply(&c, &mut sc.bodies, c.n * (jn - c.jn));
+        sc.contacts[i].jn = jn;
+    }
+
+    // remembered for the next step; and what is asleep is woken by
+    // anything that moves against it
+    sc.warm.clear();
+    let wake = 4.0 * cfg.sleep_speed;
+    for c in &sc.contacts {
+        sc.warm.insert(c.key, c.n * c.jn + c.t1 * c.jt1 + c.t2 * c.jt2);
+        if c.b == WORLD || c.sep0 > SLOP + 0.25 * VOXEL_M {
+            continue;
+        }
+        let (ia, ib) = (c.a as usize, c.b as usize);
+        let fast = |b: &Solid| !b.asleep && b.lin.length() + b.ang.length() * b.shape.radius > wake;
+        if sc.bodies[ia].asleep && fast(&sc.bodies[ib]) {
+            sc.bodies[ia].wake = true;
+        }
+        if sc.bodies[ib].asleep && fast(&sc.bodies[ia]) {
+            sc.bodies[ib].wake = true;
+        }
+    }
+
+    let mut awake = 0;
+    for (b, &e) in sc.bodies.iter().zip(&sc.entities) {
+        let Ok((_, _, mut pose, _, mut vel, mut sleep)) = q.get_mut(e) else { continue };
+        if b.pos.y < cfg.floor_y || !b.pos.is_finite() {
+            commands.entity(e).despawn();
+            continue;
+        }
+        if b.asleep {
+            if b.wake {
+                *sleep = Sleep::default();
+                awake += 1;
+            }
+            continue;
+        }
+        pose.pos = b.pos;
+        pose.rot = b.rot;
+        let speed = b.lin.length() + b.ang.length() * b.shape.radius;
+        sleep.still_s = if speed < cfg.sleep_speed { sleep.still_s + dt } else { 0.0 };
+        if sleep.still_s > 0.5 {
+            sleep.asleep = true;
+            *vel = Velocity::default();
+        } else {
+            vel.lin = b.lin;
+            vel.ang = b.ang;
+            awake += 1;
+        }
+    }
+    *stats = PhysStats {
+        bodies: n as u32,
+        awake,
+        contacts: sc.contacts.len() as u32,
+        tests,
+        chunks: voxels.len() as u32,
+        step_ms: began.elapsed().as_secs_f32() * 1e3,
+    };
+    sc.windows.clear();
+}
+
+fn extract(
+    time: Res<Time>,
+    stats: Res<PhysStats>,
+    mut out: ResMut<SnapshotOut>,
+    q: Query<(Entity, &RigidBody, &Pose, &PrevPose, &Sleep)>,
+) {
+    let snap = &mut out.0;
+    snap.step = time.step;
+    snap.dt = time.dt;
+    snap.stats = *stats;
+    snap.bodies.clear();
+    snap.bodies.extend(q.iter().map(|(e, body, pose, prev, sleep)| BodyPose {
+        id: e.index_u32(),
+        model: body.model,
+        prev: prev.0,
+        cur: *pose,
+        asleep: sleep.asleep,
+    }));
+}

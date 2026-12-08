@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/voxel-engine", "crates/voxel-app"]
+members = ["crates/voxel-engine", "crates/voxel-sim", "crates/voxel-app"]
 resolver = "2"
 
 [workspace.package]

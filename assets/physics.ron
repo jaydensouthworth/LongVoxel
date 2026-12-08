@@ -1,0 +1,50 @@
+// The physical side of the test scene: how the simulation runs, what the
+// scene's materials are to a body that meets them, and the bodies there
+// are to spawn. Read at start-up (voxel-sim, `data`); the copy compiled
+// into the engine is what runs if this file is not found.
+(
+    // Steps a second, and the sub-steps each is solved in.
+    tick_hz: 60.0,
+    substeps: 4,
+    gravity: (0.0, -9.81, 0.0),
+
+    // By the names the scene registers its materials under. A material
+    // not listed here is solid, of middling weight - unless it is clear
+    // (a liquid) or one that moves in the wind (nothing at all).
+    //   phase: Solid (stops a body), Liquid (bears it up and slows it),
+    //          Nothing (is not there for a body: blades, needles)
+    //   density: kg/m³    friction: 0 ice .. 1 rubber    restitution: bounce
+    materials: {
+        "stone":         (density: 2650.0, friction: 0.75, restitution: 0.08),
+        "rock":          (density: 2700.0, friction: 0.80, restitution: 0.08),
+        "scree":         (density: 1900.0, friction: 0.85, restitution: 0.03),
+        "dirt":          (density: 1500.0, friction: 0.70, restitution: 0.02),
+        "grass":         (density: 1400.0, friction: 0.65, restitution: 0.02),
+        "meadow":        (density: 1400.0, friction: 0.65, restitution: 0.02),
+        "grass-dry":     (density: 1400.0, friction: 0.65, restitution: 0.02),
+        "moss":          (density: 1200.0, friction: 0.60, restitution: 0.01),
+        "needle-litter": (density: 900.0,  friction: 0.60, restitution: 0.01),
+        "sand":          (density: 1600.0, friction: 0.60, restitution: 0.01),
+        "lakebed":       (density: 1700.0, friction: 0.55, restitution: 0.01),
+        "snow":          (density: 400.0,  friction: 0.25, restitution: 0.0),
+        "bark":          (density: 620.0,  friction: 0.55, restitution: 0.12),
+        "water":         (phase: Liquid, density: 1000.0),
+        "spruce":        (phase: Nothing),
+        "spruce-inner":  (phase: Nothing),
+        "spruce-tip":    (phase: Nothing),
+        "larch":         (phase: Nothing),
+        "larch-tip":     (phase: Nothing),
+        "arolla":        (phase: Nothing),
+        "arolla-tip":    (phase: Nothing),
+    },
+
+    // Shapes are in voxels (6.25 cm): Box(x, y, z), Ball(radius).
+    bodies: {
+        "crate":   (shape: Box(12, 12, 12), material: "bark"),
+        "plank":   (shape: Box(40, 3, 8),   material: "bark"),
+        "log":     (shape: Box(8, 8, 36),   material: "bark"),
+        "boulder": (shape: Ball(7.5),       material: "rock"),
+        "stone":   (shape: Ball(3.5),       material: "stone"),
+        "slab":    (shape: Box(24, 5, 16),  material: "stone"),
+    },
+)

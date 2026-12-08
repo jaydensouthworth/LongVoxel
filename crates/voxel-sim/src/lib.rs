@@ -1,0 +1,40 @@
+//! The simulation side of the engine: everything in a scene that has a
+//! state of its own and changes it over time.
+//!
+//! The renderer (`voxel-engine`) draws a world and knows nothing of what
+//! is in it. This crate is where a game's things live:
+//!
+//! - an **ECS** ([`ecs`], which is `bevy_ecs` on its own - no other part
+//!   of Bevy): entities are ids, what they are is the components they
+//!   carry, what happens to them is systems run in a schedule;
+//! - a **fixed step** ([`app::Sim`]): the schedule [`app::Step`] runs at a
+//!   set rate whatever the frame rate is, on a thread of its own
+//!   ([`runner`]) that the renderer never waits for - a frame takes the
+//!   last finished state and shows a moment between its last two steps;
+//! - **definitions as data** ([`data`]): what materials weigh and how they
+//!   rub, what bodies there are to spawn, how fast the simulation runs -
+//!   read from a file, not written into the engine;
+//! - **physics** ([`physics`]) on the voxels themselves: a body is a small
+//!   grid of voxels ([`shape`]), and what it collides with is the voxels
+//!   of the world as the scene's `VoxelSource` gives them ([`voxels`]) -
+//!   the same ones the renderer draws, whatever the camera is looking at.
+//!
+//! The dependency goes one way: this crate reads the engine's content
+//! interface and material table; the engine does not know this crate
+//! exists. An application joins the two (it hands the renderer the poses
+//! this crate publishes).
+
+pub use bevy_ecs as ecs;
+
+pub mod app;
+pub mod data;
+pub mod physics;
+pub mod runner;
+pub mod shape;
+pub mod voxels;
+
+/// Edge of a voxel, metres.
+pub const VOXEL_M: f32 = voxel_engine::VOXEL_SIZE_M;
+
+#[cfg(test)]
+mod tests;
