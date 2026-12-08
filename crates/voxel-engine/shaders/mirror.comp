@@ -23,12 +23,27 @@
 // What it costs, on the frame as a whole and at a quarter of the image
 // traced: nothing that can be measured with no water in view; 0.3 to
 // 0.5 ms looking down on a lake that fills a third of the picture, 0.8
-// looking across one at a low angle, and 0.25 for a few lakes far off.
-// It is the walk that costs - a ray up off a lake at a low angle is the
-// tree's worst (svo.glsl, traceClear) - and a wave of such rays takes as
-// long as its longest, however few they are. What would spare most of
-// them the walk is knowing how high things stand along their way: five
-// rays in six come clear of everything and show the sky.
+// looking across one at a low angle, 0.25 for a few lakes far off, and
+// 0.45 on the benchmark flight. It is the near tree's walk that costs,
+// and not by the ray: at a sixteenth of the image traced, with a quarter
+// of the rays, the flight pays 0.55. The rays off the far end of a lake
+// leave it at a degree or less, and at every level of the tree such a
+// ray stays in the nodes that hold the water until it has climbed a
+// quarter of their height - nineteen nodes to a level at three quarters
+// of a degree, four levels of them across a lake, a turn each and each
+// waiting on the one before. The first thousand rays listed, which are
+// those, cost 0.2 ms however many follow. What would spare them is a
+// node saying how high its content stands in it, to more than the
+// quarter its mask tells: the ray would be over a lake's nodes from its
+// second step.
+//
+// (Tried besides, 2026-12-08. A ray for every other cell of the traced
+// grid, the rest showing what the cell beside them met: a quarter less on
+// the flight, and at rest the image was drawn out in streaks, across or
+// up and down as the cells shared - not kept. A limit to the walk's
+// turns: 256 changes nothing, 128 saves a third of it and loses the
+// image of a far shore's foot, which is what a lake is looked across
+// for.)
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -98,7 +113,19 @@ void main() {
     float farScale = pc.misc3.z;
     float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
     float tTop = r.y > 1e-6 ? (pc.tops.x - roR.y) / r.y : 1e30;
-    // (Tried, 2026-12-08: the walk begun where last frame's picture shows
+    // (Tried, 2026-12-08: a table of how high content stands, column by
+    // column of 64 m, from the content's own account of itself - the ray
+    // crossing the table, coarser cells where it is well clear, and
+    // walked through the tree only between the first column it is not
+    // above and the last. Looking down on a lake it spared two rays in
+    // five the walk and took the rest from 33 turns to 24; across one at
+    // a low angle, and on the benchmark flight, every ray passes under
+    // the tops of a far shore's trees and is walked, 61 turns down to 48.
+    // The frame was no shorter for it - 3.29 ms and 3.31 on the flight:
+    // crossing the table cost what the turns did. It is turns that these
+    // rays cost, at the price the eye's rays pay for theirs: fewer rays,
+    // or coarser cells, is what would make them cheaper.)
+    // (And: the walk begun where last frame's picture shows
     // the eye to have looked through the ray already - the ray followed
     // across that picture a pixel at a time, a hundred pixels at most,
     // against the held near depths. It put the start 75 m out on a lake
