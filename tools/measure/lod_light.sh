@@ -8,10 +8,12 @@
 # in each (0-255). Where they differ by more than a few, the change from
 # one level to the next shows as a line across the landscape - a ring
 # around the camera. Needs ImageMagick's `magick`.
-# (2026-12-08: rock slope, snow, forest from above and meadow all within
-# 1-8. Before faces turned from the sun were lit as their surface is, and
-# before grass stopped shading the turf it stands on: rock 24-31 apart,
-# meadow 17-20.)
+# (2026-12-08: rock slope, snow, forest from above and from low over it,
+# the lake, meadow, and thin forest near the treeline seen across a
+# valley, all within 1-7. Before faces turned from the sun were lit as
+# their surface is, grass stopped shading the turf it stands on, and the
+# far forest's cover went by its crowns: rock 24-31 apart, meadow 17-20,
+# thin forest 11-17.)
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"
 label=$1; shift
 ./target/release/voxel "$@" --frames 500 --settle --no-effects --out $S/lodlight_${label}_full.png 2>&1 | grep -iE 'error|panic'

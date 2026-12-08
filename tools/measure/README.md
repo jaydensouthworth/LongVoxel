@@ -35,7 +35,10 @@ window; check that no other instance of the viewer holds the GPU first.
   `--view-pos 32268,0,32268 --agl 25 --yaw 160 --pitch -14` (rock),
   `--view-pos 33268,0,31268 --agl 12 --yaw 135 --pitch -14` (meadow),
   `--view-pos 30268,0,33768 --agl 12 --yaw 300 --pitch -14` (snow),
-  `--view-pos 30128,1500,30788 --yaw 225 --pitch -12` (forest). Builds a
+  `--view-pos 30128,1500,30788 --yaw 225 --pitch -12` (forest),
+  `--view-pos 34768,0,35268 --agl 20 --yaw 225 --pitch -16` (thin forest
+  and rock across a valley; add `--debug 8` to both renders by hand to
+  compare the materials alone). Builds a
   second, coarser world in the cache the first time (11 s, 300 MB).
 - `long_flight.sh <label>` - the tree after 1700 m of streaming against the
   tree streamed in at one jump to the same place: the frame's cost at rest

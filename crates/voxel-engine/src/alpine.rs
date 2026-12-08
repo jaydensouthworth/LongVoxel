@@ -98,8 +98,36 @@ const CANOPY_STAT_CELL_M: f64 = 8.0;
 /// shade. The rest are litter - and where the stand is thin, in
 /// proportion, the ground's own colour.
 const CANOPY_MIX: [f64; 3] = [0.07, 0.19, 0.93];
-/// How thick a stand (`forest_at`) hides its ground from a low look.
-const CANOPY_THICK: f64 = 3.0;
+/// Half the side of the square a crown is taken for when the ground it
+/// covers is reckoned, against its widest reach: a conifer's crown is a
+/// cone, widest at its foot, and is seen mostly from the side.
+const CANOPY_CROWN: f64 = 0.75;
+/// How thick a stand (`forest_at`) is when, at a low look, one tree
+/// begins to hide the ground behind the next - and when none of it shows.
+const CANOPY_CLOSES: [f64; 2] = [0.20, 0.36];
+
+/// How much of a column of far forest shows as crown: what its crowns
+/// cover of it from above (`plan`) or, where the stand has closed
+/// (`CANOPY_CLOSES`), more - up to all of it.
+///
+/// (It was three times the stand's thickness, whatever the trees: right
+/// for a valley's forest, and three times too much forest near the
+/// treeline, where the trees are small and stand apart - seen from the
+/// next ridge, the rock between them turned green a ring further out.)
+fn canopy_cover(d: f64, plan: f64) -> f64 {
+    let t = ((d - CANOPY_CLOSES[0]) / (CANOPY_CLOSES[1] - CANOPY_CLOSES[0])).clamp(0.0, 1.0);
+    plan.max(t * t * (3.0 - 2.0 * t)).min(1.0)
+}
+
+/// What a stand's crowns cover of its ground from above, on average:
+/// trees on the placement grid as often as `grid_roll` puts them there,
+/// each crown the square `Canopy::over` takes it for, at the height a
+/// tree of the stand has in the mean.
+fn canopy_plan(d: f64, vigor: f64) -> f64 {
+    let h = ((7.0 + 17.0 / 1.8) * vigor).max(2.5); // (the mean of u^0.8 is 1/1.8)
+    let side = 2.0 * CANOPY_CROWN * ((0.95 + 0.118 * h) * 1.2 + 0.1);
+    ((d * 1.35).min(1.0) * side * side / (TREE_GRID_M * TREE_GRID_M)).min(1.0)
+}
 /// Headroom above the terrain bound that any canopy representation can
 /// reach (tallest tree plus the slope allowance of the canopy columns).
 const VEG_TOP_M: f64 = TREE_H_MAX + 6.0;
@@ -727,14 +755,29 @@ impl Canopy {
             return (self.slab + slope * TREE_PAD_M + 0.3, self.coverage);
         }
         let mut up: f64 = 0.0;
+        // How much of the column the crowns over it cover, seen from
+        // above - each crown as a square - or what the stand's thickness
+        // makes of it, whichever is more. (Every column a crown so much
+        // as reached into was taken for six tenths crown at the least. A
+        // tree's widest reach touches nine columns of four metres and
+        // its crown fills not one of them: where trees stand apart, near
+        // the treeline, the stand-in had three times the forest the
+        // trees themselves make a ring nearer - and grew it over the
+        // bare rock between them.)
+        let mut covered: f64 = 0.0;
         for &(tx, tz, rad, h) in &self.trees[..self.n] {
             let dx = (x0 - tx).max(tx - x1).max(0.0);
             let dz = (z0 - tz).max(tz - z1).max(0.0);
             if dx * dx + dz * dz <= rad * rad {
                 up = up.max(h + slope * rad + 0.3);
+                let a = rad * CANOPY_CROWN;
+                let ox = ((tx + a).min(x1) - (tx - a).max(x0)).max(0.0);
+                let oz = ((tz + a).min(z1) - (tz - a).max(z0)).max(0.0);
+                covered += ox * oz;
             }
         }
-        (up, if up > 0.0 { self.coverage } else { 0.0 })
+        let cv = (covered / ((x1 - x0) * (z1 - z0))).min(1.0);
+        (up, if up > 0.0 { cv.max(self.coverage) } else { 0.0 })
     }
 }
 
@@ -1585,18 +1628,19 @@ impl AlpineSource {
                 },
                 // (thick all over the block: every column is canopy.
                 // Otherwise each column asks for itself - `sample_block`)
-                coverage: if dmin * CANOPY_THICK >= 1.0 { 1.0 } else { -1.0 },
+                coverage: if dmin >= CANOPY_CLOSES[1] { 1.0 } else { -1.0 },
                 trees: [(0.0, 0.0, 0.0, 0.0); 40],
                 n: 0,
             };
         }
         let mut c = Canopy {
             slab: 0.0,
-            // (the stand varies over hundreds of metres, and this block
-            // is sixteen across: one value. A column a crown reaches
-            // into is at least mostly crown.)
-            coverage: (self.forest_at(x0 + span * 0.5, z0 + span * 0.5, ground) * CANOPY_THICK)
-                .clamp(0.6, 1.0),
+            // (The least of a column that a crown reaches into: what a
+            // stand that has closed makes of it - `canopy_cover`. The
+            // stand varies over hundreds of metres, and this block is
+            // sixteen across: one value. What the crowns themselves
+            // cover of a column is worked out column by column - `over`.)
+            coverage: canopy_cover(self.forest_at(x0 + span * 0.5, z0 + span * 0.5, ground), 0.0),
             trees: [(0.0, 0.0, 0.0, 0.0); 40],
             n: 0,
         };
@@ -1933,16 +1977,20 @@ impl VoxelSource for AlpineSource {
                         cover[i] = if cv < 0.0 {
                             // (up to a block of 64 m, from one reading
                             // of the stand's fields at its middle)
-                            let d = if span <= 64.0 {
+                            // (the stand's thickness there, and how
+                            // well its trees grow: `vigor`)
+                            let (d, line) = if span <= 64.0 {
                                 let (n, line) = *stand.get_or_insert_with(|| {
                                     let (mx, mz) = (bx0 + span * 0.5, bz0 + span * 0.5);
                                     (self.forest_noise(mx, mz), self.snow_line(mx, mz) - 520.0)
                                 });
-                                self.forest_from(n, line, c)
+                                (self.forest_from(n, line, c), line)
                             } else {
-                                self.forest_at(x, z, c)
+                                (self.forest_at(x, z, c), self.snow_line(x, z) - 520.0)
                             };
-                            (d * CANOPY_THICK).min(1.0)
+                            let grown = (0.42 + 0.58 * ((line - c) / 500.0).clamp(0.0, 1.0))
+                                * (0.70 + 0.30 * d.min(1.0));
+                            canopy_cover(d, canopy_plan(d, grown))
                         } else {
                             cv
                         };
