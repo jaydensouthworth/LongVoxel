@@ -308,7 +308,8 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             seed: 7,
         }],
         // a breeze up the valley: the grass leans with its gusts
-        wind: Some(Wind {
+        // (diagnostic: LV_NO_WIND leaves the wind out, and with it all sway)
+        wind: std::env::var_os("LV_NO_WIND").is_none().then_some(Wind {
             direction: [0.8, 0.6],
             strength: 1.25,
             gust_m: 9.0,

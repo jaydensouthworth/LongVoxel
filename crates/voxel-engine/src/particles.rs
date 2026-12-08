@@ -156,6 +156,8 @@ struct Sim {
     owed: Vec<f32>,
     begun: Vec<bool>,
     next_burst: Vec<f64>,
+    /// Since when each emitter has been out of reach (if it is).
+    out_since: Vec<Option<f64>>,
     /// Places are kept from an origin near the camera (a float is not
     /// fine enough for them from the world's corner): it moves in steps
     /// of 256 m, and every particle's place is shifted when it does.
@@ -563,6 +565,7 @@ impl ParticleRenderer {
                     owed: Vec::new(),
                     begun: Vec::new(),
                     next_burst: Vec::new(),
+                    out_since: Vec::new(),
                     origin: None,
                     last_time: None,
                     last_leaver: f64::NEG_INFINITY,
@@ -694,6 +697,7 @@ impl ParticleRenderer {
         sim.owed.resize(effects.emitters.len(), 0.0);
         sim.begun.resize(effects.emitters.len(), false);
         sim.next_burst.resize(effects.emitters.len(), 0.0);
+        sim.out_since.resize(effects.emitters.len(), None);
         let mut entries: Vec<([f32; 4], [u32; 4])> = Vec::new();
         let mut spawn: Vec<u32> = Vec::new();
         let seed = (time_s * 1000.0) as u32;
@@ -732,8 +736,19 @@ impl ParticleRenderer {
             if aloft || far2 > (fx.range_m as f64).powi(2) {
                 // out of reach: it does nothing, and owes nothing
                 sim.owed[k] = 0.0;
-                sim.begun[k] = false;
+                sim.out_since[k].get_or_insert(time_s);
                 continue;
+            }
+            // Back in reach. It begins anew - its burst with it - only if
+            // it was away longer than its particles last: one that was out
+            // of reach for a moment (a camera at the very edge of it goes
+            // in and out frame by frame) carries on. (It used to begin
+            // anew every time, and a burst of 1800 every other frame fills
+            // the ring with particles that each ask a ray a frame.)
+            if let Some(since) = sim.out_since[k].take() {
+                if time_s < since || time_s - since > fx.life_s[0].max(fx.life_s[1]) as f64 {
+                    sim.begun[k] = false;
+                }
             }
             let mut n = 0;
             if !sim.begun[k] {
