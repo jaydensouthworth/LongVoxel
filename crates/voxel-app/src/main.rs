@@ -3,6 +3,12 @@
 mod governor;
 mod viewer;
 
+// The streamer builds what it generates as small heap blocks on a dozen
+// threads and frees them on another: the system's allocator is slow at
+// exactly that.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use glam::Vec3;
 use std::sync::Arc;
