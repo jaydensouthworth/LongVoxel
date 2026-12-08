@@ -73,12 +73,34 @@ pub struct Cloud {
 /// The most clouds a scene can have.
 pub const MAX_CLOUDS: usize = 2;
 
+/// The wind: what moves the voxels of materials that sway
+/// (`Material::swaying`). Gusts are waves that travel with it.
+#[derive(Clone, Copy, Debug)]
+pub struct Wind {
+    /// Where it blows to (x, z); any length.
+    pub direction: [f32; 2],
+    /// How far the height of a gust moves a swaying voxel, in voxels
+    /// (they move by whole ones: at 1 a cell downwind, from 1.5 or so
+    /// diagonally too).
+    pub strength: f32,
+    /// A gust's length along the wind (metres), and how fast it travels
+    /// (metres a second).
+    pub gust_m: f32,
+    pub speed_m_s: f32,
+    /// Sway is worked out for what is within this distance of the camera
+    /// (metres). Beyond it a voxel is a few pixels and its moving one
+    /// cell is not missed; within it, rays through swaying leaves start
+    /// further back every frame, which is what sway costs.
+    pub reach_m: f32,
+}
+
 /// Everything of the kind a scene has.
 #[derive(Clone, Debug, Default)]
 pub struct Effects {
     pub particle_kinds: Vec<ParticleKind>,
     pub particle_zones: Vec<ParticleZone>,
     pub clouds: Vec<Cloud>,
+    pub wind: Option<Wind>,
 }
 
 /// Heaps to a cloud (CLOUD_PUFFS in weather.glsl).

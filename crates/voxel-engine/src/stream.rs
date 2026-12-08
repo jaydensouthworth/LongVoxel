@@ -28,7 +28,7 @@ use crate::source::VoxelSource;
 use crate::world::{
     aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
     oct_encode, sample_cut, subdivide, submerged, BNode, BuildParams, GpuNode, PrefabTable,
-    META_HOMOG, META_LEAF, RES_EXACT,
+    META_HOMOG, META_LEAF, META_SWAY, RES_EXACT,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2350,7 +2350,7 @@ impl Worker {
         let n = &nodes[idx as usize];
         let count = mask_of(n).count_ones() as usize;
         if n.meta & META_LEAF != 0 {
-            mat_blocks.push((n.base, count));
+            mat_blocks.push((n.base, crate::world::leaf_bytes(mask_of(n), n.meta)));
         } else if n.meta & META_HOMOG == 0 && !links.contains(&n.base) {
             node_blocks.push((n.base, count));
             for i in 0..count as u32 {
@@ -2383,7 +2383,7 @@ impl Worker {
                 nodes[idx as usize] = link.node;
                 self.normals[idx as usize] = link.normal;
             }
-            BNode::Leaf { mask, mats, avg, class, .. } => {
+            BNode::Leaf { mask, mats, avg, class, sway, .. } => {
                 let off = match mats_at {
                     Some(off) => off,
                     None => {
@@ -2397,7 +2397,7 @@ impl Worker {
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: off,
-                    meta: meta_of(avg, META_LEAF, class, 0),
+                    meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
                 };
                 writes.push(Write {
                     target: Target::Mats,

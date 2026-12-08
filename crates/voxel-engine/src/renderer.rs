@@ -138,6 +138,8 @@ pub struct TraceRenderer {
     history_sampler: vk::Sampler,
     /// The scene's clouds (see `set_effects`).
     clouds: crate::types::CloudParams,
+    /// ... and its wind.
+    wind: Option<crate::effects::Wind>,
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
     pyr_pipeline: vk::Pipeline,
@@ -564,6 +566,7 @@ impl TraceRenderer {
                 dpool,
                 history_sampler,
                 clouds: Default::default(),
+                wind: None,
                 dsets,
                 pipeline_layout,
                 pyr_pipeline,
@@ -678,6 +681,7 @@ impl TraceRenderer {
     /// the clouds (particles are drawn over the frame: `particles.rs`).
     pub fn set_effects(&mut self, effects: &crate::effects::Effects) {
         self.clouds = effects.cloud_params();
+        self.wind = effects.wind.filter(|w| w.strength > 0.0);
     }
 
     /// Record what is drawn over the frame `record` returned `parity`
@@ -850,6 +854,28 @@ impl TraceRenderer {
             cloud_c: self.clouds.c,
             puff_a: self.clouds.puff_a,
             puff_b: self.clouds.puff_b,
+            wind: match self.wind {
+                Some(w) => {
+                    let len = (w.direction[0].hypot(w.direction[1])).max(1e-6);
+                    let tau = std::f64::consts::TAU;
+                    [
+                        w.direction[0] / len,
+                        w.direction[1] / len,
+                        w.strength,
+                        ((setup.time_s * w.speed_m_s as f64 / w.gust_m.max(0.1) as f64).fract() * tau) as f32,
+                    ]
+                }
+                None => [1.0, 0.0, 0.0, 0.0],
+            },
+            wind2: match self.wind {
+                Some(w) => [
+                    w.reach_m / crate::VOXEL_SIZE_M,
+                    std::f32::consts::TAU * crate::VOXEL_SIZE_M / w.gust_m.max(0.1),
+                    0.0,
+                    ((setup.time_s / 17.0).fract() * std::f64::consts::TAU) as f32,
+                ],
+                None => [0.0; 4],
+            },
         }
     }
 

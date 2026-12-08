@@ -33,6 +33,9 @@ const float CLEAR_DEPTH = 4.0;
 
 const uint META_LEAF = 1u << 31;
 const uint META_HOMOG = 1u << 30;
+// (on a leaf of true voxels: some of them move in the wind; which, the
+// eight bytes after its materials say)
+const uint META_SWAY = 1u << 26;
 const int MAX_LEVELS = 12;
 
 // Octahedral 8+8 decode (y-up).
@@ -85,12 +88,72 @@ struct Hit {
     bool foliage;   // hit element is (mostly) foliage
     vec3 cellPos;   // hit element origin (voxels, tree space)
     bool clear;     // hit element lets light through (see traceThrough)
+    float tSway;    // where the ray first entered a leaf whose voxels sway (1e30: none)
 #ifdef TRACE_STATS
     uint descents;  // iterations that went down a level
     uint lead;      // ... before the ray's first step
     uint pops;      // levels climbed
 #endif
 };
+
+#ifdef SVO_SWAY
+// Sway. Voxels of materials that sway (grass blades, flower heads) lean
+// with the wind where they stand on one another: all but the lowest of a
+// stack move a cell downwind while a gust passes, and back. Nothing in
+// the tree changes. A leaf that has such voxels says so, and which they
+// are; a ray that enters it (near the camera, at full detail) walks a
+// mask in which they have been moved, worked out there and then from the
+// leaf's place and the time. What is not looked at is not swayed, and
+// what is costs a few dozen operations a leaf.
+
+// The eight bytes at `at` in the material bytes: a leaf's sway mask.
+uvec2 swayMask(uint at) {
+    uint w = at >> 2, sh = (at & 3u) * 8u;
+    uint a = mats[w], b = mats[w + 1u];
+    if (sh == 0u) return uvec2(a, b);
+    uint c = mats[w + 2u];
+    return uvec2((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
+}
+
+// How far the wind has the voxels of the leaf at `corner` (voxels of the
+// tree) leaning just now: cells along x and z, each -1, 0 or 1. Gusts
+// are waves that travel with the wind, ragged from leaf to leaf, in runs
+// that a longer swell across them lets through.
+ivec2 swayShift(ivec3 corner) {
+    vec2 at = vec2(corner.xz);
+    uint h = pcgHash(uint(corner.x >> 2) * 73856093u ^ uint(corner.y >> 2) * 19349663u
+                     ^ uint(corner.z >> 2) * 83492791u);
+    float ph = dot(pc.wind.xy, at) * pc.wind2.y - pc.wind.w + float(h & 255u) * (1.9 / 255.0);
+    float swell = 0.55 + 0.45 * sin(dot(vec2(-pc.wind.y, pc.wind.x), at) * pc.wind2.y * 0.37
+                                    + dot(pc.wind.xy, at) * pc.wind2.y * 0.21 - pc.wind2.w);
+    float a = pc.wind.z * swell * max(sin(ph), 0.0);
+    return ivec2(round(pc.wind.xy * a));
+}
+
+// A leaf's mask `m` with its swaying voxels (`sw`) moved `by`. `moved`:
+// the cells that are filled by a voxel that was moved there.
+uvec2 swayed(uvec2 m, uvec2 sw, ivec2 by, out uvec2 moved) {
+    // (bit = x + 4y + 16z) the voxels that go: those with a swaying voxel
+    // under them, and those that stand alone
+    uvec2 on = (sw << 4) & uvec2(0xFFF0FFF0u);        // ... have one below
+    uvec2 under = (sw >> 4) & uvec2(0x0FFF0FFFu);     // ... have one above
+    uvec2 go = sw & (on | ~under);
+    // (one that would leave the leaf stays: the next leaf's rays would
+    // not find it)
+    if (by.x > 0) go &= uvec2(0x77777777u);
+    else if (by.x < 0) go &= uvec2(0xEEEEEEEEu);
+    if (by.y > 0) go.y &= 0x0000FFFFu;
+    else if (by.y < 0) go.x &= 0xFFFF0000u;
+    moved = go;
+    if (by.x > 0) moved <<= 1;
+    else if (by.x < 0) moved >>= 1;
+    if (by.y > 0) moved = uvec2(moved.x << 16, (moved.y << 16) | (moved.x >> 16));
+    else if (by.y < 0) moved = uvec2((moved.x >> 16) | (moved.y << 16), moved.y >> 16);
+    uvec2 kept = m & ~go;
+    moved &= ~kept;
+    return kept | moved;
+}
+#endif
 
 // Trace one ray through a 64-tree rooted at rootIdx (S voxels wide),
 // starting no earlier than tStart and giving up past tLimit.
@@ -120,186 +183,17 @@ struct Hit {
 // long. This form of the walk is a quarter faster than the one it
 // replaced, which kept a cell's origin and exit depths and climbed a
 // level at a time.)
-Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             float tLimit, float tGap0, float tGap1) {
-    Hit h;
-    h.valid = false;
-    h.iters = 0u;
-    h.t = 0.0;
-    h.color = vec3(0.0);
-    h.normal = vec3(0.0, 1.0, 0.0);
-    h.normalIdx = 0u;
-    h.cellSize = 1.0;
-    h.matId = 0u;
-    h.foliage = false;
-    h.cellPos = vec3(0.0);
-    h.clear = false;
-#ifdef TRACE_STATS
-    h.descents = 0u;
-    h.lead = 0u;
-    h.pops = 0u;
-    bool stepped = false;
+#define SVO_WALK traceSVO
+#include "svo_walk.glsl"
+#undef SVO_WALK
+#ifdef SVO_SWAY
+// ... and the same walk with the sway in it.
+#define SVO_WALK traceSway
+#define SVO_WALK_SWAY
+#include "svo_walk.glsl"
+#undef SVO_WALK
+#undef SVO_WALK_SWAY
 #endif
-
-    vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
-    vec3 invT = 1.0 / rdz;
-    vec3 tA = (vec3(0.0) - ro) * invT;
-    vec3 tB = (vec3(S) - ro) * invT;
-    vec3 tMin3 = min(tA, tB);
-    vec3 tMax3 = max(tA, tB);
-    float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
-    float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
-    float t = max(max(t0, 0.0), tStart);
-    if (t1 <= t) return h;
-
-    // mirrored: every axis the ray climbs is turned round
-    bvec3 flip = greaterThan(rdz, vec3(0.0));
-    // The eye, mirrored: the voxel it is in and where in that voxel. Kept
-    // apart, because together they do not fit a float exactly (S - ro
-    // has one bit less after the point than ro, and the mirrored half of
-    // the image would be drawn from a camera a millimetre or two off).
-    vec3 roFloor = floor(ro);
-    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
-    vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
-    vec3 dm = -abs(rdz);
-    vec3 inv = 1.0 / dm;
-    uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
-    ivec3 mirror1 = ivec3(flip);
-    ivec3 top = ivec3(S) - 1;
-    int rootExp = findMSB(uint(S)) - 2; // bits of the root's cell index
-
-    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
-    int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
-    bool oct = false;      // ... which is being walked as 2x2x2 octants
-    uint nodeIdx = rootIdx;
-    Node node = nodes[nodeIdx];
-    uint stk[MAX_LEVELS];  // ancestors, by level (e / 2)
-
-    for (uint iter = 0u; iter < 2048u; iter++) {
-        h.iters = iter + 1u;
-        if (t > tLimit) return h; // caller continues in a coarser tree
-        if (t > tGap0) {
-            // the known-empty stretch: start again beyond it
-            t = max(t, tGap1);
-            tGap0 = 1e30;
-            if (t1 <= t || t > tLimit) return h;
-            ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
-            e = rootExp;
-            oct = false;
-            nodeIdx = rootIdx;
-            node = nodes[nodeIdx];
-        }
-        int ae = e + int(oct); // the cells being walked are 2^ae voxels
-        bool occupied;
-        uint bit = 0u;
-        if (oct) {
-            occupied = octantHas(node.mask, ((ip >> ae) & 1) ^ mirror1);
-        } else {
-            ivec3 c3 = (ip >> e) & 3;
-            bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
-            occupied = maskHas(node.mask, bit);
-        }
-        if (!occupied && !oct) {
-            // an empty 2x2x2 group of cells is left in one step
-            uint g = bit & 42u;
-            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
-            if ((w & 0x00330033u) == 0u) ae = e + 1;
-        }
-        ivec3 cminI = (ip >> ae) << ae;
-        float cV = float(1 << ae);
-        // From the cell's low corner to the eye. Everything about the
-        // cell is worked out from this, not from positions in the world:
-        // those are good to a millimetre or two this far from the
-        // origin, this to a ten-millionth of the distance looked across.
-        vec3 rel = vec3(omI - cminI) + omF;
-        if (occupied) {
-            bool isLeaf = (node.meta & META_LEAF) != 0u;
-            bool isHomog = (node.meta & META_HOMOG) != 0u;
-            // where the ray enters this cell (through its high sides) -
-            // whether it walked in or began inside: what it returns must
-            // not depend on where it started
-            vec3 te = (cV - rel) * inv;
-            float tc = max(max(te.x, te.y), max(te.z, 0.0));
-            float F = tc * lodK; // footprint at this depth
-            if (!oct && !isLeaf && !isHomog && cV > F) {
-                // interior child still larger than the footprint: descend
-#ifdef TRACE_STATS
-                h.descents++;
-                if (!stepped) h.lead++;
-#endif
-                stk[e >> 1] = nodeIdx;
-                nodeIdx = node.base + popBelow(node.mask, bit);
-                node = nodes[nodeIdx];
-                e -= 2;
-                oct = cV * 0.5 <= F;
-                continue;
-            }
-            int axis = 1;
-            if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
-            h.valid = true;
-            h.t = tc;
-            h.normal = vec3(0.0);
-            h.normal[axis] = flip[axis] ? -1.0 : 1.0;
-            h.cellSize = cV;
-            h.cellPos = mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
-            h.normalIdx = nodeIdx;
-            if (isHomog) {
-                h.matId = node.base;
-                uint fl = materials[h.matId].flags;
-                h.color = materials[h.matId].albedo;
-                h.foliage = (fl & MAT_FOLIAGE) != 0u;
-                h.clear = (fl & MAT_TRANSPARENT) != 0u;
-            } else if (oct) {
-                // an octant of mixed content: the node's own average
-                h.color = metaColor(node.meta);
-                h.foliage = ((node.meta >> 24) & 1u) != 0u;
-                h.clear = (node.meta & META_CLEAR) != 0u;
-                if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
-            } else if (isLeaf) {
-                uint mi = node.base + popBelow(node.mask, bit);
-                h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
-                uint fl = materials[h.matId].flags;
-                h.color = materials[h.matId].albedo;
-                h.foliage = (fl & MAT_FOLIAGE) != 0u;
-                h.clear = (fl & MAT_TRANSPARENT) != 0u;
-            } else {
-                uint childIdx = node.base + popBelow(node.mask, bit);
-                uint cm = nodes[childIdx].meta;
-                h.color = metaColor(cm);
-                h.foliage = ((cm >> 24) & 1u) != 0u;
-                h.clear = (cm & META_CLEAR) != 0u;
-                if (h.clear) h.matId = cm & 0xFFu;
-                h.normalIdx = childIdx;
-            }
-            return h;
-        }
-        // on, out through the low sides of this cell
-        vec3 sd = -rel * inv;
-        t = min(min(sd.x, sd.y), sd.z);
-        bvec3 crossed = equal(sd, vec3(t));
-        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
-        ip = mix(cminI + q, cminI - 1, crossed);
-#ifdef TRACE_STATS
-        stepped = true;
-#endif
-        if (any(lessThan(ip, ivec3(0)))) return h; // out of the tree
-        // the highest address bit that changed: the level of the cell
-        // the ray is in now
-        ivec3 df = ip ^ cminI;
-        int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
-        if (de > e) {
-#ifdef TRACE_STATS
-            h.pops += uint((de - e) >> 1);
-#endif
-            e = de;
-            oct = false;
-            nodeIdx = stk[e >> 1];
-            node = nodes[nodeIdx];
-        }
-    }
-    h.iters = 0xFFFFFFFFu;
-    return h;
-}
 
 // The same walk for a ray that has met something transparent: it goes on
 // through such cells as through empty space, to the first thing that
@@ -325,6 +219,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     h.foliage = false;
     h.cellPos = vec3(0.0);
     h.clear = false;
+    h.tSway = 1e30;
 #ifdef TRACE_STATS
     h.descents = 0u;
     h.lead = 0u;

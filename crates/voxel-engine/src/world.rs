@@ -23,6 +23,16 @@ use bytemuck::{Pod, Zeroable};
 
 pub const META_LEAF: u32 = 1 << 31;
 pub const META_HOMOG: u32 = 1 << 30;
+/// On a leaf of true voxels: some of them move in the wind, and which is
+/// said by a mask kept after the leaf's materials (see `BNode::Leaf`).
+/// (The bits of a homogeneous node's `res`, which a leaf has no use for.)
+pub const META_SWAY: u32 = 1 << 26;
+
+/// How many bytes a leaf's materials take: one for each cell it has, and
+/// its sway mask if it has one.
+pub fn leaf_bytes(mask: u64, meta: u32) -> usize {
+    mask.count_ones() as usize + if meta & META_SWAY != 0 { 8 } else { 0 }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -134,7 +144,10 @@ fn log4(cell: i64) -> u8 {
 pub(crate) enum BNode {
     /// A link to a prefab block (see [`PrefabTable`]).
     Shared { link: SharedNode, avg: [f32; 3], normal: [f32; 3], class: u8 },
-    Leaf { mask: u64, mats: Vec<u8>, avg: [f32; 3], normal: [f32; 3], class: u8 },
+    /// `mats`: a material for each cell there is, in the order of the
+    /// mask's bits - and, if `sway`, eight bytes more: the mask (little
+    /// end first) of the cells that move in the wind.
+    Leaf { mask: u64, mats: Vec<u8>, avg: [f32; 3], normal: [f32; 3], class: u8, sway: bool },
     /// `res`: see [`homog_res`]. A block that sampled as full at a coarse
     /// resolution may still have structure at a finer one.
     Homog { material: u8, avg: [f32; 3], normal: [f32; 3], class: u8, res: u8 },
@@ -347,8 +360,22 @@ pub(crate) fn sample_cut(
     }
     let n = compact.len() as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
+    // which of its voxels move in the wind (true voxels only: a coarser
+    // cell is many, and stands still)
+    let mut sway_mask = 0u64;
+    if cell == 1 {
+        for bit in 0..64 {
+            if mask & (1u64 << bit) != 0 && reg.sways(mats[bit]) {
+                sway_mask |= 1u64 << bit;
+            }
+        }
+    }
+    if sway_mask != 0 {
+        compact.extend_from_slice(&sway_mask.to_le_bytes());
+    }
     Some(BNode::Leaf {
         mask,
+        sway: sway_mask != 0,
         class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
             | if mostly_clear { CLASS_CLEAR } else { 0 },
         mats: compact,
@@ -550,13 +577,13 @@ fn emit(
                 normal = link.normal;
                 link.node
             }
-            BNode::Leaf { mask, mats: m, avg, class, .. } => {
+            BNode::Leaf { mask, mats: m, avg, class, sway, .. } => {
                 let base = mats.len() as u32;
                 mats.extend_from_slice(&m);
                 GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base,
-                    meta: meta_of(avg, META_LEAF, class, 0),
+                    meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
                 }
             }
             BNode::Homog { material, avg, class, res, .. } => GpuNode {

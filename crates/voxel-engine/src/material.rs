@@ -17,6 +17,10 @@ pub const MAT_HARD_FACES: u32 = 1 << 1;
 /// dimmed by `absorb`, tinted by `albedo` (the colour of light the body
 /// of it scatters back) - under a reflection off its surface.
 pub const MAT_TRANSPARENT: u32 = 1 << 2;
+/// Moves in the wind (grass blades, flower heads): where such voxels stand
+/// on one another, all but the lowest lean with the gusts (see `Wind` in
+/// effects.rs). Only at full detail, and only near the camera.
+pub const MAT_SWAY: u32 = 1 << 3;
 
 /// GPU layout (std430 `MaterialDef`, 48 bytes).
 #[repr(C)]
@@ -47,6 +51,8 @@ pub struct Material {
     pub foliage: bool,
     pub hard_faces: bool,
     pub transparent: bool,
+    /// See [`MAT_SWAY`].
+    pub sways: bool,
     pub absorb: [f32; 3],
     pub f0: f32,
 }
@@ -62,6 +68,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             transparent: false,
+            sways: false,
             absorb: [0.0; 3],
             f0: 0.04,
         }
@@ -77,9 +84,16 @@ impl Material {
             foliage: true,
             hard_faces: false,
             transparent: false,
+            sways: false,
             absorb: [0.0; 3],
             f0: 0.04,
         }
+    }
+
+    /// The same material, moving in the wind (see [`MAT_SWAY`]).
+    pub const fn swaying(mut self) -> Self {
+        self.sways = true;
+        self
     }
 
     /// A clear medium: `scatter` is the colour a deep body of it shows
@@ -95,6 +109,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             transparent: true,
+            sways: false,
             absorb,
             f0,
         }
@@ -111,6 +126,7 @@ impl Material {
             foliage: false,
             hard_faces: true,
             transparent: false,
+            sways: false,
             absorb: [0.0; 3],
             f0: 0.04,
         }
@@ -154,7 +170,8 @@ impl MaterialRegistry {
             emission: m.emission,
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
                 | if m.hard_faces { MAT_HARD_FACES } else { 0 }
-                | if m.transparent { MAT_TRANSPARENT } else { 0 },
+                | if m.transparent { MAT_TRANSPARENT } else { 0 }
+                | if m.sways { MAT_SWAY } else { 0 },
             absorb: m.absorb,
             f0: m.f0,
         };
@@ -204,6 +221,12 @@ impl MaterialRegistry {
         self.mats
             .get(id as usize)
             .is_some_and(|m| m.flags & MAT_TRANSPARENT != 0)
+    }
+
+    pub fn sways(&self, id: u8) -> bool {
+        self.mats
+            .get(id as usize)
+            .is_some_and(|m| m.flags & MAT_SWAY != 0)
     }
 
     /// Table bytes for upload (std430 array of `MaterialDef`).

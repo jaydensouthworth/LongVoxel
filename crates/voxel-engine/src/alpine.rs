@@ -32,6 +32,10 @@ pub mod mat {
     pub const PINE: u8 = 22;
     pub const PINE_TIP: u8 = 23;
     pub const LAKEBED: u8 = 24;
+    /// Grass and straw as blades standing on the ground (which is `GRASS`
+    /// too, but does not move in the wind).
+    pub const GRASS_BLADE: u8 = 25;
+    pub const STRAW_BLADE: u8 = 26;
 }
 
 /// The alpine scene's material table (linear albedo).
@@ -62,10 +66,12 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::LARCH_TIP, "larch-tip", M::foliage([0.170, 0.240, 0.050], 0.30, 0.25));
     r.set(mat::LITTER, "needle-litter", M::solid([0.185, 0.120, 0.062], 0.30, 0.25));
     r.set(mat::MOSS, "moss", M::foliage([0.085, 0.150, 0.036], 0.30, 0.20));
-    r.set(mat::FLOWER_YELLOW, "flower-yellow", M::foliage([0.780, 0.560, 0.050], 0.10, 0.0));
-    r.set(mat::FLOWER_WHITE, "flower-white", M::foliage([0.850, 0.850, 0.800], 0.08, 0.0));
-    r.set(mat::FLOWER_VIOLET, "flower-violet", M::foliage([0.340, 0.150, 0.560], 0.12, 0.0));
+    r.set(mat::FLOWER_YELLOW, "flower-yellow", M::foliage([0.780, 0.560, 0.050], 0.10, 0.0).swaying());
+    r.set(mat::FLOWER_WHITE, "flower-white", M::foliage([0.850, 0.850, 0.800], 0.08, 0.0).swaying());
+    r.set(mat::FLOWER_VIOLET, "flower-violet", M::foliage([0.340, 0.150, 0.560], 0.12, 0.0).swaying());
     r.set(mat::GRASS_DRY, "grass-dry", M::foliage([0.290, 0.260, 0.105], 0.25, 0.20));
+    r.set(mat::GRASS_BLADE, "grass-blade", M::foliage([0.105, 0.175, 0.045], 0.30, 0.35).swaying());
+    r.set(mat::STRAW_BLADE, "straw-blade", M::foliage([0.290, 0.260, 0.105], 0.25, 0.20).swaying());
     r.set(mat::PINE, "arolla", M::foliage([0.028, 0.076, 0.048], 0.40, 0.25));
     r.set(mat::PINE_TIP, "arolla-tip", M::foliage([0.055, 0.125, 0.070], 0.35, 0.25));
     r.set(mat::LAKEBED, "lakebed", M::solid([0.210, 0.200, 0.165], 0.25, 0.25));
@@ -1987,9 +1993,9 @@ impl VoxelSource for AlpineSource {
                                 _ => mat::FLOWER_VIOLET,
                             }
                         } else if r > 0.90 {
-                            mat::GRASS_DRY
+                            mat::STRAW_BLADE
                         } else {
-                            mat::GRASS
+                            mat::GRASS_BLADE
                         };
                     } else {
                         let o = [

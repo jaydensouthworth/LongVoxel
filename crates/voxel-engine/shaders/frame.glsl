@@ -28,6 +28,8 @@ layout(std140, binding = 12) uniform Frame {
     vec4 cloudC[2];   // rgb = colour, w = cell size (m)
     vec4 puffA[16];   // a cloud's heaps, eight to a cloud: xyz = centre from the middle of its base (m), w = radius (m)
     vec4 puffB[16];   // x = height above its centre (m)
+    vec4 wind;        // xy = where the wind blows to (x, z; unit length), z = how far a gust moves what sways (voxels; 0: calm), w = how far the gusts have travelled (radians of their wave)
+    vec4 wind2;       // x = how far from the eye sway is worked out (voxels), y = radians of a gust's wave per voxel along the wind, w = the swell's phase (radians)
 } pc;
 
 const float VOXEL_M = 0.0625;
@@ -166,14 +168,16 @@ bool isTraced(uvec2 pix) {
 }
 
 // G-buffer, fourth word:
-//   [11:0]  the ray's iteration count
+//   [11:0]  how far in front of what the ray met it came through a leaf
+//           whose voxels sway (voxels; 0: it did not): later rays start
+//           no later than there
 //   [21:12] transparent matter in front of the surface: 0 for none, else
 //           1 + 64 * log2(1 + how far the ray went through it, voxels)
 //   [29:22] ... and its material
 //   [30]    ... entered through a face that looks up (it mirrors the sky)
 //   [31]    the third word is the pixel's lighting itself (sun visibility
 //           | sky visibility << 16) rather than its lighting-cache slot
-const uint GBUF_ITERS_MASK = 0xFFFu;
+const uint GBUF_BACK_MASK = 0xFFFu;
 const uint GBUF_LIGHT_INLINE = 1u << 31;
 
 uint packClear(float clearT, float lenVox, uint mat, bool top) {

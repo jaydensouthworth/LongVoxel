@@ -246,9 +246,11 @@ const uint LC_NONE = 0xFFFFFFFFu;
 ivec2 ip;  // the ray's pixel
 ivec2 gAt; // where the trace pass left its G-buffer entry
 
+float back;  // from the G-buffer: see GBUF_BACK_MASK (passed on to the resolve pass)
+
 void emit(vec3 col, float code) {
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, 0.0));
-    else imageStore(rayColor, gAt, vec4(col, 0.0));
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, back));
+    else imageStore(rayColor, gAt, vec4(col, back));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
 }
 
@@ -270,6 +272,7 @@ void main() {
     ip = ivec2(pix);
 
     uvec4 g = imageLoad(gbuf, gAt);
+    back = float(g.a & GBUF_BACK_MASK);
     uint kind = g.r >> 30;
     vec3 dir = pixelRay(pix);
     vec3 a = vec3(float(g.r & 1023u), float((g.r >> 10) & 1023u),

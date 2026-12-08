@@ -3,7 +3,7 @@
 //! changing it does not make a new world.)
 
 use crate::alpine::AlpineSource;
-use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone};
+use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone, Wind};
 
 /// Where the scene's rain falls, from its spawn point: ahead and a little
 /// to the right of where the camera starts out looking.
@@ -67,5 +67,13 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             veil_per_m: 0.004,
             seed: 7,
         }],
+        // a breeze up the valley: the grass leans with its gusts
+        wind: Some(Wind {
+            direction: [0.8, 0.6],
+            strength: 1.25,
+            gust_m: 9.0,
+            speed_m_s: 3.2,
+            reach_m: 24.0,
+        }),
     }
 }
