@@ -40,25 +40,24 @@ void main() {
     e.tStart = 0.0;
     e.tGap0 = 1e30;
     e.tGap1 = 1e30;
-    if (pix.x < res.x && pix.y < res.y) {
-        rayStart(pix, res, e.tStart, e.tGap0, e.tGap1);
-        e.pix = pix.x | (pix.y << 16);
-    }
-
     // tiles per row of the traced grid: the full width, half of it, or
     // (modes 3 and 4) a quarter
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     if (traceMode() >= 3) traceW = (traceW + 1u) / 2u;
     uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
+    // which pass traces this tile: the sway pass's rays go into its
+    // copy of the list, and leave an empty entry in the plain pass's
+    uint pass = tilePass[tile];
+    if (pix.x < res.x && pix.y < res.y) {
+        rayStart(pix, res, (pass & 1u) != 0u, e.tStart, e.tGap0, e.tGap1);
+        e.pix = pix.x | (pix.y << 16);
+    }
     // the place in the tile: the bits of x and y interleaved
     uvec2 l = gl_LocalInvocationID.xy;
     uint slot = 0u;
     for (uint b = 0u; b < 5u; b++) {
         slot |= ((l.x >> b) & 1u) << (2u * b) | ((l.y >> b) & 1u) << (2u * b + 1u);
     }
-    // which pass traces this tile: the sway pass's rays go into its
-    // copy of the list, and leave an empty entry in the plain pass's
-    uint pass = tilePass[tile];
     if ((pass & 1u) != 0u) {
         rays[swayBase() + tile * 1024u + slot] = e;
         if ((pass & 2u) == 0u) return;

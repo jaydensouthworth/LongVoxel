@@ -15,9 +15,9 @@ struct RayEntry {
 };
 layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
 
-// The trace pass is two passes: the walk every ray takes, and the walk
-// that moves the voxels of leaves that sway (svo_walk.glsl), which costs
-// more by the turn and is for the rays that can come to such leaves. Rays
+// The trace pass is two passes: the walk every ray takes, and the two
+// walks of a ray that can come to leaves whose voxels sway - for what
+// stands still, and for the voxels the wind moves (svo.glsl). Rays
 // are divided by the tile - 32x32 traced pixels, as the scheduler lays
 // them out: `tilePass` says for each tile which pass traces it (0: the
 // plain walk; 1: the sway walk), `tileCount` how many each has.
@@ -48,7 +48,10 @@ bool swayNear(vec2 px) {
     return pyr[pyrOffset(5, true) + b.y * s.x + b.x] < pc.wind2.x * 1.15 + 32.0;
 }
 
-void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float tGap1) {
+// `wide`: the ray is one that can come to voxels the wind moves. They
+// slide a fraction of a pixel a frame, camera at rest or not: such a
+// ray's start is worked out from what the pixels around it saw, always.
+void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0, out float tGap1) {
     tStart = 0.0;
     tGap0 = 1e30;
     tGap1 = 1e30;
@@ -124,7 +127,7 @@ void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float
             float cand;
             float gapFrom = 0.0; // > 0: the ray's first stretch is not vouched for
             bool have = true;
-            if (pc.light2.y > 0.5) {
+            if (pc.light2.y > 0.5 && !wide) {
                 // The camera is exactly at rest: this pixel's own
                 // history is the nearest depth any of its rays can
                 // return (see resolve.comp).

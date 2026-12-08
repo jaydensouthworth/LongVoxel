@@ -41,10 +41,8 @@ const uint META_HOMOG = 1u << 30;
 // eight bytes after its materials say)
 const uint META_SWAY = 1u << 26;
 // (never stored: the sway walk's mark, on its own copy of a leaf, that
-// the mask it holds has had its swaying voxels moved)
+// the mask it holds is without the voxels the wind moves)
 const uint META_SWAYED = 1u << 27;
-// (nor this: its mark that the leaf is one whose voxels sway, near the eye)
-const uint META_SWAY_NEAR = 1u << 28;
 const int MAX_LEVELS = 12;
 
 // Octahedral 8+8 decode (y-up).
@@ -108,13 +106,17 @@ struct Hit {
 #ifdef SVO_SWAY
 // Sway. Voxels of materials that sway (grass blades, flower heads) lean
 // with the wind where they stand on one another: all but the lowest of a
-// stack move a cell downwind while a gust passes - the third up and those
-// above it two cells - and back. Blades one voxel high stand still until
-// it blows hard. Nothing in the tree changes. A leaf that has such voxels
-// says so, and which they are; a ray that enters it (near the eye, at
-// full detail) walks a mask in which they have been moved, worked out
-// there and then from the leaf's place and the time. What is not looked
-// at is not swayed.
+// stack slide downwind as a gust passes, and back - by as much as the
+// gust has them lean just there, just then, which is any fraction of a
+// voxel. Nothing in the tree changes. A leaf that has such voxels says
+// so, and which they are. Near the eye, the walk that finds what stands
+// still (traceSway) leaves the ones that move out of such a leaf; they
+// are found by a walk of their own (traceLean) along the ray moved back
+// by the lean - a voxel that has slid a third of a cell downwind is met
+// by the ray a third of a cell upwind of it, standing where it is
+// stored. So a voxel slides as one block, smoothly, and across the edge
+// of its leaf as freely as within it. What is not looked at is not
+// swayed.
 
 // The eight bytes at `at` in the material bytes: a leaf's sway mask.
 uvec2 swayMask(uint at) {
@@ -125,102 +127,40 @@ uvec2 swayMask(uint at) {
     return uvec2((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
 }
 
-// How the wind has the leaf at `corner` (voxels of the tree) just now:
-// how far its voxels lean, cells along x and z (each -1, 0 or 1), for
-// each of the two halves its columns are divided into (a leaf's blades
-// do not all give at the same moment), and whether it blows hard enough
-// to move a blade that stands alone.
-void swayOf(ivec3 corner, out ivec2 byA, out ivec2 byB, out bool hard) {
-    vec2 p = (vec2(corner.xz) + 2.0) * VOXEL_M;
-    uint h = pcgHash(uint(corner.x >> 2) * 73856093u ^ uint(corner.y >> 2) * 19349663u
-                     ^ uint(corner.z >> 2) * 83492791u);
-    // (the gust as wind.glsl has it - the shade pass shows the same one -
-    // with the wind's strength as it is at the eye: sway is worked out
-    // only near it)
-    float k = pc.wind2.y / VOXEL_M;
-    float along = dot(pc.wind.xy, p);
-    float across = dot(vec2(-pc.wind.y, pc.wind.x), p);
-    float swell = 0.55 + 0.45 * sin(across * k * 0.37 + along * k * 0.21 - pc.wind2.w);
-    float ph = along * k - pc.wind.w + float(h & 255u) * (1.2 / 255.0);
-    float sn = sin(ph), cs = cos(ph);
-    float a = pc.cloudN.y * swell * max(sn, 0.0);
-    // (the other half of its columns answers 0.9 of a radian later)
-    float b = pc.cloudN.y * swell * max(sn * 0.6216 - cs * 0.7833, 0.0);
-    byA = ivec2(round(pc.wind.xy * min(a, 1.45)));
-    byB = ivec2(round(pc.wind.xy * min(b, 1.45)));
-    hard = max(a, b) > 1.9;
+// Of a leaf's swaying voxels `sw`, those that move: the ones that stand
+// on another. (bit = x + 4y + 16z)
+uvec2 swayGo(uvec2 sw) {
+    return sw & (sw << 4) & uvec2(0xFFF0FFF0u);
 }
 
-// The voxels of `g` moved one cell `by`; `stays`: those that would leave
-// the leaf by it, and so do not go (the next leaf's rays would not find
-// them).
-uvec2 swayStep(uvec2 g, ivec2 by, out uvec2 stays) {
-    // (bit = x + 4y + 16z)
-    uvec2 edge = uvec2(0u);
-    if (by.x > 0) edge |= uvec2(0x88888888u);
-    else if (by.x < 0) edge |= uvec2(0x11111111u);
-    if (by.y > 0) edge.y |= 0xFFFF0000u;
-    else if (by.y < 0) edge.x |= 0x0000FFFFu;
-    stays = g & edge;
-    uvec2 m = g & ~edge;
-    if (by.x > 0) m <<= 1;
-    else if (by.x < 0) m >>= 1;
-    if (by.y > 0) m = uvec2(m.x << 16, (m.y << 16) | (m.x >> 16));
-    else if (by.y < 0) m = uvec2((m.x >> 16) | (m.y << 16), m.y >> 16);
-    return m;
+// The most a voxel leans (voxels): it keeps a foot on the one under it.
+const float LEAN_MAX = 0.9;
+
+// A sine, near enough, of `x` in turns: two parabolas.
+float wave(float x) {
+    x = fract(x) * 2.0 - 1.0;
+    return 4.0 * x * (abs(x) - 1.0);
 }
 
-// The columns of a leaf, every other one: (x + z) even.
-const uvec2 SWAY_HALF = uvec2(0xAAAA5555u, 0xAAAA5555u);
-
-// A leaf's mask `m` with its swaying voxels (`sw`) moved as swayOf says.
-// `kept`: the voxels that stand where they stood.
-uvec2 swayed(uvec2 m, uvec2 sw, ivec2 byA, ivec2 byB, bool hard, out uvec2 kept) {
-    uvec2 on = (sw << 4) & uvec2(0xFFF0FFF0u);           // ... have a swaying voxel under them
-    uvec2 under = (sw >> 4) & uvec2(0x0FFF0FFFu);        // ... over them
-    uvec2 high = ((sw & on) << 4) & uvec2(0xFFF0FFF0u);  // ... two under them
-    uvec2 go = sw & (hard ? (on | ~under) : on);
-    kept = m & ~go;
-    uvec2 gone = uvec2(0u);
-    for (int side = 0; side < 2; side++) {
-        ivec2 by = side == 0 ? byA : byB;
-        uvec2 g = go & (side == 0 ? SWAY_HALF : ~SWAY_HALF);
-        if (by == ivec2(0)) {
-            kept |= g;
-            continue;
-        }
-        uvec2 st, st2;
-        gone |= swayStep(g & ~high, by, st);
-        kept |= st;
-        // the high ones: a step, and another
-        uvec2 once = swayStep(g & high, by, st);
-        kept |= st;
-        gone |= swayStep(once, by, st2) | st2;
-    }
-    return kept | gone;
-}
-
-// Which voxel stands in cell `bit` of a swayed leaf, and is not one of
-// those that kept its place: its bit in the leaf as stored, and how far
-// it was moved (cells along x and z). (The nearest swaying voxel upwind
-// in its half of the columns: a blade's voxels are much alike.)
-uint swaySource(uvec2 sw, ivec2 byA, ivec2 byB, uint bit, out ivec2 moved) {
-    ivec3 c = ivec3(int(bit & 3u), int((bit >> 2) & 3u), int(bit >> 4));
-    for (int k = 1; k <= 2; k++) {
-        for (int side = 0; side < 2; side++) {
-            ivec2 by = (side == 0 ? byA : byB) * k;
-            ivec2 s = c.xz - by;
-            if (by == ivec2(0) || any(lessThan(s, ivec2(0))) || any(greaterThan(s, ivec2(3)))) continue;
-            if (((s.x + s.y) & 1) != side) continue;
-            uint from = uint(s.x | (c.y << 2) | (s.y << 4));
-            if (maskHas(sw, from)) {
-                moved = by;
-                return from;
-            }
-        }
-    }
-    moved = ivec2(0);
-    return bit;
+// How far the wind has what stands at `pv` (voxels of the tree, x and z)
+// leaning just now, in voxels along the wind. The gust is wind.glsl's -
+// the shade pass shows the same one - with the wind's strength as it is
+// at the eye (sway is worked out only near it): a blade gives as the
+// gust comes on, stays over while it blows - further the harder it
+// blows, and never quite still - and comes back up behind it.
+float leanAt(vec2 pv) {
+    float k = pc.wind2.y * 0.15915494; // turns a voxel
+    float along = dot(pc.wind.xy, pv) * k;
+    float across = dot(vec2(-pc.wind.y, pc.wind.x), pv) * k;
+    float swell = 0.55 + 0.45 * wave(across * 0.37 + along * 0.21 - pc.wind2.w * 0.15915494);
+    float ph = along - pc.wind.w * 0.15915494;
+    float g = max(wave(ph), 0.0);
+    float a = pc.cloudN.y * swell * g * g * (3.0 - 2.0 * g);
+    // (the tremble of a blade held over: five to a gust in time, and as
+    // long a wave as the gust across the ground - what leans is taken as
+    // changing evenly over a couple of metres of a ray)
+    float tremble = 0.5 + 0.5 * wave(along + across * 0.7 - 5.0 * pc.wind.w * 0.15915494);
+    return LEAN_MAX * (1.0 - 1.0 / (1.0 + a + 0.5 * a * a)) * (1.0 - 0.22 * tremble * min(a, 1.0));
 }
 #endif
 
@@ -262,6 +202,191 @@ uint swaySource(uvec2 sw, ivec2 byA, ivec2 byB, uint bit, out ivec2 moved) {
 #include "svo_walk.glsl"
 #undef SVO_WALK
 #undef SVO_WALK_SWAY
+
+// The voxels the wind moves, where it has moved them: the first of them
+// this ray meets between tStart and tLimit (h.valid), and whether the
+// ray came into a leaf in which one could stand in its way (h.tSway:
+// where; 1e30: nowhere).
+//
+// The walk is traceSVO's, on cell addresses in the mirrored tree, with
+// two differences. It looks only into leaves that have such voxels -
+// everything else is empty to it; what stands still is traceSway's to
+// find. And it is not the ray that is walked but the ray moved back by
+// the lean, in the space in which the voxels stand as stored. The lean
+// is not the same everywhere (a gust is a wave nine metres long): along
+// the ray it is taken as a straight line through what it is at tK0 and
+// at tK1 - and a ray moved by an amount that grows evenly along it is
+// a straight ray still, from another place in a slightly other
+// direction. So the walk is a plain one, of that ray: nothing of the
+// lean is worked out in its loop. Between tK0 and tK1 two metres apart
+// the line is within a twentieth of a voxel of the gust; the caller
+// walks a long stretch in pieces.
+//
+// (Tried first: the ray itself walked, and moved to the lean where it
+// had got to at every voxel of its way - as a move of its own each turn,
+// or as part of its step. 0.3 ms of a 1.8 ms pass at ground level,
+// however it was put; and so was the gust worked out afresh every turn
+// with nothing kept of it. Also slower: a mask kept of the cells a
+// leaf's moving voxels can be met in, 0.2 ms; and beginning at the node
+// traceSway ended in, not the root, with the gust worked out every
+// fourth voxel, 0.35 ms.)
+Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart, float tLimit,
+              float tK0, float tK1) {
+    Hit h;
+    h.valid = false;
+    h.iters = 0u;
+    h.t = 0.0;
+    h.color = vec3(0.0);
+    h.normal = vec3(0.0, 1.0, 0.0);
+    h.normalIdx = 0u;
+    h.cellSize = 1.0;
+    h.matId = 0u;
+    h.foliage = false;
+    h.cellPos = vec3(0.0);
+    h.clear = false;
+    h.tSway = 1e30;
+#ifdef TRACE_STATS
+    h.descents = 0u;
+    h.lead = 0u;
+    h.pops = 0u;
+#endif
+
+    // (the lean dies away towards the end of the sway's reach: beyond it
+    // the same voxels stand as stored)
+    float reach = pc.wind2.x;
+#define LEAN_AT(tt) (leanAt(ro.xz + rd.xz * (tt)) * smoothstep(0.0, 1.0, (reach - (tt)) / (0.25 * reach)))
+    float l0 = LEAN_AT(tK0);
+    float ls = (LEAN_AT(tK1) - l0) / max(tK1 - tK0, 1e-3);
+#undef LEAN_AT
+    // the ray in the space of the voxels as stored: its points are the
+    // ray's at the same t
+    vec3 w3 = vec3(pc.wind.x, 0.0, pc.wind.y);
+    ro -= w3 * (l0 - ls * tK0);
+    rd -= w3 * ls;
+
+    vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
+    vec3 invT = 1.0 / rdz;
+    vec3 tA = (vec3(0.0) - ro) * invT;
+    vec3 tB = (vec3(S) - ro) * invT;
+    vec3 tMin3 = min(tA, tB);
+    vec3 tMax3 = max(tA, tB);
+    float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
+    float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
+    float t = max(max(t0, 0.0), tStart);
+    if (t1 <= t) return h;
+
+    bvec3 flip = greaterThan(rdz, vec3(0.0));
+    vec3 roFloor = floor(ro);
+    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
+    vec3 dm = -abs(rdz);
+    vec3 inv = 1.0 / dm;
+    uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
+    ivec3 top = ivec3(S) - 1;
+    int rootExp = findMSB(uint(S)) - 2;
+
+    ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
+    int e = rootExp;
+    uint nodeIdx = rootIdx;
+    Node node = nodes[nodeIdx];
+    uint stk[MAX_LEVELS];
+
+    for (uint iter = 0u; iter < 1024u; iter++) {
+        h.iters = iter + 1u;
+        if (t > tLimit) return h;
+        ivec3 c3 = (ip >> e) & 3;
+        uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+        bool occupied = maskHas(node.mask, bit);
+        int ae = e;
+        if (!occupied) {
+            // an empty 2x2x2 group of cells is left in one step
+            uint g = bit & 42u;
+            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
+            if ((w & 0x00330033u) == 0u) ae = e + 1;
+        }
+        ivec3 cminI = (ip >> ae) << ae;
+        float cV = float(1 << ae);
+        vec3 rel = vec3(omI - cminI) + omF;
+        // out through the low sides of this cell
+        vec3 sd = -rel * inv;
+        float tOut = min(min(sd.x, sd.y), sd.z);
+        if (occupied) {
+            vec3 te = (cV - rel) * inv;
+            float tc = max(max(te.x, te.y), max(te.z, 0.0));
+            if ((node.meta & META_LEAF) != 0u) {
+                // one of them (the leaf's mask, here, is of them alone)
+                int axis = 1;
+                if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
+                h.valid = true;
+                h.t = tc;
+                h.normal = vec3(0.0);
+                h.normal[axis] = flip[axis] ? -1.0 : 1.0;
+                h.cellSize = 1.0;
+                // (where it is stored: it is that voxel still - its
+                // material, and its light)
+                h.cellPos = mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
+                h.normalIdx = nodeIdx;
+                uint mi = node.base + popBelow(nodes[nodeIdx].mask, bit);
+                h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                uint fl = materials[h.matId].flags;
+                h.color = materials[h.matId].albedo;
+                h.foliage = (fl & MAT_FOLIAGE) != 0u;
+                return h;
+            }
+            uint ci = node.base + popBelow(node.mask, bit);
+            Node ch = nodes[ci];
+            bool down = false;
+            if ((ch.meta & META_HOMOG) == 0u) {
+                if ((ch.meta & META_LEAF) == 0u) {
+                    down = cV > tc * lodK;
+                } else if ((ch.meta & META_SWAY) != 0u && tc < reach + 2.0) {
+                    uint cells = uint(bitCount(ch.mask.x) + bitCount(ch.mask.y));
+                    uvec2 go = swayGo(swayMask(ch.base + cells));
+                    // The layers of the leaf the ray passes through (it
+                    // goes down the mirrored tree): has one of them such
+                    // a voxel? Over the blades' heads - most of a
+                    // meadow's leaves, at a flat look - the leaf is not
+                    // entered.
+                    int hi = clamp(int(floor(rel.y + dm.y * tc)), 0, 3);
+                    int lo = clamp(int(floor(rel.y + dm.y * tOut)), 0, 3);
+                    if (flip.y) {
+                        int was = lo;
+                        lo = 3 - hi;
+                        hi = 3 - was;
+                    }
+                    uint lay = (0xFFFFu >> (12 - 4 * hi)) & (0xFFFFu << (4 * lo));
+                    lay |= lay << 16;
+                    if (((go.x | go.y) & lay) != 0u) {
+                        ch.mask = go;
+                        down = true;
+                        h.tSway = min(h.tSway, tc);
+                    }
+                }
+            }
+            if (down) {
+                stk[e >> 1] = nodeIdx;
+                nodeIdx = ci;
+                node = ch;
+                e -= 2;
+                continue;
+            }
+        }
+        t = tOut;
+        bvec3 crossed = equal(sd, vec3(t));
+        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
+        if (any(lessThan(ip, ivec3(0)))) return h;
+        ivec3 df = ip ^ cminI;
+        int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
+        if (de > e) {
+            e = de;
+            nodeIdx = stk[e >> 1];
+            node = nodes[nodeIdx];
+        }
+    }
+    h.iters = 0xFFFFFFFFu;
+    return h;
+}
 #endif
 
 // The same walk for a ray that has met something transparent: it goes on

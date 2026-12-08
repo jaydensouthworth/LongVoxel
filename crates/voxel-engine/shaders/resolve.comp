@@ -283,14 +283,10 @@ void main() {
     float count;
     float tEst;
     float motion = 0.0;
-    // how far in front of what it met the ray came through voxels that
-    // sway (see GBUF_BACK_MASK)
-    float swayBack = 0.0;
 
     if (traced) {
         vec4 ray = pattern ? imageLoad(rayColor, gbufCell(pix)) : imageLoad(shaded, ip);
         vec3 cur = ray.rgb;
-        swayBack = ray.a;
         tEst = pattern ? imageLoad(tRay, gbufCell(pix)).r : imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
@@ -450,8 +446,7 @@ void main() {
     // behind every silhouette, and dropped it would let a thin thing that
     // went unsampled for a frame or two be forgotten - and skipped from
     // then on.
-    // (... which is where the next ray through here must be in front of)
-    float seen = traced ? max(tEst - swayBack, 0.0) : 1e30;
+    float seen = traced ? tEst : 1e30;
     // What was held for this pixel, and how many rays have missed it so
     // far. With the camera exactly at rest that is
     // the pixel's own entry; otherwise the entries were carried to where

@@ -55,15 +55,16 @@ void main() {
     uint packed = holesIn[i];
     uvec2 pix = uvec2(packed & 0xFFFu, packed >> 16);
     uvec2 res = uvec2(pc.params.zw);
+    bool sway = false;
     if (pix.x < res.x && pix.y < res.y && !isTraced(pix)) {
-        rayStart(pix, res, e.tStart, e.tGap0, e.tGap1);
+        sway = swayNear(vec2(pix));
+        rayStart(pix, res, sway, e.tStart, e.tGap0, e.tGap1);
         e.pix = packed;
     }
     // (in the list of the pass that is to trace it, and an empty entry
     // in the other's)
     RayEntry none = e;
     none.pix = 0xFFFFFFFFu;
-    bool sway = e.pix != 0xFFFFFFFFu && swayNear(vec2(pix));
     rays[holeBase() + i] = sway ? none : e;
     rays[swayBase() + holeBase() + i] = sway ? e : none;
 }

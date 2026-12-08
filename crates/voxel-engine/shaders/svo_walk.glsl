@@ -1,6 +1,7 @@
 // The walk through a 64-tree (see svo.glsl, which includes this once for
 // each walk it needs: the function is named by SVO_WALK).
-//   SVO_WALK_SWAY: the walk that moves the voxels of leaves that sway.
+//   SVO_WALK_SWAY: the walk that leaves the voxels the wind moves out of
+//   the leaves that have them (they are traceLean's to find).
 //
 // (A walk of its own, for the rays that can come to such leaves, and not
 // part of the one every ray takes. This loop is all the trace pass does,
@@ -31,12 +32,6 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     h.lead = 0u;
     h.pops = 0u;
     bool stepped = false;
-#endif
-#ifdef SVO_WALK_SWAY
-    // of the leaf being walked, if its voxels sway: the cells they can
-    // come to, and where the ray entered it
-    uvec2 swayCan = uvec2(0u);
-    float swayFrom = 0.0;
 #endif
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
@@ -102,20 +97,6 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             uint g = bit & 42u;
             uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
             if ((w & 0x00330033u) == 0u) ae = e + 1;
-#ifdef SVO_WALK_SWAY
-            // In a leaf whose voxels sway: is the ray where one of them
-            // can come? Then whatever the wind has done to them now, it
-            // may have done otherwise by the next frame, and the ray is
-            // to be sent through here again, not started beyond. (A ray
-            // that crosses the leaf over its blades' heads is not held
-            // back by it: most of a meadow's leaves, at a flat look.)
-            if ((node.meta & META_SWAY_NEAR) != 0u) {
-                uint r = g >= 32u ? swayCan.y >> (g - 32u) : swayCan.x >> g;
-                if (ae > e ? (r & 0x00330033u) != 0u : maskHas(swayCan, bit)) {
-                    h.tSway = min(h.tSway, swayFrom);
-                }
-            }
-#endif
         }
         ivec3 cminI = (ip >> ae) << ae;
         float cV = float(1 << ae);
@@ -147,32 +128,14 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #ifdef SVO_WALK_SWAY
                 if ((node.meta & (META_LEAF | META_SWAY)) == (META_LEAF | META_SWAY)
                     && !oct && tc < pc.wind2.x) {
-                    // a leaf whose voxels the wind moves
+                    // A leaf with voxels the wind moves, near the eye:
+                    // those are not looked for here (traceLean finds
+                    // them, where the wind has them). Only the mask is
+                    // changed, in the walk's own copy of the node, and
+                    // marked as not the leaf's as stored.
                     uint cells = uint(bitCount(node.mask.x) + bitCount(node.mask.y));
-                    uvec2 are = swayMask(node.base + cells);
-                    // where they can come: a cell or two downwind
-                    ivec2 down = ivec2(sign(pc.wind.xy));
-                    uvec2 unused;
-                    uvec2 one = swayStep(are, down, unused) | swayStep(are, ivec2(down.x, 0), unused)
-                        | swayStep(are, ivec2(0, down.y), unused);
-                    swayCan = are | one | swayStep(one, down, unused)
-                        | swayStep(one, ivec2(down.x, 0), unused) | swayStep(one, ivec2(0, down.y), unused);
-                    swayFrom = tc;
-                    node.meta |= META_SWAY_NEAR;
-                    ivec3 corner = mix(cminI, ivec3(S) - cminI - 4, flip);
-                    ivec2 byA, byB;
-                    bool hard;
-                    swayOf(corner, byA, byB, hard);
-                    if (byA != ivec2(0) || byB != ivec2(0)) {
-                        // (Only the mask is kept, in the walk's own copy
-                        // of the node, and a mark that it is not the
-                        // leaf's as stored. What a hit needs besides is
-                        // worked out again when there is one: carried
-                        // along from turn to turn it slowed every turn.)
-                        uvec2 kept;
-                        node.mask = swayed(node.mask, are, byA, byB, hard, kept);
-                        node.meta |= META_SWAYED;
-                    }
+                    node.mask &= ~swayGo(swayMask(node.base + cells));
+                    node.meta |= META_SWAYED;
                 }
 #endif
                 continue;
@@ -201,28 +164,8 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
 #ifdef SVO_WALK_SWAY
-                if ((node.meta & META_SWAY_NEAR) != 0u) h.tSway = min(h.tSway, swayFrom);
-                if ((node.meta & META_SWAYED) != 0u) {
-                    // What stands here now may have stood a cell away:
-                    // it is that voxel still - its material, and its
-                    // light. The leaf as it is stored, and how the wind
-                    // has it, once more.
-                    uvec2 stored = nodes[nodeIdx].mask;
-                    uvec2 are = swayMask(node.base + uint(bitCount(stored.x) + bitCount(stored.y)));
-                    ivec3 leaf = (cminI >> 2) << 2;
-                    ivec2 byA, byB;
-                    bool hard;
-                    swayOf(mix(leaf, ivec3(S) - leaf - 4, flip), byA, byB, hard);
-                    uvec2 kept;
-                    swayed(stored, are, byA, byB, hard, kept);
-                    uint from = bit;
-                    if (!maskHas(kept, bit)) {
-                        ivec2 moved;
-                        from = swaySource(are, byA, byB, bit, moved);
-                        h.cellPos -= vec3(float(moved.x), 0.0, float(moved.y));
-                    }
-                    mi = node.base + popBelow(stored, from);
-                }
+                // (its materials are in the order of the leaf as stored)
+                if ((node.meta & META_SWAYED) != 0u) mi = node.base + popBelow(nodes[nodeIdx].mask, bit);
 #endif
                 h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                 uint fl = materials[h.matId].flags;

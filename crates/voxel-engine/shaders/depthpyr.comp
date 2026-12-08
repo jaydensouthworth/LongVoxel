@@ -83,13 +83,18 @@ void main() {
             // how the pass comes to hear of grass that has just come
             // within reach)
             if (((uint(pc.misc.x) + tile * 7u) & 15u) == 0u) pass = 1u;
-            // ... or in a tile beside it: a ray of either pass that
-            // meets a swaying voxel near the eye marks its tile with the
-            // frame's number (trace.comp)
-            uint last = uint(pc.misc.x) - 1u;
+            // ... or in a tile beside it: a ray of the sway pass that
+            // comes among voxels the wind moves marks its tile with the
+            // frame's number (trace.comp). And for a while after: a
+            // tile with one flower in it has frames in which none of
+            // the rays traced comes near it, and handed back to the
+            // plain walk for those the flower stood up straight - and
+            // leaned again a moment later.
+            uint now = uint(pc.misc.x);
             for (int y = max(gid.y - 1, 0); y <= min(gid.y + 1, int(tilesAcross.y) - 1); y++) {
                 for (int x = max(gid.x - 1, 0); x <= min(gid.x + 1, int(tilesAcross.x) - 1); x++) {
-                    if (tilePass[TILE_MET + uint(y) * tilesAcross.x + uint(x)] == last) pass = 1u;
+                    uint met = tilePass[TILE_MET + uint(y) * tilesAcross.x + uint(x)];
+                    if (met != 0u && now - met <= 16u) pass = 1u;
                 }
             }
         }

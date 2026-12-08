@@ -106,18 +106,20 @@ pub const MAX_CLOUDS: usize = 2;
 pub struct Wind {
     /// Where it blows to (x, z); any length.
     pub direction: [f32; 2],
-    /// How far the height of a gust moves a swaying voxel, in voxels
-    /// (they move by whole ones: at 1 a cell downwind, from 1.5 or so
-    /// diagonally too).
+    /// How hard it blows. What sways slides downwind as a gust passes,
+    /// by any fraction of a voxel: about half a voxel at the height of a
+    /// gust of strength 1, three quarters at 2, and never more than
+    /// nine tenths - a voxel keeps a foot on the one under it.
     pub strength: f32,
     /// A gust's length along the wind (metres), and how fast it travels
     /// (metres a second).
     pub gust_m: f32,
     pub speed_m_s: f32,
     /// Sway is worked out for what is within this distance of the camera
-    /// (metres). Beyond it a voxel is a few pixels and its moving one
-    /// cell is not missed; within it, rays through swaying leaves start
-    /// further back every frame, which is what sway costs.
+    /// (metres), dying away over the last quarter of it. Beyond it a
+    /// voxel is a few pixels and its sliding part of one is not missed;
+    /// within it, the rays of the tiles that show such voxels are walked
+    /// a second time, for the ones that move: what sway costs.
     pub reach_m: f32,
 }
 
