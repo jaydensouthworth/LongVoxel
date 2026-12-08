@@ -10,6 +10,8 @@ use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 
 pub struct Gpu {
+    /// The device says how much memory it has left (VK_EXT_memory_budget).
+    has_budget: bool,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
@@ -114,6 +116,18 @@ impl Gpu {
             if need_surface_ext {
                 dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
             }
+            // (how much memory there is to be had: see `memory_available`)
+            let has_budget = instance
+                .enumerate_device_extension_properties(pdev)
+                .map(|exts| {
+                    exts.iter().any(|e| {
+                        CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME
+                    })
+                })
+                .unwrap_or(false);
+            if has_budget {
+                dev_exts.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
 
             let mut feats12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
@@ -169,6 +183,7 @@ impl Gpu {
             })?;
 
             Ok(Self {
+                has_budget,
                 entry,
                 instance,
                 pdev,
@@ -184,6 +199,24 @@ impl Gpu {
 
     pub fn timestamp_period_ns(&self) -> f64 {
         self.props.limits.timestamp_period as f64
+    }
+
+    /// How many bytes of the graphics card's own memory this program can
+    /// still have, as the driver reckons it now: what other programs hold
+    /// is not ours to take. None if the driver does not say.
+    pub fn memory_available(&self) -> Option<u64> {
+        if !self.has_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
+        let mp = props.memory_properties;
+        // the largest heap that is the card's own
+        (0..mp.memory_heap_count as usize)
+            .filter(|&i| mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| mp.memory_heaps[i].size)
+            .map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
     }
 
     pub fn create_buffer(

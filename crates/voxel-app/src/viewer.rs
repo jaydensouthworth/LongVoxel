@@ -19,6 +19,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+/// Something to be done once the streamer has first caught up with the
+/// camera (after a quick start: building the world at full detail in the
+/// background, for the cache). What it starts, if anything, is its own
+/// affair from then on.
+pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
+
 pub struct ViewerConfig {
     pub width: u32,
     pub height: u32,
@@ -36,6 +42,10 @@ pub struct ViewerConfig {
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
+    /// See [`AfterSettle`].
+    pub after_settle: Option<AfterSettle>,
+    /// > 0: the viewer closes after this many seconds.
+    pub exit_after_s: f32,
     /// The scene's guided tour (`--tour`): the camera goes from stop to
     /// stop and the window's title says what each shows. Empty: none.
     pub tour: Vec<voxel_engine::alpine_effects::TourStop>,
@@ -565,6 +575,11 @@ impl App {
             }
         } else {
             self.integrate_input(dt.min(0.1));
+            // (--exit-after: a window that closes itself, for checks run
+            // from a script)
+            if self.cfg.exit_after_s > 0.0 && self.time0.elapsed().as_secs_f32() > self.cfg.exit_after_s {
+                self.exit_requested = true;
+            }
         }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             if let Some(g) = self.governor.as_mut() {
@@ -938,6 +953,20 @@ impl App {
         }
         self.frame_idx += 1;
 
+        if self.cfg.after_settle.is_some()
+            && self.frame_idx % 64 == 0
+            && (self.streamer.as_ref().is_some_and(|s| s.settled())
+                // (a camera that never rests leaves the streamer never
+                // quite done: two minutes is long enough to have waited)
+                || self.time0.elapsed().as_secs_f32() > 120.0)
+        {
+            if let Some(job) = self.cfg.after_settle.take() {
+                log::info!("the world has caught up with the camera: building it at full detail in the background");
+                // (it is not waited for: leaving before it is done leaves
+                // the cache as it was)
+                let _ = job();
+            }
+        }
         if self.last_report.elapsed().as_secs_f32() > 2.0 && self.dts.len() > 100 {
             let mut sorted = self.dts.clone();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());

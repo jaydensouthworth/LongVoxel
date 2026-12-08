@@ -1519,6 +1519,12 @@ const PLAN_CHECK_REST: std::time::Duration = std::time::Duration::from_millis(25
 /// Called on each of the streamer's worker threads as it starts: they
 /// take what the machine has left, never a core the thread drawing frames
 /// is waiting for.
+/// For a thread of work that can wait: it runs only when nothing else
+/// wants the processor (as the streamer's own workers do).
+pub fn background_priority() {
+    yield_to_rendering()
+}
+
 fn yield_to_rendering() {
     #[cfg(target_os = "linux")]
     {

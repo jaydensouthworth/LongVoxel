@@ -47,6 +47,16 @@ struct Args {
     debug: f32,
     beam: bool,
     gen_bias: f32,
+    /// With no world at full detail in the cache: begin from one built
+    /// this many times coarser - a tenth of the work at 4 - and let the
+    /// streamer refine it while it is shown (`quick_start`).
+    quick_bias: f32,
+    /// Some(true): begin so whenever the cache has no full world;
+    /// Some(false): never. None: when a person is looking and nothing is
+    /// being measured (the viewer, without --bench).
+    quick_start: Option<bool>,
+    /// The viewer closes itself after this many seconds (0: it does not).
+    exit_after_s: f32,
     view: bool,
     no_cb: bool,
     /// Trace a checkerboard (every pixel every 2nd frame) instead of one
@@ -107,6 +117,9 @@ fn parse_args() -> Args {
         debug: 0.0,
         beam: false,
         gen_bias: 1.0,
+        quick_bias: 4.0,
+        quick_start: None,
+        exit_after_s: 0.0,
         view: false,
         no_cb: false,
         half: false,
@@ -183,6 +196,10 @@ fn parse_args() -> Args {
             "--yaw-sweep" => a.yaw_sweep = true,
             "--probe" => a.probe = true,
             "--gen-bias" => a.gen_bias = val().parse().unwrap(),
+            "--quick-bias" => a.quick_bias = val().parse().unwrap(),
+            "--quick-start" => a.quick_start = Some(true),
+            "--full-start" => a.quick_start = Some(false),
+            "--exit-after" => a.exit_after_s = val().parse().unwrap(),
             "--sun-az" => a.sun_az = val().parse().unwrap(),
             "--sun-el" => a.sun_el = val().parse().unwrap(),
             "--haze" => a.haze = Some(val().parse().unwrap()),
@@ -213,9 +230,23 @@ fn parse_args() -> Args {
     a
 }
 
-/// Load a world from the disk cache, or build and cache it. `asked`:
-/// everything the build is asked for, as text (what tells this world from
-/// another of its kind).
+/// A world from the disk cache, if it is there. `asked`: everything the
+/// build is asked for, as text (what tells this world from another of its
+/// kind).
+fn load_cached(asked: &str, what: &str) -> Option<World> {
+    let file = voxel_engine::cache::slot_path(what, asked);
+    let key = voxel_engine::cache::content_key(asked);
+    let t = std::time::Instant::now();
+    let w = voxel_engine::cache::load(&file, key).ok()?;
+    log::info!(
+        "loaded cached {what} world ({} nodes) in {:.1} s",
+        w.nodes.len(),
+        t.elapsed().as_secs_f32()
+    );
+    Some(w)
+}
+
+/// Load a world from the disk cache, or build and cache it.
 fn cached_world(
     asked: &str,
     what: &str,
@@ -226,16 +257,9 @@ fn cached_world(
     let file = voxel_engine::cache::slot_path(what, asked);
     let key = voxel_engine::cache::content_key(asked);
     let t = std::time::Instant::now();
-    match voxel_engine::cache::load(&file, key) {
-        Ok(w) => {
-            log::info!(
-                "loaded cached {what} world ({} nodes) in {:.1} s",
-                w.nodes.len(),
-                t.elapsed().as_secs_f32()
-            );
-            w
-        }
-        Err(_) => {
+    match load_cached(asked, what) {
+        Some(w) => w,
+        None => {
             log::info!("generating {what} world...");
             let w = build_world(source, params, registry);
             let built = t.elapsed().as_secs_f32();
@@ -582,25 +606,77 @@ fn main() -> Result<()> {
         p
     };
 
-    let mut world = cached_world(
-        &format!(
+    // The world at full detail, if the cache has it. If it has not, and a
+    // person is waiting rather than a measurement: one built `quick_bias`
+    // times coarser - at 4, three seconds' work where the full world is
+    // forty - which the streamer refines while it is shown, what is on
+    // screen first (near the camera it is at full detail as it is: every
+    // ring of detail is simply that many times nearer). The full world
+    // is built in the background once that has settled, for the next
+    // start. Why not always so: a benchmark flown while the streamer is
+    // still making up the difference measures that.
+    let may_quick = args.quick_bias > 1.0
+        && !args.no_stream
+        && args.stream_test.is_none()
+        && args.quick_start.unwrap_or(args.view && args.bench_secs <= 0.0);
+    let quick_angle = gen_angle * args.quick_bias as f64;
+    // (what a quick start has yet to build, and how much room each tree
+    // will want once it is all there)
+    let mut deferred: Vec<voxel_engine::cache::Deferred> = Vec::new();
+    // The same scene four times coarser has 1/12.5 of the nodes and
+    // materials, twice coarser 1/3.5 (2026-12-08): about the square of
+    // it, as for anything that is mostly a surface. A little over, here:
+    // too little room and the streamer goes without detail (it says so).
+    let quick_growth = (args.quick_bias as f64).powf(1.85) * 1.05;
+    let near_asked = |angle: f64| {
+        format!(
             "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
-            args.seed, args.depth, gen_angle, pos.x, pos.y, pos.z
+            args.seed, args.depth, angle, pos.x, pos.y, pos.z
+        )
+    };
+    let near_params = |angle: f64| BuildParams {
+        depth: args.depth,
+        anchor_vox: [
+            (pos.x / VOXEL_SIZE_M) as f64,
+            (pos.y / VOXEL_SIZE_M) as f64,
+            (pos.z / VOXEL_SIZE_M) as f64,
+        ],
+        gen_angle: angle,
+        prefabs: None,
+    };
+    let t_world = std::time::Instant::now();
+    let mut world = match load_cached(&near_asked(gen_angle), "near") {
+        Some(w) => w,
+        None if may_quick => {
+            deferred.push(voxel_engine::cache::Deferred {
+                kind: "near",
+                asked: near_asked(gen_angle),
+                instead_of: Some(near_asked(quick_angle)),
+                source: near_src.clone(),
+                params: near_params(gen_angle),
+            });
+            cached_world(
+                &near_asked(quick_angle),
+                "near",
+                near_src.as_ref(),
+                &near_params(quick_angle),
+                &registry,
+            )
+        }
+        None => cached_world(
+            &near_asked(gen_angle),
+            "near",
+            near_src.as_ref(),
+            &near_params(gen_angle),
+            &registry,
         ),
-        "near",
-        near_src.as_ref(),
-        &BuildParams {
-            depth: args.depth,
-            anchor_vox: [
-                (pos.x / VOXEL_SIZE_M) as f64,
-                (pos.y / VOXEL_SIZE_M) as f64,
-                (pos.z / VOXEL_SIZE_M) as f64,
-            ],
-            gen_angle,
-            prefabs: None,
-        },
-        &registry,
-    );
+    };
+    // (nodes and material bytes each tree will come to)
+    let grown = |quick: bool| if quick { quick_growth } else { 1.0 };
+    let mut room = [
+        world.nodes.len() as f64 * grown(!deferred.is_empty()),
+        world.material_count as f64 * grown(!deferred.is_empty()),
+    ];
     let mut trees = vec![TreeDesc {
         root: 0,
         depth: args.depth,
@@ -626,25 +702,52 @@ fn main() -> Result<()> {
             AlpineSource::with_voxel_size(args.seed as u64, FAR_VOXEL_M)
                 .with_origin_offset(-far_offset * FAR_VOXEL_M, -far_offset * FAR_VOXEL_M),
         );
-        let far_world = cached_world(
-            &format!(
+        let far_asked = |angle: f64| {
+            format!(
                 "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-                args.seed, gen_angle, pos.x, pos.y, pos.z, far_offset
+                args.seed, angle, pos.x, pos.y, pos.z, far_offset
+            )
+        };
+        let far_params = |angle: f64| BuildParams {
+            depth: FAR_DEPTH,
+            anchor_vox: [
+                pos.x as f64 / FAR_VOXEL_M + far_offset,
+                pos.y as f64 / FAR_VOXEL_M,
+                pos.z as f64 / FAR_VOXEL_M + far_offset,
+            ],
+            gen_angle: angle,
+            prefabs: None,
+        };
+        let mut far_quick = false;
+        let far_world = match load_cached(&far_asked(gen_angle), "far") {
+            Some(w) => w,
+            None if may_quick => {
+                far_quick = true;
+                deferred.push(voxel_engine::cache::Deferred {
+                    kind: "far",
+                    asked: far_asked(gen_angle),
+                    instead_of: Some(far_asked(quick_angle)),
+                    source: far_src.clone(),
+                    params: far_params(gen_angle),
+                });
+                cached_world(
+                    &far_asked(quick_angle),
+                    "far",
+                    far_src.as_ref(),
+                    &far_params(quick_angle),
+                    &registry,
+                )
+            }
+            None => cached_world(
+                &far_asked(gen_angle),
+                "far",
+                far_src.as_ref(),
+                &far_params(gen_angle),
+                &registry,
             ),
-            "far",
-            far_src.as_ref(),
-            &BuildParams {
-                depth: FAR_DEPTH,
-                anchor_vox: [
-                    pos.x as f64 / FAR_VOXEL_M + far_offset,
-                    pos.y as f64 / FAR_VOXEL_M,
-                    pos.z as f64 / FAR_VOXEL_M + far_offset,
-                ],
-                gen_angle,
-                prefabs: None,
-            },
-            &registry,
-        );
+        };
+        room[0] += far_world.nodes.len() as f64 * grown(far_quick);
+        room[1] += far_world.material_count as f64 * grown(far_quick);
         far_top = far_world.top_vox() as f32 + 64.0;
         let idx = voxel_engine::world::append_world(&mut world, &far_world);
         far_root = Some(idx);
@@ -725,8 +828,45 @@ fn main() -> Result<()> {
 
     // The world goes to the GPU with room for the streamer to work in; the
     // CPU keeps the node tree (planning, camera clearance) and the normals.
-    let node_cap = (world.nodes.len() as f64 * 1.2) as u32 + (2 << 20);
-    let mat_cap = (world.material_count as f64 * 1.2) as u32 + (32 << 20);
+    // (After a quick start: for what the world will come to.)
+    let mut node_cap = ((room[0] * 1.2) as u64 + (2 << 20)).min(u32::MAX as u64 - 64) as u32;
+    let mut mat_cap = ((room[1] * 1.2) as u64 + (32 << 20)).min(u32::MAX as u64 - 64) as u32;
+    // ... if the card has that much to give. What is left of its memory
+    // after the renderer's own buffers (0.87 GB at 2560x1440, measured)
+    // is all the world can have: less room than wanted is a streamer that
+    // may have to go without some detail, and says so; more than there is,
+    // is a program that does not start. Never less than what the world
+    // holds already.
+    if let Some(free) = gpu.memory_available() {
+        let renderer = (0.9e9 * (args.width as f64 * args.height as f64) / (2560.0 * 1440.0)) as u64
+            + (192 << 20);
+        let wanted = node_cap as u64 * 18 + mat_cap as u64;
+        let have = free.saturating_sub(renderer);
+        let least = ((world.nodes.len() * 18 + world.material_count) as f64 * 1.05) as u64;
+        if wanted > have.max(least) {
+            let k = have.max(least) as f64 / wanted as f64;
+            node_cap = (node_cap as f64 * k) as u32;
+            mat_cap = (mat_cap as f64 * k) as u32;
+            log::warn!(
+                "the graphics card has {:.2} GB to spare: the world is given {:.2} GB of the {:.2} it would like",
+                free as f64 / 1e9,
+                (node_cap as u64 * 18 + mat_cap as u64) as f64 / 1e9,
+                wanted as f64 / 1e9
+            );
+        }
+    }
+    if !deferred.is_empty() {
+        log::info!(
+            "no world at full detail in the cache: begun {:.1} s after it was asked for from one {}x coarser, which sharpens as it is shown; the full one is built in the background once it has, for the next start (--full-start: build it first, as before)",
+            t_world.elapsed().as_secs_f32(),
+            args.quick_bias
+        );
+    }
+    // (to be called once the streamer has made up the difference)
+    let after_settle: Option<viewer::AfterSettle> = (!deferred.is_empty()).then(|| {
+        let reg = registry.clone();
+        Box::new(move || voxel_engine::cache::build_in_background(deferred, reg).ok()) as viewer::AfterSettle
+    });
     let mut gpu_world = GpuWorld::new(&mut gpu, &world, node_cap, mat_cap)?;
     log::info!(
         "world on GPU: {:.2} GB in use, {:.2} GB reserved",
@@ -774,6 +914,8 @@ fn main() -> Result<()> {
                 temporal_start: !args.no_ts,
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
+                after_settle,
+                exit_after_s: args.exit_after_s,
                 world: world_info,
                 streaming,
                 ground: {
@@ -1248,5 +1390,12 @@ fn main() -> Result<()> {
     drop(streamer);
     renderer.destroy(&mut gpu);
     gpu_world.destroy(&mut gpu);
+    // (a quick start asked for with no window: the full world is built
+    // before leaving, so that the cache has it)
+    if let Some(job) = after_settle {
+        if let Some(h) = job() {
+            let _ = h.join();
+        }
+    }
     Ok(())
 }

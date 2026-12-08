@@ -236,6 +236,25 @@ fn keep_last(path: &PathBuf) {
             log::info!("world cache: {} dropped (not among the last {KEEP} used)", old.display());
         }
     }
+    // (and what a save that was cut short left behind - a program closed
+    // while a world was being written in the background: no save takes
+    // ten minutes)
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        let stale = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 600);
+        if n.starts_with(&format!("{kind}_")) && n.ends_with(".tmp") && stale {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// A place in a file's bytes.
@@ -357,4 +376,64 @@ mod tests {
         // a piece cut short is an error, not a world
         assert!(node_piece_back([&p[0][..p[0].len() / 2], &p[1], &p[2]], &mut back).is_err());
     }
+}
+
+/// A world to be built and put in the cache while the program runs on
+/// (`build_in_background`): its kind and what is asked of it, as for
+/// `slot_path`, and what `build_world` is to be given.
+pub struct Deferred {
+    pub kind: &'static str,
+    pub asked: String,
+    /// What was asked of the coarser world the program began from
+    /// instead: once this one is in the cache that one is not wanted
+    /// again, and its file goes.
+    pub instead_of: Option<String>,
+    pub source: std::sync::Arc<dyn crate::source::VoxelSource + Send + Sync>,
+    pub params: crate::world::BuildParams,
+}
+
+/// Build worlds and save them to the cache on threads of their own, which
+/// run only when nothing else wants the processor - half as many as the
+/// machine has, so that the streamer's workers keep their share. For a
+/// program that began from a coarser world than it wanted (a tenth of the
+/// work) rather than keep its user waiting: the next start finds these.
+pub fn build_in_background(
+    worlds: Vec<Deferred>,
+    registry: crate::material::MaterialRegistry,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("world-cache".into()).spawn(move || {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("world-cache-{i}"))
+            .start_handler(|_| crate::stream::background_priority())
+            .build();
+        let Ok(pool) = pool else {
+            log::warn!("no threads for building the cached world");
+            return;
+        };
+        crate::stream::background_priority();
+        pool.install(|| {
+            for w in worlds {
+                let t = std::time::Instant::now();
+                let world = crate::world::build_world(w.source.as_ref(), &w.params, &registry);
+                let built = t.elapsed().as_secs_f32();
+                let file = slot_path(w.kind, &w.asked);
+                match save(&world, &file, content_key(&w.asked)) {
+                    Ok(bytes) => {
+                        log::info!(
+                            "{} world at full detail built in the background in {built:.0} s; cached as {} ({:.0} MB) for the next start",
+                            w.kind,
+                            file.display(),
+                            bytes as f64 / 1e6
+                        );
+                        if let Some(coarse) = &w.instead_of {
+                            let _ = std::fs::remove_file(slot_path(w.kind, coarse));
+                        }
+                    }
+                    Err(e) => log::warn!("{} world cache save failed: {e}", w.kind),
+                }
+            }
+        });
+    })
 }
