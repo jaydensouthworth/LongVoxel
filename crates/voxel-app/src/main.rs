@@ -185,25 +185,47 @@ fn parse_args() -> Args {
     a
 }
 
-/// Load a world from the disk cache, or build and cache it.
+/// Load a world from the disk cache, or build and cache it. `asked`:
+/// everything the build is asked for, as text (what tells this world from
+/// another of its kind).
 fn cached_world(
-    key: &str,
+    asked: &str,
     what: &str,
     source: &dyn VoxelSource,
     params: &BuildParams,
     registry: &MaterialRegistry,
 ) -> World {
-    let file = voxel_engine::cache::cache_path(key);
-    match voxel_engine::cache::load(&file) {
+    let file = voxel_engine::cache::slot_path(what, asked);
+    let key = voxel_engine::cache::content_key(asked);
+    let t = std::time::Instant::now();
+    match voxel_engine::cache::load(&file, key) {
         Ok(w) => {
-            log::info!("loaded cached {what} world ({} nodes)", w.nodes.len());
+            log::info!(
+                "loaded cached {what} world ({} nodes) in {:.1} s",
+                w.nodes.len(),
+                t.elapsed().as_secs_f32()
+            );
             w
         }
         Err(_) => {
             log::info!("generating {what} world...");
             let w = build_world(source, params, registry);
-            if let Err(e) = voxel_engine::cache::save(&w, &file) {
-                log::warn!("{what} world cache save failed: {e}");
+            let built = t.elapsed().as_secs_f32();
+            match voxel_engine::cache::save(&w, &file, key) {
+                Ok(bytes) => log::info!(
+                    "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",
+                    file.display(),
+                    bytes as f64 / 1e6,
+                    t.elapsed().as_secs_f32() - built
+                ),
+                Err(e) => log::warn!("{what} world cache save failed: {e}"),
+            }
+            let (old, bytes) = voxel_engine::cache::legacy_files();
+            if old > 0 {
+                log::info!(
+                    "{old} cache files of the old layout ({:.0} GB) are no longer read: `rm .cache/world_*.bin` frees them",
+                    bytes as f64 / 1e9
+                );
             }
             w
         }
@@ -528,8 +550,7 @@ fn main() -> Result<()> {
 
     let mut world = cached_world(
         &format!(
-            "alpine|{:016x}|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
-            voxel_engine::cache::content_fingerprint(),
+            "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
             args.seed, args.depth, gen_angle, pos.x, pos.y, pos.z
         ),
         "near",
@@ -573,8 +594,7 @@ fn main() -> Result<()> {
         );
         let far_world = cached_world(
             &format!(
-                "alpine|{:016x}|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-                voxel_engine::cache::content_fingerprint(),
+                "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
                 args.seed, gen_angle, pos.x, pos.y, pos.z, far_offset
             ),
             "far",
@@ -861,9 +881,16 @@ fn main() -> Result<()> {
         for i in 0..args.frames.max(1) {
             if let Some(p) = &args.path {
                 if let Some(speed) = p.strip_prefix("bench:") {
-                    // the viewer's benchmark flight, at a fixed 100 fps:
-                    // forward with a slow weave, following the terrain
-                    let (speed, step): (f32, f32) = (speed.parse().unwrap_or(40.0), 0.010);
+                    // The viewer's benchmark flight: forward with a slow
+                    // weave, following the terrain. `bench:<m/s>` at a
+                    // fixed 100 fps; `bench:<m/s>@<fps>` at another rate.
+                    // (The weave goes by time: only `bench:40@<the
+                    // viewer's frame rate>` flies the track the viewer's
+                    // `--bench` does. `bench:16.7` covers the same
+                    // distance in as many frames, on another track.)
+                    let (speed, fps) = speed.split_once('@').unwrap_or((speed, "100"));
+                    let (speed, step): (f32, f32) =
+                        (speed.parse().unwrap_or(40.0), 1.0 / fps.parse().unwrap_or(100.0f32));
                     let t = i as f32 * step;
                     camera.yaw = cam.yaw + 0.45 * (t * 0.17).sin();
                     let (sy, cy) = camera.yaw.sin_cos();

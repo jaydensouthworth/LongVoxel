@@ -1757,6 +1757,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "fastnoise-lite",
+ "flate2",
  "glam",
  "gpu-allocator",
  "libc",

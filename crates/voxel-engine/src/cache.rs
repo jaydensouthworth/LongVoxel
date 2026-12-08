@@ -1,12 +1,26 @@
-//! Dumb-fast binary world cache: raw node/material arrays with a params hash.
-//! Exists so shader/render iteration doesn't pay the generation cost.
+//! The world cache: a built world on disk, so that starting the engine
+//! does not pay for generating it again.
+//!
+//! One file per kind of tree (near, far) and set of build parameters, and
+//! few of them: a world built by another version of the generator is
+//! written over, not kept beside the new one, and of the parameter sets
+//! used only the last [`KEEP`] are kept. (Until 2026-12 there was a file
+//! per generator version, each 1-4 GB, none ever reused or removed: 194 GB
+//! of them at the end.) The arrays are deflated, in pieces, on all cores.
 
 use crate::world::{GpuNode, World};
 use anyhow::{Context as _, Result};
+use rayon::prelude::*;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-const MAGIC: u64 = 0x4C56_5758_0007; // LVWX v6
+const MAGIC: u64 = 0x4C56_5758_0008; // LVWX v7
+
+/// Files kept per kind of tree: the last sets of build parameters used.
+pub const KEEP: usize = 2;
+/// Nodes, and words of the other arrays, to a piece (each piece is
+/// deflated on its own, so that all cores can work at once).
+const PIECE: usize = 1 << 19;
 
 /// Fingerprint of the code that decides what a built world contains: the
 /// content generator, its noise, the tree builder and the material table.
@@ -31,30 +45,123 @@ pub fn content_fingerprint() -> u64 {
     h
 }
 
-pub fn cache_path(key: &str) -> PathBuf {
+fn fnv(key: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for b in key.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    PathBuf::from(format!(".cache/world_{h:016x}.bin"))
+    h
 }
 
-pub fn save(world: &World, path: &PathBuf) -> Result<()> {
+/// Where the world of `kind` ("near", "far") built with `params` is kept.
+/// (`params`: everything the build was asked for - but not the
+/// generator's version, which [`save`] and [`load`] are given apart: a
+/// newer generator's world takes the same file.)
+pub fn slot_path(kind: &str, params: &str) -> PathBuf {
+    PathBuf::from(format!(".cache/{kind}_{:016x}.lvw", fnv(params)))
+}
+
+/// What identifies a built world's content: the generator's version and
+/// what was asked of it.
+pub fn content_key(params: &str) -> u64 {
+    fnv(&format!("{:016x}|{params}", content_fingerprint()))
+}
+
+/// Files of the cache's older layout still on disk - how many, and their
+/// bytes in all. Nothing reads them any more; they are the user's to
+/// delete.
+pub fn legacy_files() -> (usize, u64) {
+    let Ok(dir) = std::fs::read_dir(".cache") else {
+        return (0, 0);
+    };
+    dir.flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("world_") && n.ends_with(".bin")
+        })
+        .fold((0, 0), |(n, b), e| (n + 1, b + e.metadata().map_or(0, |m| m.len())))
+}
+
+fn deflate(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(bytes.len() / 3),
+        flate2::Compression::new(1),
+    );
+    e.write_all(bytes).expect("writing to memory");
+    e.finish().expect("writing to memory")
+}
+
+fn inflate(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    let mut d = flate2::read::DeflateDecoder::new(src);
+    d.read_exact(dst).context("cache piece cut short")?;
+    Ok(())
+}
+
+/// A node piece as three runs of bytes, each of a kind that deflates well
+/// on its own: the masks; the children's places, each as its distance
+/// from the one before (children are laid down one family after another:
+/// small numbers); and the rest.
+fn node_piece(nodes: &[GpuNode]) -> [Vec<u8>; 3] {
+    let mut masks = Vec::with_capacity(nodes.len() * 8);
+    let mut bases = Vec::with_capacity(nodes.len() * 4);
+    let mut metas = Vec::with_capacity(nodes.len() * 4);
+    let mut before = 0u32;
+    for n in nodes {
+        masks.extend_from_slice(bytemuck::cast_slice(&n.mask));
+        bases.extend_from_slice(&n.base.wrapping_sub(before).to_le_bytes());
+        metas.extend_from_slice(&n.meta.to_le_bytes());
+        before = n.base;
+    }
+    [deflate(&masks), deflate(&bases), deflate(&metas)]
+}
+
+fn node_piece_back(src: [&[u8]; 3], nodes: &mut [GpuNode]) -> Result<()> {
+    let n = nodes.len();
+    let (mut masks, mut bases, mut metas) = (vec![0u8; n * 8], vec![0u8; n * 4], vec![0u8; n * 4]);
+    inflate(src[0], &mut masks)?;
+    inflate(src[1], &mut bases)?;
+    inflate(src[2], &mut metas)?;
+    let mut before = 0u32;
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let w = |b: &[u8], k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
+        before = before.wrapping_add(w(&bases, i));
+        *node = GpuNode {
+            mask: [w(&masks, i * 2), w(&masks, i * 2 + 1)],
+            base: before,
+            meta: w(&metas, i),
+        };
+    }
+    Ok(())
+}
+
+/// Write `world` to `path`, in place of whatever is there, as the world
+/// `key` names (see [`content_key`]); then, of the files of its kind,
+/// remove all but the [`KEEP`] used last. Returns the file's size.
+pub fn save(world: &World, path: &PathBuf, key: u64) -> Result<u64> {
     std::fs::create_dir_all(path.parent().context("no parent")?)?;
+    let node_pieces: Vec<[Vec<u8>; 3]> = world.nodes.par_chunks(PIECE).map(node_piece).collect();
+    let words = |v: &[u32]| -> Vec<Vec<u8>> {
+        v.par_chunks(PIECE * 2).map(|c| deflate(bytemuck::cast_slice(c))).collect()
+    };
+    let (mat_pieces, normal_pieces) = (words(&world.materials_packed), words(&world.normals_packed));
+
     let tmp = path.with_extension("tmp");
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    f.write_all(&MAGIC.to_le_bytes())?;
-    f.write_all(&world.root_size_vox.to_le_bytes())?;
-    f.write_all(&(world.nodes.len() as u64).to_le_bytes())?;
-    f.write_all(&(world.materials_packed.len() as u64).to_le_bytes())?;
-    f.write_all(&(world.material_count as u64).to_le_bytes())?;
-    f.write_all(&(world.normals_packed.len() as u64).to_le_bytes())?;
-    f.write_all(bytemuck::cast_slice(&world.nodes))?;
-    f.write_all(bytemuck::cast_slice(&world.materials_packed))?;
-    f.write_all(bytemuck::cast_slice(&world.normals_packed))?;
+    let w64 = |f: &mut std::io::BufWriter<std::fs::File>, v: u64| f.write_all(&v.to_le_bytes());
+    for v in [
+        MAGIC,
+        key,
+        world.root_size_vox,
+        world.nodes.len() as u64,
+        world.materials_packed.len() as u64,
+        world.material_count as u64,
+        world.normals_packed.len() as u64,
+    ] {
+        w64(&mut f, v)?;
+    }
     // prefab table: block size, ranges, then per prefab its dims and one
     // (present, node, normal) record per block
-    let w64 = |f: &mut std::io::BufWriter<std::fs::File>, v: u64| f.write_all(&v.to_le_bytes());
     match world.prefabs.as_deref() {
         None => w64(&mut f, 0)?,
         Some(t) => {
@@ -79,43 +186,100 @@ pub fn save(world: &World, path: &PathBuf) -> Result<()> {
             }
         }
     }
-    f.into_inner()?;
+    // the arrays: every piece's length, then the pieces
+    for p in &node_pieces {
+        for part in p {
+            w64(&mut f, part.len() as u64)?;
+        }
+    }
+    for p in mat_pieces.iter().chain(&normal_pieces) {
+        w64(&mut f, p.len() as u64)?;
+    }
+    for p in &node_pieces {
+        for part in p {
+            f.write_all(part)?;
+        }
+    }
+    for p in mat_pieces.iter().chain(&normal_pieces) {
+        f.write_all(p)?;
+    }
+    let size = f.into_inner()?.metadata()?.len();
     std::fs::rename(tmp, path)?;
-    Ok(())
+    keep_last(path);
+    Ok(size)
 }
 
-pub fn load(path: &PathBuf) -> Result<World> {
-    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut u64buf = [0u8; 8];
-    let mut rd = |f: &mut std::io::BufReader<std::fs::File>| -> Result<u64> {
-        f.read_exact(&mut u64buf)?;
-        Ok(u64::from_le_bytes(u64buf))
+/// Of the cache files of `path`'s kind, remove all but the [`KEEP`] most
+/// lately written or read.
+fn keep_last(path: &PathBuf) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
     };
-    anyhow::ensure!(rd(&mut f)? == MAGIC, "bad cache magic/version");
-    let root_size_vox = rd(&mut f)?;
-    let n_nodes = rd(&mut f)? as usize;
-    let n_mats = rd(&mut f)? as usize;
-    let material_count = rd(&mut f)? as usize;
-    let n_normals = rd(&mut f)? as usize;
-    let mut nodes = vec![<GpuNode as bytemuck::Zeroable>::zeroed(); n_nodes];
-    f.read_exact(bytemuck::cast_slice_mut(&mut nodes))?;
-    let mut materials_packed = vec![0u32; n_mats];
-    f.read_exact(bytemuck::cast_slice_mut(&mut materials_packed))?;
-    let mut normals_packed = vec![0u32; n_normals];
-    f.read_exact(bytemuck::cast_slice_mut(&mut normals_packed))?;
-    let block = rd(&mut f)? as i64;
+    let Some(kind) = name.split('_').next() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut of_kind: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with(&format!("{kind}_")) && n.ends_with(".lvw")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    of_kind.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old) in of_kind.into_iter().skip(KEEP) {
+        if std::fs::remove_file(&old).is_ok() {
+            log::info!("world cache: {} dropped (not among the last {KEEP} used)", old.display());
+        }
+    }
+}
+
+/// A place in a file's bytes.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).context("cache file cut short")?;
+        let s = self.bytes.get(self.at..end).context("cache file cut short")?;
+        self.at = end;
+        Ok(s)
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+}
+
+/// Read the world `key` names from `path`. An error if the file is not
+/// there, or holds another world (an older generator's, say).
+pub fn load(path: &PathBuf, key: u64) -> Result<World> {
+    let bytes = std::fs::read(path)?;
+    let mut c = Cursor { bytes: &bytes, at: 0 };
+    anyhow::ensure!(c.u64()? == MAGIC, "not a world cache of this layout");
+    anyhow::ensure!(c.u64()? == key, "another world's cache");
+    let root_size_vox = c.u64()?;
+    let n_nodes = c.u64()? as usize;
+    let n_mats = c.u64()? as usize;
+    let material_count = c.u64()? as usize;
+    let n_normals = c.u64()? as usize;
+    let block = c.u64()? as i64;
     let prefabs = if block == 0 {
         None
     } else {
-        let (n0, n1, m0, m1) = (rd(&mut f)?, rd(&mut f)?, rd(&mut f)?, rd(&mut f)?);
-        let count = rd(&mut f)? as usize;
+        let (n0, n1, m0, m1) = (c.u64()?, c.u64()?, c.u64()?, c.u64()?);
+        let count = c.u64()? as usize;
         let (mut dims, mut blocks) = (Vec::new(), Vec::new());
         for _ in 0..count {
-            let d = [rd(&mut f)? as u32, rd(&mut f)? as u32, rd(&mut f)? as u32];
-            let mut recs = vec![[0u8; 20]; (d[0] * d[1] * d[2]) as usize];
-            f.read_exact(bytemuck::cast_slice_mut(&mut recs))?;
+            let d = [c.u64()? as u32, c.u64()? as u32, c.u64()? as u32];
+            let recs = c.take((d[0] * d[1] * d[2]) as usize * 20)?;
             blocks.push(
-                recs.iter()
+                recs.chunks_exact(20)
                     .map(|r| {
                         (r[0] == 1).then(|| crate::world::SharedNode {
                             node: bytemuck::pod_read_unaligned(&r[4..20]),
@@ -134,6 +298,35 @@ pub fn load(path: &PathBuf) -> Result<World> {
             mats: m0 as u32..m1 as u32,
         }))
     };
+    // the pieces' lengths, then where each lies
+    let pieces = |n: usize, per: usize| n.div_ceil(per);
+    let (np, mp, lp) = (pieces(n_nodes, PIECE), pieces(n_mats, PIECE * 2), pieces(n_normals, PIECE * 2));
+    let mut lens = Vec::with_capacity(np * 3 + mp + lp);
+    for _ in 0..np * 3 + mp + lp {
+        lens.push(c.u64()? as usize);
+    }
+    let mut spans = Vec::with_capacity(lens.len());
+    for l in lens {
+        spans.push(c.take(l)?);
+    }
+    let mut nodes = vec![<GpuNode as bytemuck::Zeroable>::zeroed(); n_nodes];
+    nodes
+        .par_chunks_mut(PIECE)
+        .zip(spans[..np * 3].par_chunks(3))
+        .try_for_each(|(dst, src)| node_piece_back([src[0], src[1], src[2]], dst))?;
+    let words = |n: usize, spans: &[&[u8]]| -> Result<Vec<u32>> {
+        let mut v = vec![0u32; n];
+        v.par_chunks_mut(PIECE * 2)
+            .zip(spans.par_iter())
+            .try_for_each(|(dst, src)| inflate(src, bytemuck::cast_slice_mut(dst)))?;
+        Ok(v)
+    };
+    let materials_packed = words(n_mats, &spans[np * 3..np * 3 + mp])?;
+    let normals_packed = words(n_normals, &spans[np * 3 + mp..])?;
+    // (read: among the last used)
+    if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
     Ok(World {
         nodes,
         materials_packed,
@@ -142,4 +335,26 @@ pub fn load(path: &PathBuf) -> Result<World> {
         material_count,
         prefabs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_piece_comes_back_as_it_went() {
+        let nodes: Vec<GpuNode> = (0..5000u32)
+            .map(|i| GpuNode {
+                mask: [i.wrapping_mul(2654435761), !i],
+                base: if i % 7 == 0 { u32::MAX - i } else { i * 3 },
+                meta: i << 20 | i,
+            })
+            .collect();
+        let p = node_piece(&nodes);
+        let mut back = vec![<GpuNode as bytemuck::Zeroable>::zeroed(); nodes.len()];
+        node_piece_back([&p[0], &p[1], &p[2]], &mut back).unwrap();
+        assert!(nodes.iter().zip(&back).all(|(a, b)| bytemuck::bytes_of(a) == bytemuck::bytes_of(b)));
+        // a piece cut short is an error, not a world
+        assert!(node_piece_back([&p[0][..p[0].len() / 2], &p[1], &p[2]], &mut back).is_err());
+    }
 }
