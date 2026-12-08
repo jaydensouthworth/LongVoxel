@@ -52,6 +52,17 @@ in slices of 0.3-0.5 ms). To fly the viewer's benchmark track headless:
 `voxel --path bench:40@300 --frames 3600` (40 m/s at 300 frames a second;
 `bench:16.7` covers the same distance on another track).
 
+`own_frame.py <LV_DUMP_TIMES file> <another> [...]`: the engine's own frame
+apart from whatever else uses the GPU - runs of exactly the same frames
+(headless, `--no-stream`), and of each frame the quickest. The benchmark
+flight at a quarter of the image a frame, three runs: each has a slowest
+hundredth of 3.44 ms and 2.4% of its frames half a millisecond over the
+median; not one frame is slow in all three; the quickest of each frame
+has a median of 2.72 ms and a slowest hundredth of 2.90 (2.14 and 2.25 at
+an eighth). A frame slow in one run and not in the next was not slow for
+anything the engine did - but "the same frames" needs the streamer off:
+with it on, the frames that differ between two runs prove nothing.
+
 `without_tick.py <LV_DUMP_CLOCK file>`: the slowest frame in a hundred of a
 windowed run, with and without whatever on the desktop redraws once a
 second. (Run from an assistant's tool call, the benchmark meets that
