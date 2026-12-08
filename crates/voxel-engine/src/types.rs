@@ -98,4 +98,7 @@ pub struct FrameSetup {
     /// (`World::clearance_vox`); bounds how far unseen content can have
     /// moved on screen. Zero is always safe.
     pub clearance_vox: f32,
+    /// Seconds since the scene began: effects (particles) are a function
+    /// of it.
+    pub time_s: f64,
 }

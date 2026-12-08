@@ -125,6 +125,10 @@ impl Gpu {
                 .scalar_block_layout(true);
             let mut feats13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
+                // (particles are drawn without a render pass object)
+                .dynamic_rendering(true)
+                // (what `discard` in a fragment shader compiles to)
+                .shader_demote_to_helper_invocation(true)
                 .maintenance4(true);
             let feats = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)

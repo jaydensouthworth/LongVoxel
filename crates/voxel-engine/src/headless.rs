@@ -1,6 +1,8 @@
 //! Headless wrapper over TraceRenderer: record → wait → readback → PNG.
 
-use crate::gpu::{Buffer, Gpu};
+use crate::effects::Effects;
+use crate::gpu::{Buffer, Gpu, Image};
+use crate::particles::{particle_draws, ParticleDraw, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
 use anyhow::{Context as _, Result};
@@ -10,6 +12,99 @@ use gpu_allocator::MemoryLocation;
 pub struct HeadlessRenderer {
     pub inner: TraceRenderer,
     readback: Buffer,
+    /// What the scene has to draw over each frame.
+    effects: Effects,
+    particles: ParticleRenderer,
+    /// The frame with its effects drawn over it, when it had any (the
+    /// renderer's own output is also its history, and must stay clean).
+    present: Image,
+    overlaid: bool,
+}
+
+const HDR: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+fn layout_change(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    from: (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2),
+    to: (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .old_layout(from.0)
+        .src_stage_mask(from.1)
+        .src_access_mask(from.2)
+        .new_layout(to.0)
+        .dst_stage_mask(to.1)
+        .dst_access_mask(to.2)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })];
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
+/// Copy the frame to `present` and draw `draws` over it there.
+#[allow(clippy::too_many_arguments)]
+fn overlay(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    frame: vk::Image,
+    present: &Image,
+    particles: &ParticleRenderer,
+    dset: vk::DescriptorSet,
+    draws: &[ParticleDraw],
+) {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    if draws.is_empty() {
+        return;
+    }
+    let layers = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let extent = vk::Extent2D {
+        width: present.width,
+        height: present.height,
+    };
+    layout_change(d, cb, present.raw, (L::UNDEFINED, S::NONE, A::NONE), (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE));
+    unsafe {
+        d.cmd_copy_image(
+            cb,
+            frame,
+            L::GENERAL,
+            present.raw,
+            L::TRANSFER_DST_OPTIMAL,
+            &[vk::ImageCopy {
+                src_subresource: layers,
+                src_offset: vk::Offset3D::default(),
+                dst_subresource: layers,
+                dst_offset: vk::Offset3D::default(),
+                extent: extent.into(),
+            }],
+        );
+    }
+    layout_change(
+        d,
+        cb,
+        present.raw,
+        (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
+        (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
+    );
+    particles.record(d, cb, dset, present.view, extent, (present.width, present.height), draws);
+    layout_change(
+        d,
+        cb,
+        present.raw,
+        (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+        (L::TRANSFER_SRC_OPTIMAL, S::COPY, A::TRANSFER_READ),
+    );
 }
 
 impl HeadlessRenderer {
@@ -21,17 +116,58 @@ impl HeadlessRenderer {
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )?;
-        Ok(Self { inner, readback })
+        let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
+        let present = gpu.create_storage_image(
+            "hl-present",
+            width,
+            height,
+            HDR,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        Ok(Self {
+            inner,
+            readback,
+            effects: Effects::default(),
+            particles,
+            present,
+            overlaid: false,
+        })
+    }
+
+    /// What the scene has to draw over each frame (see `effects.rs`).
+    pub fn set_effects(&mut self, effects: Effects) {
+        self.effects = effects;
+    }
+
+    fn draws(&mut self, setup: &FrameSetup) -> Vec<ParticleDraw> {
+        let p = setup.camera.pos;
+        let draws = particle_draws(
+            &self.effects,
+            &setup.camera,
+            [p.x as f64, p.y as f64, p.z as f64],
+            setup.time_s,
+        );
+        self.overlaid = !draws.is_empty();
+        draws
     }
 
     /// Render one frame, wait for it, and return its per-pass GPU times.
     /// Frames accumulate exactly as in the viewer (temporal resolve,
     /// lighting cache), so a run of them converges to a still.
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
+        let draws = self.draws(setup);
+        let (present, particles) = (&self.present, &self.particles);
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             recorded = inner.record(d, cb, setup, true);
+            if let Ok(parity) = recorded {
+                inner.timed_effects(d, cb, parity, true, || {
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), &draws)
+                });
+            }
         })?;
         let parity = recorded?;
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
@@ -46,6 +182,8 @@ impl HeadlessRenderer {
         packets: &[crate::stream::Packet],
         setup: &FrameSetup,
     ) -> Result<PassTimes> {
+        let draws = self.draws(setup);
+        let (present, particles) = (&self.present, &self.particles);
         let inner = &mut self.inner;
         if !packets.is_empty() {
             inner.note_world_changed();
@@ -55,6 +193,11 @@ impl HeadlessRenderer {
             recorded = world
                 .record_packets(d, cb, 0, packets)
                 .and_then(|()| inner.record(d, cb, setup, true));
+            if let Ok(parity) = recorded {
+                inner.timed_effects(d, cb, parity, true, || {
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), &draws)
+                });
+            }
         })?;
         let parity = recorded?;
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
@@ -68,13 +211,17 @@ impl HeadlessRenderer {
     /// The last rendered frame as rgba8.
     pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);
-        let src = self.inner.output().raw;
+        let (src, layout) = if self.overlaid {
+            (self.present.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        } else {
+            (self.inner.output().raw, vk::ImageLayout::GENERAL)
+        };
         let readback = self.readback.raw;
         gpu.one_shot(|d, cb| unsafe {
             d.cmd_copy_image_to_buffer(
                 cb,
                 src,
-                vk::ImageLayout::GENERAL,
+                layout,
                 readback,
                 &[vk::BufferImageCopy {
                     buffer_offset: 0,
@@ -109,8 +256,10 @@ impl HeadlessRenderer {
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
+        self.particles.destroy(gpu);
         self.inner.destroy(gpu);
         gpu.destroy_buffer(self.readback);
+        gpu.destroy_image(self.present);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Interactive windowed viewer: flycam + uncapped present for honest
 //! frame-pacing numbers (1% lows) on a moving camera.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::Vec3;
 use std::collections::HashSet;
@@ -31,6 +31,8 @@ pub struct ViewerConfig {
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
+    /// What the scene has besides voxels (particles).
+    pub effects: voxel_engine::effects::Effects,
     pub world: WorldInfo,
     /// Keep the LOD centred on the camera (off: the world stays as built).
     pub streaming: bool,
@@ -54,6 +56,10 @@ struct SwapCtx {
     loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
+    /// A view of each, for what is drawn onto the frame after it has
+    /// been copied there (particles).
+    views: Vec<vk::ImageView>,
+    particles: voxel_engine::particles::ParticleRenderer,
     extent: vk::Extent2D,
     render_done: Vec<vk::Semaphore>, // per swapchain image
     /// Can two images be held at once - one being drawn to while the one
@@ -239,7 +245,9 @@ impl App {
                     .image_color_space(format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .image_usage(
+                        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    )
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -265,10 +273,30 @@ impl App {
                 images.len()
             );
             let two_held = images.len() > caps.min_image_count as usize;
+            let views = images
+                .iter()
+                .map(|&image| {
+                    gpu.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(format.format)
+                            .subresource_range(COLOR_SUBRANGE),
+                        None,
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let particles = voxel_engine::particles::ParticleRenderer::new(
+                gpu,
+                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
+                format.format,
+            )?;
             self.swap = Some(SwapCtx {
                 loader,
                 swapchain,
                 images,
+                views,
+                particles,
                 extent,
                 render_done,
                 two_held,
@@ -284,6 +312,10 @@ impl App {
                 for s in swap.render_done {
                     gpu.device.destroy_semaphore(s, None);
                 }
+                for v in swap.views {
+                    gpu.device.destroy_image_view(v, None);
+                }
+                swap.particles.destroy(gpu);
                 swap.loader.destroy_swapchain(swap.swapchain, None);
             }
         }
@@ -315,8 +347,10 @@ impl App {
         if let Some(r) = self.renderer.take() {
             r.destroy(self.gpu.as_mut().unwrap());
         }
-        self.create_swapchain()?;
+        // (the swapchain's particle pipeline is made for the renderer's
+        // descriptor sets)
         self.create_renderer()?;
+        self.create_swapchain()?;
         self.needs_recreate = false;
         Ok(())
     }
@@ -423,6 +457,7 @@ impl App {
                     .unwrap()
                     .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
             },
+            time_s: self.time0.elapsed().as_secs_f64(),
         };
         self.recent.push_back((setup.camera, setup.clearance_vox));
         if self.recent.len() > 12 {
@@ -515,7 +550,13 @@ impl App {
                 renderer.note_world_changed();
             }
             let t_writes = Instant::now();
-            renderer.record(d, cb, &setup, true)?;
+            let parity = renderer.record(d, cb, &setup, true)?;
+            let draws = voxel_engine::particles::particle_draws(
+                &self.cfg.effects,
+                &setup.camera,
+                [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
+                setup.time_s,
+            );
             let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
@@ -565,11 +606,54 @@ impl App {
                 }],
                 vk::Filter::LINEAR,
             );
+            // The scene's particles, drawn onto the frame where it is
+            // shown (what the renderer keeps is also its history).
+            let mut shown = (
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::BLIT,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            renderer.timed_effects(d, cb, parity, true, || {
+                if draws.is_empty() {
+                    return;
+                }
+                let to_draw = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(shown.1)
+                    .src_access_mask(shown.2)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .old_layout(shown.0)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(COLOR_SUBRANGE);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&to_draw)),
+                );
+                swap.particles.record(
+                    d,
+                    cb,
+                    renderer.frame_set(parity),
+                    swap.views[img_idx as usize],
+                    swap.extent,
+                    (renderer.width, renderer.height),
+                    &draws,
+                );
+                shown = (
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            });
             let to_present = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .src_stage_mask(shown.1)
+                .src_access_mask(shown.2)
                 .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .old_layout(shown.0)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .image(swap_img)
                 .subresource_range(COLOR_SUBRANGE);
@@ -794,8 +878,8 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
-        self.create_swapchain().expect("swapchain");
         self.create_renderer().expect("renderer");
+        self.create_swapchain().expect("swapchain");
         self.set_locked(true);
         log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor");
     }
@@ -981,10 +1065,10 @@ impl ApplicationHandler for App {
                     let mut totals: Vec<f64> = g.iter().map(|t| t.total()).collect();
                     totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     log::info!(
-                        "BENCH gpu ms: before the passes {:.2} | pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} | total avg {:.2}, p99 {:.2}, max {:.2}",
+                        "BENCH gpu ms: before the passes {:.2} | pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} effects {:.2} | total avg {:.2}, p99 {:.2}, max {:.2}",
                         mean(|t| t.setup),
                         mean(|t| t.pyramid), mean(|t| t.beam), mean(|t| t.schedule), mean(|t| t.trace), mean(|t| t.light),
-                        mean(|t| t.shade), mean(|t| t.resolve),
+                        mean(|t| t.shade), mean(|t| t.resolve), mean(|t| t.effects),
                         totals.iter().sum::<f64>() / m,
                         totals[(m * 0.99) as usize],
                         totals[totals.len() - 1],

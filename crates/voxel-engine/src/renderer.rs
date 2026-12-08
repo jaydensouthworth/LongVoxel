@@ -33,7 +33,7 @@ const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
 const UBO_SLOT: u64 = 512;
-const TIMESTAMPS: u32 = 9;
+const TIMESTAMPS: u32 = 11;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -85,6 +85,8 @@ pub struct PassTimes {
     pub light: f64,
     pub shade: f64,
     pub resolve: f64,
+    /// What is drawn over the frame once it is resolved (particles).
+    pub effects: f64,
     /// What the frame does before its first pass (resets, clears): not a
     /// pass, and not in `total`.
     pub setup: f64,
@@ -99,6 +101,7 @@ impl PassTimes {
             + self.light
             + self.shade
             + self.resolve
+            + self.effects
     }
 }
 
@@ -293,6 +296,11 @@ impl TraceRenderer {
                 MemoryLocation::CpuToGpu,
             )?;
 
+            // (the particle shaders read the frame's parameters and depths
+            // through the same set)
+            let stages = vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
@@ -302,7 +310,7 @@ impl TraceRenderer {
                         .binding(b)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                        .stage_flags(stages),
                 );
             }
             for &b in &buf_bindings {
@@ -311,7 +319,7 @@ impl TraceRenderer {
                         .binding(b)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                        .stage_flags(stages),
                 );
             }
             // last frame's colour again, through a sampler (resolve.comp)
@@ -320,7 +328,7 @@ impl TraceRenderer {
                     .binding(28)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    .stage_flags(stages),
             );
             // Addressed in pixels, a tap beyond the edge is the edge pixel.
             let history_sampler = gpu.device.create_sampler(
@@ -339,7 +347,7 @@ impl TraceRenderer {
                     .binding(12)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    .stage_flags(stages),
             );
             let dset_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -663,6 +671,41 @@ impl TraceRenderer {
 
     /// The image holding the most recently recorded frame (GENERAL layout,
     /// display-referred rgba16f).
+    /// Record what is drawn over the frame `record` returned `parity`
+    /// for, timing it as the frame's effects. To be called once for every
+    /// frame recorded with `timed`, whether or not anything is drawn: the
+    /// frame's times are not complete until it has been.
+    pub fn timed_effects(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        parity: usize,
+        timed: bool,
+        draw: impl FnOnce(),
+    ) {
+        let qp = self.query_pools[parity];
+        unsafe {
+            if timed {
+                d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 9);
+            }
+            draw();
+            if timed {
+                d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 10);
+            }
+        }
+    }
+
+    /// The layout of the descriptor sets the passes use, and the set of
+    /// the frame `record` returned `parity` for: what a pass drawn over
+    /// that frame (particles) reads its parameters and depths from.
+    pub fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.dset_layout
+    }
+
+    pub fn frame_set(&self, parity: usize) -> vk::DescriptorSet {
+        self.dsets[parity]
+    }
+
     pub fn output(&self) -> &Image {
         &self.color[self.last_parity]
     }
@@ -1139,6 +1182,7 @@ impl TraceRenderer {
             light: ms(4, 5),
             shade: ms(5, 6),
             resolve: ms(6, 7),
+            effects: ms(9, 10),
             setup: ms(8, 0),
         }))
     }

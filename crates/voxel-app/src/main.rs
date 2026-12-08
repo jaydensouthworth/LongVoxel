@@ -60,6 +60,8 @@ struct Args {
     path: Option<String>,
     flicker: u32,
     no_stream: bool,
+    /// Leave out what the scene draws besides voxels (particles).
+    no_effects: bool,
     settle: bool,
     exact_stream: bool,
     bench_speed: f32,
@@ -105,6 +107,7 @@ fn parse_args() -> Args {
         path: None,
         flicker: 0,
         no_stream: false,
+        no_effects: false,
         settle: false,
         exact_stream: false,
         bench_speed: 40.0,
@@ -154,6 +157,7 @@ fn parse_args() -> Args {
             "--path" => a.path = Some(val()),
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
+            "--no-effects" => a.no_effects = true,
             "--settle" => a.settle = true,
             "--exact-stream" => a.exact_stream = true,
             "--bench-speed" => a.bench_speed = val().parse().unwrap(),
@@ -215,6 +219,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         light: m(|t| t.light),
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
+        effects: m(|t| t.effects),
         setup: m(|t| t.setup),
     }
 }
@@ -477,6 +482,15 @@ fn main() -> Result<()> {
         log::info!("auto spawn: {:.0},{:.0},{:.0}", best.0, y, best.1);
         Vec3::new(best.0 as f32, y, best.1 as f32)
     });
+    // what the scene has besides voxels: placed from its spawn point
+    let effects = if args.no_effects {
+        voxel_engine::effects::Effects::default()
+    } else {
+        voxel_engine::alpine_effects::alpine_effects(
+            &near_src,
+            [pos.x as f64, pos.y as f64, pos.z as f64],
+        )
+    };
     let gen_angle = (pix_angle * args.gen_bias) as f64;
     // where the camera starts: the build anchor unless told otherwise
     let cam_pos = {
@@ -666,6 +680,7 @@ fn main() -> Result<()> {
             gpu_world,
             streamer,
             viewer::ViewerConfig {
+                effects,
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,
@@ -696,6 +711,7 @@ fn main() -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
+    renderer.set_effects(effects);
     renderer.inner.bind_world(
         &gpu,
         &gpu_world.nodes,
@@ -740,6 +756,7 @@ fn main() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
+    let frames_set_up = std::cell::Cell::new(0u64);
     let setup_for = |camera: Camera, streamer: &Streamer| FrameSetup {
         camera,
         lod_bias: args.lod_bias,
@@ -751,6 +768,11 @@ fn main() -> Result<()> {
         temporal_start: !args.no_ts,
         eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
         clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+        // (a frame is 1/250 s: the same run draws the same particles)
+        time_s: {
+            frames_set_up.set(frames_set_up.get() + 1);
+            frames_set_up.get() as f64 / 250.0
+        },
     };
     log::info!(
         "camera at {:.3},{:.3},{:.3} (world built around {:.0},{:.0},{:.0}), world {world_m:.0} m, clearance {:.2} m",
@@ -999,11 +1021,11 @@ fn main() -> Result<()> {
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
         totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
         log::info!(
-            "{} frame(s) @ {}x{}: first {:.2} ms | steady {:.2} ms = {:.0} fps, p99 {:.2} ms (pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2})",
+            "{} frame(s) @ {}x{}: first {:.2} ms | steady {:.2} ms = {:.0} fps, p99 {:.2} ms (pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} effects {:.2})",
             times.len(), args.width, args.height, times[0].total(),
             s.total(), 1000.0 / s.total(),
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
-            s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve
+            s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve, s.effects
         );
         if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
             // diagnostic: per-frame pass times, one line a frame
