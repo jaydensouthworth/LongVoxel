@@ -1302,6 +1302,18 @@ fn main() -> Result<()> {
                 pair(8, 64, 72)
             );
         }
+        if let Ok(path) = std::env::var("LV_FRAME_TIMES") {
+            // diagnostic: every frame's passes, to see which frames are the
+            // slow ones and what makes them so
+            let mut out = String::from("frame,total,schedule,trace,light,shade,resolve,effects\n");
+            for (i, t) in times.iter().enumerate() {
+                out += &format!(
+                    "{i},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+                    t.total(), t.schedule, t.trace, t.light, t.shade, t.resolve, t.effects
+                );
+            }
+            std::fs::write(&path, out)?;
+        }
         let s = steady(&times);
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
         totals.sort_by(|a, b| a.partial_cmp(b).unwrap());

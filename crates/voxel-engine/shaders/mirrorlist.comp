@@ -104,6 +104,15 @@ void main() {
     // pixels beside can follow - all of them from four pixels a frame. A
     // thing that no ray near met is in the image an eighth of a second
     // late.)
+    //
+    // (Measured on the benchmark flight, 2026-12-08: of the rays begun
+    // part-way, a third begin less than half of the way to what they
+    // meet - a nearer thing beside them sets their start - and those
+    // take 64 turns; a sixth begin within a tenth of it, and take 31.
+    // Beginning nearer where the five agree - 5% short for 15% - changed
+    // neither the turns nor the frame: the turns are in the last stretch,
+    // through the crowns of what the ray meets, and in the rays whose
+    // neighbours do not agree, which in rippled water is all of them.)
     uint hint = 0u;
     if (pc.cloudN.w > 0.5) {
         vec3 v0 = camDelta() + dir * tS;
