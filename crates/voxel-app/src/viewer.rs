@@ -28,6 +28,10 @@ pub struct ViewerConfig {
     pub checkerboard: bool,
     pub quarter: bool,
     pub eighth: bool,
+    /// The slowest frame in a hundred is held to this frame rate by
+    /// tracing an eighth of the image where a quarter is too slow (see
+    /// governor.rs). 0: the share is as `eighth` says.
+    pub fps_floor: f32,
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
@@ -124,6 +128,7 @@ struct Frame {
 }
 
 pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> Result<()> {
+    let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
@@ -155,6 +160,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         time0: Instant::now(),
         needs_recreate: false,
         pending_present: None,
+        governor,
         before_vista: None,
         gpu_times: Vec::with_capacity(4096),
         phases: Vec::with_capacity(4096),
@@ -211,6 +217,9 @@ struct App {
     /// swapchain image, and whether acquiring it called the swapchain
     /// suboptimal (see `draw`).
     pending_present: Option<(u32, bool)>,
+    /// Chooses between a quarter and an eighth of the image traced each
+    /// frame, to hold the frame-rate floor (None: the share is fixed).
+    governor: Option<crate::governor::Governor>,
     /// Where the camera was before V took it up to the long view.
     before_vista: Option<(Vec3, f32)>,
     gpu_times: Vec<PassTimes>,
@@ -266,6 +275,10 @@ impl App {
                     ),
                 }
             };
+            // (Three: one being drawn to, one waiting to be presented, one
+            // on screen. Five make the wait for a free image nothing and
+            // the wait in the present that much longer: the same frames,
+            // three interleaved pairs, 2026-12-07.)
             let mut count = (caps.min_image_count + 1).max(3);
             if caps.max_image_count > 0 {
                 count = count.min(caps.max_image_count);
@@ -542,6 +555,9 @@ impl App {
             self.integrate_input(dt.min(0.1));
         }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+            if let Some(g) = self.governor.as_mut() {
+                self.cfg.eighth = g.frame(dt);
+            }
             self.dts.push(dt);
             self.clocks.push(
                 std::time::SystemTime::now()
@@ -1103,14 +1119,27 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyE => {
-                                    // an eighth of the image traced per
-                                    // frame instead of a quarter: faster,
-                                    // less exact in motion
-                                    self.cfg.eighth = !self.cfg.eighth;
-                                    log::info!(
-                                        "tracing {} of the image per frame",
-                                        if self.cfg.eighth { "an eighth" } else { "a quarter" }
-                                    );
+                                    // How much of the image is traced each
+                                    // frame: as the frame-rate floor needs
+                                    // (if there is one), a quarter, or an
+                                    // eighth - faster, less exact in motion.
+                                    if self.governor.take().is_some() {
+                                        self.cfg.eighth = false;
+                                        log::info!("tracing a quarter of the image per frame, whatever it costs");
+                                    } else if !self.cfg.eighth {
+                                        self.cfg.eighth = true;
+                                        log::info!("tracing an eighth of the image per frame");
+                                    } else if self.cfg.fps_floor > 0.0 {
+                                        self.governor =
+                                            Some(crate::governor::Governor::new(self.cfg.fps_floor));
+                                        log::info!(
+                                            "tracing a quarter or an eighth of the image per frame, as holding {:.0} fps needs",
+                                            self.cfg.fps_floor
+                                        );
+                                    } else {
+                                        self.cfg.eighth = false;
+                                        log::info!("tracing a quarter of the image per frame");
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1198,13 +1227,36 @@ impl ApplicationHandler for App {
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
                 );
+                match self.governor.as_ref().map(|g| g.record()) {
+                    Some((share, switches)) => log::info!(
+                        "BENCH rate: holding {:.0} fps - an eighth of the image traced in {:.0}% of frames, a quarter in the rest; changed {} time(s)",
+                        self.cfg.fps_floor,
+                        share * 100.0,
+                        switches
+                    ),
+                    None => log::info!(
+                        "BENCH rate: {} of the image traced each frame",
+                        if !self.cfg.checkerboard {
+                            "all"
+                        } else if !self.cfg.quarter {
+                            "half"
+                        } else if self.cfg.eighth {
+                            "an eighth"
+                        } else {
+                            "a quarter"
+                        }
+                    ),
+                }
                 // CPU-side view: what the frame loop spent its time on,
                 // on average and in the slowest 1% of frames (dt is the
                 // time since the previous frame started, so a slow frame
                 // shows in the phases of the frame before it)
-                if self.phases.len() == self.dts.len() {
-                    let dts = &self.dts[skip..];
-                    let ph = &self.phases[skip..];
+                // (the last frame may have been left before its phases
+                // were noted)
+                let both = self.phases.len().min(self.dts.len());
+                if both > skip + 100 {
+                    let dts = &self.dts[skip..both];
+                    let ph = &self.phases[skip..both];
                     let mut order: Vec<usize> = (1..dts.len()).collect();
                     order.sort_by(|&a, &b| dts[b].partial_cmp(&dts[a]).unwrap());
                     let worst = &order[..(order.len() / 100).max(1)];

@@ -135,6 +135,20 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
         vec3 col = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
         return vec4(col, imageLoad(colorPrev, nearest).a * trust);
     }
+    // (What the moving image loses, by how much of it is traced a frame:
+    // mean error against the converged still, summed over the eight
+    // paths of tools/measure's motion and ground tests, is 18.3 with
+    // every pixel traced, 20.8 with half, 24.1 with a quarter, 30.1 with
+    // an eighth. It is the samples that are missing, not how history is
+    // kept, 2026-12-07: letting a fresh sample keep more or less of the
+    // history at an eighth changes nothing (28.8-30.9 from 0.86 to 0.93
+    // a frame); history read from the nearest pixel alone, 33.3 at a
+    // quarter and 46.0 at an eighth; and history carried by the nearest
+    // pixel with where it lies in the pixel kept beside it, so that it
+    // is never filtered at all, 28.2-30.3 and 36.7 - sharp, and half a
+    // pixel out of place. The filter below blurs, and a blur is nearer
+    // the still than a sample in the wrong place.)
+    //
     // Catmull-Rom over the 4x4 history pixels around the point. History is
     // resampled again every frame the camera moves; bilinear, applied that
     // often, wears fine detail down to mush, and the less often a pixel

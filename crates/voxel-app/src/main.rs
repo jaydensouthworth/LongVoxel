@@ -1,5 +1,6 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
+mod governor;
 mod viewer;
 
 use anyhow::Result;
@@ -46,6 +47,11 @@ struct Args {
     /// pixel of every 2x2 block.
     half: bool,
     eighth: bool,
+    /// The viewer holds the slowest frame in a hundred to this frame rate
+    /// by tracing an eighth of the image where a quarter is too slow
+    /// (0: it does not; `--eighth` and `--quarter` fix the share).
+    floor: f32,
+    rate_fixed: bool,
     no_far: bool,
     fullscreen: bool,
     bench_secs: f32,
@@ -98,6 +104,8 @@ fn parse_args() -> Args {
         no_cb: false,
         half: false,
         eighth: false,
+        floor: 250.0,
+        rate_fixed: false,
         no_far: false,
         fullscreen: false,
         bench_secs: 0.0,
@@ -147,8 +155,15 @@ fn parse_args() -> Args {
             "--view" => a.view = true,
             "--no-cb" => a.no_cb = true,
             "--half" => a.half = true,
-            "--quarter" => a.half = false, // the default
-            "--eighth" => a.eighth = true,
+            "--quarter" => {
+                a.half = false;
+                a.rate_fixed = true;
+            }
+            "--eighth" => {
+                a.eighth = true;
+                a.rate_fixed = true;
+            }
+            "--floor" => a.floor = val().parse().unwrap(),
             "--no-far" => a.no_far = true,
             "--fullscreen" => a.fullscreen = true,
             "--bench" => a.bench_secs = val().parse().unwrap(),
@@ -732,6 +747,10 @@ fn main() -> Result<()> {
                 checkerboard: !args.no_cb,
                 quarter: !args.half,
                 eighth: args.eighth,
+                // (the floor is held between a quarter and an eighth: with
+                // any other share asked for, or one of those two fixed,
+                // there is nothing for it to choose)
+                fps_floor: if args.rate_fixed || args.half || args.no_cb { 0.0 } else { args.floor },
                 temporal_start: !args.no_ts,
                 fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
