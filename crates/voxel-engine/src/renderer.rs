@@ -185,6 +185,13 @@ pub struct TraceRenderer {
     /// The scene's clock at the last frame (seconds): what moves with the
     /// wind is weighed, in the resolve, by how far it moved since.
     prev_time_s: Option<f64>,
+    /// How much of the image the last frame traced (see `trace_mode`), and
+    /// for how many frames running: the cells of the traced grid mean the
+    /// same pixels from one frame to the next only while it stays.
+    prev_mode: (u32, u32),
+    /// (diagnostic: LV_NO_MIRROR_HINT has every ray up off water walked
+    /// from the water)
+    mirror_hints: bool,
     rest_frames: u32,
     /// Frames since the camera was last inside transparent matter.
     dry_frames: u32,
@@ -304,11 +311,11 @@ impl TraceRenderer {
                 MemoryLocation::GpuOnly,
             )?;
             // (8 bytes for every ray a frame can trace - a pixel each, and
-            // the holes - after a head of 16 that is the dispatch of the
-            // pass over them)
+            // the holes - after a head of 32: the dispatches of the pass
+            // over the two lists they are kept in)
             let mirror_buf = gpu.create_buffer(
                 "mirror-rays",
-                16 + (width as u64 * height as u64 + HOLE_CAP as u64) * 8,
+                32 + (width as u64 * height as u64 + HOLE_CAP as u64) * 8,
                 storage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
@@ -721,6 +728,8 @@ impl TraceRenderer {
                 last_parity: 0,
                 prev_cam: None,
                 prev_time_s: None,
+                prev_mode: (u32::MAX, 0),
+                mirror_hints: std::env::var_os("LV_NO_MIRROR_HINT").is_none(),
                 rest_frames: 0,
                 dry_frames: DRY_WARMUP,
                 world_dirty: false,
@@ -1047,6 +1056,14 @@ impl TraceRenderer {
                 // (y: how strong the wind is where the camera is - what
                 // the sway walk goes by, since it works near the eye)
                 let mut n = self.clouds.n;
+                // (w: what the rays up off water met last frame is there to
+                // start this frame's by - mirrorlist.comp. Not until the
+                // traced grid has been the same one for a few frames; and
+                // never where every pixel is traced, which is the
+                // reference.)
+                let mode = Self::trace_mode(setup);
+                let known = mode != 0 && self.prev_mode.0 == mode && self.prev_mode.1 >= 8;
+                n[3] = if known && self.mirror_hints { 1.0 } else { 0.0 };
                 if let Some(w) = self.wind {
                     let (x, z) = (setup.camera.pos.x, setup.camera.pos.z);
                     let mut s = 1.0;
@@ -1269,11 +1286,12 @@ impl TraceRenderer {
                     &[COLOR_SUBRANGE],
                 );
             }
-            // empty the request queue (the rest of the header persists)
-            d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
-            // ... and the list of mirrored rays: a dispatch of no groups
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 0, 16, 0);
+            // (the request queue is emptied where it has been served: what
+            // the mirrored rays ask for, after that, is next frame's)
+            // the lists of mirrored rays: two dispatches of no groups
+            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 0, 32, 0);
             d.cmd_fill_buffer(cb, self.mirror_buf.raw, 4, 8, 1);
+            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 20, 8, 1);
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -1416,9 +1434,8 @@ impl TraceRenderer {
             compute_to_compute();
             // What water mirrors: the rays that met such a surface are
             // listed (over the traced grid and the holes, as the shade
-            // pass goes), and a ray is sent up off it for each - none,
-            // and no dispatch, with no water in view. Before the lighting
-            // pass, whose samples those rays ask for. From under water
+            // pass goes), for a ray to be sent up off it for each - none,
+            // and no dispatch, with no water in view. From under water
             // nothing is mirrored.
             if !setup.eye_submerged {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_list_pipeline);
@@ -1427,9 +1444,8 @@ impl TraceRenderer {
                 list_params(hole_base, 1);
                 d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
                 compute_to_compute();
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
-                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
-                compute_to_compute();
+                // (the rays themselves are sent while the frame is
+                // resolved: below)
             }
             // what the rays met too coarse: this frame's copy, and the
             // table empty for the next
@@ -1465,7 +1481,31 @@ impl TraceRenderer {
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
             d.cmd_dispatch(cb, REQ_CAPACITY.div_ceil(64), 1, 1);
-            compute_to_compute();
+            // The request queue is served: empty it (the rest of its head
+            // persists). Here and not at the frame's start, because the
+            // rays up off water are walked after this, and what they ask
+            // for is the next frame's to serve.
+            {
+                let mem = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::SHADER_STORAGE_READ,
+                    )
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags2::TRANSFER_WRITE
+                            | vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    );
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
+                );
+                d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
+                transfer_to_compute();
+            }
             stamp(5);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
@@ -1481,6 +1521,17 @@ impl TraceRenderer {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.hold_pipeline);
                 d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
                 compute_to_compute();
+            }
+            // The rays up off water (mirror.comp), walked now: nothing in
+            // this frame waits on them. The resolve runs beside them, and
+            // has nothing of theirs; the picture shows next frame what
+            // they met.
+            if !setup.eye_submerged {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
+                list_params(0, 0);
+                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
+                list_params(0, 1);
+                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 16);
             }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
             d.cmd_dispatch(
@@ -1507,6 +1558,8 @@ impl TraceRenderer {
         self.world_dirty = false;
         self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
         self.prev_time_s = Some(setup.time_s);
+        let mode = Self::trace_mode(setup);
+        self.prev_mode = if self.prev_mode.0 == mode { (mode, self.prev_mode.1.saturating_add(1)) } else { (mode, 0) };
         self.last_parity = parity;
         self.frame_index += 1;
         Ok(parity)

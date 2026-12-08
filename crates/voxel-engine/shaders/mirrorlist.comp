@@ -16,6 +16,7 @@
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
 #include "frame.glsl"
+#include "reproject.glsl"
 #define MIRROR_LIST
 #include "mirror.glsl"
 
@@ -35,6 +36,11 @@ layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[];
 layout(binding = 5, r32f) uniform readonly image2D tImg;
 layout(binding = 27, r32f) uniform readonly image2D tRay;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
+// (last frame's depths, and what the mirrored rays met then - not yet
+// written over when this pass runs, but for the rays it finds to have
+// nothing to meet, which it says so for at once)
+layout(binding = 7, r32f) uniform readonly image2D tPrev;
+layout(binding = 34, rg32ui) uniform uimage2D gbufMirror;
 
 struct RayEntry {
     uint pix;
@@ -80,7 +86,65 @@ void main() {
     float tS = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
     if (tS > 1e29) return;
 
-    uint at = atomicAdd(mirrorCount, 1u);
-    if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
-    if (at < uint(mirrorRays.length())) mirrorRays[at] = MirrorRay(which | (mat << 23), tS);
+    // Where the walk may begin. A ray up off water has nothing to start
+    // it but the water - the eye's rays begin close in front of what the
+    // pixels around saw last frame, and that is most of why they are
+    // cheap: such a ray crosses a shore's forest to what it mirrors, or
+    // to nothing, in three times the turns one of the eye's takes. But
+    // what the same water mirrored last frame is known. The point of the
+    // surface this ray leaves is found in last frame's picture; if that
+    // pixel showed the surface too, what the rays off it and off the
+    // cells beside it met is where this one's walk begins - short of the
+    // nearest of them, or not at all if none met anything.
+    //
+    // (What they met may not be what this ray would. Something new
+    // comes into an image by way of its edge - the pixels beside - but
+    // not only so: and one ray in eight is walked from the water whatever
+    // is known, more as the image slides faster over the water than the
+    // pixels beside can follow - all of them from four pixels a frame. A
+    // thing that no ray near met is in the image an eighth of a second
+    // late.)
+    uint hint = 0u;
+    if (pc.cloudN.w > 0.5) {
+        vec3 v0 = camDelta() + dir * tS;
+        vec2 was;
+        float dist;
+        if (toPrev(v0, vec2(res), was, dist) && all(greaterThanEqual(was, vec2(0.0)))
+            && all(lessThan(was, vec2(res)))) {
+            float tp = imageLoad(tPrev, ivec2(was)).r;
+            // (the surface, by its level: resolve.comp, fetchMirror)
+            if (tp < 1e29 && abs(prevRay(floor(was) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp)) {
+                float slide = pc.tops.z / max(tS * 2.0 * pc.params.x / pc.params.w, 1e-3);
+                uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x3D1u);
+                if (rand01(rng) >= clamp(0.25 * slide, 0.125, 1.0)) {
+                    // (that pixel's and those two pixels to each side of it)
+                    ivec2 c = ivec2(was);
+                    ivec2 last = ivec2(res) - 1;
+                    float near = 1e30;
+                    for (int k = 0; k < 5; k++) {
+                        ivec2 cc = clamp(c + 2 * ivec2(k == 1 ? -1 : (k == 2 ? 1 : 0), k == 3 ? -1 : (k == 4 ? 1 : 0)),
+                                         ivec2(0), last);
+                        uint far = (imageLoad(gbufMirror, cc).g >> 22) & 511u;
+                        if (far != 0u) near = min(near, mirrorDistMetres(far));
+                    }
+                    hint = near > 1e29 ? 1u : mirrorHint(0.85 * near - 0.5);
+                }
+            }
+        }
+    }
+
+    if (hint == 1u) {
+        // nothing to meet: no ray
+        imageStore(gbufMirror, ivec2(pix), uvec4(0u));
+        return;
+    }
+    if (hint == 0u) {
+        uint at = atomicAdd(mirrorCount, 1u);
+        if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
+        mirrorRays[at] = MirrorRay(which, tS);
+    } else {
+        uint at = atomicAdd(mirrorCountB, 1u);
+        if ((at & 63u) == 0u) atomicAdd(mirrorGroupsB, 1u);
+        mirrorRays[uint(mirrorRays.length()) - 1u - at] = MirrorRay(which | (hint << 23), tS);
+    }
 }

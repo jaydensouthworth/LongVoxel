@@ -4,15 +4,22 @@
 // those rays found. After frame.glsl.
 
 #ifdef MIRROR_LIST
-// The pixels to send a mirrored ray for. The head of the buffer is the
-// dispatch of mirror.comp over the list (groups of 64, 1, 1 - the
+// The pixels to send a mirrored ray for, in two lists: those whose ray is
+// walked from the water, from the front of the buffer, and those whose
+// walk begins part-way out (mirrorHint, below), from the back. Each list's
+// head is the dispatch of mirror.comp over it (groups of 64, 1, 1 - the
 // renderer sets the ones, and zeroes the rest, each frame), so that a
 // frame with no water in it sends none. There is room for every ray a
-// frame can trace.
+// frame can trace, and a ray is in one list or the other.
+//
+// (Two, because a group of lanes takes as long as the longest walk in it.
+// In one list, as the pixels come, every group had a ray or two to walk
+// from the water: sparing seven rays in ten the walk, and starting half
+// the rest part-way, left the pass exactly as long as it was.)
 struct MirrorRay {
     // which ray: its cell of the traced grid (x | y << 12), or - bit 31
-    // set - its place among the holes; and in bits 23 to 30 the material
-    // of the surface it met
+    // set - its place among the holes; and in bits 23 to 30 where its
+    // walk may begin (mirrorHint, below)
     uint ray;
     float tS; // where it met the surface (near voxels)
 };
@@ -20,6 +27,9 @@ layout(std430, binding = 35) buffer MirrorList {
     uint mirrorGroups;
     uint mirrorOnes[2];
     uint mirrorCount;
+    uint mirrorGroupsB;
+    uint mirrorOnesB[2];
+    uint mirrorCountB;
     MirrorRay mirrorRays[];
 };
 #endif
@@ -40,6 +50,19 @@ float mirrorLevel(vec3 dir, float f0) {
 const float MIRROR_ASK = 0.024;
 const float MIRROR_SHOW = 0.025;
 
+// Where a mirrored ray's walk may begin, by what the rays off the same
+// water met last frame (mirrorlist.comp), in eight bits: 0, at the
+// surface - nothing is known; 1, nowhere - they met nothing, and nor will
+// it; else 10 cm * 1.0565^(code - 2) out, to 110 km. (Down to the code
+// below: a walk begun early costs turns, one begun late misses what it
+// began behind.)
+uint mirrorHint(float metres) {
+    return 2u + uint(clamp(floor(log(max(metres, 0.1) * 10.0) * (1.0 / 0.0549644)), 0.0, 253.0));
+}
+float mirrorHintMetres(uint code) {
+    return 0.1 * exp(float(code - 2u) * 0.0549644);
+}
+
 // How far off the image stands, in nine bits: 0 for no image (the ray
 // met nothing: sky), else 5 cm * 1.03^(code - 1), to 175 km.
 uint mirrorDistCode(float metres) {
@@ -49,7 +72,9 @@ float mirrorDistMetres(uint code) {
     return 0.05 * exp(float(code - 1u) * 0.0295588);
 }
 
-// What a mirrored ray met, in the two words kept of it for a pixel:
+// What a mirrored ray met, in the two words kept of it - at its pixel, for
+// whichever pixel shows the same water next (see mirror.comp: the walk is
+// a frame behind the picture):
 //   r: albedo, 8 bits a channel (its square root) | sun reaching it << 24
 //   g: normal, octahedral 7 + 7 bits | sky reaching it << 14
 //      | mirrorDistCode << 22 | foliage << 31

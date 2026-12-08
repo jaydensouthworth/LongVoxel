@@ -12,13 +12,15 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "wind.glsl"
 #include "water.glsl"
 #include "mirror.glsl"
+#include "reproject.glsl"
 
 // the ray's depth: beside its G-buffer entry for a pattern ray, at its
 // pixel for one traced out of turn (trace.comp)
 layout(binding = 5, r32f) uniform readonly image2D tImg;
 layout(binding = 27, r32f) uniform readonly image2D tRay;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
-// what a pixel of water mirrors (mirror.comp)
+// what the water mirrored, pixel by pixel, when a ray was last sent up
+// off it there (mirror.comp)
 layout(binding = 34, rg32ui) uniform readonly uimage2D gbufMirror;
 // The colour of a pattern ray goes where its G-buffer entry is, beside
 // its neighbours'; of a ray traced out of turn, to its pixel. (One image
@@ -109,8 +111,27 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         // matter, and no ray was sent for one: the sky serves)
         float show = smoothstep(0.04, 0.08, fres);
         float reach = 1e9; // how far the mirrored ray goes before it meets something
-        if (show > 0.0 && mirrorLevel(dir, m.f0) > MIRROR_SHOW) {
-            uvec2 mg = imageLoad(gbufMirror, gAt).rg;
+        if (show > 0.0 && mirrorLevel(dir, m.f0) > MIRROR_SHOW && pc.misc.x > 0.5) {
+            // The ray up off this point of the surface is walked after
+            // the picture is shaded (mirror.comp): what is shown is what
+            // the ray off the same water met last - kept at the pixel
+            // that showed this point in last frame's picture.
+            //
+            // (Whatever that pixel is taken to have shown. Asked first
+            // whether it showed the surface, by last frame's depth there:
+            // but a pixel of water seen between two trunks has, on the
+            // frames it is not traced, the depth of a trunk beside it -
+            // and it showed sky for its image, a bright speck in every
+            // gap of a shore's trees. What is kept at a pixel that was
+            // not water is the image from when it last was: wrong for
+            // the frame or two before the ray sent from here lands.)
+            uvec2 mg = uvec2(0u);
+            vec2 was;
+            float d0;
+            if (toPrev(camDelta() + dir * tSurface, pc.params.zw, was, d0)
+                && all(greaterThanEqual(was, vec2(0.0))) && all(lessThan(was, pc.params.zw))) {
+                mg = imageLoad(gbufMirror, ivec2(was)).rg;
+            }
             uint far = (mg.y >> 22) & 511u;
             if (far != 0u) {
                 float image = mirrorDistMetres(far);

@@ -1,7 +1,16 @@
 #version 460
 // What water mirrors, by a ray sent up off its surface for every ray that
-// met it (mirror.glsl): what that ray met, kept for the shade pass to
-// light.
+// met it (mirror.glsl): what that ray met, kept at its pixel for the shade
+// pass to light.
+//
+// A frame behind. The longest of these walks is a hundred turns and more,
+// one waiting on the one before, and a pass is not done until its longest
+// ray is: with the picture waiting on it, a few rays off the far end of a
+// lake cost 0.4 ms of every frame that had them, whatever the rest did.
+// So the picture does not wait. These rays are walked while the frame is
+// being resolved, and what they meet is shown by whichever pixel sees the
+// same water next frame (shade.comp looks for it where that water was) -
+// at rest the same pixel, the next time it is traced.
 //
 // The image used to be read out of the last frame's picture, along the
 // mirrored ray's trace across the screen - a few reads, and nothing to
@@ -21,29 +30,35 @@
 // dispatch at all when no water is seen.
 //
 // What it costs, on the frame as a whole and at a quarter of the image
-// traced: nothing that can be measured with no water in view; 0.3 to
-// 0.5 ms looking down on a lake that fills a third of the picture, 0.8
-// looking across one at a low angle, 0.25 for a few lakes far off, and
-// 0.45 on the benchmark flight. It is the near tree's walk that costs,
-// and not by the ray: at a sixteenth of the image traced, with a quarter
-// of the rays, the flight pays 0.55. The rays off the far end of a lake
-// leave it at a degree or less, and at every level of the tree such a
-// ray stays in the nodes that hold the water until it has climbed a
-// quarter of their height - nineteen nodes to a level at three quarters
-// of a degree, four levels of them across a lake, a turn each and each
-// waiting on the one before. The first thousand rays listed, which are
-// those, cost 0.2 ms however many follow. What would spare them is a
-// node saying how high its content stands in it, to more than the
-// quarter its mask tells: the ray would be over a lake's nodes from its
-// second step.
+// traced: nothing that can be measured with no water in view; 0.24 ms on
+// the benchmark flight, 0.25 to 0.5 looking across a lake at a low angle,
+// 0.2 looking down on one, 0.13 for a few lakes far off. Twice that when
+// the picture waited for these rays, every one of them walked from the
+// water (2026-12-08). What brought it down, and what did not:
 //
-// (Tried besides, 2026-12-08. A ray for every other cell of the traced
-// grid, the rest showing what the cell beside them met: a quarter less on
-// the flight, and at rest the image was drawn out in streaks, across or
-// up and down as the cells shared - not kept. A limit to the walk's
-// turns: 256 changes nothing, 128 saves a third of it and loses the
-// image of a far shore's foot, which is what a lake is looked across
-// for.)
+// - The picture not waiting (above), and the rays in two lists by how
+//   long a walk they have (mirror.glsl): a group of lanes takes as long
+//   as its longest lane, and the pass as long as its longest group.
+//   Nothing that shortened the rays' walks on average had shortened the
+//   pass by anything until then - seven rays in ten spared the walk
+//   altogether left it exactly as long.
+// - A walk begun where last frame's rays off the same water show the way
+//   to be clear (mirrorlist.comp): on the flight half the rays are told
+//   there is nothing to meet and send none, a third start part-way out.
+// - Not kept: a table of how high content stands, column by column, for
+//   the ray to cross instead of the tree (it spared two rays in five and
+//   cut the rest's turns by a quarter; the crossing cost what the turns
+//   did, and every group still had its long lane). The walk begun where
+//   last frame's picture shows the eye to have looked through the ray
+//   already (a hundred steps across that picture cost more than the four
+//   turns they saved). A ray for every other cell of the traced grid,
+//   the rest showing the cell beside them: at rest the image was drawn
+//   out in streaks. A walk no longer than 128 turns: it loses the image
+//   of a far shore's foot.
+// - Not the cause, though it looked it: a ray off a lake at a degree or
+//   less running along inside the nodes that hold the water. Begun eight
+//   metres up, past all of that, the walks cost the same. They cost
+//   their turns over the land beyond.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -58,6 +73,7 @@ layout(local_size_x = 64) in;
 #include "mirror.glsl"
 
 layout(binding = 34, rg32ui) uniform writeonly uimage2D gbufMirror;
+layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 
 struct RayEntry {
     uint pix;
@@ -66,11 +82,15 @@ struct RayEntry {
     float tGap1;
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+layout(push_constant) uniform PassParams {
+    uint unused;
+    uint list; // which of the two lists this dispatch walks (mirror.glsl)
+} pp;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= min(mirrorCount, uint(mirrorRays.length()))) return;
-    MirrorRay e = mirrorRays[i];
+    if (i >= (pp.list == 0u ? mirrorCount : mirrorCountB)) return;
+    MirrorRay e = mirrorRays[pp.list == 0u ? i : uint(mirrorRays.length()) - 1u - i];
     uvec2 pix;
     ivec2 gAt;
     if ((e.ray & (1u << 31)) != 0u) {
@@ -87,7 +107,9 @@ void main() {
     }
     uvec2 res = uvec2(pc.params.zw);
     vec3 dir = pixelRay(pix);
-    float f0 = materials[(e.ray >> 23) & 0xFFu].f0;
+    // (where the walk may begin: mirror.glsl, mirrorHint)
+    uint hint = (e.ray >> 23) & 0xFFu;
+    float f0 = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu].f0;
     float tS = e.tS;
 
     vec3 ro = pc.pos.xyz / VOXEL_M;
@@ -98,7 +120,7 @@ void main() {
     // (at a steep look the mirror is too faint for its image to matter:
     // the sky serves - shade.comp)
     if (fres <= 0.04) {
-        imageStore(gbufMirror, gAt, uvec4(0u));
+        imageStore(gbufMirror, ivec2(pix), uvec4(0u));
         return;
     }
     vec3 r = reflect(dir, nw);
@@ -113,48 +135,40 @@ void main() {
     float farScale = pc.misc3.z;
     float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
     float tTop = r.y > 1e-6 ? (pc.tops.x - roR.y) / r.y : 1e30;
-    // (Tried, 2026-12-08: a table of how high content stands, column by
-    // column of 64 m, from the content's own account of itself - the ray
-    // crossing the table, coarser cells where it is well clear, and
-    // walked through the tree only between the first column it is not
-    // above and the last. Looking down on a lake it spared two rays in
-    // five the walk and took the rest from 33 turns to 24; across one at
-    // a low angle, and on the benchmark flight, every ray passes under
-    // the tops of a far shore's trees and is walked, 61 turns down to 48.
-    // The frame was no shorter for it - 3.29 ms and 3.31 on the flight:
-    // crossing the table cost what the turns did. It is turns that these
-    // rays cost, at the price the eye's rays pay for theirs: fewer rays,
-    // or coarser cells, is what would make them cheaper.)
-    // (And: the walk begun where last frame's picture shows
-    // the eye to have looked through the ray already - the ray followed
-    // across that picture a pixel at a time, a hundred pixels at most,
-    // against the held near depths. It put the start 75 m out on a lake
-    // seen at a low angle and saved four turns of forty: by then the ray
-    // is ten metres up, and still inside the nodes of 64 m and 256 m
-    // that hold the lake. The hundred steps cost more than the turns:
-    // 0.25 ms slower with a lake in view.)
-    Hit h = traceClear(0u, pc.misc.y, roR, r, lodK, tS + 0.02, min(tHand, tTop), 1e30, 1e30);
-    float scale = 1.0; // hit-space units -> near voxels
-    vec3 roH = roR;
-    uint tree = 0u;
-    if (!h.valid && farOn) {
-        // ... and on into the far tree, as the eye's rays go (trace.comp)
-        uint farRoot = floatBitsToUint(pc.misc3.x);
-        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
-        vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
-        vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
-        vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
-        float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
-        float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), tS) / farScale;
-        float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;
-        h = traceClear(farRoot, farS, roF, r, lodK, tCont, tTopF, 1e30, 1e30);
-        scale = farScale;
-        roH = roF;
-        tree = 1u;
+    float from = tS + 0.02;
+    if (hint >= 2u) from = max(from, tS + mirrorHintMetres(hint) / VOXEL_M);
+    Hit h;
+    float scale; // hit-space units -> near voxels
+    vec3 roH;
+    uint tree;
+    for (int again = 0; again < 2; again++) {
+        h = traceClear(0u, pc.misc.y, roR, r, lodK, from, min(tHand, tTop), 1e30, 1e30);
+        scale = 1.0;
+        roH = roR;
+        tree = 0u;
+        if (!h.valid && farOn) {
+            // ... and on into the far tree, as the eye's rays go (trace.comp)
+            uint farRoot = floatBitsToUint(pc.misc3.x);
+            float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+            vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+            vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
+            vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
+            float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
+            float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), from) / farScale;
+            float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;
+            h = traceClear(farRoot, farS, roF, r, lodK, tCont, tTopF, 1e30, 1e30);
+            scale = farScale;
+            roH = roF;
+            tree = 1u;
+        }
+        // (begun inside what it met: what was known put the start too
+        // far out - again, from the water)
+        if (hint < 2u || again == 1 || !h.valid || h.t * scale >= from - 0.5) break;
+        from = tS + 0.02;
     }
     // (nothing, or more water: the sky)
     if (!h.valid || h.clear) {
-        imageStore(gbufMirror, gAt, uvec4(0u));
+        imageStore(gbufMirror, ivec2(pix), uvec4(0u));
         return;
     }
 
@@ -222,6 +236,6 @@ void main() {
             }
         }
     }
-    imageStore(gbufMirror, gAt,
+    imageStore(gbufMirror, ivec2(pix),
                uvec4(packMirror(albedo, n, light, (h.t * scale - tS) * VOXEL_M, h.foliage), 0u, 0u));
 }
