@@ -14,6 +14,14 @@
 # their surface is, grass stopped shading the turf it stands on, and the
 # far forest's cover went by its crowns: rock 24-31 apart, meadow 17-20,
 # thin forest 11-17.)
+# (Still apart, 2026-12-08: a valley's forest seen from 4.6 km up,
+# `--view-pos 30128,6000,30788 --yaw 225 --pitch -14`, in the bands
+# nearest the camera, 6-10 - where sixteen-metre blocks of four-metre
+# forest columns begin to be drawn as one cell each, at about 8 km. The
+# materials agree; the columns stand at their trees' heights and are a
+# fifth in each other's shade, and a block drawn as one is not. A darker
+# mix for the coarser, sampled columns does not touch it - those begin
+# at 31 km - and would only set them apart from the blocks drawn as one.)
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"
 label=$1; shift
 ./target/release/voxel "$@" --frames 500 --settle --no-effects --out $S/lodlight_${label}_full.png 2>&1 | grep -iE 'error|panic'
