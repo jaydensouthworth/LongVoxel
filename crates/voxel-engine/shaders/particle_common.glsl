@@ -60,3 +60,48 @@ vec3 particleAt(ParticleDrawParams d, uint n, out uint line, out float k, out ui
     line = (uint(copy.x) & 0xFFFu) | ((uint(copy.y) & 0xFFFu) << 12) | ((uint(d.pad.x) & 15u) << 24);
     return vec3(r.x * size.x, y, r.y * size.z) + d.boxCentre.xyz;
 }
+
+// ---- Simulated particles (effects.rs: ParticleEffect) ----
+// Kept in a ring: new ones are written after the last, the oldest are
+// overwritten if there is no room, and the frame works on the stretch of
+// the ring that can still hold a live one.
+
+struct Particle {
+    vec4 posAge;  // xyz = where it is, from the particles' origin (m); w = its age (s)
+    vec4 velLife; // xyz = velocity (m/s); w = how long it lives (s; 0: it is dead)
+    vec4 misc;    // x = which effect, y = bits of its own (as a float's), z = 1: stuck, 2: afloat, w = its size against the effect's
+};
+
+struct EffectParams {
+    vec4 shape;     // xyz = half-sizes, or x = radius; w = 0 point, 1 ball, 2 box, 3 disc
+    vec4 dir;       // xyz = the way it sets out; w = spread (0..1)
+    vec4 speedLife; // xy = speed between (m/s); zw = life between (s)
+    vec4 forces;    // x = gravity (m/s2, down), y = drag (1/s), z = share of the wind, w = wandering (m/s2)
+    vec4 size;      // x = at first, y = at last (m); z = streak (s); w = glow
+    vec4 color0;
+    vec4 color1;
+    vec4 flags;     // x = on meeting the world: 0 nothing, 1 dies, 2 sticks, 3 bounces; y = share of speed kept; z = begins: 0 where emitted, 1 on what is below, 2 on foliage, 3 on water; w = 1: lies flat
+    vec4 more;      // x = how much it is lit by the scene (0: it shines), y = 1: floats on water, z = how far down it looks for its surface (m), w = how near the eye it meets the world (m)
+};
+
+struct SimEntry {
+    vec4 posScale; // xyz = the emitter, from the origin (m); w = its scale
+    uvec4 ids;     // x = which effect, y = a seed
+};
+
+struct SimFrame {
+    vec4 shiftDt;  // xyz = how far the origin has moved (to add to every place); w = the frame's time step (s)
+    vec4 camTime;  // xyz = the camera, from the origin (m); w = time (s)
+    vec4 origin;   // xyz = the origin (world m); w = the wind's speed (m/s)
+    uvec4 window;  // x = the first of the ring's particles to work on, y = how many, z = how many are new, w = the ring's size less one
+    SimEntry entries[64];
+    uvec2 spawn[8192]; // for each new particle: x = which entry, y = its place in the ring
+};
+
+layout(std430, set = 1, binding = 2) readonly buffer EffectTable { EffectParams effectTable[]; };
+layout(std430, set = 1, binding = 3) readonly buffer SimFrames { SimFrame simFrames[2]; };
+#ifdef PARTICLES_WRITE
+layout(std430, set = 1, binding = 4) buffer ParticlePool { Particle pool[]; };
+#else
+layout(std430, set = 1, binding = 4) readonly buffer ParticlePool { Particle pool[]; };
+#endif

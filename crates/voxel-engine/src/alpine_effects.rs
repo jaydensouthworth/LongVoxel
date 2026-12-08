@@ -3,7 +3,10 @@
 //! changing it does not make a new world.)
 
 use crate::alpine::AlpineSource;
-use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone, Splash, Wind, WindZone};
+use crate::effects::{
+    Cloud, Collide, Effects, EmitShape, Emitter, ParticleEffect, ParticleKind, ParticleZone, Snap,
+    Splash, Wind, WindZone,
+};
 
 /// Where the scene's rain falls, from its spawn point: on the near shore
 /// of the lake below it, to the right of where the camera starts out
@@ -77,6 +80,121 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         lands: true,
         splash: None,
     };
+    // Leaves the storm tears from the trees: each begins on a tree (found
+    // by a ray down from above the forest), is carried off by the wind,
+    // tumbling, and comes to rest on whatever it meets - ground, bough,
+    // or the lake, where it floats on.
+    let leaves = ParticleEffect {
+        name: "storm leaves".into(),
+        shape: EmitShape::Box([85.0, 5.0, 85.0]),
+        snap: Snap::Foliage,
+        snap_reach_m: 45.0,
+        rate: 260.0,
+        burst: 0,
+        life_s: [6.0, 11.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.6,
+        speed: [0.4, 1.8],
+        gravity: 1.5,
+        drag: 1.1,
+        wind: 0.9,
+        turbulence: 7.0,
+        collide: Collide::Stick,
+        floats: true,
+        size_m: [0.07, 0.07],
+        color: [[0.42, 0.50, 0.13, 1.0], [0.46, 0.36, 0.10, 0.0]],
+        streak_s: 0.0,
+        flat: false,
+        glow: 0.0,
+        lit: 1.0,
+        range_m: 320.0,
+        collide_m: 140.0,
+    };
+    // Flecks of foam the storm raises on the lake: they begin on water
+    // (and not at all where there is none below), lie on it, and drift
+    // with the wind.
+    let foam = ParticleEffect {
+        name: "lake foam".into(),
+        shape: EmitShape::Box([75.0, 1.0, 75.0]),
+        snap: Snap::Water,
+        snap_reach_m: 14.0,
+        rate: 900.0,
+        burst: 0,
+        life_s: [3.0, 7.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.0,
+        speed: [0.0, 0.0],
+        gravity: 0.0,
+        drag: 0.0,
+        wind: 0.8,
+        turbulence: 0.0,
+        collide: Collide::None,
+        floats: true,
+        size_m: [0.10, 0.26],
+        color: [[0.92, 0.96, 1.0, 0.75], [0.92, 0.96, 1.0, 0.0]],
+        streak_s: 0.0,
+        flat: true,
+        glow: 0.25,
+        lit: 1.0,
+        range_m: 340.0,
+        collide_m: 0.0,
+    };
+    // Motes in the sun, in the calm meadow: they drift and wander, and
+    // are gone where they touch anything.
+    let motes = ParticleEffect {
+        name: "motes".into(),
+        shape: EmitShape::Sphere(16.0),
+        snap: Snap::None,
+        snap_reach_m: 0.0,
+        rate: 110.0,
+        burst: 600,
+        life_s: [6.0, 12.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 1.0,
+        speed: [0.05, 0.3],
+        gravity: -0.03,
+        drag: 0.8,
+        wind: 0.25,
+        turbulence: 1.3,
+        collide: Collide::Die,
+        floats: false,
+        size_m: [0.028, 0.028],
+        color: [[1.0, 0.95, 0.62, 0.9], [1.0, 0.9, 0.5, 0.0]],
+        streak_s: 0.0,
+        flat: false,
+        glow: 0.85,
+        lit: 0.15,
+        range_m: 110.0,
+        collide_m: 45.0,
+    };
+    // Sparks: a burst that falls and bounces off whatever it meets (the
+    // viewer's B key throws one ahead of the camera).
+    let sparks = ParticleEffect {
+        name: "sparks".into(),
+        shape: EmitShape::Sphere(0.15),
+        snap: Snap::None,
+        snap_reach_m: 0.0,
+        rate: 0.0,
+        burst: 500,
+        life_s: [0.8, 2.4],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.85,
+        speed: [2.5, 9.0],
+        gravity: 9.8,
+        drag: 0.5,
+        wind: 0.1,
+        turbulence: 0.0,
+        collide: Collide::Bounce(0.5),
+        floats: false,
+        size_m: [0.035, 0.02],
+        color: [[1.0, 0.82, 0.35, 1.0], [0.9, 0.2, 0.05, 0.0]],
+        streak_s: 0.035,
+        flat: false,
+        glow: 1.0,
+        lit: 0.0,
+        range_m: 200.0,
+        collide_m: 120.0,
+    };
     let base = ground + 150.0;
     let zone = |kind| ParticleZone {
         kind,
@@ -88,7 +206,8 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
     };
     Effects {
         particle_kinds: vec![rain, rain_far],
-        particle_zones: vec![zone(0), zone(1)],
+        // (diagnostic: LV_NO_RAIN leaves the rain out, to see what else is in the air)
+        particle_zones: if std::env::var_os("LV_NO_RAIN").is_some() { Vec::new() } else { vec![zone(0), zone(1)] },
         // the cloud it falls from: wider than the rain
         clouds: vec![Cloud {
             base: [x, base, z],
@@ -114,6 +233,26 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             radius_m: 190.0,
             extra: 1.6,
         }],
+        particle_effects: vec![leaves, foam, motes, sparks],
+        emitters: vec![
+            // over the storm's trees, and its water
+            Emitter {
+                effect: 0,
+                pos: [x, ground + 30.0, z],
+                scale: 1.0,
+            },
+            Emitter {
+                effect: 1,
+                pos: [x - 45.0, source.water_level() + 6.0, z - 45.0],
+                scale: 1.0,
+            },
+            // in the meadow by the spawn point
+            Emitter {
+                effect: 2,
+                pos: [spawn[0] - 20.0, source.height_m(spawn[0] - 20.0, spawn[2] - 8.0, 1.0).0 + 1.6, spawn[2] - 8.0],
+                scale: 1.0,
+            },
+        ],
     }
 }
 
@@ -193,6 +332,16 @@ pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
             true,
         ),
         stop(
+            "leaves the storm tears from the trees: each lands where a ray says it does; foam drifts on the lake",
+            stand(sx + 18.0, sz - 24.0, 2.2),
+            240.0,
+            2.0,
+            10.0,
+            0.4,
+            -2.0,
+            true,
+        ),
+        stop(
             "away from the storm, a breeze: the same grass at head height",
             stand(spawn[0] - 14.0, spawn[2] - 6.0, 1.1),
             200.0,
@@ -200,6 +349,16 @@ pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
             9.0,
             0.4,
             2.0,
+            true,
+        ),
+        stop(
+            "motes in the sun: simulated particles, wandering, gone where they touch a leaf (B throws sparks)",
+            stand(spawn[0] - 20.0, spawn[2] - 8.0, 1.5),
+            215.0,
+            -4.0,
+            10.0,
+            0.3,
+            3.0,
             true,
         ),
     ]

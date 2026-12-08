@@ -2,7 +2,7 @@
 
 use crate::effects::Effects;
 use crate::gpu::{Buffer, Gpu, Image};
-use crate::particles::{particle_draws, ParticleDraw, ParticleRenderer};
+use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
 use anyhow::{Context as _, Result};
@@ -60,7 +60,7 @@ fn overlay(
     dset: vk::DescriptorSet,
     parity: usize,
     frame_no: u64,
-    draws: &[ParticleDraw],
+    draws: &ParticleFrame,
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
     if draws.is_empty() {
@@ -149,26 +149,27 @@ impl HeadlessRenderer {
         Ok(())
     }
 
-    fn draws(&mut self, setup: &FrameSetup) -> Vec<ParticleDraw> {
+    fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
         let p = setup.camera.pos;
-        let draws = particle_draws(
+        let draws = self.particles.prepare(
+            self.inner.next_parity(),
             &self.effects,
             &setup.camera,
             [p.x as f64, p.y as f64, p.z as f64],
             self.inner.width as f32 / self.inner.height as f32,
             setup.time_s,
-        );
+            self.inner.wind_speed(),
+        )?;
         self.overlaid = !draws.is_empty();
         self.frames += 1;
-        draws
+        Ok(draws)
     }
 
     /// Render one frame, wait for it, and return its per-pass GPU times.
     /// Frames accumulate exactly as in the viewer (temporal resolve,
     /// lighting cache), so a run of them converges to a still.
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
-        let draws = self.draws(setup);
-        self.particles.prepare(self.inner.next_parity(), &draws)?;
+        let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
@@ -193,8 +194,7 @@ impl HeadlessRenderer {
         packets: &[crate::stream::Packet],
         setup: &FrameSetup,
     ) -> Result<PassTimes> {
-        let draws = self.draws(setup);
-        self.particles.prepare(self.inner.next_parity(), &draws)?;
+        let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let inner = &mut self.inner;
         if !packets.is_empty() {

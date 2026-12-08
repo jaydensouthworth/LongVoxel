@@ -20,6 +20,7 @@ layout(location = 0) in float vDist;
 layout(location = 1) in vec4 vColor;
 layout(location = 2) in vec2 vAt;
 layout(location = 3) flat in vec3 vShape;
+layout(location = 4) flat in float vGlow;
 
 // (colour times strength, and how much of what is behind is covered)
 layout(location = 0) out vec4 outColor;
@@ -27,10 +28,19 @@ layout(location = 0) out vec4 outColor;
 void main() {
     // (the frame may have been traced at another size than it is shown at)
     float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * pc.params.zw / pp.target)).r * VOXEL_M;
-    float glow = draws[pp.draw].misc.w;
+    float glow = vGlow;
     float a;
     vec3 col = vColor.rgb;
-    if (vShape.x > 0.5) {
+    if (vShape.x > 2.5) {
+        // a square facing the eye: gone over the last two voxels before
+        // a surface
+        a = vColor.a * clamp((scene - vDist) * 8.0, 0.0, 1.0);
+    } else if (vShape.x > 1.5) {
+        // a square lying on what it landed on: seen unless something
+        // stands in front
+        if (vDist > scene + 0.25) discard;
+        a = vColor.a;
+    } else if (vShape.x > 0.5) {
         // A splash: a ring spreading over what the drop landed on, drawn
         // in squares - of the size a voxel is, as everything here is. It
         // lies on the surface: seen unless something stands in front.

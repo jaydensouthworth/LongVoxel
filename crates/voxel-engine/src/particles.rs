@@ -16,7 +16,7 @@
 //!   few thousand particles a frame in turn (`shaders/landing.comp`). The
 //!   particle is not drawn below it, and its splash is drawn there.
 
-use crate::effects::Effects;
+use crate::effects::{Collide, Effects, EmitShape, Snap};
 use crate::gpu::{Buffer, Gpu};
 use crate::types::Camera;
 use anyhow::{Context as _, Result};
@@ -61,6 +61,59 @@ const SLOTS: u32 = 4;
 const MAX_DRAWS: usize = 16;
 /// Particles whose landing is found each frame, per draw.
 const LANDINGS_A_FRAME: u32 = 4096;
+
+/// Simulated particles (`ParticleEffect`): how many the ring holds (a
+/// power of two), how many kinds, and how many can begin in one frame
+/// from how many emitters. (As in particle_common.glsl.)
+const POOL: u32 = 1 << 17;
+const MAX_EFFECTS: usize = 32;
+const MAX_SPAWN: usize = 8192;
+const MAX_ENTRIES: usize = 64;
+/// Bytes of a particle, of an effect's parameters, and of one frame's
+/// orders to the simulation (`SimFrame`).
+const PARTICLE_BYTES: u64 = 48;
+const EFFECT_BYTES: usize = 144;
+const SIM_FRAME_BYTES: usize = 64 + MAX_ENTRIES * 32 + MAX_SPAWN * 8;
+
+/// What the simulated particles do this frame.
+#[derive(Clone, Copy, Default)]
+struct SimStep {
+    /// How many of the ring's particles may be alive, and how many begin.
+    window: u32,
+    spawned: u32,
+}
+
+/// The simulated particles' side of things that is kept on the CPU:
+/// where the ring's next free place is, how many were begun lately (what
+/// can still be alive), each emitter's fraction of a particle owed.
+struct Sim {
+    head: u32,
+    begun_lately: std::collections::VecDeque<(f64, u32)>,
+    owed: Vec<f32>,
+    begun: Vec<bool>,
+    /// Places are kept from an origin near the camera (a float is not
+    /// fine enough for them from the world's corner): it moves in steps
+    /// of 256 m, and every particle's place is shifted when it does.
+    origin: Option<[f64; 3]>,
+    last_time: Option<f64>,
+    /// Effects to begin once, where asked (`ParticleRenderer::burst`).
+    bursts: Vec<(usize, [f64; 3], f32)>,
+}
+
+/// A frame's particles, as `prepare` worked them out and `record` draws
+/// them.
+#[derive(Clone, Default)]
+pub struct ParticleFrame {
+    draws: Vec<ParticleDraw>,
+    sim: SimStep,
+}
+
+impl ParticleFrame {
+    /// Nothing to draw or to move this frame.
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty() && self.sim.window == 0 && self.sim.spawned == 0
+    }
+}
 
 /// What there is to draw from where the camera is, at `time_s`: one entry
 /// for each zone with particles within their range of the camera.
@@ -206,6 +259,14 @@ pub struct ParticleRenderer {
     draws: Buffer,
     /// See `landing.comp`.
     landings: Buffer,
+    /// Simulated particles: the pipeline that begins and moves them
+    /// (`psim.comp`), the ring they are kept in, the effects' parameters,
+    /// and each frame's orders (two frames may be in flight).
+    sim_pipeline: vk::Pipeline,
+    pool_buf: Buffer,
+    effect_table: Buffer,
+    sim_frames: Buffer,
+    sim: Sim,
 }
 
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -231,12 +292,33 @@ impl ParticleRenderer {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        // (nothing is known of any particle yet)
-        let raw = landings.raw;
-        gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw, 0, vk::WHOLE_SIZE, 0) })?;
+        let pool_buf = gpu.create_buffer(
+            "particle-pool",
+            POOL as u64 * PARTICLE_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let effect_table = gpu.create_buffer(
+            "particle-effects",
+            (MAX_EFFECTS * EFFECT_BYTES) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let sim_frames = gpu.create_buffer(
+            "particle-sim",
+            (2 * SIM_FRAME_BYTES) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        // (nothing is known of any particle yet, and none is alive)
+        let (raw, raw_pool) = (landings.raw, pool_buf.raw);
+        gpu.one_shot(|d, cb| unsafe {
+            d.cmd_fill_buffer(cb, raw, 0, vk::WHOLE_SIZE, 0);
+            d.cmd_fill_buffer(cb, raw_pool, 0, vk::WHOLE_SIZE, 0);
+        })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -251,7 +333,7 @@ impl ParticleRenderer {
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[
                     vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
-                        descriptor_count: 2,
+                        descriptor_count: 5,
                     },
                 ]),
                 None,
@@ -261,7 +343,7 @@ impl ParticleRenderer {
                     .descriptor_pool(pool)
                     .set_layouts(&[set_layout]),
             )?[0];
-            let infos = [&draws, &landings].map(|b| {
+            let infos = [&draws, &landings, &effect_table, &sim_frames, &pool_buf].map(|b| {
                 [vk::DescriptorBufferInfo::default()
                     .buffer(b.raw)
                     .offset(0)
@@ -306,6 +388,22 @@ impl ParticleRenderer {
                 )
                 .map_err(|(_, e)| e)?[0];
             d.destroy_shader_module(landing, None);
+            let psim = gpu.create_shader_module(crate::shaders::PSIM)?;
+            let sim_pipeline = d
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(psim)
+                                .name(entry),
+                        )
+                        .layout(layout)],
+                    None,
+                )
+                .map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(psim, None);
 
             let vert = gpu.create_shader_module(crate::shaders::PARTICLE_VERT)?;
             let frag = gpu.create_shader_module(crate::shaders::PARTICLE_FRAG)?;
@@ -378,13 +476,45 @@ impl ParticleRenderer {
                 set,
                 draws,
                 landings,
+                sim_pipeline,
+                pool_buf,
+                effect_table,
+                sim_frames,
+                sim: Sim {
+                    head: 0,
+                    begun_lately: Default::default(),
+                    owed: Vec::new(),
+                    begun: Vec::new(),
+                    origin: None,
+                    last_time: None,
+                    bursts: Vec::new(),
+                },
             })
         }
     }
 
-    /// Hand over the parameters of the draws `record` will be given for
-    /// the frame of `parity` (before recording it).
-    pub fn prepare(&mut self, parity: usize, draws: &[ParticleDraw]) -> Result<()> {
+    /// Begin `effect` once at `pos` (world metres): its burst, and a
+    /// frame's worth of its rate, `scale` times over. For what happens
+    /// once - an impact, a blast - where an `Emitter` is a thing that
+    /// goes on.
+    pub fn burst(&mut self, effect: usize, pos: [f64; 3], scale: f32) {
+        self.sim.bursts.push((effect, pos, scale));
+    }
+
+    /// Work out the frame's particles for the camera at `cam_pos` (world
+    /// metres) and `time_s`, and hand their parameters to the GPU for the
+    /// frame of `parity`: what `record` is then to be given.
+    pub fn prepare(
+        &mut self,
+        parity: usize,
+        effects: &Effects,
+        cam: &Camera,
+        cam_pos: [f64; 3],
+        aspect: f32,
+        time_s: f64,
+        wind_speed: f32,
+    ) -> Result<ParticleFrame> {
+        let draws = particle_draws(effects, cam, cam_pos, aspect, time_s);
         let params: Vec<DrawParams> = draws.iter().take(MAX_DRAWS).map(|d| d.params).collect();
         let bytes: &[u8] = bytemuck::cast_slice(&params);
         let at = parity * MAX_DRAWS * std::mem::size_of::<DrawParams>();
@@ -392,7 +522,159 @@ impl ParticleRenderer {
             .mapped_slice_mut()
             .context("particle draws not mapped")?[at..at + bytes.len()]
             .copy_from_slice(bytes);
-        Ok(())
+        let sim = self.simulate(parity, effects, cam_pos, time_s, wind_speed)?;
+        Ok(ParticleFrame { draws, sim })
+    }
+
+    /// The simulated particles' frame: which emitters are in reach, how
+    /// many particles each begins, and which stretch of the ring can hold
+    /// live ones.
+    fn simulate(
+        &mut self,
+        parity: usize,
+        effects: &Effects,
+        cam_pos: [f64; 3],
+        time_s: f64,
+        wind_speed: f32,
+    ) -> Result<SimStep> {
+        let fxs = &effects.particle_effects;
+        if fxs.is_empty() {
+            return Ok(SimStep::default());
+        }
+        let sim = &mut self.sim;
+        let dt = sim.last_time.map_or(0.0, |l| (time_s - l).clamp(0.0, 0.1));
+        sim.last_time = Some(time_s);
+        // the origin: the camera, to the nearest 256 m
+        let want = cam_pos.map(|c| (c / 256.0).round() * 256.0);
+        let old = sim.origin.unwrap_or(want);
+        let shift: [f32; 3] = std::array::from_fn(|a| (old[a] - want[a]) as f32);
+        sim.origin = Some(want);
+
+        // the effects' parameters (as the shaders take them)
+        let mut table = vec![0f32; MAX_EFFECTS * EFFECT_BYTES / 4];
+        let mut longest = 0.1f32;
+        for (i, fx) in fxs.iter().take(MAX_EFFECTS).enumerate() {
+            longest = longest.max(fx.life_s[1]);
+            let (shape, kind) = match fx.shape {
+                EmitShape::Point => ([0.0; 3], 0.0),
+                EmitShape::Sphere(r) => ([r, 0.0, 0.0], 1.0),
+                EmitShape::Box(h) => (h, 2.0),
+                EmitShape::Disc(r) => ([r, 0.0, 0.0], 3.0),
+            };
+            let (meets, keeps) = match fx.collide {
+                Collide::None => (0.0, 0.0),
+                Collide::Die => (1.0, 0.0),
+                Collide::Stick => (2.0, 0.0),
+                Collide::Bounce(k) => (3.0, k),
+            };
+            let snap = match fx.snap {
+                Snap::None => 0.0,
+                Snap::Any => 1.0,
+                Snap::Foliage => 2.0,
+                Snap::Water => 3.0,
+            };
+            let row: [f32; 36] = [
+                shape[0], shape[1], shape[2], kind,
+                fx.direction[0], fx.direction[1], fx.direction[2], fx.spread,
+                fx.speed[0], fx.speed[1], fx.life_s[0], fx.life_s[1],
+                fx.gravity, fx.drag, fx.wind, fx.turbulence,
+                fx.size_m[0], fx.size_m[1], fx.streak_s, fx.glow,
+                fx.color[0][0], fx.color[0][1], fx.color[0][2], fx.color[0][3],
+                fx.color[1][0], fx.color[1][1], fx.color[1][2], fx.color[1][3],
+                meets, keeps, snap, fx.flat as u8 as f32,
+                fx.lit, fx.floats as u8 as f32, fx.snap_reach_m, fx.collide_m,
+            ];
+            table[i * 36..(i + 1) * 36].copy_from_slice(&row);
+        }
+        self.effect_table
+            .mapped_slice_mut()
+            .context("particle effects not mapped")?[..table.len() * 4]
+            .copy_from_slice(bytemuck::cast_slice(&table));
+
+        // who begins how many
+        sim.owed.resize(effects.emitters.len(), 0.0);
+        sim.begun.resize(effects.emitters.len(), false);
+        let mut entries: Vec<([f32; 4], [u32; 4])> = Vec::new();
+        let mut spawn: Vec<[u32; 2]> = Vec::new();
+        let seed = (time_s * 1000.0) as u32;
+        let mut begin = |effect: usize, pos: [f64; 3], scale: f32, n: u32, head: &mut u32| {
+            if n == 0 || entries.len() == MAX_ENTRIES {
+                return;
+            }
+            let rel: [f32; 3] = std::array::from_fn(|a| (pos[a] - want[a]) as f32);
+            let entry = entries.len() as u32;
+            entries.push(([rel[0], rel[1], rel[2], scale], [effect as u32, seed.wrapping_add(entry * 977), 0, 0]));
+            for _ in 0..n.min((MAX_SPAWN - spawn.len()) as u32) {
+                spawn.push([entry, *head]);
+                *head = (*head + 1) & (POOL - 1);
+            }
+        };
+        let mut head = sim.head;
+        for (k, em) in effects.emitters.iter().enumerate() {
+            let Some(fx) = fxs.get(em.effect).filter(|_| em.effect < MAX_EFFECTS) else {
+                continue;
+            };
+            let far2: f64 = (0..3).map(|a| (em.pos[a] - cam_pos[a]).powi(2)).sum();
+            if far2 > (fx.range_m as f64).powi(2) {
+                // out of reach: it does nothing, and owes nothing
+                sim.owed[k] = 0.0;
+                sim.begun[k] = false;
+                continue;
+            }
+            let mut n = 0;
+            if !sim.begun[k] {
+                sim.begun[k] = true;
+                n += fx.burst;
+            }
+            sim.owed[k] += fx.rate * em.scale * dt as f32;
+            let whole = sim.owed[k].floor();
+            sim.owed[k] -= whole;
+            begin(em.effect, em.pos, em.scale, n + whole as u32, &mut head);
+        }
+        for (effect, pos, scale) in std::mem::take(&mut sim.bursts) {
+            if let Some(fx) = fxs.get(effect).filter(|_| effect < MAX_EFFECTS) {
+                let n = fx.burst as f32 * scale + fx.rate * scale * dt as f32;
+                begin(effect, pos, scale, n.round() as u32, &mut head);
+            }
+        }
+        sim.head = head;
+        let spawned = spawn.len() as u32;
+        sim.begun_lately.push_back((time_s, spawned));
+        while sim
+            .begun_lately
+            .front()
+            .is_some_and(|&(t, _)| time_s - t > longest as f64 + 0.25)
+        {
+            sim.begun_lately.pop_front();
+        }
+        let window = sim.begun_lately.iter().map(|&(_, n)| n).sum::<u32>().min(POOL);
+        let step = SimStep { window, spawned };
+        if window == 0 {
+            return Ok(step);
+        }
+
+        // the frame's orders
+        let mut frame = vec![0u8; 64 + MAX_ENTRIES * 32];
+        let cam_rel: [f32; 3] = std::array::from_fn(|a| (cam_pos[a] - want[a]) as f32);
+        let head_f: [f32; 12] = [
+            shift[0], shift[1], shift[2], dt as f32,
+            cam_rel[0], cam_rel[1], cam_rel[2], (time_s % 4096.0) as f32,
+            want[0] as f32, want[1] as f32, want[2] as f32, wind_speed,
+        ];
+        frame[..48].copy_from_slice(bytemuck::cast_slice(&head_f));
+        let win: [u32; 4] = [head.wrapping_sub(window) & (POOL - 1), window, spawned, POOL - 1];
+        frame[48..64].copy_from_slice(bytemuck::cast_slice(&win));
+        for (i, (pos, ids)) in entries.iter().enumerate() {
+            let o = 64 + i * 32;
+            frame[o..o + 16].copy_from_slice(bytemuck::cast_slice(pos));
+            frame[o + 16..o + 32].copy_from_slice(bytemuck::cast_slice(ids));
+        }
+        let out = self.sim_frames.mapped_slice_mut().context("particle sim not mapped")?;
+        let base = parity * SIM_FRAME_BYTES;
+        out[base..base + frame.len()].copy_from_slice(&frame);
+        let sp: &[u8] = bytemuck::cast_slice(&spawn);
+        out[base + frame.len()..base + frame.len() + sp.len()].copy_from_slice(sp);
+        Ok(step)
     }
 
     /// Draw `draws` onto `target`, which is in the layout
@@ -409,15 +691,36 @@ impl ParticleRenderer {
         frame: u64,
         target: vk::ImageView,
         extent: vk::Extent2D,
-        draws: &[ParticleDraw],
+        particles: &ParticleFrame,
     ) {
-        if draws.is_empty() {
+        if particles.is_empty() {
             return;
         }
-        let draws = &draws[..draws.len().min(MAX_DRAWS)];
+        let draws = &particles.draws[..particles.draws.len().min(MAX_DRAWS)];
+        let sim = particles.sim;
         let base = (parity * MAX_DRAWS) as u32;
         unsafe {
             let sets = [frame_set, self.set];
+            // the simulated particles: this frame's begin, then all that
+            // may be alive move on a step
+            if sim.window > 0 {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sim_pipeline);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+                let between = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+                for (mode, n) in [(0u32, sim.spawned), (1, sim.window)] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let pass: [u32; 4] = [mode, parity as u32, 0, 0];
+                    d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
+                    d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+                }
+            }
             // where this frame's share of the particles that land do so
             let landing: Vec<(u32, &ParticleDraw)> = (base..)
                 .zip(draws)
@@ -490,6 +793,16 @@ impl ParticleRenderer {
                     d.cmd_draw(cb, 4, dr.instances, 0, first);
                 }
             }
+            if sim.window > 0 {
+                // the simulated ones (mode 2; which frame's orders they
+                // are under goes where a draw's number does)
+                let mut pass = [0u8; 16];
+                pass[..4].copy_from_slice(&(parity as u32).to_ne_bytes());
+                pass[4..8].copy_from_slice(&2u32.to_ne_bytes());
+                pass[8..].copy_from_slice(bytemuck::cast_slice(&size));
+                d.cmd_push_constants(cb, self.layout, STAGES, 0, &pass);
+                d.cmd_draw(cb, 4, sim.window, 0, 0);
+            }
             d.cmd_end_rendering(cb);
         }
     }
@@ -498,11 +811,15 @@ impl ParticleRenderer {
         unsafe {
             gpu.device.destroy_pipeline(self.pipeline, None);
             gpu.device.destroy_pipeline(self.landing_pipeline, None);
+            gpu.device.destroy_pipeline(self.sim_pipeline, None);
             gpu.device.destroy_pipeline_layout(self.layout, None);
             gpu.device.destroy_descriptor_pool(self.pool, None);
             gpu.device.destroy_descriptor_set_layout(self.set_layout, None);
         }
         gpu.destroy_buffer(self.draws);
         gpu.destroy_buffer(self.landings);
+        gpu.destroy_buffer(self.pool_buf);
+        gpu.destroy_buffer(self.effect_table);
+        gpu.destroy_buffer(self.sim_frames);
     }
 }

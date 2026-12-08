@@ -789,6 +789,11 @@ impl TraceRenderer {
         }
     }
 
+    /// How fast the scene's wind blows (metres a second; 0: none).
+    pub fn wind_speed(&self) -> f32 {
+        self.wind.map_or(0.0, |w| w.speed_m_s)
+    }
+
     /// The parity the next frame recorded will have.
     pub fn next_parity(&self) -> usize {
         (self.frame_index & 1) as usize

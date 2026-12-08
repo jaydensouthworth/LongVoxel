@@ -574,18 +574,15 @@ impl App {
         let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
         let renderer = self.renderer.as_mut().unwrap();
         // the scene's particles for this frame: what is in reach and in view
-        let draws = voxel_engine::particles::particle_draws(
+        let draws = self.swap.as_mut().unwrap().particles.prepare(
+            renderer.next_parity(),
             &self.cfg.effects,
             &setup.camera,
             [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
             renderer.width as f32 / renderer.height as f32,
             setup.time_s,
-        );
-        self.swap
-            .as_mut()
-            .unwrap()
-            .particles
-            .prepare(renderer.next_parity(), &draws)?;
+            renderer.wind_speed(),
+        )?;
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 

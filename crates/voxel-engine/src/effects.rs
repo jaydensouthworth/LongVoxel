@@ -121,6 +121,111 @@ pub struct Wind {
     pub reach_m: f32,
 }
 
+/// Where an emitter's particles begin, around its position.
+#[derive(Clone, Copy, Debug)]
+pub enum EmitShape {
+    Point,
+    /// Anywhere within a ball of this radius (metres).
+    Sphere(f32),
+    /// Anywhere within a box of these half-sizes (metres).
+    Box([f32; 3]),
+    /// Anywhere on a level disc of this radius (metres).
+    Disc(f32),
+}
+
+/// What a simulated particle does when its way meets the world's voxels
+/// (found by a ray along each step of its flight).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Collide {
+    /// Nothing: it goes through.
+    None,
+    /// It is gone.
+    Die,
+    /// It stays where it struck for the rest of its life.
+    Stick,
+    /// It comes off again, with this share of its speed.
+    Bounce(f32),
+}
+
+/// Whether a particle begins where it is emitted, or on something found
+/// from there by a ray straight down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Snap {
+    None,
+    /// On whatever is below.
+    Any,
+    /// On foliage, if that is what is below: leaves begin on trees.
+    Foliage,
+    /// On water (anything transparent), if that is what is below.
+    Water,
+}
+
+/// A kind of simulated particle and how it is emitted: an effect. Unlike
+/// a `ParticleKind`, whose particles are a formula of place and time,
+/// these are kept - where each is, how fast it goes, how old it is - and
+/// moved every frame by what acts on them. All of it on the GPU; none of
+/// it when no emitter is within its range of the camera.
+#[derive(Clone, Debug)]
+pub struct ParticleEffect {
+    pub name: String,
+    pub shape: EmitShape,
+    pub snap: Snap,
+    /// How far down a snapping particle looks for its surface (metres).
+    pub snap_reach_m: f32,
+    /// Particles a second (an emitter may scale it).
+    pub rate: f32,
+    /// Particles at once, when an emitter of it begins.
+    pub burst: u32,
+    /// How long one lives (seconds): between these.
+    pub life_s: [f32; 2],
+    /// How it sets out: along `direction`, or - by `spread`, 0 to 1 -
+    /// any way at all; at a speed between these (metres a second).
+    pub direction: [f32; 3],
+    pub spread: f32,
+    pub speed: [f32; 2],
+    /// What acts on it: gravity (metres a second squared, downward;
+    /// negative rises), drag (a second: how fast it loses its speed), how
+    /// much of the scene's wind it takes on (0 to 1), and a wandering
+    /// (metres a second squared).
+    pub gravity: f32,
+    pub drag: f32,
+    pub wind: f32,
+    pub turbulence: f32,
+    pub collide: Collide,
+    /// A particle that has stuck to water drifts on with the wind, flat
+    /// on the surface.
+    pub floats: bool,
+    /// Size (metres) and colour (as displayed, with opacity) when it
+    /// begins and when it ends.
+    pub size_m: [f32; 2],
+    pub color: [[f32; 4]; 2],
+    /// Drawn as the path it covers in this time (0: a square).
+    pub streak_s: f32,
+    /// Lying flat (a square on the ground or the water) instead of
+    /// facing the camera.
+    pub flat: bool,
+    /// How much of its light is added to what is behind it (0..1), and
+    /// how much of its colour is the scene's light on it (1) or its own
+    /// (0: it shines).
+    pub glow: f32,
+    pub lit: f32,
+    /// Emitters of it work within this distance of the camera (metres),
+    /// and its particles meet the world's voxels within `collide_m`.
+    pub range_m: f32,
+    pub collide_m: f32,
+}
+
+/// Something that emits an effect, somewhere.
+#[derive(Clone, Copy, Debug)]
+pub struct Emitter {
+    /// Index into [`Effects::particle_effects`].
+    pub effect: usize,
+    /// World metres.
+    pub pos: [f64; 3],
+    /// Multiplies the effect's rate and the size of its shape.
+    pub scale: f32,
+}
+
 /// A place where the wind blows harder than the scene's: under a storm,
 /// in a pass. Full strength within six tenths of its radius.
 #[derive(Clone, Copy, Debug)]
@@ -143,6 +248,8 @@ pub struct Effects {
     pub clouds: Vec<Cloud>,
     pub wind: Option<Wind>,
     pub wind_zones: Vec<WindZone>,
+    pub particle_effects: Vec<ParticleEffect>,
+    pub emitters: Vec<Emitter>,
 }
 
 /// A cloud's volume is at most this many cells (CLOUD_GRID in

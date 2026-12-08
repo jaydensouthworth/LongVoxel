@@ -1,0 +1,143 @@
+#version 460
+// Simulated particles: the ones that are kept (effects.rs,
+// ParticleEffect). Mode 0 begins this frame's new ones; mode 1 moves
+// every live one a time step on - gravity, drag, the scene's wind, a
+// wandering - and sees whether its step meets the world.
+//
+// Meeting the world is a ray: from where the particle is to where its
+// step would take it, through the tree every pixel's ray is traced
+// through. A leaf blown from a tree comes down on the ground under it,
+// or on the lake, or on the next tree's bough; a particle that begins
+// "on foliage" or "on water" is put there by a ray straight down from
+// where it was emitted, and is not begun at all if that is not what is
+// below.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 64) in;
+
+#include "frame.glsl"
+#include "svo.glsl"
+#include "wind.glsl"
+#define PARTICLES_WRITE
+#include "particle_common.glsl"
+
+layout(push_constant) uniform Pass {
+    uint mode;
+    uint parity;
+} pp;
+
+float rnd(inout uint s) {
+    s = pcgHash(s);
+    return float(s >> 8) * (1.0 / 16777216.0);
+}
+
+vec3 anyWay(inout uint s) {
+    float z = rnd(s) * 2.0 - 1.0, a = rnd(s) * 6.2831853;
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    return vec3(r * cos(a), z, r * sin(a));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pp.mode == 0u) {
+        if (i >= simFrames[pp.parity].window.z) return;
+        uvec2 sp = simFrames[pp.parity].spawn[i];
+        SimEntry en = simFrames[pp.parity].entries[sp.x];
+        EffectParams fx = effectTable[en.ids.x];
+        uint s = sp.y * 9781u + en.ids.y + i * 7919u;
+        Particle p;
+        vec3 at = en.posScale.xyz;
+        int shape = int(fx.shape.w);
+        if (shape == 1) at += anyWay(s) * fx.shape.x * pow(rnd(s), 1.0 / 3.0) * en.posScale.w;
+        else if (shape == 2) at += (vec3(rnd(s), rnd(s), rnd(s)) * 2.0 - 1.0) * fx.shape.xyz * en.posScale.w;
+        else if (shape == 3) {
+            float a = rnd(s) * 6.2831853, r = sqrt(rnd(s)) * fx.shape.x * en.posScale.w;
+            at += vec3(cos(a) * r, 0.0, sin(a) * r);
+        }
+        float life = mix(fx.speedLife.z, fx.speedLife.w, rnd(s));
+        float stuck = 0.0;
+        int snap = int(fx.flags.z);
+        if (snap != 0) {
+            // on what is below - if it is the kind of thing asked for
+            vec3 ro = (simFrames[pp.parity].origin.xyz + at) / VOXEL_M;
+            Hit h = traceSVO(0u, pc.misc.y, ro, vec3(0.0, -1.0, 0.0), 0.004, 0.0,
+                             fx.more.z / VOXEL_M, 1e30, 1e30);
+            if (!h.valid || (snap == 2 && !h.foliage) || (snap == 3 && !h.clear)
+                || (snap == 1 && h.clear)) {
+                life = 0.0;
+            } else {
+                at.y -= h.t * VOXEL_M - 0.04;
+                if (h.clear && fx.more.y > 0.5) stuck = 2.0;
+            }
+        }
+        vec3 way = normalize(mix(normalize(fx.dir.xyz + vec3(0.0, 1e-4, 0.0)), anyWay(s), fx.dir.w) + vec3(0.0, 1e-5, 0.0));
+        p.posAge = vec4(at, 0.0);
+        p.velLife = vec4(way * mix(fx.speedLife.x, fx.speedLife.y, rnd(s)), life);
+        p.misc = vec4(float(en.ids.x), uintBitsToFloat(pcgHash(s) & 0x7FFFFFu), stuck, 0.75 + 0.5 * rnd(s));
+        pool[sp.y] = p;
+        return;
+    }
+
+    uvec4 win = simFrames[pp.parity].window;
+    if (i >= win.y) return;
+    uint slot = (win.x + i) & win.w;
+    Particle p = pool[slot];
+    if (p.velLife.w <= 0.0) return;
+    float dt = simFrames[pp.parity].shiftDt.w;
+    p.posAge.w += dt;
+    if (p.posAge.w >= p.velLife.w) {
+        pool[slot].velLife.w = 0.0;
+        return;
+    }
+    EffectParams fx = effectTable[uint(p.misc.x)];
+    vec3 at = p.posAge.xyz + simFrames[pp.parity].shiftDt.xyz;
+    vec3 world = simFrames[pp.parity].origin.xyz + at;
+    // the wind where it is: the scene's, harder in the zones, in gusts
+    vec2 blow = pc.wind.xy * simFrames[pp.parity].origin.w
+        * (windStrength(world.xz) / max(pc.wind.z, 1e-3)) * (0.55 + 0.9 * gustAt(world.xz, 0.0));
+    if (p.misc.z > 0.5) {
+        // it has come to rest; on water, if it floats, it drifts on
+        if (p.misc.z > 1.5) at.xz += blow * fx.forces.z * 0.35 * dt;
+        pool[slot].posAge = vec4(at, p.posAge.w);
+        return;
+    }
+    vec3 v = p.velLife.xyz;
+    uint seed = floatBitsToUint(p.misc.y);
+    float own = float(seed & 1023u) * 0.0061;
+    float t = simFrames[pp.parity].camTime.w;
+    v.y -= fx.forces.x * dt;
+    v.xz += (blow - v.xz) * min(fx.forces.z * 2.5 * dt, 1.0);
+    v += fx.forces.w * dt * vec3(sin(at.z * 0.9 + t * 1.3 + own), 0.45 * sin(at.x * 0.7 + t * 0.9 + own * 1.7),
+                                  sin(at.y * 1.1 + at.x * 0.6 + t * 1.1 + own * 2.3));
+    v *= exp(-fx.forces.y * dt);
+    vec3 step_ = v * dt;
+    float len = length(step_);
+    int meets = int(fx.flags.x);
+    if (meets != 0 && len > 1e-5
+        && distance(at, simFrames[pp.parity].camTime.xyz) < fx.more.w) {
+        vec3 way = step_ / len;
+        Hit h = traceSVO(0u, pc.misc.y, world / VOXEL_M, way, 0.004, 0.0, len / VOXEL_M + 0.5, 1e30, 1e30);
+        if (h.valid && h.t * VOXEL_M <= len + 0.03) {
+            float to = max(h.t * VOXEL_M - 0.03, 0.0);
+            if (meets == 1) {
+                pool[slot].velLife.w = 0.0;
+                return;
+            }
+            if (meets == 2) {
+                at += way * to;
+                // (on water, one that floats lies on it and drifts)
+                if (h.clear) at.y += 0.05;
+                pool[slot].posAge = vec4(at, p.posAge.w);
+                pool[slot].velLife.xyz = vec3(0.0);
+                pool[slot].misc.z = h.clear && fx.more.y > 0.5 ? 2.0 : 1.0;
+                return;
+            }
+            at += way * to;
+            v = reflect(v, h.normal) * fx.flags.y;
+            step_ = vec3(0.0);
+        }
+    }
+    pool[slot].posAge = vec4(at + step_, p.posAge.w);
+    pool[slot].velLife.xyz = v;
+}
