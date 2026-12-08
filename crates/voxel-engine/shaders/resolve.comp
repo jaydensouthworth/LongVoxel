@@ -414,6 +414,15 @@ void main() {
         if (haveHistory) {
             if (tImage > 0.0) {
                 h = fetchMirror(dir, tFirst, tImage, pixCenter, res, motion);
+                // (Where its image was is not always somewhere the
+                // surface was seen - the image of a tree nearby slides
+                // off the water - and then the pixel had no history at
+                // all, and was traced again out of turn: with every
+                // image in a lake found by a ray, 14,000 such pixels a
+                // frame more on the benchmark flight at a sixteenth of
+                // the image traced. Its history where the surface was is
+                // the same water with the image a little aside.)
+                if (h.a < 0.0) h = fetchHistory(dir, tFirst, pixCenter, res, motion);
             } else {
                 h = fetchHistory(dir, tFirst, pixCenter, res, motion);
                 if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
