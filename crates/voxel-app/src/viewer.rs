@@ -31,6 +31,9 @@ pub struct ViewerConfig {
     pub temporal_start: bool,
     pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
+    /// The scene's guided tour (`--tour`): the camera goes from stop to
+    /// stop and the window's title says what each shows. Empty: none.
+    pub tour: Vec<voxel_engine::alpine_effects::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
     pub world: WorldInfo,
@@ -99,6 +102,7 @@ struct Frame {
 pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let tour_on = !cfg.tour.is_empty();
     let mut app = App {
         cfg,
         gpu: Some(gpu),
@@ -133,6 +137,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         recent: std::collections::VecDeque::new(),
         dumped: false,
         exit_requested: false,
+        tour_on,
+        tour_shown: None,
     };
     app.cam.pos = app.cfg.spawn;
     app.cam.yaw = app.cfg.yaw;
@@ -143,6 +149,10 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
 }
 
 struct App {
+    /// The guided tour has the camera (until a key is pressed).
+    tour_on: bool,
+    /// Which stop the window's title names.
+    tour_shown: Option<usize>,
     cfg: ViewerConfig,
     gpu: Option<Gpu>,
     world: Option<GpuWorld>,
@@ -390,6 +400,87 @@ impl App {
         }
     }
 
+    /// The guided tour: where the camera is `self.time0` after its start.
+    /// It flies from each stop to the next (never below the ground
+    /// between them), stays as long as the stop says, moving as it says,
+    /// and names the stop in the window's title.
+    fn tour_step(&mut self) {
+        let t = self.time0.elapsed().as_secs_f32();
+        let stops = &self.cfg.tour;
+        let pose = |s: &voxel_engine::alpine_effects::TourStop| {
+            (
+                Vec3::new(s.pos[0] as f32, s.pos[1] as f32, s.pos[2] as f32),
+                s.yaw_deg.to_radians(),
+                s.pitch_deg.to_radians(),
+            )
+        };
+        // where a stop leaves the camera when its time is up
+        let end = |s: &voxel_engine::alpine_effects::TourStop, tau: f32| {
+            let (mut p, yaw0, pitch) = pose(s);
+            let yaw = yaw0 + s.turn_deg_s.to_radians() * tau;
+            // (it walks the way it first faced)
+            p += Vec3::new(yaw0.cos(), 0.0, yaw0.sin()) * s.walk_m_s * tau;
+            if s.on_foot {
+                let over = s.pos[1] - (self.cfg.ground)(s.pos[0], s.pos[2]);
+                p.y = ((self.cfg.ground)(p.x as f64, p.z as f64) + over) as f32;
+            }
+            (p, yaw, pitch)
+        };
+        let mut t0 = 0.0;
+        let mut from = pose(&stops[0]);
+        for (i, s) in stops.iter().enumerate() {
+            let to = pose(s);
+            // the way there: a second for every 60 m, never rushed
+            let travel = if i == 0 { 0.0 } else { ((to.0 - from.0).length() / 60.0).clamp(3.0, 14.0) };
+            if t < t0 + travel {
+                let u = (t - t0) / travel;
+                let e = u * u * (3.0 - 2.0 * u);
+                let mut p = from.0.lerp(to.0, e);
+                let floor = (self.cfg.ground)(p.x as f64, p.z as f64) as f32 + 4.0 + 30.0 * (4.0 * u * (1.0 - u));
+                p.y = p.y.max(floor.min(from.0.y.max(to.0.y) + 60.0)).max(from.0.y.min(to.0.y));
+                let turn = (to.1 - from.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                self.cam.pos = p;
+                self.cam.yaw = from.1 + turn * e;
+                self.cam.pitch = from.2 + (to.2 - from.2) * e;
+                self.tour_title(i, true);
+                return;
+            }
+            t0 += travel;
+            if t < t0 + s.stay_s {
+                let (p, yaw, pitch) = end(s, t - t0);
+                self.cam.pos = p;
+                self.cam.yaw = yaw;
+                self.cam.pitch = pitch;
+                self.tour_title(i, false);
+                return;
+            }
+            t0 += s.stay_s;
+            from = end(s, s.stay_s);
+        }
+        // over: the camera is the user's
+        self.tour_on = false;
+        if let Some(w) = &self.window {
+            w.set_title("LongVoxel");
+        }
+    }
+
+    fn tour_title(&mut self, stop: usize, on_the_way: bool) {
+        let key = stop * 2 + on_the_way as usize;
+        if self.tour_shown == Some(key) {
+            return;
+        }
+        self.tour_shown = Some(key);
+        if let Some(w) = &self.window {
+            w.set_title(&format!(
+                "LongVoxel tour {}/{}{} - {}   (any key: take the camera)",
+                stop + 1,
+                self.cfg.tour.len(),
+                if on_the_way { ", on the way" } else { "" },
+                self.cfg.tour[stop].caption
+            ));
+        }
+    }
+
     fn draw(&mut self) -> Result<()> {
         if self.needs_recreate {
             self.recreate()?;
@@ -397,7 +488,9 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
-        if self.cfg.bench_secs > 0.0 {
+        if self.tour_on && self.cfg.bench_secs <= 0.0 {
+            self.tour_step();
+        } else if self.cfg.bench_secs > 0.0 {
             // Benchmark flight: forward over the forest at treetop height
             // with a slow weave, following the terrain. This is the stress
             // case - near geometry streaming in at speed, the whole valley
@@ -907,6 +1000,13 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
+                            if self.tour_on && code != KeyCode::F11 {
+                                // the tour hands the camera over
+                                self.tour_on = false;
+                                if let Some(w) = &self.window {
+                                    w.set_title("LongVoxel");
+                                }
+                            }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
                                 KeyCode::F11 => {

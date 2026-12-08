@@ -60,6 +60,11 @@ struct Args {
     path: Option<String>,
     flicker: u32,
     no_stream: bool,
+    /// The viewer goes round the scene's guided tour (its window's title
+    /// says what each stop shows).
+    tour: bool,
+    /// Stand at this stop of the tour (from 1).
+    tour_stop: Option<usize>,
     /// Leave out what the scene draws besides voxels (particles).
     no_effects: bool,
     settle: bool,
@@ -107,6 +112,8 @@ fn parse_args() -> Args {
         path: None,
         flicker: 0,
         no_stream: false,
+        tour: false,
+        tour_stop: None,
         no_effects: false,
         settle: false,
         exact_stream: false,
@@ -158,6 +165,8 @@ fn parse_args() -> Args {
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
             "--no-effects" => a.no_effects = true,
+            "--tour" => a.tour = true,
+            "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
             "--settle" => a.settle = true,
             "--exact-stream" => a.exact_stream = true,
             "--bench-speed" => a.bench_speed = val().parse().unwrap(),
@@ -492,6 +501,19 @@ fn main() -> Result<()> {
         )
     };
     let gen_angle = (pix_angle * args.gen_bias) as f64;
+    // the scene's guided tour, and (--tour-stop) one stop of it to stand at
+    let tour = voxel_engine::alpine_effects::alpine_tour(
+        &near_src,
+        [pos.x as f64, pos.y as f64, pos.z as f64],
+    );
+    let mut args = args;
+    if let Some(stop) = args.tour_stop.and_then(|n| tour.get(n.wrapping_sub(1))) {
+        log::info!("tour stop: {}", stop.caption);
+        args.view_pos = Some(Vec3::new(stop.pos[0] as f32, stop.pos[1] as f32, stop.pos[2] as f32));
+        args.yaw_deg = stop.yaw_deg;
+        args.pitch_deg = stop.pitch_deg;
+    }
+    let args = args;
     // where the camera starts: the build anchor unless told otherwise
     let cam_pos = {
         let mut p = args.view_pos.unwrap_or(pos);
@@ -680,6 +702,7 @@ fn main() -> Result<()> {
             gpu_world,
             streamer,
             viewer::ViewerConfig {
+                tour: if args.tour { tour } else { Vec::new() },
                 effects,
                 width: args.width,
                 height: args.height,

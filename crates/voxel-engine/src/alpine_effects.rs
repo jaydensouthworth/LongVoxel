@@ -110,3 +110,91 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         }),
     }
 }
+
+/// A place worth showing, and what to say of it: the scene's guided tour
+/// (the viewer's `--tour`), each stop a camera that shows what its
+/// caption names.
+#[derive(Clone, Debug)]
+pub struct TourStop {
+    pub caption: &'static str,
+    /// Where the camera stands (world metres) and how it looks (degrees).
+    pub pos: [f64; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    /// How long it stays (seconds), and how it moves meanwhile: forward
+    /// (metres a second, keeping its height over the ground if `on_foot`)
+    /// and turning (degrees a second).
+    pub stay_s: f32,
+    pub walk_m_s: f32,
+    pub turn_deg_s: f32,
+    pub on_foot: bool,
+}
+
+/// The alpine scene's tour, from its spawn point.
+pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
+    let ground = |x: f64, z: f64| source.height_m(x, z, 0.5).0.max(source.water_level());
+    let (sx, sz) = (spawn[0] + RAIN_FROM_SPAWN_M[0], spawn[2] + RAIN_FROM_SPAWN_M[1]);
+    let stand = |x: f64, z: f64, over: f64| [x, ground(x, z) + over, z];
+    let stop = |caption, pos, yaw_deg, pitch_deg, stay_s, walk_m_s, turn_deg_s, on_foot| TourStop {
+        caption,
+        pos,
+        yaw_deg,
+        pitch_deg,
+        stay_s,
+        walk_m_s,
+        turn_deg_s,
+        on_foot,
+    };
+    vec![
+        stop(
+            "the valley from where it starts: a storm stands over the lake's near shore",
+            spawn,
+            188.0,
+            -7.0,
+            6.0,
+            0.0,
+            3.0,
+            false,
+        ),
+        stop(
+            "the cloud is mist in big voxels: lit through, with its shadow and its image in the lake",
+            [sx + 132.0, source.water_level() + 4.0, sz - 208.0],
+            122.0,
+            5.0,
+            8.0,
+            1.5,
+            0.0,
+            false,
+        ),
+        stop(
+            "rain lands: each drop stops where it meets water, leaf or ground, and leaves a ring",
+            stand(sx - 8.0, sz - 3.0, 1.7),
+            222.0,
+            -9.0,
+            10.0,
+            0.5,
+            -1.5,
+            true,
+        ),
+        stop(
+            "wind in the storm: the grass leans hard with the gusts",
+            stand(sx + 30.0, sz + 26.0, 0.8),
+            205.0,
+            -16.0,
+            9.0,
+            0.35,
+            2.0,
+            true,
+        ),
+        stop(
+            "away from the storm, a breeze: the same grass at head height",
+            stand(spawn[0] - 14.0, spawn[2] - 6.0, 1.1),
+            200.0,
+            -20.0,
+            9.0,
+            0.4,
+            2.0,
+            true,
+        ),
+    ]
+}
