@@ -253,6 +253,35 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, vec2 pixCenter, vec2 res, out 
     return vec4(col, imageLoad(colorPrev, nearest).a);
 }
 
+// How far the wind had what stands at `pv` (voxels; x and z) leaning when
+// its gusts had travelled `gone` radians of their wave: the sway walk's
+// own figure (svo.glsl, leanAt), `t` voxels from the eye.
+float leanWhen(vec2 pv, float gone, float t) {
+    float k = pc.wind2.y * 0.15915494; // turns a voxel
+    float along = dot(pc.wind.xy, pv) * k;
+    float across = dot(vec2(-pc.wind.y, pc.wind.x), pv) * k;
+    float swell = 0.55 + 0.45 * sin(6.2831853 * (across * 0.37 + along * 0.21) - pc.wind2.w);
+    float g = max(sin(6.2831853 * along - gone), 0.0);
+    float a = 1.6 * pc.cloudN.y * swell * g * g * (3.0 - 2.0 * g);
+    float tremble = 0.5 + 0.5 * sin(6.2831853 * (along + across * 0.7) - 5.0 * gone);
+    float reach = pc.wind2.x;
+    return 0.9 * (1.0 - 1.0 / (1.0 + a + 0.5 * a * a)) * (1.0 - 0.22 * tremble * min(a, 1.0))
+        * smoothstep(0.0, 1.0, (reach - t) / (0.25 * reach));
+}
+
+// How far across the picture (pixels) the wind moved what stands at `t`
+// along `dir` since last frame. A blade that leans is not the camera
+// moving, and history knows nothing of it: left to the running mean of a
+// picture at rest - twenty-five samples, a hundred frames - a blade that
+// takes half a second to go over was a smear that went half as far, and
+// the wind could not be seen in the grass. What moves so is weighed as a
+// picture that moves that much.
+float swayMotion(vec3 ro, vec3 dir, float t) {
+    vec2 pv = ro.xz + dir.xz * t;
+    float moved = abs(leanWhen(pv, pc.wind.w, t) - leanWhen(pv, pc.wind.w - pc.cloudN.z, t));
+    return moved / max(t * 2.0 * pc.params.x / pc.params.w, 1e-3);
+}
+
 ivec2 within(ivec2 p, ivec2 hi, ivec2 period) {
     return p + period * (ivec2(lessThan(p, ivec2(0))) - ivec2(greaterThan(p, hi)));
 }
@@ -293,6 +322,7 @@ void main() {
             if (tImage > 0.0) h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
             else h = fetchHistory(dir, tEst, pixCenter, res, motion);
         }
+        if (ray.a > 0.5 && pc.cloudN.z > 0.0) motion = max(motion, swayMotion(ro, dir, tEst));
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear

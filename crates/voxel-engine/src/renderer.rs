@@ -182,6 +182,9 @@ pub struct TraceRenderer {
     frame_index: u64,
     last_parity: usize,
     prev_cam: Option<[[f32; 4]; 4]>,
+    /// The scene's clock at the last frame (seconds): what moves with the
+    /// wind is weighed, in the resolve, by how far it moved since.
+    prev_time_s: Option<f64>,
     rest_frames: u32,
     /// Frames since the camera was last inside transparent matter.
     dry_frames: u32,
@@ -717,6 +720,7 @@ impl TraceRenderer {
                 frame_index: 0,
                 last_parity: 0,
                 prev_cam: None,
+                prev_time_s: None,
                 rest_frames: 0,
                 dry_frames: DRY_WARMUP,
                 world_dirty: false,
@@ -1052,6 +1056,9 @@ impl TraceRenderer {
                         s += zone[3] * (1.0 - t * t * (3.0 - 2.0 * t));
                     }
                     n[1] = w.strength * s;
+                    // (z: how far the gusts travelled since last frame)
+                    let dt = self.prev_time_s.map_or(0.0, |p| (setup.time_s - p).clamp(0.0, 0.1));
+                    n[2] = (dt * w.speed_m_s as f64 / w.gust_m.max(0.1) as f64 * std::f64::consts::TAU) as f32;
                 }
                 n
             },
@@ -1499,6 +1506,7 @@ impl TraceRenderer {
         self.rest_frames = if moved { 0 } else { self.rest_frames + 1 };
         self.world_dirty = false;
         self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
+        self.prev_time_s = Some(setup.time_s);
         self.last_parity = parity;
         self.frame_index += 1;
         Ok(parity)

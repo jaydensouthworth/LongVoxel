@@ -316,7 +316,11 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             strength: 1.25,
             gust_m: 9.0,
             speed_m_s: 3.2,
-            reach_m: 20.0,
+            // (20 m until every blade leaned, and not only those that
+            // stand two voxels high: a slide of a voxel is four pixels
+            // at 20 m, and working it out that far cost 0.1 ms at head
+            // height in a meadow)
+            reach_m: 14.0,
         }),
         // ... and under the storm it blows
         wind_zones: vec![WindZone {

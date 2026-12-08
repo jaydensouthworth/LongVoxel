@@ -128,13 +128,23 @@ uvec2 swayMask(uint at) {
 // swayed.
 
 // Of a leaf's swaying voxels `sw`, those that move: the ones that stand
-// on another. (bit = x + 4y + 16z)
+// on another - a blade leans from its foot, which stays - and the ones
+// with none over them or under: a blade one voxel high leans whole.
+// (Those were left standing, and they are most of a meadow: four blades
+// in five. One column of ground in ten had anything on it that moved,
+// and the wind could not be seen in the grass.) (bit = x + 4y + 16z)
 uvec2 swayGo(uvec2 sw) {
-    return sw & (sw << 4) & uvec2(0xFFF0FFF0u);
+    uvec2 under = (sw << 4) & uvec2(0xFFF0FFF0u);
+    uvec2 over = (sw >> 4) & uvec2(0x0FFF0FFFu);
+    return sw & (under | ~over);
 }
 
 // The most a voxel leans (voxels): it keeps a foot on the one under it.
 const float LEAN_MAX = 0.9;
+// How readily it leans: by how much the wind's strength is multiplied
+// before it is asked how far over that has a blade. (resolve.comp has
+// both, for how far a blade moved between frames.)
+const float LEAN_GIVE = 1.6;
 
 // A sine, near enough, of `x` in turns: two parabolas.
 float wave(float x) {
@@ -155,7 +165,10 @@ float leanAt(vec2 pv) {
     float swell = 0.55 + 0.45 * wave(across * 0.37 + along * 0.21 - pc.wind2.w * 0.15915494);
     float ph = along - pc.wind.w * 0.15915494;
     float g = max(wave(ph), 0.0);
-    float a = pc.cloudN.y * swell * g * g * (3.0 - 2.0 * g);
+    // (a breeze has a blade two thirds of the way over at the height of a
+    // gust, a storm all the way: at half that, a breeze moved it a third
+    // of a voxel, and nothing was seen to move)
+    float a = LEAN_GIVE * pc.cloudN.y * swell * g * g * (3.0 - 2.0 * g);
     // (the tremble of a blade held over: five to a gust in time, and as
     // long a wave as the gust across the ground - what leans is taken as
     // changing evenly over a couple of metres of a ray)

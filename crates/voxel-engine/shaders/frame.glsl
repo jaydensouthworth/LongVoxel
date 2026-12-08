@@ -22,7 +22,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
     vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest, z = ... for this many jitter cycles, w = the eye is in transparent matter (under water)
     vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)
-    vec4 cloudN;      // x = how many clouds (see weather.glsl), y = how strong the wind is at the eye (voxels a gust moves what sways)
+    vec4 cloudN;      // x = how many clouds (see weather.glsl), y = how strong the wind is at the eye (voxels a gust moves what sways), z = how far the gusts travelled since last frame (radians of their wave)
     vec4 cloudA[2];   // xyz = the middle of a cloud's base (m), w = its radius (m)
     vec4 cloudB[2];   // x = height (m), y = share of the sun let through beneath, z = veil beneath (1/m), w = cells high
     vec4 cloudC[2];   // rgb = colour, w = cell size (m)
@@ -186,7 +186,9 @@ bool isTraced(uvec2 pix) {
 }
 
 // G-buffer, fourth word:
-//   [11:0]  not used
+//   [0]     what the pixel shows stands among voxels the wind moves, near
+//           the eye (only the sway pass says): GBUF_SWAYS
+//   [11:1]  not used
 //   [21:12] transparent matter in front of the surface: 0 for none, else
 //           1 + 64 * log2(1 + how far the ray went through it, voxels)
 //   [29:22] ... and its material
@@ -194,6 +196,7 @@ bool isTraced(uvec2 pix) {
 //   [31]    the third word is the pixel's lighting itself (sun visibility
 //           | sky visibility << 16) rather than its lighting-cache slot
 const uint GBUF_LIGHT_INLINE = 1u << 31;
+const uint GBUF_SWAYS = 1u;
 
 uint packClear(float clearT, float lenVox, uint mat, bool top) {
     if (clearT < 0.0) return 0u;

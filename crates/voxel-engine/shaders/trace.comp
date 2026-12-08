@@ -436,6 +436,11 @@ void main() {
     // the bed under it. (From inside it, the bed.)
     float tSeen = clearT > 0.0 ? clearT : (hit.valid ? hit.t * scale : 1e30);
     uint itersWord = clearWord;
+#ifdef SWAY_PASS
+    // (what the pixel shows stands among voxels the wind moves: the
+    // resolve keeps less of its history while they move - resolve.comp)
+    if (swayT <= tSeen && tSeen < pc.wind2.x + 2.0) itersWord |= GBUF_SWAYS;
+#endif
     if (pc.misc.w == 1.0) {
         // iteration heatmap
         float v = iters >= 0x7FFFFFFFu ? 1.0 : float(iters) / 384.0;
