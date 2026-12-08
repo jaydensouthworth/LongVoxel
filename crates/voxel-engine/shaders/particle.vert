@@ -26,6 +26,7 @@ layout(location = 1) out vec4 vColor;      // rgb as shown, a = strength
 layout(location = 2) out vec2 vAt;         // across (-1..1) and along (0 at its head .. 1), or the splash's square (-1..1)
 layout(location = 3) flat out vec3 vShape; // 0 a streak, 1 a splash, 2 a square lying flat, 3 a square facing the eye; how far through its time a splash is; cells across it
 layout(location = 4) flat out float vGlow; // how much of its light is added to what is behind
+layout(location = 5) flat out float vLace; // a square lying flat: the share of its voxels that show (vShape.y: a number of its own, vShape.z: voxels across)
 
 const float NEAR = 0.15;
 
@@ -80,12 +81,13 @@ bool streak(vec3 head, vec3 tail, float width, float least, vec4 color, float gl
     return true;
 }
 
-// A square of side `size` (m) at C (from the camera, m): lying flat, or
-// facing the eye. False if it is not to be drawn.
-bool square(vec3 C, float size, bool flat_, vec4 color, float glow) {
+// A square of sides `size` (m) at C (from the camera, m): lying flat, or
+// facing the eye. `ring` (0..1; less than 0: no): lying flat, it is drawn
+// as a ring, this far spread. False if it is not to be drawn.
+bool square(vec3 C, vec2 size, bool flat_, float ring, vec4 color, float glow) {
     vec2 corner = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1)) * 2.0 - 1.0;
-    vec3 W = C + (flat_ ? vec3(corner.x, 0.0, corner.y)
-                        : pc.right.xyz * corner.x + pc.up.xyz * corner.y) * (0.5 * size);
+    vec2 at = corner * size * 0.5;
+    vec3 W = C + (flat_ ? vec3(at.x, 0.0, at.y) : pc.right.xyz * at.x + pc.up.xyz * at.y);
     vec3 v = vec3(dot(W, pc.right.xyz), dot(W, pc.up.xyz), dot(W, pc.forward.xyz));
     vec3 vc = vec3(dot(C, pc.right.xyz), dot(C, pc.up.xyz), dot(C, pc.forward.xyz));
     if (vc.z < NEAR || v.z < 0.02) return false;
@@ -93,36 +95,87 @@ bool square(vec3 C, float size, bool flat_, vec4 color, float glow) {
     gl_Position = vec4(v.xy * proj, 0.5 * v.z, v.z);
     vDist = length(W);
     // (smaller than a pixel: fainter, not gone)
-    float px = size / length(C) * (pp.target.y * 0.5 / pc.params.x);
+    float px = max(size.x, size.y) / length(C) * (pp.target.y * 0.5 / pc.params.x);
     vColor = vec4(color.rgb, color.a * clamp(px, 0.15, 1.0));
     vAt = corner;
-    vShape = vec3(flat_ ? 2.0 : 3.0, 0.0, 0.0);
+    vShape = ring >= 0.0 ? vec3(1.0, ring, clamp(floor(size.x / 0.0625 + 0.5), 3.0, 15.0))
+                         : vec3(flat_ ? 2.0 : 3.0, 0.0, 0.0);
     vGlow = glow;
     return true;
 }
 
 void main() {
+    vLace = 1.0;
     if (pp.mode == 2u) {
-        // a simulated particle (pp.draw: which frame's orders it is under)
+        // a simulated particle (pp.draw: which frame's orders it is
+        // under): the newest first
         uvec4 win = simFrames[pp.draw].window;
-        Particle p = pool[(win.x + uint(gl_InstanceIndex)) & win.w];
+        Particle p = pool[(simHead - 1u - uint(gl_InstanceIndex)) & win.z];
         if (p.velLife.w <= 0.0) {
             cull();
             return;
         }
         EffectParams fx = effectTable[uint(p.misc.x)];
-        float through = p.posAge.w / p.velLife.w;
+        uint own = uint(p.misc.y);
+        float through = clamp(p.posAge.w / p.velLife.w, 0.0, 1.0);
         vec3 P = p.posAge.xyz - simFrames[pp.draw].camTime.xyz;
         float size = mix(fx.size.x, fx.size.y, through) * p.misc.w;
-        vec4 color = mix(fx.color0, fx.color1, through);
-        color.a *= smoothstep(0.0, 0.05, through);
-        color.rgb *= mix(vec3(1.0), lightAt(P), fx.more.x);
+        float mid = fx.keys.x;
+        vec4 color = through < mid ? mix(fx.color0, fx.color1, through / mid)
+                                   : mix(fx.color1, fx.color2, (through - mid) / (1.0 - mid));
         bool lying = fx.flags.w > 0.5 || p.misc.z > 0.5;
+        if (fx.more.x > 0.0) {
+            // Lit as the world's voxels are: its colour for what it
+            // reflects of the sun (if a ray from it to the sun found the
+            // way clear, and no cloud is over it) and of the sky.
+            vec2 cs = cloudShade(pc.pos.xyz + P);
+            vec3 light = pc.sunColor.rgb * ((lying ? max(pc.sun.y, 0.0) : 0.6) * cs.x * p.aux.x)
+                + pc.ambUp.rgb * ((lying ? 1.0 : 0.75) * cs.y);
+            color.rgb = mix(color.rgb, tonemap(pow(color.rgb, vec3(2.2)) * light), fx.more.x);
+        }
+        color.a *= 1.0 - fx.keys.w * (1.0 - p.aux.x);
+        if (fx.view.x > 0.0) color.a *= smoothstep(0.4 * fx.view.x, fx.view.x, length(P));
+        if (fx.extra.y > 0.0) {
+            // The swash. A wave's front is at one depth of water at a
+            // time, and that depth lessens: it runs in to the shore. A
+            // fleck shows from when the front reaches it, and - one fleck
+            // sooner than another - is gone again behind it. At the
+            // water's very edge some are always there.
+            // (a front is not straight: it is ahead here and behind there
+            // along the shore)
+            vec2 w = simFrames[pp.draw].origin.xz + p.posAge.xz;
+            float ph = fract(p.aux.y / fx.extra.y + simFrames[pp.draw].camTime.w * fx.extra.z
+                             + 0.16 * sin(w.x * 0.23 + w.y * 0.31) + 0.07 * sin(w.x * 0.9 - w.y * 0.7)
+                             + float(own & 255u) * (0.06 / 255.0));
+            float foam = max(exp(-5.0 * ph), p.aux.y < 0.045 ? 0.5 : 0.0);
+            if (foam < 0.1 + 0.6 * float((own >> 8) & 255u) / 255.0) color.a = 0.0;
+            // (brightest at the front)
+            color.a *= 0.55 + 0.45 * exp(-9.0 * ph);
+        }
+        if (color.a <= 0.0) {
+            cull();
+            return;
+        }
         bool ok;
-        if (!lying && fx.size.z > 0.0) {
+        if (lying) {
+            // What lies on the world lies in its grid: whole voxels, at
+            // whole voxels. (The origin is a whole number of them.)
+            float vox = max(floor(size / VOXEL_M + 0.5), 1.0);
+            vec2 c = (floor(p.posAge.xz / VOXEL_M - 0.5 * vox + 0.5) + 0.5 * vox) * VOXEL_M;
+            P.xz = c - simFrames[pp.draw].camTime.xz;
+            ok = square(P, vec2(vox * VOXEL_M), true, fx.keys.y > 0.5 ? through : -1.0, color, fx.size.w);
+            if (ok && fx.keys.y <= 0.5) {
+                vShape.yz = vec2(float(own & 4095u), vox);
+                vLace = fx.view.y;
+            }
+        } else if (fx.size.z > 0.0) {
             ok = streak(P, P - p.velLife.xyz * fx.size.z, size, 0.0, color, fx.size.w);
         } else {
-            ok = square(P, size, lying, color, fx.size.w);
+            // (tumbling, it shows now its face, now its edge)
+            float face = fx.extra.w > 0.0
+                ? mix(0.25, 1.0, abs(sin(p.posAge.w * 6.2831853 * fx.extra.w + float(own & 1023u) * 0.0123)))
+                : 1.0;
+            ok = square(P, vec2(size * face, size), false, -1.0, color, fx.size.w);
         }
         if (!ok) cull();
         return;

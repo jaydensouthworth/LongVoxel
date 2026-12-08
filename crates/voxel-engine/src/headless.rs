@@ -59,7 +59,6 @@ fn overlay(
     particles: &ParticleRenderer,
     dset: vk::DescriptorSet,
     parity: usize,
-    frame_no: u64,
     draws: &ParticleFrame,
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
@@ -100,7 +99,7 @@ fn overlay(
         (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
         (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
     );
-    particles.record(d, cb, dset, parity, frame_no, present.view, extent, draws);
+    particles.record(d, cb, dset, parity, present.view, extent, draws);
     layout_change(
         d,
         cb,
@@ -159,6 +158,7 @@ impl HeadlessRenderer {
             self.inner.width as f32 / self.inner.height as f32,
             setup.time_s,
             self.inner.wind_speed(),
+            setup.clearance_vox * crate::VOXEL_SIZE_M,
         )?;
         self.overlaid = !draws.is_empty();
         self.frames += 1;
@@ -174,10 +174,12 @@ impl HeadlessRenderer {
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
-            recorded = inner.record(d, cb, setup, true);
+            recorded = inner.record_beside(d, cb, setup, true, |parity, set| {
+                particles.record_sim(d, cb, set, parity, frame, &draws)
+            });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, frame, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;
@@ -204,10 +206,14 @@ impl HeadlessRenderer {
         gpu.one_shot(|d, cb| {
             recorded = world
                 .record_packets(d, cb, 0, packets)
-                .and_then(|()| inner.record(d, cb, setup, true));
+                .and_then(|()| {
+                    inner.record_beside(d, cb, setup, true, |parity, set| {
+                        particles.record_sim(d, cb, set, parity, frame, &draws)
+                    })
+                });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, frame, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;

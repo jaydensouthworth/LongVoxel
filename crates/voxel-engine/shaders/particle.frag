@@ -21,6 +21,7 @@ layout(location = 1) in vec4 vColor;
 layout(location = 2) in vec2 vAt;
 layout(location = 3) flat in vec3 vShape;
 layout(location = 4) flat in float vGlow;
+layout(location = 5) flat in float vLace;
 
 // (colour times strength, and how much of what is behind is covered)
 layout(location = 0) out vec4 outColor;
@@ -40,6 +41,12 @@ void main() {
         // stands in front
         if (vDist > scene + 0.25) discard;
         a = vColor.a;
+        if (vLace < 1.0) {
+            // lace: of the voxels it covers, only some
+            vec2 cell = min(floor((vAt * 0.5 + 0.5) * vShape.z), vShape.z - 1.0);
+            uint hsh = pcgHash(uint(cell.x) + uint(cell.y) * 31u + uint(vShape.y) * 977u);
+            if (float(hsh & 0xFFFFu) > vLace * 65535.0) discard;
+        }
     } else if (vShape.x > 0.5) {
         // A splash: a ring spreading over what the drop landed on, drawn
         // in squares - of the size a voxel is, as everything here is. It

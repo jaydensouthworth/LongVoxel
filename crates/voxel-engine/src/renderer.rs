@@ -994,6 +994,25 @@ impl TraceRenderer {
         setup: &FrameSetup,
         timed: bool,
     ) -> Result<usize> {
+        self.record_beside(d, cb, setup, timed, |_, _| {})
+    }
+
+    /// As [`record`](Self::record), calling `beside_trace` - with the
+    /// frame's parity and its descriptor set - just before the frame's
+    /// rays are sent out. Compute work recorded there, with no barrier
+    /// after it, runs beside the trace pass: work that is a few long
+    /// chains of rays through the tree (the particles' is) costs the
+    /// frame the time its longest chain takes if it stands alone, and
+    /// next to nothing here. It may read what the frame's rays read, and
+    /// must leave no barrier for the trace pass to wait on.
+    pub fn record_beside(
+        &mut self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        setup: &FrameSetup,
+        timed: bool,
+        beside_trace: impl FnOnce(usize, vk::DescriptorSet),
+    ) -> Result<usize> {
         let parity = (self.frame_index & 1) as usize;
         let b = setup.camera.basis();
         let pose = [
@@ -1246,6 +1265,18 @@ impl TraceRenderer {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.holes_pipeline);
             d.cmd_dispatch(cb, HOLE_CAP.div_ceil(64), 1, 1);
             compute_to_compute();
+
+            // what is to run beside the rays (it may have bound sets of
+            // its own: ours again after it)
+            beside_trace(parity, self.dsets[parity]);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.dsets[parity]],
+                &[],
+            );
 
             // trace the list, 64 rays a group (1024 / 64 groups per tile),
             // then the holes

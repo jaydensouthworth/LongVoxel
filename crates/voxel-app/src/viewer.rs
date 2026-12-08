@@ -582,6 +582,7 @@ impl App {
             renderer.width as f32 / renderer.height as f32,
             setup.time_s,
             renderer.wind_speed(),
+            setup.clearance_vox * voxel_engine::VOXEL_SIZE_M,
         )?;
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
@@ -655,7 +656,9 @@ impl App {
                 renderer.note_world_changed();
             }
             let t_writes = Instant::now();
-            let parity = renderer.record(d, cb, &setup, true)?;
+            let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
+                swap.particles.record_sim(d, cb, set, parity, frame_no, &draws)
+            })?;
 
             let out_img = renderer.output().raw;
 
@@ -739,7 +742,6 @@ impl App {
                     cb,
                     renderer.frame_set(parity),
                     parity,
-                    frame_no,
                     swap.views[img_idx as usize],
                     swap.extent,
                     &draws,
@@ -1016,6 +1018,20 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyQ => el.exit(),
+                                KeyCode::KeyB => {
+                                    // throw the scene's sparks, if it
+                                    // has any, six metres ahead
+                                    let ahead = self.cam.pos + self.cam.basis().z_axis * 6.0;
+                                    if let (Some(sparks), Some(swap)) =
+                                        (self.cfg.effects.effect_named("sparks"), self.swap.as_mut())
+                                    {
+                                        swap.particles.burst(
+                                            sparks,
+                                            [ahead.x as f64, ahead.y as f64, ahead.z as f64],
+                                            1.0,
+                                        );
+                                    }
+                                }
                                 KeyCode::KeyV => {
                                     // the long view and back: from a
                                     // valley the far world is hidden

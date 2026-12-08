@@ -143,7 +143,8 @@ pub enum Collide {
     Die,
     /// It stays where it struck for the rest of its life.
     Stick,
-    /// It comes off again, with this share of its speed.
+    /// It comes off again, with this share of its speed (and lies still
+    /// once it has none left; water swallows it).
     Bounce(f32),
 }
 
@@ -158,6 +159,8 @@ pub enum Snap {
     Foliage,
     /// On water (anything transparent), if that is what is below.
     Water,
+    /// On water no deeper than this (metres): where waves break.
+    Shallows(f32),
 }
 
 /// A kind of simulated particle and how it is emitted: an effect. Unlike
@@ -174,8 +177,10 @@ pub struct ParticleEffect {
     pub snap_reach_m: f32,
     /// Particles a second (an emitter may scale it).
     pub rate: f32,
-    /// Particles at once, when an emitter of it begins.
+    /// Particles at once, when an emitter of it begins - and again every
+    /// `burst_every_s` seconds, if that is not zero.
     pub burst: u32,
+    pub burst_every_s: f32,
     /// How long one lives (seconds): between these.
     pub life_s: [f32; 2],
     /// How it sets out: along `direction`, or - by `spread`, 0 to 1 -
@@ -192,18 +197,25 @@ pub struct ParticleEffect {
     pub wind: f32,
     pub turbulence: f32,
     pub collide: Collide,
+    /// It meets ground, trunks and water, and goes through foliage: a
+    /// leaf comes down through the boughs.
+    pub through_foliage: bool,
     /// A particle that has stuck to water drifts on with the wind, flat
     /// on the surface.
     pub floats: bool,
-    /// Size (metres) and colour (as displayed, with opacity) when it
-    /// begins and when it ends.
+    /// Size (metres) when it begins and when it ends; colour (as
+    /// displayed, with opacity) when it begins, at `color_mid_at` of its
+    /// life (0..1), and when it ends.
     pub size_m: [f32; 2],
-    pub color: [[f32; 4]; 2],
+    pub color: [[f32; 4]; 3],
+    pub color_mid_at: f32,
     /// Drawn as the path it covers in this time (0: a square).
     pub streak_s: f32,
     /// Lying flat (a square on the ground or the water) instead of
-    /// facing the camera.
+    /// facing the camera; and, lying flat, drawn as a ring that spreads
+    /// as it ages, in squares the size of a voxel.
     pub flat: bool,
+    pub ring: bool,
     /// How much of its light is added to what is behind it (0..1), and
     /// how much of its colour is the scene's light on it (1) or its own
     /// (0: it shines).
@@ -213,6 +225,93 @@ pub struct ParticleEffect {
     /// and its particles meet the world's voxels within `collide_m`.
     pub range_m: f32,
     pub collide_m: f32,
+    /// It fades away within this distance of the eye (metres; 0: it does
+    /// not): a mote is not to be a square across half the screen.
+    pub near_m: f32,
+    /// How long after it begins before it can meet the world (seconds):
+    /// time to get clear of what it began on or in.
+    pub clear_s: f32,
+    /// Once it has come to rest on something solid it lasts this long at
+    /// most (seconds; 0: its life out). What has landed is not what the
+    /// eye follows.
+    pub rest_s: f32,
+    /// Lying flat and more than a voxel across, it shows only this share
+    /// of its voxels (which, differs from one particle to the next): 1 is
+    /// a solid square, less is lace - foam.
+    pub lace: f32,
+    /// 0: it begins wherever it is emitted. More, up to 1: only where a
+    /// gust of the scene's wind is passing, and only nearer the gust's
+    /// height the higher this is. (Leaves come off the trees, and a lake
+    /// whitens, in the same gusts the foliage shows.)
+    pub gusts: f32,
+    /// Begun on shallows (`Snap::Shallows`), it shows only as a wave
+    /// passes over it. Waves run in to the shore: one for every so many
+    /// metres of the water's depth, so many a second. ([0, 0]: it shows
+    /// all the time.)
+    pub swash: [f32; 2],
+    /// A square that tumbles shows now its face, now its edge: turns a
+    /// second (0: it does not tumble).
+    pub flutter_hz: f32,
+    /// How much of it is lost out of the sun (0..1): a mote shows in a
+    /// shaft of sunlight and not beside it. Whether the sun reaches a
+    /// particle is found by a ray through the world, now and then, as it
+    /// is for the particles the scene lights (`lit`).
+    pub needs_sun: f32,
+    /// What it leaves where it meets the world, and where its life ends:
+    /// so many particles (8 at most) of another effect, an index into
+    /// [`Effects::particle_effects`]. They set out with the struck
+    /// surface for their ground. One whose effect begins on water
+    /// (`Snap::Water`, `Snap::Shallows`) is left only on water, one that
+    /// begins on `Snap::Any` or `Snap::Foliage` only on what is not.
+    pub on_hit: Option<(usize, u32)>,
+    pub on_end: Option<(usize, u32)>,
+}
+
+impl Default for ParticleEffect {
+    /// A white square the size of a voxel that lives a second and does
+    /// nothing: every field at the value that leaves its feature out.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            shape: EmitShape::Point,
+            snap: Snap::None,
+            snap_reach_m: 0.0,
+            rate: 0.0,
+            burst: 0,
+            burst_every_s: 0.0,
+            life_s: [1.0, 1.0],
+            direction: [0.0, 1.0, 0.0],
+            spread: 0.0,
+            speed: [0.0, 0.0],
+            gravity: 0.0,
+            drag: 0.0,
+            wind: 0.0,
+            turbulence: 0.0,
+            collide: Collide::None,
+            through_foliage: false,
+            floats: false,
+            size_m: [0.0625, 0.0625],
+            color: [[1.0; 4]; 3],
+            color_mid_at: 0.5,
+            streak_s: 0.0,
+            flat: false,
+            ring: false,
+            glow: 0.0,
+            lit: 1.0,
+            range_m: 100.0,
+            collide_m: 60.0,
+            near_m: 0.0,
+            clear_s: 0.0,
+            rest_s: 0.0,
+            lace: 1.0,
+            gusts: 0.0,
+            swash: [0.0, 0.0],
+            flutter_hz: 0.0,
+            needs_sun: 0.0,
+            on_hit: None,
+            on_end: None,
+        }
+    }
 }
 
 /// Something that emits an effect, somewhere.
@@ -224,6 +323,35 @@ pub struct Emitter {
     pub pos: [f64; 3],
     /// Multiplies the effect's rate and the size of its shape.
     pub scale: f32,
+    /// If not zero: it goes with the camera, as far as this many metres
+    /// (level) from `pos`, and `ride_m` above the camera. What is
+    /// everywhere in a region - leaves in a storm, foam along a shore -
+    /// is then emitted where it can be seen, at the cost of what can be.
+    pub follow_m: f32,
+    pub ride_m: f32,
+}
+
+impl Emitter {
+    /// An emitter that stays where it is put.
+    pub fn at(effect: usize, pos: [f64; 3]) -> Self {
+        Self {
+            effect,
+            pos,
+            scale: 1.0,
+            follow_m: 0.0,
+            ride_m: 0.0,
+        }
+    }
+
+    /// Where it is, with the camera at `cam` (world metres).
+    pub fn place(&self, cam: [f64; 3]) -> [f64; 3] {
+        if self.follow_m <= 0.0 {
+            return self.pos;
+        }
+        let (dx, dz) = (cam[0] - self.pos[0], cam[2] - self.pos[2]);
+        let k = (self.follow_m as f64 / (dx * dx + dz * dz).sqrt().max(1e-6)).min(1.0);
+        [self.pos[0] + dx * k, cam[1] + self.ride_m as f64, self.pos[2] + dz * k]
+    }
 }
 
 /// A place where the wind blows harder than the scene's: under a storm,
@@ -250,6 +378,13 @@ pub struct Effects {
     pub wind_zones: Vec<WindZone>,
     pub particle_effects: Vec<ParticleEffect>,
     pub emitters: Vec<Emitter>,
+}
+
+impl Effects {
+    /// Which of `particle_effects` has this name.
+    pub fn effect_named(&self, name: &str) -> Option<usize> {
+        self.particle_effects.iter().position(|e| e.name == name)
+    }
 }
 
 /// A cloud's volume is at most this many cells (CLOUD_GRID in
@@ -485,5 +620,32 @@ impl Effects {
             }
         }
         CloudVolume { dims, rgba }
+    }
+}
+
+#[cfg(test)]
+mod emitter_tests {
+    use super::*;
+
+    #[test]
+    fn an_emitter_that_stays_stays() {
+        let e = Emitter::at(0, [10.0, 20.0, 30.0]);
+        assert_eq!(e.place([500.0, 7.0, -40.0]), [10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn an_emitter_that_follows_keeps_to_its_region() {
+        let e = Emitter {
+            follow_m: 100.0,
+            ride_m: 5.0,
+            ..Emitter::at(0, [0.0, 50.0, 0.0])
+        };
+        // within reach: over the camera
+        assert_eq!(e.place([30.0, 2.0, -40.0]), [30.0, 7.0, -40.0]);
+        // beyond it: at the edge of its region, towards the camera
+        let p = e.place([300.0, 2.0, 400.0]);
+        assert!((p[0] - 60.0).abs() < 1e-9 && (p[2] - 80.0).abs() < 1e-9 && p[1] == 7.0);
+        // at its middle exactly
+        assert_eq!(e.place([0.0, 1.0, 0.0]), [0.0, 6.0, 0.0]);
     }
 }

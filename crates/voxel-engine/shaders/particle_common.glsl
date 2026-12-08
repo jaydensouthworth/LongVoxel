@@ -69,7 +69,8 @@ vec3 particleAt(ParticleDrawParams d, uint n, out uint line, out float k, out ui
 struct Particle {
     vec4 posAge;  // xyz = where it is, from the particles' origin (m); w = its age (s)
     vec4 velLife; // xyz = velocity (m/s); w = how long it lives (s; 0: it is dead)
-    vec4 misc;    // x = which effect, y = bits of its own (as a float's), z = 1: stuck, 2: afloat, w = its size against the effect's
+    vec4 misc;    // x = which effect, y = a number of its own (22 bits), z = 1: at rest, 2: afloat, w = its size against the effect's
+    vec4 aux;     // x = the share of the sun that reaches it, y = how deep the water it began on is (m), z = how long yet before it can meet the world (s)
 };
 
 struct EffectParams {
@@ -78,10 +79,16 @@ struct EffectParams {
     vec4 speedLife; // xy = speed between (m/s); zw = life between (s)
     vec4 forces;    // x = gravity (m/s2, down), y = drag (1/s), z = share of the wind, w = wandering (m/s2)
     vec4 size;      // x = at first, y = at last (m); z = streak (s); w = glow
-    vec4 color0;
-    vec4 color1;
-    vec4 flags;     // x = on meeting the world: 0 nothing, 1 dies, 2 sticks, 3 bounces; y = share of speed kept; z = begins: 0 where emitted, 1 on what is below, 2 on foliage, 3 on water; w = 1: lies flat
+    vec4 color0;    // at first,
+    vec4 color1;    // at keys.x of its life,
+    vec4 color2;    // at last
+    vec4 flags;     // x = on meeting the world: 0 nothing, 1 dies, 2 sticks, 3 bounces; y = share of speed kept; z = begins: 0 where emitted, 1 on what is below, 2 on foliage, 3 on water, 4 on shallows; w = 1: lies flat
     vec4 more;      // x = how much it is lit by the scene (0: it shines), y = 1: floats on water, z = how far down it looks for its surface (m), w = how near the eye it meets the world (m)
+    vec4 keys;      // x = when in its life it is color1, y = 1: drawn as a spreading ring, z = how deep shallows are (m), w = how much of it is lost out of the sun
+    vec4 extra;     // x = begins only where a gust is at least this, y = swash: metres of depth to a wave (0: none), z = waves a second, w = tumbling (turns a second)
+    vec4 subs;      // what it leaves where it strikes: x = which effect (-1: nothing), y = how many; where it ends: z, w
+    vec4 view;      // x = it fades away within this distance of the eye (m; 0: no), y = lying flat, the share of its voxels that show, z = how long after it begins before it can meet the world (s), w = how long it lasts at most once at rest on something solid (s; 0: its life out)
+    vec4 meet;      // x = 1: it goes through foliage
 };
 
 struct SimEntry {
@@ -93,15 +100,36 @@ struct SimFrame {
     vec4 shiftDt;  // xyz = how far the origin has moved (to add to every place); w = the frame's time step (s)
     vec4 camTime;  // xyz = the camera, from the origin (m); w = time (s)
     vec4 origin;   // xyz = the origin (world m); w = the wind's speed (m/s)
-    uvec4 window;  // x = the first of the ring's particles to work on, y = how many, z = how many are new, w = the ring's size less one
+    uvec4 window;  // x = how many of the ring's newest particles may be alive, y = how many are to begin, z = the ring's size less one, w = the frame's number
     SimEntry entries[64];
-    uvec2 spawn[8192]; // for each new particle: x = which entry, y = its place in the ring
+    uint spawn[8192]; // for each particle to begin: which entry
 };
+
+// The most particles that particles themselves may leave in a frame.
+const uint SUB_CAP = 1024u;
 
 layout(std430, set = 1, binding = 2) readonly buffer EffectTable { EffectParams effectTable[]; };
 layout(std430, set = 1, binding = 3) readonly buffer SimFrames { SimFrame simFrames[2]; };
+// The ring, and how far it has been filled: `simHead` particles have
+// begun in all (each took the next place, round and round); `simSnap` is
+// that number as the frame's work on the ring began; `simSubs` counts
+// what particles have left this frame; `simReport` is for the CPU.
 #ifdef PARTICLES_WRITE
 layout(std430, set = 1, binding = 4) buffer ParticlePool { Particle pool[]; };
+layout(std430, set = 1, binding = 5) buffer SimState {
+    uint simHead;
+    uint simSnap;
+    uint simSubs;
+    uint simPad;
+    uint simReport[2];
+};
 #else
 layout(std430, set = 1, binding = 4) readonly buffer ParticlePool { Particle pool[]; };
+layout(std430, set = 1, binding = 5) readonly buffer SimState {
+    uint simHead;
+    uint simSnap;
+    uint simSubs;
+    uint simPad;
+    uint simReport[2];
+};
 #endif

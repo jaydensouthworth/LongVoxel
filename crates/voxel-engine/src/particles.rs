@@ -71,9 +71,18 @@ const MAX_SPAWN: usize = 8192;
 const MAX_ENTRIES: usize = 64;
 /// Bytes of a particle, of an effect's parameters, and of one frame's
 /// orders to the simulation (`SimFrame`).
-const PARTICLE_BYTES: u64 = 48;
-const EFFECT_BYTES: usize = 144;
-const SIM_FRAME_BYTES: usize = 64 + MAX_ENTRIES * 32 + MAX_SPAWN * 8;
+const PARTICLE_BYTES: u64 = 64;
+const EFFECT_FLOATS: usize = 60;
+const EFFECT_BYTES: usize = EFFECT_FLOATS * 4;
+const SIM_FRAME_BYTES: usize = 64 + MAX_ENTRIES * 32 + MAX_SPAWN * 4;
+/// The most particles that particles themselves may leave in one frame
+/// (`on_hit`, `on_end`), and the most one may leave at a time.
+const SUB_CAP: u32 = 1024;
+const SUB_MOST: u32 = 8;
+/// Bytes of what the GPU keeps of the ring (`SimState`), and where in it
+/// each frame's report is.
+const STATE_BYTES: u64 = 32;
+const STATE_REPORT: usize = 16;
 
 /// What the simulated particles do this frame.
 #[derive(Clone, Copy, Default)]
@@ -83,19 +92,78 @@ struct SimStep {
     spawned: u32,
 }
 
-/// The simulated particles' side of things that is kept on the CPU:
-/// where the ring's next free place is, how many were begun lately (what
-/// can still be alive), each emitter's fraction of a particle owed.
+/// How much of the ring can be alive.
+///
+/// A particle takes its place in the ring on the GPU, when it has been
+/// found that it begins at all: a leaf that was to begin on a tree, over
+/// a spot where there is none, takes none. So the CPU does not know how
+/// far the ring has been filled - it is told, two frames late
+/// (`simReport`), and reckons the rest: the ring's filled end is no
+/// further on than the last report and everything that has been asked to
+/// begin since; and what is alive is no older than the longest life.
+#[derive(Default)]
+struct Ring {
+    /// The furthest any report has had the ring filled.
+    known: u32,
+    /// How many were asked to begin in each of the last three frames.
+    lately: [u32; 3],
+    /// What `known` was, when: a new entry whenever it moved on.
+    reached: std::collections::VecDeque<(f64, u32)>,
+}
+
+impl Ring {
+    /// How many of the ring's newest places can hold a live particle, at
+    /// `time_s`, with `reported` the report read this frame and
+    /// `attempts` particles asked to begin in it. `longest_s`: no
+    /// particle lives longer. `subs`: particles may leave particles.
+    fn window(&mut self, reported: u32, attempts: u32, time_s: f64, longest_s: f64, subs: bool) -> u32 {
+        if reported.wrapping_sub(self.known) < 1 << 31 {
+            self.known = reported;
+        }
+        self.lately = [self.lately[1], self.lately[2], attempts];
+        if self.reached.back().is_some_and(|&(t, _)| t > time_s) {
+            // (time has gone back: all that is known is that these were
+            // reached by now)
+            for r in self.reached.iter_mut() {
+                r.0 = time_s;
+            }
+        }
+        if self.reached.back().map_or(true, |&(_, h)| h != self.known) {
+            self.reached.push_back((time_s, self.known));
+        }
+        // the newest entry that is older than anything alive: what began
+        // before it is dead
+        while self.reached.len() >= 2 && self.reached[1].0 <= time_s - longest_s {
+            self.reached.pop_front();
+        }
+        let dead = self.reached[0].1;
+        let live = self.known.wrapping_sub(dead).wrapping_add(self.lately.iter().sum::<u32>());
+        if live == 0 {
+            return 0;
+        }
+        // (what particles left in the frames not yet reported, and will
+        // leave in this one before it is drawn)
+        let left = if subs { 3 * SUB_CAP } else { 0 };
+        live.saturating_add(left).min(POOL - SUB_CAP)
+    }
+}
+
+/// The simulated particles' side of things that is kept on the CPU: how
+/// much of the ring can be alive, each emitter's fraction of a particle
+/// owed and when its next burst is due.
 struct Sim {
-    head: u32,
-    begun_lately: std::collections::VecDeque<(f64, u32)>,
+    ring: Ring,
     owed: Vec<f32>,
     begun: Vec<bool>,
+    next_burst: Vec<f64>,
     /// Places are kept from an origin near the camera (a float is not
     /// fine enough for them from the world's corner): it moves in steps
     /// of 256 m, and every particle's place is shifted when it does.
     origin: Option<[f64; 3]>,
     last_time: Option<f64>,
+    /// When a particle that can leave others was last asked to begin.
+    last_leaver: f64,
+    frames: u32,
     /// Effects to begin once, where asked (`ParticleRenderer::burst`).
     bursts: Vec<(usize, [f64; 3], f32)>,
 }
@@ -266,6 +334,8 @@ pub struct ParticleRenderer {
     pool_buf: Buffer,
     effect_table: Buffer,
     sim_frames: Buffer,
+    /// How far the ring has been filled: kept by the GPU, read here.
+    sim_state: Buffer,
     sim: Sim,
 }
 
@@ -310,15 +380,22 @@ impl ParticleRenderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
+        let sim_state = gpu.create_buffer(
+            "particle-ring",
+            STATE_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuToCpu,
+        )?;
         // (nothing is known of any particle yet, and none is alive)
-        let (raw, raw_pool) = (landings.raw, pool_buf.raw);
+        let (raw, raw_pool, raw_state) = (landings.raw, pool_buf.raw, sim_state.raw);
         gpu.one_shot(|d, cb| unsafe {
             d.cmd_fill_buffer(cb, raw, 0, vk::WHOLE_SIZE, 0);
             d.cmd_fill_buffer(cb, raw_pool, 0, vk::WHOLE_SIZE, 0);
+            d.cmd_fill_buffer(cb, raw_state, 0, vk::WHOLE_SIZE, 0);
         })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3, 4].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4, 5].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -333,7 +410,7 @@ impl ParticleRenderer {
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[
                     vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
-                        descriptor_count: 5,
+                        descriptor_count: 6,
                     },
                 ]),
                 None,
@@ -343,7 +420,7 @@ impl ParticleRenderer {
                     .descriptor_pool(pool)
                     .set_layouts(&[set_layout]),
             )?[0];
-            let infos = [&draws, &landings, &effect_table, &sim_frames, &pool_buf].map(|b| {
+            let infos = [&draws, &landings, &effect_table, &sim_frames, &pool_buf, &sim_state].map(|b| {
                 [vk::DescriptorBufferInfo::default()
                     .buffer(b.raw)
                     .offset(0)
@@ -480,13 +557,16 @@ impl ParticleRenderer {
                 pool_buf,
                 effect_table,
                 sim_frames,
+                sim_state,
                 sim: Sim {
-                    head: 0,
-                    begun_lately: Default::default(),
+                    ring: Ring::default(),
                     owed: Vec::new(),
                     begun: Vec::new(),
+                    next_burst: Vec::new(),
                     origin: None,
                     last_time: None,
+                    last_leaver: f64::NEG_INFINITY,
+                    frames: 0,
                     bursts: Vec::new(),
                 },
             })
@@ -513,6 +593,7 @@ impl ParticleRenderer {
         aspect: f32,
         time_s: f64,
         wind_speed: f32,
+        clearance_m: f32,
     ) -> Result<ParticleFrame> {
         let draws = particle_draws(effects, cam, cam_pos, aspect, time_s);
         let params: Vec<DrawParams> = draws.iter().take(MAX_DRAWS).map(|d| d.params).collect();
@@ -522,13 +603,13 @@ impl ParticleRenderer {
             .mapped_slice_mut()
             .context("particle draws not mapped")?[at..at + bytes.len()]
             .copy_from_slice(bytes);
-        let sim = self.simulate(parity, effects, cam_pos, time_s, wind_speed)?;
+        let sim = self.simulate(parity, effects, cam_pos, time_s, wind_speed, clearance_m)?;
         Ok(ParticleFrame { draws, sim })
     }
 
     /// The simulated particles' frame: which emitters are in reach, how
-    /// many particles each begins, and which stretch of the ring can hold
-    /// live ones.
+    /// many particles each asks to begin, and how much of the ring can
+    /// hold live ones.
     fn simulate(
         &mut self,
         parity: usize,
@@ -536,25 +617,29 @@ impl ParticleRenderer {
         cam_pos: [f64; 3],
         time_s: f64,
         wind_speed: f32,
+        clearance_m: f32,
     ) -> Result<SimStep> {
-        let fxs = &effects.particle_effects;
+        let fxs = &effects.particle_effects[..effects.particle_effects.len().min(MAX_EFFECTS)];
         if fxs.is_empty() {
             return Ok(SimStep::default());
         }
         let sim = &mut self.sim;
-        let dt = sim.last_time.map_or(0.0, |l| (time_s - l).clamp(0.0, 0.1));
+        let passed = sim.last_time.map_or(0.0, |l| time_s - l);
+        let dt = passed.clamp(0.0, 0.1);
         sim.last_time = Some(time_s);
+        sim.frames = sim.frames.wrapping_add(1);
         // the origin: the camera, to the nearest 256 m
         let want = cam_pos.map(|c| (c / 256.0).round() * 256.0);
         let old = sim.origin.unwrap_or(want);
         let shift: [f32; 3] = std::array::from_fn(|a| (old[a] - want[a]) as f32);
         sim.origin = Some(want);
 
-        // the effects' parameters (as the shaders take them)
-        let mut table = vec![0f32; MAX_EFFECTS * EFFECT_BYTES / 4];
+        // the effects' parameters (as the shaders take them: EffectParams)
+        let mut table = vec![0f32; MAX_EFFECTS * EFFECT_FLOATS];
         let mut longest = 0.1f32;
-        for (i, fx) in fxs.iter().take(MAX_EFFECTS).enumerate() {
-            longest = longest.max(fx.life_s[1]);
+        let mut leavers = [false; MAX_EFFECTS];
+        for (i, fx) in fxs.iter().enumerate() {
+            longest = longest.max(fx.life_s[0]).max(fx.life_s[1]);
             let (shape, kind) = match fx.shape {
                 EmitShape::Point => ([0.0; 3], 0.0),
                 EmitShape::Sphere(r) => ([r, 0.0, 0.0], 1.0),
@@ -567,13 +652,21 @@ impl ParticleRenderer {
                 Collide::Stick => (2.0, 0.0),
                 Collide::Bounce(k) => (3.0, k),
             };
-            let snap = match fx.snap {
-                Snap::None => 0.0,
-                Snap::Any => 1.0,
-                Snap::Foliage => 2.0,
-                Snap::Water => 3.0,
+            let (snap, shallow) = match fx.snap {
+                Snap::None => (0.0, 0.0),
+                Snap::Any => (1.0, 0.0),
+                Snap::Foliage => (2.0, 0.0),
+                Snap::Water => (3.0, 0.0),
+                Snap::Shallows(d) => (4.0, d),
             };
-            let row: [f32; 36] = [
+            // (a sub-effect there is no such effect as: nothing)
+            let sub = |s: Option<(usize, u32)>| match s {
+                Some((e, n)) if e < fxs.len() && n > 0 => [e as f32, n.min(SUB_MOST) as f32],
+                _ => [-1.0, 0.0],
+            };
+            let (hit, end) = (sub(fx.on_hit), sub(fx.on_end));
+            leavers[i] = hit[0] >= 0.0 || end[0] >= 0.0;
+            let row: [f32; EFFECT_FLOATS] = [
                 shape[0], shape[1], shape[2], kind,
                 fx.direction[0], fx.direction[1], fx.direction[2], fx.spread,
                 fx.speed[0], fx.speed[1], fx.life_s[0], fx.life_s[1],
@@ -581,41 +674,62 @@ impl ParticleRenderer {
                 fx.size_m[0], fx.size_m[1], fx.streak_s, fx.glow,
                 fx.color[0][0], fx.color[0][1], fx.color[0][2], fx.color[0][3],
                 fx.color[1][0], fx.color[1][1], fx.color[1][2], fx.color[1][3],
+                fx.color[2][0], fx.color[2][1], fx.color[2][2], fx.color[2][3],
                 meets, keeps, snap, fx.flat as u8 as f32,
                 fx.lit, fx.floats as u8 as f32, fx.snap_reach_m, fx.collide_m,
+                fx.color_mid_at.clamp(0.01, 0.99), fx.ring as u8 as f32, shallow, fx.needs_sun,
+                fx.gusts, fx.swash[0], fx.swash[1], fx.flutter_hz,
+                hit[0], hit[1], end[0], end[1],
+                fx.near_m, fx.lace, fx.clear_s, fx.rest_s,
+                fx.through_foliage as u8 as f32, 0.0, 0.0, 0.0,
             ];
-            table[i * 36..(i + 1) * 36].copy_from_slice(&row);
+            table[i * EFFECT_FLOATS..(i + 1) * EFFECT_FLOATS].copy_from_slice(&row);
         }
         self.effect_table
             .mapped_slice_mut()
             .context("particle effects not mapped")?[..table.len() * 4]
             .copy_from_slice(bytemuck::cast_slice(&table));
 
-        // who begins how many
+        // who asks for how many
         sim.owed.resize(effects.emitters.len(), 0.0);
         sim.begun.resize(effects.emitters.len(), false);
+        sim.next_burst.resize(effects.emitters.len(), 0.0);
         let mut entries: Vec<([f32; 4], [u32; 4])> = Vec::new();
-        let mut spawn: Vec<[u32; 2]> = Vec::new();
+        let mut spawn: Vec<u32> = Vec::new();
         let seed = (time_s * 1000.0) as u32;
-        let mut begin = |effect: usize, pos: [f64; 3], scale: f32, n: u32, head: &mut u32| {
+        let mut ask = |effect: usize, pos: [f64; 3], scale: f32, n: u32| {
             if n == 0 || entries.len() == MAX_ENTRIES {
                 return;
             }
             let rel: [f32; 3] = std::array::from_fn(|a| (pos[a] - want[a]) as f32);
             let entry = entries.len() as u32;
             entries.push(([rel[0], rel[1], rel[2], scale], [effect as u32, seed.wrapping_add(entry * 977), 0, 0]));
-            for _ in 0..n.min((MAX_SPAWN - spawn.len()) as u32) {
-                spawn.push([entry, *head]);
-                *head = (*head + 1) & (POOL - 1);
-            }
+            let room = (MAX_SPAWN - spawn.len()) as u32;
+            spawn.extend(std::iter::repeat(entry).take(n.min(room) as usize));
         };
-        let mut head = sim.head;
         for (k, em) in effects.emitters.iter().enumerate() {
-            let Some(fx) = fxs.get(em.effect).filter(|_| em.effect < MAX_EFFECTS) else {
+            let Some(fx) = fxs.get(em.effect) else {
                 continue;
             };
-            let far2: f64 = (0..3).map(|a| (em.pos[a] - cam_pos[a]).powi(2)).sum();
-            if far2 > (fx.range_m as f64).powi(2) {
+            let pos = em.place(cam_pos);
+            let far2: f64 = (0..3).map(|a| (pos[a] - cam_pos[a]).powi(2)).sum();
+            // An emitter that goes with the camera is for what is about
+            // whoever stands or walks in the world: it does nothing for a
+            // camera with nothing of the world within its reach (what it
+            // would put on the ground far below could not be seen).
+            let reach = match fx.snap {
+                Snap::None => {
+                    em.scale
+                        * match fx.shape {
+                            EmitShape::Point => 0.0,
+                            EmitShape::Sphere(r) | EmitShape::Disc(r) => r,
+                            EmitShape::Box(h) => h[0].max(h[1]).max(h[2]),
+                        }
+                }
+                _ => fx.snap_reach_m - em.ride_m,
+            };
+            let aloft = em.follow_m > 0.0 && clearance_m > reach;
+            if aloft || far2 > (fx.range_m as f64).powi(2) {
                 // out of reach: it does nothing, and owes nothing
                 sim.owed[k] = 0.0;
                 sim.begun[k] = false;
@@ -624,36 +738,60 @@ impl ParticleRenderer {
             let mut n = 0;
             if !sim.begun[k] {
                 sim.begun[k] = true;
-                n += fx.burst;
+                sim.next_burst[k] = time_s;
+            }
+            if fx.burst > 0 && time_s >= sim.next_burst[k] {
+                n += (fx.burst as f32 * em.scale).round() as u32;
+                sim.next_burst[k] = if fx.burst_every_s > 0.0 {
+                    time_s + fx.burst_every_s as f64
+                } else {
+                    f64::MAX
+                };
             }
             sim.owed[k] += fx.rate * em.scale * dt as f32;
             let whole = sim.owed[k].floor();
             sim.owed[k] -= whole;
-            begin(em.effect, em.pos, em.scale, n + whole as u32, &mut head);
+            if leavers[em.effect] && n + whole as u32 > 0 {
+                sim.last_leaver = time_s;
+            }
+            ask(em.effect, pos, em.scale, n + whole as u32);
         }
         for (effect, pos, scale) in std::mem::take(&mut sim.bursts) {
-            if let Some(fx) = fxs.get(effect).filter(|_| effect < MAX_EFFECTS) {
+            if let Some(fx) = fxs.get(effect) {
                 let n = fx.burst as f32 * scale + fx.rate * scale * dt as f32;
-                begin(effect, pos, scale, n.round() as u32, &mut head);
+                if leavers[effect] {
+                    sim.last_leaver = time_s;
+                }
+                ask(effect, pos, scale, n.round() as u32);
             }
         }
-        sim.head = head;
-        let spawned = spawn.len() as u32;
-        sim.begun_lately.push_back((time_s, spawned));
-        while sim
-            .begun_lately
-            .front()
-            .is_some_and(|&(t, _)| time_s - t > longest as f64 + 0.25)
-        {
-            sim.begun_lately.pop_front();
+        let attempts = spawn.len() as u32;
+        let state = self.sim_state.mapped_slice().context("particle ring not mapped")?;
+        let at = STATE_REPORT + parity * 4;
+        let reported = u32::from_ne_bytes(state[at..at + 4].try_into().unwrap());
+        // (the reports come two frames late: a margin of time for that)
+        let longest = longest as f64 + 0.25f64.max(4.0 * passed.max(0.0));
+        // (room for what particles leave, while any that can may be alive)
+        if sim.last_leaver > time_s {
+            sim.last_leaver = time_s;
         }
-        let window = sim.begun_lately.iter().map(|&(_, n)| n).sum::<u32>().min(POOL);
-        let step = SimStep { window, spawned };
+        let subs = time_s - sim.last_leaver <= longest;
+        let window = sim.ring.window(reported, attempts, time_s, longest, subs);
+        if sim.frames % 500 == 0 && std::env::var_os("LV_PARTICLE_LOG").is_some() {
+            // (diagnostic: how the ring is doing)
+            log::info!(
+                "particles: {} begun in all, {} asked to begin this frame, {} places may hold a live one",
+                sim.ring.known,
+                attempts,
+                window
+            );
+        }
+        let step = SimStep { window, spawned: attempts };
         if window == 0 {
             return Ok(step);
         }
 
-        // the frame's orders
+        // the frame's orders (SimFrame)
         let mut frame = vec![0u8; 64 + MAX_ENTRIES * 32];
         let cam_rel: [f32; 3] = std::array::from_fn(|a| (cam_pos[a] - want[a]) as f32);
         let head_f: [f32; 12] = [
@@ -662,7 +800,7 @@ impl ParticleRenderer {
             want[0] as f32, want[1] as f32, want[2] as f32, wind_speed,
         ];
         frame[..48].copy_from_slice(bytemuck::cast_slice(&head_f));
-        let win: [u32; 4] = [head.wrapping_sub(window) & (POOL - 1), window, spawned, POOL - 1];
+        let win: [u32; 4] = [window, attempts, POOL - 1, sim.frames];
         frame[48..64].copy_from_slice(bytemuck::cast_slice(&win));
         for (i, (pos, ids)) in entries.iter().enumerate() {
             let o = 64 + i * 32;
@@ -677,20 +815,22 @@ impl ParticleRenderer {
         Ok(step)
     }
 
-    /// Draw `draws` onto `target`, which is in the layout
-    /// COLOR_ATTACHMENT_OPTIMAL and shows the frame whose depths
-    /// `frame_set` (the trace renderer's set for the frame of `parity`)
-    /// holds. `frame`: a count of frames.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
+    /// Record what the frame's particles ask of the world: the simulated
+    /// ones begun and moved (`psim.comp`), and where this frame's share of
+    /// the falling ones land (`landing.comp`). Compute work, to be
+    /// recorded where the trace renderer says its rays are sent out
+    /// (`TraceRenderer::record_beside`) and not after the frame: what it
+    /// costs is the time its longest chain of rays takes, and beside the
+    /// trace pass that time is not waited for. `frame_set`: the trace
+    /// renderer's set for the frame of `parity`; `frame`: a count of
+    /// frames.
+    pub fn record_sim(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
         frame_set: vk::DescriptorSet,
         parity: usize,
         frame: u64,
-        target: vk::ImageView,
-        extent: vk::Extent2D,
         particles: &ParticleFrame,
     ) {
         if particles.is_empty() {
@@ -701,25 +841,29 @@ impl ParticleRenderer {
         let base = (parity * MAX_DRAWS) as u32;
         unsafe {
             let sets = [frame_set, self.set];
-            // the simulated particles: this frame's begin, then all that
-            // may be alive move on a step
             if sim.window > 0 {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sim_pipeline);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
-                let between = [vk::MemoryBarrier2::default()
+                let dispatch = |mode: u32, n: u32| {
+                    let pass: [u32; 4] = [mode, parity as u32, 0, 0];
+                    d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
+                    d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
+                };
+                // How far the ring has been filled is noted (mode 3, one
+                // work group) - and only then do the new begin and the
+                // old move on, in no order: neither touches what the
+                // other does, and nothing waits between them.
+                dispatch(3, 1);
+                let noted = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-                for (mode, n) in [(0u32, sim.spawned), (1, sim.window)] {
-                    if n == 0 {
-                        continue;
-                    }
-                    let pass: [u32; 4] = [mode, parity as u32, 0, 0];
-                    d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
-                    d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
-                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&noted));
+                if sim.spawned > 0 {
+                    dispatch(0, sim.spawned);
                 }
+                dispatch(1, sim.window);
             }
             // where this frame's share of the particles that land do so
             let landing: Vec<(u32, &ParticleDraw)> = (base..)
@@ -737,6 +881,31 @@ impl ParticleRenderer {
                     d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
                 }
             }
+        }
+    }
+
+    /// Draw the frame's particles onto `target`, which is in the layout
+    /// COLOR_ATTACHMENT_OPTIMAL and shows the frame whose depths
+    /// `frame_set` (the trace renderer's set for the frame of `parity`)
+    /// holds. `record_sim` has been recorded for the frame.
+    pub fn record(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+        target: vk::ImageView,
+        extent: vk::Extent2D,
+        particles: &ParticleFrame,
+    ) {
+        if particles.is_empty() {
+            return;
+        }
+        let draws = &particles.draws[..particles.draws.len().min(MAX_DRAWS)];
+        let sim = particles.sim;
+        let base = (parity * MAX_DRAWS) as u32;
+        unsafe {
+            let sets = [frame_set, self.set];
             // what the compute passes wrote, the shaders here read
             let mem = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -821,5 +990,71 @@ impl ParticleRenderer {
         gpu.destroy_buffer(self.pool_buf);
         gpu.destroy_buffer(self.effect_table);
         gpu.destroy_buffer(self.sim_frames);
+        gpu.destroy_buffer(self.sim_state);
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_begun_nothing_alive() {
+        let mut r = Ring::default();
+        for f in 0..10 {
+            assert_eq!(r.window(0, 0, f as f64 * 0.01, 5.0, true), 0);
+        }
+    }
+
+    #[test]
+    fn covers_what_was_asked_until_it_is_dead() {
+        let mut r = Ring::default();
+        // 100 asked to begin at t = 0; the report follows two frames on
+        assert_eq!(r.window(0, 100, 0.0, 5.0, false), 100);
+        assert_eq!(r.window(0, 0, 0.01, 5.0, false), 100);
+        assert_eq!(r.window(100, 0, 0.02, 5.0, false), 200);
+        // (asked and reported are both counted until the asking is three
+        // frames old: never too few)
+        assert_eq!(r.window(100, 0, 0.03, 5.0, false), 100);
+        assert_eq!(r.window(100, 0, 4.9, 5.0, false), 100);
+        // the longest life after the report was read, none can be alive
+        assert_eq!(r.window(100, 0, 5.03, 5.0, false), 0);
+    }
+
+    #[test]
+    fn fewer_begun_than_asked_is_what_is_kept() {
+        let mut r = Ring::default();
+        // 1000 asked, 40 found a place to begin
+        r.window(0, 1000, 0.0, 5.0, false);
+        r.window(0, 0, 0.01, 5.0, false);
+        r.window(40, 0, 0.02, 5.0, false);
+        r.window(40, 0, 0.03, 5.0, false);
+        assert_eq!(r.window(40, 0, 0.04, 5.0, false), 40);
+    }
+
+    #[test]
+    fn room_for_what_particles_leave() {
+        let mut r = Ring::default();
+        assert_eq!(r.window(0, 10, 0.0, 5.0, true), 10 + 3 * SUB_CAP);
+        // and never the whole ring: what is left this frame is put past it
+        assert_eq!(r.window(0, 8192, 0.01, 5.0, true).max(POOL - SUB_CAP), POOL - SUB_CAP);
+        let mut full = Ring::default();
+        full.window(0, 0, 0.0, 5.0, true);
+        assert_eq!(full.window(POOL * 3, 0, 0.01, 5.0, true), POOL - SUB_CAP);
+    }
+
+    #[test]
+    fn the_count_may_wrap_and_time_go_back() {
+        let mut r = Ring::default();
+        r.known = u32::MAX - 10;
+        r.window(u32::MAX - 10, 0, 100.0, 5.0, false);
+        r.window(u32::MAX - 10, 30, 100.01, 5.0, false);
+        r.window(u32::MAX - 10, 0, 100.02, 5.0, false);
+        assert_eq!(r.window(19, 0, 100.03, 5.0, false), 60);
+        assert_eq!(r.window(19, 0, 100.05, 5.0, false), 30);
+        // time restarts: what was alive is still covered ...
+        assert_eq!(r.window(19, 0, 1.0, 5.0, false), 30);
+        // ... until it has lasted its life from then
+        assert_eq!(r.window(19, 0, 6.1, 5.0, false), 0);
     }
 }

@@ -80,121 +80,209 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         lands: true,
         splash: None,
     };
-    // Leaves the storm tears from the trees: each begins on a tree (found
-    // by a ray down from above the forest), is carried off by the wind,
-    // tumbling, and comes to rest on whatever it meets - ground, bough,
-    // or the lake, where it floats on.
+    // ---- Simulated particles (the numbers are indices into the list) ----
+    const LEAVES: usize = 0;
+    const LEAF_RING: usize = 1;
+    const WHITECAPS: usize = 2;
+    const SWASH: usize = 3;
+    const MOTES: usize = 4;
+    const SPARKS: usize = 5;
+    const SPARK_BITS: usize = 6;
+    // Leaves the storm tears from the trees. Each begins on a tree (found
+    // by a ray down from above the forest) where a gust is passing, is
+    // carried off by the wind - a dash, at the speed it goes - comes down
+    // through the boughs, and lies where it lands: on the ground a
+    // moment, on the lake afloat, with a ring where it came down.
     let leaves = ParticleEffect {
         name: "storm leaves".into(),
-        shape: EmitShape::Box([85.0, 5.0, 85.0]),
+        shape: EmitShape::Box([30.0, 3.0, 30.0]),
         snap: Snap::Foliage,
-        snap_reach_m: 45.0,
-        rate: 260.0,
-        burst: 0,
-        life_s: [6.0, 11.0],
-        direction: [0.0, 1.0, 0.0],
-        spread: 0.6,
-        speed: [0.4, 1.8],
-        gravity: 1.5,
-        drag: 1.1,
+        snap_reach_m: 70.0,
+        rate: 11000.0,
+        gusts: 0.4,
+        clear_s: 0.4,
+        rest_s: 3.0,
+        through_foliage: true,
+        streak_s: 0.03,
+        life_s: [6.0, 10.0],
+        spread: 0.5,
+        speed: [0.6, 2.4],
+        gravity: 1.7,
+        drag: 1.2,
         wind: 0.9,
-        turbulence: 7.0,
+        turbulence: 9.0,
         collide: Collide::Stick,
         floats: true,
-        size_m: [0.07, 0.07],
-        color: [[0.42, 0.50, 0.13, 1.0], [0.46, 0.36, 0.10, 0.0]],
-        streak_s: 0.0,
-        flat: false,
-        glow: 0.0,
-        lit: 1.0,
-        range_m: 320.0,
-        collide_m: 140.0,
+        size_m: [0.1, 0.1],
+        color: [[0.70, 0.80, 0.46, 1.0], [0.72, 0.72, 0.40, 1.0], [0.68, 0.60, 0.34, 0.0]],
+        color_mid_at: 0.8,
+        flutter_hz: 2.5,
+        range_m: 260.0,
+        collide_m: 120.0,
+        on_hit: Some((LEAF_RING, 1)),
+        ..Default::default()
     };
-    // Flecks of foam the storm raises on the lake: they begin on water
-    // (and not at all where there is none below), lie on it, and drift
-    // with the wind.
-    let foam = ParticleEffect {
-        name: "lake foam".into(),
-        shape: EmitShape::Box([75.0, 1.0, 75.0]),
+    // (the ring one leaves where it comes down on water - and only there)
+    let leaf_ring = ParticleEffect {
+        name: "ring on water".into(),
         snap: Snap::Water,
-        snap_reach_m: 14.0,
-        rate: 900.0,
-        burst: 0,
-        life_s: [3.0, 7.0],
-        direction: [0.0, 1.0, 0.0],
-        spread: 0.0,
-        speed: [0.0, 0.0],
-        gravity: 0.0,
-        drag: 0.0,
-        wind: 0.8,
-        turbulence: 0.0,
-        collide: Collide::None,
-        floats: true,
-        size_m: [0.10, 0.26],
-        color: [[0.92, 0.96, 1.0, 0.75], [0.92, 0.96, 1.0, 0.0]],
-        streak_s: 0.0,
+        life_s: [0.7, 1.0],
+        size_m: [0.25, 0.7],
+        color: [[0.9, 0.95, 1.0, 0.8]; 3],
         flat: true,
-        glow: 0.25,
-        lit: 1.0,
-        range_m: 340.0,
-        collide_m: 0.0,
+        ring: true,
+        glow: 0.4,
+        ..Default::default()
     };
-    // Motes in the sun, in the calm meadow: they drift and wander, and
-    // are gone where they touch anything.
+    // The lake under the storm, whitening where the gusts cross it:
+    // flecks of foam that begin on water (and not at all where there is
+    // none below) under a gust, lie on it, and drift with the wind. The
+    // same gusts that show on the trees are seen coming over the water.
+    let whitecaps = ParticleEffect {
+        name: "whitecaps".into(),
+        shape: EmitShape::Box([48.0, 1.0, 48.0]),
+        snap: Snap::Water,
+        snap_reach_m: 70.0,
+        rate: 110000.0,
+        gusts: 0.6,
+        life_s: [0.8, 1.8],
+        wind: 0.6,
+        floats: true,
+        size_m: [0.25, 0.25],
+        lace: 0.4,
+        color: [[0.95, 0.97, 1.0, 0.0], [0.95, 0.97, 1.0, 0.85], [0.95, 0.97, 1.0, 0.0]],
+        color_mid_at: 0.2,
+        flat: true,
+        glow: 0.2,
+        range_m: 320.0,
+        ..Default::default()
+    };
+    // Foam where the lake's waves run up its shores. Flecks begin on
+    // water less than 0.6 m deep - found by a ray down through the water
+    // to its bed - and each shows as a wave's front passes over the depth
+    // it lies at: lines of foam that run in to the shore.
+    let swash = ParticleEffect {
+        name: "shore foam".into(),
+        shape: EmitShape::Box([45.0, 1.0, 45.0]),
+        snap: Snap::Shallows(0.6),
+        snap_reach_m: 70.0,
+        rate: 60000.0,
+        life_s: [5.0, 9.0],
+        size_m: [0.1875, 0.1875],
+        lace: 0.55,
+        color: [[0.96, 0.98, 1.0, 0.0], [0.96, 0.98, 1.0, 0.85], [0.96, 0.98, 1.0, 0.0]],
+        color_mid_at: 0.15,
+        swash: [0.5, 0.28],
+        flat: true,
+        glow: 0.15,
+        range_m: 500.0,
+        ..Default::default()
+    };
+    // Motes in the calm meadow. They drift and wander, are gone where
+    // they touch anything, and show only where the sun reaches them
+    // (asked of a ray): bright in the open, nothing in a tree's shade.
     let motes = ParticleEffect {
         name: "motes".into(),
-        shape: EmitShape::Sphere(16.0),
-        snap: Snap::None,
-        snap_reach_m: 0.0,
-        rate: 110.0,
-        burst: 600,
+        shape: EmitShape::Sphere(10.0),
+        rate: 260.0,
+        burst: 1800,
         life_s: [6.0, 12.0],
-        direction: [0.0, 1.0, 0.0],
         spread: 1.0,
         speed: [0.05, 0.3],
         gravity: -0.03,
         drag: 0.8,
         wind: 0.25,
         turbulence: 1.3,
+        size_m: [0.03, 0.03],
+        color: [[1.0, 0.96, 0.7, 0.0], [1.0, 0.96, 0.7, 0.95], [1.0, 0.92, 0.6, 0.0]],
+        color_mid_at: 0.3,
+        glow: 0.9,
+        lit: 0.0,
+        needs_sun: 0.92,
         collide: Collide::Die,
-        floats: false,
-        size_m: [0.028, 0.028],
-        color: [[1.0, 0.95, 0.62, 0.9], [1.0, 0.9, 0.5, 0.0]],
-        streak_s: 0.0,
-        flat: false,
-        glow: 0.85,
-        lit: 0.15,
         range_m: 110.0,
         collide_m: 45.0,
+        near_m: 1.2,
+        ..Default::default()
     };
-    // Sparks: a burst that falls and bounces off whatever it meets (the
-    // viewer's B key throws one ahead of the camera).
+    // Sparks: a burst that falls, bounces off whatever it meets and
+    // throws off smaller ones where it does (the viewer's B key throws
+    // one ahead of the camera).
     let sparks = ParticleEffect {
         name: "sparks".into(),
         shape: EmitShape::Sphere(0.15),
-        snap: Snap::None,
-        snap_reach_m: 0.0,
-        rate: 0.0,
-        burst: 500,
-        life_s: [0.8, 2.4],
-        direction: [0.0, 1.0, 0.0],
-        spread: 0.85,
-        speed: [2.5, 9.0],
+        burst: 400,
+        // (diagnostic: LV_SPARKS has them thrown every two seconds by the
+        // motes' meadow, with no key pressed)
+        burst_every_s: if std::env::var_os("LV_SPARKS").is_some() { 2.0 } else { 0.0 },
+        life_s: [0.9, 2.6],
+        spread: 0.8,
+        speed: [3.0, 9.0],
         gravity: 9.8,
-        drag: 0.5,
+        drag: 0.4,
         wind: 0.1,
-        turbulence: 0.0,
         collide: Collide::Bounce(0.5),
-        floats: false,
-        size_m: [0.035, 0.02],
-        color: [[1.0, 0.82, 0.35, 1.0], [0.9, 0.2, 0.05, 0.0]],
-        streak_s: 0.035,
-        flat: false,
+        size_m: [0.04, 0.025],
+        color: [[1.0, 0.95, 0.7, 1.0], [1.0, 0.6, 0.15, 1.0], [0.8, 0.15, 0.03, 0.0]],
+        color_mid_at: 0.4,
+        streak_s: 0.03,
         glow: 1.0,
         lit: 0.0,
         range_m: 200.0,
-        collide_m: 120.0,
+        collide_m: 150.0,
+        on_hit: Some((SPARK_BITS, 2)),
+        ..Default::default()
     };
+    let spark_bits = ParticleEffect {
+        name: "spark bits".into(),
+        life_s: [0.25, 0.6],
+        spread: 0.7,
+        speed: [0.8, 2.5],
+        gravity: 9.8,
+        drag: 0.5,
+        collide: Collide::Die,
+        size_m: [0.022, 0.012],
+        color: [[1.0, 0.8, 0.4, 1.0], [1.0, 0.5, 0.1, 1.0], [0.7, 0.1, 0.02, 0.0]],
+        streak_s: 0.03,
+        glow: 1.0,
+        lit: 0.0,
+        ..Default::default()
+    };
+    let meadow = [spawn[0] - 20.0, spawn[2] - 8.0];
+    let meadow_y = source.height_m(meadow[0], meadow[1], 1.0).0;
+    let mut emitters = vec![
+        // Wherever the camera is under the storm: over its trees, its
+        // water, and - around the whole lake - its shallows. (They go
+        // with the camera: what is emitted is what can be seen.)
+        Emitter {
+            follow_m: 150.0,
+            ride_m: 38.0,
+            ..Emitter::at(LEAVES, [x, ground, z])
+        },
+        Emitter {
+            follow_m: 170.0,
+            ride_m: 6.0,
+            ..Emitter::at(WHITECAPS, [x, ground, z])
+        },
+        Emitter {
+            follow_m: 900.0,
+            ride_m: 6.0,
+            ..Emitter::at(SWASH, [x, ground, z])
+        },
+        // in the meadows about the spawn point, around whoever walks there
+        Emitter {
+            follow_m: 70.0,
+            ride_m: 0.5,
+            ..Emitter::at(MOTES, [meadow[0], meadow_y, meadow[1]])
+        },
+    ];
+    if let Ok(only) = std::env::var("LV_ONLY") {
+        let names = ["storm leaves", "ring on water", "whitecaps", "shore foam", "motes", "sparks", "spark bits"];
+        emitters.retain(|e| names[e.effect] == only);
+    }
+    if std::env::var_os("LV_SPARKS").is_some() {
+        emitters.push(Emitter::at(SPARKS, [meadow[0] - 5.0, meadow_y + 2.5, meadow[1] - 4.0]));
+    }
     let base = ground + 150.0;
     let zone = |kind| ParticleZone {
         kind,
@@ -233,26 +321,9 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             radius_m: 190.0,
             extra: 1.6,
         }],
-        particle_effects: vec![leaves, foam, motes, sparks],
-        emitters: vec![
-            // over the storm's trees, and its water
-            Emitter {
-                effect: 0,
-                pos: [x, ground + 30.0, z],
-                scale: 1.0,
-            },
-            Emitter {
-                effect: 1,
-                pos: [x - 45.0, source.water_level() + 6.0, z - 45.0],
-                scale: 1.0,
-            },
-            // in the meadow by the spawn point
-            Emitter {
-                effect: 2,
-                pos: [spawn[0] - 20.0, source.height_m(spawn[0] - 20.0, spawn[2] - 8.0, 1.0).0 + 1.6, spawn[2] - 8.0],
-                scale: 1.0,
-            },
-        ],
+        // (diagnostic: LV_ONLY=name keeps one effect's emitters only)
+        particle_effects: vec![leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits],
+        emitters,
     }
 }
 
@@ -280,6 +351,24 @@ pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
     let ground = |x: f64, z: f64| source.height_m(x, z, 0.5).0.max(source.water_level());
     let (sx, sz) = (spawn[0] + RAIN_FROM_SPAWN_M[0], spawn[2] + RAIN_FROM_SPAWN_M[1]);
     let stand = |x: f64, z: f64, over: f64| [x, ground(x, z) + over, z];
+    // A calm shore, away from the storm: from open water in the lake's
+    // middle, away from the storm, to where the land begins.
+    let water = source.water_level();
+    let from = [sx + 132.0, sz - 208.0];
+    let away = {
+        let l = (132.0f64 * 132.0 + 208.0 * 208.0).sqrt();
+        [132.0 / l, -208.0 / l]
+    };
+    let mut shore = from;
+    for m in 0..700 {
+        shore = [from[0] + away[0] * m as f64, from[1] + away[1] * m as f64];
+        if source.height_m(shore[0], shore[1], 0.5).0 > water + 0.05 {
+            break;
+        }
+    }
+    // (looking back over the water, along the shore)
+    let along = [-away[0] * 0.5 + away[1] * 0.87, -away[1] * 0.5 - away[0] * 0.87];
+    let shore_yaw = along[1].atan2(along[0]).to_degrees() as f32;
     let stop = |caption, pos, yaw_deg, pitch_deg, stay_s, walk_m_s, turn_deg_s, on_foot| TourStop {
         caption,
         pos,
@@ -332,13 +421,13 @@ pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
             true,
         ),
         stop(
-            "leaves the storm tears from the trees: each lands where a ray says it does; foam drifts on the lake",
-            stand(sx + 18.0, sz - 24.0, 2.2),
-            240.0,
-            2.0,
-            10.0,
-            0.4,
-            -2.0,
+            "in the storm's wind: leaves torn from the trees in each gust and carried inland; turning to the lake, whitening under the same gusts",
+            stand(sx + 30.0, sz + 26.0, 1.7),
+            300.0,
+            6.0,
+            13.0,
+            0.0,
+            -6.0,
             true,
         ),
         stop(
@@ -352,13 +441,23 @@ pub fn alpine_tour(source: &AlpineSource, spawn: [f64; 3]) -> Vec<TourStop> {
             true,
         ),
         stop(
-            "motes in the sun: simulated particles, wandering, gone where they touch a leaf (B throws sparks)",
+            "motes: they show where the sun reaches them (a ray from each) and are gone where they touch a leaf - B throws sparks",
             stand(spawn[0] - 20.0, spawn[2] - 8.0, 1.5),
             215.0,
             -4.0,
             10.0,
             0.3,
             3.0,
+            true,
+        ),
+        stop(
+            "a calm shore: foam where the waves run up it, begun where rays find the water shallow",
+            stand(shore[0] + away[0] * 2.5, shore[1] + away[1] * 2.5, 1.7),
+            shore_yaw,
+            -14.0,
+            12.0,
+            0.0,
+            1.5,
             true,
         ),
     ]
