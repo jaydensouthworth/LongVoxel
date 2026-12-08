@@ -1161,7 +1161,10 @@ fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
 }
 
 /// Subtrees this size (tree units) or smaller are walked by one thread
-/// each.
+/// each. (Smaller ones - 1024, 256 - and every one a job of its own
+/// make the plan a tenth quicker and the flight no different: in flight
+/// the machine's eight cores are all taken, and planning waits its turn
+/// behind generation whatever the jobs' size.)
 const PLAN_FRONTIER: i64 = 4096;
 
 impl PlanCtx<'_> {
@@ -2320,6 +2323,11 @@ impl Worker {
         // whatever refinement leaves unused: a coarsening is one sampled
         // block against a refinement's dozen, and it is what hands memory
         // back
+        // (A smaller share for coarsening in flight, to give refinement the
+        // room: a tenth or a thirtieth of the batch, and the node buffer
+        // runs out - 20-45 thousand refinements turned away over a
+        // 1-2 km flight, and the coarsest block waiting at 3.5-4.5 px
+        // where it had been 1.3-2.8.)
         let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 3 });
         // (each check is a walk down the tree: the head of the list is
         // checked on all threads at once)
