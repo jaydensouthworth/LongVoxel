@@ -241,3 +241,166 @@ mod tests {
         }
     }
 }
+
+/// Can `grad2_x8` be used on this machine? (AVX-512 with 64-bit integer
+/// multiplies: the hash is three of them a corner.)
+pub fn has_x8() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| {
+            std::env::var_os("LV_NOISE_SCALAR").is_none()
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `grad2` at eight points at once, each with a seed of its own: the very
+/// values `grad2` gives, bit for bit (the same operations in the same
+/// order, eight abreast; nothing is fused or reordered). A terrain height
+/// is twenty-eight octaves of this noise, and one at a time they were a
+/// third of all the time a world's generation takes.
+///
+/// # Safety
+/// Only where `has_x8()` says so.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+pub unsafe fn grad2_x8(x: &[f64; 8], z: &[f64; 8], seed: &[u64; 8]) -> [f64; 8] {
+    use std::arch::x86_64::*;
+    let vx = _mm512_loadu_pd(x.as_ptr());
+    let vz = _mm512_loadu_pd(z.as_ptr());
+    const FLOOR: i32 = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC;
+    let x0 = _mm512_roundscale_pd::<FLOOR>(vx);
+    let z0 = _mm512_roundscale_pd::<FLOOR>(vz);
+    let ix = _mm512_cvttpd_epi64(x0);
+    let iz = _mm512_cvttpd_epi64(z0);
+    let fx = _mm512_sub_pd(vx, x0);
+    let fz = _mm512_sub_pd(vz, z0);
+    // quintic fade: f * f * f * (f * (f * 6 - 15) + 10)
+    let (six, fifteen, ten) = (_mm512_set1_pd(6.0), _mm512_set1_pd(15.0), _mm512_set1_pd(10.0));
+    let fade = |f: __m512d| {
+        let cube = _mm512_mul_pd(_mm512_mul_pd(f, f), f);
+        let poly = _mm512_add_pd(_mm512_mul_pd(f, _mm512_sub_pd(_mm512_mul_pd(f, six), fifteen)), ten);
+        _mm512_mul_pd(cube, poly)
+    };
+    let u = fade(fx);
+    let v = fade(fz);
+
+    // hash2 of the four corners (ix + dx, iz + dz): the first two
+    // multiplies of a corner are those of the cell's, plus a constant
+    let c1 = _mm512_set1_epi64(0x9E3779B97F4A7C15u64 as i64);
+    let c2 = _mm512_set1_epi64(0xC2B2AE3D27D4EB4Fu64 as i64);
+    let c3 = _mm512_set1_epi64(0xBF58476D1CE4E5B9u64 as i64);
+    let c4 = _mm512_set1_epi64(0x94D049BB133111EBu64 as i64);
+    let vs = _mm512_loadu_si512(seed.as_ptr() as *const _);
+    let ax0 = _mm512_mullo_epi64(ix, c1);
+    let ax1 = _mm512_add_epi64(ax0, c1);
+    let bz0 = _mm512_mullo_epi64(iz, c2);
+    let bz1 = _mm512_add_epi64(bz0, c2);
+    let seven = _mm512_set1_epi64(7);
+    let finish = |a: __m512i, b: __m512i| {
+        let mut h = _mm512_xor_si512(_mm512_xor_si512(vs, a), b);
+        h = _mm512_mullo_epi64(_mm512_xor_si512(h, _mm512_srli_epi64::<30>(h)), c3);
+        h = _mm512_mullo_epi64(_mm512_xor_si512(h, _mm512_srli_epi64::<27>(h)), c4);
+        h = _mm512_xor_si512(h, _mm512_srli_epi64::<31>(h));
+        _mm512_and_si512(h, seven)
+    };
+    let g00 = finish(ax0, bz0);
+    let g10 = finish(ax1, bz0);
+    let g01 = finish(ax0, bz1);
+    let g11 = finish(ax1, bz1);
+
+    // the 8 gradient directions, by table
+    const R: f64 = std::f64::consts::SQRT_2;
+    let gxt = _mm512_setr_pd(1.0, 1.0, -1.0, -1.0, R, -R, 0.0, 0.0);
+    let gzt = _mm512_setr_pd(1.0, -1.0, 1.0, -1.0, 0.0, 0.0, R, -R);
+    let dot = |g: __m512i, dx: __m512d, dz: __m512d| {
+        _mm512_add_pd(
+            _mm512_mul_pd(_mm512_permutexvar_pd(g, gxt), dx),
+            _mm512_mul_pd(_mm512_permutexvar_pd(g, gzt), dz),
+        )
+    };
+    let one = _mm512_set1_pd(1.0);
+    let (fx1, fz1) = (_mm512_sub_pd(fx, one), _mm512_sub_pd(fz, one));
+    let n00 = dot(g00, fx, fz);
+    let n10 = dot(g10, fx1, fz);
+    let n01 = dot(g01, fx, fz1);
+    let n11 = dot(g11, fx1, fz1);
+    let nx0 = _mm512_add_pd(n00, _mm512_mul_pd(u, _mm512_sub_pd(n10, n00)));
+    let nx1 = _mm512_add_pd(n01, _mm512_mul_pd(u, _mm512_sub_pd(n11, n01)));
+    let r = _mm512_mul_pd(
+        _mm512_add_pd(nx0, _mm512_mul_pd(v, _mm512_sub_pd(nx1, nx0))),
+        _mm512_set1_pd(0.7071),
+    );
+    let mut out = [0f64; 8];
+    _mm512_storeu_pd(out.as_mut_ptr(), r);
+    out
+}
+
+/// `grad2` at each of `n` points (at most 32), eight at a time: see
+/// `grad2_x8`. `x`, `z` and `seed` are read, and `out` written, up to the
+/// next whole eight.
+///
+/// # Safety
+/// Only where `has_x8()` says so.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+pub unsafe fn grad2_many(x: &[f64; 32], z: &[f64; 32], seed: &[u64; 32], n: usize, out: &mut [f64; 32]) {
+    let mut i = 0;
+    while i < n {
+        let r = grad2_x8(
+            x[i..i + 8].try_into().unwrap(),
+            z[i..i + 8].try_into().unwrap(),
+            seed[i..i + 8].try_into().unwrap(),
+        );
+        out[i..i + 8].copy_from_slice(&r);
+        i += 8;
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x8_tests {
+    use super::*;
+
+    /// Eight at a time gives the bits one at a time gives.
+    #[test]
+    fn x8_is_grad2() {
+        if !has_x8() {
+            eprintln!("x8_is_grad2: no AVX-512 here, nothing compared");
+            return;
+        }
+        let mut s = 0x1234_5678_9ABC_DEFFu64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for round in 0..20_000 {
+            let mut x = [0f64; 8];
+            let mut z = [0f64; 8];
+            let mut seed = [0u64; 8];
+            for k in 0..8 {
+                // (from a fraction of a cell to millions of them, both signs)
+                let scale = 10f64.powi((rnd() % 9) as i32 - 2);
+                x[k] = ((rnd() >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * scale;
+                z[k] = ((rnd() >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * scale;
+                if round % 7 == 0 {
+                    x[k] = x[k].round(); // (on the lattice)
+                }
+                seed[k] = rnd();
+            }
+            let got = unsafe { grad2_x8(&x, &z, &seed) };
+            for k in 0..8 {
+                let want = grad2(x[k], z[k], seed[k]);
+                assert_eq!(got[k].to_bits(), want.to_bits(), "at {} {} seed {}", x[k], z[k], seed[k]);
+            }
+        }
+        eprintln!("x8_is_grad2: 160000 values compared, bit for bit");
+    }
+}

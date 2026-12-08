@@ -1397,6 +1397,10 @@ impl AlpineSource {
     }
 
     fn height_uncached(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::noise::has_x8() {
+            return self.height_x8(x, z, step_m);
+        }
         GCELLS.with(|c| {
             let mut c = c.borrow_mut();
             let (nw, nb, nm, nd) = (
@@ -1419,6 +1423,124 @@ impl AlpineSource {
     /// but the finest octaves: `cells` carries them from one call to the
     /// next (a third of the streamer's generation time was hashing the
     /// same cell corners again). The result does not depend on it.
+    /// `height_with`, its octaves of noise taken eight at a time
+    /// (`noise::grad2_x8`): two lots, what goes by (x, z) and what goes by
+    /// the warped place. The same height, bit for bit - every sum is made
+    /// in the order `height_with` makes it.
+    #[cfg(target_arch = "x86_64")]
+    fn height_x8(&self, x: f64, z: f64, step_m: f64) -> (f64, f64) {
+        let s = self.seed;
+        // (`fbm_at`, `ridged_at`: an octave too fine for the step is not
+        // evaluated, and its amplitude reported)
+        let active = |o: &Octave| !(1.0 / o.freq < 2.0 * step_m);
+        let (mut bx, mut bz, mut bs) = ([0f64; 32], [0f64; 32], [0u64; 32]);
+        let mut got = [0f64; 32];
+
+        // the two warp fields and the detail
+        let mut n = 0;
+        for (i, o) in self.warp_octs.iter().enumerate() {
+            if active(o) {
+                (bx[n], bz[n], bs[n]) = (x * o.freq, z * o.freq, (s ^ 0xA1).wrapping_add(i as u64 * 1013));
+                n += 1;
+            }
+        }
+        let (x2, z2) = (x + 7777.0, z - 3333.0);
+        for (i, o) in self.warp_octs.iter().enumerate() {
+            if active(o) {
+                (bx[n], bz[n], bs[n]) = (x2 * o.freq, z2 * o.freq, (s ^ 0xB2).wrapping_add(i as u64 * 1013));
+                n += 1;
+            }
+        }
+        for (i, o) in self.detail_octs.iter().enumerate() {
+            if active(o) {
+                (bx[n], bz[n], bs[n]) = (x * o.freq, z * o.freq, (s ^ 0xF6).wrapping_add(i as u64 * 1013));
+                n += 1;
+            }
+        }
+        // SAFETY: `height_uncached` comes here only where `has_x8()`.
+        unsafe { crate::noise::grad2_many(&bx, &bz, &bs, n, &mut got) };
+        let mut k = 0;
+        let mut fbm = |octs: &[Octave], got: &[f64; 32]| -> (f64, f64) {
+            let (mut v, mut skipped) = (0.0, 0.0);
+            for o in octs {
+                if !active(o) {
+                    skipped += o.amp;
+                    continue;
+                }
+                v += o.amp * got[k];
+                k += 1;
+            }
+            (v, skipped)
+        };
+        let (wx, skw1) = fbm(&self.warp_octs, &got);
+        let (wz, skw2) = fbm(&self.warp_octs, &got);
+        let (detail, skd) = fbm(&self.detail_octs, &got);
+        let (xw, zw) = (x + wx, z + wz);
+
+        // at the warped place: the base, the ridges, where mountains are,
+        // and the valleys
+        let mut n = 0;
+        for (i, o) in self.base_octs.iter().enumerate() {
+            if active(o) {
+                (bx[n], bz[n], bs[n]) = (xw * o.freq, zw * o.freq, (s ^ 0xD4).wrapping_add(i as u64 * 1013));
+                n += 1;
+            }
+        }
+        for (i, o) in self.mountain_octs.iter().enumerate() {
+            if active(o) {
+                (bx[n], bz[n], bs[n]) = (xw * o.freq, zw * o.freq, (s ^ 0xE5).wrapping_add(i as u64 * 2027));
+                n += 1;
+            }
+        }
+        (bx[n], bz[n], bs[n]) = (xw / self.mask_wavelength, zw / self.mask_wavelength, s ^ 0xC3);
+        (bx[n + 1], bz[n + 1], bs[n + 1]) = (xw / 10_000.0, zw / 10_000.0, s ^ 0x3D);
+        let (at_mask, at_valley) = (n, n + 1);
+        // SAFETY: as above.
+        unsafe { crate::noise::grad2_many(&bx, &bz, &bs, n + 2, &mut got) };
+        let mut k = 0;
+        let (mut base, mut skb) = (0.0, 0.0);
+        for o in &self.base_octs {
+            if !active(o) {
+                skb += o.amp;
+                continue;
+            }
+            base += o.amp * got[k];
+            k += 1;
+        }
+        // (`ridged_at`: each octave weighted by the crest of the one before)
+        let (mut ridge, mut skr, mut weight) = (0.0, 0.0, 1.0);
+        for o in &self.mountain_octs {
+            if !active(o) {
+                skr += o.amp * weight;
+                continue;
+            }
+            let r = 1.0 - got[k].abs();
+            k += 1;
+            let r = r * r;
+            ridge += o.amp * r * weight;
+            weight = (r * 0.9).clamp(0.0, 1.0);
+        }
+        let m = got[at_mask];
+        let vc = got[at_valley];
+
+        // (from here on as `height_with`)
+        let mask = ((m + 0.55) * 1.1).clamp(0.0, 1.0);
+        let mask = mask * mask * (3.0 - 2.0 * mask);
+        let amp_total = 2250.0 * 1.96;
+        let rn = (ridge / amp_total).clamp(0.0, 1.0);
+        let ridge = ridge * (0.60 + 0.65 * rn);
+        let mut h = 620.0 + base + ridge * mask + detail;
+        let vw = 1.0 - (vc.abs() * 2.2).min(1.0);
+        let vw = vw * vw * (3.0 - 2.0 * vw);
+        let floor = 820.0 + base * 0.25;
+        h -= (h - floor).max(0.0) * (0.72 * vw);
+        if h < 450.0 {
+            h = 450.0 - (450.0 - h) * 0.25;
+        }
+        let skipped = skb + skr * 1.0 + skd + (skw1 + skw2) * 0.6;
+        (h, skipped)
+    }
+
     fn height_with(&self, x: f64, z: f64, step_m: f64, cells: &mut [Cell]) -> (f64, f64) {
         let s = self.seed;
         let (nw, nb, nm, nd) = (
