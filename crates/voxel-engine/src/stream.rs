@@ -676,6 +676,19 @@ impl std::hash::Hasher for KeyHasher {
 type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
 type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 
+/// A block the camera flies past counts for less the faster it turns
+/// about the eye: its pixels over one plus the radians it turns in this
+/// many seconds. When more wants building than can be built - 300 m/s
+/// over a forest - the blocks that were built first were the ones most
+/// wrong, which are the nearest, which are gone in a quarter of a
+/// second; what lay ahead waited its turn until it, too, was near. So:
+/// the share of the moving picture that differs from the same flight
+/// with no lag (tools/measure/lod_lag_moving.sh) at 180 m/s, 5.9%
+/// without this, 5.4% at 0.3 s, 1.6% at 1 s, 0.95% at 2 s, 1.1% at 4;
+/// at 300 m/s, 32.8%, 24%, 7.4%, 7.2%, 7.3%. At 48 and 100 m/s it
+/// changes nothing (0.10%, 0.05%).
+const PASSING_S: f64 = 2.0;
+
 /// How much sooner a block goes that rays have met too coarse, than one
 /// as wrong that none has: it counts as this many times its pixels.
 /// (tools/measure/lod_lag.sh, the share of the screen that differs from
@@ -2291,6 +2304,8 @@ impl Worker {
             }
         }
         let met = self.seen.clone();
+        // how the camera moves (metres a second)
+        let vel = shared.motion.lock().unwrap().reported;
         // None: no longer needed. Otherwise the pixels its cells span on
         // screen now, if it is in view (else 0).
         let rescore = |t: &mut Task| -> Option<f32> {
@@ -2322,6 +2337,16 @@ impl Worker {
             t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
             if met[0].contains(&t.key) || met[1].contains(&t.key) {
                 t.prio *= SEEN_FIRST;
+            }
+            if len > 0.0 {
+                // How fast it turns about the eye as the camera flies
+                // (radians a second): what is flown past is gone from the
+                // picture before it is built, and what lies ahead stays.
+                let u = tree.units_per_m;
+                let along = (vel[0] * v[0] + vel[1] * v[1] + vel[2] * v[2]) / len;
+                let across2 = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2] - along * along).max(0.0);
+                let turn = across2.sqrt() * u / len;
+                t.prio /= 1.0 + (turn * PASSING_S) as f32;
             }
             if !seen {
                 return Some(0.0);
