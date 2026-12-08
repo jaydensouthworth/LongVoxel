@@ -37,10 +37,11 @@ const TIMESTAMPS: u32 = 11;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
-/// Frames the temporal start stays off after the camera comes to rest:
-/// one full jitter cycle of unaccelerated rays, after which the near-depth
-/// history holds everything each pixel can ever return (must cover the
-/// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl).
+/// Frames a tile's rays go unaccelerated once the camera has come to
+/// rest: one full jitter cycle, after which the near-depth history holds
+/// everything each of its pixels can ever return (must cover the
+/// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl). The tiles
+/// take it in turns, an eighth of them at a time (raystart.glsl).
 const REST_WARMUP: u32 = 18;
 /// Most pixels that can be traced out of turn in one frame (HOLE_CAP in
 /// frame.glsl).
@@ -186,6 +187,12 @@ pub struct TraceRenderer {
 /// 0.60 and more with 16x16 or larger - and 0.91 with 8x4. (The shapes of
 /// the hold and shade passes make no difference that can be measured.)
 const RESOLVE_GROUP: (u32, u32) = (32, 4);
+
+/// Diagnostic: the camera's coming to rest as it used to be handled.
+fn rest_at_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LV_REST_AT_ONCE").is_some())
+}
 
 /// A number for shader experiments (`pc.atmo.w`), from `LV_KNOB`: lets
 /// variants of a pass be compared without rebuilding. 0 when unset.
@@ -825,24 +832,40 @@ impl TraceRenderer {
     }
 
     /// Is the temporal start in effect for the frame about to be recorded?
-    /// While moving it always is. Once the camera rests it pauses for one
-    /// jitter cycle so every pixel's history is rebuilt from unaccelerated
-    /// rays - from then on a resting image is exactly the reference image.
-    fn temporal_start_active(&self, setup: &FrameSetup, moved: bool) -> bool {
+    /// (What it is worked out from once the camera rests, raystart.glsl
+    /// says, and `rest_stage`.)
+    fn temporal_start_active(&self, setup: &FrameSetup) -> bool {
         setup.temporal_start
             && self.frame_index > 0
             // not under water, nor until every pixel has been traced
             // afresh after surfacing: depths seen from inside the water
             // are no place for a ray from outside it to start
             && self.dry_frames >= DRY_WARMUP
-            && (moved
-                || self.rest_frames
-                    >= match Self::trace_mode(setup) {
-                        4 => REST_WARMUP_SIXTEENTH,
-                        3 => REST_WARMUP_EIGHTH,
-                        2 => REST_WARMUP_QUARTER,
-                        _ => REST_WARMUP,
-                    })
+            // (diagnostic, LV_REST_AT_ONCE: every tile's cycle of
+            // unaccelerated rays at once, as soon as the camera rests)
+            && !(rest_at_once() && self.rest_frames > 0 && self.rest_cycles(setup) < 1.0)
+    }
+
+    /// How far the image has come towards the exact resting one: jitter
+    /// cycles since the camera came to rest. For one cycle a tile's rays
+    /// are traced unaccelerated, so that each pixel's near-depth history
+    /// is rebuilt from rays that started nowhere - from then on the tile
+    /// is exactly the reference image. An eighth of the tiles in each
+    /// cycle, in turn: all of them at once, in the first cycle, was a
+    /// frame half as long again (at ground level, twice as long) for
+    /// 18 to 130 frames every time the camera stopped.
+    fn rest_stage(&self, setup: &FrameSetup) -> f32 {
+        if rest_at_once() { 8.0 } else { self.rest_cycles(setup) }
+    }
+
+    fn rest_cycles(&self, setup: &FrameSetup) -> f32 {
+        self.rest_frames as f32
+            / match Self::trace_mode(setup) {
+                4 => REST_WARMUP_SIXTEENTH,
+                3 => REST_WARMUP_EIGHTH,
+                2 => REST_WARMUP_QUARTER,
+                _ => REST_WARMUP,
+            } as f32
     }
 
     /// 0: every pixel traced each frame; 1: a checkerboard; 2: one pixel
@@ -932,7 +955,8 @@ impl TraceRenderer {
                 self.light_budget as f32,
                 // the camera has not moved at all since the last frame
                 if prev == cam && !self.world_dirty { 1.0 } else { 0.0 },
-                0.0,
+                // ... and for how many jitter cycles it has not
+                if prev == cam && !self.world_dirty { self.rest_stage(setup) } else { 0.0 },
                 0.0,
             ],
             tops: [
@@ -1027,7 +1051,7 @@ impl TraceRenderer {
         ];
         let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
         self.dry_frames = if setup.eye_submerged { 0 } else { self.dry_frames.saturating_add(1) };
-        let ts = self.temporal_start_active(setup, moved);
+        let ts = self.temporal_start_active(setup);
         let fp = self.frame_params(setup, ts);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);

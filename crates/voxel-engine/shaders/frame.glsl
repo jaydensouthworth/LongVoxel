@@ -20,7 +20,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ambSide;     // ... on a vertical surface
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
-    vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest
+    vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest, z = ... for this many jitter cycles
     vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)
     vec4 cloudN;      // x = how many clouds (see weather.glsl), y = how strong the wind is at the eye (voxels a gust moves what sways)
     vec4 cloudA[2];   // xyz = the middle of a cloud's base (m), w = its radius (m)

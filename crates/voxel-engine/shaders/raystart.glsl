@@ -70,8 +70,24 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
         }
     }
 
+    // With the camera at rest, a ray's start comes from its own pixel's
+    // history - once that holds the nearest depth any ray of the pixel
+    // can return, which it does after one jitter cycle of rays that
+    // started nowhere. The tiles take that cycle in turns, an eighth of
+    // them at a time (all at once was a frame of twice the length, every
+    // time the camera stopped); a tile whose turn has not come goes on
+    // as if the camera were moving, from what the pixels around saw.
+    // 0: not yet; 1: this cycle; 2: done. (The tile is the scheduler's:
+    // 32x32 traced pixels, whole groups of rays.)
+    int rest = 0;
+    if (pc.light2.y > 0.5 && !wide) {
+        uvec2 tile = uvec2(gbufCell(pix)) >> 5;
+        float turn = pc.light2.z - float(pcgHash(tile.x + tile.y * 4099u) & 7u);
+        rest = turn >= 1.0 ? 2 : (turn >= 0.0 ? 1 : 0);
+    }
+
     float fwd = dot(dir, pc.prevForward.xyz);
-    if (pc.misc.x > 0.5 && fwd > 1e-3) {
+    if (pc.misc.x > 0.5 && fwd > 1e-3 && rest != 1) {
         // where this ray's direction was on screen last frame
         vec2 pp = (vec2(dot(dir, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
                         -dot(dir, pc.prevUp.xyz) / (fwd * pc.params.x)) * 0.5 + 0.5)
@@ -127,7 +143,7 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
             float cand;
             float gapFrom = 0.0; // > 0: the ray's first stretch is not vouched for
             bool have = true;
-            if (pc.light2.y > 0.5 && !wide) {
+            if (rest == 2) {
                 // The camera is exactly at rest: this pixel's own
                 // history is the nearest depth any of its rays can
                 // return (see resolve.comp).

@@ -324,6 +324,12 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
     let mut cam = base;
     match name {
         "strafe" => cam.pos += b.x_axis * step,
+        // walking sideways and standing still by turns, 300 frames of
+        // each: what it costs to come to rest
+        "stopgo" => {
+            let walked = (frame / 600) * 300 + (frame % 600).min(300);
+            cam.pos += b.x_axis * (speed / 250.0 * walked as f32);
+        }
         "forward" => cam.pos += b.z_axis * step,
         "rise" => cam.pos += Vec3::Y * step,
         "pan" => cam.yaw += 0.3f32.to_radians() * frame as f32,
@@ -345,7 +351,7 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
             cam.pos += b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
                 + Vec3::Y * (f * 0.02).sin() * 0.8;
         }
-        other => panic!("unknown path {other} (strafe|forward|rise|pan|turn|sweep|fly)[:speed]"),
+        other => panic!("unknown path {other} (strafe|stopgo|forward|rise|pan|turn|sweep|fly)[:speed]"),
     }
     cam
 }
