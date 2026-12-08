@@ -867,11 +867,22 @@ fn main() -> Result<()> {
         pos.z,
         setup_for(cam, &streamer).clearance_vox * VOXEL_SIZE_M
     );
+    let no_seen = std::env::var_os("LV_NO_SEEN").is_some();
+    let mut seen = Vec::new();
+    let mut seen_turn = 0u32;
     // one frame: tell the streamer where we are, apply what it has, render
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         if streaming {
             streamer.set_camera(vec_f64(camera.pos));
             streamer.set_view(vec_f64(camera.basis().z_axis));
+            // (diagnostic: LV_NO_SEEN keeps what the rays met from it)
+            // (every fourth frame's: the streamer makes a pass thirty
+            // times a second)
+            seen_turn += 1;
+            if !no_seen && seen_turn % 4 == 0 {
+                renderer.inner.take_seen(&mut seen);
+                streamer.set_seen(&seen);
+            }
         }
         let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
         renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))

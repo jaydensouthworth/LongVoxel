@@ -30,7 +30,7 @@ use crate::world::{
     oct_encode, sample_cut, subdivide, submerged, BNode, BuildParams, GpuNode, PrefabTable,
     META_HOMOG, META_LEAF, META_SWAY, RES_EXACT,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -674,6 +674,18 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
+type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// How much sooner a block goes that rays have met too coarse, than one
+/// as wrong that none has: it counts as this many times its pixels.
+/// (tools/measure/lod_lag.sh, the share of the screen that differs from
+/// the settled picture at the end of a low flight - at 104 m/s 0.54%
+/// without, 0.01-0.03% with; at 185 m/s, where what is on screen alone
+/// is more than can be built, 5.6% and 4.3%. Seen blocks before all
+/// others whatever their size does no better on screen and leaves
+/// blocks in view but hidden waiting at 21 px, for 7 px so: those are
+/// what comes out from behind a ridge next.)
+const SEEN_FIRST: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -751,6 +763,9 @@ struct Shared {
     submerged: AtomicBool,
     /// Unit view direction, if the application gives one.
     view: Mutex<Option<[f64; 3]>>,
+    /// Blocks rays have met too coarse since the worker last looked (see
+    /// `Streamer::set_seen`).
+    seen: Mutex<Vec<Key>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
@@ -807,6 +822,7 @@ impl Streamer {
             motion: Mutex::new(Motion::default()),
             submerged: AtomicBool::new(false),
             view: Mutex::new(None),
+            seen: Mutex::new(Vec::new()),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
@@ -842,6 +858,7 @@ impl Streamer {
             recheck_moved: Vec::new(),
             last_cam: init.built_for,
             seen_out_of_space: 0,
+            seen: Arc::new([KeySet::default(), KeySet::default()]),
             rebuild: Vec::new(),
             shortlist: Vec::new(),
             fresh: Vec::new(),
@@ -904,6 +921,42 @@ impl Streamer {
         }
         if changed {
             self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Tell the streamer what the renderer's rays met that was too coarse
+    /// for where it is seen (`TraceRenderer::take_seen`). When there is
+    /// more to refine than can be done at once - a fast, low flight -
+    /// those blocks go first: what is on screen and wrong, before what
+    /// is behind a hill, or would be on screen if the trees in front of
+    /// it were not.
+    pub fn set_seen(&self, cells: &[[u32; 2]]) {
+        if cells.is_empty() {
+            return;
+        }
+        let mut seen = self.shared.seen.lock().unwrap();
+        // (a pass of the worker takes them; if it is long in coming, the
+        // oldest are of no more use)
+        if seen.len() > 1 << 20 {
+            seen.clear();
+        }
+        for &[w0, w1] in cells {
+            let c = [
+                (w0 & 0x3FFFF) as i64,
+                ((w0 >> 18) | ((w1 & 0xF) << 14)) as i64,
+                ((w1 >> 4) & 0x3FFFF) as i64,
+            ];
+            let lv = (w1 >> 22) & 31;
+            let tree = ((w1 >> 27) & 1) as u8;
+            // the block the cell is one of, and the node that block is in:
+            // a task is one or the other (`Kind::RefineKids`)
+            for up in [2, 4] {
+                seen.push(Key {
+                    tree,
+                    origin: c.map(|v| (v >> up) << (up + lv)),
+                    size: 1i64 << (lv + up),
+                });
+            }
         }
     }
 
@@ -1424,6 +1477,9 @@ struct Worker {
     /// generated was sent off: what its content is cut for.
     last_cam: [f64; 3],
     seen_out_of_space: u64,
+    /// What rays met too coarse, as of the last two times the renderer
+    /// said (`Streamer::set_seen`).
+    seen: Arc<[KeySet; 2]>,
     /// Node indices of the shared prefab subtrees: an interior node whose
     /// children lie in here is a link, and neither it nor anything below
     /// it is ever refined, coarsened, edited or freed.
@@ -2219,6 +2275,16 @@ impl Worker {
         // is too coarse on screen, not what will be)
         let eyes: Vec<[f64; 3]> = trees.iter().map(|t| t.anchor(eye)).collect();
         let view = *shared.view.lock().unwrap();
+        // what rays have met too coarse since the last pass
+        {
+            let fresh = std::mem::take(&mut *shared.seen.lock().unwrap());
+            if !fresh.is_empty() {
+                let mut now = KeySet::default();
+                now.extend(fresh);
+                self.seen = Arc::new([now, self.seen[0].clone()]);
+            }
+        }
+        let met = self.seen.clone();
         // None: no longer needed. Otherwise the pixels its cells span on
         // screen now, if it is in view (else 0).
         let rescore = |t: &mut Task| -> Option<f32> {
@@ -2248,6 +2314,9 @@ impl Worker {
                 None => true,
             };
             t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
+            if met[0].contains(&t.key) || met[1].contains(&t.key) {
+                t.prio *= SEEN_FIRST;
+            }
             if !seen {
                 return Some(0.0);
             }

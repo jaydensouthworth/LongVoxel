@@ -144,6 +144,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         swap: None,
         frames: Vec::new(),
         renderer: None,
+        seen: Vec::new(),
+        seen_turn: 0,
         frame_idx: 0,
         cam: Camera {
             pos: Vec3::ZERO,
@@ -194,6 +196,10 @@ struct App {
     swap: Option<SwapCtx>,
     frames: Vec<Frame>,
     renderer: Option<TraceRenderer>,
+    /// (the cells the renderer's rays met too coarse, on their way to
+    /// the streamer)
+    seen: Vec<[u32; 2]>,
+    seen_turn: u32,
     frame_idx: u64,
     cam: Camera,
     keys: HashSet<KeyCode>,
@@ -609,6 +615,15 @@ impl App {
             streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
             let f = self.cam.basis().z_axis;
             streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
+            // what the rays met that was too coarse (every fourth
+            // frame's: the streamer makes a pass thirty times a second)
+            self.seen_turn = self.seen_turn.wrapping_add(1);
+            if self.seen_turn % 4 == 0 {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.take_seen(&mut self.seen);
+                    streamer.set_seen(&self.seen);
+                }
+            }
         }
         let stream_writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
         let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();

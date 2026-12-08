@@ -127,6 +127,12 @@ layout(std430, binding = 32) buffer Tiles {
 };
 const uint TILE_MET = 8192u;
 #endif
+// What the rays met that is too coarse for where it is seen: the cells,
+// for whoever streams the tree to bring those in first (renderer.rs,
+// `take_seen`). A table written without ceremony - a slot by the cell's
+// hash, the last ray to write wins: what is lost comes again next frame.
+layout(std430, binding = 33) writeonly buffer SeenCells { uint seenCells[]; };
+const uint SEEN_SLOTS = 32768u;
 layout(push_constant) uniform PassParams {
     uint rayBase; // first entry of the list this dispatch traces
     uint unused;
@@ -403,6 +409,21 @@ void main() {
         }
     }
     ivec2 ip = ivec2(pix);
+    // A cell larger than the ray's footprint is one the walk could not
+    // go into: the tree has nothing finer there yet. (Cells are powers
+    // of four across; the octants of a block walked at half its cells'
+    // size are never larger than the footprint.)
+    if (hit.valid && hit.cellSize >= 4.0 && hit.cellSize > hit.t * lodK) {
+        uint lv = uint(findMSB(uint(hit.cellSize)));
+        if ((lv & 1u) == 0u) {
+            uvec3 c = uvec3(hit.cellPos) >> lv;
+            uint w0 = c.x | (c.y << 18);
+            uint w1 = (c.y >> 14) | (c.z << 4) | (lv << 22) | (tree << 27) | 0x80000000u;
+            uint slot = (pcgHash(w0 ^ pcgHash(w1)) & (SEEN_SLOTS - 1u)) * 2u;
+            seenCells[slot] = w0;
+            seenCells[slot + 1u] = w1;
+        }
+    }
     // where this ray's G-buffer entry goes (see gbufCell)
     ivec2 gAt = pp.rayBase == 0u ? gbufCell(pix) : gbufHole(gl_GlobalInvocationID.x);
     uint clearWord = packClear(clearT, clearLen, clearMat, clearTop);

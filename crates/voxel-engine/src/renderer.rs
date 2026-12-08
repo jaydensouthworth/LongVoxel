@@ -43,6 +43,8 @@ const PYR_LEVELS: u32 = 8;
 /// 16-frame cycle, and stay below NEAR_HOLD in frame.glsl). The tiles
 /// take it in turns, an eighth of them at a time (raystart.glsl).
 const REST_WARMUP: u32 = 18;
+/// Slots of the table of cells seen too coarse (SEEN_SLOTS in trace.comp).
+const SEEN_SLOTS: usize = 1 << 15;
 /// Most pixels that can be traced out of turn in one frame (HOLE_CAP in
 /// frame.glsl).
 const HOLE_CAP: u32 = 1 << 18;
@@ -160,6 +162,10 @@ pub struct TraceRenderer {
     /// for the tiles whose rays can come to such.
     trace_sway_pipeline: vk::Pipeline,
     stats_buf: Buffer,
+    /// The cells rays met that are too coarse where they are seen (see
+    /// `take_seen`), and each parity's frame's copy of them.
+    seen_buf: Buffer,
+    seen_read: [Buffer; 2],
     light_pipeline: vk::Pipeline,
     shade_pipeline: vk::Pipeline,
     resolve_pipeline: vk::Pipeline,
@@ -320,13 +326,35 @@ impl TraceRenderer {
                 MemoryLocation::CpuToGpu,
             )?;
 
+            // The cells rays met that are too coarse where they are seen
+            // (trace.comp), and each frame's copy of them, read here.
+            // (Written by the rays straight into memory the CPU can
+            // read, the table cost every pass its speed: a frame of
+            // 16 ms for one of 2.7.)
+            let seen_buf = gpu.create_buffer(
+                "seen-cells",
+                (SEEN_SLOTS * 8) as u64,
+                storage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
+            let seen_read = [0, 1].map(|_| {
+                gpu.create_buffer(
+                    "seen-cells-read",
+                    (SEEN_SLOTS * 8) as u64,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuToCpu,
+                )
+            });
+            let [seen_read0, seen_read1] = seen_read;
+            let seen_read = [seen_read0?, seen_read1?];
+
             // (the particle shaders read the frame's parameters and depths
             // through the same set)
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
             let tile_lists = gpu.create_buffer(
@@ -471,6 +499,7 @@ impl TraceRenderer {
                     (21, buf(&hole_args)),
                     (32, buf(&tile_lists)),
                     (23, buf(&stats_buf)),
+                    (33, buf(&seen_buf)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -638,6 +667,8 @@ impl TraceRenderer {
                 trace_stats_pipeline,
                 trace_sway_pipeline,
                 stats_buf,
+                seen_buf,
+                seen_read,
                 light_pipeline,
                 shade_pipeline,
                 resolve_pipeline,
@@ -1331,6 +1362,36 @@ impl TraceRenderer {
             list_params(hole_base, 1);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
+            // what the rays met too coarse: this frame's copy, and the
+            // table empty for the next
+            {
+                let to = |src, dst, sa, da| {
+                    let mem = vk::MemoryBarrier2::default()
+                        .src_stage_mask(src)
+                        .src_access_mask(sa)
+                        .dst_stage_mask(dst)
+                        .dst_access_mask(da);
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
+                    );
+                };
+                to(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::PipelineStageFlags2::ALL_TRANSFER,
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                );
+                let all = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (SEEN_SLOTS * 8) as u64 };
+                d.cmd_copy_buffer(cb, self.seen_buf.raw, self.seen_read[parity].raw, &[all]);
+                d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
+                to(
+                    vk::PipelineStageFlags2::ALL_TRANSFER,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                );
+            }
             stamp(4);
 
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
@@ -1379,6 +1440,26 @@ impl TraceRenderer {
         self.last_parity = parity;
         self.frame_index += 1;
         Ok(parity)
+    }
+
+    /// The cells the rays of a frame met that are too coarse where they
+    /// are seen - larger than a pixel, with nothing finer in the tree
+    /// yet: for `Streamer::set_seen`, which has them built first. Two
+    /// words a cell, as trace.comp packs them. Call before recording a
+    /// frame: they are those of the frame before last, which has the
+    /// same parity and is done. (Should it not be, the copy is read
+    /// half written: a cell cut in two names nothing the streamer is
+    /// waiting on, or something it is.)
+    pub fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+        out.clear();
+        if let Some(m) = self.seen_read[self.next_parity()].mapped_slice() {
+            for c in m.chunks_exact(8) {
+                let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                if w1 >> 31 != 0 {
+                    out.push([u32::from_le_bytes([c[0], c[1], c[2], c[3]]), w1]);
+                }
+            }
+        }
     }
 
     /// What the trace pass's rays have done since the last call (frames
@@ -1485,9 +1566,13 @@ impl TraceRenderer {
             self.hole_args,
             self.tile_lists,
             self.stats_buf,
+            self.seen_buf,
         ] {
             gpu.destroy_buffer(buf);
         }
+        let [s0, s1] = self.seen_read;
+        gpu.destroy_buffer(s0);
+        gpu.destroy_buffer(s1);
         let [h0, h1] = self.holes;
         gpu.destroy_buffer(h0);
         gpu.destroy_buffer(h1);
