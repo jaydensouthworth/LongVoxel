@@ -183,6 +183,14 @@ pub struct TraceRenderer {
     env: Environment,
     /// Refinement samples per frame the lighting cache aims for. Texels
     /// with nothing to show are always traced on top of this.
+    ///
+    /// (What the lighting pass costs is not their number. At 300 m/s it
+    /// takes 0.47 ms where it takes 0.13 on the benchmark flight, and
+    /// still 0.46 with no more than 65,536 samples a frame allowed in all,
+    /// 0.20 with 16,384: it is as long as its longest ray, and in fast
+    /// flight texels far off are new too, whose rays to the sun run
+    /// hundreds of turns - up to the 640 `traceOcc` allows - where in
+    /// slow flight they have long had their samples. 2026-12-08.)
     pub light_budget: u32,
     /// Samples a face texel accumulates before it is left alone.
     pub light_samples: u32,
