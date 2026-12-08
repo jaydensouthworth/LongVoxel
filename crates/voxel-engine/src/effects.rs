@@ -28,6 +28,11 @@ pub struct ParticleKind {
     /// Drawn within this distance of the camera (metres), fading out
     /// towards it.
     pub range_m: f32,
+    /// ... and beyond this one, fading in over its second half. A kind
+    /// that stands in for a finer one at a distance (rain as a few long
+    /// strokes, where the drops themselves are too small to draw) begins
+    /// where the finer one gives out.
+    pub near_m: f32,
 }
 
 /// Where a kind of particle occurs: an upright cylinder.
@@ -76,15 +81,46 @@ pub struct Effects {
     pub clouds: Vec<Cloud>,
 }
 
+/// Heaps to a cloud (CLOUD_PUFFS in weather.glsl).
+const PUFFS: usize = 8;
+
 impl Effects {
-    /// The clouds as the shaders take them.
+    /// The clouds as the shaders take them: each a few heaps (ellipsoids
+    /// standing on or over its base) set out from its seed - one in the
+    /// middle as high as the cloud, four around it filling out its
+    /// radius, three smaller ones riding on top.
     pub fn cloud_params(&self) -> crate::types::CloudParams {
         let mut p = crate::types::CloudParams::default();
         for (i, c) in self.clouds.iter().take(MAX_CLOUDS).enumerate() {
             p.n[0] = (i + 1) as f32;
             p.a[i] = [c.base[0] as f32, c.base[1] as f32, c.base[2] as f32, c.radius_m];
-            p.b[i] = [c.height_m, c.sun_through, c.veil_per_m, c.seed as f32];
+            p.b[i] = [c.height_m, c.sun_through, c.veil_per_m, 0.0];
             p.c[i] = [c.color[0], c.color[1], c.color[2], c.cell_m];
+            let (r, h) = (c.radius_m, c.height_m);
+            let mut state = c.seed.wrapping_mul(747796405).wrapping_add(2891336453);
+            let mut rnd = move || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let mut puff = |k: usize, at: [f32; 3], rh: f32, rv: f32| {
+                p.puff_a[i * PUFFS + k] = [at[0], at[1], at[2], rh];
+                p.puff_b[i * PUFFS + k] = [rv, 0.0, 0.0, 0.0];
+            };
+            puff(0, [0.0, 0.18 * h, 0.0], 0.52 * r, 0.80 * h);
+            let turn = rnd() * std::f32::consts::TAU;
+            for k in 0..4 {
+                let a = turn + (k as f32 + 0.5 * rnd()) * std::f32::consts::FRAC_PI_2;
+                let rh = r * (0.36 + 0.10 * rnd());
+                let out = (r - rh) * (0.92 + 0.08 * rnd());
+                puff(1 + k, [a.cos() * out, 0.06 * h, a.sin() * out], rh, h * (0.38 + 0.26 * rnd()));
+            }
+            for k in 0..3 {
+                let a = rnd() * std::f32::consts::TAU;
+                let out = r * (0.18 + 0.30 * rnd());
+                let y = h * (0.38 + 0.14 * rnd());
+                let rh = r * (0.20 + 0.10 * rnd());
+                puff(5 + k, [a.cos() * out, y, a.sin() * out], rh, (h - y) * (0.80 + 0.2 * rnd()));
+            }
         }
         p
     }

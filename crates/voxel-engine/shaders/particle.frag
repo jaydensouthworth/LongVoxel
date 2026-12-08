@@ -10,14 +10,14 @@
 layout(binding = 5, r32f) uniform readonly image2D tOut;
 
 layout(push_constant) uniform Draw {
-    vec4 boxOrigin;
-    vec4 boxCentre;
-    vec4 travel;
-    vec4 velocity;
-    vec4 zone;
-    vec4 zone2;
+    vec4 boxOrigin; // xyz = the box's centre, in boxes (fraction only); w = wander phase
+    vec4 boxSize;   // xyz = the box's size (m); w = range (m)
+    vec4 boxCentre; // xyz = the box's centre from the camera (m); w = near (m)
+    vec4 travel;    // xyz = velocity * time / 6 box sizes (fraction only); w = streak time (s)
+    vec4 velocity;  // xyz = m/s; w = width (m)
+    vec4 zone;      // xyz = the zone's axis at its floor, from the camera (m); w = radius (m)
     vec4 color;
-    vec4 target;
+    vec4 misc;      // x = the zone's height (m), y = wander (m), zw = size of the image drawn to (px)
 } dc;
 
 layout(location = 0) in float vDist;
@@ -27,7 +27,8 @@ layout(location = 2) in float vSide;
 layout(location = 0) out vec4 outColor;
 
 void main() {
-    float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * dc.target.zw)).r * VOXEL_M;
+    // (the frame may have been traced at another size than it is shown at)
+    float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * pc.params.zw / dc.misc.zw)).r * VOXEL_M;
     // (gone over the last two voxels before a surface, not at a line)
     float a = vAlpha * clamp((scene - vDist) * 8.0, 0.0, 1.0)
         * (1.0 - smoothstep(0.55, 1.0, abs(vSide)));

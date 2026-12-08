@@ -556,6 +556,7 @@ impl App {
                 &self.cfg.effects,
                 &setup.camera,
                 [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
+                renderer.width as f32 / renderer.height as f32,
                 setup.time_s,
             );
             let out_img = renderer.output().raw;
@@ -641,7 +642,6 @@ impl App {
                     renderer.frame_set(parity),
                     swap.views[img_idx as usize],
                     swap.extent,
-                    (renderer.width, renderer.height),
                     &draws,
                 );
                 shown = (

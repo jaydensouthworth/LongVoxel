@@ -31,3 +31,9 @@ window; check that no other instance of the viewer holds the GPU first.
   when each was busy and when it was idle. On the machine this was written
   on, the terminal the benchmark was started from and the compositor were
   busy in most of the slow frames.
+
+The scripts render with `--no-effects`: the scene's rain and cloud move, or
+stand in view of the spawn point, and would be counted as error or flicker.
+What they cost is measured by running the same view with and without the
+flag (`effects` in the pass times is what is drawn over the frame; the cloud
+is in `shade`).

@@ -4,39 +4,45 @@
 // the tree, and cost nothing where no ray comes near one.
 // Requires frame.glsl and atmo.glsl.
 
-const int CLOUD_PUFFS = 7;
+const int CLOUD_PUFFS = 8; // to a cloud (effects.rs)
 
-// A cloud is the cells of a grid whose centres lie inside a few heaps
-// (ellipsoids, cut off flat at the base) set out from its seed: one in
-// the middle, the rest around it, all within the cloud's radius and
-// height. xyz = a heap's centre from the middle of the base (m),
-// w = its radius (m); `tall`: its height above its centre (m).
-vec4 cloudPuff(int c, int i, out float tall) {
-    float R = pc.cloudA[c].w;
-    float H = pc.cloudB[c].x;
-    if (i == 0) {
-        tall = 0.78 * H;
-        return vec4(0.0, 0.2 * H, 0.0, 0.58 * R);
+// A cloud is the cells of a grid whose centres lie inside one of its
+// heaps: ellipsoids, cut off flat at the base. How far it is at least
+// from q (m, from the middle of the base) to the nearest of them;
+// negative inside.
+float cloudDist(int c, vec3 q) {
+    float d = 1e9;
+    for (int i = c * CLOUD_PUFFS; i < (c + 1) * CLOUD_PUFFS; i++) {
+        vec3 v = q - pc.puffA[i].xyz;
+        float rh = pc.puffA[i].w, rv = pc.puffB[i].x;
+        v.y *= rh / rv;
+        d = min(d, (length(v) - rh) * min(1.0, rv / rh));
     }
-    uint h = pcgHash(uint(pc.cloudB[c].w) * 31u + uint(i));
-    float u = float(h & 255u) / 255.0, v = float((h >> 8) & 255u) / 255.0;
-    float a = (float(i) + u * 0.7) * (6.2831853 / float(CLOUD_PUFFS - 1));
-    float r = R * (0.30 + 0.14 * v);
-    tall = H * (0.38 + 0.34 * float((h >> 16) & 255u) / 255.0);
-    return vec4(cos(a) * (R - r), 0.1 * H, sin(a) * (R - r), r);
+    return max(d, -q.y);
 }
 
-// Is the point q (m, from the middle of the base) inside cloud c?
-bool cloudSolid(int c, vec3 q) {
-    if (q.y < 0.0) return false;
-    for (int i = 0; i < CLOUD_PUFFS; i++) {
-        float tall;
-        vec4 p = cloudPuff(c, i, tall);
-        vec3 d = q - p.xyz;
-        d.y *= p.w / tall;
-        if (dot(d, d) < p.w * p.w) return true;
+// What makes a heap of ellipsoids a cloud: its surface pushed out here
+// and drawn in there, smoothly, over a few cells' breadth. 0..1 at q (m).
+float cloudLump(vec3 q, float breadth) {
+    vec3 p = q / breadth;
+    ivec3 i = ivec3(floor(p));
+    vec3 f = p - vec3(i);
+    f = f * f * (3.0 - 2.0 * f);
+    float v[8];
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = i + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        v[k] = float(pcgHash(uint(o.x * 73856093 ^ o.y * 19349663 ^ o.z * 83492791)) & 1023u)
+            * (1.0 / 1023.0);
     }
-    return false;
+    return mix(mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y),
+               mix(mix(v[4], v[5], f.x), mix(v[6], v[7], f.x), f.y), f.z);
+}
+
+// The way light comes down under a cloud. (From a sun that stands
+// somewhat higher than ours: a cloud that rains is the foot of something
+// tall, and it is dark where the rain falls, not a field away from it.)
+vec3 cloudLightDir() {
+    return normalize(pc.sun.xyz + vec3(0.0, 0.7, 0.0));
 }
 
 // How much of the sun, and of the sky, reaches a point p (m) under the
@@ -44,21 +50,27 @@ bool cloudSolid(int c, vec3 q) {
 vec2 cloudShade(vec3 p) {
     vec2 s = vec2(1.0);
     for (int c = 0; c < int(pc.cloudN.x); c++) {
-        vec3 base = pc.cloudA[c].xyz;
+        vec3 q = p - pc.cloudA[c].xyz; // from the middle of the base
         float R = pc.cloudA[c].w;
-        float up = base.y + 0.3 * pc.cloudB[c].x - p.y;
-        if (up <= 0.0) continue;
-        // Where the way to the light passes the cloud's middle height.
-        // (The way to a sun that stands a good deal higher than ours: a
-        // cloud that rains is the foot of something tall, and it is dark
-        // where the rain falls, not a field away from it.)
-        vec3 toSun = normalize(pc.sun.xyz + vec3(0.0, 2.0, 0.0));
-        vec2 q = p.xz + toSun.xz * (up / toSun.y) - base.xz;
-        s.x *= mix(pc.cloudB[c].y, 1.0, smoothstep(0.7 * R, 1.02 * R, length(q)));
+        float H = pc.cloudB[c].x;
+        float cell = pc.cloudC[c].w;
+        if (q.y >= 0.5 * H) continue;
+        vec3 l = cloudLightDir();
+        // where the way to the light passes through the cloud: three
+        // heights of it
+        vec3 mid = q + l * ((0.4 * H - q.y) / l.y);
+        if (dot(mid.xz, mid.xz) < 1.3 * R * 1.3 * R) {
+            float d = 1e9;
+            for (int j = 0; j < 3; j++) {
+                float h = (0.12 + 0.3 * float(j)) * H;
+                if (h > q.y) d = min(d, cloudDist(c, q + l * ((h - q.y) / l.y)));
+            }
+            s.x *= mix(pc.cloudB[c].y, 1.0, smoothstep(-2.0 * cell, 3.0 * cell, d));
+        }
         // the share of the sky the cloud takes up from here
-        vec3 to = vec3(base.x - p.x, up, base.z - p.z);
+        vec3 to = vec3(-q.x, 0.3 * H - q.y, -q.z);
         float d2 = dot(to, to);
-        s.y *= 1.0 - 0.7 * (R * R / (R * R + d2)) * (up * inversesqrt(d2));
+        s.y *= 1.0 - 0.7 * (R * R / (R * R + d2)) * max(to.y, 0.0) * inversesqrt(d2);
     }
     return s;
 }
@@ -68,11 +80,10 @@ vec2 cloudShade(vec3 p) {
 // number for the sky).
 vec3 cloudOver(vec3 col, vec3 dir, float len) {
     for (int c = 0; c < int(pc.cloudN.x); c++) {
-        vec3 base = pc.cloudA[c].xyz;
         float R = pc.cloudA[c].w;
         float H = pc.cloudB[c].x;
         float cell = pc.cloudC[c].w;
-        vec3 ro = pc.pos.xyz - base; // the eye, from the middle of the base
+        vec3 ro = pc.pos.xyz - pc.cloudA[c].xyz; // the eye, from the middle of the base
         vec3 inv = 1.0 / mix(dir, vec3(1e-6), lessThan(abs(dir), vec3(1e-6)));
 
         // the cloud's own box
@@ -83,38 +94,54 @@ vec3 cloudOver(vec3 col, vec3 dir, float len) {
         float t1 = min(min(tf.x, tf.y), min(tf.z, len));
         float seen = len; // how far the ray gets
         if (t0 < t1) {
-            // cell by cell through it, to the first that is cloud
-            vec3 p = ro + dir * (t0 + 1e-3 * cell);
-            ivec3 ci = ivec3(floor(p / cell));
-            ivec3 stp = ivec3(sign(dir));
-            vec3 tNext = (vec3(ci + max(stp, ivec3(0))) * cell - ro) * inv;
-            vec3 tStep = abs(inv) * cell;
-            int axis = tn.x >= tn.y && tn.x >= tn.z ? 0 : (tn.y >= tn.z ? 1 : 2);
-            float t = t0;
-            for (int k = 0; k < 96 && t < t1; k++) {
-                if (cloudSolid(c, (vec3(ci) + 0.5) * cell)) {
+            // Cell by cell through it, to the first that is cloud. Where
+            // the nearest cloud is a way off, that much of the ray is
+            // passed over in one step.
+            float t = t0 + 1e-3 * cell;
+            // (how far the lumps move its surface, at most, and how broad
+            // they are)
+            float lump = 0.085 * R, breadth = 0.17 * R;
+            for (int k = 0; k < 72 && t < t1; k++) {
+                ivec3 ci = ivec3(floor((ro + dir * t) / cell));
+                vec3 centre = (vec3(ci) + 0.5) * cell;
+                float d = cloudDist(c, centre);
+                bool solid = false;
+                if (d < lump && centre.y > 0.0) {
+                    solid = d + lump * (1.0 - 2.0 * cloudLump(centre, breadth)) < 0.0;
+                }
+                d -= lump;
+                if (solid) {
+                    // the face it came in by
+                    vec3 te = ((vec3(ci) + vec3(lessThan(dir, vec3(0.0)))) * cell - ro) * inv;
+                    int axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
+                    float th = max(te[axis], t0);
                     vec3 n = vec3(0.0);
-                    n[axis] = -float(stp[axis]);
-                    // lit like anything else (no light comes through it:
-                    // its underside has only what the ground sends up),
-                    // each cell a shade of its own
-                    uint h = pcgHash(uint(ci.x * 73856093 ^ ci.y * 19349663 ^ ci.z * 83492791));
-                    vec3 body = pc.cloudC[c].rgb * (0.9 + 0.2 * float(h & 255u) / 255.0);
+                    n[axis] = dir[axis] > 0.0 ? -1.0 : 1.0;
+                    // Lit as anything else is - and shaded by itself: how
+                    // much cloud lies between this cell and the sun.
+                    float between = 0.0;
+                    vec3 from = centre + n * cell;
+                    for (int j = 0; j < 3; j++) {
+                        float s = cell * (2.0 + 5.0 * float(j * j));
+                        between += clamp(-cloudDist(c, from + pc.sun.xyz * s) / (2.0 * cell), 0.0, 1.0);
+                    }
+                    // (A cloud passes light around inside itself: a face
+                    // turned from the sun is not black, only one with
+                    // cloud between it and the sun is dark.)
+                    float sun = clamp((dot(n, pc.sun.xyz) + 0.7) / 1.7, 0.0, 1.0) * exp(-1.3 * between);
                     // (from below it has the sky's light at second hand,
-                    // not the green the ground sends up)
-                    vec3 light = pc.sunColor.rgb * max(dot(n, pc.sun.xyz), 0.0)
-                        + (n.y >= 0.0 ? skyAmbient(n) : pc.ambSide.rgb * (1.0 + 0.5 * n.y));
-                    // (and darker towards its base, where it is thickest
-                    // overhead)
-                    float up = clamp((float(ci.y) + 0.5) * cell / H, 0.0, 1.0);
-                    col = aerialPerspective(body * light * mix(0.62, 1.12, up), dir, t);
-                    seen = t;
+                    // not the green the ground sends up; and less of it
+                    // the lower in the cloud)
+                    float up = clamp(centre.y / H, 0.0, 1.0);
+                    vec3 amb = (n.y >= 0.0 ? skyAmbient(n) : pc.ambSide.rgb * 0.5) * mix(0.6, 1.1, up);
+                    uint h = pcgHash(uint(ci.x * 73856093 ^ ci.y * 19349663 ^ ci.z * 83492791));
+                    vec3 body = pc.cloudC[c].rgb * (0.94 + 0.12 * float(h & 255u) / 255.0);
+                    col = aerialPerspective(body * (pc.sunColor.rgb * sun + amb), dir, th);
+                    seen = th;
                     break;
                 }
-                axis = tNext.x <= tNext.y && tNext.x <= tNext.z ? 0 : (tNext.y <= tNext.z ? 1 : 2);
-                t = tNext[axis];
-                tNext[axis] += tStep[axis];
-                ci[axis] += stp[axis];
+                vec3 tx = ((vec3(ci) + vec3(greaterThan(dir, vec3(0.0)))) * cell - ro) * inv;
+                t = max(min(min(tx.x, tx.y), tx.z), t + d - 0.87 * cell) + 1e-3 * cell;
             }
         }
 
@@ -122,7 +149,7 @@ vec3 cloudOver(vec3 col, vec3 dir, float len) {
         // the ground, greyed by as much of it as the ray passes through
         float veil = pc.cloudB[c].z;
         if (veil > 0.0) {
-            float rv = 0.72 * R;
+            float rv = 0.6 * R;
             // (an upright cylinder: where the ray is within rv of the axis)
             float a = dot(dir.xz, dir.xz);
             float b = dot(ro.xz, dir.xz);
@@ -138,16 +165,10 @@ vec3 cloudOver(vec3 col, vec3 dir, float len) {
                 else if (ro.y > 0.0) v1 = v0;
                 if (v1 > v0) {
                     // thickest along the axis and thinning to nothing at
-                    // the edge, and falling in sheets: more of it in one
-                    // direction from the axis than in the next
+                    // the edge
                     vec2 mid = ro.xz + dir.xz * (0.5 * (v0 + v1));
                     float core = 1.0 - dot(mid, mid) / (rv * rv);
-                    float sheet = atan(mid.y, mid.x) * 24.0;
-                    uint sk = uint(int(floor(sheet)) + 4096) * 7u + uint(pc.cloudB[c].w);
-                    float fs = fract(sheet);
-                    float sheets = 0.7 + 0.6 * mix(float(pcgHash(sk) & 255u), float(pcgHash(sk + 7u) & 255u),
-                                                   fs * fs * (3.0 - 2.0 * fs)) / 255.0;
-                    float through = 1.0 - exp(-veil * (v1 - v0) * 1.5 * core * sheets);
+                    float through = 1.0 - exp(-veil * (v1 - v0) * 1.5 * core);
                     vec3 grey = (skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.42 + pc.ambSide.rgb * 0.2)
                         * cloudShade(pc.pos.xyz + dir * (0.5 * (v0 + v1))).y;
                     col = mix(col, grey, through);

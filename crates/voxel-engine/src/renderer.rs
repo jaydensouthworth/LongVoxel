@@ -32,7 +32,7 @@ const REQ_STRIDE: u64 = 48;
 const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
-const UBO_SLOT: u64 = 512;
+const UBO_SLOT: u64 = 1024;
 const TIMESTAMPS: u32 = 11;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
@@ -848,6 +848,8 @@ impl TraceRenderer {
             cloud_a: self.clouds.a,
             cloud_b: self.clouds.b,
             cloud_c: self.clouds.c,
+            puff_a: self.clouds.puff_a,
+            puff_b: self.clouds.puff_b,
         }
     }
 

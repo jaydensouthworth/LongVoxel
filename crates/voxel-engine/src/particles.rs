@@ -17,58 +17,117 @@ use bytemuck::{Pod, Zeroable};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ParticleDraw {
+    /// xyz = the box's centre, in boxes (fraction only); w = wander phase
     box_origin: [f32; 4],
+    /// xyz = the box's size (m); w = range (m)
+    box_size: [f32; 4],
+    /// xyz = the box's centre from the camera (m); w = near (m)
     box_centre: [f32; 4],
+    /// xyz = velocity * time / 6 box sizes (fraction only); w = streak (s)
     travel: [f32; 4],
+    /// xyz = m/s; w = width (m)
     velocity: [f32; 4],
+    /// xyz = the zone's axis at its floor, from the camera (m); w = radius
     zone: [f32; 4],
-    zone2: [f32; 4],
     color: [f32; 4],
-    target: [f32; 4],
+    /// x = the zone's height (m), y = wander (m), zw = size of the image
+    /// drawn to (px)
+    misc: [f32; 4],
     // (not pushed)
     instances: u32,
-    _pad: [u32; 3],
+    first: u32,
+    _pad: [u32; 2],
 }
 
 /// The most particles one zone is drawn with.
 const MAX_INSTANCES: f64 = 400_000.0;
 
 /// What there is to draw from where the camera is, at `time_s`: one entry
-/// for each zone that reaches into the camera's box.
-pub fn particle_draws(effects: &Effects, cam: &Camera, cam_pos: [f64; 3], time_s: f64) -> Vec<ParticleDraw> {
-    let forward = cam.basis().z_axis;
+/// for each zone with particles within their range of the camera.
+///
+/// A zone's particles live in a box of space that repeats through the
+/// world, and one copy of it is drawn: the one around a point ahead of
+/// the camera, as large as the kind's range - or, where the zone is
+/// smaller than that, as large as the zone and placed in it. So a kind
+/// seen from far off (its range more than the zone's size) is drawn as
+/// the zone's whole content, and one seen only from close as the part of
+/// the zone around the camera.
+///
+/// `aspect`: the image's width over its height. A box no part of which is
+/// in view is not drawn.
+pub fn particle_draws(
+    effects: &Effects,
+    cam: &Camera,
+    cam_pos: [f64; 3],
+    aspect: f32,
+    time_s: f64,
+) -> Vec<ParticleDraw> {
+    let basis = cam.basis();
+    let forward = basis.z_axis;
+    // the view's four sides, as directions that point into it
+    let (tv, th) = ((cam.fov_y * 0.5).tan(), (cam.fov_y * 0.5).tan() * aspect);
+    let sides = [
+        forward,
+        forward * th - basis.x_axis,
+        forward * th + basis.x_axis,
+        forward * tv - basis.y_axis,
+        forward * tv + basis.y_axis,
+    ];
     let mut out = Vec::new();
     for (zi, zone) in effects.particle_zones.iter().enumerate() {
         let Some(kind) = effects.particle_kinds.get(zone.kind) else {
             continue;
         };
-        let l = kind.range_m as f64;
-        if l <= 0.0 || kind.density <= 0.0 {
+        let range = kind.range_m as f64;
+        if range <= 0.0 || kind.density <= 0.0 {
             continue;
         }
-        // the box: a cube of side L, most of it ahead of the camera
-        let centre: [f64; 3] = std::array::from_fn(|a| cam_pos[a] + forward[a] as f64 * 0.4 * l);
-        let (dx, dz) = (zone.center[0] - centre[0], zone.center[1] - centre[2]);
-        let reach = zone.radius_m as f64 + l * 0.75;
-        if dx * dx + dz * dz > reach * reach
-            || centre[1] - l * 0.5 > zone.top_m
-            || centre[1] + l * 0.5 < zone.bottom_m
-        {
+        let r = zone.radius_m as f64;
+        let lo = [zone.center[0] - r, zone.bottom_m, zone.center[1] - r];
+        let hi = [zone.center[0] + r, zone.top_m, zone.center[1] + r];
+        let mut size = [0.0f64; 3];
+        let mut centre = [0.0f64; 3];
+        let mut away2 = 0.0; // how far the box is from the camera, squared
+        for a in 0..3 {
+            size[a] = range.min(hi[a] - lo[a]);
+            let ahead = cam_pos[a] + forward[a] as f64 * 0.4 * range;
+            centre[a] = ahead.clamp(lo[a] + size[a] * 0.5, hi[a] - size[a] * 0.5);
+            let d = (cam_pos[a] - centre[a]).abs() - size[a] * 0.5;
+            away2 += d.max(0.0) * d.max(0.0);
+        }
+        if size.iter().any(|&s| s <= 0.0) || away2 > range * range {
+            continue;
+        }
+        // (the box, wholly to the wrong side of one of the view's sides?)
+        let out_of_view = sides.iter().any(|n| {
+            (0..3)
+                .map(|a| n[a] as f64 * (centre[a] - cam_pos[a]) + (n[a] as f64).abs() * size[a] * 0.5)
+                .sum::<f64>()
+                < 0.0
+        });
+        if out_of_view {
             continue;
         }
         let frac = |v: f64| v.rem_euclid(1.0) as f32;
+        let tau = std::f64::consts::TAU;
         out.push(ParticleDraw {
-            box_origin: [frac(centre[0] / l), frac(centre[1] / l), frac(centre[2] / l), l as f32],
+            box_origin: [
+                frac(centre[0] / size[0]),
+                frac(centre[1] / size[1]),
+                frac(centre[2] / size[2]),
+                (time_s * kind.wander_hz as f64 * tau).rem_euclid(tau * 4096.0) as f32,
+            ],
+            box_size: [size[0] as f32, size[1] as f32, size[2] as f32, kind.range_m],
             box_centre: [
                 (centre[0] - cam_pos[0]) as f32,
                 (centre[1] - cam_pos[1]) as f32,
                 (centre[2] - cam_pos[2]) as f32,
-                (time_s % 4096.0) as f32,
+                kind.near_m,
             ],
             travel: [
-                frac(kind.velocity[0] as f64 * time_s / (6.0 * l)),
-                frac(kind.velocity[1] as f64 * time_s / (6.0 * l)),
-                frac(kind.velocity[2] as f64 * time_s / (6.0 * l)),
+                frac(kind.velocity[0] as f64 * time_s / (6.0 * size[0])),
+                frac(kind.velocity[1] as f64 * time_s / (6.0 * size[1])),
+                frac(kind.velocity[2] as f64 * time_s / (6.0 * size[2])),
                 kind.streak_s,
             ],
             velocity: [kind.velocity[0], kind.velocity[1], kind.velocity[2], kind.width_m],
@@ -78,16 +137,12 @@ pub fn particle_draws(effects: &Effects, cam: &Camera, cam_pos: [f64; 3], time_s
                 (zone.center[1] - cam_pos[2]) as f32,
                 zone.radius_m,
             ],
-            zone2: [
-                (zone.top_m - zone.bottom_m) as f32,
-                kind.wander_m,
-                kind.wander_hz,
-                (zi as u32 * 7919 + 17) as f32,
-            ],
             color: kind.color,
-            target: [0.0; 4],
-            instances: (kind.density as f64 * l * l * l).min(MAX_INSTANCES) as u32,
-            _pad: [0; 3],
+            misc: [(zone.top_m - zone.bottom_m) as f32, kind.wander_m, 0.0, 0.0],
+            instances: (kind.density as f64 * size[0] * size[1] * size[2]).min(MAX_INSTANCES) as u32,
+            // (each zone its own particles: they are told apart by number)
+            first: zi as u32 * 1_000_003,
+            _pad: [0; 2],
         });
     }
     out
@@ -181,8 +236,7 @@ impl ParticleRenderer {
 
     /// Draw `draws` onto `target`, which is in the layout
     /// COLOR_ATTACHMENT_OPTIMAL and shows the frame whose depths `dset`
-    /// (the trace renderer's set for that frame) holds. `internal`: the
-    /// size the frame was traced at.
+    /// (the trace renderer's set for that frame) holds.
     pub fn record(
         &self,
         d: &ash::Device,
@@ -190,7 +244,6 @@ impl ParticleRenderer {
         dset: vk::DescriptorSet,
         target: vk::ImageView,
         extent: vk::Extent2D,
-        internal: (u32, u32),
         draws: &[ParticleDraw],
     ) {
         if draws.is_empty() {
@@ -246,12 +299,8 @@ impl ParticleRenderer {
             );
             for draw in draws {
                 let mut dc = *draw;
-                dc.target = [
-                    extent.width as f32,
-                    extent.height as f32,
-                    internal.0 as f32 / extent.width as f32,
-                    internal.1 as f32 / extent.height as f32,
-                ];
+                dc.misc[2] = extent.width as f32;
+                dc.misc[3] = extent.height as f32;
                 d.cmd_push_constants(
                     cb,
                     self.layout,
@@ -259,7 +308,7 @@ impl ParticleRenderer {
                     0,
                     &bytemuck::bytes_of(&dc)[..128],
                 );
-                d.cmd_draw(cb, 4, dc.instances, 0, 0);
+                d.cmd_draw(cb, 4, dc.instances, 0, dc.first);
             }
             d.cmd_end_rendering(cb);
         }

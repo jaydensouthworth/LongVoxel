@@ -6,7 +6,7 @@
 # The speed actually flown is printed: the path advances per frame.
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"; T=$(dirname "$0")
 label=$1; v=$2; shift 2
-LV_FROZEN=$S/lag_frozen.png ./target/release/voxel --frames 2600 --path bench:$v --settle --debug 8 "$@" --out $S/lag_settled.png 2>&1 \
+LV_FROZEN=$S/lag_frozen.png ./target/release/voxel --frames 2600 --path bench:$v --settle --debug 8 "$@" --no-effects --out $S/lag_settled.png 2>&1 \
   | grep -E 'flight:|lod stream' | sed -E 's/^.*(voxel|stream)\] //; s/coarsest waiting block: //; s/, [0-9]+ out-of-space.*//' | cut -c1-150 | tr '\n' ' '
 echo; echo -n "  $label bench:$v on screen, frozen vs settled: "
 ./target/release/voxel --diff $S/lag_frozen.png $S/lag_settled.png 8 2>&1 | grep -oE 'mean.*'

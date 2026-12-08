@@ -2,7 +2,7 @@
 # usage: ray_stats.sh [case ...]   (vista ground flight walk strafe turn)
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"; T=$(dirname "$0")
 G="--view-pos 30128,0,30788 --agl 1.7 --yaw 200 --pitch 2"
-run() { echo "== $1"; shift; ./target/release/voxel "$@" --debug 2 --out $S/tmp.png 2>&1 | grep -E 'rays:|by how far|by the sched|frame\(s\)' | sed -E 's/^.*voxel\] //' | cut -c1-460; }
+run() { echo "== $1"; shift; ./target/release/voxel "$@" --debug 2 --no-effects --out $S/tmp.png 2>&1 | grep -E 'rays:|by how far|by the sched|frame\(s\)' | sed -E 's/^.*voxel\] //' | cut -c1-460; }
 for c in "$@"; do case $c in
   vista) run 'vista rest' --frames 300;;
   ground) run 'ground rest' --frames 300 $G;;

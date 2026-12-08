@@ -97,7 +97,7 @@ fn overlay(
         (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
         (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
     );
-    particles.record(d, cb, dset, present.view, extent, (present.width, present.height), draws);
+    particles.record(d, cb, dset, present.view, extent, draws);
     layout_change(
         d,
         cb,
@@ -148,6 +148,7 @@ impl HeadlessRenderer {
             &self.effects,
             &setup.camera,
             [p.x as f64, p.y as f64, p.z as f64],
+            self.inner.width as f32 / self.inner.height as f32,
             setup.time_s,
         );
         self.overlaid = !draws.is_empty();
