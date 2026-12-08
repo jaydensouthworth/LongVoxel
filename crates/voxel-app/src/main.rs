@@ -234,6 +234,9 @@ fn parse_args() -> Args {
 /// build is asked for, as text (what tells this world from another of its
 /// kind).
 fn load_cached(asked: &str, what: &str) -> Option<World> {
+    if std::env::var_os("LV_WORLD_HASH").is_some() {
+        return None; // (diagnostic: build afresh, and say what was built)
+    }
     let file = voxel_engine::cache::slot_path(what, asked);
     let key = voxel_engine::cache::content_key(asked);
     let t = std::time::Instant::now();
@@ -263,6 +266,24 @@ fn cached_world(
             log::info!("generating {what} world...");
             let w = build_world(source, params, registry);
             let built = t.elapsed().as_secs_f32();
+            if std::env::var_os("LV_WORLD_HASH").is_some() {
+                // (diagnostic: a number that is the same for the same
+                // world, whatever built it - for a change to a generator
+                // that is meant to change nothing)
+                let fnv = |bytes: &[u8]| {
+                    bytes.chunks(8).fold(0xcbf29ce484222325u64, |h, c| {
+                        let mut b = [0u8; 8];
+                        b[..c.len()].copy_from_slice(c);
+                        (h ^ u64::from_le_bytes(b)).wrapping_mul(0x100000001b3)
+                    })
+                };
+                log::info!(
+                    "{what} world: nodes {:016x}, materials {:016x}, normals {:016x}",
+                    fnv(bytemuck::cast_slice(&w.nodes)),
+                    fnv(bytemuck::cast_slice(&w.materials_packed)),
+                    fnv(bytemuck::cast_slice(&w.normals_packed))
+                );
+            }
             match voxel_engine::cache::save(&w, &file, key) {
                 Ok(bytes) => log::info!(
                     "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",

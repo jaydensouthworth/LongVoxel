@@ -905,6 +905,10 @@ pub struct AlpineSource {
     /// Altitude of the water table (metres): every hollow below it holds
     /// a lake. `f64::NEG_INFINITY` for a dry world.
     water_level: f64,
+    /// `unresolved` for steps of 1, 2, 4, ... voxels: asked for once for
+    /// every region the builder classifies - hundreds of millions of
+    /// times in a build, for one of a dozen answers.
+    unresolved_by_step: [f64; 32],
 }
 
 /// Where the test scene's water stands: low enough to leave the valleys
@@ -931,7 +935,7 @@ impl AlpineSource {
             // of that thread pool parked behind the lock.
             tree_models();
         }
-        Self {
+        let mut src = Self {
             seed,
             voxel_m,
             off_m: (0.0, 0.0),
@@ -943,7 +947,12 @@ impl AlpineSource {
             mask_wavelength: 30_000.0,
             lattice: std::sync::Arc::new(HeightLattice::new()),
             water_level: LAKE_LEVEL_M,
+            unresolved_by_step: [0.0; 32],
+        };
+        for k in 0..32 {
+            src.unresolved_by_step[k] = src.unresolved_of((1u64 << k) as f64 * voxel_m);
         }
+        src
     }
 
     pub fn with_origin_offset(mut self, dx_m: f64, dz_m: f64) -> Self {
@@ -1087,6 +1096,20 @@ impl AlpineSource {
     /// 6.25 cm voxels, no offset)? Then blocks line up with lattice cells
     /// and whole patches can be read at once.
     #[inline]
+    /// True voxels are sampled exactly (see `sample_block`).
+    fn exact(&self, cell_vox: i64) -> bool {
+        cell_vox == 1 && self.voxel_m < 0.1
+    }
+
+    /// A number that tells this source from another (the far tree's, in
+    /// the same thread): for what is kept by thread.
+    fn identity(&self) -> u64 {
+        self.seed
+            ^ self.voxel_m.to_bits().rotate_left(17)
+            ^ self.off_m.0.to_bits().rotate_left(31)
+            ^ self.off_m.1.to_bits().rotate_left(47)
+            ^ 0x9E37_79B9_7F4A_7C15
+    }
     fn on_lattice(&self) -> bool {
         self.voxel_m == VOXEL_SIZE_M as f64 && self.off_m == (0.0, 0.0)
     }
@@ -1414,6 +1437,19 @@ impl AlpineSource {
     /// (Domain warp compresses wavelengths by up to 1.7x; ridged octaves
     /// are sharpened by up to 1.25x and kinked at their crests.)
     fn unresolved(&self, step: f64) -> f64 {
+        // (a whole power of two of voxels, as a region's cells are: from
+        // the table - the very number `unresolved_of` gives)
+        let n = step / self.voxel_m;
+        if n >= 1.0 && n <= (1u64 << 31) as f64 && n.fract() == 0.0 && (n as u64).is_power_of_two() {
+            let k = (n as u64).trailing_zeros() as usize;
+            if (1u64 << k) as f64 * self.voxel_m == step {
+                return self.unresolved_by_step[k];
+            }
+        }
+        self.unresolved_of(step)
+    }
+
+    fn unresolved_of(&self, step: f64) -> f64 {
         let mut a = 0.0;
         for (octs, gain, stretch) in [
             (&self.base_octs, 1.0, 1.7),
@@ -1446,8 +1482,19 @@ impl AlpineSource {
         let v = self.voxel_m;
         let cell_vox = size_vox / 4;
         let step = cell_vox as f64 * v;
-        let mut hs = [0f64; 16];
-        let skipped = self.block_heights(origin_vox[0], origin_vox[2], cell_vox, &mut hs);
+        // (the heights a block of these cells is sampled from, if it is:
+        // looked up once for the asking and the sampling)
+        let (hs, skipped) = if cell_vox >= 1 {
+            COLUMNS.with(|cols| {
+                let mut cols = cols.borrow_mut();
+                let (col, _) = cols.at(self, origin_vox[0], origin_vox[2], cell_vox);
+                (col.h, col.skipped)
+            })
+        } else {
+            let mut hs = [0f64; 16];
+            let skipped = self.block_heights(origin_vox[0], origin_vox[2], cell_vox, &mut hs);
+            (hs, skipped)
+        };
         Self::bounds_of(&hs, skipped + self.unresolved(step))
     }
 
@@ -1805,6 +1852,326 @@ impl AlpineSource {
     }
 }
 
+/// The most trees near a column of blocks that are kept with it.
+const NEAR_MOST: usize = 24;
+
+/// What `sample_block` works out for a block that goes by where it stands
+/// and not by how high: the same for every block of the column above and
+/// below it. The builder asks for a block's sixty-four children one
+/// after another, four high over each of sixteen places, and for every
+/// place the heights were looked up, the forest probed, the trees near
+/// found and the lie of the land surveyed four times over - and again
+/// for the blocks that turn out to hold nothing. Each part is worked out
+/// when it is first wanted (`stage`).
+#[derive(Clone, Copy)]
+struct Column {
+    /// Whose it is: the source, the block's corner, its cells' size.
+    key: (u64, i64, i64, i64),
+    /// Bit 0: the forest's top is in `top`; 1: `near`; 2: `lie`, `snow`,
+    /// `normal`.
+    stage: u8,
+    h: [f64; 16],
+    h_min: f64,
+    slopes: [f64; 16],
+    /// fill height (>= any surface in the column)
+    hf: [f64; 16],
+    /// lowest the surface can be in the column
+    hlo: [f64; 16],
+    /// The lowest of the shell's floor under the block.
+    floor_min: f64,
+    /// highest filled point, canopy included
+    top: [f64; 16],
+    cover: [f64; 16],
+    top_max: f64,
+    /// How many trees stand near (kept beside the column, in `Columns`;
+    /// more than `NEAR_MOST`: too many to have kept).
+    n_near: u8,
+    /// What `block_heights` said its sampling step leaves out.
+    skipped: f64,
+    lie: [f64; 16],
+    snow: f64,
+    normal: [f32; 3],
+    /// The stand's thickness at the block's middle (NaN: not asked yet).
+    density: f64,
+}
+
+/// The columns last asked about, by thread: one for each of the sixteen
+/// places under a parent block, for each of four sizes of cell (a parent's
+/// children are asked for together; blocks of other sizes come between).
+struct Columns(Vec<Column>, Vec<[Tree; NEAR_MOST]>);
+
+thread_local! {
+    static COLUMNS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new(Columns(Vec::new(), Vec::new())) };
+}
+
+impl Columns {
+    /// The column of the block at (ox, oz) with cells `cell_vox` wide, its
+    /// heights and the shell's floor worked out.
+    fn at(
+        &mut self,
+        src: &AlpineSource,
+        ox: i64,
+        oz: i64,
+        cell_vox: i64,
+    ) -> (&mut Column, &mut [Tree; NEAR_MOST]) {
+        if self.0.is_empty() {
+            self.0 = vec![Column::NONE; 64];
+            self.1 = vec![[Tree::NONE; NEAR_MOST]; 64];
+        }
+        let block = 4 * cell_vox;
+        let slot = ((ox.div_euclid(block) & 3)
+            | (oz.div_euclid(block) & 3) << 2
+            | ((cell_vox.trailing_zeros() as i64 / 2) & 3) << 4) as usize;
+        let key = (src.identity(), ox, oz, cell_vox);
+        let col = &mut self.0[slot];
+        if col.key != key {
+            *col = Column::NONE;
+            col.key = key;
+            col.heights(src, ox, oz, cell_vox, src.exact(cell_vox));
+        }
+        (col, &mut self.1[slot])
+    }
+}
+
+impl Column {
+    const NONE: Column = Column {
+        key: (0, i64::MIN, i64::MIN, 0),
+        stage: 0,
+        h: [0.0; 16],
+        h_min: 0.0,
+        slopes: [0.0; 16],
+        hf: [0.0; 16],
+        hlo: [0.0; 16],
+        floor_min: 0.0,
+        top: [0.0; 16],
+        cover: [0.0; 16],
+        top_max: 0.0,
+        n_near: 0,
+        skipped: 0.0,
+        lie: [0.0; 16],
+        snow: 0.0,
+        normal: [0.0, 1.0, 0.0],
+        density: f64::NAN,
+    };
+
+    /// Each column against its four neighbours; a neighbour outside the
+    /// block is extrapolated from the one opposite it.
+    fn nb(h: &[f64; 16], i: usize) -> [f64; 4] {
+        let (cx, cz) = (i % 4, i / 4);
+        let c = h[i];
+        let w = if cx > 0 { h[i - 1] } else { 2.0 * c - h[i + 1] };
+        let e = if cx < 3 { h[i + 1] } else { 2.0 * c - h[i - 1] };
+        let n = if cz > 0 { h[i - 4] } else { 2.0 * c - h[i + 4] };
+        let s2 = if cz < 3 { h[i + 4] } else { 2.0 * c - h[i - 4] };
+        [w, e, n, s2]
+    }
+
+    /// The heights at the 16 xz cell centres, how far the surface can
+    /// stray from them, and the floor of the shell under them.
+    fn heights(&mut self, src: &AlpineSource, ox: i64, oz: i64, cell_vox: i64, exact: bool) {
+        let cell_m = cell_vox as f64 * src.voxel_m;
+        let mut h = [0f64; 16];
+        let skipped = src.block_heights(ox, oz, cell_vox, &mut h);
+        let nb = |i: usize| Self::nb(&h, i);
+        let mut hf = [0f64; 16]; // fill height (>= any surface in the column)
+        let mut hlo = [0f64; 16]; // lowest the surface can be in the column
+        let mut top = [0f64; 16]; // highest filled point, canopy included
+        let mut slopes = [0f64; 16];
+        for i in 0..16 {
+            let c = h[i];
+            let [w, e, n, s2] = nb(i);
+            slopes[i] = (c - w)
+                .abs()
+                .max((c - e).abs())
+                .max((c - n).abs())
+                .max((c - s2).abs())
+                / cell_m;
+            // how far the surface strays from the centre sample inside the
+            // footprint: half a cell of slope each way; what the slope
+            // itself changes by across a cell (ground that steepens
+            // towards a corner stands higher there than a straight line
+            // from the centre says - at a cliff's edge, metres higher);
+            // and the detail this sampling step cannot see
+            let stray = if exact {
+                0.0
+            } else {
+                let (kx, kz) = ((i % 4).clamp(1, 2), (i / 4).clamp(1, 2));
+                let (rx, rz) = ((i / 4) * 4 + kx, kz * 4 + i % 4);
+                let bend = (h[rx - 1] + h[rx + 1] - 2.0 * h[rx]).abs()
+                    + (h[rz - 4] + h[rz + 4] - 2.0 * h[rz]).abs();
+                0.25 * ((e - w).abs() + (s2 - n).abs()) + 0.25 * bend + skipped
+            };
+            hf[i] = c + stray;
+            hlo[i] = c - stray;
+            top[i] = hf[i];
+        }
+        // The terrain is a watertight shell, hollow underneath: a block
+        // lying wholly below every column's shell floor is dropped. The
+        // floor is a few cells under the lowest the surface can be in the
+        // column and its neighbours, so the side of every step is closed
+        // and a coarse shell always contains the finer ones. Canopy is
+        // deliberately not part of this: up close there are gaps between
+        // trees, and the ground must be there to show through them.
+        // (Whole blocks only: a half-hollow block would cost more than a
+        // solid one.)
+        let mut floor_min = f64::MAX;
+        for i in 0..16 {
+            let (cx, cz) = (i % 4, i / 4);
+            let c = hlo[i];
+            let w = if cx > 0 { hlo[i - 1] } else { 2.0 * c - hlo[i + 1] };
+            let e = if cx < 3 { hlo[i + 1] } else { 2.0 * c - hlo[i - 1] };
+            let n = if cz > 0 { hlo[i - 4] } else { 2.0 * c - hlo[i + 4] };
+            let s2 = if cz < 3 { hlo[i + 4] } else { 2.0 * c - hlo[i - 4] };
+            let low = w.min(e).min(n).min(s2);
+            let f = if exact {
+                (c - SHELL_CELLS * cell_m).min(low - cell_m)
+            } else {
+                (c - (SHELL_CELLS + 0.5) * cell_m).min(low - 1.5 * cell_m)
+            };
+            floor_min = floor_min.min(f);
+        }
+
+        self.h = h;
+        self.skipped = skipped;
+        self.h_min = h.iter().cloned().fold(f64::MAX, f64::min);
+        self.slopes = slopes;
+        self.hf = hf;
+        self.hlo = hlo;
+        self.top = top;
+        self.top_max = top.iter().cloned().fold(f64::MIN, f64::max);
+        self.floor_min = floor_min;
+    }
+
+    /// The far forest standing on the block, if its cells are ones that
+    /// trees are not told apart in: `top`, `cover`, `top_max` with it.
+    fn with_canopy(&mut self, src: &AlpineSource, bx0: f64, bz0: f64, cell_m: f64, far_forest: bool) {
+        if self.stage & 1 != 0 {
+            return;
+        }
+        self.stage |= 1;
+        let (h, hf, slopes) = (self.h, self.hf, self.slopes);
+        let h_min = self.h_min;
+        let forest_alt = h_min < FOREST_MAX_ALT_M;
+        let span = 4.0 * cell_m;
+        let mut top = self.top;
+        let mut cover = self.cover;
+        let this = src;
+        let canopy = if far_forest && forest_alt {
+            Some(this.canopy_for_block(bx0, bz0, span, h_min))
+        } else {
+            None
+        };
+        let mut stand: Option<([f64; 3], f64)> = None;
+        let mut top_max = f64::MIN;
+        for i in 0..16 {
+            let c = h[i];
+            if let Some(cn) = &canopy {
+                if c < FOREST_MAX_ALT_M {
+                    let x = bx0 + ((i % 4) as f64 + 0.5) * cell_m;
+                    let z = bz0 + ((i / 4) as f64 + 0.5) * cell_m;
+                    let half = cell_m * 0.5;
+                    let (up, cv) = cn.over(x - half, z - half, x + half, z + half, slopes[i]);
+                    if up > 0.0 {
+                        top[i] = hf[i] + 0.23 + up;
+                        // (coloured by how thick the stand is at the
+                        // column, where it is not thick all over the
+                        // block: its clearings stay)
+                        cover[i] = if cv < 0.0 {
+                            // (up to a block of 64 m, from one reading
+                            // of the stand's fields at its middle)
+                            // (the stand's thickness there, and how
+                            // well its trees grow: `vigor`)
+                            let (d, line) = if span <= 64.0 {
+                                let (n, line) = *stand.get_or_insert_with(|| {
+                                    let (mx, mz) = (bx0 + span * 0.5, bz0 + span * 0.5);
+                                    (this.forest_noise(mx, mz), this.snow_line(mx, mz) - 520.0)
+                                });
+                                (this.forest_from(n, line, c), line)
+                            } else {
+                                (this.forest_at(x, z, c), this.snow_line(x, z) - 520.0)
+                            };
+                            let grown = (0.42 + 0.58 * ((line - c) / 500.0).clamp(0.0, 1.0))
+                                * (0.70 + 0.30 * d.min(1.0));
+                            canopy_cover(d, canopy_plan(d, grown))
+                        } else {
+                            cv
+                        };
+                    }
+                }
+            }
+            top_max = top_max.max(top[i]);
+        }
+        self.top = top;
+        self.cover = cover;
+        self.top_max = top_max;
+    }
+
+    /// The trees that stand near the block (whichever of them reach a
+    /// given block of the column is for that block to ask).
+    fn with_trees(&mut self, src: &AlpineSource, near: &mut [Tree; NEAR_MOST], bx0: f64, bz0: f64, span: f64) {
+        if self.stage & 2 != 0 {
+            return;
+        }
+        self.stage |= 2;
+        let mut n = 0usize;
+        src.for_trees_near(bx0, bz0, bx0 + span, bz0 + span, |t| {
+            if n < NEAR_MOST {
+                near[n] = *t;
+            }
+            n += 1;
+        });
+        self.n_near = n.min(255) as u8;
+    }
+
+    /// The lie of the land under the block, the snow line over it, and
+    /// which way its surface faces.
+    #[allow(clippy::too_many_arguments)]
+    fn with_lie(&mut self, src: &AlpineSource, ox: i64, oz: i64, cell_vox: i64, bx0: f64, bz0: f64, cell_m: f64) {
+        if self.stage & 4 != 0 {
+            return;
+        }
+        self.stage |= 4;
+        let h = self.h;
+        let nb = |i: usize| Self::nb(&h, i);
+        let span = 4.0 * cell_m;
+        let this = src;
+        // What the surface is - rock, scree, turf - goes by the lie of the
+        // land, not by the slope between this block's own samples: that
+        // is steeper the finer it is measured, and a hillside was a third
+        // rock in cells of a metre, three quarters rock in voxels, and
+        // changed colour as it came near. (For cells of sixteen metres
+        // and up - and for a tree off the lattice - their own samples
+        // are the lie of the land.)
+        let mut lie = [0f64; 16];
+        if this.on_lattice() && cell_vox <= 256 {
+            this.lie_of_land(ox, oz, cell_vox, &mut lie);
+        } else {
+            for i in 0..16 {
+                let c = h[i];
+                let [w, e, n, s2] = nb(i);
+                lie[i] = (c - w).abs().max((c - e).abs()).max((c - n).abs()).max((c - s2).abs()) / cell_m;
+            }
+        }
+
+        self.lie = lie;
+        let normal = &mut self.normal;
+        // block-average surface normal from the height gradient
+        {
+            // mean of right half minus left half; centroids are 2*cell apart
+            let gx = ((h[2] + h[3] + h[6] + h[7] + h[10] + h[11] + h[14] + h[15])
+                - (h[0] + h[1] + h[4] + h[5] + h[8] + h[9] + h[12] + h[13]))
+                / (8.0 * 2.0 * cell_m);
+            let gz = ((h[8] + h[9] + h[10] + h[11] + h[12] + h[13] + h[14] + h[15])
+                - (h[0] + h[1] + h[2] + h[3] + h[4] + h[5] + h[6] + h[7]))
+                / (8.0 * 2.0 * cell_m);
+            let len = (gx * gx + 1.0 + gz * gz).sqrt();
+            *normal = [(-gx / len) as f32, (1.0 / len) as f32, (-gz / len) as f32];
+        }
+
+        self.snow = src.snow_line(bx0 + span * 0.5, bz0 + span * 0.5);
+    }
+}
+
 impl VoxelSource for AlpineSource {
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass {
         let v = self.voxel_m;
@@ -1883,187 +2250,76 @@ impl VoxelSource for AlpineSource {
         // filled if anything inside them may be, so content that is absent
         // at a distance is absent up close - the engine never has to
         // revisit a region it found empty.
-        let exact = cell_vox == 1 && v < 0.1;
+        let exact = self.exact(cell_vox);
 
-        // column heights at the 16 xz cell centres
-        let mut h = [0f64; 16];
-        let skipped = self.block_heights(origin_vox[0], origin_vox[2], cell_vox, &mut h);
-        // each column against its four neighbours; a neighbour outside the
-        // block is extrapolated from the one opposite it
-        let nb = |i: usize| -> [f64; 4] {
-            let (cx, cz) = (i % 4, i / 4);
-            let c = h[i];
-            let w = if cx > 0 { h[i - 1] } else { 2.0 * c - h[i + 1] };
-            let e = if cx < 3 { h[i + 1] } else { 2.0 * c - h[i - 1] };
-            let n = if cz > 0 { h[i - 4] } else { 2.0 * c - h[i + 4] };
-            let s2 = if cz < 3 { h[i + 4] } else { 2.0 * c - h[i - 4] };
-            [w, e, n, s2]
-        };
-        // What the surface is - rock, scree, turf - goes by the lie of the
-        // land, not by the slope between this block's own samples: that
-        // is steeper the finer it is measured, and a hillside was a third
-        // rock in cells of a metre, three quarters rock in voxels, and
-        // changed colour as it came near. (For cells of sixteen metres
-        // and up - and for a tree off the lattice - their own samples
-        // are the lie of the land.)
-        let mut lie = [0f64; 16];
-        if self.on_lattice() && cell_vox <= 256 {
-            self.lie_of_land(origin_vox[0], origin_vox[2], cell_vox, &mut lie);
-        } else {
-            for i in 0..16 {
-                let c = h[i];
-                let [w, e, n, s2] = nb(i);
-                lie[i] = (c - w).abs().max((c - e).abs()).max((c - n).abs()).max((c - s2).abs()) / cell_m;
-            }
-        }
         let y_lo = origin_vox[1] as f64 * v;
         let y_hi = (origin_vox[1] + 4 * cell_vox) as f64 * v;
-        let h_min = h.iter().cloned().fold(f64::MAX, f64::min);
         let far_forest = cell_m > TREE_GEOM_MAX_CELL_M;
-        let forest_alt = h_min < FOREST_MAX_ALT_M;
         let bx0 = origin_vox[0] as f64 * v + self.off_m.0;
         let bz0 = origin_vox[2] as f64 * v + self.off_m.1;
         let span = 4.0 * cell_m;
-        let canopy = if far_forest && forest_alt {
-            Some(self.canopy_for_block(bx0, bz0, span, h_min))
-        } else {
-            None
-        };
-
-        let mut stand: Option<([f64; 3], f64)> = None;
-        let mut hf = [0f64; 16]; // fill height (>= any surface in the column)
-        let mut hlo = [0f64; 16]; // lowest the surface can be in the column
-        let mut top = [0f64; 16]; // highest filled point, canopy included
-        let mut cover = [0f64; 16];
-        let mut slopes = [0f64; 16];
-        for i in 0..16 {
-            let c = h[i];
-            let [w, e, n, s2] = nb(i);
-            slopes[i] = (c - w)
-                .abs()
-                .max((c - e).abs())
-                .max((c - n).abs())
-                .max((c - s2).abs())
-                / cell_m;
-            // how far the surface strays from the centre sample inside the
-            // footprint: half a cell of slope each way; what the slope
-            // itself changes by across a cell (ground that steepens
-            // towards a corner stands higher there than a straight line
-            // from the centre says - at a cliff's edge, metres higher);
-            // and the detail this sampling step cannot see
-            let stray = if exact {
-                0.0
-            } else {
-                let (kx, kz) = ((i % 4).clamp(1, 2), (i / 4).clamp(1, 2));
-                let (rx, rz) = ((i / 4) * 4 + kx, kz * 4 + i % 4);
-                let bend = (h[rx - 1] + h[rx + 1] - 2.0 * h[rx]).abs()
-                    + (h[rz - 4] + h[rz + 4] - 2.0 * h[rz]).abs();
-                0.25 * ((e - w).abs() + (s2 - n).abs()) + 0.25 * bend + skipped
-            };
-            hf[i] = c + stray;
-            hlo[i] = c - stray;
-            top[i] = hf[i];
-            if let Some(cn) = &canopy {
-                if c < FOREST_MAX_ALT_M {
-                    let x = bx0 + ((i % 4) as f64 + 0.5) * cell_m;
-                    let z = bz0 + ((i / 4) as f64 + 0.5) * cell_m;
-                    let half = cell_m * 0.5;
-                    let (up, cv) = cn.over(x - half, z - half, x + half, z + half, slopes[i]);
-                    if up > 0.0 {
-                        top[i] = hf[i] + 0.23 + up;
-                        // (coloured by how thick the stand is at the
-                        // column, where it is not thick all over the
-                        // block: its clearings stay)
-                        cover[i] = if cv < 0.0 {
-                            // (up to a block of 64 m, from one reading
-                            // of the stand's fields at its middle)
-                            // (the stand's thickness there, and how
-                            // well its trees grow: `vigor`)
-                            let (d, line) = if span <= 64.0 {
-                                let (n, line) = *stand.get_or_insert_with(|| {
-                                    let (mx, mz) = (bx0 + span * 0.5, bz0 + span * 0.5);
-                                    (self.forest_noise(mx, mz), self.snow_line(mx, mz) - 520.0)
-                                });
-                                (self.forest_from(n, line, c), line)
-                            } else {
-                                (self.forest_at(x, z, c), self.snow_line(x, z) - 520.0)
-                            };
-                            let grown = (0.42 + 0.58 * ((line - c) / 500.0).clamp(0.0, 1.0))
-                                * (0.70 + 0.30 * d.min(1.0));
-                            canopy_cover(d, canopy_plan(d, grown))
-                        } else {
-                            cv
-                        };
+        // Everything about the block that goes by where it stands and not
+        // by how high - the heights under it, the shell's floor, the forest
+        // over it, the trees near it, the lie of the land - is the same
+        // for the blocks above and below it, and three in five of the
+        // blocks asked for come just after one of those: it is kept (see
+        // `Column`), and each part worked out when first wanted.
+        let mut trees = [Tree::NONE; 16];
+        let mut n_trees = 0usize;
+        let found = COLUMNS.with(|cols| {
+            let mut cols = cols.borrow_mut();
+            let (col, near) = cols.at(self, origin_vox[0], origin_vox[2], cell_vox);
+            // Wholly under the shell's floor: nothing. (Said before the
+            // forest and the lie of the land are asked about: two blocks
+            // in five that are sampled turn out empty, most of them these
+            // - the few layers `classify` cannot rule out from the bounds
+            // it goes by. No tree reaches down here.)
+            if y_hi <= col.floor_min {
+                return None;
+            }
+            col.with_canopy(self, bx0, bz0, cell_m, far_forest);
+            let forest_alt = col.h_min < FOREST_MAX_ALT_M;
+            // trees that can actually reach this block (geometry mode only)
+            if !far_forest && forest_alt && y_lo < col.top_max + TREE_H_MAX {
+                col.with_trees(self, near, bx0, bz0, span);
+                if col.n_near as usize > NEAR_MOST {
+                    // (too many to have kept: asked for again)
+                    self.for_trees_near(bx0, bz0, bx0 + span, bz0 + span, |t| {
+                        if n_trees < 16 && t.reaches(origin_vox, 4 * cell_vox) {
+                            trees[n_trees] = *t;
+                            n_trees += 1;
+                        }
+                    });
+                } else {
+                    for t in &near[..col.n_near as usize] {
+                        if n_trees < 16 && t.reaches(origin_vox, 4 * cell_vox) {
+                            trees[n_trees] = *t;
+                            n_trees += 1;
+                        }
                     }
                 }
             }
-        }
-        // The terrain is a watertight shell, hollow underneath: a block
-        // lying wholly below every column's shell floor is dropped. The
-        // floor is a few cells under the lowest the surface can be in the
-        // column and its neighbours, so the side of every step is closed
-        // and a coarse shell always contains the finer ones. Canopy is
-        // deliberately not part of this: up close there are gaps between
-        // trees, and the ground must be there to show through them.
-        // (Whole blocks only: a half-hollow block would cost more than a
-        // solid one.)
-        let mut floor_min = f64::MAX;
-        let mut top_max = f64::MIN;
-        for i in 0..16 {
-            let (cx, cz) = (i % 4, i / 4);
-            let c = hlo[i];
-            let w = if cx > 0 { hlo[i - 1] } else { 2.0 * c - hlo[i + 1] };
-            let e = if cx < 3 { hlo[i + 1] } else { 2.0 * c - hlo[i - 1] };
-            let n = if cz > 0 { hlo[i - 4] } else { 2.0 * c - hlo[i + 4] };
-            let s2 = if cz < 3 { hlo[i + 4] } else { 2.0 * c - hlo[i - 4] };
-            let low = w.min(e).min(n).min(s2);
-            let f = if exact {
-                (c - SHELL_CELLS * cell_m).min(low - cell_m)
-            } else {
-                (c - (SHELL_CELLS + 0.5) * cell_m).min(low - 1.5 * cell_m)
-            };
-            floor_min = floor_min.min(f);
-            top_max = top_max.max(top[i]);
-        }
-
-        // trees that can actually reach this block (geometry mode only)
-        let mut trees = [Tree::NONE; 16];
-        let mut n_trees = 0usize;
-        if !far_forest && forest_alt && y_hi > floor_min && y_lo < top_max + TREE_H_MAX {
-            self.for_trees_near(bx0, bz0, bx0 + span, bz0 + span, |t| {
-                if n_trees < 16 && t.reaches(origin_vox, 4 * cell_vox) {
-                    trees[n_trees] = *t;
-                    n_trees += 1;
-                }
-            });
-        }
-        let trees = &trees[..n_trees];
-
-        // (where the ground lies under the water table, the water is the
-        // top of what the block can hold)
-        if h_min < self.water_level {
-            top_max = top_max.max(self.water_level - 0.25);
-        }
-        // entirely above, or entirely below, anything this block could hold
-        if trees.is_empty() && (y_lo >= top_max + 0.25 || y_hi <= floor_min) {
+            // (where the ground lies under the water table, the water is
+            // the top of what the block can hold)
+            let mut top_max = col.top_max;
+            if col.h_min < self.water_level {
+                top_max = top_max.max(self.water_level - 0.25);
+            }
+            // entirely above anything this block could hold
+            if n_trees == 0 && y_lo >= top_max + 0.25 {
+                return None;
+            }
+            col.with_lie(self, origin_vox[0], origin_vox[2], cell_vox, bx0, bz0, cell_m);
+            Some(*col)
+        });
+        let Some(col) = found else {
             return 0;
-        }
-
-        // block-average surface normal from the height gradient
-        {
-            // mean of right half minus left half; centroids are 2*cell apart
-            let gx = ((h[2] + h[3] + h[6] + h[7] + h[10] + h[11] + h[14] + h[15])
-                - (h[0] + h[1] + h[4] + h[5] + h[8] + h[9] + h[12] + h[13]))
-                / (8.0 * 2.0 * cell_m);
-            let gz = ((h[8] + h[9] + h[10] + h[11] + h[12] + h[13] + h[14] + h[15])
-                - (h[0] + h[1] + h[2] + h[3] + h[4] + h[5] + h[6] + h[7]))
-                / (8.0 * 2.0 * cell_m);
-            let len = (gx * gx + 1.0 + gz * gz).sqrt();
-            *normal = [(-gx / len) as f32, (1.0 / len) as f32, (-gz / len) as f32];
-        }
-
-        let block_snow = self.snow_line(bx0 + span * 0.5, bz0 + span * 0.5);
-        let mut block_density = f64::NAN;
+        };
+        let trees = &trees[..n_trees];
+        let Column { h, hf, top, cover, slopes, lie, .. } = col;
+        *normal = col.normal;
+        let block_snow = col.snow;
+        let mut block_density = col.density;
         let mut mask = 0u64;
         let mut tree_cells = 0u32;
         let mut terrain_cells = 0u32;

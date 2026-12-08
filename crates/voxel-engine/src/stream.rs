@@ -1658,7 +1658,7 @@ impl Worker {
                 self.plan(cam, &pool);
             }
             let t1 = std::time::Instant::now();
-            let batch = self.select(cam, eye, &pool);
+            let batch = self.select(cam, eye, travelling, &pool);
             let t2 = std::time::Instant::now();
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
             self.shared.stats.plan_us.fetch_add(us(t0, t1), Ordering::Relaxed);
@@ -2210,7 +2210,13 @@ impl Worker {
 
     /// Take the most urgent batch, checking each candidate against the
     /// current tree and camera (the tree has moved on since it was planned).
-    fn select(&mut self, cam: [f64; 3], eye: [f64; 3], pool: &rayon::ThreadPool) -> Vec<Task> {
+    fn select(
+        &mut self,
+        cam: [f64; 3],
+        eye: [f64; 3],
+        travelling: bool,
+        pool: &rayon::ThreadPool,
+    ) -> Vec<Task> {
         use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
@@ -2298,8 +2304,21 @@ impl Worker {
         // (Up to ten times the usual, now that a batch is built while the
         // next is planned: at 157 m/s that leaves 11% of the screen behind
         // against 14% for five times; sixteen is worse again.)
+        //
+        // In flight, six times. Since a batch is generated a fifth faster
+        // than it was (2026-12-08), one of ten is ready well before the
+        // next has been planned and chosen, and what a larger batch then
+        // buys is only an older choice of what to build: as many blocks
+        // are refined in ten seconds whatever the size, in more passes
+        // the smaller it is. By what shows in the moving picture
+        // (tools/measure/lod_lag_moving.sh, three flights each): at
+        // 180 m/s 0.36% of the frame behind with five, 0.40% with seven,
+        // 0.79% with ten, 1.1% with thirteen, 1.2% with sixteen; at
+        // 300 m/s 5.1-5.4% with five to ten, 7.1% and 8.7% with thirteen
+        // and sixteen. At rest it is getting through that counts.
+        let cap = if travelling { 6 } else { 10 };
         let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
-            .clamp(BATCH, BATCH * 10);
+            .clamp(BATCH, BATCH * cap);
         // What is waiting to be refined, with its priority as it is *now*:
         // how many pixels its cells span from where the camera is, less if
         // it is out of view. What the camera has left behind and no longer
