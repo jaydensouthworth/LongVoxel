@@ -14,6 +14,12 @@
 # their surface is, grass stopped shading the turf it stands on, and the
 # far forest's cover went by its crowns: rock 24-31 apart, meadow 17-20,
 # thin forest 11-17.)
+# (Seen from a height, looking steeply down, a wood showed more:
+# `--view-pos 30128,2100,30788 --yaw 225 --pitch -50` had its nearest
+# bands 11-14 apart, where trees go from quarter-metre cells to metre
+# ones and stood in every metre they touched - 5-7 since a tree stands
+# in a metre only where it covers half of it. Check a change to trees or
+# to the far forest from above as well as from the side.)
 # (Still apart, 2026-12-08: a valley's forest seen from 4.6 km up,
 # `--view-pos 30128,6000,30788 --yaw 225 --pitch -14`, in the bands
 # nearest the camera, 6-10 - where sixteen-metre blocks of four-metre

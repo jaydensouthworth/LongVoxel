@@ -171,6 +171,17 @@ const SPRUCE: u8 = 0;
 const LARCH_K: u8 = 1;
 const AROLLA: u8 = 2;
 
+/// A tree stands in a cell of a metre where it covers at least this many
+/// of the sixteen quarter-metre columns of ground under that metre, seen
+/// from above: half of it. (It stood in every metre it so much as
+/// touched: a crown two metres across became three, and its area twice
+/// what it is. Seen from a height, the meadow between a wood's trees
+/// closed over where they went from quarter-metre cells to metre ones -
+/// 20/255 darker, a ring a kilometre out. By how much of the metre's
+/// volume the tree fills, instead, a spruce's crown - mostly air - is
+/// gone and only its trunk stands.)
+const TREE_METRE_MIN: u32 = 8;
+
 /// A placed tree: where its axis stands, and which model it is.
 #[derive(Clone, Copy)]
 struct Tree {
@@ -238,7 +249,27 @@ impl Tree {
                 let bit = (x >> 2) + 4 * (y >> 2) + 16 * (z >> 2);
                 (blk.mask25 >> bit & 1 == 1).then(|| blk.mat25[bit])
             }
-            _ => Some(blk.mat1),
+            // (a metre: if it covers enough of it - see TREE_METRE_MIN)
+            _ => (blk.shade25() >= TREE_METRE_MIN).then_some(blk.mat1),
+        }
+    }
+
+    /// How much of the metre block at voxel `o` the tree takes up, in
+    /// quarter-metre cells of its 64 (0: none of it is there), and what
+    /// the block reads as.
+    fn metre_fill(&self, o: [i64; 3]) -> (u32, u8) {
+        let l = [o[0] - self.org[0], o[1] - self.org[1], o[2] - self.org[2]];
+        if l[0] < 0 || l[1] < 0 || l[2] < 0 {
+            return (0, 0);
+        }
+        match tree_models()[self.model as usize].block([l[0] >> 4, l[1] >> 4, l[2] >> 4]) {
+            // (foliage before bare trunk - it is what shows from above -
+            // then most ground covered, then most of the block filled)
+            Some(blk) => (
+                (blk.mat1 != mat::BARK) as u32 * 2048 + blk.shade25() * 65 + blk.mask25.count_ones(),
+                blk.mat1,
+            ),
+            None => (0, 0),
         }
     }
 
@@ -262,6 +293,17 @@ struct ModelBlock {
     mat25: [u8; 64],
     /// What the whole block reads as.
     mat1: u8,
+}
+
+impl ModelBlock {
+    /// How much of the ground under the block it covers, seen from above:
+    /// of its sixteen quarter-metre columns, those that hold anything.
+    fn shade25(&self) -> u32 {
+        let m = self.mask25;
+        // (bit = x + 4y + 16z: fold the four layers of y onto one)
+        let flat = (m | m >> 4 | m >> 8 | m >> 12) & 0x000F_000F_000F_000F;
+        flat.count_ones()
+    }
 }
 
 /// A tree, voxel for voxel: one of a fixed set of shapes (species x height
@@ -2539,6 +2581,32 @@ impl VoxelSource for AlpineSource {
                         }
                     }
                 }
+            }
+        }
+        // A block a tree reaches into holds something, whatever its cells
+        // were found too slight to show: one that comes back empty is never
+        // looked into again, and the tree's part in it would be gone at
+        // every finer level. The fullest of its metres stands for it.
+        if mask == 0 && cell_vox == 16 && !trees.is_empty() {
+            let mut best = (0u32, 0u8, 0usize, Tree::NONE);
+            for bit in 0..64usize {
+                let o = [
+                    origin_vox[0] + (bit & 3) as i64 * 16,
+                    origin_vox[1] + ((bit >> 2) & 3) as i64 * 16,
+                    origin_vox[2] + (bit >> 4) as i64 * 16,
+                ];
+                for t in trees {
+                    let (n, m) = t.metre_fill(o);
+                    if n > best.0 {
+                        best = (n, m, bit, *t);
+                    }
+                }
+            }
+            if best.0 > 0 {
+                mask = 1u64 << best.2;
+                mats[best.2] = best.1;
+                tree_cells += 1;
+                hit_tree = Some(best.3);
             }
         }
         // blocks dominated by canopy get a radial crown normal
