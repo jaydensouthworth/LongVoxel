@@ -43,3 +43,10 @@ from what the desktop takes (other programs' GPU work lands in our passes
 in slices of 0.3-0.5 ms). To fly the viewer's benchmark track headless:
 `voxel --path bench:40@300 --frames 3600` (40 m/s at 300 frames a second;
 `bench:16.7` covers the same distance on another track).
+
+`without_tick.py <LV_DUMP_CLOCK file>`: the slowest frame in a hundred of a
+windowed run, with and without whatever on the desktop redraws once a
+second. (Run from an assistant's tool call, the benchmark meets that
+call's running timer once a second: two or three frames of 4-6 ms, half
+the slowest hundredth. 251 fps with them, 296 without, in the run this
+was written for.)
