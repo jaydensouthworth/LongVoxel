@@ -86,6 +86,14 @@ void main() {
     if (mirrorLevel(dir, materials[mat].f0) <= MIRROR_ASK) return;
     float tS = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
     if (tS > 1e29) return;
+    // (from here on, the ray through the pixel's middle, and where that
+    // meets the level surface this pixel's own ray met: mirror.glsl)
+    {
+        vec3 mid = pixelMiddleRay(pix);
+        if (mid.y > -1e-4) return;
+        tS *= dir.y / mid.y;
+        dir = mid;
+    }
 
     // Where the walk begins, and what it may overwrite. A ray up off
     // water has nothing to start it but the water - the eye's rays begin

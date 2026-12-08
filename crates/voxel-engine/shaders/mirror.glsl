@@ -35,6 +35,19 @@ layout(std430, binding = 35) buffer MirrorList {
 };
 #endif
 
+// The eye's ray through the middle of a pixel - without the offset within
+// the pixel that the frame's own rays have (frame.glsl, pixelRay). The
+// rays up off water go from where this one meets the surface: the same
+// place every time the pixel is traced, so that a still camera has a
+// still image. (From the frame's own ray, a different point of the
+// ripples each time, each pixel of a lake that mirrors trees was by
+// turns a tree and the sky: a picture that never settled.)
+vec3 pixelMiddleRay(uvec2 pix) {
+    vec2 uv = (vec2(pix) + 0.5) / pc.params.zw * 2.0 - 1.0;
+    uv.y = -uv.y;
+    return cameraRay(uv);
+}
+
 // How much a level surface of a material that mirrors `f0` head-on would
 // mirror, seen along `dir`. No ray is sent for a pixel where that is under
 // MIRROR_ASK, and the shade pass looks for no image under MIRROR_SHOW:

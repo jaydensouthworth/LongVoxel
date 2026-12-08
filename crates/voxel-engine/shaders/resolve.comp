@@ -413,6 +413,33 @@ void main() {
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
             if (tImage > 0.0) {
+                // A pixel that shows an image shows it in a level surface,
+                // and at a flat look its depth is nothing like that of
+                // the samples beside it: three pixels up the picture is
+                // half as far again across a lake. Its depth is where its
+                // own ray comes down to the level those samples met the
+                // surface at - the lowest of the four, the surface being
+                // under whatever else they may have met. (With the
+                // nearest of their depths taken for its own, the pixel
+                // seemed not to be looking at the surface at all: it had
+                // no history, and was traced again out of turn, every
+                // frame, with the camera still - at a sixteenth of the
+                // image traced, 30,000 pixels of a lake a frame, each one
+                // sample and no more. That was noise in a still picture.)
+                if (dir.y < -1e-4) {
+                    vec2 k = 2.0 / res;
+                    float level = 1e30;
+                    vec2 u1 = (vec2(d1) + 0.5) * k - 1.0, u2 = (vec2(d2) + 0.5) * k - 1.0;
+                    vec2 u3 = (vec2(d3) + 0.5) * k - 1.0, u4 = (vec2(d4) + 0.5) * k - 1.0;
+                    level = min(level, cameraRay(vec2(u1.x, -u1.y)).y * t1);
+                    level = min(level, cameraRay(vec2(u2.x, -u2.y)).y * t2);
+                    level = min(level, cameraRay(vec2(u3.x, -u3.y)).y * t3);
+                    level = min(level, cameraRay(vec2(u4.x, -u4.y)).y * t4);
+                    if (level < 0.0) {
+                        tFirst = level / dir.y;
+                        tEst = tFirst;
+                    }
+                }
                 h = fetchMirror(dir, tFirst, tImage, pixCenter, res, motion);
             } else {
                 h = fetchHistory(dir, tFirst, pixCenter, res, motion);

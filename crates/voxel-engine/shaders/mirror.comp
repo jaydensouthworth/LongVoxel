@@ -3,19 +3,24 @@
 // met it (mirror.glsl): what that ray met, kept at its pixel for the shade
 // pass to light.
 //
-// A frame behind, and a few turns at a time. The longest of these walks
-// is a hundred turns and more, one waiting on the one before, and a pass
-// is not done until its longest ray is: with the picture waiting on it,
-// a few rays off the far end of a lake cost 0.4 ms of every frame that
-// had them, whatever the rest did. So the picture does not wait, and no
-// walk is long. These rays are walked while the frame is being resolved;
+// A few turns at a time. The longest of these walks is a hundred turns
+// and more, one waiting on the one before, and a pass is not done until
+// its longest ray is: a few rays off the far end of a lake cost 0.4 ms of
+// every frame that had them, whatever the rest did. So no walk is long:
 // each has a limit of turns (svo.glsl, traceClear), and one that is not
 // done by then is taken up next frame from where it stopped
-// (mirror.glsl). What a pixel shows is what the ray off its water last
-// met - kept with the water, and brought to the pixel by the pass that
-// lists the next ray (mirrorlist.comp) - until a walk is done and says
-// otherwise: a view that has just come into sight has its images in a
-// tenth of a second, a few at first and then the rest.
+// (mirror.glsl). What a pixel shows is what its ray met this frame; or,
+// if that walk is not done, what the ray off the same water last met,
+// which the pass that lists the rays brought to the pixel
+// (mirrorlist.comp).
+//
+// (For a few hours of 2026-12-08 the picture did not wait for these rays
+// at all: they were walked beside the resolve, and a pixel showed what
+// the ray off its water had met the frame before. 0.1 ms cheaper, and
+// wrong to the eye at once - an image a frame or more behind the camera,
+// kept with the water it was seen in, does not move as an image does: it
+// sits on the lake until it is replaced. An image is shown in the frame
+// it is found.)
 //
 // What it costs, on the frame as a whole and at a quarter of the image
 // traced: nothing that can be measured with no water in view; 0.09 ms on
@@ -112,7 +117,7 @@ void main() {
         pix = tracedPixel(uvec2(gAt));
     }
     uvec2 res = uvec2(pc.params.zw);
-    vec3 dir = pixelRay(pix);
+    vec3 dir = pixelMiddleRay(pix);
     // (what is kept if the walk runs out of turns: mirror.glsl)
     uint keep = (e.ray >> 23) & 3u;
     float f0 = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu].f0;

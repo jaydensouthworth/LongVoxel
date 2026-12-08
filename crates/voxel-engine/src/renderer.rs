@@ -1443,8 +1443,9 @@ impl TraceRenderer {
             compute_to_compute();
             // What water mirrors: the rays that met such a surface are
             // listed (over the traced grid and the holes, as the shade
-            // pass goes), for a ray to be sent up off it for each - none,
-            // and no dispatch, with no water in view. From under water
+            // pass goes), and a ray is sent up off it for each - none,
+            // and no dispatch, with no water in view. Before the lighting
+            // pass, whose samples those rays ask for. From under water
             // nothing is mirrored.
             if !setup.eye_submerged {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_list_pipeline);
@@ -1453,8 +1454,14 @@ impl TraceRenderer {
                 list_params(hole_base, 1);
                 d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
                 compute_to_compute();
-                // (the rays themselves are sent while the frame is
-                // resolved: below)
+                // ... and walked (mirror.comp): the picture is shaded with
+                // what they meet.
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
+                list_params(0, 0);
+                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
+                list_params(0, 1);
+                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 16);
+                compute_to_compute();
             }
             // what the rays met too coarse: this frame's copy, and the
             // table empty for the next
@@ -1491,9 +1498,7 @@ impl TraceRenderer {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
             d.cmd_dispatch(cb, REQ_CAPACITY.div_ceil(64), 1, 1);
             // The request queue is served: empty it (the rest of its head
-            // persists). Here and not at the frame's start, because the
-            // rays up off water are walked after this, and what they ask
-            // for is the next frame's to serve.
+            // persists).
             {
                 let mem = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1530,17 +1535,6 @@ impl TraceRenderer {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.hold_pipeline);
                 d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
                 compute_to_compute();
-            }
-            // The rays up off water (mirror.comp), walked now: nothing in
-            // this frame waits on them. The resolve runs beside them, and
-            // has nothing of theirs; the picture shows next frame what
-            // they met.
-            if !setup.eye_submerged {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
-                list_params(0, 0);
-                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
-                list_params(0, 1);
-                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 16);
             }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
             d.cmd_dispatch(
