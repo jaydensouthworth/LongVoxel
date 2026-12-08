@@ -138,6 +138,7 @@ impl HeadlessRenderer {
 
     /// What the scene has to draw over each frame (see `effects.rs`).
     pub fn set_effects(&mut self, effects: Effects) {
+        self.inner.set_effects(&effects);
         self.effects = effects;
     }
 

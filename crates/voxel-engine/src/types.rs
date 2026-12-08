@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 
-/// Per-frame uniform block (std140, 21 vec4).
+/// Per-frame uniform block (std140, 28 vec4).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameParams {
@@ -44,6 +44,24 @@ pub struct FrameParams {
     /// (far units), z = camera travel since the previous frame (voxels),
     /// w = distance from the camera to the nearest content (voxels)
     pub tops: [f32; 4],
+    /// x = how many clouds follow
+    pub cloud_n: [f32; 4],
+    /// xyz = the middle of a cloud's base (m), w = its radius (m)
+    pub cloud_a: [[f32; 4]; 2],
+    /// x = height (m), y = share of the sun let through beneath, z = veil
+    /// beneath (1/m), w = seed
+    pub cloud_b: [[f32; 4]; 2],
+    /// rgb = colour, w = cell size (m)
+    pub cloud_c: [[f32; 4]; 2],
+}
+
+/// The clouds of a scene as the shaders take them (see [`FrameParams`]).
+#[derive(Clone, Copy, Default)]
+pub struct CloudParams {
+    pub n: [f32; 4],
+    pub a: [[f32; 4]; 2],
+    pub b: [[f32; 4]; 2],
+    pub c: [[f32; 4]; 2],
 }
 
 #[derive(Clone, Copy, Debug)]

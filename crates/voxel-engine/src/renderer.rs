@@ -136,6 +136,8 @@ pub struct TraceRenderer {
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     history_sampler: vk::Sampler,
+    /// The scene's clouds (see `set_effects`).
+    clouds: crate::types::CloudParams,
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
     pyr_pipeline: vk::Pipeline,
@@ -561,6 +563,7 @@ impl TraceRenderer {
                 dset_layout,
                 dpool,
                 history_sampler,
+                clouds: Default::default(),
                 dsets,
                 pipeline_layout,
                 pyr_pipeline,
@@ -671,6 +674,12 @@ impl TraceRenderer {
 
     /// The image holding the most recently recorded frame (GENERAL layout,
     /// display-referred rgba16f).
+    /// What the scene has besides voxels: of it, the passes here draw
+    /// the clouds (particles are drawn over the frame: `particles.rs`).
+    pub fn set_effects(&mut self, effects: &crate::effects::Effects) {
+        self.clouds = effects.cloud_params();
+    }
+
     /// Record what is drawn over the frame `record` returned `parity`
     /// for, timing it as the frame's effects. To be called once for every
     /// frame recorded with `timed`, whether or not anything is drawn: the
@@ -835,6 +844,10 @@ impl TraceRenderer {
                     / crate::VOXEL_SIZE_M,
                 setup.clearance_vox,
             ],
+            cloud_n: self.clouds.n,
+            cloud_a: self.clouds.a,
+            cloud_b: self.clouds.b,
+            cloud_c: self.clouds.c,
         }
     }
 

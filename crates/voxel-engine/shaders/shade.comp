@@ -8,6 +8,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
 #include "frame.glsl"
 #include "atmo.glsl"
+#include "weather.glsl"
 
 // the ray's depth: beside its G-buffer entry for a pattern ray, at its
 // pixel for one traced out of turn (trace.comp)
@@ -286,6 +287,7 @@ void main() {
             col = throughClear(col, g.a, dir, tS < 1e29 ? tS : 0.0,
                                pc.sunColor.rgb * max(pc.sun.y, 0.0) + pc.ambUp.rgb, code);
         }
+        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, 1e9);
     } else if (kind == 3u) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
@@ -308,6 +310,13 @@ void main() {
                 sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);
                 skyVis = float(v.x >> 16) * (1.0 / 65535.0);
             }
+        }
+        float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
+        if (pc.cloudN.x > 0.0) {
+            // under a cloud less of the sun arrives, and less of the sky
+            vec2 under = cloudShade(pc.pos.xyz + dir * (t * VOXEL_M));
+            sunVis *= under.x;
+            skyVis *= under.y;
         }
         float ndl = dot(n, pc.sun.xyz);
         float diff;
@@ -340,7 +349,6 @@ void main() {
             emit(pow(col, vec3(1.0 / 2.2)), 0.0);
             return;
         }
-        float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
         if (clear) {
             // the bed, seen through the water over it; the light on the
             // water is what reaches the bed's own texel
@@ -349,6 +357,7 @@ void main() {
                                    + pc.ambUp.rgb * skyVis, code);
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
+        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, t * VOXEL_M);
     }
     emit(tonemap(col), code);
 }

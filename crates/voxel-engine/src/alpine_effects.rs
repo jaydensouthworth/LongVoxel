@@ -3,11 +3,11 @@
 //! changing it does not make a new world.)
 
 use crate::alpine::AlpineSource;
-use crate::effects::{Effects, ParticleKind, ParticleZone};
+use crate::effects::{Cloud, Effects, ParticleKind, ParticleZone};
 
 /// Where the scene's rain falls, from its spawn point: ahead and a little
 /// to the right of where the camera starts out looking.
-pub const RAIN_FROM_SPAWN_M: [f64; 2] = [-138.0, 27.0];
+pub const RAIN_FROM_SPAWN_M: [f64; 2] = [-325.0, 40.0];
 pub const RAIN_RADIUS_M: f32 = 45.0;
 
 /// What the scene has besides voxels. `spawn`: its spawn point (metres).
@@ -34,6 +34,19 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             // (from under the ground wherever it dips, to the cloud)
             bottom_m: ground - 80.0,
             top_m: ground + 120.0,
+        }],
+        // the cloud it falls from: dark, low, and wider than the rain
+        clouds: vec![Cloud {
+            base: [x, ground + 120.0, z],
+            radius_m: 75.0,
+            height_m: 55.0,
+            // (grey matter: bright where the sun is on it, and its
+            // underside as dark as the little light that comes up to it)
+            color: [0.62, 0.64, 0.68],
+            cell_m: 5.0,
+            sun_through: 0.12,
+            veil_per_m: 0.012,
+            seed: 7,
         }],
     }
 }

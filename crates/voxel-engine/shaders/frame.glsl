@@ -22,6 +22,10 @@ layout(std140, binding = 12) uniform Frame {
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
     vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest
     vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)
+    vec4 cloudN;      // x = how many clouds (see weather.glsl)
+    vec4 cloudA[2];   // xyz = the middle of a cloud's base (m), w = its radius (m)
+    vec4 cloudB[2];   // x = height (m), y = share of the sun let through beneath, z = veil beneath (1/m), w = seed
+    vec4 cloudC[2];   // rgb = colour, w = cell size (m)
 } pc;
 
 const float VOXEL_M = 0.0625;
