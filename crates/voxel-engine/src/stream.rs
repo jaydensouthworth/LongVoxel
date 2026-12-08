@@ -2624,7 +2624,7 @@ impl Worker {
             }
             let mut counts = [0u16; 256];
             let (mut res, mut exact) = (0u8, true);
-            let mut avg = [0f32; 3];
+            let mut shown = [[0f32; 3]; 64];
             let mut nsum = [0f32; 3];
             for i in 0..64 {
                 let k = &nodes[base + i];
@@ -2640,12 +2640,14 @@ impl Worker {
                 let a = self.registry.albedo(m);
                 let stored = meta_avg(k.meta);
                 let a = if meta_avg(meta_of(a, 0, 0, 0)) == stored { a } else { stored };
+                shown[i] = a;
                 let n = oct_decode(self.normals[base + i]);
                 for c in 0..3 {
-                    avg[c] += a[c] / 64.0;
                     nsum[c] += n[c];
                 }
             }
+            // (what its columns show from above, as `assemble` has it)
+            let avg = crate::world::top_mean(u64::MAX, |bit| Some(shown[bit])).unwrap_or([0.0; 3]);
             let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
             let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
                 .sqrt()

@@ -302,6 +302,37 @@ pub(crate) fn build_node(
     subdivide(src, p, reg, origin, size, budget)
 }
 
+/// The colour a block of 4x4x4 cells has when it is drawn as one: the
+/// mean of what its sixteen columns show from above - of each, the
+/// topmost cell there is that `colour` has one for (none for a cell
+/// light passes through). None if no column shows anything.
+///
+/// (It was the mean of every cell in the block. For ground that is
+/// mostly what lies under the surface: the shell of soil and stone, cell
+/// upon cell, with the grass, the snow or the forest's crowns one layer
+/// on top - and a hillside turned the colour of its subsoil where its
+/// blocks were drawn whole, a ring further out than where they were
+/// drawn cell by cell.)
+pub(crate) fn top_mean(mask: u64, colour: impl Fn(usize) -> Option<[f32; 3]>) -> Option<[f32; 3]> {
+    let (mut acc, mut n) = ([0f32; 3], 0u32);
+    for col in 0..16usize {
+        let (x, z) = (col & 3, col >> 2);
+        for y in (0..4usize).rev() {
+            let bit = x + 4 * y + 16 * z;
+            if mask >> bit & 1 != 0 {
+                if let Some(c) = colour(bit) {
+                    for k in 0..3 {
+                        acc[k] += c[k];
+                    }
+                    n += 1;
+                    break;
+                }
+            }
+        }
+    }
+    (n > 0).then(|| acc.map(|a| a / n as f32))
+}
+
 /// Sample a region as one 4x4x4 block of cells `size / 4`.
 pub(crate) fn sample_cut(
     src: &dyn VoxelSource,
@@ -379,7 +410,12 @@ pub(crate) fn sample_cut(
         class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
             | if mostly_clear { CLASS_CLEAR } else { 0 },
         mats: compact,
-        avg: if mostly_clear { clear_avg(clear_mat) } else { [acc[0] / n, acc[1] / n, acc[2] / n] },
+        avg: if mostly_clear {
+            clear_avg(clear_mat)
+        } else {
+            top_mean(mask, |bit| (!reg.is_transparent(mats[bit])).then(|| albedo_f(reg, mats[bit])))
+                .unwrap_or([acc[0] / n, acc[1] / n, acc[2] / n])
+        },
         normal,
     })
 }
@@ -441,6 +477,7 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
     let mut nsum = [0.0f32; 3];
     let mut foliage = 0u32;
     let (mut clear, mut clear_mat) = (0u32, 0u8);
+    let mut shown = [None; 64];
     for (i, r) in results.into_iter().enumerate() {
         if let Some(child) = r {
             mask |= 1u64 << i;
@@ -453,6 +490,7 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
                 acc[0] += a[0];
                 acc[1] += a[1];
                 acc[2] += a[2];
+                shown[i] = Some(a);
             }
             let cn = child.normal();
             nsum[0] += cn[0];
@@ -471,7 +509,7 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
     let avg = if mostly_clear {
         clear_avg(clear_mat)
     } else {
-        [acc[0] / opaque, acc[1] / opaque, acc[2] / opaque]
+        top_mean(mask, |bit| shown[bit]).unwrap_or([acc[0] / opaque, acc[1] / opaque, acc[2] / opaque])
     };
     let class = if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
         | if mostly_clear { CLASS_CLEAR } else { 0 };

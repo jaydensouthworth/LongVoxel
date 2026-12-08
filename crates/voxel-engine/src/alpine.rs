@@ -93,6 +93,13 @@ const TREE_PAD_M: f64 = 5.4;
 /// Columns this wide or wider no longer enumerate trees for the far-field
 /// canopy; they use the stand's statistics instead.
 const CANOPY_STAT_CELL_M: f64 = 8.0;
+/// Of the columns of a stand seen as canopy, where it is thick: the share
+/// that are crown tips in the sun; those and crown; those and crown in
+/// shade. The rest are litter - and where the stand is thin, in
+/// proportion, the ground's own colour.
+const CANOPY_MIX: [f64; 3] = [0.07, 0.19, 0.93];
+/// How thick a stand (`forest_at`) hides its ground from a low look.
+const CANOPY_THICK: f64 = 3.0;
 /// Headroom above the terrain bound that any canopy representation can
 /// reach (tallest tree plus the slope allowance of the canopy columns).
 const VEG_TOP_M: f64 = TREE_H_MAX + 6.0;
@@ -727,7 +734,7 @@ impl Canopy {
                 up = up.max(h + slope * rad + 0.3);
             }
         }
-        (up, if up > 0.0 { 1.0 } else { 0.0 })
+        (up, if up > 0.0 { self.coverage } else { 0.0 })
     }
 }
 
@@ -1360,10 +1367,26 @@ impl AlpineSource {
         if ground > treeline || ground < 460.0 || ground < self.water_level + 0.6 {
             return 0.0;
         }
+        self.forest_from(self.forest_noise(x, z), treeline, ground)
+    }
+
+    /// The fields a stand's thickness is made of at (x, z): they vary over
+    /// hundreds of metres, and one reading serves a block of columns that
+    /// differ only in how high they stand (`forest_from`).
+    fn forest_noise(&self, x: f64, z: f64) -> [f64; 3] {
         let s = self.seed;
-        let patch = grad2(x / 1100.0, z / 1100.0, s ^ 0x7A) * 0.5 + 0.5;
-        let rag = grad2(x / 260.0, z / 260.0, s ^ 0x9C) * 0.5 + 0.5;
-        let big = grad2(x / 7000.0, z / 7000.0, s ^ 0x8B) * 0.5 + 0.5;
+        [
+            grad2(x / 1100.0, z / 1100.0, s ^ 0x7A) * 0.5 + 0.5,
+            grad2(x / 260.0, z / 260.0, s ^ 0x9C) * 0.5 + 0.5,
+            grad2(x / 7000.0, z / 7000.0, s ^ 0x8B) * 0.5 + 0.5,
+        ]
+    }
+
+    /// `forest_at`, from its fields, the treeline and the ground's height.
+    fn forest_from(&self, [patch, rag, big]: [f64; 3], treeline: f64, ground: f64) -> f64 {
+        if ground > treeline || ground < 460.0 || ground < self.water_level + 0.6 {
+            return 0.0;
+        }
         // ragged treeline edge, dense valley floors thinning with altitude
         let edge = ((treeline - ground) / (90.0 + 160.0 * rag)).clamp(0.0, 1.0);
         let lowland = ((2000.0 - ground) / 900.0).clamp(0.35, 1.0);
@@ -1458,6 +1481,7 @@ impl AlpineSource {
             let (x1, z1) = (x0 + span, z0 + span);
             let (xm, zm) = (x0 + span * 0.5, z0 + span * 0.5);
             let mut dmax: f64 = 0.0;
+            let mut dmin: f64 = 1.0;
             let mut vmax: f64 = 0.0;
             for (px, pz) in [
                 (xm, zm),
@@ -1471,6 +1495,7 @@ impl AlpineSource {
                 (x1 + pad, zm),
             ] {
                 let d = self.forest_at(px, pz, ground);
+                dmin = dmin.min(d);
                 if d > 0.0 {
                     dmax = dmax.max(d);
                     vmax = vmax.max(self.vigor(px, pz, ground, d));
@@ -1482,14 +1507,20 @@ impl AlpineSource {
                 } else {
                     0.0
                 },
-                coverage: ((dmax * 1.35).min(1.0) * 0.62).min(1.0),
+                // (thick all over the block: every column is canopy.
+                // Otherwise each column asks for itself - `sample_block`)
+                coverage: if dmin * CANOPY_THICK >= 1.0 { 1.0 } else { -1.0 },
                 trees: [(0.0, 0.0, 0.0, 0.0); 40],
                 n: 0,
             };
         }
         let mut c = Canopy {
             slab: 0.0,
-            coverage: 1.0,
+            // (the stand varies over hundreds of metres, and this block
+            // is sixteen across: one value. A column a crown reaches
+            // into is at least mostly crown.)
+            coverage: (self.forest_at(x0 + span * 0.5, z0 + span * 0.5, ground) * CANOPY_THICK)
+                .clamp(0.6, 1.0),
             trees: [(0.0, 0.0, 0.0, 0.0); 40],
             n: 0,
         };
@@ -1758,6 +1789,7 @@ impl VoxelSource for AlpineSource {
             None
         };
 
+        let mut stand: Option<([f64; 3], f64)> = None;
         let mut hf = [0f64; 16]; // fill height (>= any surface in the column)
         let mut hlo = [0f64; 16]; // lowest the surface can be in the column
         let mut top = [0f64; 16]; // highest filled point, canopy included
@@ -1798,7 +1830,25 @@ impl VoxelSource for AlpineSource {
                     let (up, cv) = cn.over(x - half, z - half, x + half, z + half, slopes[i]);
                     if up > 0.0 {
                         top[i] = hf[i] + 0.23 + up;
-                        cover[i] = cv;
+                        // (coloured by how thick the stand is at the
+                        // column, where it is not thick all over the
+                        // block: its clearings stay)
+                        cover[i] = if cv < 0.0 {
+                            // (up to a block of 64 m, from one reading
+                            // of the stand's fields at its middle)
+                            let d = if span <= 64.0 {
+                                let (n, line) = *stand.get_or_insert_with(|| {
+                                    let (mx, mz) = (bx0 + span * 0.5, bz0 + span * 0.5);
+                                    (self.forest_noise(mx, mz), self.snow_line(mx, mz) - 520.0)
+                                });
+                                self.forest_from(n, line, c)
+                            } else {
+                                self.forest_at(x, z, c)
+                            };
+                            (d * CANOPY_THICK).min(1.0)
+                        } else {
+                            cv
+                        };
                     }
                 }
             }
@@ -1924,8 +1974,25 @@ impl VoxelSource for AlpineSource {
                         (z / cell_m).floor() as i64,
                         self.seed ^ 0xCA90,
                     );
-                    if hashf(ch) < cover[col] {
+                    // A stand as a sheet of columns, each lit by the open
+                    // sky: what it stands for is crowns in the sun, crowns
+                    // and ground in each other's shade, litter between.
+                    // All of one leaf where a crown reached (four-metre
+                    // columns: nearly everywhere), it was a tenth greener
+                    // and brighter than the same forest a ring nearer,
+                    // where every tree shades the next, and smooth - the
+                    // line across a hillside where trees became forest.
+                    // So the shade is in the mix.
+                    let r = hashf(ch);
+                    let c = cover[col];
+                    if r < CANOPY_MIX[0] * c {
+                        mat::LEAF_TIP
+                    } else if r < CANOPY_MIX[1] * c {
                         mat::LEAF
+                    } else if r < CANOPY_MIX[2] * c {
+                        mat::LEAF_DARK
+                    } else if r < c {
+                        mat::LITTER
                     } else {
                         surface
                     }
