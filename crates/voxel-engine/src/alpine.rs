@@ -756,6 +756,8 @@ struct REntry {
 const RCACHE_BITS: u32 = 15;
 
 thread_local! {
+    /// `steep_around`'s recent answers: (i, j, the lattice's id, the four).
+    static LIE: std::cell::RefCell<Vec<(i64, i64, u64, [f32; 4])>> = const { std::cell::RefCell::new(Vec::new()) };
     static RCACHE: std::cell::RefCell<Vec<REntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static HCACHE: std::cell::RefCell<Vec<HEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     static LTILES: std::cell::RefCell<Vec<LEntry>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1106,6 +1108,80 @@ impl AlpineSource {
             }
         }
         skipped
+    }
+
+    /// The lie of the land at the 16 columns of a block at (ox, oz) with
+    /// cells `cell_vox` wide (on the lattice, cells of sixteen metres or
+    /// less): how steep it is from one point of the sixteen-metre lattice
+    /// to the next - the steepest of the four ways - taken between the
+    /// lattice's points for columns that lie between them. The same
+    /// number for the same place, whatever the block's cells.
+    fn lie_of_land(&self, ox: i64, oz: i64, cell_vox: i64, out: &mut [f64; 16]) {
+        const CELL: i64 = 256; // voxels to a point of that lattice
+        let mut have: Option<(i64, i64, [f32; 4])> = None;
+        for cz in 0..4 {
+            let w = (oz as f64 + (cz as f64 + 0.5) * cell_vox as f64) / CELL as f64 - 0.5;
+            let (fj, b) = (w.floor(), w - w.floor());
+            for cx in 0..4 {
+                let u = (ox as f64 + (cx as f64 + 0.5) * cell_vox as f64) / CELL as f64 - 0.5;
+                let (fi, a) = (u.floor(), u - u.floor());
+                let (i, j) = (fi as i64, fj as i64);
+                // (the columns of a small block lie between the same four
+                // points, or two such fours)
+                let s = match have {
+                    Some((hi, hj, s)) if hi == i && hj == j => s,
+                    _ => {
+                        let s = self.steep_around(i, j);
+                        have = Some((i, j, s));
+                        s
+                    }
+                };
+                let (a, b) = (a as f32, b as f32);
+                out[cz * 4 + cx] =
+                    ((s[0] * (1.0 - a) + s[1] * a) * (1.0 - b) + (s[2] * (1.0 - a) + s[3] * a) * b) as f64;
+            }
+        }
+    }
+
+    /// How steep the sixteen-metre lattice is at its points (i, j),
+    /// (i + 1, j), (i, j + 1) and (i + 1, j + 1): at each, the steepest
+    /// of the four ways to the next point. This thread's recent ones are
+    /// remembered: blocks come in runs of neighbours.
+    fn steep_around(&self, i: i64, j: i64) -> [f32; 4] {
+        const LVL: u8 = 3;
+        let id = self.lattice.id;
+        let slot = (mix3(i as u64, j as u64, id ^ 0x51EE) >> (64 - 8)) as usize;
+        let hit = LIE.with(|c| {
+            let c = c.borrow();
+            match c.get(slot) {
+                Some(&(ci, cj, cid, s)) if ci == i && cj == j && cid == id => Some(s),
+                _ => None,
+            }
+        });
+        if let Some(s) = hit {
+            return s;
+        }
+        let mut p = [0f32; 16];
+        self.lattice_patch(LVL, i - 1, j - 1, 4, &mut p);
+        let step = (256.0 * self.voxel_m) as f32;
+        let steep = |x: usize, y: usize| {
+            let c = p[y * 4 + x];
+            (c - p[y * 4 + x - 1])
+                .abs()
+                .max((c - p[y * 4 + x + 1]).abs())
+                .max((c - p[(y - 1) * 4 + x]).abs())
+                .max((c - p[(y + 1) * 4 + x]).abs())
+                / step
+        };
+        let s = [steep(1, 1), steep(2, 1), steep(1, 2), steep(2, 2)];
+        LIE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                c.resize(256, (i64::MIN, i64::MIN, 0, [0.0; 4]));
+            }
+            c[slot] = (i, j, id, s);
+        });
+        s
     }
 
     fn compute_tile(&self, lvl: u8, tx: i64, tz: i64) -> HTile {
@@ -1651,7 +1727,10 @@ impl AlpineSource {
     /// viewer can see from outside: on a slope sampled with coarse cells
     /// the exposed risers reach `slope * cell` below the surface, and a
     /// fixed thin shell would paint them with subsoil.
-    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, snow: f64, shell: f64) -> u8 {
+    /// `slope`: of the ground as this block samples it. `lie`: of the
+    /// land - its slope over sixteen metres (`lie_of_land`), which says
+    /// what the surface is: rock, scree, turf, snow.
+    fn material_for(&self, h: f64, cell_top_m: f64, slope: f64, lie: f64, snow: f64, shell: f64) -> u8 {
         let depth = h - cell_top_m;
         if depth > 9.5 + shell {
             return mat::STONE;
@@ -1660,6 +1739,7 @@ impl AlpineSource {
         if depth > shell {
             return if slope > 1.1 { mat::STONE } else { mat::DIRT };
         }
+        let slope = lie;
         // surface shell
         if h < self.water_level + 0.45 && slope < 0.9 {
             // under the lake, silt; along it, a strand
@@ -1775,6 +1855,23 @@ impl VoxelSource for AlpineSource {
             let s2 = if cz < 3 { h[i + 4] } else { 2.0 * c - h[i - 4] };
             [w, e, n, s2]
         };
+        // What the surface is - rock, scree, turf - goes by the lie of the
+        // land, not by the slope between this block's own samples: that
+        // is steeper the finer it is measured, and a hillside was a third
+        // rock in cells of a metre, three quarters rock in voxels, and
+        // changed colour as it came near. (For cells of sixteen metres
+        // and up - and for a tree off the lattice - their own samples
+        // are the lie of the land.)
+        let mut lie = [0f64; 16];
+        if self.on_lattice() && cell_vox <= 256 {
+            self.lie_of_land(origin_vox[0], origin_vox[2], cell_vox, &mut lie);
+        } else {
+            for i in 0..16 {
+                let c = h[i];
+                let [w, e, n, s2] = nb(i);
+                lie[i] = (c - w).abs().max((c - e).abs()).max((c - n).abs()).max((c - s2).abs()) / cell_m;
+            }
+        }
         let y_lo = origin_vox[1] as f64 * v;
         let y_hi = (origin_vox[1] + 4 * cell_vox) as f64 * v;
         let h_min = h.iter().cloned().fold(f64::MAX, f64::min);
@@ -1946,16 +2043,26 @@ impl VoxelSource for AlpineSource {
                 } else {
                     self.snow_line(x, z)
                 };
-                let surface = self.material_for(hc, hc, slope, snow, shell);
+                // (the line between rock and turf is ragged: a column's
+                // own tenth either way)
+                let lie = lie[col]
+                    + 0.2
+                        * (hashf(hash2i(
+                            (x / cell_m.max(0.25)).floor() as i64,
+                            (z / cell_m.max(0.25)).floor() as i64,
+                            self.seed ^ 0x11E,
+                        )) - 0.5);
+                let surface = self.material_for(hc, hc, slope, lie, snow, shell);
                 let grassy = surface == mat::GRASS || surface == mat::MEADOW;
                 // Coarse cells stand in for the grass blades above them too:
-                // wherever a blade can stand, which at voxel scale is any
-                // ground not under water - not only where this cell's
-                // centre happens to be turf. (Where it was litter or rock
-                // with blades at its edge, the cell above read empty at
-                // 25 cm, the engine dropped the block, and the blades in
-                // it were never asked for again.)
-                let _ = grassy;
+                // wherever a blade can stand in them, which is any ground
+                // not under water - not only where this cell's centre
+                // happens to be turf. (Where it was litter or rock with
+                // blades at its edge, the cell above read empty at 25 cm,
+                // the engine dropped the block, and the blades in it were
+                // never asked for again.) The blades themselves stand on
+                // turf: on rock they made it green at arm's length and
+                // grey from across the valley.
                 let fill = if !exact && hf[col] >= self.water_level {
                     hf[col] + 0.23
                 } else {
@@ -2002,7 +2109,7 @@ impl VoxelSource for AlpineSource {
                 // grass blades: tiny columns above the surface at voxel scale
                 // (none in the water: a blade rooted under it would leave
                 // its tip afloat)
-                let blade_h = if exact && y_hi > hc && y_lo < hc + 0.25 && hc >= self.water_level {
+                let blade_h = if exact && grassy && y_hi > hc && y_lo < hc + 0.25 && hc >= self.water_level {
                     let hv = hash2i(
                         (x / v).floor() as i64,
                         (z / v).floor() as i64,
@@ -2044,7 +2151,7 @@ impl VoxelSource for AlpineSource {
                     if in_terrain {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
-                        let mut m = self.material_for(hc, y_top.min(hc), slope, snow, shell);
+                        let mut m = self.material_for(hc, y_top.min(hc), slope, lie, snow, shell);
                         if !far_forest && forestable && (m == mat::GRASS || m == mat::MEADOW) {
                             if density.is_nan() {
                                 // the stand varies over hundreds of
