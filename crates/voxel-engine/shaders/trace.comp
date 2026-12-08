@@ -91,6 +91,11 @@
 layout(local_size_x = 64) in;
 
 #include "frame.glsl"
+// (SWAY_PASS: this is the pass that traces the rays that can come to
+// leaves that sway, with the walk that moves their voxels)
+#ifdef SWAY_PASS
+#define SVO_SWAY
+#endif
 #include "svo.glsl"
 #include "lightcache.glsl"
 
@@ -109,6 +114,13 @@ struct RayEntry {
     float tGap1;
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+#ifdef SWAY_PASS
+// which tiles are this pass's to trace (see raystart.glsl)
+layout(std430, binding = 32) readonly buffer Tiles {
+    uint tileCount[4];
+    uint tilePass[];
+};
+#endif
 layout(push_constant) uniform PassParams {
     uint rayBase; // first entry of the list this dispatch traces
     uint unused;
@@ -140,7 +152,14 @@ void storeDepth(ivec2 ip, ivec2 gAt, float t) {
 }
 
 void main() {
+#ifdef SWAY_PASS
+    // (this pass's rays are in the list's second copy: those of the tiles
+    // that are its to trace, and the rays traced out of turn that are)
+    if (pp.rayBase == 0u && (tilePass[gl_GlobalInvocationID.x >> 10] & 1u) == 0u) return;
+    RayEntry entry = rays[swayBase() + pp.rayBase + gl_GlobalInvocationID.x];
+#else
     RayEntry entry = rays[pp.rayBase + gl_GlobalInvocationID.x];
+#endif
     if (entry.pix == 0xFFFFFFFFu) return;
     uvec2 pix = uvec2(entry.pix & 0xFFFu, entry.pix >> 16);
     uvec2 res = uvec2(pc.params.zw);
@@ -164,14 +183,17 @@ void main() {
     float tHand = farOn ? (0.9 * farScale) / lodK : 1e30;
     bool farOnly = pc.misc.w == 3.0;
 
+#ifdef SWAY_PASS
+    Hit hit = traceSway(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop),
+                        entry.tGap0, entry.tGap1);
+#else
     Hit hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, tStart, min(tHand, tTop),
                        entry.tGap0, entry.tGap1);
-    // where the ray first entered a leaf whose voxels sway (not yet: the
-    // walk that moves them is to have a pass of its own - see
-    // svo_walk.glsl)
+#endif
+    // where the ray first entered a leaf whose voxels sway (only the
+    // sway pass's walk says)
     float swayT = hit.tSway;
-    uint swayIters = 0u;
-    uint iters = hit.iters + swayIters;
+    uint iters = hit.iters;
 #ifdef TRACE_STATS
     uint stDesc = hit.descents, stLead = hit.lead, stPops = hit.pops;
     uint stNear = hit.iters;

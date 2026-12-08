@@ -15,6 +15,39 @@ struct RayEntry {
 };
 layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
 
+// The trace pass is two passes: the walk every ray takes, and the walk
+// that moves the voxels of leaves that sway (svo_walk.glsl), which costs
+// more by the turn and is for the rays that can come to such leaves. Rays
+// are divided by the tile - 32x32 traced pixels, as the scheduler lays
+// them out: `tilePass` says for each tile which pass traces it (0: the
+// plain walk; 1: the sway walk), `tileCount` how many each has.
+//
+// The plain pass is told nothing of this. A ray that is the sway pass's
+// is written into the second copy of the list (swayBase()), and the
+// plain pass finds an empty entry where it would have been - as it
+// always has at the list's ragged edges. (Asking, in the plain pass,
+// whose each tile is - one read and one test a ray, before its walk -
+// cost that pass 5%: 1.63 ms against 1.55.)
+// (tilePass also says, by its second bit, that the plain pass's copy
+// still holds rays for a tile that is now the sway pass's: the scheduler
+// empties them. Once: after that they stay empty until the tile is the
+// plain pass's again. Emptying them every frame cost the scheduler as
+// much again as writing the rays.)
+layout(std430, binding = 32) buffer Tiles {
+    uint tileCount[4];
+    uint tilePass[];
+};
+
+// Can a ray through pixel `px` come to leaves that sway? (For a ray
+// traced out of turn; the tiles are divided by the same rule in
+// depthpyr.comp.)
+bool swayNear(vec2 px) {
+    if (pc.wind.z <= 0.0 || pc.misc.x < 1.5) return false;
+    ivec2 s = pyrSize(5);
+    ivec2 b = clamp(ivec2(px) >> 5, ivec2(0), s - 1);
+    return pyr[pyrOffset(5, true) + b.y * s.x + b.x] < pc.wind2.x * 1.15 + 32.0;
+}
+
 void rayStart(uvec2 pix, uvec2 res, out float tStart, out float tGap0, out float tGap1) {
     tStart = 0.0;
     tGap0 = 1e30;

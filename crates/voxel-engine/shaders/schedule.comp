@@ -56,5 +56,13 @@ void main() {
     for (uint b = 0u; b < 5u; b++) {
         slot |= ((l.x >> b) & 1u) << (2u * b) | ((l.y >> b) & 1u) << (2u * b + 1u);
     }
+    // which pass traces this tile: the sway pass's rays go into its
+    // copy of the list, and leave an empty entry in the plain pass's
+    uint pass = tilePass[tile];
+    if ((pass & 1u) != 0u) {
+        rays[swayBase() + tile * 1024u + slot] = e;
+        if ((pass & 2u) == 0u) return;
+        e.pix = 0xFFFFFFFFu;
+    }
     rays[tile * 1024u + slot] = e;
 }

@@ -27,6 +27,8 @@ pub mod shaders {
     pub const HOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hold.comp.spv"));
     pub const TRACE_STATS: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/trace_stats.comp.spv"));
+    pub const TRACE_SWAY: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/trace_sway.comp.spv"));
     pub const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/light.comp.spv"));
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const RESOLVE: &[u8] =

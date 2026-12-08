@@ -152,6 +152,11 @@ uint holeBase() {
     uvec2 res = uvec2(pc.params.zw);
     return ((res.x + 31u) / 32u) * ((res.y + 31u) / 32u) * 1024u;
 }
+// The ray list is kept twice over: the second copy, from here, is the
+// sway pass's (see raystart.glsl), laid out as the first.
+uint swayBase() {
+    return holeBase() + HOLE_CAP;
+}
 
 // Is this pixel traced this frame by the pattern?
 bool isTraced(uvec2 pix) {

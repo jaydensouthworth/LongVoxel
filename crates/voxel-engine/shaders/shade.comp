@@ -266,6 +266,8 @@ void main() {
         uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
             + gl_LocalInvocationIndex;
         uint e = rays[pp.rayBase + i].pix;
+        // (a ray the sway pass traced is in the list's second copy)
+        if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) return;
         pix = uvec2(e & 0xFFFu, e >> 16);
         gAt = gbufHole(i);

@@ -19,8 +19,9 @@ layout(std430, binding = 19) readonly buffer HolesIn {
     uint holesIn[];
 };
 // dispatch sizes for the passes that follow: trace (64 a group) at 0,
-// shade (128 a group) at 4
-layout(std430, binding = 21) writeonly buffer HoleArgs { uint holeArgs[8]; };
+// shade (128 a group) at 4; and for the trace pass's two walks over the
+// tiles the scheduler listed for each: at 8 and at 12
+layout(std430, binding = 21) writeonly buffer HoleArgs { uint holeArgs[16]; };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -32,6 +33,11 @@ void main() {
         holeArgs[4] = (n + 127u) / 128u;
         holeArgs[5] = 1u;
         holeArgs[6] = 1u;
+        // (the sway walk's pass goes over every tile, 16 groups to each,
+        // if any tile is its to trace, and is not run at all if none is)
+        holeArgs[12] = tileCount[1] > 0u ? (tileCount[0] + tileCount[1]) * 16u : 0u;
+        holeArgs[13] = 1u;
+        holeArgs[14] = 1u;
     }
     RayEntry e;
     e.pix = 0xFFFFFFFFu;
@@ -40,7 +46,10 @@ void main() {
     e.tGap1 = 1e30;
     if (i >= n) {
         // pad the last group of either pass with empty slots
-        if (i < ((n + 127u) & ~127u)) rays[holeBase() + i] = e;
+        if (i < ((n + 127u) & ~127u)) {
+            rays[holeBase() + i] = e;
+            rays[swayBase() + holeBase() + i] = e;
+        }
         return;
     }
     uint packed = holesIn[i];
@@ -50,5 +59,11 @@ void main() {
         rayStart(pix, res, e.tStart, e.tGap0, e.tGap1);
         e.pix = packed;
     }
-    rays[holeBase() + i] = e;
+    // (in the list of the pass that is to trace it, and an empty entry
+    // in the other's)
+    RayEntry none = e;
+    none.pix = 0xFFFFFFFFu;
+    bool sway = e.pix != 0xFFFFFFFFu && swayNear(vec2(pix));
+    rays[holeBase() + i] = sway ? none : e;
+    rays[swayBase() + holeBase() + i] = sway ? e : none;
 }

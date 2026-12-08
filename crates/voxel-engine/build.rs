@@ -52,5 +52,20 @@ fn main() -> anyhow::Result<()> {
         .arg(out_dir.join("trace_stats.comp.spv"))
         .status()?;
     anyhow::ensure!(status.success(), "glslc failed on trace.comp (statistics)");
+    // ... and once more as the pass that traces rays through leaves that
+    // sway, with the walk that moves their voxels
+    let status = Command::new(&glslc)
+        .args([
+            "--target-env=vulkan1.3",
+            "-O",
+            "-DSWAY_PASS",
+            "-I",
+            shader_dir.to_str().unwrap(),
+        ])
+        .arg(shader_dir.join("trace.comp"))
+        .arg("-o")
+        .arg(out_dir.join("trace_sway.comp.spv"))
+        .status()?;
+    anyhow::ensure!(status.success(), "glslc failed on trace.comp (sway)");
     Ok(())
 }

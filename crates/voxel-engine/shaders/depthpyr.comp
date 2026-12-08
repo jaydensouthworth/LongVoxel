@@ -17,6 +17,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 layout(std430, binding = 15) buffer DepthPyr { float pyr[]; };
+// (mode 5: which pass traces each tile of the ray list - see raystart.glsl)
+layout(std430, binding = 32) buffer Tiles {
+    uint tileCount[4];
+    uint tilePass[];
+};
+// (kept from frame to frame, after the tiles' passes: 1 where the plain
+// pass's copy of the list has empty entries for the tile)
+const uint TILE_HELD = 4096u;
 layout(push_constant) uniform PassParams {
     int mode;
     int level;
@@ -47,6 +55,41 @@ void main() {
         return;
     }
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (pp.mode == 5) {
+        // Whose is each tile of traced pixels (32x32 of them) - the plain
+        // walk's, or the walk's that moves voxels that sway? The sway
+        // pass's if anything stood within the wind's reach of the eye
+        // there last frame, or within a block of 32 pixels of there: a
+        // voxel's breadth is more pixels than that only within a metre
+        // or two of the eye. (Once a tile here, not once a ray in the
+        // scheduler, where it cost a tenth of a millisecond.)
+        uvec2 res = uvec2(pc.params.zw);
+        uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
+        if (traceMode() == 3) traceW = (traceW + 1u) / 2u;
+        uint traceH = traceMode() > 1 ? (res.y + 1u) / 2u : res.y;
+        uvec2 tilesAcross = (uvec2(traceW, traceH) + 31u) / 32u;
+        if (uint(gid.x) >= tilesAcross.x || uint(gid.y) >= tilesAcross.y) return;
+        uint pass = 0u;
+        if (pc.wind.z > 0.0 && pc.misc.x >= 1.5) {
+            ivec2 s = pyrSize(5);
+            ivec2 b0 = ivec2(tracedPixel(uvec2(gid) * 32u)) >> 5;
+            ivec2 b1 = min(ivec2(tracedPixel(uvec2(gid) * 32u + 31u)) >> 5, s - 1);
+            int off = pyrOffset(5, true);
+            float near = 1e30;
+            for (int y = b0.y; y <= b1.y; y++) {
+                for (int x = b0.x; x <= b1.x; x++) near = min(near, pyr[off + y * s.x + x]);
+            }
+            if (near < pc.wind2.x * 1.15 + 32.0) pass = 1u;
+        }
+        uint tile = uint(gid.y) * tilesAcross.x + uint(gid.x);
+        // (and does the plain pass's copy of the list still hold rays
+        // for this tile, which the scheduler must then empty? Only when
+        // the tile has just become the sway pass's.)
+        tilePass[tile] = pass | (pass == 1u && tilePass[TILE_HELD + tile] == 0u ? 2u : 0u);
+        tilePass[TILE_HELD + tile] = pass;
+        atomicAdd(tileCount[pass], 1u);
+        return;
+    }
     ivec2 size = pyrSize(pp.level);
     if (gid.x >= size.x || gid.y >= size.y) return;
 

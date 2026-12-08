@@ -106,7 +106,7 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             strength: 1.25,
             gust_m: 9.0,
             speed_m_s: 3.2,
-            reach_m: 24.0,
+            reach_m: 20.0,
         }),
     }
 }

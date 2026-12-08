@@ -130,6 +130,7 @@ pub struct TraceRenderer {
     ray_buf: Buffer,
     holes: [Buffer; 2],
     hole_args: Buffer,
+    tile_lists: Buffer,
     holes_pipeline: vk::Pipeline,
     t_hold: Image,
     hold_pipeline: vk::Pipeline,
@@ -150,6 +151,9 @@ pub struct TraceRenderer {
     schedule_pipeline: vk::Pipeline,
     trace_pipeline: vk::Pipeline,
     trace_stats_pipeline: vk::Pipeline,
+    /// The trace pass again, with the walk that moves voxels that sway:
+    /// for the tiles whose rays can come to such.
+    trace_sway_pipeline: vk::Pipeline,
     stats_buf: Buffer,
     light_pipeline: vk::Pipeline,
     shade_pipeline: vk::Pipeline,
@@ -274,9 +278,11 @@ impl TraceRenderer {
             // the rays of pixels traced out of turn (holes)
             let ray_buf = gpu.create_buffer(
                 "ray-list",
+                // (twice over: the second copy is the sway pass's)
                 ((width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024
                     + HOLE_CAP as u64)
-                    * 16,
+                    * 16
+                    * 2,
                 storage,
                 MemoryLocation::GpuOnly,
             )?;
@@ -290,7 +296,7 @@ impl TraceRenderer {
             ];
             let hole_args = gpu.create_buffer(
                 "hole-dispatch",
-                32,
+                64,
                 hole_usage | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
@@ -309,7 +315,17 @@ impl TraceRenderer {
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32];
+            // which tiles of the ray list each of the trace pass's two
+            // walks takes (raystart.glsl): two counts, two lists
+            let tile_lists = gpu.create_buffer(
+                "trace-tiles",
+                // (counts; each tile's pass; what the plain pass's copy
+                // of the list holds for each tile)
+                16 + 2 * 4096 * 4,
+                storage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
             let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
             for &b in &img_bindings {
                 bindings.push(
@@ -442,6 +458,7 @@ impl TraceRenderer {
                     (19, buf(&holes[1 - s])),
                     (20, buf(&holes[s])),
                     (21, buf(&hole_args)),
+                    (32, buf(&tile_lists)),
                     (23, buf(&stats_buf)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
@@ -553,6 +570,7 @@ impl TraceRenderer {
             let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
             let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
             let trace_stats_pipeline = make_pipeline(gpu, shaders::TRACE_STATS, (64, 1))?;
+            let trace_sway_pipeline = make_pipeline(gpu, shaders::TRACE_SWAY, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
             let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
@@ -588,6 +606,7 @@ impl TraceRenderer {
                 ray_buf,
                 holes,
                 hole_args,
+                tile_lists,
                 holes_pipeline,
                 t_hold,
                 hold_pipeline,
@@ -605,6 +624,7 @@ impl TraceRenderer {
                 schedule_pipeline,
                 trace_pipeline,
                 trace_stats_pipeline,
+                trace_sway_pipeline,
                 stats_buf,
                 light_pipeline,
                 shade_pipeline,
@@ -1072,10 +1092,16 @@ impl TraceRenderer {
                 d.cmd_fill_buffer(cb, self.holes[0].raw, 0, 16, 0);
                 d.cmd_fill_buffer(cb, self.holes[1].raw, 0, 16, 0);
                 d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
             }
             // this frame's hole queue starts empty
             d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);
+            // (no tile is either walk's yet - and without last frame's
+            // depths to go by, all of them will be the plain walk's)
+            // (and then what is recorded of the plain pass's copy of the
+            // list is forgotten too: it is about to be filled in whole)
+            d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, if ts { 16 } else { vk::WHOLE_SIZE }, 0);
             // ... and nothing is held yet
             let carry_hold = self.frame_index > 0 && fp.light2[1] < 0.5;
             if carry_hold {
@@ -1142,6 +1168,23 @@ impl TraceRenderer {
                     run(2, level);
                 }
                 compute_to_compute();
+                // whose each tile of rays is: the plain walk's or the
+                // sway walk's (raystart.glsl)
+                let pc = [5i32, 0];
+                d.cmd_push_constants(
+                    cb,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&pc),
+                );
+                d.cmd_dispatch(
+                    cb,
+                    self.width.div_ceil(32).div_ceil(8),
+                    self.height.div_ceil(32).div_ceil(8),
+                    1,
+                );
+                compute_to_compute();
             }
             stamp(1);
             if setup.beam {
@@ -1182,9 +1225,17 @@ impl TraceRenderer {
             } else {
                 self.trace_pipeline
             };
+            // (each of the two walks its tiles of the list - the scheduler
+            // divided them, the hole pass counted the groups - and its
+            // share of the holes; nothing of one waits on the other)
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
             list_params(0, 0);
             d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
+            list_params(hole_base, 1);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_sway_pipeline);
+            list_params(0, 0);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 48);
             list_params(hole_base, 1);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
@@ -1295,6 +1346,7 @@ impl TraceRenderer {
                 self.schedule_pipeline,
                 self.trace_pipeline,
                 self.trace_stats_pipeline,
+                self.trace_sway_pipeline,
                 self.light_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
@@ -1339,6 +1391,7 @@ impl TraceRenderer {
             self.pyr_buf,
             self.ray_buf,
             self.hole_args,
+            self.tile_lists,
             self.stats_buf,
         ] {
             gpu.destroy_buffer(buf);
