@@ -929,6 +929,12 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(f64::MAX);
+        // (how long each frame took by the clock, this loop's work and the
+        // wait for the GPU together: frames follow one another without
+        // pause, so this is the rate frames are made at with no window
+        // to show them in)
+        let mut walls: Vec<f32> = Vec::with_capacity(args.frames as usize);
+        let mut wall = std::time::Instant::now();
         let slow_last: Option<(u32, u64)> = std::env::var("LV_SLOW_LAST").ok().and_then(|v| {
             let (n, ms) = v.split_once(':')?;
             Some((n.parse().ok()?, ms.parse().ok()?))
@@ -974,6 +980,8 @@ fn main() -> Result<()> {
                 }
             }
             times.push(frame(&mut renderer, camera)?);
+            walls.push(wall.elapsed().as_secs_f32() * 1e3);
+            wall = std::time::Instant::now();
             if args.debug == 2.0 {
                 // what the rays did, over the second half of the run
                 let st = renderer.take_trace_stats();
@@ -1134,6 +1142,20 @@ fn main() -> Result<()> {
         let s = steady(&times);
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
         totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if walls.len() > 200 && args.path.is_some() {
+            // (past the first tenth: the tree settling in)
+            let mut w = walls[walls.len() / 10..].to_vec();
+            w.sort_by(|a, b| a.total_cmp(b));
+            let mean = w.iter().sum::<f32>() / w.len() as f32;
+            let low = w[((w.len() * 99).div_ceil(100)).saturating_sub(1)];
+            log::info!(
+                "by the clock, frame after frame with no window: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms)",
+                1e3 / mean,
+                mean,
+                1e3 / low,
+                low
+            );
+        }
         log::info!(
             "{} frame(s) @ {}x{}: first {:.2} ms | steady {:.2} ms = {:.0} fps, p99 {:.2} ms (pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} effects {:.2})",
             times.len(), args.width, args.height, times[0].total(),

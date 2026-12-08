@@ -780,9 +780,9 @@ struct Shared {
     submerged: AtomicBool,
     /// Unit view direction, if the application gives one.
     view: Mutex<Option<[f64; 3]>>,
-    /// Blocks rays have met too coarse since the worker last looked (see
-    /// `Streamer::set_seen`).
-    seen: Mutex<Vec<Key>>,
+    /// Cells rays have met too coarse since the worker last looked (see
+    /// `Streamer::set_seen`), as the renderer packs them.
+    seen: Mutex<Vec<[u32; 2]>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
@@ -951,30 +951,16 @@ impl Streamer {
         if cells.is_empty() {
             return;
         }
+        // (This is the thread that draws: it only hands them over. Made
+        // into the streamer's keys here, sixty-five thousand of them
+        // every fourth frame, they were 0.4 ms of the slowest frames.)
         let mut seen = self.shared.seen.lock().unwrap();
         // (a pass of the worker takes them; if it is long in coming, the
         // oldest are of no more use)
-        if seen.len() > 1 << 20 {
+        if seen.len() > 1 << 19 {
             seen.clear();
         }
-        for &[w0, w1] in cells {
-            let c = [
-                (w0 & 0x3FFFF) as i64,
-                ((w0 >> 18) | ((w1 & 0xF) << 14)) as i64,
-                ((w1 >> 4) & 0x3FFFF) as i64,
-            ];
-            let lv = (w1 >> 22) & 31;
-            let tree = ((w1 >> 27) & 1) as u8;
-            // the block the cell is one of, and the node that block is in:
-            // a task is one or the other (`Kind::RefineKids`)
-            for up in [2, 4] {
-                seen.push(Key {
-                    tree,
-                    origin: c.map(|v| (v >> up) << (up + lv)),
-                    size: 1i64 << (lv + up),
-                });
-            }
-        }
+        seen.extend_from_slice(cells);
     }
 
     /// Tell the streamer which way the camera looks (a unit vector).
@@ -1540,6 +1526,16 @@ fn yield_to_rendering() {
         unsafe {
             let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
             libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+            // ... and ask to run only when nothing else wants the
+            // processor. Merely lower in priority, a worker in the
+            // middle of its turn kept the drawing thread waiting when
+            // that woke from its wait for the GPU: the slowest frame in
+            // a hundred of a flight with no window was 4.8 ms, and is
+            // 4.5 so. (LV_NO_SCHED_IDLE: as it was.)
+            if std::env::var_os("LV_NO_SCHED_IDLE").is_none() {
+                let param = libc::sched_param { sched_priority: 0 };
+                libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+            }
         }
     }
 }
@@ -2302,7 +2298,25 @@ impl Worker {
             let fresh = std::mem::take(&mut *shared.seen.lock().unwrap());
             if !fresh.is_empty() {
                 let mut now = KeySet::default();
-                now.extend(fresh);
+                for [w0, w1] in fresh {
+                    let c = [
+                        (w0 & 0x3FFFF) as i64,
+                        ((w0 >> 18) | ((w1 & 0xF) << 14)) as i64,
+                        ((w1 >> 4) & 0x3FFFF) as i64,
+                    ];
+                    let lv = (w1 >> 22) & 31;
+                    let tree = ((w1 >> 27) & 1) as u8;
+                    // the block the cell is one of, and the node that
+                    // block is in: a task is one or the other
+                    // (`Kind::RefineKids`)
+                    for up in [2, 4] {
+                        now.insert(Key {
+                            tree,
+                            origin: c.map(|v| (v >> up) << (up + lv)),
+                            size: 1i64 << (lv + up),
+                        });
+                    }
+                }
                 self.seen = Arc::new([now, self.seen[0].clone()]);
             }
         }
