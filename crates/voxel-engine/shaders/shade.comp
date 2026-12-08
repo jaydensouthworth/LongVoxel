@@ -169,8 +169,18 @@ vec4 mirrored(vec3 p, vec3 r, float d, float strength, out float image) {
     }
     if (!met) {
         image = 1e9;
-        // all the way out: whatever stands where its direction vanishes
-        if (!ends || imageLoad(tPrev, ivec2(to)).r > 1e29) return vec4(0.0);
+        // All the way out: whatever stands where its direction vanishes -
+        // if that is something far off. What is drawn there may as well
+        // be a bough between the eye and the lake: it lies in the same
+        // direction from the eye as the ray's far end, and nowhere near
+        // the ray. Taken for the ray's end, one near bough was mirrored
+        // by every pixel of water whose ray vanished behind it: the whole
+        // lake showing a branch. So it must stand beyond where the steps
+        // above stopped looking, which was `steps` times as far from the
+        // surface as the surface is from the eye.
+        if (!ends) return vec4(0.0);
+        float far = imageLoad(tPrev, ivec2(to)).r;
+        if (far > 1e29 || far * VOXEL_M < max(0.75 * float(steps), 2.5) * d) return vec4(0.0);
         if (prevHeight(to) <= p.y + 0.3) return vec4(0.0);
         q = to;
     }
