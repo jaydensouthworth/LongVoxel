@@ -684,7 +684,7 @@ impl ParticleRenderer {
                 fx.gusts, fx.swash[0], fx.swash[1], fx.flutter_hz,
                 hit[0], hit[1], end[0], end[1],
                 fx.near_m, fx.lace, fx.clear_s, fx.rest_s,
-                fx.through_foliage as u8 as f32, 0.0, 0.0, 0.0,
+                fx.through_foliage as u8 as f32, fx.backdrop_m, 0.0, 0.0,
             ];
             table[i * EFFECT_FLOATS..(i + 1) * EFFECT_FLOATS].copy_from_slice(&row);
         }

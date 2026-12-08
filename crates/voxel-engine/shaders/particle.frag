@@ -37,6 +37,9 @@ void main() {
         // a square facing the eye: gone over the last two voxels before
         // a surface
         a = vColor.a * clamp((scene - vDist) * 8.0, 0.0, 1.0);
+        // (and, if it is one that shows only against something: gone
+        // where nothing stands near behind it - vShape.y metres)
+        if (vShape.y > 0.0) a *= 1.0 - smoothstep(0.5 * vShape.y, vShape.y, scene - vDist);
     } else if (vShape.x > 1.5) {
         // a square lying on what it landed on: seen unless something
         // stands in front

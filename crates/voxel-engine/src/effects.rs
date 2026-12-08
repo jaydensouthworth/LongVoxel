@@ -269,6 +269,13 @@ pub struct ParticleEffect {
     /// particle is found by a ray through the world, now and then, as it
     /// is for the particles the scene lights (`lit`).
     pub needs_sun: f32,
+    /// A square facing the eye shows only against something that stands
+    /// within this many metres behind it, fading from half of that (0:
+    /// against anything). A mote is a speck of light: against a dark
+    /// wood it glints, against the open sky it is not seen at all - and
+    /// drawn there all the same, a forest's motes were white squares
+    /// scattered over the blue.
+    pub backdrop_m: f32,
     /// What it leaves where it meets the world, and where its life ends:
     /// so many particles (8 at most) of another effect, an index into
     /// [`Effects::particle_effects`]. They set out with the struck
@@ -320,6 +327,7 @@ impl Default for ParticleEffect {
             swash: [0.0, 0.0],
             flutter_hz: 0.0,
             needs_sun: 0.0,
+            backdrop_m: 0.0,
             on_hit: None,
             on_end: None,
         }

@@ -88,7 +88,7 @@ struct EffectParams {
     vec4 extra;     // x = begins only where a gust is at least this, y = swash: metres of depth to a wave (0: none), z = waves a second, w = tumbling (turns a second)
     vec4 subs;      // what it leaves where it strikes: x = which effect (-1: nothing), y = how many; where it ends: z, w
     vec4 view;      // x = it fades away within this distance of the eye (m; 0: no), y = lying flat, the share of its voxels that show, z = how long after it begins before it can meet the world (s), w = how long it lasts at most once at rest on something solid (s; 0: its life out)
-    vec4 meet;      // x = 1: it goes through foliage
+    vec4 meet;      // x = 1: it goes through foliage; y = a square facing the eye shows only against what stands within this far behind it (m; 0: against anything)
 };
 
 struct SimEntry {

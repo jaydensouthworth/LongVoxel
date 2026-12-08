@@ -186,6 +186,7 @@ void main() {
                 ? mix(0.25, 1.0, abs(sin(p.posAge.w * 6.2831853 * fx.extra.w + float(own & 1023u) * 0.0123)))
                 : 1.0;
             ok = square(P, vec2(size * face, size), false, -1.0, color, fx.size.w);
+            if (ok) vShape.y = fx.meet.y;
         }
         if (!ok) cull();
         return;

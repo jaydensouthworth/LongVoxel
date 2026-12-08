@@ -199,6 +199,8 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         glow: 0.9,
         lit: 0.0,
         needs_sun: 0.92,
+        // (seen against the wood and the hillside, not against the sky)
+        backdrop_m: 300.0,
         collide: Collide::Die,
         range_m: 110.0,
         collide_m: 45.0,
