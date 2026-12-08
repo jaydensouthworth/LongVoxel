@@ -215,6 +215,10 @@ vec4 mirrored(vec3 p, vec3 r, float d, float strength, out float image) {
     return vec4(seen, w);
 }
 
+// Is the eye itself in transparent matter - under water? Then every ray
+// begins in it, and what is in the air lies beyond it.
+bool eyeInClear() { return pc.light2.w > 0.5; }
+
 // What is seen through transparent matter and off its surface: `col` is
 // the radiance of what lies behind (already lit), `light` the light that
 // falls on the surface.
@@ -228,7 +232,10 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
     // the light its own depth scatters back
     vec3 trans = exp(-m.absorb * len);
     col = col * trans + m.albedo * light * (1.0 - trans);
-    if ((word & (1u << 30)) != 0u && dir.y < 0.0) {
+    // (From under the water there is no surface in the way of a look
+    // down: a ray that begins in the water counts as entering it by a top
+    // face, and the bed was given the sky's image as a sheen.)
+    if ((word & (1u << 30)) != 0u && dir.y < 0.0 && !eyeInClear()) {
         // a surface seen from above mirrors the sky and what stands
         // against it, more the flatter the look
         float dist = tSurface * VOXEL_M;
@@ -339,11 +346,22 @@ void main() {
                 // (and the clouds between are those this side of it)
                 if (dir.y < 0.0) far = tS * VOXEL_M;
             }
+            // (From under the water the clouds are beyond it, with the
+            // sky: laid over the water instead, a cloud and its rain
+            // stood at full strength in a look through forty metres of
+            // lake.)
+            if (eyeInClear() && pc.cloudN.x > 0.0) {
+                col = cloudOver(col, dir, far);
+                // (and the water between is lit as it is where the eye
+                // is: most of what it scatters towards the eye, it
+                // scatters in the first few metres)
+                under = cloudShade(pc.pos.xyz);
+            }
             col = throughClear(col, g.a, dir, tS < 1e29 ? tS : 0.0,
                                pc.sunColor.rgb * (max(pc.sun.y, 0.0) * under.x) + pc.ambUp.rgb * under.y,
                                code);
         }
-        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, far);
+        if (pc.cloudN.x > 0.0 && !(clear && eyeInClear())) col = cloudOver(col, dir, far);
     } else if (kind == 3u) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
@@ -447,6 +465,28 @@ void main() {
             // the bed's contours, drawn on the lake in stripes - plainest
             // in a cloud's shadow, where the sky's light is most of it.
             float sunOnWater = n.y > 0.7 ? sunVis : open.x;
+            if (eyeInClear()) {
+                // From under the water. What is met is the bed, with
+                // water all the way to it - or something out in the air,
+                // beyond the surface: then the air and the clouds lie
+                // beyond the water too.
+                float through = clearMetres(g.a, VOXEL_M);
+                if (through < 0.95 * t * VOXEL_M - 0.3) {
+                    col = aerialPerspective(col, dir, t * VOXEL_M);
+                    if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, t * VOXEL_M);
+                }
+                // The water between is lit as it is where the eye is:
+                // most of what it scatters towards the eye, it scatters
+                // in the first few metres. (Lit as at the far end of the
+                // look, the bed under a cloud across the lake stood out
+                // dark against water of the same depth beside it.)
+                vec2 here = pc.cloudN.x > 0.0 ? cloudShade(pc.pos.xyz) : vec2(1.0);
+                col = throughClear(col, g.a, dir, t,
+                                   pc.sunColor.rgb * (max(pc.sun.y, 0.0) * here.x)
+                                       + pc.ambUp.rgb * here.y, code);
+                emit(tonemap(col), code);
+                return;
+            }
             col = throughClear(col, g.a, dir, t,
                                pc.sunColor.rgb * (max(pc.sun.y, 0.0) * sunOnWater)
                                    + pc.ambUp.rgb * open.y, code);

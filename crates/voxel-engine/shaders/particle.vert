@@ -106,6 +106,15 @@ bool square(vec3 C, vec2 size, bool flat_, float ring, vec4 color, float glow) {
 }
 
 void main() {
+    // With the eye under water none of it is drawn: rain, leaves, foam
+    // and motes are things of the air and of the surface, laid over the
+    // picture as it is - and through the water they would not show as
+    // they are (the rain fell in full strength across a look along the
+    // lake's bed).
+    if (pc.light2.w > 0.5) {
+        cull();
+        return;
+    }
     vLace = 1.0;
     if (pp.mode == 2u) {
         // a simulated particle (pp.draw: which frame's orders it is

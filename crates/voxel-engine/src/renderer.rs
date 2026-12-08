@@ -988,7 +988,8 @@ impl TraceRenderer {
                 if prev == cam && !self.world_dirty { 1.0 } else { 0.0 },
                 // ... and for how many jitter cycles it has not
                 if prev == cam && !self.world_dirty { self.rest_stage(setup) } else { 0.0 },
-                0.0,
+                // the eye is under water
+                if setup.eye_submerged { 1.0 } else { 0.0 },
             ],
             tops: [
                 self.world.near_top_vox,
