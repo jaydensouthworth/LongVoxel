@@ -845,7 +845,12 @@ impl App {
             // (Handing this frame to the GPU before presenting the last,
             // so that the GPU has it the moment the last is done, is
             // slower: the present then waits for both. 271-274 fps
-            // against 282-290, three interleaved pairs, 2026-12-07.)
+            // against 282-290, three interleaved pairs, 2026-12-07. And
+            // presenting on a second queue of the device, so that it
+            // waits behind nothing: the present then returns in half a
+            // millisecond, and the frame takes a third of a millisecond
+            // longer - 348-352 fps against 400-401 at an eighth, three
+            // pairs. The saved patch is in the commit that says so.)
             if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
