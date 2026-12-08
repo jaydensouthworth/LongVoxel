@@ -659,6 +659,176 @@ fn emit(
     out
 }
 
+/// How much of the node and material arrays a subtree takes when it is
+/// written out, and the same for each of its inner children (in their
+/// order): what `emit_spread` needs to know where everything goes
+/// before any of it is written.
+struct Tally {
+    /// Child slots in the subtree (the node itself is in its parent's).
+    nodes: usize,
+    mats: usize,
+    inner: Vec<Tally>,
+}
+
+fn tally(node: &BNode, depth: u32) -> Tally {
+    use rayon::prelude::*;
+    match node {
+        BNode::Leaf { mats, .. } => Tally { nodes: 0, mats: mats.len(), inner: Vec::new() },
+        BNode::Inner { children, .. } => {
+            let of = |c: &BNode| match c {
+                BNode::Inner { .. } => Some(tally(c, depth + 1)),
+                _ => None,
+            };
+            // (the top of the tree in parallel: below it there is a task
+            // for every core many times over)
+            let inner: Vec<Tally> = if depth < 4 {
+                children.par_iter().filter_map(of).collect()
+            } else {
+                children.iter().filter_map(of).collect()
+            };
+            let leaves: usize = children
+                .iter()
+                .map(|c| match c {
+                    BNode::Leaf { mats, .. } => mats.len(),
+                    _ => 0,
+                })
+                .sum();
+            Tally {
+                nodes: children.len() + inner.iter().map(|t| t.nodes).sum::<usize>(),
+                mats: leaves + inner.iter().map(|t| t.mats).sum::<usize>(),
+                inner,
+            }
+        }
+        _ => Tally { nodes: 0, mats: 0, inner: Vec::new() },
+    }
+}
+
+/// Where a subtree is written: the node arrays' part for the blocks of
+/// children in it, the material bytes' part for its leaves, and where
+/// those parts begin in the whole arrays.
+struct Span<'a> {
+    nodes: &'a mut [GpuNode],
+    normals: &'a mut [u16],
+    mats: &'a mut [u8],
+    node_at: usize,
+    mat_at: usize,
+}
+
+/// `emit`, with the tree's parts written side by side on every core: the
+/// same arrays, element for element. (One walk down a stack was a quarter
+/// of a world's build - five seconds of twenty for the near tree - with
+/// every other core idle, most of it spent freeing the tree behind it.)
+///
+/// `emit` writes an inner node's block of children at the end of the
+/// array when it comes to the node, then goes into its children last
+/// first, each child's whole subtree before the next. So a subtree's
+/// blocks lie together, the last child's first; and its leaves' materials
+/// likewise. With every subtree's size known (`tally`), each can be handed
+/// its part and written without waiting for the others.
+fn emit_spread(root: BNode, nodes: &mut Vec<GpuNode>, mats: &mut Vec<u8>, normals: &mut Vec<u16>) -> SharedNode {
+    let t = tally(&root, 0);
+    let (node_at, mat_at) = (nodes.len(), mats.len());
+    nodes.resize(node_at + t.nodes, GpuNode::zeroed());
+    normals.resize(nodes.len(), 0);
+    mats.resize(mat_at + t.mats, 0);
+    let mut out = SharedNode {
+        node: GpuNode::zeroed(),
+        normal: 0,
+    };
+    spread(
+        root,
+        &t,
+        &mut out.node,
+        &mut out.normal,
+        Span {
+            nodes: &mut nodes[node_at..],
+            normals: &mut normals[node_at..],
+            mats: &mut mats[mat_at..],
+            node_at,
+            mat_at,
+        },
+    );
+    out
+}
+
+/// Write `node` into `rec` (its place in its parent's block) and what is
+/// below it into `span`. `t`: its tally, if it is an inner node.
+fn spread(node: BNode, t: &Tally, rec: &mut GpuNode, normal: &mut u16, span: Span) {
+    *normal = oct_encode(node.normal());
+    match node {
+        BNode::Shared { link, .. } => {
+            *normal = link.normal;
+            *rec = link.node;
+        }
+        BNode::Leaf { mask, mats: m, avg, class, sway, .. } => {
+            span.mats.copy_from_slice(&m);
+            *rec = GpuNode {
+                mask: [mask as u32, (mask >> 32) as u32],
+                base: span.mat_at as u32,
+                meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
+            };
+        }
+        BNode::Homog { material, avg, class, res, .. } => {
+            *rec = GpuNode {
+                mask: [u32::MAX, u32::MAX],
+                base: material as u32,
+                meta: meta_of(avg, META_HOMOG, class, res),
+            };
+        }
+        BNode::Inner {
+            mask,
+            children,
+            avg,
+            class,
+            ..
+        } => {
+            *rec = GpuNode {
+                mask: [mask as u32, (mask >> 32) as u32],
+                base: span.node_at as u32,
+                meta: meta_of(avg, 0, class, 0),
+            };
+            let n = children.len();
+            let (block, mut below) = span.nodes.split_at_mut(n);
+            let (nblock, mut nbelow) = span.normals.split_at_mut(n);
+            let mut mbelow = span.mats;
+            let (mut node_at, mut mat_at) = (span.node_at + n, span.mat_at);
+            // each child with its place and its part, the last child first
+            // (its part comes first)
+            static NONE: Tally = Tally { nodes: 0, mats: 0, inner: Vec::new() };
+            let mut inner = t.inner.iter().rev();
+            let mut jobs = Vec::with_capacity(n);
+            for ((child, rec), normal) in children.into_iter().zip(block.iter_mut()).zip(nblock.iter_mut()).rev() {
+                let (ct, cn, cm) = match &child {
+                    BNode::Inner { .. } => {
+                        let ct = inner.next().expect("a tally for every inner child");
+                        (ct, ct.nodes, ct.mats)
+                    }
+                    BNode::Leaf { mats, .. } => (&NONE, 0, mats.len()),
+                    _ => (&NONE, 0, 0),
+                };
+                let (a, rest) = below.split_at_mut(cn);
+                below = rest;
+                let (na, rest) = nbelow.split_at_mut(cn);
+                nbelow = rest;
+                let (ma, rest) = mbelow.split_at_mut(cm);
+                mbelow = rest;
+                jobs.push((child, ct, rec, normal, Span { nodes: a, normals: na, mats: ma, node_at, mat_at }));
+                node_at += cn;
+                mat_at += cm;
+            }
+            // (a subtree worth handing on is one of some size)
+            if t.nodes >= 4096 {
+                use rayon::prelude::*;
+                jobs.into_par_iter().for_each(|(c, ct, rec, normal, span)| spread(c, ct, rec, normal, span));
+            } else {
+                for (c, ct, rec, normal, span) in jobs {
+                    spread(c, ct, rec, normal, span);
+                }
+            }
+        }
+    }
+}
+
 /// A prefab seen as a content source in its own coordinates.
 struct PrefabSource<'a>(&'a dyn Prefab);
 
@@ -809,7 +979,11 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
         SAMPLE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
     );
     let t_flatten = std::time::Instant::now();
-    let rec = emit(root, &mut nodes, &mut mats, &mut normals);
+    let rec = if std::env::var_os("LV_EMIT_SERIAL").is_some() {
+        emit(root, &mut nodes, &mut mats, &mut normals) // (diagnostic: as it was)
+    } else {
+        emit_spread(root, &mut nodes, &mut mats, &mut normals)
+    };
     nodes[0] = rec.node;
     normals[0] = rec.normal;
     normals.resize(nodes.len(), 0);
