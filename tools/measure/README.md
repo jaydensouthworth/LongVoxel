@@ -37,3 +37,9 @@ stand in view of the spawn point, and would be counted as error or flicker.
 What they cost is measured by running the same view with and without the
 flag (`effects` in the pass times is what is drawn over the frame; the cloud
 is in `shade`).
+
+`quiet_frames.py <LV_DUMP_TIMES file>`: the engine's own frame time apart
+from what the desktop takes (other programs' GPU work lands in our passes
+in slices of 0.3-0.5 ms). To fly the viewer's benchmark track headless:
+`voxel --path bench:40@300 --frames 3600` (40 m/s at 300 frames a second;
+`bench:16.7` covers the same distance on another track).
