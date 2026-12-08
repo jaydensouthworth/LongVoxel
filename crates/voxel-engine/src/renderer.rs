@@ -708,6 +708,11 @@ impl TraceRenderer {
         }
     }
 
+    /// The parity the next frame recorded will have.
+    pub fn next_parity(&self) -> usize {
+        (self.frame_index & 1) as usize
+    }
+
     /// The layout of the descriptor sets the passes use, and the set of
     /// the frame `record` returned `parity` for: what a pass drawn over
     /// that frame (particles) reads its parameters and depths from.

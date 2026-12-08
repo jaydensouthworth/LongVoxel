@@ -5,33 +5,53 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "frame.glsl"
+#include "particle_common.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
 layout(binding = 5, r32f) uniform readonly image2D tOut;
 
-layout(push_constant) uniform Draw {
-    vec4 boxOrigin; // xyz = the box's centre, in boxes (fraction only); w = wander phase
-    vec4 boxSize;   // xyz = the box's size (m); w = range (m)
-    vec4 boxCentre; // xyz = the box's centre from the camera (m); w = near (m)
-    vec4 travel;    // xyz = velocity * time / 6 box sizes (fraction only); w = streak time (s)
-    vec4 velocity;  // xyz = m/s; w = width (m)
-    vec4 zone;      // xyz = the zone's axis at its floor, from the camera (m); w = radius (m)
-    vec4 color;
-    vec4 misc;      // x = the zone's height (m), y = wander (m), zw = size of the image drawn to (px)
-} dc;
+layout(push_constant) uniform Pass {
+    uint draw;
+    uint mode;
+    vec2 target;
+} pp;
 
 layout(location = 0) in float vDist;
-layout(location = 1) in float vAlpha;
-layout(location = 2) in float vSide;
+layout(location = 1) in vec4 vColor;
+layout(location = 2) in vec2 vAt;
+layout(location = 3) flat in vec3 vShape;
 
+// (colour times strength, and how much of what is behind is covered)
 layout(location = 0) out vec4 outColor;
 
 void main() {
     // (the frame may have been traced at another size than it is shown at)
-    float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * pc.params.zw / dc.misc.zw)).r * VOXEL_M;
-    // (gone over the last two voxels before a surface, not at a line)
-    float a = vAlpha * clamp((scene - vDist) * 8.0, 0.0, 1.0)
-        * (1.0 - smoothstep(0.55, 1.0, abs(vSide)));
+    float scene = imageLoad(tOut, ivec2(gl_FragCoord.xy * pc.params.zw / pp.target)).r * VOXEL_M;
+    float glow = draws[pp.draw].misc.w;
+    float a;
+    vec3 col = vColor.rgb;
+    if (vShape.x > 0.5) {
+        // A splash: a ring spreading over what the drop landed on, drawn
+        // in squares - of the size a voxel is, as everything here is. It
+        // lies on the surface: seen unless something stands in front.
+        if (vDist > scene + 0.25) discard;
+        float cells = vShape.z;
+        vec2 cell = (floor((vAt * 0.5 + 0.5) * cells) + 0.5) / cells * 2.0 - 1.0;
+        float ring = abs(length(cell) - (0.25 + 0.6 * vShape.y));
+        float on = ring < 1.1 / cells ? 1.0 : 0.0;
+        // (and at first the drop itself, breaking: the middle square)
+        if (vShape.y < 0.35 && max(abs(cell.x), abs(cell.y)) < 1.0 / cells) on = 1.0;
+        a = vColor.a * on * (1.0 - vShape.y) * (1.0 - vShape.y);
+    } else {
+        // A streak: brightest at its head, gone by its tail; crisp at its
+        // sides. Gone over the last two voxels before a surface, not at
+        // a line.
+        float along = vAt.y;
+        a = vColor.a * clamp((scene - vDist) * 8.0, 0.0, 1.0)
+            * (1.0 - smoothstep(0.75, 1.0, abs(vAt.x))) * mix(1.0, 0.1, along * along);
+        col *= mix(1.25, 0.8, along);
+    }
     if (a < 0.004) discard;
-    outColor = vec4(dc.color.rgb, a);
+    // some of its light is laid over what is behind, the rest added to it
+    outColor = vec4(col * a, a * (1.0 - glow));
 }

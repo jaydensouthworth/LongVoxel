@@ -1,0 +1,45 @@
+#version 460
+// Where particles land. A few thousand of a draw's particles a frame, in
+// turn: a ray down each one's line of fall, from the top of its zone
+// through the world's voxels, and the height it stops at kept for the
+// vertex shader - which draws no particle below that, and its splash
+// there. Rain stops at the canopy and does not fall under it; it is the
+// tree walk that every pixel's ray takes that says where.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 64) in;
+
+#include "frame.glsl"
+#include "svo.glsl"
+#define LANDING_WRITE
+#include "particle_common.glsl"
+
+layout(push_constant) uniform Pass {
+    uint draw;  // which of `draws`
+    uint first; // the first particle to do
+    uint count; // how many the draw has
+} pp;
+
+void main() {
+    ParticleDrawParams d = draws[pp.draw];
+    uint i = (pp.first + gl_GlobalInvocationID.x) % max(pp.count, 1u);
+    uint line, h;
+    float k;
+    vec3 P = particleAt(d, i + uint(d.cell.w), line, k, h);
+    vec3 dir = normalize(d.velocity.xyz);
+    // from where its line leaves the zone's top
+    float top = d.zone.y + d.misc.x;
+    vec3 from = P + dir * ((top - P.y) / dir.y);
+    vec3 ro = (pc.pos.xyz + from) / VOXEL_M;
+    // (detail to a voxel or two at fifty metres: a splash a hand's
+    // breadth off its leaf is not seen)
+    Hit hit = traceSVO(0u, pc.misc.y, ro, dir, 0.0025, 0.0, 1e30, 1e30, 1e30);
+    float y = -1e30;
+    uint flags = LAND_VALID;
+    if (hit.valid) {
+        y = pc.pos.y + from.y + dir.y * hit.t * VOXEL_M;
+        if (hit.clear) flags |= LAND_WATER;
+    }
+    landings[uint(d.cell.y) + i] = uvec2(floatBitsToUint(y), line | flags);
+}

@@ -19,6 +19,7 @@ pub struct HeadlessRenderer {
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
     overlaid: bool,
+    frames: u64,
 }
 
 const HDR: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
@@ -57,6 +58,8 @@ fn overlay(
     present: &Image,
     particles: &ParticleRenderer,
     dset: vk::DescriptorSet,
+    parity: usize,
+    frame_no: u64,
     draws: &[ParticleDraw],
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
@@ -97,7 +100,7 @@ fn overlay(
         (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
         (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
     );
-    particles.record(d, cb, dset, present.view, extent, draws);
+    particles.record(d, cb, dset, parity, frame_no, present.view, extent, draws);
     layout_change(
         d,
         cb,
@@ -133,6 +136,7 @@ impl HeadlessRenderer {
             particles,
             present,
             overlaid: false,
+            frames: 0,
         })
     }
 
@@ -152,6 +156,7 @@ impl HeadlessRenderer {
             setup.time_s,
         );
         self.overlaid = !draws.is_empty();
+        self.frames += 1;
         draws
     }
 
@@ -160,14 +165,15 @@ impl HeadlessRenderer {
     /// lighting cache), so a run of them converges to a still.
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
         let draws = self.draws(setup);
-        let (present, particles) = (&self.present, &self.particles);
+        self.particles.prepare(self.inner.next_parity(), &draws)?;
+        let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             recorded = inner.record(d, cb, setup, true);
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, frame, &draws)
                 });
             }
         })?;
@@ -185,7 +191,8 @@ impl HeadlessRenderer {
         setup: &FrameSetup,
     ) -> Result<PassTimes> {
         let draws = self.draws(setup);
-        let (present, particles) = (&self.present, &self.particles);
+        self.particles.prepare(self.inner.next_parity(), &draws)?;
+        let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let inner = &mut self.inner;
         if !packets.is_empty() {
             inner.note_world_changed();
@@ -197,7 +204,7 @@ impl HeadlessRenderer {
                 .and_then(|()| inner.record(d, cb, setup, true));
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, frame, &draws)
                 });
             }
         })?;

@@ -213,10 +213,12 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         // (at a steep look the mirror is too faint for its image to
         // matter: the sky serves)
         float show = smoothstep(0.04, 0.08, fres);
+        float reach = 1e9; // how far the mirrored ray goes before it meets something
         if (show > 0.0) {
             float image;
             vec4 mi = mirrored(p, r, dist, fres, image);
             sky = mix(sky, mi.rgb, mi.a * show);
+            if (mi.a > 0.5) reach = image;
             // where the image is most of what the pixel shows - the look
             // is flat, or the water too deep to see into - the pixel is
             // to be followed from frame to frame as its image moves
@@ -224,6 +226,10 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
                 code = mirrorCode(dist + image);
             }
         }
+        // Clouds are not in the image the mirror is read from as things
+        // that stand somewhere: they are put into what it shows here,
+        // along the mirrored ray itself.
+        if (pc.cloudN.x > 0.0 && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach);
         col = mix(col, sky, fres);
     }
     return col;
@@ -315,9 +321,14 @@ void main() {
             }
         }
         float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
+        float wet = 0.0;
         if (pc.cloudN.x > 0.0) {
             // under a cloud less of the sun arrives, and less of the sky
-            vec2 under = cloudShade(pc.pos.xyz + dir * (t * VOXEL_M));
+            vec3 at = pc.pos.xyz + dir * (t * VOXEL_M);
+            // (rain reaches what the sky can see - and what is under
+            // water is no wetter for it)
+            wet = clear ? 0.0 : cloudWet(at) * smoothstep(0.15, 0.6, skyVis);
+            vec2 under = cloudShade(at);
             sunVis *= under.x;
             skyVis *= under.y;
         }
@@ -341,6 +352,15 @@ void main() {
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
         col = albedo * light;
+        if (wet > 0.0) {
+            // Wet: darker, its colour deeper, and with a film of water
+            // on it that gives back the sky at a flat look.
+            col *= mix(vec3(1.0), 0.62 + 0.25 * albedo / max(max(albedo.r, albedo.g), max(albedo.b, 1e-3)), wet);
+            vec3 r = reflect(dir, n);
+            float c = clamp(dot(-dir, n), 0.0, 1.0);
+            float fres = 0.03 + 0.97 * pow(1.0 - c, 5.0);
+            col += skyAmbient(r) * skyVis * (fres * wet * 0.8);
+        }
 
         float mode = pc.misc.w;
         if (mode == 5.0) col = vec3(float(cnt) / max(pc.light.z, 1.0));

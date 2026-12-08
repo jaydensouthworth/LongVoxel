@@ -33,6 +33,33 @@ pub struct ParticleKind {
     /// strokes, where the drops themselves are too small to draw) begins
     /// where the finer one gives out.
     pub near_m: f32,
+    /// Drawn at least this wide (pixels), at full strength: for a kind
+    /// that stands for many. Zero: as thin as it is, and fainter where
+    /// that is less than a pixel.
+    pub min_width_px: f32,
+    /// How much of its light is added to what is behind it instead of
+    /// laid over it (0..1). Rain glints; it does not paint.
+    pub glow: f32,
+    /// It falls until it meets the world's voxels and is not drawn below
+    /// where it does: rain stops at a canopy and the ground under it
+    /// stays dry. (Where it meets them is found by rays down the lines
+    /// its particles fall along: see `particles.rs`.)
+    pub lands: bool,
+    /// What it leaves where it lands (if it does).
+    pub splash: Option<Splash>,
+}
+
+/// What a particle leaves where it lands: a ring that spreads over the
+/// surface for a moment, drawn in squares the size of a voxel. On water
+/// (anything transparent) it may be larger and last longer.
+#[derive(Clone, Copy, Debug)]
+pub struct Splash {
+    pub color: [f32; 4],
+    /// How far across it gets (metres), and how long it lasts (seconds).
+    pub size_m: f32,
+    pub time_s: f32,
+    pub water_size_m: f32,
+    pub water_time_s: f32,
 }
 
 /// Where a kind of particle occurs: an upright cylinder.

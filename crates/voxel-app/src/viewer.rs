@@ -185,7 +185,7 @@ struct App {
 
 impl App {
     fn create_swapchain(&mut self) -> Result<()> {
-        let gpu = self.gpu.as_ref().unwrap();
+        let gpu = self.gpu.as_mut().unwrap();
         let window = self.window.as_ref().unwrap();
         let sl = self.surface_loader.as_ref().unwrap();
         let size = window.inner_size();
@@ -307,7 +307,7 @@ impl App {
 
     fn destroy_swapchain(&mut self) {
         if let Some(swap) = self.swap.take() {
-            let gpu = self.gpu.as_ref().unwrap();
+            let gpu = self.gpu.as_mut().unwrap();
             unsafe {
                 for s in swap.render_done {
                     gpu.device.destroy_semaphore(s, None);
@@ -480,7 +480,21 @@ impl App {
         let frame = &self.frames[slot];
         let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
         let renderer = self.renderer.as_mut().unwrap();
+        // the scene's particles for this frame: what is in reach and in view
+        let draws = voxel_engine::particles::particle_draws(
+            &self.cfg.effects,
+            &setup.camera,
+            [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
+            renderer.width as f32 / renderer.height as f32,
+            setup.time_s,
+        );
+        self.swap
+            .as_mut()
+            .unwrap()
+            .particles
+            .prepare(renderer.next_parity(), &draws)?;
         let swap = self.swap.as_ref().unwrap();
+        let frame_no = self.frame_idx;
 
         let t_begin = Instant::now();
         unsafe {
@@ -552,13 +566,7 @@ impl App {
             }
             let t_writes = Instant::now();
             let parity = renderer.record(d, cb, &setup, true)?;
-            let draws = voxel_engine::particles::particle_draws(
-                &self.cfg.effects,
-                &setup.camera,
-                [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
-                renderer.width as f32 / renderer.height as f32,
-                setup.time_s,
-            );
+
             let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
@@ -640,6 +648,8 @@ impl App {
                     d,
                     cb,
                     renderer.frame_set(parity),
+                    parity,
+                    frame_no,
                     swap.views[img_idx as usize],
                     swap.extent,
                     &draws,

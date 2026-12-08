@@ -35,6 +35,7 @@ pub mod shaders {
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.vert.spv"));
     pub const PARTICLE_FRAG: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.frag.spv"));
+    pub const LANDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/landing.comp.spv"));
 }
 
 /// Edge length of one voxel in meters (6.25 cm).
