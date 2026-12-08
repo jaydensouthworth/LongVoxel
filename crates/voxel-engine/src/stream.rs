@@ -627,6 +627,9 @@ struct Motion {
 /// is then refined as it comes due, not that much later. (What is left
 /// behind coarsens that much sooner - a few percent in size, at the
 /// nearest LOD boundary, and behind the direction of travel.)
+/// (With blocks ranked by how long they stay in view - PASSING_S - twice
+/// as far ahead leaves 0.7% of a 180 m/s flight's picture behind for 1.0%
+/// and changes nothing at 300 m/s; four times as far, 12% there for 7.5%.)
 const LOOKAHEAD_S: f64 = 0.2;
 /// ... but never for further ahead than this (metres).
 const LOOKAHEAD_MAX_M: f64 = 64.0;
