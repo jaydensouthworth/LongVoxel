@@ -20,6 +20,10 @@ use voxel_sim::shape::VoxelShape;
 use voxel_sim::voxels::Phase;
 use voxel_sim::VOXEL_M;
 
+/// The most bodies the scene's simulation is given to step (see
+/// `Change::apply`).
+const BODIES_MOST: usize = 420;
+
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
 const DEFS: &str = "assets/physics.ron";
@@ -184,6 +188,8 @@ impl Change {
     pub fn apply(self, world: &mut World) {
         voxel_sim::physics::world_changed(world, self.lo, self.hi);
         voxel_sim::soft::wake_near(world, self.lo, self.hi);
+        // (what was in a gas's way there may be gone, or new)
+        voxel_sim::gas::world_changed(world, self.lo, self.hi);
         match self.wet {
             Wet::Nowhere => {}
             Wet::Box(lo, hi) => voxel_sim::fluid::disturbed(world, lo, hi),
@@ -207,7 +213,18 @@ impl Change {
         }
         // (pieces are rubble: once they lie still they are ground again)
         let settles = world.has_resource::<voxel_sim::rubble::Settling>();
-        for b in self.bodies {
+        // No more bodies than the simulation steps in its time: where a
+        // blast would take it past that, only so many of its pieces are
+        // bodies - what came down whole first - and the rest of what it
+        // broke is the rubble thrown up as particles, as most of it is
+        // anyway. (Six great blasts running: five hundred pieces in the
+        // air and steps of 15-18 ms for the sixtieth of a second they
+        // stand for; thirty, uncapped, would be seven thousand.)
+        let room = BODIES_MOST.saturating_sub(world.read::<RigidBody>().len()).max(24);
+        let mut bodies = self.bodies;
+        bodies.sort_by_key(|b| b.body.model < prefab);
+        bodies.truncate(room);
+        for b in bodies {
             // (... but for what came down whole: it lies as it fell)
             let whole = b.body.model >= prefab;
             let e = world.spawn(b);

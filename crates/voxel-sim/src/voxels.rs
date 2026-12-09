@@ -56,7 +56,7 @@ pub struct WorldVoxels {
 
 impl WorldVoxels {
     pub fn new(source: Arc<dyn VoxelSource + Send + Sync>, phase: [Phase; 256]) -> Self {
-        Self { source, phase, chunks: HashMap::new(), capacity: 1 << 15, built: 0 }
+        Self { source, phase, chunks: HashMap::new(), capacity: 1 << 17, built: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -189,7 +189,24 @@ impl WorldVoxels {
             return; // (as soon asked for as they are wanted)
         }
         if self.chunks.len() + missing.len() >= self.capacity {
-            self.chunks.clear();
+            // Room is made by letting go what none of these boxes
+            // reaches - not everything: with all of it let go, the
+            // chunks every other body lay among were asked for again in
+            // the same step, one by one. (Five hundred pieces of three
+            // blasts flying: six to nine thousand chunks in one step,
+            // a fifth of a second, every few seconds.)
+            let mut needed = std::collections::HashSet::new();
+            for &(min, max) in boxes {
+                let (k0, k1) = (min.map(|v| v.div_euclid(CHUNK)), max.map(|v| v.div_euclid(CHUNK)));
+                for z in k0[2]..=k1[2] {
+                    for y in k0[1]..=k1[1] {
+                        for x in k0[0]..=k1[0] {
+                            needed.insert([x, y, z]);
+                        }
+                    }
+                }
+            }
+            self.chunks.retain(|k, _| needed.contains(k));
         }
         let this = &*self;
         let built: Vec<Chunk> = missing.par_iter().map(|&key| this.build(key)).collect();
@@ -197,6 +214,38 @@ impl WorldVoxels {
         for (key, chunk) in missing.into_iter().zip(built) {
             self.chunks.insert(key, Arc::new(chunk));
         }
+    }
+
+    /// Is there any liquid about the voxels `lo..=hi`, as far as the
+    /// source shows at a glance - in cells of four metres? (A lake is
+    /// seen; a puddle may not be.) A few questions to the source, where
+    /// looking through the box chunk by chunk is thousands.
+    pub fn liquid_about(&self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+        const BLOCK: i64 = 256;
+        let (k0, k1) = (lo.map(|v| v.div_euclid(BLOCK)), hi.map(|v| v.div_euclid(BLOCK)));
+        let (mut mats, mut n) = ([0u8; 64], [0f32; 3]);
+        for z in k0[2]..=k1[2] {
+            for y in k0[1]..=k1[1] {
+                for x in k0[0]..=k1[0] {
+                    let o = [x * BLOCK, y * BLOCK, z * BLOCK];
+                    match self.source.classify(o, BLOCK) {
+                        voxel_engine::source::RegionClass::Empty => continue,
+                        voxel_engine::source::RegionClass::Solid(m) => {
+                            if self.phase[m as usize] == Phase::Liquid {
+                                return true;
+                            }
+                            continue;
+                        }
+                        voxel_engine::source::RegionClass::Mixed => {}
+                    }
+                    let mask = self.source.sample_block(o, BLOCK / 4, &mut mats, &mut n);
+                    if (0..64).any(|b| (mask >> b) & 1 == 1 && self.phase[mats[b] as usize] == Phase::Liquid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Is the cube of `size` voxels at `origin` closed to what drifts - a

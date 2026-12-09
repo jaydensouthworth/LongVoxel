@@ -157,6 +157,15 @@ impl Flow {
         self.heads.clear();
         let (inner, outer) = (Shape::Ball { c, r }, Shape::Ball { c, r: r + 2.0 });
         let (lo, hi) = outer.bounds();
+        // (Nothing running, nothing filling, and no liquid to be seen
+        // anywhere about it: there is no rim in water to look for. The
+        // look itself goes round the whole rim chunk by chunk - where
+        // the hollow's own edge makes every chunk a mixed one - and for
+        // a blast of twelve metres on a dry hillside that was a tenth to
+        // a fifth of a second of the step the blast was taken in by.)
+        if self.awake.is_empty() && self.floods.is_empty() && !voxels.liquid_about(lo, hi) {
+            return;
+        }
         let mut rim: Vec<Cell> = Vec::new();
         voxels.liquid_where(
             lo,

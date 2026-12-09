@@ -47,7 +47,9 @@ const THIN: f32 = 2e-4;
 /// A cell being asked about (see `GasVolume::open`), and the most that
 /// are in one step of one puff.
 const ASKED: u8 = 3;
-const ASK_MOST: usize = 3000;
+const ASK_MOST: usize = 800;
+/// ... and when gas is let out.
+const ASK_AT_ONCE: usize = 1200;
 
 /// What a cell's edge may be, voxels: the sizes the world's own blocks
 /// come in (a quarter of a metre, one, four), since it is of the world's
@@ -313,7 +315,19 @@ impl GasVolume {
                 }
             }
         }
-        let asked: Vec<usize> = into.iter().copied().filter(|&i| self.open[i] == 0).collect();
+        // (no more than so many of them asked about at once - the nearest
+        // the middle; the gas is let out into those, and billows into
+        // the rest as it would anyway. A blast's dust asked of every
+        // cell of a ball twelve metres across was 15 ms of the step.)
+        let middle = |i: usize| {
+            let c = [i % GAS_DIMS[0], (i / GAS_DIMS[0]) % GAS_DIMS[1], i / (GAS_DIMS[0] * GAS_DIMS[1])];
+            (0..3).map(|a| (c[a] as f32 + 0.5 - q[a]).powi(2)).sum::<f32>()
+        };
+        let mut asked: Vec<usize> = into.iter().copied().filter(|&i| self.open[i] == 0).collect();
+        if asked.len() > ASK_AT_ONCE {
+            asked.select_nth_unstable_by(ASK_AT_ONCE, |&a, &b| middle(a).total_cmp(&middle(b)));
+            asked.truncate(ASK_AT_ONCE);
+        }
         self.learn(&asked, voxels);
         into.retain(|&i| self.open[i] == 1);
         if into.is_empty() {

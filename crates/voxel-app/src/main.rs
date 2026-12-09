@@ -100,6 +100,9 @@ struct Args {
     /// Headless: bodies let fall ahead of the camera, and steps simulated
     /// before the first frame.
     bodies: u32,
+    /// `--blast-test <n>`: no picture - n great blasts side by side where
+    /// the camera looks, and what the simulation costs after each.
+    blast_test: u32,
     dig: f32,
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless).
@@ -175,6 +178,7 @@ fn parse_args() -> Args {
         scene_forest: false,
         no_sim: false,
         bodies: 0,
+        blast_test: 0,
         dig: 0.0,
         pour: 0.0,
         bridge: 0.0,
@@ -255,6 +259,7 @@ fn parse_args() -> Args {
             "--placed-forest" => {}
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
+            "--blast-test" => a.blast_test = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
@@ -477,6 +482,83 @@ fn vec_f64(v: Vec3) -> [f64; 3] {
 /// move the camera by `delta`, let the streamer settle, and compare the
 /// result node for node with a world built from scratch at the new place.
 #[allow(clippy::too_many_arguments)]
+/// `--blast-test <n>`: the simulation alone, no picture. `n` great blasts
+/// (the viewer's X: twelve metres) are set off one after another, a few
+/// degrees apart, where the camera looks; after each the simulation is
+/// stepped for two seconds of its own time, and what the steps cost is
+/// said - all of a step, and the physics' and the gases' share of it. A
+/// step that takes longer than the sixtieth of a second it stands for is
+/// a simulation falling behind.
+fn blast_test(
+    n: u32,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    edits: Arc<voxel_engine::edit::Edited>,
+    registry: &MaterialRegistry,
+    cam_pos: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Result<()> {
+    let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    let _settled = scene_sim::settling(&mut sim, edits.clone());
+    let breaker = scene_sim::Breaker::new(edits, registry, library.models.len())?;
+    let began = std::time::Instant::now();
+    let mut steps_all = 0u32;
+    let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
+        let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
+        let (mut landed, mut loose) = (0usize, 0usize);
+        // (of the dearest step: the chunks of the world it asked for,
+        // and how long taking in what had come loose took of it)
+        let mut dearest = (0u64, 0f32);
+        for _ in 0..steps {
+            let t = std::time::Instant::now();
+            for change in breaker.fallen(false) {
+                landed += change.models.len();
+                loose += change.wholes;
+                change.apply(&mut sim.world);
+            }
+            let took_in = t.elapsed().as_secs_f32() * 1e3;
+            let built = sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built;
+            sim.step();
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            if ms > worst {
+                dearest = (sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built - built, took_in);
+            }
+            worst = worst.max(ms);
+            total += ms;
+            late += (ms > 1000.0 / 60.0) as u32;
+            phys_most = phys_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms);
+            gas_most = gas_most.max(sim.world.resource::<voxel_sim::gas::GasStats>().step_ms);
+        }
+        steps_all += steps;
+        let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
+        let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+        log::info!(
+            "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
+            total / steps.max(1) as f32, dearest.0, dearest.1, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
+        );
+    };
+    for k in 0..n {
+        let yaw = (yaw_deg + (k as f32 - (n as f32 - 1.0) * 0.5) * 7.0).to_radians();
+        let (sp, cp) = pitch_deg.to_radians().sin_cos();
+        let dir = Vec3::new(yaw.cos() * cp, sp, yaw.sin() * cp);
+        let Some((hit, _)) = breaker.look(cam_pos, dir, 600.0) else {
+            log::warn!("blast {}: nothing within 600 m that way", k + 1);
+            continue;
+        };
+        breaker.dig(hit, 12.0, 22.0, 240);
+        scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, 12.0);
+        run(&mut sim, &breaker, 120, &format!("blast {} at {:.0},{:.0},{:.0}", k + 1, hit.x, hit.y, hit.z));
+    }
+    run(&mut sim, &breaker, 600, "ten seconds on");
+    let wall = began.elapsed().as_secs_f32();
+    log::info!(
+        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
+        steps_all as f32 / 60.0,
+        if wall > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
+    );
+    Ok(())
+}
+
 fn stream_test(
     world: World,
     trees: Vec<TreeDesc>,
@@ -1093,6 +1175,9 @@ fn main() -> Result<()> {
 
     if let Some(delta) = args.stream_test {
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
+    }
+    if args.blast_test > 0 {
+        return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
     }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
