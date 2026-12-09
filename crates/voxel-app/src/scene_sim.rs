@@ -1014,6 +1014,8 @@ pub struct SceneSim {
     /// Boxes of the world that settled rubble has changed (see `settling`).
     settled: Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>>,
     thrown: std::cell::Cell<usize>,
+    /// Where the eye was when the simulation was last told (see `frame`).
+    eye: std::cell::Cell<Vec3>,
 }
 
 impl SceneSim {
@@ -1032,7 +1034,7 @@ impl SceneSim {
             1.0 / sim.dt()
         );
         let models = std::cell::RefCell::new(library.models.clone());
-        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, settled, thrown: std::cell::Cell::new(0) })
+        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, settled, thrown: std::cell::Cell::new(0), eye: std::cell::Cell::new(Vec3::splat(f32::MAX)) })
     }
 
     /// This frame's bodies and puffs of gas, and what the last step did.
@@ -1040,6 +1042,12 @@ impl SceneSim {
         let snap = self.handle.snapshot();
         instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
         *gases = puffs(&snap);
+        // (the gases are shown about the eye: said when it has moved)
+        if cam.distance(self.eye.get()) > 1.0 {
+            self.eye.set(cam);
+            let at = [cam.x, cam.y, cam.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+            self.handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
+        }
         snap.stats
     }
 

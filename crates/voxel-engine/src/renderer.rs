@@ -32,7 +32,10 @@ const REQ_STRIDE: u64 = 48;
 const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
-const UBO_SLOT: u64 = 1024;
+const UBO_SLOT: u64 = 2048;
+// (the frame's parameters fit in it: they outgrew 1024 once, and that was
+// a write past the buffer's end)
+const _: () = assert!(std::mem::size_of::<FrameParams>() as u64 <= UBO_SLOT);
 const TIMESTAMPS: u32 = 15;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.

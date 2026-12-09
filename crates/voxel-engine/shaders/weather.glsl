@@ -107,10 +107,16 @@ layout(binding = 29) uniform sampler3D gasVol;
 layout(binding = 30) uniform sampler3D gasSmooth;
 
 const vec3 GAS_GRID = vec3(48.0, 40.0, 48.0);
-const float GAS_SLOTS = 4.0;
+const float GAS_SLOTS = 8.0;
 // What a cube takes of what is behind it, as an exponent: enough that a
 // cube is a thing seen, not a tint.
 const float GAS_TAU = 0.75;
+// Where gas is thin, no fewer than this share of the cubes are there -
+// each the fainter for it. (As few as there was gas for, at first, each
+// a cube in full: the last of a blast's dust was a scatter of hard
+// specks standing still in the air over its crater for half a minute -
+// a dither frozen where the blast had been.)
+const float GAS_LEAST = 0.12;
 
 int gasLeast(vec3 v) {
     return v.x <= v.y && v.x <= v.z ? 0 : (v.y <= v.z ? 1 : 2);
@@ -169,8 +175,9 @@ void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add
             float likely = pc.gasColour[g].a * rho * vox / GAS_TAU;
             ivec3 w = vi + world;
             uint h = pcgHash(uint(w.x * 73856093 ^ w.y * 19349663 ^ w.z * 83492791));
-            if (float(h & 0xFFFFu) < likely * 65535.0) {
-                float takes = 1.0 - exp(-GAS_TAU * max(likely, 1.0));
+            float there = max(likely, GAS_LEAST);
+            if (float(h & 0xFFFFu) < there * 65535.0) {
+                float takes = 1.0 - exp(-GAS_TAU * max(likely / min(there, 1.0), 0.0));
                 vec3 n = vec3(0.0);
                 n[side] = -sign(rd[side]);
                 float sun = v.g * (0.36 + 0.5 * max(dot(n, pc.sun.xyz), 0.0) + 0.8 * ahead);

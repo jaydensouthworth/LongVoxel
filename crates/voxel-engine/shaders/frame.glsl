@@ -32,11 +32,11 @@ layout(std140, binding = 12) uniform Frame {
     vec4 hotLo[4];    // boxes of the world just changed: xyz = corner (voxels), w = 1 if in use
     vec4 hotHi[4];    // ... and the opposite corner
     vec4 gasN;        // x = how many puffs of gas (see weather.glsl, gasAffine)
-    vec4 gasLo[4];    // xyz = a puff's grid's low corner from the eye (m), w = a cell's edge (m)
-    vec4 gasColour[4];// rgb = what colour it is, a = how much a metre of it at density 1 hides
-    vec4 gasFrom[4];  // xyz = the first cell to look at, w = which grid of the image
-    vec4 gasUpto[4];  // xyz = one past the last, w = the density a full byte stands for
-    vec4 gasMore[4];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
+    vec4 gasLo[8];    // xyz = a puff's grid's low corner from the eye (m), w = a cell's edge (m)
+    vec4 gasColour[8];// rgb = what colour it is, a = how much a metre of it at density 1 hides
+    vec4 gasFrom[8];  // xyz = the first cell to look at, w = which grid of the image
+    vec4 gasUpto[8];  // xyz = one past the last, w = the density a full byte stands for
+    vec4 gasMore[8];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
 } pc;
 
 const float VOXEL_M = 0.0625;

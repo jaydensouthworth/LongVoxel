@@ -1577,6 +1577,9 @@ fn main() -> Result<()> {
         }
         if let Some((sim, library, settled)) = &mut bodies_sim {
             if frames_made > sim_after && frames_made <= sim_until {
+                // (the gases are shown about the eye)
+                let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
                 sim.step();
                 // (what the gases cost at their most, said once at the end)
                 let g = *sim.world.resource::<voxel_sim::gas::GasStats>();

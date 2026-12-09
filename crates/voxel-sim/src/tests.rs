@@ -1272,19 +1272,39 @@ fn gases_are_data_and_are_shown() {
     let smoke = sim.world.resource::<GasKinds>().named("smoke").expect("smoke");
     // a great blast's worth: cells of four metres
     gas::emit(&mut sim.world, smoke, DVec3::new(10.0, 3.0, -4.0), 20000.0, 30.0, 1.0);
-    // ... and a spade's, somewhere else: a grid of its own
-    gas::emit(&mut sim.world, smoke, DVec3::new(300.0, 1.0, 0.0), 0.5, 0.5, 0.5);
+    // ... and a lesser one's, somewhere else: a grid of its own
+    gas::emit(&mut sim.world, smoke, DVec3::new(300.0, 1.0, 0.0), 2000.0, 8.0, 0.5);
+    // (seen from where the first is)
+    let v = VOXEL_M as f64;
+    sim.world.insert_resource(gas::GasEye(Some([10.0 / v, 3.0 / v, -4.0 / v])));
     run(&mut sim, 30);
+    // (the puffs: one of cells of four metres, one of a metre)
+    let mut cells: Vec<i64> = sim.world.read::<GasVolume>().iter().map(|(_, v)| v.cell).collect();
+    cells.sort();
+    assert_eq!(cells, [16, 64]);
+    // What is shown is not the puffs but grids about the eye: the
+    // blast's smoke in cells of a metre and of four, and the other's,
+    // three hundred metres off, only in the grid of sixteen.
     let snap = &sim.world.resource::<crate::runner::SnapshotOut>().0;
-    assert_eq!(snap.gases.len(), 2);
-    let big = snap.gases.iter().max_by_key(|g| g.cell).unwrap();
-    assert_eq!(big.cell, 64);
-    assert_eq!(big.cells.len(), 4 * GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2]);
-    // (something in it, and its sunny side brighter than its far side)
-    let lit: Vec<u8> = big.cells.chunks(4).filter(|c| c[0] > 0).map(|c| c[1]).collect();
+    let sizes: Vec<i64> = snap.gases.iter().map(|g| g.cell).collect();
+    assert_eq!(sizes, [16, 64, 256], "a grid of each size");
+    for g in &snap.gases {
+        assert_eq!(g.cells.len(), 4 * GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2]);
+        assert!((0..3).all(|a| g.lo[a] < g.hi[a]));
+        // (the blast is within every one of them)
+        let c = [10.0 / v, 3.0 / v, -4.0 / v];
+        assert!((0..3).all(|a| c[a] >= g.origin[a] as f64 && c[a] < (g.origin[a] + GAS_DIMS[a] as i64 * g.cell) as f64));
+    }
+    // (in the finest: something there, and its sunny side brighter than
+    // its far side)
+    let lit: Vec<u8> = snap.gases[0].cells.chunks(4).filter(|c| c[0] > 0).map(|c| c[1]).collect();
     assert!(!lit.is_empty());
     assert!(lit.iter().max() > lit.iter().min(), "it shades itself");
-    assert!((0..3).all(|a| big.lo[a] < big.hi[a]));
+    // (the far one holds the other blast's smoke, 290 m from the first)
+    let far = &snap.gases[2];
+    let at_x = ((300.0 / v - far.origin[0] as f64) / far.cell as f64) as usize;
+    let any = (0..GAS_DIMS[1]).any(|y| (0..GAS_DIMS[2]).any(|z| far.cells[4 * (at_x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z))] > 0));
+    assert!(any, "the far puff is in the grid of sixteen metres");
 }
 
 

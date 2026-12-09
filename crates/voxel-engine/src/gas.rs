@@ -18,7 +18,7 @@ use gpu_allocator::MemoryLocation;
 
 /// Cells to a puff's grid (x, y, z), and how many puffs there may be.
 pub const GAS_GRID: [u32; 3] = [48, 40, 48];
-pub const GAS_SLOTS: usize = 4;
+pub const GAS_SLOTS: usize = 8;
 
 const SLOT_BYTES: usize = (GAS_GRID[0] * GAS_GRID[1] * GAS_GRID[2] * 4) as usize;
 
@@ -140,12 +140,13 @@ impl GasRenderer {
             let c0 = [0, 1, 2].map(|a| low[a] + p.lo[a] as f32 * p.cell_m);
             let c1 = [0, 1, 2].map(|a| low[a] + p.hi[a] as f32 * p.cell_m);
             let near_m = (0..3).map(|a| c0[a].max(-c1[a]).max(0.0).powi(2)).sum::<f32>().sqrt();
-            // How fine its cubes are: the finest - a quarter of a cell, a
-            // half, the cell - that is still some pixels across at the
-            // puff's nearest and no smaller than a voxel: as the world's
+            // How fine its cubes are: the finest - a quarter of a metre
+            // if its cells are a metre or four, a metre if they are
+            // sixteen; then half as fine, and half again - that is still
+            // some pixels across at the puff's nearest: as the world's
             // own detail is no finer than shows.
             let cell_px = p.cell_m * 0.5 / view.tan * height_px / near_m.max(0.05);
-            let mut sub = 4.0f32;
+            let mut sub = (p.cell_m / 0.25).round().clamp(4.0, 16.0);
             while sub > 1.0 && (cell_px / sub < 3.5 || p.cell_m / sub < 0.99 * crate::VOXEL_SIZE_M) {
                 sub *= 0.5;
             }
