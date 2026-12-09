@@ -110,11 +110,30 @@ pub struct Breaker {
     first: usize,
     slots: usize,
     next: std::cell::Cell<usize>,
+    /// What digs are found to have cut loose comes back here, and how
+    /// many searches are still out.
+    fallen_tx: std::sync::mpsc::Sender<Fallen>,
+    fallen_rx: std::sync::mpsc::Receiver<Fallen>,
+    looking: std::cell::Cell<usize>,
+}
+
+/// What a dig cut loose: the box of voxels taken out of the world for it
+/// (none: nothing was loose), and its pieces - where, what, and how each
+/// sets off.
+struct Fallen {
+    touched: Option<([i64; 3], [i64; 3])>,
+    pieces: Vec<(DVec3, Arc<VoxelShape>, Vec3, Vec3)>,
 }
 
 /// Edge of the pieces the ground breaks into, voxels (a run-time body
 /// model is at most that large: `voxel_engine::bodies::DYN_VOXELS`).
 const PIECE: i64 = 8;
+/// A thing a dig cuts loose is followed as far as this many solid voxels
+/// (a larger one is taken to stand) and this many slight ones (leaves),
+/// and comes down in at most this many pieces.
+const LOOSE_MOST: usize = 60_000;
+const LOOSE_SLIGHT: usize = 400_000;
+const LOOSE_PIECES: usize = 240;
 
 impl Breaker {
     /// `statics`: how many models the body library has (the run-time
@@ -122,7 +141,17 @@ impl Breaker {
     pub fn new(edits: Arc<Edited>, registry: &MaterialRegistry, statics: usize) -> Result<Self> {
         let defs = PhysicsDefs::load(std::path::Path::new(DEFS))?;
         let slots = (voxel_engine::bodies::MAX_MODELS - statics).min(512);
-        Ok(Self { edits, matters: defs.matters(registry), first: statics, slots, next: std::cell::Cell::new(0) })
+        let (fallen_tx, fallen_rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            edits,
+            matters: defs.matters(registry),
+            first: statics,
+            slots,
+            next: std::cell::Cell::new(0),
+            fallen_tx,
+            fallen_rx,
+            looking: std::cell::Cell::new(0),
+        })
     }
 
     /// The first voxel a look from `from` (metres) along `dir` meets,
@@ -184,6 +213,7 @@ impl Breaker {
             }
         }
         let touched = self.edits.edit(|layer| layer.fill_sphere(c, r, 0));
+        self.look_for_loose(centre, c, r, touched);
         let (lo, hi) = Edited::reach(touched.0, touched.1);
         // the largest pieces fly; crumbs are dust
         let mut pieces: Vec<([i64; 3], Box<[u8; 512]>, usize)> = pieces
@@ -225,6 +255,120 @@ impl Breaker {
             change.models.push((slot, shape));
         }
         change
+    }
+
+    /// Have what the ball just taken out of the world (middle `c`, radius
+    /// `r`, voxels; `touched`: its box) has cut loose looked for - a tree
+    /// whose trunk it went through, a wall, a heap of rubble it
+    /// undermined: whatever beside it is not the ground and no longer
+    /// reaches any (voxel-sim, `fracture`). On a thread of its own: for a
+    /// tree it is the best part of a tenth of a second, most of it the
+    /// following of its leaves. What it finds is taken out of the world
+    /// there and then, and is to be had from [`Breaker::fallen`].
+    fn look_for_loose(&self, centre: Vec3, c: [f64; 3], r: f64, touched: ([i64; 3], [i64; 3])) {
+        let (edits, matters, tx) = (self.edits.clone(), self.matters.clone(), self.fallen_tx.clone());
+        self.looking.set(self.looking.get() + 1);
+        std::thread::spawn(move || {
+            let mut phase = [Phase::Solid; 256];
+            for (p, m) in phase.iter_mut().zip(matters.0.iter()) {
+                *p = m.phase;
+            }
+            // (next to the ball taken out: its rim)
+            let rim = |p: [i64; 3]| {
+                let d2: f64 = (0..3).map(|a| (p[a] as f64 + 0.5 - c[a]).powi(2)).sum();
+                d2 > r * r && d2 <= (r + 2.0) * (r + 2.0)
+            };
+            let loose = voxel_sim::fracture::loose(&*edits, &phase, touched.0, touched.1, &rim, LOOSE_MOST, LOOSE_SLIGHT);
+            let mut fallen = Fallen { touched: None, pieces: Vec::new() };
+            if loose.is_empty() {
+                let _ = tx.send(fallen);
+                return;
+            }
+            let lo0 = [0, 1, 2].map(|a| (c[a] - r).floor() as i64);
+            let mut grids: std::collections::HashMap<[i64; 3], Box<[u8; 512]>> = Default::default();
+            let (mut blo, mut bhi) = ([i64::MAX; 3], [i64::MIN; 3]);
+            edits.edit(|layer| {
+                for thing in &loose {
+                    for p in thing.solid.iter().map(|s| &s.0).chain(&thing.slight) {
+                        layer.set(*p, 0);
+                        blo = [0, 1, 2].map(|a| blo[a].min(p[a]));
+                        bhi = [0, 1, 2].map(|a| bhi[a].max(p[a]));
+                    }
+                }
+            });
+            fallen.touched = Some((blo, bhi));
+            for (p, m) in loose.iter().flat_map(|t| &t.solid) {
+                let k = [0, 1, 2].map(|a| (p[a] - lo0[a]).div_euclid(PIECE));
+                let l = [0, 1, 2].map(|a| (p[a] - lo0[a]).rem_euclid(PIECE) as usize);
+                grids.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = *m;
+            }
+            // the largest of its pieces; crumbs are dust
+            let mut grids: Vec<([i64; 3], Box<[u8; 512]>, usize)> = grids
+                .into_iter()
+                .map(|(k, grid)| {
+                    let n = grid.iter().filter(|&&m| m != 0).count();
+                    (k, grid, n)
+                })
+                .filter(|p| p.2 >= 6)
+                .collect();
+            grids.sort_unstable_by_key(|p| (std::cmp::Reverse(p.2), p.0));
+            grids.truncate(LOOSE_PIECES);
+            // What came loose is not thrown: it goes over, away from the
+            // cut - each piece the faster the higher above the cut it
+            // was, as the top of a falling tree goes faster than its
+            // foot - and comes apart as it goes.
+            let foot = grids.iter().fold(DVec3::ZERO, |s, (k, _, _)| s + DVec3::new(k[0] as f64, 0.0, k[2] as f64))
+                / grids.len().max(1) as f64;
+            let foot = DVec3::new(
+                lo0[0] as f64 + (foot.x + 0.5) * PIECE as f64,
+                0.0,
+                lo0[2] as f64 + (foot.z + 0.5) * PIECE as f64,
+            ) * VOXEL_M as f64;
+            let away = (foot - DVec3::new(centre.x as f64, 0.0, centre.z as f64)).as_vec3();
+            let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
+            for (k, grid, _) in grids {
+                let density = |m: u8| matters.0[m as usize].density;
+                let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density)
+                else {
+                    continue;
+                };
+                let corner = [0, 1, 2].map(|a| lo0[a] + k[a] * PIECE);
+                let pos =
+                    DVec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * VOXEL_M as f64 + shape.com.as_dvec3();
+                let h = (k[0] * 73856093 ^ k[1] * 19349663 ^ k[2] * 83492791) as u32;
+                let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0;
+                let up = ((pos.y - centre.y as f64) as f32).max(0.0);
+                let lin = away * (0.45 * up).min(6.0) + Vec3::new(unit(0) - 0.5, 0.0, unit(8) - 0.5) * 0.4;
+                let ang = Vec3::new(away.z, 0.0, -away.x) * 0.6 + Vec3::new(unit(8) - 0.5, unit(16) - 0.5, unit(24) - 0.5);
+                fallen.pieces.push((pos, Arc::new(shape), lin, ang));
+            }
+            let _ = tx.send(fallen);
+        });
+    }
+
+    /// What a dig has been found to have cut loose, as a change of its
+    /// own (to be handed on as the dig's was): `wait` for every search
+    /// still going, or take what has come.
+    pub fn fallen(&self, wait: bool) -> Vec<Change> {
+        let mut out = Vec::new();
+        while self.looking.get() > 0 {
+            let got = if wait { self.fallen_rx.recv().ok() } else { self.fallen_rx.try_recv().ok() };
+            let Some(fallen) = got else { break };
+            self.looking.set(self.looking.get() - 1);
+            let Some(touched) = fallen.touched else { continue };
+            let (lo, hi) = Edited::reach(touched.0, touched.1);
+            let mut change = Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None };
+            for (pos, shape, lin, ang) in fallen.pieces.into_iter().take(self.slots) {
+                let slot = self.next.get();
+                self.next.set((slot + 1) % self.slots.max(1));
+                change.bodies.push(
+                    BodyBundle::new(shape.clone(), (self.first + slot) as u32, pos, Quat::IDENTITY).with_velocity(lin, ang),
+                );
+                change.models.push((slot, shape));
+            }
+            out.push(change);
+        }
+        out
     }
 
     /// Put a ball of `material`, `radius` metres, at `centre`.

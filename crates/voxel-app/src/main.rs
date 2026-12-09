@@ -1256,6 +1256,25 @@ fn main() -> Result<()> {
                         args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
                     );
                     change.apply(&mut sim.world);
+                    // ... and what the dig cut loose (waited for here: a
+                    // run without a window is to be the same every time)
+                    for change in breaker.fallen(true) {
+                        for (slot, shape) in &change.models {
+                            let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
+                            if models.len() <= index {
+                                models.resize(index + 1, shape.clone());
+                            }
+                            models[index] = shape.clone();
+                        }
+                        streamer.rebuild(0, change.lo, change.hi);
+                        renderer.note_changed_box(change.lo, change.hi);
+                        log::info!(
+                            "cut loose: it comes down in {} pieces ({:.1} ms after the dig began)",
+                            change.models.len(),
+                            t.elapsed().as_secs_f64() * 1e3
+                        );
+                        change.apply(&mut sim.world);
+                    }
                 }
                 None => log::warn!("--dig: nothing within 200 m of where the camera looks"),
             }

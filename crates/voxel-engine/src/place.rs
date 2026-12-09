@@ -1237,6 +1237,11 @@ impl VoxelSource for Composed {
         self.base.buried(origin, cell, mats)
     }
 
+    fn grounded(&self, origin: [i64; 3]) -> u64 {
+        // (what is placed stands on the ground; it is not the ground)
+        self.base.grounded(origin)
+    }
+
     fn child_mask(&self, origin: [i64; 3], size: i64) -> u64 {
         let mut mask = self.base.child_mask(origin, size);
         if mask == u64::MAX {

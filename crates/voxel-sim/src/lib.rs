@@ -22,7 +22,10 @@
 //!   moves, and world again once it lies still;
 //! - **liquids** ([`fluid`]): voxels of the world that run - a lake into
 //!   what is dug beside it, what is poured to the lowest place it can
-//!   reach.
+//!   reach;
+//! - **what comes loose** ([`fracture`]): a thing that is not the ground
+//!   and is no longer joined to it - a tree cut through - is found, for
+//!   whoever cut it to let fall.
 //!
 //! The dependency goes one way: this crate reads the engine's content
 //! interface and material table; the engine does not know this crate
@@ -33,6 +36,7 @@ pub mod app;
 pub mod data;
 pub mod ecs;
 pub mod fluid;
+pub mod fracture;
 pub mod physics;
 pub mod rubble;
 pub mod runner;

@@ -782,6 +782,24 @@ impl App {
                 }
                 renderer.note_changed_box(lo, hi);
             }
+            // (what a dig has been found to have cut loose - a tree gone
+            // through at the trunk - leaves the world and comes down)
+            for change in sim.breaker.fallen(false) {
+                let pieces = change.models.len();
+                let (lo, hi, models) = sim.change(change);
+                if let Some(streamer) = &self.streamer {
+                    streamer.rebuild(0, lo, hi);
+                }
+                renderer.note_changed_box(lo, hi);
+                if let Some(swap) = &mut self.swap {
+                    for (slot, shape) in &models {
+                        if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
+                            log::warn!("a piece not drawn: {e}");
+                        }
+                    }
+                }
+                log::info!("cut loose: it comes down in {pieces} pieces");
+            }
             if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
                 self.sim_said = std::time::Instant::now();
                 log::info!(

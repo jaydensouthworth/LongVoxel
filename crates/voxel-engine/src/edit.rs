@@ -132,6 +132,18 @@ impl EditLayer {
         mask
     }
 
+    /// Of the 64 voxels of the block at `origin`: those that have been
+    /// changed, to something or to nothing.
+    fn changed(&self, origin: [i64; 3]) -> u64 {
+        let mut mask = 0u64;
+        for bit in 0..64i64 {
+            if self.get([origin[0] + (bit & 3), origin[1] + ((bit >> 2) & 3), origin[2] + (bit >> 4)]).is_some() {
+                mask |= 1u64 << bit;
+            }
+        }
+        mask
+    }
+
     /// Has anything in the cube at `origin` been changed? (`size`: a power
     /// of four, the cube aligned to it.)
     pub fn any_in(&self, origin: [i64; 3], size: i64) -> bool {
@@ -296,6 +308,19 @@ impl VoxelSource for Edited {
         // (a voxel put into a cell fills the cell at every size: no
         // change of this layer's is ever too slight to show)
         self.inner.kept_empty(origin_vox, size_vox)
+    }
+
+    fn grounded(&self, origin_vox: [i64; 3]) -> u64 {
+        // (what has been put there is not the ground, and what has been
+        // taken away is not there)
+        let mut mask = self.inner.grounded(origin_vox);
+        if mask != 0 && self.any.load(Ordering::Acquire) {
+            let layer = self.layer.read().unwrap();
+            if layer.any_in(origin_vox, 4) {
+                mask &= !layer.changed(origin_vox);
+            }
+        }
+        mask
     }
 
     fn buried(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64 {

@@ -663,3 +663,134 @@ fn a_crate_asleep_in_a_trench_floats_when_the_lake_comes_in() {
     assert!(high > 30.0 * v && high < 42.0 * v, "the crate is at {} voxels", high / v);
     assert_eq!(sim.world.resource::<Flow>().awake(), 0);
 }
+
+// ---- what comes loose ----
+
+const NEEDLE: u8 = 4;
+
+/// Stone ground below 0, and on it a post of wood 4 x 4 and `tall` high
+/// at the origin, with a cuff of needles round its top. Only the stone is
+/// ground.
+struct Post {
+    tall: i64,
+}
+
+impl Post {
+    fn at(&self, p: [i64; 3]) -> u8 {
+        let [x, y, z] = p;
+        if y < 0 {
+            STONE
+        } else if y < self.tall && (0..4).contains(&x) && (0..4).contains(&z) {
+            WOOD
+        } else if (self.tall - 6..self.tall).contains(&y) && (-3..7).contains(&x) && (-3..7).contains(&z) {
+            NEEDLE
+        } else {
+            0
+        }
+    }
+}
+
+impl VoxelSource for Post {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        if o[1] + s <= 0 {
+            RegionClass::Solid(STONE)
+        } else if o[1] >= self.tall.max(0) || o[0] >= 7 || o[0] + s <= -3 || o[2] >= 7 || o[2] + s <= -3 {
+            if o[1] >= 0 { RegionClass::Empty } else { RegionClass::Mixed }
+        } else {
+            RegionClass::Mixed
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64i64 {
+            let m = self.at([o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell]);
+            if m != 0 {
+                mask |= 1 << i;
+                mats[i as usize] = m;
+            }
+        }
+        mask
+    }
+
+    fn grounded(&self, o: [i64; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64i64 {
+            if o[1] + ((i >> 2) & 3) < 0 {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+}
+
+fn post_phases() -> [Phase; 256] {
+    let mut p = phases();
+    p[NEEDLE as usize] = Phase::Nothing;
+    p
+}
+
+#[test]
+fn a_post_cut_through_comes_loose_above_the_cut_and_stands_below_it() {
+    let edits = Edited::new(Arc::new(Post { tall: 40 }));
+    let phase = post_phases();
+    // nothing is loose to begin with, though the post is not ground
+    assert!(crate::fracture::loose(&edits, &phase, [-2, 8, -2], [6, 11, 6], &|_| true, 10_000, 10_000).is_empty());
+    // a notch half through it: it still stands
+    edits.edit(|l| {
+        for y in 8..12 {
+            for z in 0..4 {
+                for x in 0..2 {
+                    l.set([x, y, z], 0);
+                }
+            }
+        }
+    });
+    assert!(crate::fracture::loose(&edits, &phase, [0, 8, 0], [1, 11, 3], &|_| true, 10_000, 10_000).is_empty());
+    // ... and the rest of the way
+    edits.edit(|l| {
+        for y in 8..12 {
+            for z in 0..4 {
+                for x in 2..4 {
+                    l.set([x, y, z], 0);
+                }
+            }
+        }
+    });
+    let loose = crate::fracture::loose(&edits, &phase, [0, 8, 0], [3, 11, 3], &|_| true, 10_000, 10_000);
+    assert_eq!(loose.len(), 1, "one thing comes loose: what is above the cut");
+    // all the wood above the cut and none below it
+    assert_eq!(loose[0].solid.len(), 4 * 4 * (40 - 12));
+    assert!(loose[0].solid.iter().all(|(p, m)| p[1] >= 12 && *m == WOOD));
+    // and the needles round its top go with it
+    assert_eq!(loose[0].slight.len(), 10 * 10 * 6 - 4 * 4 * 6);
+}
+
+#[test]
+fn what_is_built_stands_while_it_reaches_the_ground_and_a_great_thing_is_left_alone() {
+    let edits = Edited::new(Arc::new(Post { tall: 0 }));
+    let phase = post_phases();
+    // a pillar built on the ground and a slab on top of it
+    edits.edit(|l| {
+        for y in 0..10 {
+            l.set([20, y, 20], STONE);
+        }
+        for z in 16..25 {
+            for x in 16..25 {
+                l.set([x, 10, z], STONE);
+            }
+        }
+    });
+    assert!(crate::fracture::loose(&edits, &phase, [16, 0, 16], [24, 10, 24], &|_| true, 10_000, 10_000).is_empty());
+    // the pillar knocked out from under it
+    edits.edit(|l| {
+        for y in 3..6 {
+            l.set([20, y, 20], 0);
+        }
+    });
+    let loose = crate::fracture::loose(&edits, &phase, [20, 3, 20], [20, 5, 20], &|_| true, 10_000, 10_000);
+    assert_eq!(loose.len(), 1);
+    assert_eq!(loose[0].solid.len(), 9 * 9 + 4, "the slab and the top of the pillar");
+    // ... but a thing too large to break up is taken to stand
+    assert!(crate::fracture::loose(&edits, &phase, [20, 3, 20], [20, 5, 20], &|_| true, 50, 10_000).is_empty());
+}

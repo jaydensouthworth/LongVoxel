@@ -106,6 +106,19 @@ pub trait VoxelSource: Sync {
         0
     }
 
+    /// Which of the 64 voxels of the block at `origin_vox` are the ground
+    /// itself - what everything else stands on - and not something set
+    /// on it or into it: a placed model, what has been built? This is
+    /// what decides whether a thing still stands: something solid that
+    /// is not ground, and is no longer joined to any, falls
+    /// (`voxel-sim`, `fracture`). Default: everything `sample_block` and
+    /// `buried` give is ground - a world all of a piece.
+    fn grounded(&self, origin_vox: [i64; 3]) -> u64 {
+        let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+        let mask = self.sample_block(origin_vox, 1, &mut mats, &mut normal);
+        mask | self.buried(origin_vox, 1, &mut mats)
+    }
+
     /// Which of the 64 child regions of `[origin, origin + size)³` (bit =
     /// x + 4y + 16z) can hold anything at all? A source that can answer for
     /// all 64 at once - from one look at its terrain under the block, say -
