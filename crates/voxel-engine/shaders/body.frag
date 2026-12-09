@@ -15,8 +15,7 @@
 // what the sky alone would light. Decided for the voxel the surface
 // belongs to, not the pixel: a shadow in voxels, as the world's are.
 //
-// Not yet: a body's shadow on another body, its image in water, itself
-// seen through water.
+// Not yet: a body's shadow on another body, its image in water.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -157,8 +156,23 @@ void main() {
     float tHit;
     ivec3 cell;
     if (!march(m, dims, ro, rl, inv, t0, axis, tHit, cell)) discard;
-    float scene = imageLoad(tOut, ivec2(at * pc.params.zw)).r;
-    if (tHit > scene) discard;
+    ivec2 ip = ivec2(at * pc.params.zw);
+    float scene = imageLoad(tOut, ip).r;
+    // Behind what the frame shows in this pixel - but if that is water,
+    // and nothing else lies between, it is seen through the water: the
+    // eye's ray is walked on from the surface as far as the body. (Not
+    // bent at the surface as the frame's own rays are: a body lying on
+    // the bed stands a little off where the bed is drawn.)
+    float wet = 0.0; // metres of water the body is seen through
+    uint wetMat = 0u;
+    if (tHit > scene) {
+        float clearT, clearLen;
+        bool clearTop;
+        Hit past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), tHit,
+                                VOXEL_M, clearT, clearLen, wetMat, clearTop);
+        if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
+        wet = max(tHit - clearT, 0.0) * VOXEL_M;
+    }
     gl_FragDepth = tHit / (tHit + 256.0);
 
     vec3 nl = vec3(0.0);
@@ -196,5 +210,22 @@ void main() {
     vec3 bounce = pc.ambDown.rgb * (1.0 - vSky) * 0.55;
     vec3 light = pc.sunColor.rgb * (max(ndl, 0.0) * sunVis) + skyAmbient(n) * vSky + bounce;
     vec3 col = aerialPerspective(albedo * light, rd, tHit * VOXEL_M);
+    if (wet > 0.0) {
+        // Under water: what reaches the eye of it is what the water lets
+        // through on the way - the eye's way, and the sun's way down to
+        // it, as deep as the eye's way goes down and as much longer as
+        // the sun stands low - and the surface over it mirrors what it
+        // mirrors at this angle (the frame's own pixel stands for that:
+        // looked down on, it is nearly all the body; along the water,
+        // nearly all the picture that was there).
+        MaterialDef w = materials[wetMat];
+        float deep = wet * abs(rd.y);
+        vec3 through = exp(-w.absorb * (wet + deep / max(pc.sun.y, 0.25)));
+        float f = w.f0 + (1.0 - w.f0) * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 5.0);
+        vec3 shown = fromDisplay(imageLoad(frameColor, ip).rgb);
+        vec3 under = fromDisplay(tonemap(col * through));
+        outColor = vec4(toDisplay(mix(under, shown, f)), 1.0);
+        return;
+    }
     outColor = vec4(tonemap(col), 1.0);
 }

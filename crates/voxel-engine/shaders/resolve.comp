@@ -37,7 +37,12 @@
 // pixels since its last sample, not a quarter of one - flashing 0.89 and
 // 0.74, fine contrast 80% and 68%, and at a quarter of the image a frame
 // 67% and 60% for 93%: every frame of slow motion resamples the history,
-// and a history kept that long is worn smooth.
+// and a history kept that long is worn smooth. Nor does it help to have
+// the rays themselves stop a step coarser (--lod-bias 1.5 and 2, so that
+// each sample is an average already): flashing 0.71 and 0.61, but the
+// moving frame is further from the still, not nearer (mean error 7.1 and
+// 8.6 for 5.2 at a sixteenth, 6.3 and 8.3 for 3.6 at a quarter) and has
+// 75% and 65% of its fine contrast.
 #define FRESH_MOST 0.75
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
