@@ -160,7 +160,7 @@ impl GasRenderer {
             // (where the grid's corner is in the world, in cubes: what
             // makes a cube there or not belongs to its place)
             let corner =
-                [0, 1, 2].map(|a| ((p.origin_m[a] / p.cell_m as f64 * sub as f64).round() as i64).rem_euclid(4096) as f32);
+                [0, 1, 2].map(|a| ((p.origin_m[a] / p.cell_m as f64 * sub as f64).round() as i64).rem_euclid(65536) as f32);
             out.more[n] = [sub, corner[0], corner[1], corner[2]];
             if let Some((lo, hi)) = p.inner {
                 let lo = [0, 1, 2].map(|a| (lo[a] - view.eye[a]) as f32);

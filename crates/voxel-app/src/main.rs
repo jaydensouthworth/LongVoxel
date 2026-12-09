@@ -106,6 +106,9 @@ struct Args {
     /// `--dig-row <n>`: `--dig` n times over, side by side.
     dig_row: u32,
     dig: f32,
+    /// `--dig-at x,y,z`: the dig is there (metres), not where the camera
+    /// looks - to be looked at from wherever the camera is put.
+    dig_at: Option<Vec3>,
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless).
     pour: f32,
@@ -183,6 +186,7 @@ fn parse_args() -> Args {
         blast_test: 0,
         dig_row: 1,
         dig: 0.0,
+        dig_at: None,
         pour: 0.0,
         bridge: 0.0,
         cloth: false,
@@ -265,6 +269,10 @@ fn parse_args() -> Args {
             "--blast-test" => a.blast_test = val().parse().unwrap(),
             "--dig-row" => a.dig_row = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
+            "--dig-at" => {
+                let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
+                a.dig_at = Some(Vec3::new(v[0], v[1], v[2]));
+            }
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
             "--cloth" => a.cloth = true,
@@ -1391,7 +1399,7 @@ fn main() -> Result<()> {
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             let (sy, cy) = (args.yaw_deg + (k as f32 - (args.dig_row.max(1) as f32 - 1.0) * 0.5) * 6.0).to_radians().sin_cos();
             let dir = Vec3::new(cy * cp, sp, sy * cp);
-            match breaker.look(cam_pos, dir, 600.0) {
+            match args.dig_at.map(|at| (at, at)).or_else(|| breaker.look(cam_pos, dir, 600.0)) {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
                     breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });

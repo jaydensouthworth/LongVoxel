@@ -132,7 +132,7 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
             }
         }
         // Clouds stand along the mirrored ray, this side of what it met.
-        if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach);
+        if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach, false);
         col = mix(col, sky, fres);
     }
     return col;
@@ -192,6 +192,9 @@ void main() {
     bool clear = ((g.a >> 12) & 1023u) != 0u;
     vec3 col;
     float code = 0.0;
+    // (how far along the eye's ray the clouds and gases are to be laid
+    // over what it shows; negative: they are not)
+    float veilLen = -1.0;
     if (kind == 0u) {
         col = skyRadiance(dir);
         float far = 1e9; // how far the eye sees along this ray, for what clouds lie over it
@@ -215,7 +218,7 @@ void main() {
             // stood at full strength in a look through forty metres of
             // lake.)
             if (eyeInClear() && veils()) {
-                col = cloudOver(col, dir, far);
+                col = cloudOver(col, dir, far, false);
                 // (and the water between is lit as it is where the eye
                 // is: most of what it scatters towards the eye, it
                 // scatters in the first few metres)
@@ -225,7 +228,7 @@ void main() {
                                pc.sunColor.rgb * (max(pc.sun.y, 0.0) * under.x) + pc.ambUp.rgb * under.y,
                                code);
         }
-        if (veils() && !(clear && eyeInClear())) col = cloudOver(col, dir, far);
+        if (veils() && !(clear && eyeInClear())) veilLen = far;
     } else if (kind == 3u) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
@@ -343,7 +346,7 @@ void main() {
                 float through = clearMetres(g.a, VOXEL_M);
                 if (through < 0.95 * t * VOXEL_M - 0.3) {
                     col = aerialPerspective(col, dir, t * VOXEL_M);
-                    if (veils()) col = cloudOver(col, dir, t * VOXEL_M);
+                    if (veils()) col = cloudOver(col, dir, t * VOXEL_M, false);
                 }
                 // The water between is lit as it is where the eye is:
                 // most of what it scatters towards the eye, it scatters
@@ -362,7 +365,11 @@ void main() {
                                    + pc.ambUp.rgb * open.y, code);
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
-        if (veils()) col = cloudOver(col, dir, t * VOXEL_M);
+        if (veils()) veilLen = t * VOXEL_M;
     }
+    // The clouds and the gases between the eye and what it sees, laid
+    // over it: here and nowhere else with the gases' billows (weather.glsl,
+    // gasAffine).
+    if (veilLen >= 0.0) col = cloudOver(col, dir, veilLen, true);
     emit(tonemap(col), code);
 }

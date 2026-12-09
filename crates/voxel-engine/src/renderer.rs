@@ -1222,7 +1222,9 @@ impl TraceRenderer {
             wind_zone: self.wind_zones.1,
             hot_lo: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.0[0], b.0[1], b.0[2], 1.0])),
             hot_hi: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.1[0], b.1[1], b.1[2], 0.0])),
-            gas_n: self.gases.n,
+            // (and the clock the billows drift by, in seconds - over a
+            // time after which they are where they began)
+            gas_n: [self.gases.n[0], (setup.time_s % 2048.0) as f32, 0.0, 0.0],
             gas_lo: self.gases.lo,
             gas_colour: self.gases.colour,
             gas_from: self.gases.from,
