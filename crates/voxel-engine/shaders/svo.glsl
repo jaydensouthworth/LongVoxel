@@ -69,6 +69,14 @@ uint popBelow(uvec2 m, uint b) {
 
 // Any of the 8 cells of a 2x2x2 octant set? Bit layout is x + 4y + 16z,
 // so one octant is the pattern 0x00330033 shifted within a 32-bit half.
+// (Tried, 2026-12-08: an octant counted as filled only if one pair of its
+// cells along the ray's main axis is - a pair chosen by where the octant
+// is - so that an octant of something sparse, a crown in cells each
+// filled as often as a ray meets a bough, hides what its cells hide and
+// not everything. A forest seen in octants (ray footprints of 2, 8 and
+// 32 voxels) against the same forest in voxels: mean colour within 2/255
+// either way at 2 and 8, 13/255 dark either way at 32. The octants are
+// not what darkens it, and the pairs cost the benchmark flight 0.09 ms.)
 bool octantHas(uvec2 m, ivec3 o) {
     uint w = o.z == 0 ? m.x : m.y;
     return (w & (0x00330033u << uint(o.x * 2 + o.y * 8))) != 0u;

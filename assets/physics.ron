@@ -26,6 +26,7 @@
         "grass-sward-bloom":  (density: 1400.0, friction: 0.65, restitution: 0.02),
         "meadow-sward":       (density: 1400.0, friction: 0.65, restitution: 0.02),
         "meadow-sward-bloom": (density: 1400.0, friction: 0.65, restitution: 0.02),
+        "forest-floor-sward": (density: 1300.0, friction: 0.65, restitution: 0.02),
         "moss":          (density: 1200.0, friction: 0.60, restitution: 0.01),
         "needle-litter": (density: 900.0,  friction: 0.60, restitution: 0.01),
         "sand":          (density: 1600.0, friction: 0.60, restitution: 0.01),

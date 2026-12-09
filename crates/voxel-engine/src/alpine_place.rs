@@ -127,16 +127,16 @@ impl Placements for Forest {
 
 /// The scene's ground alone, with everything that stands on it placed by
 /// the engine: boulders, and the forest.
-pub fn compose_all(seed: u64) -> Composed {
+pub fn compose_all(seed: u64, forest: bool) -> Composed {
     let ground = Arc::new(AlpineSource::new(seed).ground_only());
     let trees = tree_prefabs();
     let widest = trees.iter().map(|m| m.dims()[0].max(m.dims()[2])).max().unwrap_or(1) as f64
         * INST_VOX as f64
         * ground.voxel_m();
     let (models, scatter) = boulders(ground.clone());
-    Composed::over_base(ground.clone(), INST_VOX, 0x51A6)
-        .with(models, scatter)
-        .with(trees, Arc::new(Forest { src: ground, widest }))
+    let all = Composed::over_base(ground.clone(), INST_VOX, 0x51A6).with(models, scatter);
+    // (`forest: false`: the ground bare of trees, to look at)
+    if forest { all.with(trees, Arc::new(Forest { src: ground, widest })) } else { all }
 }
 
 /// The scene's ground - with its forest, as the scene itself draws it -

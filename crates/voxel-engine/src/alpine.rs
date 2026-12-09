@@ -43,6 +43,9 @@ pub mod mat {
     pub const GRASS_SWARD_BLOOM: u8 = 28;
     pub const MEADOW_SWARD: u8 = 29;
     pub const MEADOW_SWARD_BLOOM: u8 = 30;
+    /// The forest's floor with what grows on it, as one colour: needle
+    /// litter and moss under the same blades.
+    pub const FLOOR_SWARD: u8 = 31;
 }
 
 /// The alpine scene's material table (linear albedo).
@@ -92,6 +95,11 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::GRASS_SWARD_BLOOM, "grass-sward-bloom", M::foliage([0.1285, 0.1873, 0.0521], 0.30, 0.35));
     r.set(mat::MEADOW_SWARD, "meadow-sward", M::foliage([0.1301, 0.1876, 0.0533], 0.28, 0.40));
     r.set(mat::MEADOW_SWARD_BLOOM, "meadow-sward-bloom", M::foliage([0.1397, 0.1936, 0.0556], 0.28, 0.40));
+    // The forest's floor the same way: the blades stand on it as they do
+    // on turf, and the quarter of it that shows between them is litter,
+    // one part in six of it moss. (Left as litter, the ground between
+    // trees a ring further out was brown where it is green close by.)
+    r.set(mat::FLOOR_SWARD, "forest-floor-sward", M::foliage([0.1445, 0.1747, 0.0553], 0.30, 0.30));
     r
 }
 
@@ -2730,7 +2738,11 @@ impl VoxelSource for AlpineSource {
                                 self.seed ^ 0xD127,
                             );
                             if density > 0.34 + 0.24 * hashf(dh) {
-                                m = if hashf(dh.rotate_left(29)) < 0.16 {
+                                m = if !exact && hc >= self.water_level {
+                                    // (a coarse cell stands for the
+                                    // blades on it too, as on turf)
+                                    mat::FLOOR_SWARD
+                                } else if hashf(dh.rotate_left(29)) < 0.16 {
                                     mat::MOSS
                                 } else {
                                     mat::LITTER

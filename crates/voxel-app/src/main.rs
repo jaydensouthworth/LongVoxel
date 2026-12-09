@@ -93,7 +93,8 @@ struct Args {
     no_effects: bool,
     /// The scene's ground alone, without what it places over it.
     no_placed: bool,
-    placed_forest: bool,
+    no_forest: bool,
+    scene_forest: bool,
     /// No simulation beside the viewer.
     no_sim: bool,
     /// Headless: bodies let fall ahead of the camera, and steps simulated
@@ -158,7 +159,8 @@ fn parse_args() -> Args {
         tour_stop: None,
         no_effects: false,
         no_placed: false,
-        placed_forest: false,
+        no_forest: false,
+        scene_forest: false,
         no_sim: false,
         bodies: 0,
         sim_steps: 360,
@@ -229,7 +231,10 @@ fn parse_args() -> Args {
             "--no-stream" => a.no_stream = true,
             "--no-effects" => a.no_effects = true,
             "--no-placed" => a.no_placed = true,
-            "--placed-forest" => a.placed_forest = true,
+            "--no-forest" => a.no_forest = true,
+            "--scene-forest" => a.scene_forest = true,
+            // (what the default now is)
+            "--placed-forest" => {}
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
@@ -287,7 +292,14 @@ fn cached_world(
         Some(w) => w,
         None => {
             log::info!("generating {what} world...");
-            let w = build_world(source, params, registry);
+            let w = match voxel_engine::world::try_build_world(source, params, registry) {
+                Ok(w) => w,
+                Err(e) => {
+                    // (given up before the machine ran out of memory)
+                    log::error!("{what} world not built: {e}");
+                    std::process::exit(2);
+                }
+            };
             let built = t.elapsed().as_secs_f32();
             if std::env::var_os("LV_WORLD_HASH").is_some() {
                 // (diagnostic: a number that is the same for the same
@@ -625,6 +637,17 @@ fn main() -> Result<()> {
             [pos.x as f64, pos.y as f64, pos.z as f64],
         )
     };
+    // (--gen-bias: the size on screen, in pixels, of the voxels the
+    // world is generated down to around its build point. SMALLER IS
+    // FINER, and a world twice as fine is about four times the blocks:
+    // 0.25 is sixteen times the default world, which no desktop holds.)
+    if args.gen_bias < 0.99 {
+        log::warn!(
+            "--gen-bias {}: a world about {:.0} times as large as the default (smaller is finer)",
+            args.gen_bias,
+            1.0 / (args.gen_bias * args.gen_bias)
+        );
+    }
     let gen_angle = (pix_angle * args.gen_bias) as f64;
     // the scene's guided tour, and (--tour-stop) one stop of it to stand at
     let tour = voxel_engine::alpine_effects::alpine_tour(
@@ -677,7 +700,15 @@ fn main() -> Result<()> {
         format!(
             "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
             args.seed, args.depth, angle, pos.x, pos.y, pos.z,
-            if args.no_placed { "|ground only" } else if args.placed_forest { "|forest placed" } else { "" }
+            if args.no_placed {
+                "|scene alone"
+            } else if args.scene_forest {
+                "|scene forest"
+            } else if args.no_forest {
+                "|placed, no forest"
+            } else {
+                "|placed"
+            }
         )
     };
     let near_params = |angle: f64| BuildParams {
@@ -690,15 +721,17 @@ fn main() -> Result<()> {
         gen_angle: angle,
         prefabs: None,
     };
-    // The near world: the scene's ground, with what the scene places
-    // through the engine's placement layer laid over it. (The far tree is
-    // the ground alone: nothing placed this way is a pixel from there.)
+    // The near world: the scene's ground alone, with everything that
+    // stands on it - its forest, its boulders - placed through the
+    // engine's placement layer, which makes every coarser view of them.
+    // (`--scene-forest`: the forest as the scene's own source draws it,
+    // stand-ins and all, to compare; `--no-placed`: that, and nothing
+    // placed. The far tree, beyond the near one's 32 km, is still the
+    // scene's own.)
     let world_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
         near_src.clone()
-    } else if args.placed_forest {
-        // (the forest too placed by the engine, and none of the scene's
-        // own stand-ins for it: `--placed-forest`, to compare)
-        Arc::new(voxel_engine::alpine_place::compose_all(args.seed as u64))
+    } else if !args.scene_forest {
+        Arc::new(voxel_engine::alpine_place::compose_all(args.seed as u64, !args.no_forest))
     } else {
         Arc::new(voxel_engine::alpine_place::compose(near_src.clone()))
     };
