@@ -201,6 +201,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
             .unwrap_or(0.2)
             .clamp(0.0, 5.0)
             * 1e-3,
+        acts: None,
         gap_on: true,
         gap_frames: 0,
         presented_before: false,
@@ -271,6 +272,7 @@ struct App {
     /// where it is waited out): its length in seconds (0: never), whether
     /// the frames are heavy enough for it to be on, and in how many
     /// frames it was.
+    acts: Option<Vec<(f32, KeyCode)>>,
     frame_gap: f32,
     gap_on: bool,
     gap_frames: u64,
@@ -298,6 +300,68 @@ struct App {
 }
 
 impl App {
+
+    /// The world changed where the camera looks, by a key or (a test:
+    /// LV_VIEW_ACTS) by the clock.
+    fn change_world(&mut self, code: KeyCode) {
+        // The world changed where the camera
+        // looks: F digs a spadeful, R blasts
+        // a crater, T puts a ball of rock
+        // there, Y a ball of water, which
+        // runs off. What was solid breaks
+        // into pieces the simulation takes.
+        if let Some(sim) = &self.cfg.sim {
+            let dir = self.cam.basis().z_axis;
+            match sim.breaker.look(self.cam.pos, dir, 150.0) {
+                Some((hit, before)) => {
+                    let change = match code {
+                        KeyCode::KeyF => sim.breaker.dig(hit, 0.6, 3.0, 24),
+                        KeyCode::KeyR => sim.breaker.dig(hit, 2.2, 9.0, 96),
+                        KeyCode::KeyY => {
+                            sim.breaker.fill(before + Vec3::Y * 0.6, 0.5, voxel_engine::alpine::mat::WATER)
+                        }
+                        _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
+                    };
+                    let (lo, hi, models) = sim.change(change);
+                    if let Some(streamer) = &self.streamer {
+                        streamer.rebuild(0, lo, hi);
+                    }
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.note_changed_box(lo, hi);
+                    }
+                    // (what it throws up: dust
+                    // from a spade, smoke and
+                    // dust from a blast - if
+                    // the scene has them)
+                    if let Some(swap) = self.swap.as_mut() {
+                        let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
+                        let throws: &[(&str, f32)] = match code {
+                            KeyCode::KeyF => &[("dust", 1.0)],
+                            KeyCode::KeyR => &[("smoke", 1.0), ("dust", 3.0)],
+                            _ => &[],
+                        };
+                        for (name, scale) in throws {
+                            if let Some(effect) = self.cfg.effects.effect_named(name) {
+                                swap.particles.burst(effect, at, *scale);
+                            }
+                        }
+                    }
+                    if let Some(swap) = &mut self.swap {
+                        for (slot, shape) in &models {
+                            if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
+                                log::warn!("a piece not drawn: {e}");
+                            }
+                        }
+                    }
+                    log::info!(
+                        "the world changed at {:.1},{:.1},{:.1}: {} pieces broke off",
+                        hit.x, hit.y, hit.z, models.len()
+                    );
+                }
+                None => log::info!("nothing within 150 m to change"),
+            }
+        }
+    }
     fn create_swapchain(&mut self) -> Result<()> {
         let gpu = self.gpu.as_mut().unwrap();
         let window = self.window.as_ref().unwrap();
@@ -618,6 +682,41 @@ impl App {
                 self.cfg.tour[stop].caption
             ));
         }
+    }
+
+    /// (a test: LV_VIEW_ACTS="2:R,4:F,6:Y,9:Q" has those keys' changes to
+    /// the world made that many seconds after the first frame, and Q
+    /// ends the run: true when it is to end)
+    fn scripted_acts(&mut self) -> bool {
+        if self.acts.is_none() {
+            let mut acts: Vec<(f32, KeyCode)> = std::env::var("LV_VIEW_ACTS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|a| {
+                    let (t, k) = a.split_once(':')?;
+                    let code = match k.trim() {
+                        "F" => KeyCode::KeyF,
+                        "R" => KeyCode::KeyR,
+                        "T" => KeyCode::KeyT,
+                        "Y" => KeyCode::KeyY,
+                        "Q" => KeyCode::KeyQ,
+                        _ => return None,
+                    };
+                    Some((t.trim().parse().ok()?, code))
+                })
+                .collect();
+            acts.sort_by(|a, b| b.0.total_cmp(&a.0));
+            self.acts = Some(acts);
+        }
+        let now = self.time0.elapsed().as_secs_f32();
+        while self.acts.as_ref().is_some_and(|a| a.last().is_some_and(|x| x.0 <= now)) {
+            let (_, code) = self.acts.as_mut().unwrap().pop().unwrap();
+            if code == KeyCode::KeyQ {
+                return true;
+            }
+            self.change_world(code);
+        }
+        false
     }
 
     fn draw(&mut self) -> Result<()> {
@@ -1452,63 +1551,7 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyT | KeyCode::KeyY => {
-                                    // The world changed where the camera
-                                    // looks: F digs a spadeful, R blasts
-                                    // a crater, T puts a ball of rock
-                                    // there, Y a ball of water, which
-                                    // runs off. What was solid breaks
-                                    // into pieces the simulation takes.
-                                    if let Some(sim) = &self.cfg.sim {
-                                        let dir = self.cam.basis().z_axis;
-                                        match sim.breaker.look(self.cam.pos, dir, 150.0) {
-                                            Some((hit, before)) => {
-                                                let change = match code {
-                                                    KeyCode::KeyF => sim.breaker.dig(hit, 0.6, 3.0, 24),
-                                                    KeyCode::KeyR => sim.breaker.dig(hit, 2.2, 9.0, 96),
-                                                    KeyCode::KeyY => {
-                                                        sim.breaker.fill(before + Vec3::Y * 0.6, 0.5, voxel_engine::alpine::mat::WATER)
-                                                    }
-                                                    _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
-                                                };
-                                                let (lo, hi, models) = sim.change(change);
-                                                if let Some(streamer) = &self.streamer {
-                                                    streamer.rebuild(0, lo, hi);
-                                                }
-                                                if let Some(renderer) = self.renderer.as_mut() {
-                                                    renderer.note_changed_box(lo, hi);
-                                                }
-                                                // (what it throws up: dust
-                                                // from a spade, smoke and
-                                                // dust from a blast - if
-                                                // the scene has them)
-                                                if let Some(swap) = self.swap.as_mut() {
-                                                    let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
-                                                    let throws: &[(&str, f32)] = match code {
-                                                        KeyCode::KeyF => &[("dust", 1.0)],
-                                                        KeyCode::KeyR => &[("smoke", 1.0), ("dust", 3.0)],
-                                                        _ => &[],
-                                                    };
-                                                    for (name, scale) in throws {
-                                                        if let Some(effect) = self.cfg.effects.effect_named(name) {
-                                                            swap.particles.burst(effect, at, *scale);
-                                                        }
-                                                    }
-                                                }
-                                                if let Some(swap) = &mut self.swap {
-                                                    for (slot, shape) in &models {
-                                                        if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
-                                                            log::warn!("a piece not drawn: {e}");
-                                                        }
-                                                    }
-                                                }
-                                                log::info!(
-                                                    "the world changed at {:.1},{:.1},{:.1}: {} pieces broke off",
-                                                    hit.x, hit.y, hit.z, models.len()
-                                                );
-                                            }
-                                            None => log::info!("nothing within 150 m to change"),
-                                        }
-                                    }
+                                    self.change_world(code);
                                 }
                                 KeyCode::KeyV => {
                                     // the long view and back: from a
@@ -1584,6 +1627,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 if self.swap.is_some() {
+                    if self.scripted_acts() {
+                        el.exit();
+                    }
                     if let Err(e) = self.draw() {
                         log::error!("draw failed: {e:#}");
                         el.exit();
