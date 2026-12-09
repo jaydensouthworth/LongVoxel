@@ -51,6 +51,9 @@ const SEEN_SLOTS: usize = 1 << 15;
 /// Most pixels that can be traced out of turn in one frame (HOLE_CAP in
 /// frame.glsl).
 const HOLE_CAP: u32 = 1 << 18;
+/// How many places of the holes' list are walked with the pattern's rays
+/// (HOLES_WITH in frame.glsl).
+const HOLES_WITH: u32 = 16384;
 /// The same with one pixel of every 2x2 traced per frame (a 32-frame
 /// cycle; NEAR_HOLD is 40 there).
 const REST_WARMUP_QUARTER: u32 = 34;
@@ -1548,12 +1551,15 @@ impl TraceRenderer {
             // (each of the two walks its tiles of the list - the scheduler
             // divided them, the hole pass counted the groups - and its
             // share of the holes; nothing of one waits on the other)
+            // (The plain walk takes the first of the holes in the same
+            // dispatch as its tiles, ahead of them - frame.glsl,
+            // HOLES_WITH - and what holes there are past those after.)
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
-            list_params(0, 0);
-            d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
+            list_params(0, 2);
+            d.cmd_dispatch(cb, HOLES_WITH / 64 + tiles_x * tiles_y * 16, 1, 1);
             stamp(13);
-            list_params(hole_base, 1);
-            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
+            list_params(hole_base + HOLES_WITH, 1);
+            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 32);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_sway_pipeline);
             list_params(0, 0);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 48);

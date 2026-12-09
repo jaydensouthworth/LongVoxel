@@ -203,6 +203,16 @@ float mirrorDepth(float alpha) {
 // Pixels history could not supply are queued and traced the next frame,
 // whatever the pattern says. Their rays live after the tile list.
 const uint HOLE_CAP = 1u << 18;
+// The first of them are walked in the same dispatch as the pattern's
+// rays, ahead of those (trace.comp): this many places of their list,
+// empty ones among them. A walk of their own, after the pattern's, took
+// as long as its slowest ray - a ray that history could tell nothing
+// about, a silhouette's, some hundreds of steps one after another - with
+// most of the GPU idle beside it: 0.12-0.15 ms of every frame, for four
+// to eight thousand rays. (Sorted by where they are on the screen they
+// cost the same: it was never how they were grouped.) Holes past these
+// keep a walk of their own.
+const uint HOLES_WITH = 16384u;
 uint holeBase() {
     uvec2 res = uvec2(pc.params.zw);
     return ((res.x + 31u) / 32u) * ((res.y + 31u) / 32u) * 1024u;

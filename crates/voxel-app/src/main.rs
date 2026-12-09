@@ -1928,9 +1928,12 @@ fn main() -> Result<()> {
             let text: String = times
                 .iter()
                 .map(|t| {
+                    // (after the total: the trace's parts, as the viewer
+                    // writes them)
                     format!(
-                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
-                        t.schedule, t.trace, t.light, t.shade, t.resolve, t.total()
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                        t.schedule, t.trace, t.light, t.shade, t.resolve, t.total(),
+                        t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4]
                     )
                 })
                 .collect();

@@ -135,8 +135,12 @@ layout(std430, binding = 33) writeonly buffer SeenCells { uint seenCells[]; };
 const uint SEEN_SLOTS = 32768u;
 layout(push_constant) uniform PassParams {
     uint rayBase; // first entry of the list this dispatch traces
-    uint unused;
+    uint list;    // 2: the first HOLES_WITH of the holes' rays, then the pattern's (frame.glsl)
 } pp;
+// Where in the list this invocation's ray is: the first entry of its
+// part of the list (0: the pattern's rays), and which of those.
+uint rayBase;
+uint rayIndex;
 
 #ifdef TRACE_STATS
 // What the rays did, summed (see TraceStats in renderer.rs).
@@ -165,18 +169,24 @@ uint packAlbedo(vec3 a, uint kind) {
 }
 
 void storeDepth(ivec2 ip, ivec2 gAt, float t) {
-    if (pp.rayBase == 0u) imageStore(tRay, gAt, vec4(t));
+    if (rayBase == 0u) imageStore(tRay, gAt, vec4(t));
     else imageStore(tOut, ip, vec4(t));
 }
 
 void main() {
+    rayBase = pp.rayBase;
+    rayIndex = gl_GlobalInvocationID.x;
 #ifdef SWAY_PASS
     // (this pass's rays are in the list's second copy: those of the tiles
     // that are its to trace, and the rays traced out of turn that are)
-    if (pp.rayBase == 0u && (tilePass[gl_GlobalInvocationID.x >> 10] & 1u) == 0u) return;
-    RayEntry entry = rays[swayBase() + pp.rayBase + gl_GlobalInvocationID.x];
+    if (rayBase == 0u && (tilePass[rayIndex >> 10] & 1u) == 0u) return;
+    RayEntry entry = rays[swayBase() + rayBase + rayIndex];
 #else
-    RayEntry entry = rays[pp.rayBase + gl_GlobalInvocationID.x];
+    if (pp.list == 2u) {
+        if (rayIndex < HOLES_WITH) rayBase = holeBase();
+        else rayIndex -= HOLES_WITH;
+    }
+    RayEntry entry = rays[rayBase + rayIndex];
 #endif
     if (entry.pix == 0xFFFFFFFFu) return;
     uvec2 pix = uvec2(entry.pix & 0xFFFu, entry.pix >> 16);
@@ -255,8 +265,8 @@ void main() {
     // (a ray of the pattern that has come where swaying voxels can reach
     // it says so for its tile: next frame the tile is the sway pass's
     // again)
-    if (pp.rayBase == 0u && swayT < 1e29) {
-        tilePass[TILE_MET + (gl_GlobalInvocationID.x >> 10)] = uint(pc.misc.x);
+    if (rayBase == 0u && swayT < 1e29) {
+        tilePass[TILE_MET + (rayIndex >> 10)] = uint(pc.misc.x);
     }
 #endif
     uint iters = hit.iters;
@@ -357,7 +367,7 @@ void main() {
 #ifdef TRACE_STATS
     {
         uint it = min(iters, 4096u);
-        uint b = pp.rayBase == 0u ? 0u : 32u; // the main list, the holes
+        uint b = rayBase == 0u ? 0u : 32u; // the main list, the holes
         atomicAdd(traceStats[b + 0u], 1u);
         atomicAdd(traceStats[b + 1u], it);
         atomicAdd(traceStats[b + 2u], subgroupMax(it));
@@ -429,7 +439,7 @@ void main() {
         }
     }
     // where this ray's G-buffer entry goes (see gbufCell)
-    ivec2 gAt = pp.rayBase == 0u ? gbufCell(pix) : gbufHole(gl_GlobalInvocationID.x);
+    ivec2 gAt = rayBase == 0u ? gbufCell(pix) : gbufHole(rayBase - holeBase() + rayIndex);
     uint clearWord = packClear(clearT, clearLen, clearMat, clearTop);
     // What history follows, and what later rays must start in front of,
     // is the first thing the eye meets: the surface of the water, not

@@ -30,6 +30,10 @@ void main() {
         holeArgs[0] = (n + 63u) / 64u;
         holeArgs[1] = 1u;
         holeArgs[2] = 1u;
+        // (the trace of those past the first HOLES_WITH: at 8)
+        holeArgs[8] = (max(n, HOLES_WITH) - HOLES_WITH + 63u) / 64u;
+        holeArgs[9] = 1u;
+        holeArgs[10] = 1u;
         holeArgs[4] = (n + 127u) / 128u;
         holeArgs[5] = 1u;
         holeArgs[6] = 1u;
@@ -45,8 +49,9 @@ void main() {
     e.tGap0 = 1e30;
     e.tGap1 = 1e30;
     if (i >= n) {
-        // pad the last group of either pass with empty slots
-        if (i < ((n + 127u) & ~127u)) {
+        // pad the last group of either pass with empty slots - and the
+        // places walked with the pattern's rays whether filled or not
+        if (i < max((n + 127u) & ~127u, HOLES_WITH)) {
             rays[holeBase() + i] = e;
             rays[swayBase() + holeBase() + i] = e;
         }
