@@ -187,6 +187,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         body_list: Vec::new(),
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
+        present_calls: Vec::new(),
         last_submit: Instant::now(),
         gpu_expect: 0.0,
         dumped: false,
@@ -244,6 +245,8 @@ struct App {
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
+    /// What each call to present took, ms (the wait for the frame apart).
+    present_calls: Vec<f32>,
     last_submit: Instant,
     gpu_expect: f32,
     dumped: bool,
@@ -981,9 +984,11 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
+                let t_call = Instant::now();
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
                 }
+                self.present_calls.push(t_call.elapsed().as_secs_f32() * 1e3);
             }
             let t_presented = Instant::now();
 
@@ -1503,6 +1508,15 @@ impl ApplicationHandler for App {
                     };
                     log::info!("BENCH cpu, all frames:  {}", line(&mean_all));
                     log::info!("BENCH cpu, slowest 1%:  {}", line(&mean_worst));
+                }
+                if self.awake_wait && self.present_calls.len() > 200 {
+                    let mut c = self.present_calls[self.present_calls.len() / 4..].to_vec();
+                    c.sort_by(|a, b| a.total_cmp(b));
+                    let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];
+                    log::info!(
+                        "BENCH the present call itself, once its frame is done: median {:.2} ms, slowest 10% {:.2}, slowest 1% {:.2}",
+                        q(0.5), q(0.9), q(0.99)
+                    );
                 }
                 // GPU-side view of the same frames: where the time goes
                 let g = &self.gpu_times[skip.min(self.gpu_times.len())..];
