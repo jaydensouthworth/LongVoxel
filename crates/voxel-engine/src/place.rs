@@ -36,11 +36,32 @@ pub struct Placement {
     pub origin: [i64; 3],
 }
 
+/// How thickly models stand over a stretch of ground.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stand {
+    /// Models to a voxel's square of ground, on average over the stretch.
+    pub per_area: f32,
+    /// Which models, and the share of each (adding up to 1).
+    pub models: Vec<(u32, f32)>,
+    /// The lowest and the highest the ground lies in it, voxels.
+    pub ground: [f64; 2],
+}
+
 /// Where models stand.
 pub trait Placements: Send + Sync {
     /// Every placement whose corner lies in the box from `min` up to (not
     /// including) `max`.
     fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>);
+
+    /// For a stretch of ground too wide to list what stands on it (x and
+    /// z from `min` up to `max`): how thickly models stand there. `None`:
+    /// there is no saying short of listing them - which is right for
+    /// models placed one by one. (A stand that misses what stands in a
+    /// corner of a wide stretch costs that corner its models until the
+    /// stretch is seen from near enough to be listed.)
+    fn stand(&self, _min: [i64; 2], _max: [i64; 2]) -> Option<Stand> {
+        None
+    }
 }
 
 /// Placements listed one by one.
@@ -215,6 +236,19 @@ pub struct ModelLod {
     levels: Vec<Vec<LodCell>>,
     /// Which blocks hold any voxel.
     solid: Vec<bool>,
+    /// For cells larger than a block (4, 16, ... blocks, until one holds
+    /// the model's height): the model in slices that tall, from its foot
+    /// up - how much ground each slice covers seen from above (voxels
+    /// squared), and what of.
+    bands: Vec<Vec<Band>>,
+}
+
+/// A slice of a model, as it covers the ground under it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Band {
+    pub area: f32,
+    pub mats: [u8; 3],
+    pub share: [u8; 3],
 }
 
 impl ModelLod {
@@ -232,6 +266,9 @@ impl ModelLod {
             .map(|c| vec![LodCell::default(); ((dims[0] * dims[1] * dims[2]) * (block / c).pow(3)) as usize])
             .collect();
         let mut solid = vec![false; (dims[0] * dims[1] * dims[2]) as usize];
+        // each block seen from above: a bit a column of its voxels
+        let words = b * b / 64;
+        let mut above = vec![0u64; (dims[0] * dims[1] * dims[2]) as usize * words];
         let mut vox = vec![0u8; b * b * b];
         for bz in 0..dims[2] {
             for by in 0..dims[1] {
@@ -255,9 +292,17 @@ impl ModelLod {
                             }
                         }
                     }
-                    solid[(bx + dims[0] * (by + dims[1] * bz)) as usize] = any;
+                    let index = (bx + dims[0] * (by + dims[1] * bz)) as usize;
+                    solid[index] = any;
                     if !any {
                         continue;
+                    }
+                    for z in 0..b {
+                        for x in 0..b {
+                            if (0..b).any(|y| vox[x + b * (y + b * z)] != 0) {
+                                above[index * words + (x + b * z) / 64] |= 1u64 << ((x + b * z) % 64);
+                            }
+                        }
                     }
                     for (l, &c) in sizes.iter().enumerate() {
                         let per = (block / c) as usize;
@@ -276,7 +321,70 @@ impl ModelLod {
                 }
             }
         }
-        Self { dims, block, levels, solid }
+        let mut lod = Self { dims, block, levels, solid, bands: Vec::new() };
+        // slices 4, 16, ... blocks tall
+        let mut tall = 4i64;
+        loop {
+            let mut slices = Vec::new();
+            for y0 in (0..dims[1]).step_by(tall as usize) {
+                let top = lod.levels.last().unwrap();
+                let mut hist = [0f32; 256];
+                let mut area = 0f32;
+                let mut seen = vec![0u64; words];
+                for bz in 0..dims[2] {
+                    for bx in 0..dims[0] {
+                        // the ground this column of blocks covers: where
+                        // any of them has a voxel over it (one under
+                        // another covers no more - a trunk is as wide
+                        // however tall)
+                        seen.fill(0);
+                        for by in y0..(y0 + tall).min(dims[1]) {
+                            let index = (bx + dims[0] * (by + dims[1] * bz)) as usize;
+                            for (s, a) in seen.iter_mut().zip(&above[index * words..(index + 1) * words]) {
+                                *s |= a;
+                            }
+                            let c = top[index];
+                            for i in 0..3 {
+                                hist[c.mats[i] as usize] += c.cover[1] as f32 * c.share[i] as f32;
+                            }
+                        }
+                        area += seen.iter().map(|w| w.count_ones()).sum::<u32>() as f32;
+                    }
+                }
+                let (mats, share) = shares(&hist);
+                slices.push(Band { area, mats, share });
+            }
+            lod.bands.push(slices);
+            if tall >= dims[1] {
+                break;
+            }
+            tall *= 4;
+        }
+        lod
+    }
+
+    /// The slice of the model that a cell of `size` voxels (more than a
+    /// block) holds whose foot is `up` voxels above the model's.
+    pub fn band(&self, up: i64, size: i64) -> Band {
+        if up < 0 {
+            return Band::default();
+        }
+        let mut tall = 4 * self.block;
+        let mut k = 0;
+        while tall < size && k + 1 < self.bands.len() {
+            tall *= 4;
+            k += 1;
+        }
+        if tall < size {
+            // (a cell taller than the tallest slice kept holds all of it)
+            return if up == 0 { self.bands[k][0] } else { Band::default() };
+        }
+        self.bands[k].get((up / tall) as usize).copied().unwrap_or_default()
+    }
+
+    /// How high the model stands, voxels.
+    pub fn height(&self) -> i64 {
+        self.dims[1] * self.block
     }
 
     /// Does the block at `b` (in blocks from the model's corner) hold a
@@ -464,6 +572,96 @@ impl Composed {
     }
 }
 
+/// Cubes wider than this (voxels) are not listed if the placements can
+/// say how thickly models stand: sixteen metres.
+const LIST_MOST: i64 = 256;
+
+impl Composed {
+    /// How thickly models stand over the cube at `origin`, if it is one
+    /// to go by that and the placements can say; and whether any can
+    /// reach into it.
+    fn stand(&self, origin: [i64; 3], size: i64) -> Option<(Stand, bool)> {
+        if size <= LIST_MOST {
+            return None;
+        }
+        let st = self.placed.stand([origin[0], origin[2]], [origin[0] + size, origin[2] + size])?;
+        let reaches = st.per_area > 0.0
+            && (origin[1] as f64) < st.ground[1] + self.reach[1] as f64
+            && (origin[1] + size) as f64 > st.ground[0] - self.block as f64;
+        Some((st, reaches))
+    }
+
+    /// A coarse block by how thickly models stand. Where the models are
+    /// short beside the cell, the cell the ground is in shows them as
+    /// often as they cover it seen from above; where they are tall, the
+    /// cells over the ground are the models' slices at their heights,
+    /// each there as often as a line down through it would meet one.
+    fn strew(&self, st: &Stand, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], mask: &mut u64) {
+        let base = *mask;
+        let tallest = st.models.iter().map(|&(m, _)| self.lod(m).height()).max().unwrap_or(0);
+        let tint = 2 * tallest <= cell;
+        // (the top of the cell the ground is in, where the base has no
+        // ground in this block to say)
+        let over_ground = (0.5 * (st.ground[0] + st.ground[1]) / cell as f64).ceil() as i64 * cell;
+        let mut likeliest = (0f32, 0usize, 0u8);
+        let mut placed_any = false;
+        for col in 0..16usize {
+            let (x, z) = (col & 3, col >> 2);
+            let top = (0..4usize).rev().find(|y| (base >> (x + 4 * y + 16 * z)) & 1 == 1);
+            let (rows, foot) = match (tint, top) {
+                (true, Some(y)) => (y..y + 1, origin[1] + y as i64 * cell),
+                (true, None) => continue,
+                (false, Some(y)) => (y + 1..4, origin[1] + (y as i64 + 1) * cell),
+                (false, None) => (0..4, over_ground),
+            };
+            for y in rows {
+                let bit = x + 4 * y + 16 * z;
+                let up = origin[1] + y as i64 * cell - foot;
+                if up < 0 || up >= tallest.max(1) {
+                    continue;
+                }
+                // the models' slices at this height, each as thick on
+                // the ground as it stands
+                let mut cover = 0f32;
+                for &(m, w) in &st.models {
+                    cover += w * self.lod(m).band(up, cell).area;
+                }
+                let chance = 1.0 - (-st.per_area * cover).exp();
+                if chance <= 0.0 {
+                    continue;
+                }
+                let at = [origin[0] + x as i64 * cell, origin[1] + y as i64 * cell, origin[2] + z as i64 * cell];
+                let h = hash3(at, self.seed ^ cell as u64);
+                // which model's, by how much of the cover is its
+                let mut pick = unit(mix(h ^ 5)) * cover;
+                let mut band = Band::default();
+                for &(m, w) in &st.models {
+                    band = self.lod(m).band(up, cell);
+                    pick -= w * band.area;
+                    if pick < 0.0 {
+                        break;
+                    }
+                }
+                let of = LodCell { cover: [0; 3], mats: band.mats, share: band.share }.pick(unit(mix(h)));
+                if of == 0 {
+                    continue;
+                }
+                if unit(h) < chance {
+                    *mask |= 1u64 << bit;
+                    mats[bit] = of;
+                    placed_any = true;
+                } else if chance > likeliest.0 {
+                    likeliest = (chance, bit, of);
+                }
+            }
+        }
+        if *mask == 0 && !placed_any && likeliest.0 > 0.0 {
+            *mask = 1u64 << likeliest.1;
+            mats[likeliest.1] = likeliest.2;
+        }
+    }
+}
+
 impl VoxelSource for Composed {
     fn instance_block(&self) -> i64 {
         self.block
@@ -491,6 +689,9 @@ impl VoxelSource for Composed {
     }
 
     fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
+        if let Some((_, reaches)) = self.stand(origin, size) {
+            return if reaches { RegionClass::Mixed } else { self.base.classify(origin, size) };
+        }
         if self.over(origin, size, |list| !list.is_empty()) {
             return RegionClass::Mixed;
         }
@@ -503,6 +704,18 @@ impl VoxelSource for Composed {
             return mask;
         }
         let cs = size / 4;
+        if let Some((st, reaches)) = self.stand(origin, size) {
+            if reaches {
+                // every child at a height models may stand at
+                for y in 0..4i64 {
+                    let lo = origin[1] + y * cs;
+                    if (lo as f64) < st.ground[1] + self.reach[1] as f64 && (lo + cs) as f64 > st.ground[0] - self.block as f64 {
+                        mask |= 0x000F_000F_000F_000Fu64 << (4 * y);
+                    }
+                }
+            }
+            return mask;
+        }
         self.over(origin, size, |list| {
             for p in list {
                 let d = self.models[p.model as usize].dims();
@@ -522,6 +735,12 @@ impl VoxelSource for Composed {
 
     fn sample_block(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
         let mut mask = self.base.sample_block(origin, cell, mats, normal);
+        if let Some((st, reaches)) = self.stand(origin, 4 * cell) {
+            if reaches {
+                self.strew(&st, origin, cell, mats, &mut mask);
+            }
+            return mask;
+        }
         self.over(origin, 4 * cell, |list| {
             // (should every cell of a coarse block miss, the likeliest
             // stands for it: a block that comes back empty is never
@@ -590,9 +809,28 @@ pub struct Scatter {
     pub block: i64,
 }
 
+thread_local! {
+    /// Plots lately asked about, by scatter and plot: the same few are
+    /// asked about by every block near them, at every level.
+    static PLOTS: RefCell<Vec<(u64, i64, i64, Option<Placement>)>> = RefCell::new(vec![(0, i64::MIN, 0, None); 4096]);
+}
+
 impl Scatter {
     /// What stands in the plot at `(px, pz)` (in plots), if anything.
     fn plot_at(&self, px: i64, pz: i64) -> Option<Placement> {
+        let slot = (hash3([px, 1, pz], self.seed) & 4095) as usize;
+        if let Some(found) = PLOTS.with(|c| {
+            let e = c.borrow()[slot];
+            (e.0 == self.seed && e.1 == px && e.2 == pz).then_some(e.3)
+        }) {
+            return found;
+        }
+        let p = self.plot_new(px, pz);
+        PLOTS.with(|c| c.borrow_mut()[slot] = (self.seed, px, pz, p));
+        p
+    }
+
+    fn plot_new(&self, px: i64, pz: i64) -> Option<Placement> {
         let h = hash3([px, 0, pz], self.seed);
         let edge = self.plot * self.block;
         // somewhere in the plot, on the grid of blocks
@@ -630,6 +868,31 @@ impl Placements for Scatter {
                 }
             }
         }
+    }
+
+    fn stand(&self, min: [i64; 2], max: [i64; 2]) -> Option<Stand> {
+        // the density and the ground at twenty-five points of the stretch
+        let mut sum = 0f32;
+        let mut ground = [f64::MAX, f64::MIN];
+        for j in 0..5 {
+            for i in 0..5 {
+                let x = min[0] as f64 + (max[0] - min[0]) as f64 * (i as f64 + 0.5) / 5.0;
+                let z = min[1] as f64 + (max[1] - min[1]) as f64 * (j as f64 + 0.5) / 5.0;
+                let d = (self.density)(x, z).clamp(0.0, 1.0);
+                sum += d;
+                let g = (self.ground)(x, z);
+                ground = [ground[0].min(g), ground[1].max(g)];
+            }
+        }
+        // (between the points the ground may lie as far again either way)
+        let slack = 0.5 * (ground[1] - ground[0]) + self.sunk as f64;
+        let total: f32 = self.models.iter().map(|m| m.1).sum();
+        let edge = (self.plot * self.block) as f32;
+        Some(Stand {
+            per_area: sum / 25.0 / (edge * edge),
+            models: self.models.iter().map(|&(m, w)| (m, w / total.max(1e-9))).collect(),
+            ground: [ground[0] - slack, ground[1] + slack],
+        })
     }
 }
 
@@ -846,6 +1109,74 @@ mod tests {
         let mut n = [0f32; 3];
         assert_ne!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n), 0);
         assert_ne!(w.sample_block([0, 0, 0], 64, &mut mats, &mut n), 0);
+    }
+
+    #[test]
+    fn a_wide_stretch_goes_by_how_thickly_they_stand() {
+        let scatter = || Scatter {
+            plot: 2,
+            models: vec![(0, 1.0)],
+            seed: 11,
+            density: Box::new(|_, _| 0.5),
+            ground: Box::new(|_, _| 0.0),
+            sunk: 0,
+            block: 16,
+        };
+        let st = scatter().stand([0, 0], [4096, 4096]).unwrap();
+        assert!((st.per_area - 0.5 / 1024.0).abs() < 1e-7 && st.models == vec![(0, 1.0)]);
+        // a bush is two metres tall. In cells of sixteen the cell the
+        // ground is in shows bush as often as bushes cover the ground;
+        // nothing is put above it.
+        let w = Composed::new(Arc::new(Ground), vec![Arc::new(Bush)], Arc::new(scatter()), 16, 7);
+        let area = w.lod(0).band(0, 256).area;
+        assert!(area > 100.0 && area < 140.0, "a bush covers {area} voxels of ground");
+        let want = 1.0 - (-st.per_area * area).exp();
+        let mut mats = [0u8; 64];
+        let mut n = [0f32; 3];
+        let (mut tinted, mut cells) = (0u32, 0u32);
+        for bz in 0..24i64 {
+            for bx in 0..24i64 {
+                let m = w.sample_block([bx * 1024, -1024, bz * 1024], 256, &mut mats, &mut n);
+                assert_eq!(m, u64::MAX, "the ground is all there");
+                for i in 0..64usize {
+                    let top = (i >> 2) & 3 == 3;
+                    assert!(top || mats[i] == STONE, "only the top is touched");
+                    if top {
+                        cells += 1;
+                        tinted += (mats[i] != STONE) as u32;
+                    }
+                }
+                assert_eq!(w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n), 0, "nothing over it");
+            }
+        }
+        let got = tinted as f32 / cells as f32;
+        assert!((got - want).abs() < 0.2 * want, "{got:.4} of the ground shows bush; they cover {want:.4}");
+        // a region models may stand in is not all one thing; one far
+        // above them is what the base says
+        assert_eq!(w.classify([0, 0, 0], 1024), RegionClass::Mixed);
+        assert_eq!(w.classify([0, 4096, 0], 1024), RegionClass::Empty);
+        assert_eq!(w.classify([0, -8192, 0], 1024), RegionClass::Solid(STONE));
+        // tall beside the cell (a model eight blocks high in cells of
+        // four metres... here: of sixteen, with a tower): cells over the
+        // ground carry it
+        let tower = VoxelModel::from_fn([16, 1024, 16], 16, |x, _, z| if x < 8 && z < 8 { BARK } else { 0 });
+        let sc = Scatter { density: Box::new(|_, _| 1.0), ..scatter() };
+        let w = Composed::new(Arc::new(Ground), vec![Arc::new(tower)], Arc::new(sc), 16, 7);
+        let (mut up, mut total) = (0u32, 0u32);
+        for bz in 0..12i64 {
+            for bx in 0..12i64 {
+                let m = w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n);
+                total += 64;
+                up += m.count_ones();
+                for i in (0..64).filter(|i| (m >> i) & 1 == 1) {
+                    assert_eq!(mats[i], BARK);
+                }
+            }
+        }
+        // a tower in every plot of 32 x 32 covers 64 of its 1024 voxels
+        // of ground: 1 - exp(-1/16), six in a hundred
+        let got = up as f32 / total as f32;
+        assert!((got - 0.0606).abs() < 0.012, "{got:.4} of the cells over the ground are tower");
     }
 
     #[test]
