@@ -705,15 +705,6 @@ pub struct Composed {
     seed: u64,
 }
 
-/// A block whose cells all came up empty is given its likeliest one - a
-/// block that comes back empty is never looked into again - where the
-/// cells are larger than a model block only if the models were as good
-/// as this many cells' worth likely in it: less, and what is in it is
-/// found through its neighbours when they are looked into closer.
-/// (Every block of sixteen metres a crown's edge reached given a cube of
-/// four made a forest a fifth again as thick from afar.)
-const KEEP_FROM: f32 = 0.7;
-
 impl Composed {
     /// `base` with nothing placed over it yet. `block`: the edge of the
     /// blocks models are placed in (a power of four, at least 16; the
@@ -920,6 +911,36 @@ impl Composed {
         }
     }
 
+    /// One of a layer's models whose box is in the block at `origin` (of
+    /// cells `cell` wide), if there is one: the cell its low corner is in,
+    /// and what it is made of.
+    fn one_in(&self, layer: &Layer, origin: [i64; 3], cell: i64) -> Option<(usize, u8)> {
+        thread_local! {
+            static LIST: std::cell::RefCell<Vec<Placement>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let size = 4 * cell;
+        LIST.with(|list| {
+            let mut list = list.borrow_mut();
+            list.clear();
+            layer.placed.within(
+                [origin[0] - layer.reach[0] + 1, i64::MIN / 4, origin[2] - layer.reach[2] + 1],
+                [origin[0] + size, i64::MAX / 4, origin[2] + size],
+                &mut list,
+            );
+            list.iter().find_map(|p| {
+                let model = p.model + layer.first;
+                let d = &self.sizes[model as usize];
+                if !(0..3).all(|a| p.origin[a] + d[a] > origin[a] && p.origin[a] < origin[a] + size) {
+                    return None;
+                }
+                let k = [0, 1, 2].map(|a| ((p.origin[a] - origin[a]).max(0) / cell) as usize);
+                let lod = self.lod(model);
+                let of = lod.band(((origin[1] + k[1] as i64 * cell - p.origin[1]).max(0) / cell) * cell, cell).mats[0];
+                (of != 0).then_some((k[0] + 4 * k[1] + 16 * k[2], of))
+            })
+        })
+    }
+
     /// A coarse block by how thickly models stand. Where the models are
     /// short beside the cell, the cell the ground is in shows them as
     /// often as they cover it seen from above; where they are tall, the
@@ -931,9 +952,6 @@ impl Composed {
         // (the top of the cell the ground is in, where the base has no
         // ground in this block to say)
         let over_ground = (0.5 * (st.ground[0] + st.ground[1]) / cell as f64).ceil() as i64 * cell;
-        let mut likeliest = (0f32, 0usize, 0u8);
-        let mut placed_any = false;
-        let mut total = 0f32;
         for col in 0..16usize {
             let (x, z) = (col & 3, col >> 2);
             let top = (0..4usize).rev().find(|y| (base >> (x + 4 * y + 16 * z)) & 1 == 1);
@@ -959,7 +977,6 @@ impl Composed {
                 if chance <= 0.0 {
                     continue;
                 }
-                total += chance;
                 let at = [origin[0] + x as i64 * cell, origin[1] + y as i64 * cell, origin[2] + z as i64 * cell];
                 let h = hash3(at, self.seed ^ cell as u64);
                 // which model's, by how much of the cover is its
@@ -979,15 +996,8 @@ impl Composed {
                 if unit(h) < chance {
                     *mask |= 1u64 << bit;
                     mats[bit] = of;
-                    placed_any = true;
-                } else if !tint && chance > likeliest.0 {
-                    likeliest = (chance, bit, of);
                 }
             }
-        }
-        if *mask == 0 && !placed_any && likeliest.0 > 0.0 && total >= KEEP_FROM {
-            *mask = 1u64 << likeliest.1;
-            mats[likeliest.1] = likeliest.2;
         }
     }
 }
@@ -1094,13 +1104,39 @@ impl VoxelSource for Composed {
                 self.strew(st, ground, origin, cell, mats, &mut mask);
             }
         });
+        if mask == 0 {
+            // A block that models are in is never left empty: one that
+            // comes back empty is not looked into again, and what is in
+            // it would be missing when the camera came near. How thickly
+            // things stand does not say whether one is here - the tops
+            // of trees on the slope below, in a block with nothing else
+            // in it, are there or not by chance. So for a block that
+            // would come back empty the layers that go by that are
+            // asked what they have placed, and a model whose box is in
+            // the block is given the cell its corner is in. (Only where
+            // the stand has any, at heights it can reach: the asking is
+            // a list of everything over the block.)
+            for layer in &self.layers {
+                let Some(st) = Self::stand_of(layer, origin, 4 * cell) else { continue };
+                let may = st.per_area > 0.0
+                    && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
+                    && (origin[1] + 4 * cell) as f64 > st.ground[0] - self.block as f64;
+                if !may {
+                    continue;
+                }
+                if let Some((bit, of)) = self.one_in(layer, origin, cell) {
+                    mask = 1u64 << bit;
+                    mats[bit] = of;
+                    break;
+                }
+            }
+        }
         self.over(origin, 4 * cell, |list| {
             // (should every cell of a coarse block miss, the likeliest
             // stands for it: a block that comes back empty is never
             // looked into again)
             let mut likeliest = (0f32, 0usize, 0u8);
             let mut placed_any = false;
-            let mut total = 0f32;
             for p in list {
                 let local = [0, 1, 2].map(|a| origin[a] - p.origin[a]);
                 if cell == 1 {
@@ -1150,7 +1186,6 @@ impl VoxelSource for Composed {
                             }
                             let h = hash3([0, 1, 2].map(|a| origin[a] + k[a] * cell), self.seed ^ cell as u64);
                             let of = c.pick(unit(mix(h)));
-                            total += chance;
                             if unit(h) < chance {
                                 mask |= 1u64 << bit;
                                 mats[bit] = of;
@@ -1162,7 +1197,7 @@ impl VoxelSource for Composed {
                     }
                 }
             }
-            if mask == 0 && !placed_any && likeliest.0 > 0.0 && (cell <= self.block || total >= KEEP_FROM) {
+            if mask == 0 && !placed_any && likeliest.0 > 0.0 {
                 mask = 1u64 << likeliest.1;
                 mats[likeliest.1] = likeliest.2;
             }
@@ -1513,26 +1548,7 @@ mod tests {
         let mut mats = [0u8; 64];
         let mut n = [0f32; 3];
         assert_ne!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n), 0);
-        // In cells of four metres a boulder of one is there as often as
-        // it is seen in one from above - seven times in a hundred - and
-        // not every time: alone in its block of sixteen, it is too
-        // little to keep the block for.
-        let mut there = 0;
-        for seed in 0..400u64 {
-            let boulder = VoxelModel::from_fn([20, 12, 20], 16, |x, y, z| {
-                let d = [x as f32 - 9.5, (y as f32 - 5.5) * 1.6, z as f32 - 9.5];
-                if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 90.0 { STONE } else { 0 }
-            });
-            let w = Composed::new(
-                Arc::new(Ground),
-                vec![Arc::new(boulder)],
-                Arc::new(PlacementList::new([Placement { model: 0, origin: [16, 0, 16] }])),
-                16,
-                seed,
-            );
-            there += (w.sample_block([0, 0, 0], 64, &mut mats, &mut n) != 0) as u32;
-        }
-        assert!((10..60).contains(&there), "there {there} times in 400");
+        assert_ne!(w.sample_block([0, 0, 0], 64, &mut mats, &mut n), 0);
     }
 
     #[test]
@@ -1571,7 +1587,10 @@ mod tests {
                         tinted += (mats[i] != STONE) as u32;
                     }
                 }
-                assert_eq!(w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n), 0, "nothing over it");
+                // (over it: the bushes stand in that block, and it is
+                // not empty where there is one - one cell says so)
+                let over = w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n);
+                assert!(over.count_ones() <= 1, "over the ground: {over:x}");;
             }
         }
         let got = tinted as f32 / cells as f32;
