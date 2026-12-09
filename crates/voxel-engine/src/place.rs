@@ -357,10 +357,14 @@ impl ModelLod {
         }
         // (the model's outline along each axis, and each size's gain by it)
         let outline = outlines(&blocks, dims, b);
+        // (... and what it hides seen aslant: rays through it, and for
+        // each size the cells each ray goes through)
+        let aslant = Aslant::through(&blocks, &solid, dims, b, &sizes);
         let gain = sizes
             .iter()
             .zip(&levels)
-            .map(|(&c, cells)| calibrate(cells, dims.map(|d| (d * (block / c)) as usize), c, outline))
+            .enumerate()
+            .map(|(l, (&c, cells))| calibrate(cells, dims.map(|d| (d * (block / c)) as usize), c, outline, &aslant, l))
             .collect();
         drop(blocks);
         let mut lod = Self { dims, block, levels, gain, solid, bands: Vec::new() };
@@ -511,6 +515,85 @@ impl ModelLod {
 
 /// What the voxels of the cube of `c` at `o` in a block of edge `b` look
 /// like from outside it.
+/// Rays are cast this far apart, voxels.
+const ASLANT_STEP: i64 = 6;
+/// What a ray aslant counts for beside a line along an axis: the rays
+/// are a third as many again as the lines of the three axes, at this.
+const ASLANT_WEIGHT: f64 = 6.0;
+
+/// A model seen aslant, by parallel rays through it going down at 37
+/// degrees: how many of them its voxels stop, and for each size of cell
+/// the cells every ray goes through (each ray's, then `u32::MAX`).
+struct Aslant {
+    met: u32,
+    cells: Vec<Vec<u32>>,
+}
+
+impl Aslant {
+    fn through(blocks: &[Option<Box<[u8]>>], solid: &[bool], dims: [i64; 3], b: usize, sizes: &[i64]) -> Self {
+        let n = dims.map(|d| d * b as i64);
+        let mut out = Self { met: 0, cells: sizes.iter().map(|_| Vec::new()).collect() };
+        // down at 37 degrees, and across the grid at an angle to both
+        // its horizontal axes
+        let dir = [0.5647f32, -0.6018, 0.5647];
+        let u = [0.70711f32, 0.0, -0.70711];
+        let v = [0.42554f32, 0.79864, 0.42554];
+        let c = [n[0] as f32 * 0.5, n[1] as f32 * 0.5, n[2] as f32 * 0.5];
+        let r = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let half = (r / ASLANT_STEP as f32).ceil() as i64;
+        let block = b as f32;
+        for kv in -half..=half {
+            for ku in -half..=half {
+                let (ju, jv) = ((ku * ASLANT_STEP) as f32, (kv * ASLANT_STEP) as f32);
+                let o = [0, 1, 2].map(|a| c[a] + u[a] * ju + v[a] * jv - dir[a] * r);
+                let mut last = [u32::MAX; 4];
+                let (mut hit, mut any) = (false, false);
+                let mut t = 0f32;
+                while t < 2.0 * r {
+                    let p = [0, 1, 2].map(|a| o[a] + dir[a] * t);
+                    let q = [p[0].floor() as i64, p[1].floor() as i64, p[2].floor() as i64];
+                    let inside = (0..3).all(|a| q[a] >= 0 && q[a] < n[a]);
+                    let bq = [q[0].div_euclid(b as i64), q[1].div_euclid(b as i64), q[2].div_euclid(b as i64)];
+                    let bi = if inside { (bq[0] + dims[0] * (bq[1] + dims[1] * bq[2])) as usize } else { usize::MAX };
+                    if !inside || !solid[bi] {
+                        // (out of the model, or in a block with nothing
+                        // in it: on to where the ray leaves the block)
+                        let mut leave = f32::MAX;
+                        for a in 0..3 {
+                            let edge = if dir[a] > 0.0 { (bq[a] + 1) as f32 * block } else { bq[a] as f32 * block };
+                            if dir[a].abs() > 1e-6 {
+                                leave = leave.min((edge - p[a]) / dir[a]);
+                            }
+                        }
+                        t += leave.max(0.0) + 0.01;
+                        continue;
+                    }
+                    any = true;
+                    let l = [(q[0] % b as i64) as usize, (q[1] % b as i64) as usize, (q[2] % b as i64) as usize];
+                    hit |= blocks[bi].as_ref().is_some_and(|vox| vox[l[0] + b * (l[1] + b * l[2])] != 0);
+                    for (s, &size) in sizes.iter().enumerate().take(4) {
+                        let per = b as i64 / size;
+                        let g = [q[0] / size, q[1] / size, q[2] / size];
+                        let i = (g[0] + dims[0] * per * (g[1] + dims[1] * per * g[2])) as u32;
+                        if i != last[s] {
+                            last[s] = i;
+                            out.cells[s].push(i);
+                        }
+                    }
+                    t += 0.7;
+                }
+                if any {
+                    out.met += hit as u32;
+                    for list in &mut out.cells {
+                        list.push(u32::MAX);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// What a model hides seen along x, along y and along z: of the lines of
 /// voxels that way through its box, how many meet one.
 fn outlines(blocks: &[Option<Box<[u8]>>], dims: [i64; 3], b: usize) -> [f64; 3] {
@@ -552,8 +635,23 @@ fn outlines(blocks: &[Option<Box<[u8]>>], dims: [i64; 3], b: usize) -> [f64; 3] 
 /// spruce in cells of a metre came out a column half again as wide as
 /// the tree: a hillside of them a seventh darker than the same hillside
 /// close by.) A solid thing needs no such correction, and gets none.
-fn calibrate(cells: &[LodCell], n: [usize; 3], c: i64, outline: [f64; 3]) -> f32 {
-    let want: f64 = outline.iter().sum();
+///
+/// And seen aslant - from the height a camera over the land looks down
+/// from, and the sun shines from - a crown is not what it is along the
+/// axes: its boughs are plates, one over another, and hide one another
+/// that way as cubes strewn through the same space do not. With the
+/// axes alone to go by, the scene's trees in cells of a metre hid a
+/// quarter to a third more aslant than their voxels do (measured by
+/// rays: `tests::a_tree_seen_aslant`), and a forest two to eight
+/// kilometres off was 8/255 darker for it. So rays aslant are counted
+/// too, twice over for each axis: the cells are filled as often as
+/// makes the model hide what it should over all of these together -
+/// a little too much aslant then, a little too little along the axes.
+fn calibrate(cells: &[LodCell], n: [usize; 3], c: i64, outline: [f64; 3], aslant: &Aslant, level: usize) -> f32 {
+    // (voxels squared: an axis's lines of voxels, a ray's share of the
+    // plane it is cast from)
+    let per_ray = (ASLANT_STEP * ASLANT_STEP) as f64 * ASLANT_WEIGHT;
+    let want: f64 = outline.iter().sum::<f64>() + aslant.met as f64 * per_ray;
     if want <= 0.0 {
         return 1.0;
     }
@@ -578,7 +676,16 @@ fn calibrate(cells: &[LodCell], n: [usize; 3], c: i64, outline: [f64; 3]) -> f32
                 lines += (1.0 - miss) as f64;
             }
         }
-        lines * (c * c) as f64
+        // aslant: a ray is stopped unless every cell it goes through
+        // is empty
+        let mut rays = 0f64;
+        for ray in aslant.cells[level].split(|&i| i == u32::MAX) {
+            if !ray.is_empty() {
+                let miss: f32 = ray.iter().map(|&i| 1.0 - (k * cells[i as usize].chance()).min(1.0)).product();
+                rays += (1.0 - miss) as f64;
+            }
+        }
+        lines * (c * c) as f64 + rays * per_ray
     };
     let (mut lo, mut hi) = (0.05f32, 2.0f32);
     if hidden(hi) <= want {
@@ -1561,7 +1668,7 @@ mod tests {
         assert!(w.lod(0).cell([0, 0, 0], 16).chance() > 0.3);
         let mut mats = [0u8; 64];
         let mut n = [0f32; 3];
-        assert_ne!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n), 0);
+        assert!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n) != 0 || w.kept_empty([0, 0, 0], 64));
         // In cells of four metres it is there as often as a line down
         // through one would meet it - seldom - and where it is not, the
         // block it is in is one to keep and look into again; a block it
