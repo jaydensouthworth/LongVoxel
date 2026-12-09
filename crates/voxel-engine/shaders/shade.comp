@@ -16,7 +16,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 // the ray's depth: beside its G-buffer entry for a pattern ray, at its
 // pixel for one traced out of turn (trace.comp)
 layout(binding = 5, r32f) uniform readonly image2D tImg;
-layout(binding = 27, r32f) uniform readonly image2D tRay;
+layout(binding = 27, r32f) uniform image2D tRay;
 layout(binding = 8, rgba32ui) uniform readonly uimage2D gbuf;
 // what the water mirrored, pixel by pixel, when a ray was last sent up
 // off it there (mirror.comp)
@@ -156,9 +156,14 @@ const uint LC_NONE = 0xFFFFFFFFu;
 // (with its colour a pixel says whether what it shows stands among voxels
 // the wind moves - the G-buffer's GBUF_SWAYS, for the resolve)
 float sways = 0.0;
+// (... and whether it is seen through gas: 2 more. A puff is never the
+// same from one frame to the next, and a pixel traced one frame in
+// sixteen that kept its history as a thing at rest does showed what the
+// puff had been - see resolve.comp, `throughGas`.)
+float throughGas = 0.0;
 void emit(vec3 col, float code) {
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways));
-    else imageStore(rayColor, gAt, vec4(col, sways));
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas));
+    else imageStore(rayColor, gAt, vec4(col, sways + throughGas));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
 }
 
@@ -370,6 +375,16 @@ void main() {
     // The clouds and the gases between the eye and what it sees, laid
     // over it: here and nowhere else with the gases' billows (weather.glsl,
     // gasAffine).
-    if (veilLen >= 0.0) col = cloudOver(col, dir, veilLen, true);
+    if (veilLen >= 0.0) {
+        col = cloudOver(col, dir, veilLen, true);
+        if (pc.gasN.x > 0.0 && gasTook > 0.015) {
+            throughGas = 2.0;
+            // (and for the pixels beside it, which read its depth and
+            // not its colour: the depth's lowest bit)
+            if (pp.list == 0u) {
+                imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(imageLoad(tRay, gAt).r) | 1u)));
+            }
+        }
+    }
     emit(tonemap(col), code);
 }

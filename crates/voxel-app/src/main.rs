@@ -1593,6 +1593,11 @@ fn main() -> Result<()> {
     let mut gas_most = (0u32, 0u32, 0f32, 0u32, 0f32);
     let mut gas_all: Vec<f32> = Vec::new();
     let mut frames_made = 0u32;
+    // (LV_SIM_EVERY=n: a step of the simulation every n frames, not every
+    // frame - as for someone playing at n times sixty frames a second:
+    // how much of a pixel's wait between its samples the simulation
+    // moves on is what shows of it in a picture traced sparsely)
+    let sim_every: u32 = std::env::var("LV_SIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
         if frames_made > sim_after {
@@ -1601,7 +1606,7 @@ fn main() -> Result<()> {
             }
         }
         if let Some((sim, library, settled)) = &mut bodies_sim {
-            if frames_made > sim_after && frames_made <= sim_until {
+            if frames_made > sim_after && frames_made <= sim_until && frames_made % sim_every == 0 {
                 // (the gases are shown about the eye)
                 let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
                 sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));

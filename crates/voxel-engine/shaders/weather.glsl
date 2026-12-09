@@ -132,7 +132,7 @@ const float GAS_SHOWS = 0.004, GAS_FULL = 0.014;
 // shape is its near side; behind that the billows only add up, to much
 // what the gas spread evenly would hide - and were most of what a puff
 // cost, a ray going hundreds of cubes through one.
-const float GAS_DEEP = 14.0, GAS_DEEP_FADE = 6.0;
+const float GAS_DEEP = 12.0, GAS_DEEP_FADE = 5.0;
 
 // Where the billows are: a number from 0 to 1 at each place, smooth from
 // place to place - lumps a metre or so across in larger ones of four -
@@ -152,9 +152,9 @@ float gasWaves(vec3 p) {
     return dot(sin(p), cos(p.yzx));
 }
 float gasBillow(vec3 at, float vox) {
-    // (They are to drift upward with the gas, by the clock in gasN.y: not
-    // yet. A pixel is traced one frame in sixteen, and what has changed
-    // since shows as the pattern of the pixels traced last.)
+    // (They could drift upward with the gas, by the clock in gasN.y:
+    // not until it has been looked at in motion. As it is the gas moves
+    // through them.)
     float rise = 0.0;
     vec3 a = (at - vec3(0.0, rise, 0.0)) * (6.2831853 / 4.0);
     float big = gasWaves(a + 1.3 * sin(a.zxy * 0.5));
@@ -176,24 +176,25 @@ int gasLeast(vec3 v) {
 // by cubes written into the shading pass seven times over - once for
 // every place that lays the clouds over something - made that pass
 // twice as slow for every pixel, smoke in it or not.)
+// (how much of what was behind them the puffs took, the last time they
+// were laid over something: for whoever wants to know that it was seen
+// through gas - shade.comp)
+float gasTook = 0.0;
 void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, inout vec3 add) {
+    gasTook = 0.0;
     vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-9);
     vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
     // (towards the sun its thin parts are bright)
     float ahead = pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
     // What lights the veil, and a cube by each of the three faces the
-    // ray can come in by - before the sun's share that reaches the place
-    // (worked out once a ray: once a cube it was a fifth of the pass).
-    vec3 skyUp = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
+    // ray can come in by - before the sun's share that reaches the place.
+    // (Worked out once a ray, and only for a ray that comes to a puff's
+    // grid at all.)
+    vec3 skyUp = vec3(0.0);
     float sunVeil = 0.5 + 0.8 * ahead;
     vec3 skyFace[3];
     vec3 sunFace = vec3(0.0);
-    for (int a = 0; a < 3; a++) {
-        vec3 n = vec3(0.0);
-        n[a] = -sign(rd[a]);
-        skyFace[a] = skyAmbient(n) * 0.85;
-        sunFace[a] = 0.36 + 0.5 * max(dot(n, pc.sun.xyz), 0.0) + 0.8 * ahead;
-    }
+    bool lights = false;
     // (the grids of a kind come finest first: taken the other way about,
     // what is nearer is laid over what is further)
     for (int g = int(pc.gasN.x) - 1; g >= 0; g--) {
@@ -220,6 +221,16 @@ void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, 
             }
         }
         if (t1 <= t0) continue;
+        if (!lights) {
+            lights = true;
+            skyUp = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
+            for (int a = 0; a < 3; a++) {
+                vec3 n = vec3(0.0);
+                n[a] = -sign(rd[a]);
+                skyFace[a] = skyAmbient(n) * 0.85;
+                sunFace[a] = 0.36 + 0.5 * max(dot(n, pc.sun.xyz), 0.0) + 0.8 * ahead;
+            }
+        }
         vec3 g0 = -low / cell, gd = rd / cell; // the ray, in cells
         ivec3 n0 = ivec3(pc.gasFrom[g].xyz), n1 = ivec3(pc.gasUpto[g].xyz) - 1;
         ivec3 v0 = n0 * int(sub), v1 = (n1 + 1) * int(sub) - 1;
@@ -267,7 +278,8 @@ void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, 
                 // hundredths of its light.)
                 bool thinAbout = pc.gasColour[g].a * about.a * about.a * pc.gasUpto[g].w * vox < GAS_SHOWS;
                 bool byCubes = billows && !thinAbout && cubes < GAS_DEEP;
-                float tGo = min(max(tc[outC], t) + (thinAbout ? 0.9 * cell : 0.0), t1);
+                // (thin all about, or deep in the puff: on into the next)
+                float tGo = min(max(tc[outC], t) + (thinAbout || cubes >= GAS_DEEP ? 0.9 * cell : 0.0), t1);
                 vec3 c = g0 + gd * (0.5 * (t + tGo));
                 vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
                                 c.y / GAS_GRID.y, c.z / GAS_GRID.z);
@@ -311,20 +323,21 @@ void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, 
             float many = clamp(GAS_FEWEST + 2.5 * tau, GAS_FEWEST, 1.0);
             ivec3 w = vi + world;
             float tOut = min(max(tx[out_], t), t1);
-            // (the veil's part, by how far the ray goes through the cube)
-            float takes = 1.0 - exp(-pc.gasColour[g].a * rho * (1.0 - share) * (tOut - t));
+            // (the veil's part, by how far the ray goes through the
+            // cube; a billow's cube beside it, a thing with faces: each
+            // face lit as it lies to the sun, and each cube its own
+            // shade, a little)
+            float veil = pc.gasColour[g].a * rho * (1.0 - share) * (tOut - t);
+            float body = 0.0;
             vec3 light = pc.sunColor.rgb * (v.g * sunVeil) + skyUp;
             if (share > 0.0 && smoothstep(0.1, 0.9, gasBillow(mod((vec3(w) + 0.5) * vox, 64.0), vox)) < many) {
-                // (a billow's cube: a thing with faces, each face lit as
-                // it lies to the sun, and each cube its own shade, a
-                // little)
                 uint h = pcgHash(uint(w.x * 73856093 ^ w.y * 19349663 ^ w.z * 83492791));
-                float cube = 1.0 - exp(-tau * share / many);
+                body = tau * share / many;
                 float shade = 0.9 + 0.2 * float((h >> 16u) & 255u) / 255.0;
                 light = mix(light, (pc.sunColor.rgb * (v.g * sunFace[side]) + skyFace[side]) * shade,
-                            cube / max(cube + takes - cube * takes, 1e-4));
-                takes = cube + takes - cube * takes;
+                            body / (body + veil + 1e-6));
             }
+            float takes = 1.0 - exp(-(veil + body));
             if (takes > 0.002) {
                 mine += through * takes * pc.gasColour[g].rgb * light;
                 through *= 1.0 - takes;
@@ -336,6 +349,7 @@ void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, 
         if (first >= 0.0) {
             // (haze between the eye and the puff, as on anything)
             float got = 1.0 - through;
+            gasTook = 1.0 - (1.0 - gasTook) * through;
             keep *= through;
             add = add * through + aerialPerspective(mine / max(got, 1e-3), rd, first) * got;
         }

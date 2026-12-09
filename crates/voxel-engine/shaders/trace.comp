@@ -169,7 +169,9 @@ uint packAlbedo(vec3 a, uint kind) {
 }
 
 void storeDepth(ivec2 ip, ivec2 gAt, float t) {
-    if (rayBase == 0u) imageStore(tRay, gAt, vec4(t));
+    // (the lowest bit of a pattern ray's depth is not depth: the shading
+    // pass sets it where the sample is seen through gas - resolve.comp)
+    if (rayBase == 0u) imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(t) & ~1u)));
     else imageStore(tOut, ip, vec4(t));
 }
 

@@ -59,6 +59,8 @@
 // At rest and at a quarter of the image a frame nothing changes. (55%:
 // flashing 2.05 at a sixteenth, fine contrast back to what it was.)
 #define FRESH_MOST 0.65
+// ... and the least, of a pixel seen through gas (see where it is used).
+#define GAS_FRESH 0.3
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
@@ -386,7 +388,13 @@ void main() {
                 h = fetchHistory(dir, tEst, pixCenter, res, motion);
             }
         }
-        if (ray.a > 0.5 && pc.cloudN.z > 0.0) motion = max(motion, swayMotion(ro, dir, tEst));
+        // (what the sample says of itself beside its colour: 1 - it is of
+        // something the wind moves; 2 - it is seen through gas)
+        bool throughGas = ray.a > 1.5;
+        if (ray.a - (throughGas ? 2.0 : 0.0) > 0.5 && pc.cloudN.z > 0.0) {
+            motion = max(motion, swayMotion(ro, dir, tEst));
+        }
+
         // What this pixel looks through has just been changed - dug,
         // built on, water run off (renderer.rs, `note_changed_box`): its
         // history is of what was there, however still the camera stands.
@@ -406,6 +414,16 @@ void main() {
             // had worn; lower still and single samples start to show)
             float moving = min(1.0 - pow(0.80, interval), FRESH_MOST);
             float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
+            // A puff of gas is never the same from one frame to the
+            // next: what is seen through one takes a third of each
+            // sample at the least, however still the camera stands.
+            // (Kept as a thing at rest, its history was of what the
+            // puff had been over the last seconds: smoke rising drew
+            // itself out in streaks. Taken as a picture that moves -
+            // two thirds of each sample - a puff at rest flickered with
+            // its samples: 1.2% of the picture by more than 2/255 a
+            // frame for 0.15%.)
+            if (throughGas) aMin = max(aMin, GAS_FRESH);
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
@@ -556,6 +574,34 @@ void main() {
         if (h.a >= 0.0) {
             col = h.rgb;
             count = h.a;
+            if (pc.gasN.x > 0.0
+                && ((floatBitsToUint(t1) | floatBitsToUint(t2) | floatBitsToUint(t3) | floatBitsToUint(t4)) & 1u) != 0u) {
+                // Where the samples beside this pixel are seen through
+                // gas, what it showed is held to what they show now - to
+                // their range, and half as much again either way. The
+                // gas has changed since this pixel was traced, up to
+                // sixteen frames ago; those samples are of this frame.
+                // Left as it was, each pixel showed the puff as of its
+                // own last sample, and a puff that was changing fast -
+                // a blast's dust, in its first second - stood in the
+                // picture as the pattern the pixels are traced in: a
+                // comb of lines four pixels apart. (Only there: held to
+                // its neighbours everywhere, an edge one pixel wide
+                // flickers as its samples fall to one side of it and
+                // the other.)
+                // (Which samples are: by the lowest bit of their depths,
+                // which this pixel has read already. Asked of their
+                // colours, every pixel of the picture read four more
+                // while there was gas anywhere: 0.06 ms.)
+                vec3 c1 = imageLoad(rayColor, gbufCell(uvec2(d1))).rgb;
+                vec3 c2 = imageLoad(rayColor, gbufCell(uvec2(d2))).rgb;
+                vec3 c3 = imageLoad(rayColor, gbufCell(uvec2(d3))).rgb;
+                vec3 c4 = imageLoad(rayColor, gbufCell(uvec2(d4))).rgb;
+                vec3 lo = min(min(c1, c2), min(c3, c4));
+                vec3 hi = max(max(c1, c2), max(c3, c4));
+                vec3 room = 0.5 * (hi - lo) + 1.5 / 255.0;
+                col = clamp(col, lo - room, hi + room);
+            }
         } else {
             // (at the image's edge a neighbour may be no pattern pixel:
             // its cell holds the sample of the one beside it)
