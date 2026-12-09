@@ -120,6 +120,27 @@ void main() {
     float w = 1.0 / (min(float(cnt), want - 1.0) + prior + 1.0);
     float sunAvg = float(v.x & 0xFFFFu);
     float skyAvg = float(v.x >> 16);
+    // A texel that had all its samples, and is asked about again
+    // (trace.comp: one hit in 1024): if two such samples running say
+    // the opposite of what it holds - the sun where it has none, or
+    // none where it has it - what stood between has changed, and it
+    // begins again, from what it holds as a texel seeded from a coarser
+    // one does. (Two, and not from the sample itself: under a wood's
+    // roof a texel in shade sees the sun once in twenty samples, and
+    // would flash.)
+    const uint LC_DOUBT = 1u << 25;
+    if (float(cnt) >= want) {
+        bool off = abs(sunVis * 65535.0 - sunAvg) > 0.75 * 65535.0;
+        if (off && (v.y & LC_DOUBT) != 0u) {
+            cnt = 0u;
+            v.y = (v.y & ~LC_DOUBT) | LC_SEEDED;
+            w = 1.0 / 3.0;
+        } else if (off) {
+            v.y |= LC_DOUBT;
+        } else {
+            v.y &= ~LC_DOUBT;
+        }
+    }
     sunAvg += (sunVis * 65535.0 - sunAvg) * w;
     skyAvg += (skyVis * 65535.0 - skyAvg) * w;
     v.x = uint(clamp(sunAvg, 0.0, 65535.0) + 0.5)
