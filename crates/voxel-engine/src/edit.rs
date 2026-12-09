@@ -110,6 +110,28 @@ impl EditLayer {
         (some, none, which)
     }
 
+    /// Of the block at `origin` with cells `cell` wide: the cells that
+    /// have been emptied - every voxel of them taken away. (Cells larger
+    /// than a chunk are never counted so.)
+    fn taken(&self, origin: [i64; 3], cell: i64) -> u64 {
+        let mut mask = 0u64;
+        if cell > CHUNK {
+            return 0;
+        }
+        for bit in 0..64i64 {
+            let o = [origin[0] + (bit & 3) * cell, origin[1] + ((bit >> 2) & 3) * cell, origin[2] + (bit >> 4) * cell];
+            let gone = if cell == 1 {
+                self.get(o) == Some(0)
+            } else {
+                self.count(o, cell).1 as i64 == cell * cell * cell
+            };
+            if gone {
+                mask |= 1u64 << bit;
+            }
+        }
+        mask
+    }
+
     /// Has anything in the cube at `origin` been changed? (`size`: a power
     /// of four, the cube aligned to it.)
     pub fn any_in(&self, origin: [i64; 3], size: i64) -> bool {
@@ -124,6 +146,30 @@ impl EditLayer {
             Some(l) => self.index[l].contains(&origin.map(|v| v.div_euclid(size))),
             None => true, // (larger than is noted, or no such block: assume so)
         }
+    }
+
+    /// Has anything been changed in the cube at `origin` or right beside
+    /// it - within a chunk of it, at the least? (For a cube of a chunk or
+    /// more: in it or in any of the cubes its size around it.)
+    pub fn any_near(&self, origin: [i64; 3], size: i64) -> bool {
+        if self.chunks.is_empty() {
+            return false;
+        }
+        let (unit, l) = match level_of(size.max(CHUNK)) {
+            Some(l) => (size.max(CHUNK), l),
+            None => return true,
+        };
+        let k = origin.map(|v| v.div_euclid(unit));
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if self.index[l].contains(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Make every voxel whose middle is within `radius` (voxels) of
@@ -187,6 +233,21 @@ impl Edited {
     fn edited(&self, origin: [i64; 3], size: i64) -> bool {
         self.any.load(Ordering::Acquire) && self.layer.read().unwrap().any_in(origin, size)
     }
+
+    /// In or beside a change: where what the source leaves out as not to
+    /// be seen (`VoxelSource::buried`) may now be seen - the wall of a
+    /// pit, the floor of it.
+    #[inline]
+    fn near(&self, origin: [i64; 3], size: i64) -> bool {
+        self.any.load(Ordering::Acquire) && self.layer.read().unwrap().any_near(origin, size)
+    }
+
+    /// The box of voxels whose look a change to `lo..=hi` can have
+    /// altered: the chunks it is in and those around them. (What to tell
+    /// a streamer to build again, and a simulation to ask about afresh.)
+    pub fn reach(lo: [i64; 3], hi: [i64; 3]) -> ([i64; 3], [i64; 3]) {
+        (lo.map(|v| (v.div_euclid(CHUNK) - 1) * CHUNK), hi.map(|v| (v.div_euclid(CHUNK) + 2) * CHUNK - 1))
+    }
 }
 
 impl VoxelSource for Edited {
@@ -211,14 +272,30 @@ impl VoxelSource for Edited {
         if self.edited(origin_vox, size_vox) {
             return RegionClass::Mixed;
         }
-        self.inner.classify(origin_vox, size_vox)
+        match self.inner.classify(origin_vox, size_vox) {
+            // (empty as the source draws it - but beside a change, what
+            // it leaves out may be there to see: look closer)
+            RegionClass::Empty if self.near(origin_vox, size_vox) => RegionClass::Mixed,
+            class => class,
+        }
     }
 
     fn child_mask(&self, origin_vox: [i64; 3], size_vox: i64) -> u64 {
-        if self.edited(origin_vox, size_vox) {
+        if self.near(origin_vox, size_vox) {
             return u64::MAX;
         }
         self.inner.child_mask(origin_vox, size_vox)
+    }
+
+    fn buried(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64 {
+        let mut mask = self.inner.buried(origin_vox, cell_vox, mats);
+        if mask != 0 && self.any.load(Ordering::Acquire) {
+            let layer = self.layer.read().unwrap();
+            if layer.any_in(origin_vox, 4 * cell_vox) {
+                mask &= !layer.taken(origin_vox, cell_vox);
+            }
+        }
+        mask
     }
 
     fn sample_block(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
@@ -227,6 +304,17 @@ impl VoxelSource for Edited {
             return mask;
         }
         let layer = self.layer.read().unwrap();
+        if layer.any_near(origin_vox, 4 * cell_vox) {
+            // beside a change, what the source leaves out is drawn too
+            let mut under = [0u8; 64];
+            let mut more = self.inner.buried(origin_vox, cell_vox, &mut under) & !mask;
+            mask |= more;
+            while more != 0 {
+                let bit = more.trailing_zeros() as usize;
+                more &= more - 1;
+                mats[bit] = under[bit];
+            }
+        }
         if !layer.any_in(origin_vox, 4 * cell_vox) {
             return mask;
         }
@@ -294,6 +382,68 @@ mod tests {
         Edited::new(Arc::new(Ground))
     }
 
+    /// The same ground drawn as a crust: two voxels of turf (5), and
+    /// nothing under it that anyone sees - but stone, if asked.
+    struct Crust;
+    impl VoxelSource for Crust {
+        fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+            if o[1] >= 0 || o[1] + s <= -2 { RegionClass::Empty } else { RegionClass::Mixed }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64usize {
+                let y = o[1] + ((i >> 2) & 3) as i64 * cell;
+                if y < 0 && y + cell > -2 {
+                    mask |= 1 << i;
+                    mats[i] = 5;
+                }
+            }
+            mask
+        }
+        fn buried(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64usize {
+                if o[1] + ((i >> 2) & 3) as i64 * cell < 0 {
+                    mask |= 1 << i;
+                    mats[i] = 3;
+                }
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn a_pit_through_a_crust_has_walls_and_a_floor() {
+        let w = Edited::new(Arc::new(Crust));
+        // untouched, the world is its crust and nothing else
+        assert_eq!(w.voxel([8, -1, 8]), 5);
+        assert_eq!(w.voxel([8, -5, 8]), 0);
+        assert_eq!(w.classify([0, -64, 0], 16), RegionClass::Empty);
+        // a pit twelve voxels deep at (8, 8)
+        w.edit(|l| {
+            for z in 4..12 {
+                for y in -12..0 {
+                    for x in 4..12 {
+                        l.set([x, y, z], 0);
+                    }
+                }
+            }
+        });
+        // in it: air; its walls and floor: what was under the crust
+        assert_eq!(w.voxel([8, -5, 8]), 0);
+        assert_eq!(w.voxel([8, -13, 8]), 3, "the floor");
+        assert_eq!(w.voxel([3, -6, 8]), 3, "a wall");
+        assert_eq!(w.voxel([3, -1, 8]), 5, "the crust at the rim, as it was");
+        // ... and regions about it are there to be built, as deep as the
+        // chunk under the pit - while far from it nothing has changed
+        assert_eq!(w.classify([0, -16, 0], 16), RegionClass::Mixed);
+        assert_eq!(w.classify([0, -32, 0], 16), RegionClass::Mixed);
+        assert_eq!(w.classify([512, -64, 512], 16), RegionClass::Empty);
+        assert_eq!(w.voxel([520, -5, 520]), 0);
+        // the box to build again reaches the chunks around the change
+        assert_eq!(Edited::reach([4, -12, 4], [11, -1, 11]), ([-16, -32, -16], [31, 15, 31]));
+    }
+
     #[test]
     fn nothing_changed_is_the_source() {
         let w = world();
@@ -325,7 +475,11 @@ mod tests {
         assert_eq!(w.classify([0, -64, 0], 64), RegionClass::Mixed);
         assert_eq!(w.classify([32, 0, 32], 16), RegionClass::Mixed);
         assert_eq!(w.classify([64, -64, 64], 64), RegionClass::Solid(3));
-        assert_eq!(w.classify([64, 0, 64], 64), RegionClass::Empty);
+        // (air right beside a change is looked into closer: what a source
+        // leaves out as not to be seen may show there; further off it is
+        // as empty as it was)
+        assert_eq!(w.classify([64, 0, 64], 64), RegionClass::Mixed);
+        assert_eq!(w.classify([256, 0, 256], 64), RegionClass::Empty);
         assert_eq!(w.child_mask([0, -64, 0], 64), u64::MAX);
         // coarser cells: one all dug out is empty, one with any stone
         // left is filled, one with a voxel put in it is filled

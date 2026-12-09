@@ -70,6 +70,23 @@ impl WorldVoxels {
         self.chunks.clear();
     }
 
+    /// Forget what was asked of the voxels `lo..=hi`: they have changed.
+    pub fn forget(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        let (k0, k1) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
+        let boxed = (0..3).map(|a| (k1[a] - k0[a] + 1).max(0) as u128).product::<u128>();
+        if boxed > self.chunks.len() as u128 {
+            self.chunks.retain(|k, _| !(0..3).all(|a| k[a] >= k0[a] && k[a] <= k1[a]));
+            return;
+        }
+        for z in k0[2]..=k1[2] {
+            for y in k0[1]..=k1[1] {
+                for x in k0[0]..=k1[0] {
+                    self.chunks.remove(&[x, y, z]);
+                }
+            }
+        }
+    }
+
     fn uniform(&self, m: u8) -> Chunk {
         match self.phase[m as usize] {
             Phase::Solid => Chunk::Solid(m),
@@ -80,8 +97,15 @@ impl WorldVoxels {
 
     fn build(&self, key: [i64; 3]) -> Chunk {
         let o = [key[0] * CHUNK, key[1] * CHUNK, key[2] * CHUNK];
+        let mut under = [0u8; 64];
         match self.source.classify(o, CHUNK) {
-            RegionClass::Empty => return Chunk::Empty,
+            // (nothing drawn here - but is the ground? a source may
+            // leave out what cannot be seen: see `VoxelSource::buried`)
+            RegionClass::Empty => match self.source.buried(o, CHUNK / 4, &mut under) {
+                0 => return Chunk::Empty,
+                u64::MAX => return self.uniform(under[0]),
+                _ => {}
+            },
             RegionClass::Solid(m) => return self.uniform(m),
             RegionClass::Mixed => {}
         }
@@ -94,6 +118,13 @@ impl WorldVoxels {
                     let mut normal = [0f32; 3];
                     let at = [o[0] + 4 * bx as i64, o[1] + 4 * by as i64, o[2] + 4 * bz as i64];
                     let mut mask = self.source.sample_block(at, 1, &mut mats, &mut normal);
+                    let mut more = self.source.buried(at, 1, &mut under) & !mask;
+                    mask |= more;
+                    while more != 0 {
+                        let bit = more.trailing_zeros() as usize;
+                        more &= more - 1;
+                        mats[bit] = under[bit];
+                    }
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         mask &= mask - 1;

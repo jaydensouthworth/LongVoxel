@@ -1056,6 +1056,11 @@ impl VoxelSource for Composed {
         RegionClass::Empty
     }
 
+    fn buried(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
+        // (models are drawn whole: what is left out is the base's)
+        self.base.buried(origin, cell, mats)
+    }
+
     fn child_mask(&self, origin: [i64; 3], size: i64) -> u64 {
         let mut mask = self.base.child_mask(origin, size);
         if mask == u64::MAX {

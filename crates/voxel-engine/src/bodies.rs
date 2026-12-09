@@ -21,8 +21,11 @@ use gpu_allocator::MemoryLocation;
 
 /// Most bodies drawn in a frame.
 pub const MAX_BODIES: usize = 4096;
-/// Most models.
-pub const MAX_MODELS: usize = 64;
+/// Most models: those given once (`set_models`), and after them those
+/// made while the world runs (`set_dynamic`) - what breaks off it.
+pub const MAX_MODELS: usize = 1024;
+/// Voxels a model made at run time may have at most: 8 x 8 x 8.
+pub const DYN_VOXELS: usize = 512;
 /// Words of voxels (four to a word) all models may have between them.
 const MODEL_WORDS: usize = 1 << 19;
 const MODEL_HEAD: usize = 4 * MAX_MODELS;
@@ -62,6 +65,8 @@ pub struct BodyRenderer {
     insts: Buffer,
     depth: Image,
     model_count: usize,
+    /// The word the run-time models' voxels begin at.
+    dyn_base: usize,
     light_pipeline: vk::Pipeline,
     light: Buffer,
     /// Each frame's list of bodies to light (two may be in flight), and
@@ -256,6 +261,7 @@ impl BodyRenderer {
                 insts,
                 depth,
                 model_count: 0,
+                dyn_base: MODEL_HEAD,
                 light_pipeline,
                 light,
                 relight,
@@ -284,7 +290,31 @@ impl BodyRenderer {
             word += words;
         }
         self.model_count = models.len();
+        self.dyn_base = word;
         Ok(())
+    }
+
+    /// How many models can be made at run time, beside those given.
+    pub fn dynamic_slots(&self) -> usize {
+        (MAX_MODELS - self.model_count).min((MODEL_HEAD + MODEL_WORDS - self.dyn_base) / (DYN_VOXELS / 4))
+    }
+
+    /// Make the run-time model `slot` (of [`Self::dynamic_slots`]) this
+    /// grid of voxels - at most [`DYN_VOXELS`] of them. Returns the index
+    /// bodies are to name it by. (A body still drawn from the slot's old
+    /// model is drawn from the new one at once: take such bodies out
+    /// first.)
+    pub fn set_dynamic(&mut self, slot: usize, dims: [u32; 3], mats: &[u8]) -> Result<u32> {
+        let n = (dims[0] * dims[1] * dims[2]) as usize;
+        anyhow::ensure!(slot < self.dynamic_slots(), "no run-time body model {slot}");
+        anyhow::ensure!(n == mats.len() && n <= DYN_VOXELS, "a run-time body model of {dims:?}");
+        let index = self.model_count + slot;
+        let word = self.dyn_base + slot * (DYN_VOXELS / 4);
+        let out = self.models.mapped_slice_mut().context("body models not mapped")?;
+        out[word * 4..word * 4 + n].copy_from_slice(mats);
+        let head = [word as u32, dims[0], dims[1], dims[2]];
+        out[index * 16..index * 16 + 16].copy_from_slice(bytemuck::cast_slice(&head));
+        Ok(index as u32)
     }
 
     /// The bodies of the frame of `parity`, seen from `cam` (metres): how

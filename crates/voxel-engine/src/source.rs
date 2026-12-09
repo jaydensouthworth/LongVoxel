@@ -79,6 +79,20 @@ pub trait VoxelSource: Sync {
     /// produces holes; returning Mixed is always safe (just slower).
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass;
 
+    /// What is there that [`VoxelSource::sample_block`] leaves out because
+    /// it cannot be seen. A source may draw only the skin of what is
+    /// solid - ground a few cells deep and nothing under it - and a world
+    /// is much the lighter for it. But what a body comes to rest on, and
+    /// what shows when a hole is dug, is what is really there: so for the
+    /// block `sample_block` would be asked for, this gives the cells that
+    /// are filled all the same, and what of. (It may name cells
+    /// `sample_block` fills too.) The engine asks where the world has
+    /// been changed and for what moves in it, not for what it draws
+    /// untouched. Default: nothing - the source draws all there is.
+    fn buried(&self, _origin_vox: [i64; 3], _cell_vox: i64, _mats: &mut [u8; 64]) -> u64 {
+        0
+    }
+
     /// Which of the 64 child regions of `[origin, origin + size)³` (bit =
     /// x + 4y + 16z) can hold anything at all? A source that can answer for
     /// all 64 at once - from one look at its terrain under the block, say -

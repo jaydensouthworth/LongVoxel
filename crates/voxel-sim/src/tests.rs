@@ -65,15 +65,19 @@ fn phases() -> [Phase; 256] {
     p
 }
 
-fn sim(ground: i64, water: i64) -> Sim {
+fn matters() -> Matters {
     let mut table = Box::new([Matter::default(); 256]);
     table[STONE as usize] = Matter { phase: Phase::Solid, density: 2600.0, friction: 0.7, restitution: 0.0 };
     table[WOOD as usize] = Matter { phase: Phase::Solid, density: 600.0, friction: 0.5, restitution: 0.0 };
     table[WATER as usize] = Matter { phase: Phase::Liquid, density: 1000.0, friction: 0.0, restitution: 0.0 };
+    Matters(table)
+}
+
+fn sim(ground: i64, water: i64) -> Sim {
     let mut sim = Sim::new(60.0);
     sim.add_plugin(PhysicsPlugin {
         config: PhysicsConfig::default(),
-        matters: Matters(table),
+        matters: matters(),
         voxels: WorldVoxels::new(Arc::new(Layers { ground, water }), phases()),
     });
     sim
@@ -220,6 +224,68 @@ fn wood_floats_and_stone_sinks() {
     assert!(sim.world.get::<Velocity>(w).unwrap().lin.length() < 0.2);
     let y = pose(&sim, s).pos.y;
     assert!((y - (-4.0 + 0.375)).abs() < 0.02, "stone at {y}");
+}
+
+#[test]
+fn the_ground_dug_from_under_a_sleeping_body() {
+    use voxel_engine::edit::Edited;
+    // the same layers, with an edit layer over them
+    let edits = Arc::new(Edited::new(Arc::new(Layers { ground: 0, water: 0 })));
+    let mut s = Sim::new(60.0);
+    s.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: matters(),
+        voxels: WorldVoxels::new(edits.clone(), phases()),
+    });
+    let e = put(&mut s, &wood_crate(), [2.0, 1.0, 2.0]);
+    run(&mut s, 240);
+    let rest = pose(&s, e).pos.y;
+    assert!(s.world.read::<Sleep>().get(e).unwrap().asleep, "at rest, and asleep");
+    // a pit under it, a metre and a half deep and wider than the crate
+    let c = [2.0 / VOXEL_M as f64, -12.0, 2.0 / VOXEL_M as f64];
+    let (lo, hi) = edits.edit(|layer| {
+        let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+        for z in -16i64..16 {
+            for y in -24i64..0 {
+                for x in -16i64..16 {
+                    let p = [c[0] as i64 + x, y, c[2] as i64 + z];
+                    layer.set(p, 0);
+                    lo = [0, 1, 2].map(|a| lo[a].min(p[a]));
+                    hi = [0, 1, 2].map(|a| hi[a].max(p[a]));
+                }
+            }
+        }
+        (lo, hi)
+    });
+    // untold, the simulation still has the ground it asked about before
+    run(&mut s, 30);
+    assert!((pose(&s, e).pos.y - rest).abs() < 1e-6, "nothing has been said yet");
+    world_changed(&mut s.world, lo, hi);
+    run(&mut s, 240);
+    let fell = rest - pose(&s, e).pos.y;
+    assert!((fell - 1.5).abs() < 0.05, "it fell {fell:.3} m into a pit of 1.5");
+}
+
+#[test]
+fn a_ball_dropped_into_a_dug_pit_rests_on_its_floor() {
+    use voxel_engine::edit::Edited;
+    let edits = Arc::new(Edited::new(Arc::new(Layers { ground: 0, water: 0 })));
+    let mut s = Sim::new(60.0);
+    s.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: matters(),
+        voxels: WorldVoxels::new(edits.clone(), phases()),
+    });
+    // a round pit, 1.2 m across the middle, its middle at the surface
+    let c = [40.0, 0.0, 40.0];
+    let (lo, hi) = edits.edit(|layer| layer.fill_sphere(c, 19.2, 0));
+    world_changed(&mut s.world, lo, hi);
+    let e = put(&mut s, &stone_ball(), [40.0 * VOXEL_M as f64, 1.0, 40.0 * VOXEL_M as f64]);
+    run(&mut s, 360);
+    let y = pose(&s, e).pos.y;
+    // the pit is 1.2 m deep; the ball (radius 6 voxels) lies on its floor
+    let floor = -19.2 * VOXEL_M as f64;
+    assert!((y - (floor + 6.0 * VOXEL_M as f64)).abs() < 0.08, "the ball is at {y:.3} m; the pit's floor at {floor:.3}");
 }
 
 #[test]

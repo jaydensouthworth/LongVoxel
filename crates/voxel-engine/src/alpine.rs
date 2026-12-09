@@ -2489,6 +2489,30 @@ impl VoxelSource for AlpineSource {
         RegionClass::Mixed
     }
 
+    /// The ground is drawn as a shell (see `classify`); under it there
+    /// is earth, and stone under that, as deep as anyone digs.
+    fn buried(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64 {
+        let v = self.voxel_m;
+        COLUMNS.with(|cols| {
+            let mut cols = cols.borrow_mut();
+            let (col, _) = cols.at(self, origin_vox[0], origin_vox[2], cell_vox);
+            let mut mask = 0u64;
+            for at in 0..16usize {
+                let hc = col.h[at];
+                for cy in 0..4usize {
+                    let top = (origin_vox[1] as f64 + (cy as f64 + 1.0) * cell_vox as f64) * v;
+                    let mid = top - 0.5 * cell_vox as f64 * v;
+                    if mid < hc {
+                        let bit = (at & 3) + 4 * cy + 16 * (at >> 2);
+                        mask |= 1u64 << bit;
+                        mats[bit] = if hc - top > 9.5 { mat::STONE } else { mat::DIRT };
+                    }
+                }
+            }
+            mask
+        })
+    }
+
     fn sample_block(
         &self,
         origin_vox: [i64; 3],

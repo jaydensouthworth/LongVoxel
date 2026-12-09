@@ -166,6 +166,11 @@ impl HeadlessRenderer {
         self.bodies.set_models(models)
     }
 
+    /// A model made at run time (see `BodyRenderer::set_dynamic`).
+    pub fn set_body_model(&mut self, slot: usize, dims: [u32; 3], mats: &[u8]) -> Result<u32> {
+        self.bodies.set_dynamic(slot, dims, mats)
+    }
+
     /// The bodies to draw over the frames from now on.
     pub fn set_bodies(&mut self, bodies: Vec<BodyInstance>) {
         self.body_list = bodies;

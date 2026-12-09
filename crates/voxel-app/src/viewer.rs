@@ -376,6 +376,9 @@ impl App {
             )?;
             if let Some(sim) = &self.cfg.sim {
                 bodies.set_models(&crate::scene_sim::models(&sim.library))?;
+                for (slot, shape) in sim.broken_off() {
+                    bodies.set_dynamic(slot, shape.dims, &shape.mats)?;
+                }
             }
             self.swap = Some(SwapCtx {
                 loader,
@@ -1230,6 +1233,41 @@ impl ApplicationHandler for App {
                                     if let Some(sim) = &self.cfg.sim {
                                         sim.clear();
                                         log::info!("bodies cleared");
+                                    }
+                                }
+                                KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyT => {
+                                    // The world changed where the camera
+                                    // looks: F digs a spadeful, R blasts
+                                    // a crater, T puts a ball of rock
+                                    // there. What was solid breaks into
+                                    // pieces the simulation takes.
+                                    if let Some(sim) = &self.cfg.sim {
+                                        let dir = self.cam.basis().z_axis;
+                                        match sim.breaker.look(self.cam.pos, dir, 150.0) {
+                                            Some((hit, before)) => {
+                                                let change = match code {
+                                                    KeyCode::KeyF => sim.breaker.dig(hit, 0.6, 3.0, 24),
+                                                    KeyCode::KeyR => sim.breaker.dig(hit, 2.2, 9.0, 96),
+                                                    _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
+                                                };
+                                                let (lo, hi, models) = sim.change(change);
+                                                if let Some(streamer) = &self.streamer {
+                                                    streamer.rebuild(0, lo, hi);
+                                                }
+                                                if let Some(swap) = &mut self.swap {
+                                                    for (slot, shape) in &models {
+                                                        if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
+                                                            log::warn!("a piece not drawn: {e}");
+                                                        }
+                                                    }
+                                                }
+                                                log::info!(
+                                                    "the world changed at {:.1},{:.1},{:.1}: {} pieces broke off",
+                                                    hit.x, hit.y, hit.z, models.len()
+                                                );
+                                            }
+                                            None => log::info!("nothing within 150 m to change"),
+                                        }
                                     }
                                 }
                                 KeyCode::KeyV => {

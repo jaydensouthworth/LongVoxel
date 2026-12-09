@@ -265,6 +265,12 @@ fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3,
             if d > 1e-5 {
                 found((best.1 - pv) / d, -(d + BALL), c);
             }
+        } else {
+            // Deeper in than that, with solid all round: the way out is
+            // up. (Without this a piece shoved a hand's breadth into the
+            // ground by its neighbours - forty of them breaking off at
+            // once - met nothing at all, and fell through the world.)
+            found(Vec3::Y, -(ESCAPE as f32 + BALL), c);
         }
         return;
     }
@@ -904,6 +910,32 @@ fn step(world: &mut World) {
         step_ms: began.elapsed().as_secs_f32() * 1e3,
     };
     sc.windows.clear();
+}
+
+/// The world's voxels `lo..=hi` are no longer what they were (something
+/// was dug, built or broken there): what the simulation knew of them is
+/// forgotten, and every body asleep within reach of them is woken - what
+/// it lay on may be gone, or something may have been put in its way.
+pub fn world_changed(world: &mut World, lo: [i64; 3], hi: [i64; 3]) {
+    world.resource_mut::<WorldVoxels>().forget(lo, hi);
+    let v = VOXEL_M as f64;
+    let (lo, hi) = (
+        DVec3::new(lo[0] as f64, lo[1] as f64, lo[2] as f64) * v,
+        DVec3::new((hi[0] + 1) as f64, (hi[1] + 1) as f64, (hi[2] + 1) as f64) * v,
+    );
+    let (shapes, poses) = (world.read::<RigidBody>(), world.read::<Pose>());
+    let mut sleeps = world.write::<Sleep>();
+    for (e, body) in shapes.iter() {
+        let (Some(pose), Some(sleep)) = (poses.get(e), sleeps.get_mut(e)) else { continue };
+        if !sleep.asleep {
+            continue;
+        }
+        // (how far its middle is from the box, against how far it reaches)
+        let d = (lo - pose.pos).max(pose.pos - hi).max(DVec3::ZERO).length();
+        if d <= body.shape.radius as f64 + 2.0 * v {
+            *sleep = Sleep::default();
+        }
+    }
 }
 
 fn extract(world: &mut World) {

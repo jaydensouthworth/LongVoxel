@@ -9,10 +9,14 @@ use voxel_engine::bodies::BodyInstance;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::VoxelSource;
 use voxel_sim::app::Sim;
+use voxel_engine::edit::Edited;
 use voxel_sim::data::{BodyLibrary, PhysicsDefs};
 use voxel_sim::ecs::World;
-use voxel_sim::physics::PhysStats;
+use voxel_sim::physics::{BodyBundle, Matters, PhysStats, RigidBody};
 use voxel_sim::runner::{SimHandle, Snapshot};
+use voxel_sim::shape::VoxelShape;
+use voxel_sim::voxels::Phase;
+use voxel_sim::VOXEL_M;
 
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
@@ -26,6 +30,171 @@ pub fn build(source: Arc<dyn VoxelSource + Send + Sync>, registry: &MaterialRegi
     Ok((sim, library))
 }
 
+/// A change made to the world, for whoever draws it: the box of voxels
+/// that changed (tell the streamer), and the models of what broke off
+/// (give them to the body renderer: slot, and the shape).
+pub struct Change {
+    pub lo: [i64; 3],
+    pub hi: [i64; 3],
+    pub models: Vec<(usize, Arc<VoxelShape>)>,
+    /// What the simulation is to be told (see [`Change::apply`]).
+    bodies: Vec<BodyBundle>,
+}
+
+impl Change {
+    /// The simulation's part of it: the world there is asked about
+    /// afresh, what lay near is woken, and the pieces are put in. (Pieces
+    /// still about from the last time their models' slots were used are
+    /// taken out: the slots are theirs no longer.)
+    pub fn apply(self, world: &mut World) {
+        voxel_sim::physics::world_changed(world, self.lo, self.hi);
+        if self.bodies.is_empty() {
+            return;
+        }
+        let reused: Vec<u32> = self.bodies.iter().map(|b| b.body.model).collect();
+        let gone: Vec<_> =
+            world.read::<RigidBody>().iter().filter(|(_, b)| reused.contains(&b.model)).map(|(e, _)| e).collect();
+        for e in gone {
+            world.despawn(e);
+        }
+        for b in self.bodies {
+            world.spawn(b);
+        }
+    }
+}
+
+/// Digs, builds and breaks: changes the world's voxels through its edit
+/// layer, and makes bodies of what breaks off.
+pub struct Breaker {
+    edits: Arc<Edited>,
+    matters: Matters,
+    /// The model index of the first run-time slot, and how many there are.
+    first: usize,
+    slots: usize,
+    next: std::cell::Cell<usize>,
+}
+
+/// Edge of the pieces the ground breaks into, voxels (a run-time body
+/// model is at most that large: `voxel_engine::bodies::DYN_VOXELS`).
+const PIECE: i64 = 8;
+
+impl Breaker {
+    /// `statics`: how many models the body library has (the run-time
+    /// ones follow them).
+    pub fn new(edits: Arc<Edited>, registry: &MaterialRegistry, statics: usize) -> Result<Self> {
+        let defs = PhysicsDefs::load(std::path::Path::new(DEFS))?;
+        let slots = (voxel_engine::bodies::MAX_MODELS - statics).min(512);
+        Ok(Self { edits, matters: defs.matters(registry), first: statics, slots, next: std::cell::Cell::new(0) })
+    }
+
+    /// The first voxel a look from `from` (metres) along `dir` meets,
+    /// within `reach` metres: where it is entered, and the last empty
+    /// place before it.
+    pub fn look(&self, from: Vec3, dir: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
+        let step = VOXEL_M * 0.5;
+        let (mut block, mut mask) = ([i64::MAX; 3], 0u64);
+        let mut mats = [0u8; 64];
+        let mut normal = [0f32; 3];
+        let mut t = 0.0;
+        while t < reach {
+            let p = from + dir * t;
+            let v = [p.x, p.y, p.z].map(|c| (c / VOXEL_M).floor() as i64);
+            let o = v.map(|c| c.div_euclid(4) * 4);
+            if o != block {
+                block = o;
+                mask = self.edits.sample_block(o, 1, &mut mats, &mut normal);
+            }
+            let bit = (v[0] - o[0]) + 4 * (v[1] - o[1]) + 16 * (v[2] - o[2]);
+            if (mask >> bit) & 1 != 0 && self.matters.0[mats[bit as usize] as usize].phase != Phase::Nothing {
+                return Some((p, from + dir * (t - 2.0 * step).max(0.0)));
+            }
+            t += step;
+        }
+        None
+    }
+
+    /// Take everything within `radius` (metres) of `centre` out of the
+    /// world. What was solid there breaks into pieces - at most `most`
+    /// of them, the rest is dust - thrown outward at about `speed` (m/s).
+    pub fn dig(&self, centre: Vec3, radius: f32, speed: f32, most: usize) -> Change {
+        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
+        let r = (radius / VOXEL_M) as f64;
+        let (lo, hi) = (c.map(|v| (v - r).floor() as i64), c.map(|v| (v + r).ceil() as i64));
+        // what is there, piece by piece
+        let mut pieces: std::collections::HashMap<[i64; 3], Box<[u8; 512]>> = Default::default();
+        let mut mats = [0u8; 64];
+        let mut normal = [0f32; 3];
+        let b0 = lo.map(|v| v.div_euclid(4) * 4);
+        for bz in (b0[2]..=hi[2]).step_by(4) {
+            for by in (b0[1]..=hi[1]).step_by(4) {
+                for bx in (b0[0]..=hi[0]).step_by(4) {
+                    let mut mask = self.edits.sample_block([bx, by, bz], 1, &mut mats, &mut normal);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as i64;
+                        mask &= mask - 1;
+                        let p = [bx + (bit & 3), by + ((bit >> 2) & 3), bz + (bit >> 4)];
+                        let d = [0, 1, 2].map(|a| p[a] as f64 + 0.5 - c[a]);
+                        let m = mats[bit as usize];
+                        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r || self.matters.0[m as usize].phase != Phase::Solid {
+                            continue;
+                        }
+                        let k = [0, 1, 2].map(|a| (p[a] - lo[a]).div_euclid(PIECE));
+                        let l = [0, 1, 2].map(|a| (p[a] - lo[a]).rem_euclid(PIECE) as usize);
+                        pieces.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = m;
+                    }
+                }
+            }
+        }
+        let (lo, hi) = self.edits.edit(|layer| layer.fill_sphere(c, r, 0));
+        let (lo, hi) = Edited::reach(lo, hi);
+        // the largest pieces fly; crumbs are dust
+        let mut pieces: Vec<([i64; 3], Box<[u8; 512]>, usize)> = pieces
+            .into_iter()
+            .map(|(k, grid)| {
+                let n = grid.iter().filter(|&&m| m != 0).count();
+                (k, grid, n)
+            })
+            .filter(|p| p.2 >= 6)
+            .collect();
+        pieces.sort_unstable_by_key(|p| (std::cmp::Reverse(p.2), p.0));
+        pieces.truncate(most.min(self.slots));
+        let mut change = Change { lo, hi, models: Vec::new(), bodies: Vec::new() };
+        for (k, grid, _) in pieces {
+            let density = |m: u8| self.matters.0[m as usize].density;
+            let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
+                continue;
+            };
+            let shape = Arc::new(shape);
+            let slot = self.next.get();
+            self.next.set((slot + 1) % self.slots.max(1));
+            let corner = [0, 1, 2].map(|a| (c[a] - r).floor() as i64 + k[a] * PIECE);
+            let pos = DVec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * VOXEL_M as f64 + shape.com.as_dvec3();
+            // outward and a little up, each at its own pace and spin
+            let h = (k[0] * 73856093 ^ k[1] * 19349663 ^ k[2] * 83492791) as u32;
+            let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0;
+            // (never downward: what is under the middle is thrown out
+            // sideways over the rim, not into the floor of the pit)
+            let out = (pos - centre.as_dvec3()).as_vec3().normalize_or_zero();
+            let out = Vec3::new(out.x, out.y.abs() * 0.5 + 0.7, out.z).normalize_or_zero();
+            let lin = out * speed * (0.5 + 0.6 * unit(0));
+            let ang = Vec3::new(unit(8) - 0.5, unit(16) - 0.5, unit(24) - 0.5) * 6.0;
+            change.bodies.push(
+                BodyBundle::new(shape.clone(), (self.first + slot) as u32, pos, Quat::IDENTITY).with_velocity(lin, ang),
+            );
+            change.models.push((slot, shape));
+        }
+        change
+    }
+
+    /// Put a ball of `material`, `radius` metres, at `centre`.
+    pub fn fill(&self, centre: Vec3, radius: f32, material: u8) -> Change {
+        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
+        let (lo, hi) = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
+        let (lo, hi) = Edited::reach(lo, hi);
+        Change { lo, hi, models: Vec::new(), bodies: Vec::new() }
+    }
+}
+
 /// The library's models, as the renderer takes them.
 pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
     library.models.iter().map(|m| (m.dims, &m.mats[..])).collect()
@@ -33,10 +202,10 @@ pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
 
 /// What to draw of a step, seen from `cam` (metres): each body `alpha`
 /// of the way from its last pose to this one.
-pub fn instances(snap: &Snapshot, alpha: f32, library: &BodyLibrary, cam: Vec3, out: &mut Vec<BodyInstance>) {
+pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
-        let Some(model) = library.models.get(b.model as usize) else { continue };
+        let Some(model) = models.get(b.model as usize) else { continue };
         let pose = b.at(alpha);
         let rel = (pose.pos - cam.as_dvec3()).as_vec3();
         // (too far to be a pixel: not drawn)
@@ -77,12 +246,17 @@ pub fn drop_heap(world: &mut World, n: u32, at: DVec3) {
 pub struct SceneSim {
     pub handle: SimHandle,
     pub library: BodyLibrary,
+    /// Every model bodies are drawn from: the library's, then those of
+    /// what has broken off the world (by slot).
+    models: std::cell::RefCell<Vec<Arc<VoxelShape>>>,
+    pub breaker: Breaker,
     thrown: std::cell::Cell<usize>,
 }
 
 impl SceneSim {
-    pub fn start(source: Arc<dyn VoxelSource + Send + Sync>, registry: &MaterialRegistry) -> Result<Self> {
-        let (sim, library) = build(source, registry)?;
+    pub fn start(edits: Arc<Edited>, registry: &MaterialRegistry) -> Result<Self> {
+        let (sim, library) = build(edits.clone(), registry)?;
+        let breaker = Breaker::new(edits, registry, library.models.len())?;
         log::info!(
             "simulation: {} kinds of body ({}), stepped {:.0} times a second on its own thread",
             library.models.len(),
@@ -93,14 +267,42 @@ impl SceneSim {
             },
             1.0 / sim.dt()
         );
-        Ok(Self { handle: SimHandle::spawn(sim), library, thrown: std::cell::Cell::new(0) })
+        let models = std::cell::RefCell::new(library.models.clone());
+        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, thrown: std::cell::Cell::new(0) })
     }
 
     /// This frame's bodies, and what the last step did.
     pub fn frame(&self, cam: Vec3, out: &mut Vec<BodyInstance>) -> PhysStats {
         let snap = self.handle.snapshot();
-        instances(&snap, snap.alpha(std::time::Instant::now()), &self.library, cam, out);
+        instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
         snap.stats
+    }
+
+    /// The models of what has broken off so far (slot, shape): what a
+    /// body renderer made anew has to be given again.
+    pub fn broken_off(&self) -> Vec<(usize, Arc<VoxelShape>)> {
+        let first = self.library.models.len();
+        self.models.borrow().iter().enumerate().skip(first).map(|(i, m)| (i - first, m.clone())).collect()
+    }
+
+    /// Hand a change to the simulation; what is left is the renderer's:
+    /// the box to tell the streamer of, and the models of the pieces (to
+    /// be set before the next frame is drawn).
+    pub fn change(&self, change: Change) -> ([i64; 3], [i64; 3], Vec<(usize, Arc<VoxelShape>)>) {
+        let (lo, hi, models) = (change.lo, change.hi, change.models.clone());
+        {
+            let mut all = self.models.borrow_mut();
+            for (slot, shape) in &models {
+                let index = self.library.models.len() + slot;
+                if all.len() <= index {
+                    let filler = shape.clone();
+                    all.resize(index + 1, filler);
+                }
+                all[index] = shape.clone();
+            }
+        }
+        self.handle.send(move |world: &mut World| change.apply(world));
+        (lo, hi, models)
     }
 
     /// Throw a body - the next kind each time - from `from` along `dir`.

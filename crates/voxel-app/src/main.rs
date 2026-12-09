@@ -100,6 +100,7 @@ struct Args {
     /// Headless: bodies let fall ahead of the camera, and steps simulated
     /// before the first frame.
     bodies: u32,
+    dig: f32,
     sim_steps: u32,
     settle: bool,
     exact_stream: bool,
@@ -164,6 +165,7 @@ fn parse_args() -> Args {
         scene_forest: false,
         no_sim: false,
         bodies: 0,
+        dig: 0.0,
         sim_steps: 360,
         settle: false,
         exact_stream: false,
@@ -239,6 +241,7 @@ fn parse_args() -> Args {
             "--placed-forest" => {}
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
+            "--dig" => a.dig = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
@@ -583,12 +586,14 @@ fn stream_test(
         let t1 = std::time::Instant::now();
         let spade = [eye[0] + 2.0, ground(eye[0] + 2.0, eye[2] - 1.0), eye[2] - 1.0];
         let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(spade), 0.4 * near_units, 0));
+        let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
         streamer.rebuild(0, lo, hi);
         settle("a spadeful dug", t1, 0);
         let before = streamer.stats().rebuilt.load(Relaxed);
         let t1 = std::time::Instant::now();
         for (centre, radius, mat) in changes {
             let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(centre), radius * near_units, mat));
+            let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
             streamer.rebuild(0, lo, hi);
         }
         settle("four larger changes", t1, before);
@@ -1056,7 +1061,7 @@ fn main() -> Result<()> {
                 sim: if args.no_sim {
                     None
                 } else {
-                    let sim = scene_sim::SceneSim::start(world_src.clone(), &registry)?;
+                    let sim = scene_sim::SceneSim::start(edits.clone(), &registry)?;
                     if args.bodies > 0 {
                         // (`--bodies <n>`: a heap of them ahead, to begin with)
                         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
@@ -1116,11 +1121,41 @@ fn main() -> Result<()> {
     // `--bodies <n>`: that many bodies let fall seven metres ahead of
     // the camera and simulated for `--sim-steps` steps (six seconds,
     // unless said) before the first frame; one step more each frame.
+    // `--dig <r>`: before that, everything within r metres of where the
+    // camera looks is taken out of the world, and what was solid there
+    // breaks into pieces.
     let mut bodies_sim = None;
-    if args.bodies > 0 {
+    if args.bodies > 0 || args.dig > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
+        let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+        if args.dig > 0.0 {
+            let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
+            let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
+            let dir = Vec3::new(cy * cp, sp, sy * cp);
+            match breaker.look(cam_pos, dir, 200.0) {
+                Some((hit, _)) => {
+                    let t = std::time::Instant::now();
+                    let change = breaker.dig(hit, args.dig, 2.0 + 3.0 * args.dig, 96);
+                    for (slot, shape) in &change.models {
+                        let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
+                        if models.len() <= index {
+                            models.resize(index + 1, shape.clone());
+                        }
+                        models[index] = shape.clone();
+                    }
+                    streamer.rebuild(0, change.lo, change.hi);
+                    log::info!(
+                        "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms)",
+                        args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
+                    );
+                    change.apply(&mut sim.world);
+                }
+                None => log::warn!("--dig: nothing within 200 m of where the camera looks"),
+            }
+        }
+        let library = models;
         let at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
         let began = std::time::Instant::now();
@@ -1137,6 +1172,22 @@ fn main() -> Result<()> {
             st.bodies, args.sim_steps, began.elapsed().as_secs_f32(),
             total / args.sim_steps.max(1) as f32, worst, st.awake, st.contacts, st.chunks
         );
+        {
+            // (where they ended up: a body far below the rest has left the world)
+            let poses = sim.world.read::<voxel_sim::physics::Pose>();
+            let sleeps = sim.world.read::<voxel_sim::physics::Sleep>();
+            let mut ys: Vec<(f64, bool)> =
+                poses.iter().map(|(e, p)| (p.pos.y, sleeps.get(e).is_some_and(|s| s.asleep))).collect();
+            ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let (Some(lo), Some(hi)) = (ys.first(), ys.last()) {
+                log::info!(
+                    "bodies between {:.2} m and {:.2} m up; the five lowest: {}",
+                    lo.0,
+                    hi.0,
+                    ys.iter().take(5).map(|(y, a)| format!("{y:.2}{}", if *a { " asleep" } else { "" })).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
         bodies_sim = Some((sim, library));
     }
     let mut body_list = Vec::new();
