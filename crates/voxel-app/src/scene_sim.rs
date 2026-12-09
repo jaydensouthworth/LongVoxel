@@ -94,7 +94,10 @@ pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<(
     let liquids = *sim.world.resource::<voxel_sim::data::LiquidDefs>();
     let mut flow = liquids.flow(edits);
     flow.changed = changed.clone();
-    sim.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
+    if std::env::var_os("LV_NO_FLOW").is_none() {
+        // (LV_NO_FLOW: liquids stand still, as they did before they ran)
+        sim.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
+    }
     changed
 }
 

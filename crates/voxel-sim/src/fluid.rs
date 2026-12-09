@@ -96,6 +96,15 @@ impl Flow {
         self.made
     }
 
+    /// The box those voxels lie in (none made: nothing).
+    pub fn extent(&self) -> Option<(Cell, Cell)> {
+        let mut it = self.fed.keys();
+        let first = *it.next()?;
+        Some(it.fold((first, first), |(lo, hi), c| {
+            ([0, 1, 2].map(|a| lo[a].min(c[a])), [0, 1, 2].map(|a| hi[a].max(c[a])))
+        }))
+    }
+
     /// The world's voxels `lo..=hi` are not what they were (dug, built,
     /// poured): the liquid in and beside them is looked at again. To be
     /// called once `voxels` has been told (`WorldVoxels::forget`).
@@ -296,7 +305,19 @@ impl Flow {
             b.0 = [0, 1, 2].map(|a| b.0[a].min(p[a]));
             b.1 = [0, 1, 2].map(|a| b.1[a].max(p[a]));
         }
-        boxes.into_values().collect()
+        // (as one box where the chunks touched lie together - a pit
+        // filling, a stream running: each box told of is a piece of the
+        // world built again, with the chunks around it)
+        let all = boxes.values().fold(([i64::MAX; 3], [i64::MIN; 3]), |(lo, hi), b| {
+            ([0, 1, 2].map(|a| lo[a].min(b.0[a])), [0, 1, 2].map(|a| hi[a].max(b.1[a])))
+        });
+        let chunks_in_all: i64 =
+            (0..3).map(|a| all.1[a].div_euclid(CHUNK) - all.0[a].div_euclid(CHUNK) + 1).product();
+        if chunks_in_all <= 2 * boxes.len() as i64 + 6 {
+            vec![all]
+        } else {
+            boxes.into_values().collect()
+        }
     }
 
     /// If the liquid at `c` is part of a body, the height its surface

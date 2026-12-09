@@ -468,6 +468,9 @@ impl BodyRenderer {
             ];
             // their shadows on the world, then the bodies (body.frag)
             for mode in [1u32, 0] {
+                if std::env::var_os(if mode == 1 { "LV_NO_BODY_SHADOWS" } else { "LV_NO_BODY_DRAW" }).is_some() {
+                    continue; // (diagnostic)
+                }
                 let mut push = [0u8; 24];
                 push[..16].copy_from_slice(bytemuck::cast_slice(&pass));
                 push[16..20].copy_from_slice(&mode.to_ne_bytes());

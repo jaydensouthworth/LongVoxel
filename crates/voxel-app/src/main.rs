@@ -604,6 +604,48 @@ fn stream_test(
             streamer.rebuild(0, lo, hi);
         }
         settle("four larger changes", t1, before);
+        // (LV_TEST_ROUND_TRIP) And a place changed many times over while
+        // its detail is still coming in - liquid rising in a pit as the
+        // camera arrives: the camera goes off 300 m and comes back, and
+        // while the tree is made fine again around it a pit near it is
+        // filled, a row of voxels at a time, the streamer told of each.
+        // NOT PART OF THE TEST AS RUN: it fails, and fails the same with
+        // no row laid at all (LV_TEST_NO_ROWS) - after the round trip
+        // alone the streamed tree is not the fresh build's (2026-12-09:
+        // "meta differs at [594944, 38912, 790528] size 1024", a block
+        // 20 km off with fewer children than the fresh one, and one of
+        // the far tree's). Whether that is a fault of the streamer's or
+        // something this comparison does not allow for (padding it has
+        // resolved to empty on the way) is not yet known.
+        if std::env::var_os("LV_TEST_ROUND_TRIP").is_some() {
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        streamer.set_camera([eye[0] + 300.0, eye[1] + 40.0, eye[2] - 200.0]);
+        let mut waited = 0;
+        while !streamer.settled() && waited < 400 {
+            streamer.drain(usize::MAX);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        streamer.set_camera(eye);
+        let pit = vox(spade).map(|c| c.floor() as i64);
+        let rows = if std::env::var_os("LV_TEST_NO_ROWS").is_some() { 0 } else { 120i64 };
+        for step in 0..rows {
+            // (a row of the pit's floor, then the next, then a layer up)
+            let (x, y) = (step % 12 - 6, step / 12 - 6);
+            let (lo, hi) = ([pit[0] + x, pit[1] + y, pit[2] - 5], [pit[0] + x, pit[1] + y, pit[2] + 5]);
+            edits.edit(|layer| {
+                for z in lo[2]..=hi[2] {
+                    layer.set([lo[0], lo[1], z], stone);
+                }
+            });
+            let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
+            streamer.rebuild(0, lo, hi);
+            streamer.drain(usize::MAX);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        settle("a pit filled a row at a time as the tree came back", t1, before);
+        }
     }
     let _ = far_root;
     if std::env::var_os("LV_STREAM_ONLY").is_some() {
@@ -1186,6 +1228,24 @@ fn main() -> Result<()> {
             st.bodies, args.sim_steps, began.elapsed().as_secs_f32(),
             total / args.sim_steps.max(1) as f32, worst, st.awake, st.contacts, st.chunks
         );
+        if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
+            let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
+            if flow.steps > 0 {
+                let v = VOXEL_SIZE_M as f64;
+                log::info!(
+                    "liquids: {} steps, {} voxels changed, {} let out of the world's own{}; {} still awake",
+                    flow.steps,
+                    flow.moved,
+                    flow.made(),
+                    flow.extent().map_or(String::new(), |(lo, hi)| format!(
+                        " (between {:.1},{:.2},{:.1} and {:.1},{:.2},{:.1} m)",
+                        lo[0] as f64 * v, lo[1] as f64 * v, lo[2] as f64 * v,
+                        (hi[0] + 1) as f64 * v, (hi[1] + 1) as f64 * v, (hi[2] + 1) as f64 * v
+                    )),
+                    flow.awake()
+                );
+            }
+        }
         {
             // (where they ended up: a body far below the rest has left the world)
             let poses = sim.world.read::<voxel_sim::physics::Pose>();
@@ -1272,9 +1332,17 @@ fn main() -> Result<()> {
     let mut seen = Vec::new();
     let mut seen_turn = 0u32;
     // one frame: tell the streamer where we are, apply what it has, render
+    // (LV_SIM_AFTER=n: the simulation stands still for the first n frames -
+    // what a dig set going begins once the detail around it has streamed
+    // in, as it does for someone playing)
+    let sim_after: u32 = std::env::var("LV_SIM_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut frames_made = 0u32;
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
+        frames_made += 1;
         if let Some((sim, library, settled)) = &mut bodies_sim {
-            sim.step();
+            if frames_made > sim_after {
+                sim.step();
+            }
             for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
                 streamer.rebuild(0, lo, hi);
             }
