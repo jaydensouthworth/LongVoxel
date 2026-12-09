@@ -232,6 +232,18 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.color = materials[h.matId].albedo;
                 h.foliage = (fl & MAT_FOLIAGE) != 0u;
                 h.clear = (fl & MAT_TRANSPARENT) != 0u;
+                // (Tried, 2026-12-08: a cell twice the ray's footprint and
+                // more - one the tree has not refined yet - drawn as its
+                // block's mean, `metaColor(node.meta)`, and not as the one
+                // material it was given to stand for many. A meadow
+                // waiting for its detail at 300 m/s then has no squares
+                // of straw and flower where there will be specks. But
+                // those four lines cost the trace pass 0.09 ms on the
+                // benchmark flight, and a settled picture has such cells
+                // too: 28% of a still's pixels changed. Not kept: it is
+                // for content to give a coarse cell the colour of what
+                // it stands for - the test scene's meadows do, see
+                // alpine.rs, `GRASS_SWARD`.)
             } else {
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 uint cm = nodes[childIdx].meta;

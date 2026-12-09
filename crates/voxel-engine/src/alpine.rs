@@ -36,6 +36,13 @@ pub mod mat {
     /// too, but does not move in the wind).
     pub const GRASS_BLADE: u8 = 25;
     pub const STRAW_BLADE: u8 = 26;
+    /// Turf with what grows on it, as one colour: what a cell coarser
+    /// than a voxel is given where there is grass (see `sample_block`).
+    /// `BLOOM`: where flowers grow too.
+    pub const GRASS_SWARD: u8 = 27;
+    pub const GRASS_SWARD_BLOOM: u8 = 28;
+    pub const MEADOW_SWARD: u8 = 29;
+    pub const MEADOW_SWARD_BLOOM: u8 = 30;
 }
 
 /// The alpine scene's material table (linear albedo).
@@ -75,6 +82,16 @@ pub fn materials() -> MaterialRegistry {
     r.set(mat::PINE, "arolla", M::foliage([0.028, 0.076, 0.048], 0.40, 0.25));
     r.set(mat::PINE_TIP, "arolla-tip", M::foliage([0.055, 0.125, 0.070], 0.35, 0.25));
     r.set(mat::LAKEBED, "lakebed", M::solid([0.210, 0.200, 0.165], 0.25, 0.25));
+    // The sward from afar: a quarter of what is seen of it turf, the rest
+    // blades - nine green to one of straw, and where flowers grow one
+    // head (half of them yellow, the others white and violet) to forty
+    // blades. (Three quarters, not the 0.62 of the ground that carries a
+    // blade: seen aslant the blades hide more of the turf than they
+    // cover.)
+    r.set(mat::GRASS_SWARD, "grass-sward", M::foliage([0.1189, 0.1814, 0.0495], 0.30, 0.35));
+    r.set(mat::GRASS_SWARD_BLOOM, "grass-sward-bloom", M::foliage([0.1285, 0.1873, 0.0521], 0.30, 0.35));
+    r.set(mat::MEADOW_SWARD, "meadow-sward", M::foliage([0.1301, 0.1876, 0.0533], 0.28, 0.40));
+    r.set(mat::MEADOW_SWARD_BLOOM, "meadow-sward-bloom", M::foliage([0.1397, 0.1936, 0.0556], 0.28, 0.40));
     r
 }
 
@@ -2651,6 +2668,29 @@ impl VoxelSource for AlpineSource {
                                     mat::LITTER
                                 };
                             }
+                        }
+                        // A coarse cell of turf stands for what grows on
+                        // it as well: its colour is that of the sward as
+                        // it is seen at full detail - turf, green blades,
+                        // one in ten of straw, the odd flower head - and
+                        // not of the turf alone. (Left as turf, a meadow a
+                        // ring further out was a sixth less red: darker
+                        // and greener, and the line where it became itself
+                        // crossed every hillside and ran ahead of a fast
+                        // camera. Tried first: each coarse cell given what
+                        // stands at its middle - blade, straw, flower - so
+                        // that the kinds are there in their shares. The
+                        // colour is then right over any stretch, but a
+                        // cell waiting to be refined is a square of straw
+                        // or of yellow four pixels wide where there will
+                        // be specks.)
+                        if !exact && (m == mat::GRASS || m == mat::MEADOW) && hc >= self.water_level {
+                            m = match (m == mat::GRASS, hc < snow - 150.0) {
+                                (true, false) => mat::GRASS_SWARD,
+                                (true, true) => mat::GRASS_SWARD_BLOOM,
+                                (false, false) => mat::MEADOW_SWARD,
+                                (false, true) => mat::MEADOW_SWARD_BLOOM,
+                            };
                         }
                         mats[bit] = m;
                     } else if y_bot < canopy_top {
