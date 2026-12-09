@@ -131,7 +131,9 @@ void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add
     vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
     // (towards the sun its thin parts are bright)
     float ahead = pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
-    for (int g = 0; g < int(pc.gasN.x); g++) {
+    // (the grids of a kind come finest first: taken the other way about,
+    // what is nearer is laid over what is further)
+    for (int g = int(pc.gasN.x) - 1; g >= 0; g--) {
         float cell = pc.gasLo[g].w, sub = pc.gasMore[g].x, vox = cell / sub;
         // the grid's low corner from where the ray begins, and the box
         // of the cells to look at
@@ -141,6 +143,19 @@ void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add
         vec3 tn = min(ta, tb), tf = max(ta, tb);
         float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));
         float t1 = min(min(tf.x, tf.y), min(tf.z, len));
+        if (pc.gasInnerLo[g].w > 0.5) {
+            // (what a grid of finer cells shows is not walked through
+            // here: from where the ray leaves that box, if it begins in
+            // it - as the eye's rays do - or as far as where it enters)
+            vec3 shift = origin - pc.pos.xyz;
+            vec3 ha = (pc.gasInnerLo[g].xyz - shift) * inv, hb = (pc.gasInnerHi[g].xyz - shift) * inv;
+            vec3 hn = min(ha, hb), hf = max(ha, hb);
+            float h0 = max(max(hn.x, hn.y), hn.z), h1 = min(min(hf.x, hf.y), hf.z);
+            if (h1 > max(h0, 0.0)) {
+                if (h0 <= t0) t0 = max(t0, h1);
+                else t1 = min(t1, h0);
+            }
+        }
         if (t1 <= t0) continue;
         vec3 g0 = -low / cell, gd = rd / cell; // the ray, in cells
         ivec3 n0 = ivec3(pc.gasFrom[g].xyz), n1 = ivec3(pc.gasUpto[g].xyz) - 1;
@@ -153,42 +168,52 @@ void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add
         vec3 mine = vec3(0.0); // the puff's light gathered so far
         float first = -1.0;
         int side = gasLeast(-tn); // the side of a cube the ray comes in by
-        for (int k = 0; k < 360 && t < t1 && through > 0.03; k++) {
+        // (the cell the ray is being walked through cube by cube, if any)
+        ivec3 inCubes = ivec3(-1);
+        for (int k = 0; k < 360 && t < t1 && through > 0.05; k++) {
             vec3 p = g0 + gd * t;
             ivec3 ci = clamp(ivec3(floor(p)), n0, n1);
-            vec4 about = texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0);
-            if (about.b == 0.0) {
-                // (none in this cell or beside it: on to the next)
-                vec3 tx = ((vec3(ci) + pos) * cell + low) * inv;
-                side = gasLeast(tx);
-                t = max(tx[side], t) + eps;
-                continue;
-            }
-            if (pc.gasColour[g].a * about.a * about.a * pc.gasUpto[g].w * vox < GAS_LEAST * GAS_TAU) {
-                // Thin all through this cell and those beside it: its
-                // cubes would be faint ones, and what the ray gathers
-                // from them is taken in one piece - as much as they
-                // would give between them. (Walked cube by cube, the
-                // veil about ten blasts was 0.4 ms of a frame, and
-                // nothing of it a cube that could be told from the
-                // next.)
-                vec3 tx = ((vec3(ci) + pos) * cell + low) * inv;
-                int out_ = gasLeast(tx);
-                float tGo = min(max(tx[out_], t), t1);
+            vec3 tc = ((vec3(ci) + pos) * cell + low) * inv;
+            int outC = gasLeast(tc);
+            if (ci != inCubes) {
+                vec4 about = texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0);
+                if (about.b == 0.0) {
+                    // (none in this cell or beside it: on to the next)
+                    side = outC;
+                    t = max(tc[outC], t) + eps;
+                    continue;
+                }
+                // How much there is along the ray's way through this
+                // cell. Where that is thin - its cubes would be faint
+                // ones, too faint to tell one from the next - what the
+                // ray gathers there is taken in one piece: as much as
+                // those cubes would give between them. And if all the
+                // cells beside it are thin too, the piece runs on into
+                // the next by most of a cell's width. (Walked cube by
+                // cube, the veil about ten blasts was most of what the
+                // smoke cost: a ray went hundreds of cubes for a few
+                // hundredths of its light.)
+                bool thinAbout = pc.gasColour[g].a * about.a * about.a * pc.gasUpto[g].w * vox < GAS_LEAST * GAS_TAU;
+                float tGo = min(max(tc[outC], t) + (thinAbout ? 0.9 * cell : 0.0), t1);
                 vec3 c = g0 + gd * (0.5 * (t + tGo));
                 vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
                                 c.y / GAS_GRID.y, c.z / GAS_GRID.z);
                 vec2 v = textureLod(gasSmooth, uvw, 0.0).rg;
-                float takes = 1.0 - exp(-pc.gasColour[g].a * v.r * v.r * pc.gasUpto[g].w * (tGo - t));
-                if (takes > 0.002) {
-                    vec3 light = pc.sunColor.rgb * (v.g * (0.5 + 0.8 * ahead)) + skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
-                    mine += through * takes * pc.gasColour[g].rgb * light;
-                    through *= 1.0 - takes;
-                    if (first < 0.0) first = t;
+                float rho = v.r * v.r * pc.gasUpto[g].w;
+                if (thinAbout || pc.gasColour[g].a * rho * vox < GAS_LEAST * GAS_TAU) {
+                    float takes = 1.0 - exp(-pc.gasColour[g].a * rho * (tGo - t));
+                    if (takes > 0.002) {
+                        vec3 light = pc.sunColor.rgb * (v.g * (0.5 + 0.8 * ahead)) + skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
+                        mine += through * takes * pc.gasColour[g].rgb * light;
+                        through *= 1.0 - takes;
+                        if (first < 0.0) first = t;
+                    }
+                    side = outC;
+                    t = tGo + eps;
+                    continue;
                 }
-                side = out_;
-                t = max(tx[out_], t) + eps;
-                continue;
+                // (thick enough for cubes: this cell is walked by them)
+                inCubes = ci;
             }
             ivec3 vi = clamp(ivec3(floor(p * sub)), v0, v1);
             vec3 tx = ((vec3(vi) + pos) * vox + low) * inv;

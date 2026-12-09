@@ -141,6 +141,7 @@ pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
             colour: g.colour,
             thick: g.thick,
             full: voxel_sim::gas::SHOWN_FULL,
+            inner: g.inner.map(|(lo, hi)| (lo.map(|c| c as f64 * v), hi.map(|c| c as f64 * v))),
             cells: g.cells.clone(),
         })
         .collect()

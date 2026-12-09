@@ -686,6 +686,9 @@ pub struct GasShot {
     /// (not including) `hi`.
     pub lo: [u32; 3],
     pub hi: [u32; 3],
+    /// The box (voxels) a grid of finer cells shows: that stretch of a
+    /// ray through this one is to be left out.
+    pub inner: Option<([i64; 3], [i64; 3])>,
     /// Changes when the cells have.
     pub version: u64,
     /// Four bytes a cell, `x + dims.x (y + dims.y z)`: the square root of
@@ -831,8 +834,11 @@ fn lit_of(rho: &[f32], lo: [usize; 3], hi: [usize; 3], takes: f32, sun: [f32; 3]
 
 /// One of the grids that is shown: all there is of the gas `kind` in the
 /// puffs `puffs`, gathered into cells `cell` voxels wide from the corner
-/// `origin` - but for what lies in the box `but` (voxels: a grid of finer
-/// cells shows that). None if nothing in it is thick enough to be seen.
+/// `origin`. `inner`: the box (voxels) that a grid of finer cells shows -
+/// said to whoever draws this one, who leaves that stretch of a ray out
+/// (the gas in it is gathered here all the same: a cell half in that box
+/// is then as thick as the cells beside it, and there is no seam along
+/// the box's sides). None if nothing in it is thick enough to be seen.
 fn gather(
     id: u32,
     kind: u32,
@@ -840,7 +846,7 @@ fn gather(
     cell: i64,
     origin: [i64; 3],
     puffs: &[&GasVolume],
-    but: Option<([i64; 3], [i64; 3])>,
+    inner: Option<([i64; 3], [i64; 3])>,
     sun: [f32; 3],
 ) -> Option<GasShot> {
     let n = GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2];
@@ -872,9 +878,17 @@ fn gather(
                         continue;
                     }
                     let p = [v.origin[0] + x as i64 * v.cell, v.origin[1] + y as i64 * v.cell, v.origin[2] + z as i64 * v.cell];
-                    if but.is_some_and(|(lo, hi)| (0..3).all(|a| p[a] >= lo[a] && p[a] + v.cell <= hi[a])) {
-                        continue;
-                    }
+                    // (What reaches a puff's own sides is about to be
+                    // lost by them: shown the fainter the nearer a side
+                    // it is, over four cells. Shown in full, the thin
+                    // dust of eight blasts stood in the air as a box.)
+                    let edge = [x, y, z]
+                        .iter()
+                        .zip(GAS_DIMS)
+                        .map(|(&c, n)| c.min(n - 1 - c))
+                        .min()
+                        .unwrap();
+                    let r = r * (edge as f32 / 4.0).min(1.0);
                     let c = [0, 1, 2].map(|a| (p[a] - origin[a]).div_euclid(cell));
                     if wide == 1 {
                         if (0..3).all(|a| c[a] >= 0 && (c[a] as usize) < GAS_DIMS[a]) {
@@ -899,12 +913,18 @@ fn gather(
     if rho.is_empty() {
         return None;
     }
+    // What is thick enough to be seen: the wider the cell, the less it
+    // takes - a ray goes further through it. (The same least for cells
+    // of every size, and thin smoke that showed in the cells of a metre
+    // was gone in those of four, where it lay in patches: the smoke
+    // stopped at the sides of the finest grid as at a wall.)
+    let least = SHOWN_LEAST * 16.0 / cell as f32;
     // the cells thick enough to be seen
     let (mut lo, mut hi) = ([usize::MAX; 3], [0usize; 3]);
     for z in 0..GAS_DIMS[2] {
         for y in 0..GAS_DIMS[1] {
             for x in 0..GAS_DIMS[0] {
-                if rho[at(x, y, z)] >= SHOWN_LEAST {
+                if rho[at(x, y, z)] >= least {
                     let c = [x, y, z];
                     for a in 0..3 {
                         lo[a] = lo[a].min(c[a]);
@@ -935,7 +955,7 @@ fn gather(
             for x in lo[0]..hi[0] {
                 let i = at(x, y, z);
                 bytes[4 * i + 1] = (lit[i] * 255.0).round().clamp(0.0, 255.0) as u8;
-                if rho[i] >= SHOWN_LEAST {
+                if rho[i] >= least {
                     // (the thinnest that shows is a step of the byte)
                     bytes[4 * i] = ((rho[i] / SHOWN_FULL).sqrt() * 255.0).round().clamp(1.0, 255.0) as u8;
                     // ... and it and the cells beside it are marked as
@@ -967,6 +987,7 @@ fn gather(
         dims: GAS_DIMS.map(|d| d as u32),
         lo: elo.map(|c| c as u32),
         hi: ehi.map(|c| c as u32),
+        inner,
         version,
         cells: bytes.into(),
     })
@@ -1029,9 +1050,14 @@ fn extract(world: &mut World) {
     }
     of_kind.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut wanted: Vec<(u32, usize)> = Vec::new();
+    // (diagnostic: LV_GAS_LEVELS=<bits> shows only those of the grids -
+    // 1 the finest, 2 the next, 4 the coarsest)
+    let levels: usize = std::env::var("LV_GAS_LEVELS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
     for &(k, _) in &of_kind {
         for level in 0..SHOWN_CELLS.len() {
-            wanted.push((k, level));
+            if (levels >> level) & 1 == 1 {
+                wanted.push((k, level));
+            }
         }
     }
     let shots: Vec<Option<GasShot>> = {
@@ -1042,8 +1068,7 @@ fn extract(world: &mut World) {
             .map(|&(k, level)| {
                 let of = kinds.kinds.get(k as usize)?;
                 let cell = SHOWN_CELLS[level];
-                // (what the grid of finer cells within this one shows is
-                // left out of it)
+                // (what the grid of finer cells within this one shows)
                 let but = (level > 0).then(|| {
                     let (c, o) = (SHOWN_CELLS[level - 1], corner(SHOWN_CELLS[level - 1]));
                     (o, [0, 1, 2].map(|a| o[a] + GAS_DIMS[a] as i64 * c))

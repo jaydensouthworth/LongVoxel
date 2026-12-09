@@ -1225,6 +1225,8 @@ impl TraceRenderer {
             gas_from: self.gases.from,
             gas_upto: self.gases.upto,
             gas_more: self.gases.more,
+            gas_inner_lo: self.gases.inner_lo,
+            gas_inner_hi: self.gases.inner_hi,
         }
     }
 

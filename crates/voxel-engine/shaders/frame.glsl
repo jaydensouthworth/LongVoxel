@@ -37,6 +37,8 @@ layout(std140, binding = 12) uniform Frame {
     vec4 gasFrom[8];  // xyz = the first cell to look at, w = which grid of the image
     vec4 gasUpto[8];  // xyz = one past the last, w = the density a full byte stands for
     vec4 gasMore[8];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
+    vec4 gasInnerLo[8];// xyz = the box a grid of finer cells shows, from the eye (m), w = 1 if there is one
+    vec4 gasInnerHi[8];// ... and its opposite corner
 } pc;
 
 const float VOXEL_M = 0.0625;

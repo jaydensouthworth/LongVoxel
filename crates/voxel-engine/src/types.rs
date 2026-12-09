@@ -77,6 +77,8 @@ pub struct FrameParams {
     pub gas_from: [[f32; 4]; 8],
     pub gas_upto: [[f32; 4]; 8],
     pub gas_more: [[f32; 4]; 8],
+    pub gas_inner_lo: [[f32; 4]; 8],
+    pub gas_inner_hi: [[f32; 4]; 8],
 }
 
 /// Puffs of gas as the shaders take them (weather.glsl, `gasAffine`): a
@@ -96,6 +98,11 @@ pub struct GasParams {
     /// x = cubes to a cell's edge, yzw = where the grid's corner is in the
     /// world, in cubes
     pub more: [[f32; 4]; 8],
+    /// The box a grid of finer cells shows, from the eye (m): xyz = its
+    /// corners, `inner_lo.w` = 1 if there is one. A ray is not walked
+    /// through this grid there.
+    pub inner_lo: [[f32; 4]; 8],
+    pub inner_hi: [[f32; 4]; 8],
 }
 
 /// The clouds of a scene as the shaders take them (see [`FrameParams`]).

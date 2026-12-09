@@ -40,6 +40,9 @@ pub struct GasPuff {
     pub thick: f32,
     /// The density a full byte stands for.
     pub full: f32,
+    /// The box (world, metres) that a grid of finer cells shows: a ray is
+    /// not walked through this one there.
+    pub inner: Option<([f64; 3], [f64; 3])>,
     /// Four bytes a cell, `x + 48 (y + 40 z)`: the square root of its
     /// density over `full`, how much of the sun's light reaches it, 255 if
     /// it or a cell beside it holds enough to be seen, and one to spare.
@@ -159,6 +162,12 @@ impl GasRenderer {
             let corner =
                 [0, 1, 2].map(|a| ((p.origin_m[a] / p.cell_m as f64 * sub as f64).round() as i64).rem_euclid(4096) as f32);
             out.more[n] = [sub, corner[0], corner[1], corner[2]];
+            if let Some((lo, hi)) = p.inner {
+                let lo = [0, 1, 2].map(|a| (lo[a] - view.eye[a]) as f32);
+                let hi = [0, 1, 2].map(|a| (hi[a] - view.eye[a]) as f32);
+                out.inner_lo[n] = [lo[0], lo[1], lo[2], 1.0];
+                out.inner_hi[n] = [hi[0], hi[1], hi[2], 0.0];
+            }
             n += 1;
         }
         out.n[0] = n as f32;
