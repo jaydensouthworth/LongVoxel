@@ -1087,10 +1087,11 @@ impl App {
             // as four or eight dispatches instead of one, nothing (20-58
             // stalled). It has to be there before a stretch begins:
             // switched on once two frames running had stalled, it left
-            // 20-23 frames stalled and the 1% low at 196. And it has to
-            // come after the present: a quarter of a millisecond counted
-            // from when the frame before ended, the present included,
-            // left 21-22 stalled. Nor is it the spinning on the fence
+            // 20-23 frames stalled and the 1% low at 196. And it is the
+            // wait itself that counts, not GPU time already idle: a
+            // quarter of a millisecond counted from when the frame
+            // before ended (0.11 ms then left to wait, on average) left
+            // 21-22 stalled. Nor is it the spinning on the fence
             // above (LV_NO_AWAKE: the same stretches), the streamer, the
             // scene's effects or the simulation (all off: the same
             // stretches), or what the streamer uploads.
