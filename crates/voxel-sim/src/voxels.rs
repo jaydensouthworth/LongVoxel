@@ -250,6 +250,167 @@ impl WorldVoxels {
         false
     }
 
+    /// The top of the ground, and of the world's own liquid where there is
+    /// any, over a square of `n` by `n` cells of `cell` voxels (a multiple
+    /// of 4) with its low corner at voxel `x0`, `z0`: metres up, x within
+    /// z; looked for from voxel height `y_hi` down to `y_lo`. No liquid:
+    /// negative infinity. No ground in that band: `y_lo`.
+    ///
+    /// Asked of the source and not of the chunks kept here - a tile of
+    /// ground under a sheet of water is a thousand columns, and a column
+    /// a voxel at a time is no way to find a hillside: the source is asked
+    /// which blocks hold anything, from four metres down to one, and of
+    /// those what their quarter-metre cells hold. So the heights are
+    /// right to a quarter of a metre, the
+    /// ground's a mean over each cell; a blade of grass and the needles of
+    /// a tree are not ground (their `Phase` says), a trunk is.
+    pub fn tops(&self, x0: i64, z0: i64, n: usize, cell: i64, y_hi: i64, y_lo: i64) -> (Vec<f32>, Vec<f32>) {
+        use rayon::prelude::*;
+        assert!(cell % 4 == 0 && cell > 0);
+        const BIG: i64 = 64;
+        let per = (cell / 4) as usize; // quarter-metre columns to a cell's edge
+        let fine = n * per; // ... and to the square's
+        let (bx0, bz0) = (x0.div_euclid(BIG), z0.div_euclid(BIG));
+        let (bx1, bz1) = ((x0 + n as i64 * cell - 1).div_euclid(BIG), (z0 + n as i64 * cell - 1).div_euclid(BIG));
+        let (top_y, low_y) = (y_hi.div_euclid(BIG), y_lo.div_euclid(BIG));
+        let blocks: Vec<(i64, i64)> = (bz0..=bz1).flat_map(|z| (bx0..=bx1).map(move |x| (x, z))).collect();
+        // (of each four-metre column of the square: the top of the ground
+        // and of the liquid in each of its 16 x 16 quarter-metre columns,
+        // in voxels; i64::MIN: not found)
+        let found: Vec<(i64, i64, Vec<i64>, Vec<i64>)> = blocks
+            .par_iter()
+            .map(|&(bx, bz)| {
+                let mut ground = vec![i64::MIN; 256];
+                let mut liquid = vec![i64::MIN; 256];
+                let mut left = 256usize;
+                let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+                let mut by = top_y;
+                while by >= low_y && left > 0 {
+                    let o = [bx * BIG, by * BIG, bz * BIG];
+                    by -= 1;
+                    let fill = |m: u8, g: &mut Vec<i64>, l: &mut Vec<i64>, left: &mut usize, which: &dyn Fn(usize) -> bool, top: i64| {
+                        match self.phase[m as usize] {
+                            Phase::Solid => {
+                                for c in (0..256).filter(|&c| which(c)) {
+                                    if g[c] == i64::MIN {
+                                        g[c] = top;
+                                        *left -= 1;
+                                    }
+                                }
+                            }
+                            Phase::Liquid => {
+                                for c in (0..256).filter(|&c| which(c)) {
+                                    if g[c] == i64::MIN && l[c] == i64::MIN {
+                                        l[c] = top;
+                                    }
+                                }
+                            }
+                            Phase::Nothing => {}
+                        }
+                    };
+                    match self.source.classify(o, BIG) {
+                        RegionClass::Empty => continue,
+                        RegionClass::Solid(m) => {
+                            fill(m, &mut ground, &mut liquid, &mut left, &|_| true, o[1] + BIG);
+                            continue;
+                        }
+                        RegionClass::Mixed => {}
+                    }
+                    // its metre blocks, from the top down
+                    for my in (0..4i64).rev() {
+                        for mz in 0..4i64 {
+                            for mx in 0..4i64 {
+                                let within = move |c: usize| (c & 15) as i64 / 4 == mx && (c >> 4) as i64 / 4 == mz;
+                                if !(0..256).any(|c| within(c) && ground[c] == i64::MIN) {
+                                    continue;
+                                }
+                                let m = [o[0] + 16 * mx, o[1] + 16 * my, o[2] + 16 * mz];
+                                match self.source.classify(m, 16) {
+                                    RegionClass::Empty => continue,
+                                    RegionClass::Solid(mat) => {
+                                        fill(mat, &mut ground, &mut liquid, &mut left, &within, m[1] + 16);
+                                        continue;
+                                    }
+                                    RegionClass::Mixed => {}
+                                }
+                                let mask = self.source.sample_block(m, 4, &mut mats, &mut normal);
+                                if mask == 0 {
+                                    continue;
+                                }
+                                for cz in 0..4usize {
+                                    for cx in 0..4usize {
+                                        let c = (mx as usize * 4 + cx) + 16 * (mz as usize * 4 + cz);
+                                        if ground[c] != i64::MIN {
+                                            continue;
+                                        }
+                                        for cy in (0..4usize).rev() {
+                                            let bit = cx + 4 * cy + 16 * cz;
+                                            if (mask >> bit) & 1 == 0 {
+                                                continue;
+                                            }
+                                            let top = m[1] + 4 * (cy as i64 + 1);
+                                            match self.phase[mats[bit] as usize] {
+                                                Phase::Solid => {
+                                                    ground[c] = top;
+                                                    left -= 1;
+                                                    break;
+                                                }
+                                                Phase::Liquid => {
+                                                    if liquid[c] == i64::MIN {
+                                                        liquid[c] = top;
+                                                    }
+                                                }
+                                                Phase::Nothing => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (bx, bz, ground, liquid)
+            })
+            .collect();
+        // the quarter-metre columns of the square itself, then its cells
+        let mut g = vec![i64::MIN; fine * fine];
+        let mut l = vec![i64::MIN; fine * fine];
+        for (bx, bz, ground, liquid) in found {
+            for c in 0..256usize {
+                let (x, z) = (bx * BIG + 4 * (c & 15) as i64 - x0, bz * BIG + 4 * (c >> 4) as i64 - z0);
+                if x < 0 || z < 0 || x >= n as i64 * cell || z >= n as i64 * cell {
+                    continue;
+                }
+                let i = (x / 4) as usize + fine * (z / 4) as usize;
+                g[i] = ground[c];
+                l[i] = liquid[c];
+            }
+        }
+        let v = crate::VOXEL_M;
+        let mut ground = Vec::with_capacity(n * n);
+        let mut liquid = Vec::with_capacity(n * n);
+        for cz in 0..n {
+            for cx in 0..n {
+                let (mut sum, mut wet, mut top) = (0f64, 0usize, i64::MIN);
+                for dz in 0..per {
+                    for dx in 0..per {
+                        let i = (cx * per + dx) + fine * (cz * per + dz);
+                        sum += if g[i] == i64::MIN { y_lo } else { g[i] } as f64;
+                        if l[i] != i64::MIN {
+                            wet += 1;
+                            top = top.max(l[i]);
+                        }
+                    }
+                }
+                ground.push((sum / (per * per) as f64) as f32 * v);
+                // (a body of the world's stands over the cell if it stands
+                // over half of it)
+                liquid.push(if wet * 2 >= per * per { top as f32 * v } else { f32::NEG_INFINITY });
+            }
+        }
+        (ground, liquid)
+    }
+
     /// Is the cube of `size` voxels at `origin` closed to what drifts - a
     /// gas? It is if more than half of it is something: solid or liquid,
     /// drawn by the source or only said to be there ([`VoxelSource::buried`]).

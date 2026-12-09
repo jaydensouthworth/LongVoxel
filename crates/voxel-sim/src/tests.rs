@@ -1548,6 +1548,92 @@ mod sheets {
         assert_eq!(s.awake(), 0);
     }
 
+    /// A hillside falling along x (a voxel down every eight along), with a
+    /// lake standing at voxel height 160 over what of it lies lower.
+    struct Shore;
+    impl Shore {
+        fn ground(x: i64) -> i64 {
+            200 - x.div_euclid(8)
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Shore {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            use voxel_engine::source::RegionClass::*;
+            let (g_hi, g_lo) = (Self::ground(o[0]), Self::ground(o[0] + s - 1));
+            if o[1] + s <= g_lo {
+                Solid(super::STONE)
+            } else if o[1] >= g_hi.max(160) {
+                Empty
+            } else if o[1] >= g_hi && o[1] + s <= 160 {
+                Solid(super::WATER)
+            } else {
+                Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for z in 0..4 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        // (a cell is of what its lowest voxels are)
+                        let (px, py) = (o[0] + x * cell, o[1] + y * cell);
+                        let m = if py < Self::ground(px) { super::STONE } else if py < 160 { super::WATER } else { 0 };
+                        if m != 0 {
+                            let bit = (x + 4 * y + 16 * z) as usize;
+                            mats[bit] = m;
+                            mask |= 1 << bit;
+                        }
+                    }
+                }
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn the_ground_and_the_lake_under_a_tile_are_found_from_the_world() {
+        let mut phase = [crate::voxels::Phase::Solid; 256];
+        phase[super::WATER as usize] = crate::voxels::Phase::Liquid;
+        let voxels = crate::voxels::WorldVoxels::new(std::sync::Arc::new(Shore), phase);
+        // a tile of half-metre cells from x = 0: the ground falls from
+        // 12.5 m to 8.5 m across it, the lake stands at 10 m
+        let (ground, lake) = voxels.tops(0, 0, TILE, 8, 400, 0);
+        let v = crate::VOXEL_M;
+        for (cx, cz) in [(0usize, 0usize), (10, 40), (31, 7), (50, 63), (63, 20)] {
+            let c = cx + TILE * cz;
+            let want = Shore::ground(cx as i64 * 8) as f32 * v;
+            assert!((ground[c] - want).abs() <= 0.26, "ground at cell {cx},{cz}: {} m for {want}", ground[c]);
+            // (the lake's edge is where the ground falls under 160 voxels:
+            // x = 320 voxels, cell 40)
+            if cx >= 42 {
+                assert!((lake[c] - 160.0 * v).abs() <= 0.26, "the lake at cell {cx},{cz}: {} m", lake[c]);
+            } else if cx <= 38 {
+                assert!(lake[c] == NONE, "a lake at cell {cx},{cz}, uphill of its shore: {} m", lake[c]);
+            }
+        }
+        // ... and a sheet armed with it lets the lake into a pit dug in the shore
+        let mut s = Sheets::new(quiet());
+        let mut dug = ground.clone();
+        // (dug through the shore: as far as the cells the lake stands over)
+        for cz in 20..44 {
+            for cx in 30..44 {
+                dug[cx + TILE * cz] = 9.0;
+            }
+        }
+        // (walls round the tile: nothing is known beyond it)
+        let mut fixed = lake.clone();
+        for c in 0..TILE {
+            for i in [c, c + TILE * (TILE - 1), TILE * c, TILE * c + TILE - 1] {
+                dug[i] = 90.0;
+                fixed[i] = NONE;
+            }
+        }
+        s.arm([0, 0], dug, fixed);
+        run(&mut s, 60.0);
+        let top = s.surface_at(17.0, 16.0).unwrap_or(0.0);
+        assert!((top - 10.0).abs() < 0.05, "the pit's water stands at {top} m, the lake at 10");
+    }
+
     #[test]
     fn a_film_on_a_hillside_is_drunk_by_the_ground() {
         let mut s = Sheets::new(SheetConfig::default());
