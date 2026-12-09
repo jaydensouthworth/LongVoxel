@@ -346,11 +346,28 @@ impl App {
                     ),
                 }
             };
-            // (Three: one being drawn to, one waiting to be presented, one
-            // on screen. Five make the wait for a free image nothing and
-            // the wait in the present that much longer: the same frames,
-            // three interleaved pairs, 2026-12-07.)
-            let mut count = (caps.min_image_count + 1).max(3);
+            // Five images: one being drawn to, one waiting to be
+            // presented, and three for the compositor to hold, so that one
+            // is always free. With three (one for the compositor), taking
+            // the next image waited on the compositor handing one back:
+            // nothing where a frame is 3 ms of GPU work and that wait
+            // fits inside it (a quarter of the image a frame: the same
+            // frames with three or five, three interleaved pairs in a
+            // tiled window, 2026-12-07; fullscreen 205 and 201 fps at the
+            // 1% low, 2026-12-09), but at the governor's lighter rates
+            // the slowest frames were the ones that waited (0.4-1.0 ms
+            // of their 4.0). The benchmark flight at the default
+            // setting, fullscreen at 2560x1440, 2026-12-09, five
+            // interleaved pairs, 1% low with three and with five: 274
+            // and 295 fps, 274 and 290, 269 and 279, 281 and 285, 266
+            // and 274 (one run each of four, six and eight: 288, 287,
+            // 274); tiled, 272 and 283. The average is the same
+            // (425-439).
+            // (LV_SWAP_IMAGES: another number.)
+            let mut count = (caps.min_image_count + 3).max(5);
+            if let Some(n) = std::env::var("LV_SWAP_IMAGES").ok().and_then(|v| v.parse::<u32>().ok()) {
+                count = n.max(caps.min_image_count);
+            }
             if caps.max_image_count > 0 {
                 count = count.min(caps.max_image_count);
             }
@@ -1283,7 +1300,20 @@ impl ApplicationHandler for App {
             .with_title("LongVoxel")
             .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height));
         if self.cfg.fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            // (LV_MONITOR: on the screen of that name - DP-4, say - or of
+            // that size - 2560x1440 - and not on whichever has the
+            // focus: a benchmark means one screen.)
+            let wanted = std::env::var("LV_MONITOR").ok();
+            let monitor = wanted.as_deref().and_then(|w| {
+                el.available_monitors().find(|m| {
+                    m.name().is_some_and(|n| n == w)
+                        || format!("{}x{}", m.size().width, m.size().height) == w
+                })
+            });
+            if wanted.is_some() && monitor.is_none() {
+                log::warn!("LV_MONITOR: no such screen; fullscreen where the focus is");
+            }
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         }
         let window = el.create_window(attrs).expect("create window");
         let gpu = self.gpu.as_ref().unwrap();
