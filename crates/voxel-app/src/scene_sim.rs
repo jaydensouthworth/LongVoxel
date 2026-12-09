@@ -23,6 +23,8 @@ use voxel_sim::VOXEL_M;
 /// The most bodies the scene's simulation is given to step (see
 /// `Change::apply`).
 const BODIES_MOST: usize = 2400;
+/// ... and of those, the most that are things come down whole (trees).
+const WHOLES_MOST: usize = 24;
 
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
@@ -230,9 +232,23 @@ impl Change {
         let pieces = self.bodies.len() - wholes;
         let share = (1.0 - about as f32 / 750.0).clamp(0.2, 1.0);
         let room = BODIES_MOST.saturating_sub(about).max(24).min(wholes + (pieces as f32 * share) as usize);
+        // No more than so many things that came down whole lie about:
+        // past that the longest fallen go. (A fallen tree stays a body -
+        // it cannot yet be made world again as rubble is - and ten
+        // blasts in a forest felled seventy-four: most of what drawing
+        // the bodies cost, and of the simulation's slow steps.)
+        if wholes > 0 {
+            let mut lying: Vec<_> =
+                world.read::<RigidBody>().iter().filter(|(_, b)| b.model >= prefab).map(|(e, _)| e).collect();
+            lying.sort_by_key(|e| e.index);
+            let over = (lying.len() + wholes).saturating_sub(WHOLES_MOST);
+            for e in lying.into_iter().take(over) {
+                world.despawn(e);
+            }
+        }
         let mut bodies = self.bodies;
         bodies.sort_by_key(|b| b.body.model < prefab);
-        bodies.truncate(room);
+        bodies.truncate(room.max(wholes.min(WHOLES_MOST)));
         for b in bodies {
             // (... but for what came down whole: it lies as it fell)
             let whole = b.body.model >= prefab;
