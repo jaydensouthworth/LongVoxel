@@ -64,6 +64,22 @@ vec3 cameraRay(vec2 uv) {
 // frame), 4 = one pixel of one 2x2 block in four (each pixel every
 // sixteenth frame). The rest is carried over from history by the resolve
 // pass, which validates it by geometry.
+//
+// (Tried, 2026-12-09: the rate by the tile - a tile of 64x64 pixels whose
+// nearest content moves less than a third of a pixel a frame sits every
+// second cycle of mode 2's pattern out, less than a tenth three in four;
+// the scheduler gives it no rays, and shade, resolve, the mirror list
+// and the holes leave its cells alone. The benchmark flight, headless:
+// 2.93 ms a frame to 2.71, the trace pass 1.91 to 1.72 - and the far
+// forest in those tiles visibly soft, in stripes a tile wide beside the
+// tiles whose turn it was: what history carries is resampled every
+// frame, and a tile with no ray for four frames is resampled four times
+// over with nothing fresh among it. 6.8% of the picture more than 8/255
+// from the same flight traced as ever. With the limits at a twentieth
+// and a fiftieth of a pixel only sky sits out: nothing lost, and
+// nothing gained - 1.84 ms for 1.84. What it would take is carrying a
+// tile over from the frame it was last traced in, once, not frame by
+// frame. The prototype is in the stash of that date.)
 int traceMode() {
     return int(pc.misc2.w + 0.5);
 }
