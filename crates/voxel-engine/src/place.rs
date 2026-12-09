@@ -535,7 +535,7 @@ thread_local! {
     /// reach into the cube asked about now. A column of blocks is asked
     /// about one after another, each three or four times - what is it,
     /// which parts, its content, is it one model's.
-    static NEAR: RefCell<Near> = const { RefCell::new(Near { world: 0, at: [0; 2], size: 0, column: Vec::new(), list: Vec::new() }) };
+    static NEAR: RefCell<Near> = const { RefCell::new(Near { world: 0, at: [0; 2], size: 0, column: Vec::new(), list: Vec::new(), wide: Vec::new() }) };
 }
 
 #[derive(Default)]
@@ -545,6 +545,10 @@ struct Near {
     size: i64,
     column: Vec<Placement>,
     list: Vec<Placement>,
+    /// By layer: what it has standing over the widest square it lists
+    /// (which square, of which world) - asked of the layer once, and
+    /// every smaller square in it answered from that.
+    wide: Vec<(usize, [i64; 2], i64, Vec<Placement>)>,
 }
 
 thread_local! {
@@ -667,16 +671,35 @@ impl Composed {
             let me = self as *const Self as usize;
             if !(near.world == me && near.at == at && near.size == wide) {
                 near.column.clear();
-                for layer in &self.layers {
+                if near.wide.len() < self.layers.len() {
+                    near.wide.resize_with(self.layers.len(), Default::default);
+                }
+                for (i, layer) in self.layers.iter().enumerate() {
                     if Self::stand_of(layer, origin, size).is_some() {
                         continue;
                     }
-                    let from = near.column.len();
-                    let min = [at[0] - layer.reach[0] + 1, i64::MIN / 4, at[1] - layer.reach[2] + 1];
-                    layer.placed.within(min, [at[0] + wide, i64::MAX / 4, at[1] + wide], &mut near.column);
-                    for p in &mut near.column[from..] {
-                        p.model += layer.first;
+                    // the widest square this layer lists that this one
+                    // is in (itself, if none is wider)
+                    let most = layer.placed.list_most().max(wide);
+                    let big = [at[0].div_euclid(most) * most, at[1].div_euclid(most) * most];
+                    let Near { wide: kept, column, .. } = &mut near;
+                    let kept = &mut kept[i];
+                    if !(kept.0 == me && kept.1 == big && kept.2 == most) {
+                        kept.3.clear();
+                        let min = [big[0] - layer.reach[0] + 1, i64::MIN / 4, big[1] - layer.reach[2] + 1];
+                        layer.placed.within(min, [big[0] + most, i64::MAX / 4, big[1] + most], &mut kept.3);
+                        for p in &mut kept.3 {
+                            p.model += layer.first;
+                        }
+                        (kept.0, kept.1, kept.2) = (me, big, most);
                     }
+                    // those of them that can reach into this square
+                    column.extend(kept.3.iter().filter(|p| {
+                        p.origin[0] + layer.reach[0] > at[0]
+                            && p.origin[0] < at[0] + wide
+                            && p.origin[2] + layer.reach[2] > at[1]
+                            && p.origin[2] < at[1] + wide
+                    }));
                 }
                 (near.world, near.at, near.size) = (me, at, wide);
             }
@@ -690,6 +713,42 @@ impl Composed {
             cell.replace(near);
             r
         })
+    }
+
+    /// Has the placed model a voxel in the cube at `origin`? Exact for
+    /// cubes up to four blocks (by the model's own cells and blocks);
+    /// for larger ones, whether its box is in it.
+    fn reaches(&self, p: &Placement, origin: [i64; 3], size: i64) -> bool {
+        let lod = self.lod(p.model);
+        let local = [origin[0] - p.origin[0], origin[1] - p.origin[1], origin[2] - p.origin[2]];
+        // (cells of the model's own for cubes up to a block - of the
+        // cube's size if it is one a model has cells of - and its blocks
+        // beyond that)
+        let unit = if size <= self.block { size.max(4) } else { self.block };
+        if size > 4 * self.block {
+            return true;
+        }
+        let lo = [local[0].div_euclid(unit), local[1].div_euclid(unit), local[2].div_euclid(unit)];
+        let hi = [
+            (local[0] + size - 1).div_euclid(unit),
+            (local[1] + size - 1).div_euclid(unit),
+            (local[2] + size - 1).div_euclid(unit),
+        ];
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    let there = if unit == self.block {
+                        lod.block_solid([x, y, z])
+                    } else {
+                        lod.cell([x * unit, y * unit, z * unit], unit).mats[0] != 0
+                    };
+                    if there {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// For each layer that goes by how thickly its models stand over the
@@ -790,29 +849,46 @@ impl VoxelSource for Composed {
     }
 
     fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
-        self.over(origin, self.block, |list| match list {
-            [] => self.base.instance_at(origin),
-            // one model's block, with nothing of the ground in it: that
-            // model's own
-            [p] if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0)
-                && self.base.classify(origin, self.block) == RegionClass::Empty =>
-            {
-                let b = [0, 1, 2].map(|a| (origin[a] - p.origin[a]).div_euclid(self.block));
-                self.lod(p.model)
-                    .block_solid(b)
-                    .then(|| InstanceRef { prefab: self.base_prefabs + p.model, block: b.map(|v| v as u32) })
+        self.over(origin, self.block, |list| {
+            // the models that have a voxel in the block (not all whose
+            // boxes it is in: in a forest the boxes of neighbours overlap)
+            let mut here = list.iter().filter(|p| self.reaches(p, origin, self.block));
+            match (here.next(), here.next()) {
+                (None, _) if list.is_empty() => self.base.instance_at(origin),
+                // one model's block, set on the blocks, with nothing of
+                // the ground in it: that model's own
+                (Some(p), None)
+                    if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0)
+                        && self.base.classify(origin, self.block) == RegionClass::Empty =>
+                {
+                    let b = [
+                        (origin[0] - p.origin[0]) / self.block,
+                        (origin[1] - p.origin[1]) / self.block,
+                        (origin[2] - p.origin[2]) / self.block,
+                    ];
+                    Some(InstanceRef { prefab: self.base_prefabs + p.model, block: b.map(|v| v as u32) })
+                }
+                _ => None,
             }
-            _ => None,
         })
     }
 
     fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
+        // The ground first: where it is mixed the cube is, whatever
+        // stands in it; where it is solid through, what a model has in
+        // it cannot be seen. Only empty air is asked about further - and
+        // is still empty unless a model has a voxel in it (the air
+        // between and above the crowns is most of a forest).
+        let base = self.base.classify(origin, size);
+        if base != RegionClass::Empty {
+            return base;
+        }
         let mut reached = false;
         self.stands(origin, size, |_, reaches| reached |= reaches);
-        if reached || self.over(origin, size, |list| !list.is_empty()) {
+        if reached || self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
             return RegionClass::Mixed;
         }
-        self.base.classify(origin, size)
+        RegionClass::Empty
     }
 
     fn child_mask(&self, origin: [i64; 3], size: i64) -> u64 {
@@ -841,7 +917,12 @@ impl VoxelSource for Composed {
                 for z in lo[2]..=hi[2] {
                     for y in lo[1]..=hi[1] {
                         for x in lo[0]..=hi[0] {
-                            mask |= 1u64 << (x + 4 * y + 16 * z);
+                            let bit = 1u64 << (x + 4 * y + 16 * z);
+                            // (a child the model's box is in but none of
+                            // its voxels is still nothing)
+                            if mask & bit == 0 && self.reaches(p, [origin[0] + x * cs, origin[1] + y * cs, origin[2] + z * cs], cs) {
+                                mask |= bit;
+                            }
                         }
                     }
                 }

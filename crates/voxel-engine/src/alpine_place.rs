@@ -78,10 +78,13 @@ impl Placements for Forest {
         // tree with its corner in the box can stand in
         let (x0, z0) = self.src.metres(min[0] as f64, min[2] as f64);
         let (x1, z1) = self.src.metres(max[0] as f64, max[2] as f64);
+        // (its axis is within half a metre of where its plot has it, and
+        // its corner a whole number of blocks from its axis, to the
+        // nearest: a metre either way covers both)
         let pad = 0.5 * self.widest + 1.0;
         let plot = |m: f64| (m / TREE_GRID_M).floor() as i64;
-        for gz in plot(z0 - 1.0)..=plot(z1 + 2.0 * pad) {
-            for gx in plot(x0 - 1.0)..=plot(x1 + 2.0 * pad) {
+        for gz in plot(z0 - 1.0)..=plot(z1 + pad) {
+            for gx in plot(x0 - 1.0)..=plot(x1 + pad) {
                 if let Some((model, origin)) = self.src.tree_placement(gx, gz) {
                     if (0..3).all(|a| origin[a] >= min[a] && origin[a] < max[a]) {
                         out.push(Placement { model, origin });
