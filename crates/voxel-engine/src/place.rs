@@ -66,6 +66,18 @@ pub trait Placements: Send + Sync {
     fn stand(&self, _min: [i64; 2], _max: [i64; 2]) -> Option<Stand> {
         None
     }
+
+    /// The widest cube (voxels) whose models are still listed one by one
+    /// though `stand` could speak for them: up to there each model is
+    /// where it stands, beyond it they are where they are likely to be.
+    /// Four metres unless said: small things strewn about. (Sixteen, and
+    /// a world of the test scene took 5 s more to build than its ground
+    /// alone: every plot out to where cells are four metres was asked
+    /// for its density and height.) Things whose places show from afar -
+    /// single trees on a slope - want more.
+    fn list_most(&self) -> i64 {
+        64
+    }
 }
 
 /// Placements listed one by one.
@@ -518,31 +530,81 @@ fn cube(vox: &[u8], b: usize, o: [usize; 3], c: usize) -> LodCell {
 }
 
 thread_local! {
-    /// The placements reaching into the cube last asked about, and which
-    /// cube that was (of which world): a block is asked about three or
-    /// four times running - what is it, which parts, its content, is it
-    /// one model's - and the answer is the same list.
-    static NEAR: RefCell<(usize, [i64; 3], i64, Vec<Placement>)> = const { RefCell::new((0, [0; 3], 0, Vec::new())) };
+    /// The placements standing over the square of ground last asked
+    /// about (which square, of which world), and those of them that
+    /// reach into the cube asked about now. A column of blocks is asked
+    /// about one after another, each three or four times - what is it,
+    /// which parts, its content, is it one model's.
+    static NEAR: RefCell<Near> = const { RefCell::new(Near { world: 0, at: [0; 2], size: 0, column: Vec::new(), list: Vec::new() }) };
+}
+
+#[derive(Default)]
+struct Near {
+    world: usize,
+    at: [i64; 2],
+    size: i64,
+    column: Vec<Placement>,
+    list: Vec<Placement>,
+}
+
+/// Models and where they stand: one kind of thing a scene places.
+struct Layer {
+    placed: Arc<dyn Placements>,
+    /// Where its models begin among all of the world's.
+    first: u32,
+    /// The largest of its models' boxes, voxels: how far back from a box
+    /// a corner can lie whose model still reaches into it.
+    reach: [i64; 3],
 }
 
 /// A base source with models placed over it, as one source.
 pub struct Composed {
     base: Arc<dyn VoxelSource + Send + Sync>,
-    placed: Arc<dyn Placements>,
+    layers: Vec<Layer>,
     models: Vec<Arc<dyn Prefab>>,
     lods: Vec<OnceLock<ModelLod>>,
     /// How many prefabs the base has of its own (theirs come first).
     base_prefabs: u32,
     block: i64,
-    /// The largest model's box, voxels: how far back from a box a corner
-    /// can lie whose model still reaches into it.
-    reach: [i64; 3],
     seed: u64,
 }
 
 impl Composed {
-    /// `block`: the edge of the blocks models are placed in (a power of
-    /// four, at least 16; the base's own, if it places prefabs itself).
+    /// `base` with nothing placed over it yet. `block`: the edge of the
+    /// blocks models are placed in (a power of four, at least 16; the
+    /// base's own, if it places prefabs itself).
+    pub fn over_base(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
+        let own = base.instance_block();
+        assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
+        assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
+        Self {
+            base_prefabs: base.prefabs().len() as u32,
+            lods: Vec::new(),
+            base,
+            layers: Vec::new(),
+            models: Vec::new(),
+            block,
+            seed,
+        }
+    }
+
+    /// One more kind of thing placed: its models, and where they stand
+    /// (by their numbers among these models).
+    pub fn with(mut self, models: Vec<Arc<dyn Prefab>>, placed: Arc<dyn Placements>) -> Self {
+        let mut reach = [0i64; 3];
+        for m in &models {
+            let d = m.dims();
+            for a in 0..3 {
+                reach[a] = reach[a].max(d[a] as i64 * self.block);
+            }
+        }
+        self.layers.push(Layer { placed, first: self.models.len() as u32, reach });
+        self.lods.extend(models.iter().map(|_| OnceLock::new()));
+        self.models.extend(models);
+        self
+    }
+
+    /// A base with one kind of thing placed over it.
     pub fn new(
         base: Arc<dyn VoxelSource + Send + Sync>,
         models: Vec<Arc<dyn Prefab>>,
@@ -550,26 +612,7 @@ impl Composed {
         block: i64,
         seed: u64,
     ) -> Self {
-        let own = base.instance_block();
-        assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
-        assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
-        let mut reach = [0i64; 3];
-        for m in &models {
-            let d = m.dims();
-            for a in 0..3 {
-                reach[a] = reach[a].max(d[a] as i64 * block);
-            }
-        }
-        Self {
-            base_prefabs: base.prefabs().len() as u32,
-            lods: models.iter().map(|_| OnceLock::new()).collect(),
-            base,
-            placed,
-            models,
-            block,
-            reach,
-            seed,
-        }
+        Self::over_base(base, block, seed).with(models, placed)
     }
 
     /// The model's coarser views (made when first asked for).
@@ -577,50 +620,67 @@ impl Composed {
         self.lods[model as usize].get_or_init(|| ModelLod::build(self.models[model as usize].as_ref(), self.block))
     }
 
-    /// Give `f` the placements whose models reach into the cube at
-    /// `origin`.
+    /// The layer's stand over the cube's ground, if cubes of this size go
+    /// by it.
+    fn stand_of(layer: &Layer, origin: [i64; 3], size: i64) -> Option<Stand> {
+        if size <= layer.placed.list_most() {
+            return None;
+        }
+        layer.placed.stand([origin[0], origin[2]], [origin[0] + size, origin[2] + size])
+    }
+
+    /// Give `f` the placements (of the layers that are listed at this
+    /// size) whose models reach into the cube at `origin`.
     fn over<R>(&self, origin: [i64; 3], size: i64, f: impl FnOnce(&[Placement]) -> R) -> R {
         NEAR.with(|cell| {
-            let mut last = cell.take();
+            let mut near = cell.take();
             let me = self as *const Self as usize;
-            if !(last.0 == me && last.1 == origin && last.2 == size) {
-                let list = &mut last.3;
-                list.clear();
-                let min = [0, 1, 2].map(|a| origin[a] - self.reach[a] + 1);
-                self.placed.within(min, origin.map(|o| o + size), list);
-                list.retain(|p| {
-                    let d = self.models[p.model as usize].dims();
-                    (0..3).all(|a| p.origin[a] + d[a] as i64 * self.block > origin[a] && p.origin[a] < origin[a] + size)
+            if !(near.world == me && near.at == [origin[0], origin[2]] && near.size == size) {
+                near.column.clear();
+                for layer in &self.layers {
+                    if Self::stand_of(layer, origin, size).is_some() {
+                        continue;
+                    }
+                    let from = near.column.len();
+                    let min = [origin[0] - layer.reach[0] + 1, i64::MIN / 4, origin[2] - layer.reach[2] + 1];
+                    layer.placed.within(min, [origin[0] + size, i64::MAX / 4, origin[2] + size], &mut near.column);
+                    for p in &mut near.column[from..] {
+                        p.model += layer.first;
+                    }
+                }
+                let (models, block) = (&self.models, self.block);
+                near.column.retain(|p| {
+                    let d = models[p.model as usize].dims();
+                    [0, 2].iter().all(|&a| p.origin[a] + d[a] as i64 * block > origin[a] && p.origin[a] < origin[a] + size)
                 });
-                (last.0, last.1, last.2) = (me, origin, size);
+                (near.world, near.at, near.size) = (me, [origin[0], origin[2]], size);
             }
-            let r = f(&last.3);
-            cell.replace(last);
+            let Near { column, list, .. } = &mut near;
+            list.clear();
+            list.extend(column.iter().filter(|p| {
+                let tall = self.models[p.model as usize].dims()[1] as i64 * self.block;
+                p.origin[1] + tall > origin[1] && p.origin[1] < origin[1] + size
+            }));
+            let r = f(&near.list);
+            cell.replace(near);
             r
         })
     }
-}
 
-/// Cubes wider than this (voxels) are not listed if the placements can
-/// say how thickly models stand: four metres, cells of one. (Sixteen,
-/// and a world of the test scene took 5 s more to build than its ground
-/// alone, 22 s: every plot of ground out to where cells are four metres
-/// was asked for its density and its height.)
-const LIST_MOST: i64 = 64;
-
-impl Composed {
-    /// How thickly models stand over the cube at `origin`, if it is one
-    /// to go by that and the placements can say; and whether any can
-    /// reach into it.
-    fn stand(&self, origin: [i64; 3], size: i64) -> Option<(Stand, bool)> {
-        if size <= LIST_MOST {
-            return None;
+    /// For each layer that goes by how thickly its models stand over the
+    /// cube at `origin`: the stand (its models numbered among all the
+    /// world's), and whether any of them can reach into the cube.
+    fn stands(&self, origin: [i64; 3], size: i64, mut f: impl FnMut(&Stand, bool)) {
+        for layer in &self.layers {
+            let Some(mut st) = Self::stand_of(layer, origin, size) else { continue };
+            for m in &mut st.models {
+                m.0 += layer.first;
+            }
+            let reaches = st.per_area > 0.0
+                && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
+                && (origin[1] + size) as f64 > st.ground[0] - self.block as f64;
+            f(&st, reaches);
         }
-        let st = self.placed.stand([origin[0], origin[2]], [origin[0] + size, origin[2] + size])?;
-        let reaches = st.per_area > 0.0
-            && (origin[1] as f64) < st.ground[1] + self.reach[1] as f64
-            && (origin[1] + size) as f64 > st.ground[0] - self.block as f64;
-        Some((st, reaches))
     }
 
     /// A coarse block by how thickly models stand. Where the models are
@@ -628,8 +688,7 @@ impl Composed {
     /// often as they cover it seen from above; where they are tall, the
     /// cells over the ground are the models' slices at their heights,
     /// each there as often as a line down through it would meet one.
-    fn strew(&self, st: &Stand, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], mask: &mut u64) {
-        let base = *mask;
+    fn strew(&self, st: &Stand, base: u64, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], mask: &mut u64) {
         let tallest = st.models.iter().map(|&(m, _)| self.lod(m).height()).max().unwrap_or(0);
         let tint = 2 * tallest <= cell;
         // (the top of the cell the ground is in, where the base has no
@@ -723,10 +782,9 @@ impl VoxelSource for Composed {
     }
 
     fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
-        if let Some((_, reaches)) = self.stand(origin, size) {
-            return if reaches { RegionClass::Mixed } else { self.base.classify(origin, size) };
-        }
-        if self.over(origin, size, |list| !list.is_empty()) {
+        let mut reached = false;
+        self.stands(origin, size, |_, reaches| reached |= reaches);
+        if reached || self.over(origin, size, |list| !list.is_empty()) {
             return RegionClass::Mixed;
         }
         self.base.classify(origin, size)
@@ -738,18 +796,18 @@ impl VoxelSource for Composed {
             return mask;
         }
         let cs = size / 4;
-        if let Some((st, reaches)) = self.stand(origin, size) {
+        self.stands(origin, size, |st, reaches| {
             if reaches {
-                // every child at a height models may stand at
+                // every child at a height its models may stand at
+                let tallest = st.models.iter().map(|&(m, _)| self.lod(m).height()).max().unwrap_or(0);
                 for y in 0..4i64 {
                     let lo = origin[1] + y * cs;
-                    if (lo as f64) < st.ground[1] + self.reach[1] as f64 && (lo + cs) as f64 > st.ground[0] - self.block as f64 {
+                    if (lo as f64) < st.ground[1] + tallest as f64 && (lo + cs) as f64 > st.ground[0] - self.block as f64 {
                         mask |= 0x000F_000F_000F_000Fu64 << (4 * y);
                     }
                 }
             }
-            return mask;
-        }
+        });
         self.over(origin, size, |list| {
             for p in list {
                 let d = self.models[p.model as usize].dims();
@@ -769,12 +827,12 @@ impl VoxelSource for Composed {
 
     fn sample_block(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
         let mut mask = self.base.sample_block(origin, cell, mats, normal);
-        if let Some((st, reaches)) = self.stand(origin, 4 * cell) {
+        let ground = mask;
+        self.stands(origin, 4 * cell, |st, reaches| {
             if reaches {
-                self.strew(&st, origin, cell, mats, &mut mask);
+                self.strew(st, ground, origin, cell, mats, &mut mask);
             }
-            return mask;
-        }
+        });
         self.over(origin, 4 * cell, |list| {
             // (should every cell of a coarse block miss, the likeliest
             // stands for it: a block that comes back empty is never
