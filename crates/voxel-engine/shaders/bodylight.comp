@@ -31,11 +31,20 @@ void main() {
     vec3 cam = pc.pos.xyz / VOXEL_M;
     uint word = 0u;
     if (pc.sun.y > 0.0) {
+        // From where the sun's ray out of this cell leaves the body's own
+        // box, not from the cell's middle: the ray is half a voxel wide
+        // from its start, and begun inside a plank lying on the ground -
+        // a voxel and a half above it, the sun low - it met the ground
+        // beside the plank at once. Such a body's top was black.
         vec3 cell = (vec3(c) + 0.5) * (dims / 8.0);
-        vec3 w = cam + (b.pos.xyz + turn(b.rot, cell * VOXEL_M - b.com.xyz)) / VOXEL_M;
+        vec3 sl = unturn(b.rot, pc.sun.xyz);
+        sl = mix(sl, vec3(1e-6), lessThan(abs(sl), vec3(1e-6)));
+        vec3 tx = (mix(vec3(0.0), dims, greaterThan(sl, vec3(0.0))) - cell) / sl;
+        float out_ = max(min(min(tx.x, tx.y), tx.z), 0.0) + 0.75;
+        vec3 w = cam + (b.pos.xyz + turn(b.rot, cell * VOXEL_M - b.com.xyz)) / VOXEL_M + pc.sun.xyz * out_;
         float cap = min(4800.0, (pc.tops.x - w.y) / pc.sun.y);
         float vis = cap <= 1.0 ? 1.0
-            : traceOcc(0u, pc.misc.y, w, pc.sun.xyz, max(pc.sun.w, 0.004), 1.0, cap, 0.5, true);
+            : traceOcc(0u, pc.misc.y, w, pc.sun.xyz, max(pc.sun.w, 0.004), 0.25, cap, 0.5, true);
         if (vis > 0.5) word = 1u;
     }
     if (at < 16u) {
@@ -44,7 +53,13 @@ void main() {
         float up = sqrt(1.0 - (float(at) + 0.5) / 16.0);
         float ang = 2.3999632 * float(at);
         vec3 d = vec3(sqrt(1.0 - up * up) * cos(ang), up, sqrt(1.0 - up * up) * sin(ang));
-        vec3 w = cam + b.pos.xyz / VOXEL_M;
+        // (from over the top of the body's box, for the same reason: the
+        // middle of a slab lying flat is two voxels off the ground, and
+        // every ray from there but the steepest met it)
+        vec3 mid = turn(b.rot, 0.5 * dims * VOXEL_M - b.com.xyz) / VOXEL_M;
+        float half_up = 0.5 * (abs(turn(b.rot, vec3(dims.x, 0.0, 0.0)).y) + abs(turn(b.rot, vec3(0.0, dims.y, 0.0)).y)
+                               + abs(turn(b.rot, vec3(0.0, 0.0, dims.z)).y));
+        vec3 w = cam + b.pos.xyz / VOXEL_M + mid + vec3(0.0, half_up + 1.0, 0.0);
         float reach = min(400.0, (pc.tops.x - w.y) / max(d.y, 0.05));
         float vis = reach <= 1.0 ? 1.0 : traceOcc(0u, pc.misc.y, w, d, 0.15, 1.0, reach, 0.5, false);
         if (vis > 0.5) word |= 1u << 8;
