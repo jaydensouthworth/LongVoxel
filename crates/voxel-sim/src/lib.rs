@@ -23,6 +23,9 @@
 //! - **liquids** ([`fluid`]): voxels of the world that run - a lake into
 //!   what is dug beside it, what is poured to the lowest place it can
 //!   reach;
+//! - **liquid in bodies** ([`sheet`]): a lake let out, a river, a valley
+//!   filling - a column of liquid to each cell of ground, pushing on its
+//!   neighbours, at a cost by the ground covered and not by the depth;
 //! - **gases** ([`gas`]): smoke and dust as how much of them there is in
 //!   each cell of a grid, rising, spreading and thinning, kept out of
 //!   what the world fills;
@@ -46,6 +49,7 @@ pub mod physics;
 pub mod rubble;
 pub mod runner;
 pub mod shape;
+pub mod sheet;
 pub mod soft;
 pub mod voxels;
 

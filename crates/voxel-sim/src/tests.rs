@@ -1408,3 +1408,153 @@ fn a_motor_turns_a_wheel_and_a_weak_one_is_stopped() {
     let (weak, _) = turned(0.2 * needs, true);
     assert!(weak < 0.5, "a fifth of the torque the stone's weight takes ({needs:.0} N m) does not turn it: {weak:.2} rad/s");
 }
+
+
+// ---- liquid in bodies (sheet.rs) --------------------------------------------
+
+mod sheets {
+    use crate::sheet::{SheetConfig, Sheets, NONE, TILE};
+
+    fn quiet() -> SheetConfig {
+        // (no ground that drinks: what is poured is all there afterwards)
+        SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() }
+    }
+
+    /// A tile whose ground is `f(x, z)` metres up at each cell (cells
+    /// counted across the whole world), with no body of the world's.
+    fn land(s: &mut Sheets, key: [i64; 2], f: impl Fn(i64, i64) -> f32) {
+        let n = TILE as i64;
+        let mut ground = Vec::with_capacity(TILE * TILE);
+        for z in 0..n {
+            for x in 0..n {
+                ground.push(f(key[0] * n + x, key[1] * n + z));
+            }
+        }
+        s.arm(key, ground, vec![NONE; TILE * TILE]);
+    }
+
+    fn run(s: &mut Sheets, seconds: f32) {
+        for _ in 0..(seconds * 60.0) as usize {
+            s.step(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn what_is_poured_into_a_bowl_lies_level_and_is_all_there() {
+        let mut s = Sheets::new(quiet());
+        // a bowl: two metres deep in the middle of a 32 m tile, walls at its edge
+        let bowl = |x: i64, z: i64| {
+            let (dx, dz) = ((x - 32) as f32 * 0.5, (z - 32) as f32 * 0.5);
+            if x == 0 || z == 0 || x == 63 || z == 63 {
+                50.0
+            } else {
+                10.0 + (dx * dx + dz * dz) * 0.008
+            }
+        };
+        land(&mut s, [0, 0], bowl);
+        // forty cubic metres, all at one side
+        for _ in 0..40 {
+            assert!(s.pour(8.0, 16.0, 1.0));
+        }
+        run(&mut s, 60.0);
+        assert!((s.volume() - 40.0).abs() < 0.01, "{} m3 of 40 left", s.volume());
+        // level: every wet cell's surface within two centimetres of the rest
+        let t = s.tile([0, 0]).unwrap();
+        let tops: Vec<f32> = (0..TILE * TILE).filter(|&c| t.depth[c] > 0.02).map(|c| t.ground[c] + t.depth[c]).collect();
+        let (lo, hi) = tops.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(tops.len() > 200 && hi - lo < 0.02, "{} cells wet, surface from {lo} to {hi}", tops.len());
+        // ... and in the middle of the bowl, not where it was poured
+        assert!(s.depth_at(16.0, 16.0) > s.depth_at(8.0, 16.0));
+    }
+
+    #[test]
+    fn it_runs_downhill_and_a_ridge_stops_it() {
+        let mut s = Sheets::new(quiet());
+        // a slope down along x, a ridge across it at x = 24 m, walls round
+        let slope = |x: i64, z: i64| {
+            if x == 0 || z == 0 || x == 63 || z == 63 {
+                80.0
+            } else if x == 48 {
+                24.0
+            } else {
+                20.0 - x as f32 * 0.5 * 0.1
+            }
+        };
+        land(&mut s, [0, 0], slope);
+        for k in 0..20 {
+            s.pour(2.0, 6.0 + k as f64, 1.0);
+        }
+        run(&mut s, 40.0);
+        assert!((s.volume() - 20.0).abs() < 0.01);
+        // it lies against the ridge, on the side it came from; nothing beyond
+        assert!(s.depth_at(23.0, 16.0) > 0.2, "{} m deep at the ridge's foot", s.depth_at(23.0, 16.0));
+        assert!(s.depth_at(2.0, 16.0) < 0.01);
+        assert!(s.depth_at(26.0, 16.0) == 0.0);
+    }
+
+    #[test]
+    fn it_goes_from_tile_to_tile_once_the_next_is_there() {
+        let mut s = Sheets::new(quiet());
+        let slope = |x: i64, z: i64| if z % 64 == 0 || z % 64 == 63 { 90.0 } else { 40.0 - x as f32 * 0.05 };
+        land(&mut s, [0, 0], slope);
+        for k in 0..30 {
+            s.pour(4.0 + k as f64 * 0.1, 16.0, 1.0);
+        }
+        let mut asked = false;
+        for _ in 0..(40.0 * 60.0) as usize {
+            let note = s.step(1.0 / 60.0);
+            for key in note.wants {
+                asked |= key == [1, 0];
+                if key == [1, 0] && !s.has(key) {
+                    land(&mut s, key, slope);
+                }
+            }
+        }
+        assert!(asked, "the sheet came to the tile's edge and did not ask for the next");
+        assert!((s.volume() - 30.0).abs() < 0.02, "{} m3 of 30", s.volume());
+        // most of it is in the second tile by now (the slope goes on)
+        let second: f32 = s.tile([1, 0]).unwrap().depth.iter().sum::<f32>() * 0.25;
+        assert!(second > 15.0, "{second} m3 in the second tile");
+    }
+
+    #[test]
+    fn a_lake_feeds_what_is_dug_beside_it_and_no_more_than_fills_it() {
+        let mut s = Sheets::new(quiet());
+        // a lake standing at 30 m over the low half (x < 16 m); beside it
+        // ground at 31 m with a pit in it down to 28 m; walls round
+        let n = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..n {
+            for x in 0..n {
+                let wall = x == 0 || z == 0 || x == n - 1 || z == n - 1;
+                let lake = x < 32;
+                let pit = (36..48).contains(&x) && (20..44).contains(&z);
+                // (a channel four metres wide from the lake to the pit, cut to 29.5 m)
+                let cut = (32..36).contains(&x) && (28..36).contains(&z);
+                ground.push(if wall { 60.0 } else if lake { 25.0 } else if pit { 28.0 } else if cut { 29.5 } else { 31.0 });
+                fixed.push(if lake && !wall { 30.0 } else { NONE });
+            }
+        }
+        s.arm([0, 0], ground, fixed);
+        run(&mut s, 120.0);
+        // the pit stands at the lake's level, and what is in it is what the lake gave
+        let top = s.surface_at(21.0, 16.0).unwrap();
+        assert!((top - 30.0).abs() < 0.03, "the pit's water stands at {top} m, the lake at 30");
+        assert!((s.volume() - (s.given - s.taken)).abs() < 0.05, "{} m3 lying, {} given, {} taken", s.volume(), s.given, s.taken);
+        // 12 x 24 cells of pit two metres deep, and the channel
+        assert!(s.volume() > 144.0 && s.volume() < 152.0, "{} m3", s.volume());
+        // ... and with nothing moving any more, nothing is stepped
+        run(&mut s, 10.0);
+        assert_eq!(s.awake(), 0);
+    }
+
+    #[test]
+    fn a_film_on_a_hillside_is_drunk_by_the_ground() {
+        let mut s = Sheets::new(SheetConfig::default());
+        land(&mut s, [0, 0], |x, z| if x == 0 || z == 0 || x == 63 || z == 63 { 70.0 } else { 20.0 });
+        s.pour(16.0, 16.0, 2.0);
+        run(&mut s, 90.0);
+        assert!(s.volume() < 0.01, "{} m3 still lying", s.volume());
+        assert!((s.taken - 2.0).abs() < 0.01);
+    }
+}
