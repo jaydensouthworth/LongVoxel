@@ -1,0 +1,879 @@
+//! Models placed in a world - and every coarser view of them, made by the
+//! engine.
+//!
+//! Content says two things: what its models are (voxel grids: a tree, a
+//! boulder, a wall - [`Prefab`]s, however they were made) and where they
+//! stand ([`Placements`]: a list, or a rule such as [`Scatter`]). It does
+//! not say what a model looks like from a kilometre off. The engine has
+//! every model's voxels, so it works that out itself:
+//!
+//! - up close, a block of a model standing clear of the ground is a
+//!   pointer to the one copy of that model (as `source.rs` describes),
+//!   and where a model meets the ground or another model their voxels
+//!   are laid together;
+//! - at every coarser cell size, a cell takes what the model has there:
+//!   it is filled as often as a ray through it would meet one of the
+//!   model's voxels, with a material drawn from those such a ray would
+//!   meet, in their shares ([`ModelLod`], worked out once per model from
+//!   its voxels).
+//!
+//! [`Composed`] is a base source (the ground: whatever is not placed)
+//! with placed models over it, seen as one [`VoxelSource`]. Nothing in a
+//! scene has to answer for a placed model at any resolution.
+
+use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// One model, standing somewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// Which of the models given to [`Composed`].
+    pub model: u32,
+    /// The world voxel of the model's corner: a multiple of the instance
+    /// block each way.
+    pub origin: [i64; 3],
+}
+
+/// Where models stand.
+pub trait Placements: Send + Sync {
+    /// Every placement whose corner lies in the box from `min` up to (not
+    /// including) `max`.
+    fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>);
+}
+
+/// Placements listed one by one.
+#[derive(Default)]
+pub struct PlacementList {
+    /// By the 64-voxel block the corner is in.
+    cells: HashMap<[i64; 3], Vec<Placement>>,
+}
+
+const LIST_CELL: i64 = 64;
+
+impl PlacementList {
+    pub fn new(list: impl IntoIterator<Item = Placement>) -> Self {
+        let mut cells: HashMap<[i64; 3], Vec<Placement>> = HashMap::new();
+        for p in list {
+            cells.entry(p.origin.map(|v| v.div_euclid(LIST_CELL))).or_default().push(p);
+        }
+        Self { cells }
+    }
+}
+
+impl Placements for PlacementList {
+    fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+        let (lo, hi) = (min.map(|v| v.div_euclid(LIST_CELL)), max.map(|v| (v - 1).div_euclid(LIST_CELL)));
+        let count = (0..3).map(|a| (hi[a] - lo[a] + 1).max(0) as u128).product::<u128>();
+        let inside = |p: &Placement| (0..3).all(|a| p.origin[a] >= min[a] && p.origin[a] < max[a]);
+        if count > self.cells.len() as u128 {
+            // (a box of more cells than there are: look at what there is)
+            out.extend(self.cells.values().flatten().filter(|p| inside(p)).copied());
+            return;
+        }
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    if let Some(c) = self.cells.get(&[x, y, z]) {
+                        out.extend(c.iter().filter(|p| inside(p)).copied());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A model as a plain grid of voxels: what an importer or a voxelizer
+/// makes of an asset, or a generator of its idea. Nothing else has to be
+/// said of it - not how it looks from afar, nor what its blocks are.
+pub struct VoxelModel {
+    /// Its size, voxels.
+    size: [i64; 3],
+    block: i64,
+    /// A material a voxel (0: none), `x + sx (y + sy z)`.
+    vox: Vec<u8>,
+}
+
+impl VoxelModel {
+    /// A model of `size` voxels, for a world whose instance blocks are
+    /// `block` voxels: `voxel(x, y, z)` says what each is made of (0:
+    /// nothing).
+    pub fn from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Self {
+        let mut vox = Vec::with_capacity((size[0] * size[1] * size[2]) as usize);
+        for z in 0..size[2] {
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    vox.push(voxel(x, y, z));
+                }
+            }
+        }
+        Self { size: size.map(|s| s as i64), block, vox }
+    }
+
+    #[inline]
+    fn at(&self, p: [i64; 3]) -> u8 {
+        if (0..3).any(|a| p[a] < 0 || p[a] >= self.size[a]) {
+            return 0;
+        }
+        self.vox[(p[0] + self.size[0] * (p[1] + self.size[1] * p[2])) as usize]
+    }
+}
+
+impl Prefab for VoxelModel {
+    fn dims(&self) -> [u32; 3] {
+        self.size.map(|s| ((s + self.block - 1) / self.block) as u32)
+    }
+
+    fn sample_block(&self, o: [i64; 3], _cell: i64, mats: &mut [u8; 64], _normal: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64i64 {
+            let m = self.at([o[0] + (i & 3), o[1] + ((i >> 2) & 3), o[2] + (i >> 4)]);
+            if m != 0 {
+                mask |= 1u64 << i;
+                mats[i as usize] = m;
+            }
+        }
+        mask
+    }
+}
+
+fn mix(mut h: u64) -> u64 {
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+fn hash3(p: [i64; 3], salt: u64) -> u64 {
+    mix(mix(mix(p[0] as u64 ^ salt).wrapping_add(p[1] as u64)).wrapping_add(p[2] as u64))
+}
+
+/// A number in [0, 1) from a hash.
+fn unit(h: u64) -> f32 {
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// What a model has in one cube of its box, seen from outside the cube.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct LodCell {
+    /// Along x, y and z: of the lines through the cube that way, the
+    /// share that meet a voxel (of 255).
+    pub cover: [u8; 3],
+    /// The materials such lines meet, most first, and their shares (of
+    /// 255; 0: no more).
+    pub mats: [u8; 3],
+    pub share: [u8; 3],
+}
+
+impl LodCell {
+    /// How likely a ray through the cube is to meet the model.
+    pub fn chance(&self) -> f32 {
+        (self.cover[0] as f32 + self.cover[1] as f32 + self.cover[2] as f32) / (3.0 * 255.0)
+    }
+
+    /// One of its materials, by their shares (`r` in [0, 1)).
+    pub fn pick(&self, r: f32) -> u8 {
+        let mut at = r * 255.0;
+        for i in 0..3 {
+            if at < self.share[i] as f32 || i == 2 || self.share[i + 1] == 0 {
+                return self.mats[i];
+            }
+            at -= self.share[i] as f32;
+        }
+        self.mats[0]
+    }
+}
+
+/// Top three of a count by material, as shares of 255.
+fn shares(hist: &[f32; 256]) -> ([u8; 3], [u8; 3]) {
+    let mut top = [(0f32, 0u8); 3];
+    for (m, &n) in hist.iter().enumerate().skip(1) {
+        if n > top[2].0 {
+            top[2] = (n, m as u8);
+            top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        }
+    }
+    let total: f32 = top.iter().map(|t| t.0).sum();
+    if total <= 0.0 {
+        return ([0; 3], [0; 3]);
+    }
+    let mut share = top.map(|t| (t.0 / total * 255.0).round() as u8);
+    if share[0] == 0 {
+        share[0] = 1;
+    }
+    (top.map(|t| t.1), share)
+}
+
+/// A model at every cell size coarser than its voxels: made from the
+/// voxels, once.
+pub struct ModelLod {
+    /// The model's size in instance blocks, and the block's edge (voxels).
+    pub dims: [i64; 3],
+    pub block: i64,
+    /// For cell sizes 4, 16, ... up to the block: the cells of the
+    /// model's box, `x + nx (y + ny z)`.
+    levels: Vec<Vec<LodCell>>,
+    /// Which blocks hold any voxel.
+    solid: Vec<bool>,
+}
+
+impl ModelLod {
+    pub fn build(model: &dyn Prefab, block: i64) -> Self {
+        let dims = model.dims().map(|d| d as i64);
+        let b = block as usize;
+        let mut sizes = Vec::new();
+        let mut c = 4i64;
+        while c <= block {
+            sizes.push(c);
+            c *= 4;
+        }
+        let mut levels: Vec<Vec<LodCell>> = sizes
+            .iter()
+            .map(|c| vec![LodCell::default(); ((dims[0] * dims[1] * dims[2]) * (block / c).pow(3)) as usize])
+            .collect();
+        let mut solid = vec![false; (dims[0] * dims[1] * dims[2]) as usize];
+        let mut vox = vec![0u8; b * b * b];
+        for bz in 0..dims[2] {
+            for by in 0..dims[1] {
+                for bx in 0..dims[0] {
+                    // the block's voxels
+                    vox.fill(0);
+                    let mut any = false;
+                    for z in (0..b).step_by(4) {
+                        for y in (0..b).step_by(4) {
+                            for x in (0..b).step_by(4) {
+                                let mut mats = [0u8; 64];
+                                let mut normal = [0f32; 3];
+                                let o = [bx * block + x as i64, by * block + y as i64, bz * block + z as i64];
+                                let mut mask = model.sample_block(o, 1, &mut mats, &mut normal);
+                                any |= mask != 0;
+                                while mask != 0 {
+                                    let bit = mask.trailing_zeros() as usize;
+                                    mask &= mask - 1;
+                                    vox[x + (bit & 3) + b * (y + ((bit >> 2) & 3) + b * (z + (bit >> 4)))] = mats[bit];
+                                }
+                            }
+                        }
+                    }
+                    solid[(bx + dims[0] * (by + dims[1] * bz)) as usize] = any;
+                    if !any {
+                        continue;
+                    }
+                    for (l, &c) in sizes.iter().enumerate() {
+                        let per = (block / c) as usize;
+                        let n = [dims[0] as usize * per, dims[1] as usize * per];
+                        for cz in 0..per {
+                            for cy in 0..per {
+                                for cx in 0..per {
+                                    let cell = cube(&vox, b, [cx, cy, cz].map(|k| k * c as usize), c as usize);
+                                    let (gx, gy, gz) =
+                                        (bx as usize * per + cx, by as usize * per + cy, bz as usize * per + cz);
+                                    levels[l][gx + n[0] * (gy + n[1] * gz)] = cell;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { dims, block, levels, solid }
+    }
+
+    /// Does the block at `b` (in blocks from the model's corner) hold a
+    /// voxel?
+    pub fn block_solid(&self, b: [i64; 3]) -> bool {
+        (0..3).all(|a| b[a] >= 0 && b[a] < self.dims[a])
+            && self.solid[(b[0] + self.dims[0] * (b[1] + self.dims[1] * b[2])) as usize]
+    }
+
+    /// The model in the cube of `size` voxels at `at` (voxels from its
+    /// corner; a multiple of `size` if that is no larger than the block).
+    pub fn cell(&self, at: [i64; 3], size: i64) -> LodCell {
+        if size <= self.block {
+            let l = (size.trailing_zeros() as usize / 2).saturating_sub(1);
+            let per = self.block / size;
+            let n = self.dims.map(|d| d * per);
+            let g = at.map(|v| v.div_euclid(size));
+            if (0..3).any(|a| g[a] < 0 || g[a] >= n[a]) {
+                return LodCell::default();
+            }
+            return self.levels[l][(g[0] + n[0] * (g[1] + n[1] * g[2])) as usize];
+        }
+        // larger than a block: from the blocks in it. Along each axis a
+        // line meets the model if it meets it in any block on its way.
+        let top = self.levels.last().unwrap();
+        let lo = at.map(|v| v.div_euclid(self.block));
+        let n = size / self.block;
+        let mut hist = [0f32; 256];
+        let mut miss = vec![1f32; (3 * n * n) as usize]; // by axis, by line: the chance of meeting nothing
+        let mut any = false;
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let b = [lo[0] + x, lo[1] + y, lo[2] + z];
+                    if !self.block_solid(b) {
+                        continue;
+                    }
+                    any = true;
+                    let c = top[(b[0] + self.dims[0] * (b[1] + self.dims[1] * b[2])) as usize];
+                    let lines = [y + n * z, x + n * z, x + n * y];
+                    for a in 0..3 {
+                        miss[(a as i64 * n * n + lines[a]) as usize] *= 1.0 - c.cover[a] as f32 / 255.0;
+                    }
+                    let w = c.chance();
+                    for i in 0..3 {
+                        hist[c.mats[i] as usize] += w * c.share[i] as f32;
+                    }
+                }
+            }
+        }
+        if !any {
+            return LodCell::default();
+        }
+        let cover = [0, 1, 2].map(|a: usize| {
+            let lines = &miss[a * (n * n) as usize..(a + 1) * (n * n) as usize];
+            let met: f32 = lines.iter().map(|m| 1.0 - m).sum::<f32>() / (n * n) as f32;
+            ((met * 255.0).round() as u8).max(1)
+        });
+        let (mats, share) = shares(&hist);
+        LodCell { cover, mats, share }
+    }
+}
+
+/// What the voxels of the cube of `c` at `o` in a block of edge `b` look
+/// like from outside it.
+fn cube(vox: &[u8], b: usize, o: [usize; 3], c: usize) -> LodCell {
+    let at = |x: usize, y: usize, z: usize| vox[x + b * (y + b * z)];
+    let mut cover = [0u32; 3];
+    let mut any = false;
+    for u in 0..c {
+        for v in 0..c {
+            let mut hit = [false; 3];
+            for w in 0..c {
+                hit[0] |= at(o[0] + w, o[1] + u, o[2] + v) != 0;
+                hit[1] |= at(o[0] + u, o[1] + w, o[2] + v) != 0;
+                hit[2] |= at(o[0] + u, o[1] + v, o[2] + w) != 0;
+            }
+            for a in 0..3 {
+                cover[a] += hit[a] as u32;
+            }
+            any |= hit[0];
+        }
+    }
+    if !any {
+        return LodCell::default();
+    }
+    // the voxels a line from outside can meet: those with an open side
+    let mut hist = [0f32; 256];
+    let open = |x: i64, y: i64, z: i64| {
+        x < 0 || y < 0 || z < 0 || x >= b as i64 || y >= b as i64 || z >= b as i64 || at(x as usize, y as usize, z as usize) == 0
+    };
+    for z in o[2]..o[2] + c {
+        for y in o[1]..o[1] + c {
+            for x in o[0]..o[0] + c {
+                let m = at(x, y, z);
+                if m == 0 {
+                    continue;
+                }
+                let (xi, yi, zi) = (x as i64, y as i64, z as i64);
+                if open(xi - 1, yi, zi) || open(xi + 1, yi, zi) || open(xi, yi - 1, zi) || open(xi, yi + 1, zi)
+                    || open(xi, yi, zi - 1) || open(xi, yi, zi + 1)
+                {
+                    hist[m as usize] += 1.0;
+                }
+            }
+        }
+    }
+    let (mats, share) = shares(&hist);
+    let area = (c * c) as f32;
+    LodCell { cover: cover.map(|n| ((n as f32 / area * 255.0).round() as u8).max((n > 0) as u8)), mats, share }
+}
+
+thread_local! {
+    static NEAR: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A base source with models placed over it, as one source.
+pub struct Composed {
+    base: Arc<dyn VoxelSource + Send + Sync>,
+    placed: Arc<dyn Placements>,
+    models: Vec<Arc<dyn Prefab>>,
+    lods: Vec<OnceLock<ModelLod>>,
+    /// How many prefabs the base has of its own (theirs come first).
+    base_prefabs: u32,
+    block: i64,
+    /// The largest model's box, voxels: how far back from a box a corner
+    /// can lie whose model still reaches into it.
+    reach: [i64; 3],
+    seed: u64,
+}
+
+impl Composed {
+    /// `block`: the edge of the blocks models are placed in (a power of
+    /// four, at least 16; the base's own, if it places prefabs itself).
+    pub fn new(
+        base: Arc<dyn VoxelSource + Send + Sync>,
+        models: Vec<Arc<dyn Prefab>>,
+        placed: Arc<dyn Placements>,
+        block: i64,
+        seed: u64,
+    ) -> Self {
+        let own = base.instance_block();
+        assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
+        assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
+        let mut reach = [0i64; 3];
+        for m in &models {
+            let d = m.dims();
+            for a in 0..3 {
+                reach[a] = reach[a].max(d[a] as i64 * block);
+            }
+        }
+        Self {
+            base_prefabs: base.prefabs().len() as u32,
+            lods: models.iter().map(|_| OnceLock::new()).collect(),
+            base,
+            placed,
+            models,
+            block,
+            reach,
+            seed,
+        }
+    }
+
+    /// The model's coarser views (made when first asked for).
+    pub fn lod(&self, model: u32) -> &ModelLod {
+        self.lods[model as usize].get_or_init(|| ModelLod::build(self.models[model as usize].as_ref(), self.block))
+    }
+
+    /// Give `f` the placements whose models reach into the cube at
+    /// `origin`.
+    fn over<R>(&self, origin: [i64; 3], size: i64, f: impl FnOnce(&[Placement]) -> R) -> R {
+        NEAR.with(|cell| {
+            let mut list = cell.take();
+            list.clear();
+            let min = [0, 1, 2].map(|a| origin[a] - self.reach[a] + 1);
+            self.placed.within(min, origin.map(|o| o + size), &mut list);
+            list.retain(|p| {
+                let d = self.models[p.model as usize].dims();
+                (0..3).all(|a| p.origin[a] + d[a] as i64 * self.block > origin[a] && p.origin[a] < origin[a] + size)
+            });
+            let r = f(&list);
+            cell.replace(list);
+            r
+        })
+    }
+}
+
+impl VoxelSource for Composed {
+    fn instance_block(&self) -> i64 {
+        self.block
+    }
+
+    fn prefabs(&self) -> Vec<Arc<dyn Prefab>> {
+        let mut all = self.base.prefabs();
+        all.extend(self.models.iter().cloned());
+        all
+    }
+
+    fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
+        self.over(origin, self.block, |list| match list {
+            [] => self.base.instance_at(origin),
+            // one model's block, with nothing of the ground in it: that
+            // model's own
+            [p] if self.base.classify(origin, self.block) == RegionClass::Empty => {
+                let b = [0, 1, 2].map(|a| (origin[a] - p.origin[a]).div_euclid(self.block));
+                self.lod(p.model)
+                    .block_solid(b)
+                    .then(|| InstanceRef { prefab: self.base_prefabs + p.model, block: b.map(|v| v as u32) })
+            }
+            _ => None,
+        })
+    }
+
+    fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
+        if self.over(origin, size, |list| !list.is_empty()) {
+            return RegionClass::Mixed;
+        }
+        self.base.classify(origin, size)
+    }
+
+    fn child_mask(&self, origin: [i64; 3], size: i64) -> u64 {
+        let mut mask = self.base.child_mask(origin, size);
+        if mask == u64::MAX {
+            return mask;
+        }
+        let cs = size / 4;
+        self.over(origin, size, |list| {
+            for p in list {
+                let d = self.models[p.model as usize].dims();
+                let lo = [0, 1, 2].map(|a| (p.origin[a] - origin[a]).div_euclid(cs).clamp(0, 3));
+                let hi = [0, 1, 2].map(|a| (p.origin[a] + d[a] as i64 * self.block - 1 - origin[a]).div_euclid(cs).clamp(0, 3));
+                for z in lo[2]..=hi[2] {
+                    for y in lo[1]..=hi[1] {
+                        for x in lo[0]..=hi[0] {
+                            mask |= 1u64 << (x + 4 * y + 16 * z);
+                        }
+                    }
+                }
+            }
+        });
+        mask
+    }
+
+    fn sample_block(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
+        let mut mask = self.base.sample_block(origin, cell, mats, normal);
+        self.over(origin, 4 * cell, |list| {
+            // (should every cell of a coarse block miss, the likeliest
+            // stands for it: a block that comes back empty is never
+            // looked into again)
+            let mut likeliest = (0f32, 0usize, 0u8);
+            let mut placed_any = false;
+            for p in list {
+                let local = [0, 1, 2].map(|a| origin[a] - p.origin[a]);
+                if cell == 1 {
+                    let mut theirs = [0u8; 64];
+                    let mut n = [0f32; 3];
+                    let mut m = self.models[p.model as usize].sample_block(local, 1, &mut theirs, &mut n);
+                    mask |= m;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        mats[bit] = theirs[bit];
+                    }
+                    continue;
+                }
+                let lod = self.lod(p.model);
+                for bit in 0..64usize {
+                    let k = [(bit & 3) as i64, ((bit >> 2) & 3) as i64, (bit >> 4) as i64];
+                    let c = lod.cell([0, 1, 2].map(|a| local[a] + k[a] * cell), cell);
+                    let chance = c.chance();
+                    if chance <= 0.0 {
+                        continue;
+                    }
+                    let h = hash3([0, 1, 2].map(|a| origin[a] + k[a] * cell), self.seed ^ cell as u64);
+                    if unit(h) < chance {
+                        mask |= 1u64 << bit;
+                        mats[bit] = c.pick(unit(mix(h)));
+                        placed_any = true;
+                    } else if chance > likeliest.0 {
+                        likeliest = (chance, bit, c.pick(unit(mix(h))));
+                    }
+                }
+            }
+            if mask == 0 && !placed_any && likeliest.0 > 0.0 {
+                mask = 1u64 << likeliest.1;
+                mats[likeliest.1] = likeliest.2;
+            }
+        });
+        mask
+    }
+}
+
+/// Models strewn over the ground by rule: a grid of plots, in each of
+/// which one model stands, or none, as a density says. The scene gives
+/// the density and the ground's height; where each model stands, which
+/// it is, and how the whole looks from any distance follow from that.
+pub struct Scatter {
+    /// The edge of a plot, in instance blocks (at least the widest model).
+    pub plot: i64,
+    /// The models that may stand, and how often each against the others.
+    pub models: Vec<(u32, f32)>,
+    pub seed: u64,
+    /// How likely a plot is to hold a model, 0 to 1, at a point of the
+    /// ground (x, z; voxels).
+    pub density: Box<dyn Fn(f64, f64) -> f32 + Send + Sync>,
+    /// The height of the ground there, voxels.
+    pub ground: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
+    /// How far a model's corner is set below the ground, voxels (a
+    /// model has that much root).
+    pub sunk: i64,
+    pub block: i64,
+}
+
+impl Scatter {
+    /// What stands in the plot at `(px, pz)` (in plots), if anything.
+    fn plot_at(&self, px: i64, pz: i64) -> Option<Placement> {
+        let h = hash3([px, 0, pz], self.seed);
+        let edge = self.plot * self.block;
+        // somewhere in the plot, on the grid of blocks
+        let jx = (unit(mix(h ^ 1)) * self.plot as f32) as i64;
+        let jz = (unit(mix(h ^ 2)) * self.plot as f32) as i64;
+        let (x, z) = (px * edge + jx * self.block, pz * edge + jz * self.block);
+        let (cx, cz) = (x as f64 + 0.5 * self.block as f64, z as f64 + 0.5 * self.block as f64);
+        if unit(h) >= (self.density)(cx, cz) {
+            return None;
+        }
+        let total: f32 = self.models.iter().map(|m| m.1).sum();
+        let mut pick = unit(mix(h ^ 3)) * total;
+        let mut model = self.models.last()?.0;
+        for &(m, w) in &self.models {
+            if pick < w {
+                model = m;
+                break;
+            }
+            pick -= w;
+        }
+        let y = (((self.ground)(cx, cz).floor() as i64 - self.sunk).div_euclid(self.block)) * self.block;
+        Some(Placement { model, origin: [x, y, z] })
+    }
+}
+
+impl Placements for Scatter {
+    fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+        let edge = self.plot * self.block;
+        for pz in min[2].div_euclid(edge)..=(max[2] - 1).div_euclid(edge) {
+            for px in min[0].div_euclid(edge)..=(max[0] - 1).div_euclid(edge) {
+                if let Some(p) = self.plot_at(px, pz) {
+                    if (0..3).all(|a| p.origin[a] >= min[a] && p.origin[a] < max[a]) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BARK: u8 = 10;
+    const LEAF: u8 = 11;
+    const STONE: u8 = 3;
+
+    /// A post with a ball of leaves on it: one block wide, two high.
+    struct Bush;
+    impl Bush {
+        fn at(x: i64, y: i64, z: i64) -> u8 {
+            if !(0..16).contains(&x) || !(0..32).contains(&y) || !(0..16).contains(&z) {
+                return 0;
+            }
+            let d = [x as f64 - 7.5, y as f64 - 22.5, z as f64 - 7.5];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= 36.0 {
+                // (not a solid ball: every other voxel)
+                if (x + y + z) % 2 == 0 { LEAF } else { 0 }
+            } else if (7..9).contains(&x) && (7..9).contains(&z) && y < 20 {
+                BARK
+            } else {
+                0
+            }
+        }
+    }
+    impl Prefab for Bush {
+        fn dims(&self) -> [u32; 3] {
+            [1, 2, 1]
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            assert_eq!(cell, 1);
+            let mut mask = 0u64;
+            for i in 0..64usize {
+                let m = Self::at(o[0] + (i & 3) as i64, o[1] + ((i >> 2) & 3) as i64, o[2] + (i >> 4) as i64);
+                if m != 0 {
+                    mask |= 1 << i;
+                    mats[i] = m;
+                }
+            }
+            mask
+        }
+    }
+
+    /// Stone below voxel height 0.
+    struct Ground;
+    impl VoxelSource for Ground {
+        fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+            if o[1] + s <= 0 {
+                RegionClass::Solid(STONE)
+            } else if o[1] >= 0 {
+                RegionClass::Empty
+            } else {
+                RegionClass::Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64usize {
+                if o[1] + ((i >> 2) & 3) as i64 * cell < 0 {
+                    mask |= 1 << i;
+                    mats[i] = STONE;
+                }
+            }
+            mask
+        }
+    }
+
+    fn voxel(w: &dyn VoxelSource, p: [i64; 3]) -> u8 {
+        let o = p.map(|v| v.div_euclid(4) * 4);
+        let mut mats = [0u8; 64];
+        let mut n = [0f32; 3];
+        let mask = w.sample_block(o, 1, &mut mats, &mut n);
+        let bit = (p[0] - o[0]) + 4 * (p[1] - o[1]) + 16 * (p[2] - o[2]);
+        if (mask >> bit) & 1 != 0 { mats[bit as usize] } else { 0 }
+    }
+
+    fn world(list: Vec<Placement>) -> Composed {
+        Composed::new(Arc::new(Ground), vec![Arc::new(Bush)], Arc::new(PlacementList::new(list)), 16, 7)
+    }
+
+    #[test]
+    fn a_model_knows_itself_at_every_size() {
+        let lod = ModelLod::build(&Bush, 16);
+        // the block the ball is in: the lines through it that meet a
+        // leaf are those through the ball's disc - 36 pi of 256, 113 of
+        // 255 - and leaf is nearly all there is to meet
+        let ball = lod.cell([0, 16, 0], 16);
+        assert!(ball.cover.iter().all(|&c| (105..=120).contains(&c)), "{ball:?}");
+        assert_eq!(ball.mats[0], LEAF);
+        assert!(ball.share[0] > 200);
+        // the block the post is in: seen from the side, an eighth of the
+        // lines meet it; from above, four voxels of 256 (and the ball's
+        // underside)
+        let post = lod.cell([0, 0, 0], 16);
+        assert_eq!(post.mats[0], BARK);
+        assert!(post.cover[0] > 20 && post.cover[0] < 45, "{post:?}");
+        // a quarter-metre cell clear of both is empty; one on the post is not
+        assert_eq!(lod.cell([0, 0, 0], 4), LodCell::default());
+        assert_eq!(lod.cell([4, 0, 4], 4).mats[0], BARK);
+        // larger than a block: both blocks as one
+        let whole = lod.cell([0, 0, 0], 64);
+        assert!(whole.cover[1] > 0 && whole.mats[0] == LEAF && whole.mats[1] == BARK, "{whole:?}");
+        assert!(lod.block_solid([0, 1, 0]) && !lod.block_solid([1, 0, 0]));
+    }
+
+    #[test]
+    fn voxels_are_the_model_on_the_ground() {
+        let w = world(vec![Placement { model: 0, origin: [32, 0, 48] }, Placement { model: 0, origin: [64, -16, 48] }]);
+        for (x, y, z) in [(0, 0, 0), (7, 3, 7), (7, 22, 7), (8, 22, 7), (2, 22, 2), (15, 31, 15), (7, 19, 8)] {
+            assert_eq!(voxel(&w, [32 + x, y, 48 + z]), Bush::at(x, y, z), "at {x},{y},{z}");
+        }
+        assert_eq!(voxel(&w, [20, -1, 20]), STONE);
+        assert_eq!(voxel(&w, [20, 0, 20]), 0);
+        // (one set a block into the ground: its post is in the stone,
+        // its ball over it)
+        assert_eq!(voxel(&w, [64 + 7, -3, 48 + 7]), BARK);
+        assert_eq!(voxel(&w, [64 + 3, -3, 48 + 3]), STONE);
+        assert_eq!(voxel(&w, [64 + 7, 6, 48 + 7]), Bush::at(7, 22, 7));
+        // a block of one model clear of the ground is that model's own;
+        // one with ground in it, or with nothing of the model, is not
+        assert_eq!(w.instance_at([32, 16, 48]), Some(InstanceRef { prefab: 0, block: [0, 1, 0] }));
+        assert_eq!(w.instance_at([32, 0, 48]), Some(InstanceRef { prefab: 0, block: [0, 0, 0] }));
+        assert_eq!(w.instance_at([64, -16, 48]), None);
+        assert_eq!(w.instance_at([64, 0, 48]), Some(InstanceRef { prefab: 0, block: [0, 1, 0] }));
+        assert_eq!(w.instance_at([0, 16, 0]), None);
+        assert_eq!(w.classify([32, 16, 48], 16), RegionClass::Mixed);
+        assert_eq!(w.classify([0, 64, 0], 16), RegionClass::Empty);
+        assert_eq!(w.classify([0, -64, 0], 64), RegionClass::Solid(STONE));
+    }
+
+    #[test]
+    fn coarser_cells_are_made_of_the_model() {
+        // a field of them, a metre apart
+        let mut list = Vec::new();
+        for i in 0..24i64 {
+            for j in 0..24i64 {
+                list.push(Placement { model: 0, origin: [i * 16, 0, j * 16] });
+            }
+        }
+        let w = world(list);
+        let lod = w.lod(0);
+        let mut mats = [0u8; 64];
+        let mut n = [0f32; 3];
+        for cell in [4i64, 16, 64] {
+            // how often cells in the layer of the balls are filled, and
+            // with what, against what the model says of itself there
+            let (mut filled, mut cells, mut leaf, mut expect) = (0u32, 0u32, 0u32, 0f64);
+            let edge = 4 * cell;
+            for bz in 0..(24 * 16 / edge) {
+                for bx in 0..(24 * 16 / edge) {
+                    for by in 0..(32 / edge).max(1) {
+                        let o = [bx * edge, by * edge, bz * edge];
+                        let mask = w.sample_block(o, cell, &mut mats, &mut n);
+                        for i in 0..64i64 {
+                            let c = [o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell];
+                            // (the layer the balls are in; a cell of four
+                            // metres holds all of a bush)
+                            if (cell <= 16 && (c[1] < 16 || c[1] >= 32)) || (cell > 16 && c[1] != 0) {
+                                continue;
+                            }
+                            cells += 1;
+                            let local = [c[0].rem_euclid(16), c[1], c[2].rem_euclid(16)];
+                            expect += if cell <= 16 { lod.cell(local, cell).chance() as f64 } else { f64::NAN };
+                            if (mask >> i) & 1 == 1 {
+                                filled += 1;
+                                leaf += (mats[i as usize] == LEAF) as u32;
+                            }
+                        }
+                        // a block that comes back empty holds no voxel
+                        if mask == 0 {
+                            for (dx, dy, dz) in [(7, 22, 7), (7, 3, 7), (2, 22, 7)] {
+                                let p = [o[0] + dx % edge, o[1] + dy % edge, o[2] + dz % edge];
+                                assert_eq!(voxel(&w, p), 0, "block {o:?} of {cell} came back empty");
+                            }
+                        }
+                    }
+                }
+            }
+            if cell <= 16 {
+                let (got, want) = (filled as f64 / cells as f64, expect / cells as f64);
+                assert!((got - want).abs() < 0.03 + 0.1 * want, "cells of {cell}: {got:.3} filled, the model says {want:.3}");
+                assert!(leaf as f64 > 0.9 * filled as f64, "cells of {cell}: {leaf} of {filled} leaf");
+            } else {
+                assert!(filled > 0, "cells of {cell}: none filled");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grid_of_voxels_is_a_model() {
+        // a boulder, given as nothing but its voxels
+        let boulder = VoxelModel::from_fn([20, 12, 20], 16, |x, y, z| {
+            let d = [x as f32 - 9.5, (y as f32 - 5.5) * 1.6, z as f32 - 9.5];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 90.0 { STONE } else { 0 }
+        });
+        assert_eq!(boulder.dims(), [2, 1, 2]);
+        let w = Composed::new(
+            Arc::new(Ground),
+            vec![Arc::new(boulder)],
+            Arc::new(PlacementList::new([Placement { model: 0, origin: [16, 0, 16] }])),
+            16,
+            1,
+        );
+        assert_eq!(voxel(&w, [16 + 9, 5, 16 + 9]), STONE);
+        assert_eq!(voxel(&w, [16, 11, 16]), 0, "a corner of its box");
+        assert_eq!(voxel(&w, [16 + 9, 12, 16 + 9]), 0, "over it");
+        // ... and the engine has it at a metre and at four without being told
+        assert!(w.lod(0).cell([0, 0, 0], 16).chance() > 0.3);
+        let mut mats = [0u8; 64];
+        let mut n = [0f32; 3];
+        assert_ne!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n), 0);
+        assert_ne!(w.sample_block([0, 0, 0], 64, &mut mats, &mut n), 0);
+    }
+
+    #[test]
+    fn strewn_by_rule() {
+        let s = Scatter {
+            plot: 2,
+            models: vec![(0, 1.0)],
+            seed: 3,
+            density: Box::new(|x, _| if x < 2048.0 { 0.5 } else { 0.0 }),
+            ground: Box::new(|x, _| 40.0 + x * 0.01),
+            sunk: 4,
+            block: 16,
+        };
+        let mut all = Vec::new();
+        s.within([0, -1000, 0], [4096, 1000, 4096], &mut all);
+        // half the plots of the half that has any: 64 x 128 plots
+        let plots = 64.0 * 128.0;
+        assert!((all.len() as f64 - 0.5 * plots).abs() < 0.05 * plots, "{} placed", all.len());
+        assert!(all.iter().all(|p| p.origin[0] < 2048 && p.origin.iter().all(|v| v % 16 == 0)));
+        assert!(all.iter().all(|p| (32..64).contains(&p.origin[1])), "on the ground, a little sunk");
+        // any box of it gives the same ones
+        let mut part = Vec::new();
+        s.within([512, -1000, 512], [1024, 1000, 768], &mut part);
+        let want: Vec<_> = all
+            .iter()
+            .filter(|p| p.origin[0] >= 512 && p.origin[0] < 1024 && p.origin[2] >= 512 && p.origin[2] < 768)
+            .collect();
+        assert_eq!(part.len(), want.len());
+        assert!(part.iter().all(|p| want.contains(&p)));
+    }
+}
