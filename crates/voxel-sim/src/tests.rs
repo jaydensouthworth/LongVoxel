@@ -289,6 +289,54 @@ fn a_ball_dropped_into_a_dug_pit_rests_on_its_floor() {
 }
 
 #[test]
+fn a_piece_at_rest_becomes_ground_again() {
+    use crate::rubble::{Rubble, RubblePlugin, Settling};
+    use voxel_engine::edit::Edited;
+    let edits = Arc::new(Edited::new(Arc::new(Layers { ground: 0, water: 0 })));
+    let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Sim::new(60.0);
+    s.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: matters(),
+        voxels: WorldVoxels::new(edits.clone(), phases()),
+    });
+    s.add_plugin(RubblePlugin(Settling { edits: edits.clone(), after_s: 1.0, most: 4, changed: changed.clone() }));
+    // a wooden block let fall askew, and a ball beside it that is no rubble
+    let shape = Arc::new(VoxelShape::cuboid([8, 6, 8], WOOD, 600.0));
+    let e = s.world.spawn(BodyBundle::new(shape.clone(), 0, DVec3::new(3.0, 0.8, 3.0), Quat::from_rotation_z(0.5)));
+    s.world.insert(e, Rubble::default());
+    let ball = put(&mut s, &stone_ball(), [6.0, 0.8, 6.0]);
+    run(&mut s, 600);
+    assert!(!s.world.is_alive(e), "the block is a body no longer");
+    assert!(s.world.is_alive(ball), "the ball still is");
+    // its voxels are in the world, about as many as it had, on the ground
+    let c = [(3.0 / VOXEL_M) as i64, 0, (3.0 / VOXEL_M) as i64];
+    let (mut wood, mut middle, mut top) = (0i64, [0i64; 2], 0i64);
+    for z in -12..12 {
+        for y in 0..14 {
+            for x in -12..12 {
+                if edits.voxel([c[0] + x, y, c[2] + z]) == WOOD {
+                    wood += 1;
+                    middle = [middle[0] + c[0] + x, middle[1] + c[2] + z];
+                    top = top.max(y + 1);
+                }
+            }
+        }
+    }
+    assert!((wood - 384).abs() < 60, "{wood} voxels of wood in the world; the block had 384");
+    assert_eq!(edits.voxel([c[0], -1, c[2]]), STONE, "the ground under it is as it was");
+    assert_eq!(changed.lock().unwrap().len(), 1, "one change to draw");
+    // ... and something dropped on the middle of it comes to rest on it
+    let v = VOXEL_M as f64;
+    let (mx, mz) = (middle[0] as f64 / wood as f64 * v + 0.5 * v, middle[1] as f64 / wood as f64 * v + 0.5 * v);
+    let on = put(&mut s, &stone_ball(), [mx, top as f64 * v + 0.6, mz]);
+    run(&mut s, 300);
+    let y = pose(&s, on).pos.y;
+    let want = top as f64 * v + 6.0 * v;
+    assert!((y - want).abs() < 0.08, "a ball dropped on the settled block rests at {y:.3} m; on top of it is {want:.3}");
+}
+
+#[test]
 fn the_scene_file_is_read() {
     let defs = PhysicsDefs::parse(BUILTIN).unwrap();
     assert!(defs.bodies.len() >= 4);

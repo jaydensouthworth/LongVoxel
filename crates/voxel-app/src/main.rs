@@ -1128,6 +1128,7 @@ fn main() -> Result<()> {
     if args.bodies > 0 || args.dig > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
+        let settled = scene_sim::settling(&mut sim, edits.clone());
         let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
         if args.dig > 0.0 {
@@ -1162,6 +1163,9 @@ fn main() -> Result<()> {
         let (mut worst, mut total) = (0f32, 0f32);
         for _ in 0..args.sim_steps {
             sim.step();
+            for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
+                streamer.rebuild(0, lo, hi);
+            }
             let ms = sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms;
             worst = worst.max(ms);
             total += ms;
@@ -1188,7 +1192,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        bodies_sim = Some((sim, library));
+        bodies_sim = Some((sim, library, settled));
     }
     let mut body_list = Vec::new();
 
@@ -1259,8 +1263,11 @@ fn main() -> Result<()> {
     let mut seen_turn = 0u32;
     // one frame: tell the streamer where we are, apply what it has, render
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
-        if let Some((sim, library)) = &mut bodies_sim {
+        if let Some((sim, library, settled)) = &mut bodies_sim {
             sim.step();
+            for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
+                streamer.rebuild(0, lo, hi);
+            }
             let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
             scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
             renderer.set_bodies(body_list.clone());

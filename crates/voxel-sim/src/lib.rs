@@ -17,7 +17,9 @@
 //! - **physics** ([`physics`]) on the voxels themselves: a body is a small
 //!   grid of voxels ([`shape`]), and what it collides with is the voxels
 //!   of the world as the scene's `VoxelSource` gives them ([`voxels`]) -
-//!   the same ones the renderer draws, whatever the camera is looking at.
+//!   the same ones the renderer draws, whatever the camera is looking at;
+//! - **rubble** ([`rubble`]): what breaks off the world is a body while it
+//!   moves, and world again once it lies still.
 //!
 //! The dependency goes one way: this crate reads the engine's content
 //! interface and material table; the engine does not know this crate
@@ -28,6 +30,7 @@ pub mod app;
 pub mod data;
 pub mod ecs;
 pub mod physics;
+pub mod rubble;
 pub mod runner;
 pub mod shape;
 pub mod voxels;

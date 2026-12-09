@@ -57,10 +57,29 @@ impl Change {
         for e in gone {
             world.despawn(e);
         }
+        // (pieces are rubble: once they lie still they are ground again)
+        let settles = world.has_resource::<voxel_sim::rubble::Settling>();
         for b in self.bodies {
-            world.spawn(b);
+            let e = world.spawn(b);
+            if settles {
+                world.insert(e, voxel_sim::rubble::Rubble::default());
+            }
         }
     }
+}
+
+/// Have what breaks off the world in `sim` go back into it once it lies
+/// still. Returns where the boxes of world that changes are left: take
+/// them (`std::mem::take`) and tell the streamer of each.
+pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
+    let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
+        edits,
+        after_s: 1.5,
+        most: 4,
+        changed: changed.clone(),
+    }));
+    changed
 }
 
 /// Digs, builds and breaks: changes the world's voxels through its edit
@@ -250,12 +269,15 @@ pub struct SceneSim {
     /// what has broken off the world (by slot).
     models: std::cell::RefCell<Vec<Arc<VoxelShape>>>,
     pub breaker: Breaker,
+    /// Boxes of the world that settled rubble has changed (see `settling`).
+    settled: Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>>,
     thrown: std::cell::Cell<usize>,
 }
 
 impl SceneSim {
     pub fn start(edits: Arc<Edited>, registry: &MaterialRegistry) -> Result<Self> {
-        let (sim, library) = build(edits.clone(), registry)?;
+        let (mut sim, library) = build(edits.clone(), registry)?;
+        let settled = settling(&mut sim, edits.clone());
         let breaker = Breaker::new(edits, registry, library.models.len())?;
         log::info!(
             "simulation: {} kinds of body ({}), stepped {:.0} times a second on its own thread",
@@ -268,7 +290,7 @@ impl SceneSim {
             1.0 / sim.dt()
         );
         let models = std::cell::RefCell::new(library.models.clone());
-        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, thrown: std::cell::Cell::new(0) })
+        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, settled, thrown: std::cell::Cell::new(0) })
     }
 
     /// This frame's bodies, and what the last step did.
@@ -276,6 +298,12 @@ impl SceneSim {
         let snap = self.handle.snapshot();
         instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
         snap.stats
+    }
+
+    /// The boxes of the world that have changed since this was last
+    /// asked, by rubble coming to rest: the streamer is to be told.
+    pub fn world_changes(&self) -> Vec<([i64; 3], [i64; 3])> {
+        std::mem::take(&mut *self.settled.lock().unwrap())
     }
 
     /// The models of what has broken off so far (slot, shape): what a

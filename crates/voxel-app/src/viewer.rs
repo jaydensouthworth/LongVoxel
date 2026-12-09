@@ -692,6 +692,12 @@ impl App {
         self.body_list.clear();
         if let Some(sim) = &self.cfg.sim {
             let st = sim.frame(self.cam.pos, &mut self.body_list);
+            // (rubble that came to rest is world again: draw it so)
+            for (lo, hi) in sim.world_changes() {
+                if let Some(streamer) = &self.streamer {
+                    streamer.rebuild(0, lo, hi);
+                }
+            }
             if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
                 self.sim_said = std::time::Instant::now();
                 log::info!(
