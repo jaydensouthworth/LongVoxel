@@ -31,8 +31,12 @@ use std::sync::{Arc, OnceLock};
 pub struct Placement {
     /// Which of the models given to [`Composed`].
     pub model: u32,
-    /// The world voxel of the model's corner: a multiple of the instance
-    /// block each way.
+    /// The world voxel of the model's corner. Where it is a multiple of
+    /// the instance block each way, the model's blocks that stand clear
+    /// of everything else are shared with every other copy of it; set
+    /// anywhere else (a boulder at the exact height of its ground), its
+    /// voxels are this copy's own. (A model placed off the blocks must
+    /// answer for any cube of its voxels, as [`VoxelModel`] does.)
     pub origin: [i64; 3],
 }
 
@@ -167,6 +171,13 @@ fn mix(mut h: u64) -> u64 {
 
 fn hash3(p: [i64; 3], salt: u64) -> u64 {
     mix(mix(mix(p[0] as u64 ^ salt).wrapping_add(p[1] as u64)).wrapping_add(p[2] as u64))
+}
+
+/// A number in [0, 1) that is always the same for the same `n`, and as
+/// good as random from one `n` to the next: for content that wants
+/// things to differ without keeping a generator.
+pub fn chance_of(n: u64) -> f32 {
+    unit(mix(mix(n)))
 }
 
 /// A number in [0, 1) from a hash.
@@ -413,7 +424,16 @@ impl ModelLod {
         let lo = at.map(|v| v.div_euclid(self.block));
         let n = size / self.block;
         let mut hist = [0f32; 256];
-        let mut miss = vec![1f32; (3 * n * n) as usize]; // by axis, by line: the chance of meeting nothing
+        // by axis, by line: the chance of meeting nothing (on the stack
+        // for cells of four blocks, which is nearly all that are asked)
+        let mut few = [1f32; 48];
+        let mut many = Vec::new();
+        let miss: &mut [f32] = if n == 4 {
+            &mut few
+        } else {
+            many.resize((3 * n * n) as usize, 1f32);
+            &mut many
+        };
         let mut any = false;
         for z in 0..n {
             for y in 0..n {
@@ -498,7 +518,11 @@ fn cube(vox: &[u8], b: usize, o: [usize; 3], c: usize) -> LodCell {
 }
 
 thread_local! {
-    static NEAR: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
+    /// The placements reaching into the cube last asked about, and which
+    /// cube that was (of which world): a block is asked about three or
+    /// four times running - what is it, which parts, its content, is it
+    /// one model's - and the answer is the same list.
+    static NEAR: RefCell<(usize, [i64; 3], i64, Vec<Placement>)> = const { RefCell::new((0, [0; 3], 0, Vec::new())) };
 }
 
 /// A base source with models placed over it, as one source.
@@ -557,24 +581,32 @@ impl Composed {
     /// `origin`.
     fn over<R>(&self, origin: [i64; 3], size: i64, f: impl FnOnce(&[Placement]) -> R) -> R {
         NEAR.with(|cell| {
-            let mut list = cell.take();
-            list.clear();
-            let min = [0, 1, 2].map(|a| origin[a] - self.reach[a] + 1);
-            self.placed.within(min, origin.map(|o| o + size), &mut list);
-            list.retain(|p| {
-                let d = self.models[p.model as usize].dims();
-                (0..3).all(|a| p.origin[a] + d[a] as i64 * self.block > origin[a] && p.origin[a] < origin[a] + size)
-            });
-            let r = f(&list);
-            cell.replace(list);
+            let mut last = cell.take();
+            let me = self as *const Self as usize;
+            if !(last.0 == me && last.1 == origin && last.2 == size) {
+                let list = &mut last.3;
+                list.clear();
+                let min = [0, 1, 2].map(|a| origin[a] - self.reach[a] + 1);
+                self.placed.within(min, origin.map(|o| o + size), list);
+                list.retain(|p| {
+                    let d = self.models[p.model as usize].dims();
+                    (0..3).all(|a| p.origin[a] + d[a] as i64 * self.block > origin[a] && p.origin[a] < origin[a] + size)
+                });
+                (last.0, last.1, last.2) = (me, origin, size);
+            }
+            let r = f(&last.3);
+            cell.replace(last);
             r
         })
     }
 }
 
 /// Cubes wider than this (voxels) are not listed if the placements can
-/// say how thickly models stand: sixteen metres.
-const LIST_MOST: i64 = 256;
+/// say how thickly models stand: four metres, cells of one. (Sixteen,
+/// and a world of the test scene took 5 s more to build than its ground
+/// alone, 22 s: every plot of ground out to where cells are four metres
+/// was asked for its density and its height.)
+const LIST_MOST: i64 = 64;
 
 impl Composed {
     /// How thickly models stand over the cube at `origin`, if it is one
@@ -678,7 +710,9 @@ impl VoxelSource for Composed {
             [] => self.base.instance_at(origin),
             // one model's block, with nothing of the ground in it: that
             // model's own
-            [p] if self.base.classify(origin, self.block) == RegionClass::Empty => {
+            [p] if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0)
+                && self.base.classify(origin, self.block) == RegionClass::Empty =>
+            {
                 let b = [0, 1, 2].map(|a| (origin[a] - p.origin[a]).div_euclid(self.block));
                 self.lod(p.model)
                     .block_solid(b)
@@ -806,6 +840,11 @@ pub struct Scatter {
     /// How far a model's corner is set below the ground, voxels (a
     /// model has that much root).
     pub sunk: i64,
+    /// Set models at whole blocks of height, so that their blocks are
+    /// shared (tall models with a root to spare: trees) - or at the
+    /// ground's own height to the voxel (small ones: a boulder set half
+    /// a metre out would be buried or afloat).
+    pub whole_blocks: bool,
     pub block: i64,
 }
 
@@ -851,7 +890,10 @@ impl Scatter {
             }
             pick -= w;
         }
-        let y = (((self.ground)(cx, cz).floor() as i64 - self.sunk).div_euclid(self.block)) * self.block;
+        let mut y = (self.ground)(cx, cz).floor() as i64 - self.sunk;
+        if self.whole_blocks {
+            y = y.div_euclid(self.block) * self.block;
+        }
         Some(Placement { model, origin: [x, y, z] })
     }
 }
@@ -871,28 +913,53 @@ impl Placements for Scatter {
     }
 
     fn stand(&self, min: [i64; 2], max: [i64; 2]) -> Option<Stand> {
-        // the density and the ground at twenty-five points of the stretch
+        // (a stretch is asked about three times running - is anything
+        // in it, in which parts, what - so the last answers are kept)
+        let slot = (hash3([min[0], max[0] - min[0], min[1]], self.seed ^ 0x57A) & 255) as usize;
+        if let Some(st) = STANDS.with(|c| {
+            let c = c.borrow();
+            let e = &c[slot];
+            (e.0 == self.seed && e.1 == min && e.2 == max).then(|| e.3.clone())
+        }) {
+            return Some(st);
+        }
+        let st = self.stand_new(min, max);
+        STANDS.with(|c| c.borrow_mut()[slot] = (self.seed, min, max, st.clone()));
+        Some(st)
+    }
+}
+
+thread_local! {
+    static STANDS: RefCell<Vec<(u64, [i64; 2], [i64; 2], Stand)>> =
+        RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], Stand::default())).collect());
+}
+
+impl Scatter {
+    fn stand_new(&self, min: [i64; 2], max: [i64; 2]) -> Stand {
+        // The density and the ground at five points of the stretch: its
+        // middle and the middles of its quarters. (Twenty-five, and a
+        // world of the test scene took 4 s longer to build: the stretches
+        // of sixteen metres alone are half a million, and each point is
+        // the scene's own reckoning of its ground. The stretches inside
+        // this one are asked about in their turn.)
         let mut sum = 0f32;
         let mut ground = [f64::MAX, f64::MIN];
-        for j in 0..5 {
-            for i in 0..5 {
-                let x = min[0] as f64 + (max[0] - min[0]) as f64 * (i as f64 + 0.5) / 5.0;
-                let z = min[1] as f64 + (max[1] - min[1]) as f64 * (j as f64 + 0.5) / 5.0;
-                let d = (self.density)(x, z).clamp(0.0, 1.0);
-                sum += d;
-                let g = (self.ground)(x, z);
-                ground = [ground[0].min(g), ground[1].max(g)];
-            }
+        for (fx, fz) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+            let x = min[0] as f64 + (max[0] - min[0]) as f64 * fx;
+            let z = min[1] as f64 + (max[1] - min[1]) as f64 * fz;
+            sum += (self.density)(x, z).clamp(0.0, 1.0);
+            let g = (self.ground)(x, z);
+            ground = [ground[0].min(g), ground[1].max(g)];
         }
         // (between the points the ground may lie as far again either way)
-        let slack = 0.5 * (ground[1] - ground[0]) + self.sunk as f64;
+        let slack = (ground[1] - ground[0]) + self.sunk as f64;
         let total: f32 = self.models.iter().map(|m| m.1).sum();
         let edge = (self.plot * self.block) as f32;
-        Some(Stand {
-            per_area: sum / 25.0 / (edge * edge),
+        Stand {
+            per_area: sum / 5.0 / (edge * edge),
             models: self.models.iter().map(|&(m, w)| (m, w / total.max(1e-9))).collect(),
             ground: [ground[0] - slack, ground[1] + slack],
-        })
+        }
     }
 }
 
@@ -1120,6 +1187,7 @@ mod tests {
             density: Box::new(|_, _| 0.5),
             ground: Box::new(|_, _| 0.0),
             sunk: 0,
+            whole_blocks: true,
             block: 16,
         };
         let st = scatter().stand([0, 0], [4096, 4096]).unwrap();
@@ -1188,6 +1256,7 @@ mod tests {
             density: Box::new(|x, _| if x < 2048.0 { 0.5 } else { 0.0 }),
             ground: Box::new(|x, _| 40.0 + x * 0.01),
             sunk: 4,
+            whole_blocks: true,
             block: 16,
         };
         let mut all = Vec::new();

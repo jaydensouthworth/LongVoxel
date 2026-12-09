@@ -1,5 +1,6 @@
 pub mod alpine;
 pub mod alpine_effects;
+pub mod alpine_place;
 pub mod atmosphere;
 pub mod bodies;
 pub mod cache;

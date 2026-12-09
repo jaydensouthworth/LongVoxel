@@ -91,6 +91,8 @@ struct Args {
     tour_stop: Option<usize>,
     /// Leave out what the scene draws besides voxels (particles).
     no_effects: bool,
+    /// The scene's ground alone, without what it places over it.
+    no_placed: bool,
     /// No simulation beside the viewer.
     no_sim: bool,
     /// Headless: bodies let fall ahead of the camera, and steps simulated
@@ -154,6 +156,7 @@ fn parse_args() -> Args {
         tour: false,
         tour_stop: None,
         no_effects: false,
+        no_placed: false,
         no_sim: false,
         bodies: 0,
         sim_steps: 360,
@@ -223,6 +226,7 @@ fn parse_args() -> Args {
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
             "--no-effects" => a.no_effects = true,
+            "--no-placed" => a.no_placed = true,
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
@@ -668,8 +672,9 @@ fn main() -> Result<()> {
     let quick_growth = (args.quick_bias as f64).powf(1.85) * 1.05;
     let near_asked = |angle: f64| {
         format!(
-            "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}",
-            args.seed, args.depth, angle, pos.x, pos.y, pos.z
+            "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
+            args.seed, args.depth, angle, pos.x, pos.y, pos.z,
+            if args.no_placed { "|ground only" } else { "" }
         )
     };
     let near_params = |angle: f64| BuildParams {
@@ -682,6 +687,14 @@ fn main() -> Result<()> {
         gen_angle: angle,
         prefabs: None,
     };
+    // The near world: the scene's ground, with what the scene places
+    // through the engine's placement layer laid over it. (The far tree is
+    // the ground alone: nothing placed this way is a pixel from there.)
+    let world_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
+        near_src.clone()
+    } else {
+        Arc::new(voxel_engine::alpine_place::compose(near_src.clone()))
+    };
     let t_world = std::time::Instant::now();
     let mut world = match load_cached(&near_asked(gen_angle), "near") {
         Some(w) => w,
@@ -690,13 +703,13 @@ fn main() -> Result<()> {
                 kind: "near",
                 asked: near_asked(gen_angle),
                 instead_of: Some(near_asked(quick_angle)),
-                source: near_src.clone(),
+                source: world_src.clone(),
                 params: near_params(gen_angle),
             });
             cached_world(
                 &near_asked(quick_angle),
                 "near",
-                near_src.as_ref(),
+                world_src.as_ref(),
                 &near_params(quick_angle),
                 &registry,
             )
@@ -704,7 +717,7 @@ fn main() -> Result<()> {
         None => cached_world(
             &near_asked(gen_angle),
             "near",
-            near_src.as_ref(),
+            world_src.as_ref(),
             &near_params(gen_angle),
             &registry,
         ),
@@ -718,7 +731,7 @@ fn main() -> Result<()> {
     let mut trees = vec![TreeDesc {
         root: 0,
         depth: args.depth,
-        source: near_src.clone(),
+        source: world_src.clone(),
         units_per_m: 1.0 / VOXEL_SIZE_M as f64,
         offset: [0.0; 3],
         prefabs: world.prefabs.clone(),
@@ -939,7 +952,7 @@ fn main() -> Result<()> {
                 sim: if args.no_sim {
                     None
                 } else {
-                    let sim = scene_sim::SceneSim::start(near_src.clone(), &registry)?;
+                    let sim = scene_sim::SceneSim::start(world_src.clone(), &registry)?;
                     if args.bodies > 0 {
                         // (`--bodies <n>`: a heap of them ahead, to begin with)
                         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
@@ -1001,7 +1014,7 @@ fn main() -> Result<()> {
     // unless said) before the first frame; one step more each frame.
     let mut bodies_sim = None;
     if args.bodies > 0 {
-        let (mut sim, library) = scene_sim::build(near_src.clone(), &registry)?;
+        let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
         let at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;

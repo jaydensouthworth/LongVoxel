@@ -1,0 +1,94 @@
+//! What the alpine test scene places through the engine's placement
+//! layer (`place.rs`): boulders, lying about its slopes.
+//!
+//! All the scene says of them is here - what a boulder's voxels are, how
+//! thickly boulders lie where, and how high the ground is. Where each
+//! one lies, how it meets the ground, and what a slope strewn with them
+//! looks like from across the valley are the engine's business.
+
+use crate::alpine::{mat, AlpineSource, INST_VOX};
+use crate::place::{chance_of, Composed, Scatter, VoxelModel};
+use crate::source::Prefab;
+use std::sync::Arc;
+
+/// A boulder: a few lumps run together, mossed over on top. `which`
+/// makes each its own.
+fn boulder(which: u32) -> VoxelModel {
+    let roll = |k: u32| chance_of(which as u64 * 1000 + k as u64);
+    let size = 22 + (roll(0) * 24.0) as u32; // 1.4 to 2.8 m across
+    let tall = 18 + (roll(1) * 16.0) as u32; // 1.1 to 2.1 m, a part of it in the ground
+    let lumps: Vec<([f32; 3], [f32; 3])> = (0..4)
+        .map(|i| {
+            let c = [
+                size as f32 * (0.36 + 0.28 * roll(10 + i)),
+                tall as f32 * (0.36 + 0.24 * roll(20 + i)),
+                size as f32 * (0.36 + 0.28 * roll(30 + i)),
+            ];
+            let r = [
+                size as f32 * (0.24 + 0.12 * roll(40 + i)),
+                tall as f32 * (0.30 + 0.10 * roll(50 + i)),
+                size as f32 * (0.24 + 0.12 * roll(60 + i)),
+            ];
+            (c, r)
+        })
+        .collect();
+    let inside = |x: f32, y: f32, z: f32| {
+        lumps.iter().any(|(c, r)| {
+            let d = [(x - c[0]) / r[0], (y - c[1]) / r[1], (z - c[2]) / r[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1.0
+        })
+    };
+    VoxelModel::from_fn([size, tall, size], INST_VOX, |x, y, z| {
+        let p = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+        if !inside(p[0], p[1], p[2]) {
+            return 0;
+        }
+        let at = (x as u64) | (y as u64) << 16 | (z as u64) << 32 | (which as u64) << 48;
+        // moss on a third of what faces up, in the upper half
+        if y > tall / 2 && !inside(p[0], p[1] + 1.0, p[2]) && chance_of(at) < 0.33 {
+            return mat::MOSS;
+        }
+        // rock, veined with paler stone in patches a hand across
+        let patch = (x as u64 / 3) | (y as u64 / 2) << 16 | (z as u64 / 3) << 32 | (which as u64) << 48;
+        if chance_of(patch ^ 0x57) < 0.22 {
+            mat::STONE
+        } else {
+            mat::ROCK
+        }
+    })
+}
+
+/// How far a boulder sits in the ground, voxels.
+const SUNK: i64 = 6;
+
+/// The scene's ground with what it places laid over it.
+pub fn compose(src: Arc<AlpineSource>) -> Composed {
+    let models: Vec<Arc<dyn Prefab>> = (0..5).map(|k| Arc::new(boulder(k)) as Arc<dyn Prefab>).collect();
+    let v = src.voxel_m();
+    let (for_density, for_ground) = (src.clone(), src.clone());
+    let scatter = Scatter {
+        plot: 6,
+        models: (0..5).map(|k| (k, 1.0)).collect(),
+        seed: 0xB01D,
+        // Boulders lie on open ground: few in the valleys, more with
+        // height, none under water or where the forest is thick.
+        density: Box::new(move |x, z| {
+            let (mx, mz) = for_density.metres(x, z);
+            let h = for_density.height_m(mx, mz, 2.0).0;
+            if h < for_density.water_level() + 0.5 {
+                return 0.0;
+            }
+            let high = ((h - 1250.0) / 700.0).clamp(0.0, 1.0);
+            let open = 1.0 - for_density.forest_density(mx, mz, h).clamp(0.0, 1.0);
+            ((0.03 + 0.22 * high * high) * open * open) as f32
+        }),
+        ground: Box::new(move |x, z| {
+            let (mx, mz) = for_ground.metres(x, z);
+            for_ground.height_m(mx, mz, 0.5).0 / v
+        }),
+        sunk: SUNK,
+        whole_blocks: false,
+        block: INST_VOX,
+    };
+    Composed::new(src, models, Arc::new(scatter), INST_VOX, 0x51A6)
+}

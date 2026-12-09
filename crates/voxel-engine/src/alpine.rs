@@ -293,7 +293,7 @@ impl Tree {
 }
 
 /// Trees are placed as prefabs in blocks of this many voxels (1 m).
-const INST_VOX: i64 = 16;
+pub const INST_VOX: i64 = 16;
 /// Tree heights come in classes this far apart, from the smallest up.
 const H_CLASS_MIN: f64 = 2.5;
 const H_CLASS_STEP: f64 = 1.5;
@@ -1029,6 +1029,16 @@ impl AlpineSource {
     pub fn with_water_level(mut self, level_m: f64) -> Self {
         self.water_level = level_m;
         self
+    }
+
+    /// Where a column of voxels is in the scene's metres (x, z).
+    pub fn metres(&self, x_vox: f64, z_vox: f64) -> (f64, f64) {
+        (x_vox * self.voxel_m + self.off_m.0, z_vox * self.voxel_m + self.off_m.1)
+    }
+
+    /// Edge of a voxel, metres.
+    pub fn voxel_m(&self) -> f64 {
+        self.voxel_m
     }
 
     pub fn water_level(&self) -> f64 {

@@ -29,8 +29,10 @@ const PIECE: usize = 1 << 19;
 /// plausible on its own and only shows up as streamed and fresh trees
 /// disagreeing in places the streamer never touched.)
 pub fn content_fingerprint() -> u64 {
-    const SOURCES: [&str; 5] = [
+    const SOURCES: [&str; 7] = [
         include_str!("alpine.rs"),
+        include_str!("alpine_place.rs"),
+        include_str!("place.rs"),
         include_str!("noise.rs"),
         include_str!("world.rs"),
         include_str!("material.rs"),
