@@ -1800,6 +1800,16 @@ fn main() -> Result<()> {
         {
             use std::sync::atomic::Ordering::Relaxed;
             let st = streamer.stats();
+            if std::env::var_os("LV_STREAM_STATS").is_some() {
+                // (diagnostic: what the streamer did, whatever it did)
+                log::info!(
+                    "streamer: {} refined, {} coarsened, {} probes found something, {} rebuilt, {} pending, {} passes; plan {:.2} select {:.2} generate {:.2} apply {:.2} s",
+                    st.refined.load(Relaxed), st.coarsened.load(Relaxed), st.probed.load(Relaxed), st.rebuilt.load(Relaxed),
+                    st.pending.load(Relaxed), st.passes.load(Relaxed),
+                    st.plan_us.load(Relaxed) as f64 * 1e-6, st.select_us.load(Relaxed) as f64 * 1e-6,
+                    st.gen_us.load(Relaxed) as f64 * 1e-6, st.apply_us.load(Relaxed) as f64 * 1e-6
+                );
+            }
             if st.refined.load(Relaxed) + st.coarsened.load(Relaxed) > 0 {
                 log::info!(
                     "lod stream: {} refined, {} coarsened, {} pending, {} out-of-space | streamer time: plan {:.2} select {:.2} generate {:.2} apply {:.2} pack {:.2} s over {} passes, {} missed by incremental planning",

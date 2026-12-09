@@ -82,14 +82,40 @@ pub trait VoxelSource: Sync {
     /// Is there something in the cube that [`VoxelSource::sample_block`]
     /// gave no cell for - too slight to show in cells a quarter of its
     /// size, there when it is looked at closer? Asked of a block that
-    /// came back empty. The tree then keeps the block, drawn as nothing,
-    /// and looks into it again as the camera nears: a block it does not
-    /// keep is never asked about again. (A source that fills cells by
-    /// how likely a ray is to meet something in them needs this: the tip
-    /// of a bough in a block of four metres is no cell of one, and is a
-    /// bough when the camera comes.) Default: no - what is empty is empty.
+    /// came back empty. Such a block is not in the tree - it costs no ray
+    /// anything - and whoever refines the tree as the camera nears looks
+    /// into it again: a block the source does not say this of is never
+    /// asked about again. (A source that fills cells by how likely a ray
+    /// is to meet something in them needs this: the tip of a bough in a
+    /// block of four metres is no cell of one, and is a bough when the
+    /// camera comes.) Default: no - what is empty is empty.
     fn kept_empty(&self, _origin_vox: [i64; 3], _size_vox: i64) -> bool {
         false
+    }
+
+    /// The smallest cells (voxels) of a block this source says
+    /// [`VoxelSource::kept_empty`] of; `i64::MAX`: it says it of none,
+    /// and is never asked. (A streamer looks through the empty slots
+    /// only of nodes whose slots have cells that size or larger.)
+    fn keeps_from(&self) -> i64 {
+        i64::MAX
+    }
+
+    /// [`VoxelSource::kept_empty`] of each of the 64 cubes a quarter the
+    /// size that the cube at `origin_vox` is made of, a bit each (x + 4y
+    /// + 16z): what a streamer asks of a node when it looks through its
+    /// empty slots. A source that keeps anything will want to answer
+    /// this in one go.
+    fn kept_slots(&self, origin_vox: [i64; 3], size_vox: i64) -> u64 {
+        let c = size_vox / 4;
+        let mut mask = 0u64;
+        for bit in 0..64i64 {
+            let o = [origin_vox[0] + (bit & 3) * c, origin_vox[1] + ((bit >> 2) & 3) * c, origin_vox[2] + (bit >> 4) * c];
+            if self.kept_empty(o, c) {
+                mask |= 1u64 << bit;
+            }
+        }
+        mask
     }
 
     /// What is there that [`VoxelSource::sample_block`] leaves out because

@@ -349,20 +349,12 @@ pub(crate) fn sample_cut(
     let mut normal = [0.0f32, 1.0, 0.0];
     let mask = src.sample_block(origin, cell, &mut mats, &mut normal);
     if mask == 0 {
-        // Nothing to draw. But if the source has something here too
-        // slight for cells this size, the block is kept: a leaf with no
-        // cells, which a ray walks through as through any empty block
-        // and which, taken whole from further off, lets it by (it is
-        // marked as clear, of no material: svo_walk.glsl). It is looked
-        // into again when the camera nears, as an absent block is not.
-        return (size > 4 && src.kept_empty(origin, size)).then(|| BNode::Leaf {
-            mask: 0,
-            mats: Vec::new(),
-            avg: clear_avg(0),
-            normal,
-            class: CLASS_CLEAR,
-            sway: false,
-        });
+        // Nothing to draw: the block is not there. (If the source has
+        // something here too slight for cells this size - it says so:
+        // `VoxelSource::kept_empty` - it is whoever refines the tree as
+        // the camera nears that looks into the block again: the
+        // streamer's planner, for the slots of a node that are empty.)
+        return None;
     }
     // Fully solid block -> homogeneous node. Interior material variation
     // is invisible; keep the dominant material of the top layer (the one

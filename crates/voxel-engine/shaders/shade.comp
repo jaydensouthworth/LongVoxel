@@ -77,6 +77,7 @@ vec3 mirrorLit(uvec2 mg, vec3 at, vec3 r, float image) {
 // begins in it, and what is in the air lies beyond it.
 bool eyeInClear() { return pc.light2.w > 0.5; }
 
+
 // What is seen through transparent matter and off its surface: `col` is
 // the radiance of what lies behind (already lit), `light` the light that
 // falls on the surface.
@@ -286,6 +287,12 @@ void main() {
             // A share of what is blocked arrives anyway.
             sunVis += (1.0 - sunVis) * 0.07;
             skyVis += (1.0 - skyVis) * 0.22;
+            // (Tried, 2026-12-09: more of both for a cell of foliage
+            // coarser than a quarter of a metre - a forest in cells of
+            // one metre and of four is 8/255 darker than in voxels. A
+            // further 0.17 of the sun and 0.15 of the sky made it 1-2
+            // of those 8 lighter: it is not darker for being lit less
+            // but for hiding more of the meadow. See place.rs.)
         } else {
             diff = max(ndl, 0.0);
         }

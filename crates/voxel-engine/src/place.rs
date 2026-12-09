@@ -515,21 +515,45 @@ impl ModelLod {
 
 /// What the voxels of the cube of `c` at `o` in a block of edge `b` look
 /// like from outside it.
-/// Blocks of cells this size and larger are kept in the tree though no
-/// cell of theirs came up filled (`VoxelSource::kept_empty`); in blocks
-/// of smaller cells the likeliest cell is filled instead.
+/// A block of cells this size or larger in which models are, but no cell
+/// of which came up filled - each is filled as often as a ray through it
+/// would meet a model, and none was - is left out of the tree, and the
+/// source says of it that something too slight for such cells is there
+/// (`VoxelSource::kept_empty`): the streamer looks into it again when the
+/// camera nears (stream.rs, the planner's empty slots). In blocks of
+/// smaller cells the likeliest cell is filled instead, so that the block
+/// is in the tree to be refined.
 ///
-/// None are, as things stand. Kept empty from the smallest cells up, a
-/// forest in cells of four metres is the colour of its voxels (93 122 58
-/// for 95 124 54, where a forced cell makes it 86 116 55). But a ray
-/// that takes such a block whole has to be told it is nothing, and the
-/// only place that can be said without slowing every ray is the walk
-/// through what is clear - which is the walk the slowest frames of a
-/// flight over a lake are made of: with the question in it, at every
-/// clear cell or once a ray, the benchmark's slowest hundredth of
-/// frames fell from 237 fps to 160-207 (svo.glsl, traceThrough). What
-/// would do it without that is the tree keeping such blocks in mind and
-/// not in itself - a list beside it that the planner looks through.
+/// The likeliest cell is filled in all of them, as things stand: a cube
+/// of a metre, or of four, in every block a bough's tip reaches - a tree
+/// half again as wide seen from the side, and a forest in cells of four
+/// metres 8/255 darker than its voxels (86 116 55 for 95 124 54).
+///
+/// With such blocks left out instead (0 here) and rays aslant counted
+/// (`ASLANT_WEIGHT`), that forest is 93 122 58, and in cells of a metre
+/// 91 118 55 for 87 115 54; a streamed tree is still node for node a
+/// fresh one (the streamer's own test, three places); and the benchmark
+/// flight costs what it did (2.90 ms a frame for 2.92, 2026-12-09). But
+/// a block that is not there shows nothing until the planner has looked
+/// into it, where one with a cell forced into it shows that cell: at
+/// 170 m/s, 3.1% of the moving picture was more than 8/255 from what it
+/// should be, for 0.17% with the cells forced (at 93 m/s, 0.07% for
+/// 0.06%), and the planner's passes took a fifth longer. So it is off.
+/// What would make it right at speed is looking into such blocks before
+/// they are wanted, by as far as the camera goes in the time that takes.
+///
+/// (And only from cells of a metre up - 16 here - so that nothing near
+/// the camera is ever waited for: the same colours, and 2.8% at
+/// 170 m/s all the same - it is the far forest that is waited for; and
+/// a streamed tree then lacked a block of sixteen metres or sixty-four
+/// that a fresh one had, at two places of three in the streamer's test.
+/// Why was not found. With 0 the test passes.)
+///
+/// (Before that, such blocks were kept in the tree as leaves with no
+/// cell: the same colours, but a ray that takes such a block whole has
+/// to be told it is nothing, and with that question in the walk through
+/// what is clear the benchmark's slowest hundredth of frames fell from
+/// 237 fps to 160-207.)
 const KEEP_EMPTY_FROM: i64 = i64::MAX;
 
 /// Rays are cast this far apart, voxels.
@@ -538,10 +562,12 @@ const ASLANT_STEP: i64 = 6;
 /// then count twice what the three axes do). 0: not counted, and not
 /// cast - as things stand. Counted, the scene's trees in metre cells
 /// hide 14% too much aslant and 10% too little along the axes, where
-/// without they hide 24-37% too much aslant; but with a cell forced
-/// into every block a tree reaches (see `KEEP_EMPTY_FROM`) that is
-/// little of what shows, and the thinner crowns cost the benchmark
-/// flight 0.03 ms and, two runs in three, its slowest frames more.
+/// without they hide 24-37% too much aslant; a forest in cells of a
+/// metre is then 89 117 54 for its voxels' 95 124 54 instead of
+/// 87 115 54 (91 118 55 with no cells forced: `KEEP_EMPTY_FROM`; at 16
+/// the same as at 6), and the benchmark flight costs 0.01 ms a frame
+/// more. Two parts in eight of what is wrong, for a world built anew:
+/// left for when the rest is put right with it.
 const ASLANT_WEIGHT: f64 = 0.0;
 
 /// A model seen aslant, by parallel rays through it going down at 37
@@ -1230,6 +1256,35 @@ impl VoxelSource for Composed {
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
                 && self.one_in(layer, origin, cell).is_some()
         })
+    }
+
+    fn keeps_from(&self) -> i64 {
+        KEEP_EMPTY_FROM.min(self.base.keeps_from())
+    }
+
+    fn kept_slots(&self, origin: [i64; 3], size: i64) -> u64 {
+        // (one listing of what stands over the cube for all 64 of its
+        // slots: asked slot by slot, a streamer's first look through a
+        // forest was three seconds of listing)
+        let mut mask = self.base.kept_slots(origin, size);
+        let c = size / 4;
+        if c / 4 < KEEP_EMPTY_FROM || c < 4 {
+            return mask;
+        }
+        self.over(origin, size, |list| {
+            for p in list {
+                for bit in 0..64i64 {
+                    if (mask >> bit) & 1 != 0 {
+                        continue;
+                    }
+                    let o = [origin[0] + (bit & 3) * c, origin[1] + ((bit >> 2) & 3) * c, origin[2] + (bit >> 4) * c];
+                    if self.reaches(p, o, c) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+            }
+        });
+        mask
     }
 
     fn buried(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {

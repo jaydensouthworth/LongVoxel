@@ -679,6 +679,39 @@ impl std::hash::Hasher for KeyHasher {
 type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
 type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 
+/// What the source has said of nodes' empty slots
+/// (`VoxelSource::kept_slots`), kept: the planner looks through the same
+/// nodes pass after pass while a threshold goes by them, and asking
+/// each time was two thirds of a pass. In parts, each behind a lock of
+/// its own - nodes are looked through on several threads.
+struct SlotCache {
+    parts: Vec<std::sync::Mutex<HashMap<Key, u64, std::hash::BuildHasherDefault<KeyHasher>>>>,
+}
+
+impl SlotCache {
+    fn new() -> Self {
+        Self { parts: (0..64).map(|_| Default::default()).collect() }
+    }
+
+    fn get(&self, key: Key, ask: impl FnOnce() -> u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = KeyHasher::default();
+        key.hash(&mut h);
+        let part = &self.parts[(h.finish() >> 20) as usize % self.parts.len()];
+        if let Some(&m) = part.lock().unwrap().get(&key) {
+            return m;
+        }
+        let m = ask();
+        let mut part = part.lock().unwrap();
+        // (no more of it than is of use: what is near the camera now)
+        if part.len() > 1 << 16 {
+            part.clear();
+        }
+        part.insert(key, m);
+        m
+    }
+}
+
 /// A block the camera flies past counts for less the faster it turns
 /// about the eye: its pixels over one plus the radians it turns in this
 /// many seconds. When more wants building than can be built - 300 m/s
@@ -884,6 +917,7 @@ impl Streamer {
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             pending: KeyMap::default(),
             pending_coarsen: KeyMap::default(),
+            slots: SlotCache::new(),
             recheck: Vec::new(),
             recheck_moved: Vec::new(),
             last_cam: init.built_for,
@@ -1280,6 +1314,12 @@ struct PlanCtx<'a> {
     /// blocks still too coarse on screen.)
     flying: &'a KeyMap,
     pending_coarsen: &'a KeyMap,
+    /// The trees' sources: asked what an empty slot may hold after all.
+    trees: &'a [TreeDesc],
+    slots: &'a SlotCache,
+    /// (the smallest cells each tree's source keeps anything out of
+    /// the tree for: `VoxelSource::keeps_from`)
+    keeps: Vec<i64>,
     /// Every distance at which a decision changes, with the cell size it
     /// is about: s/ga (refine) and s/(ga*hyst) (coarsen), s a power of
     /// four.
@@ -1510,6 +1550,85 @@ impl PlanCtx<'_> {
                 }
             }
         }
+        // The slots with nothing in them: empty stays empty - but for
+        // what the source says is too slight for the cells the slot was
+        // last drawn in (`VoxelSource::kept_empty`: the tip of a bough in
+        // a block of cells a metre wide, each filled as often as a ray
+        // would meet it, and none was). Such a block is not in the tree
+        // at all, and costs no ray anything; when the camera is near
+        // enough that its cells would be too coarse, it is built as a
+        // fresh tree would have it - a probe - and is there if that
+        // finds anything. (A block of voxels is what it is: nothing
+        // slighter than a voxel.)
+        if cell >= 16 && ccell >= self.keeps[tree] as f64 {
+            // (which of them are near enough to matter, first: that is
+            // arithmetic; then the source is asked once, of them all)
+            let mut near_enough = 0u64;
+            let mut absent = !mask;
+            while absent != 0 {
+                let bit = absent.trailing_zeros() as usize;
+                absent &= absent - 1;
+                let (i, j, k) = (bit & 3, (bit >> 2) & 3, (bit >> 4) & 3);
+                let d2 = near2[0][i] + near2[1][j] + near2[2][k];
+                if incremental {
+                    // Only if something in it has been decided
+                    // differently since the last look - its own cells
+                    // too: cells filled by chance are not empty at one
+                    // size because they are at the next, either way, and
+                    // a slot found empty when it was last built finer
+                    // may have a cell to show now that it is drawn
+                    // coarser. (Without this a streamed tree lacked
+                    // blocks a fresh one had, where the camera had
+                    // drawn away from them.)
+                    let f2 = far2[0][i] + far2[1][j] + far2[2][k];
+                    if !mine[..nm].iter().any(|&(lo2, hi2, s)| s <= ccell && d2 <= hi2 && f2 >= lo2) {
+                        continue;
+                    }
+                } else if ccell * ccell < d2 * ga * ga {
+                    // (a look through the whole tree: those whose cells
+                    // are too coarse for where they are)
+                    continue;
+                }
+                near_enough |= 1u64 << bit;
+            }
+            let mut slight = if near_enough != 0 {
+                self.slots.get(own, || self.trees[tree].source.kept_slots(origin, size)) & near_enough
+            } else {
+                0
+            };
+            while slight != 0 {
+                let bit = slight.trailing_zeros() as usize;
+                slight &= slight - 1;
+                let (i, j, k) = (bit & 3, (bit >> 2) & 3, (bit >> 4) & 3);
+                let co = [
+                    origin[0] + i as i64 * cell,
+                    origin[1] + j as i64 * cell,
+                    origin[2] + k as i64 * cell,
+                ];
+                let key = Key {
+                    tree: tree as u8,
+                    origin: co,
+                    size: cell,
+                };
+                // (not twice - but a probe that waits or is being built
+                // for another reason, to a few levels only, is not this
+                // one: a slot looked into only so far and found empty
+                // was left empty for good)
+                let whole = |w: &Task| w.kind == Kind::Probe && w.levels == u32::MAX;
+                if self.pending.get(&key).is_some_and(whole) || self.flying.get(&key).is_some_and(whole) {
+                    continue;
+                }
+                let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
+                out.push(Task {
+                    key,
+                    kind: Kind::Probe,
+                    prio: (ccell / (d * ga).max(1e-9)) as f32,
+                    levels: u32::MAX,
+                    cell: 0.0,
+                    kids: 0,
+                });
+            }
+        }
         if let Some(mut g) = group {
             // (what is already waiting is not reported again)
             for w in [self.pending.get(&own), self.flying.get(&own)].into_iter().flatten() {
@@ -1554,6 +1673,7 @@ struct Worker {
     /// of it, none of it urgent, and the urgent work must not have to wade
     /// through it every pass.
     pending_coarsen: KeyMap,
+    slots: SlotCache,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
@@ -2204,6 +2324,9 @@ impl Worker {
             pending: &self.pending,
             flying: &self.flying,
             pending_coarsen: &self.pending_coarsen,
+            trees: &self.trees,
+            slots: &self.slots,
+            keeps: self.trees.iter().map(|t| t.source.keeps_from()).collect(),
             thresholds: lod_thresholds(self.gen_angle, self.hysteresis),
         };
         // The top of each tree is walked here; subtrees below the frontier

@@ -844,6 +844,14 @@ impl VoxelSource for Edited {
         self.inner.kept_empty(origin_vox, size_vox)
     }
 
+    fn kept_slots(&self, origin_vox: [i64; 3], size_vox: i64) -> u64 {
+        self.inner.kept_slots(origin_vox, size_vox)
+    }
+
+    fn keeps_from(&self) -> i64 {
+        self.inner.keeps_from()
+    }
+
     fn grounded(&self, origin_vox: [i64; 3]) -> u64 {
         // (what has been put there is not the ground, and what has been
         // taken away is not there)
