@@ -725,6 +725,11 @@ enum Kind {
     /// one for the lot instead of one each. They are built and applied one
     /// by one as before.
     RefineKids,
+    /// Build the region again from its source by the full LOD rule,
+    /// whatever the tree has there now - a block, a subtree, a link to a
+    /// prefab, or nothing: its content has changed (`Streamer::rebuild`).
+    /// Ahead of everything else.
+    Rebuild,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -749,6 +754,8 @@ pub struct StreamStats {
     pub coarsened: AtomicU64,
     /// Probes that found content in a slot thought empty.
     pub probed: AtomicU64,
+    /// Regions built again because their content changed.
+    pub rebuilt: AtomicU64,
     pub pending: AtomicUsize,
     pub queued_bytes: AtomicUsize,
     pub nodes_top: AtomicUsize,
@@ -783,6 +790,9 @@ struct Shared {
     /// Cells rays have met too coarse since the worker last looked (see
     /// `Streamer::set_seen`), as the renderer packs them.
     seen: Mutex<Vec<[u32; 2]>>,
+    /// Boxes of a tree's voxels whose content has changed since the
+    /// worker last looked (`Streamer::rebuild`): the tree, both corners.
+    edits: Mutex<Vec<(u8, [i64; 3], [i64; 3])>>,
     /// Bumped by every camera update / stamped by every plan: the tree is
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
@@ -840,6 +850,7 @@ impl Streamer {
             submerged: AtomicBool::new(false),
             view: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
+            edits: Mutex::new(Vec::new()),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
@@ -867,6 +878,8 @@ impl Streamer {
             trees: Arc::new(init.trees),
             registry: Arc::new(init.registry),
             flying: Default::default(),
+            sends: 0,
+            edit_boxes: Vec::new(),
             gen_angle: init.gen_angle,
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             pending: KeyMap::default(),
@@ -1009,6 +1022,19 @@ impl Streamer {
         self.drain((waiting / 12).clamp(192 << 10, most))
     }
 
+    /// The source of tree `tree` now gives other content than it did for
+    /// the voxels `lo..=hi` (of that tree's own): what the tree holds of
+    /// them is built again, ahead of all other work, at whatever detail
+    /// each part of it is at. To be called after the source has changed -
+    /// anything built in between may be of either world, and is put right
+    /// by this.
+    pub fn rebuild(&self, tree: usize, lo: [i64; 3], hi: [i64; 3]) {
+        self.shared.edits.lock().unwrap().push((tree as u8, lo, hi));
+        // (not settled until a plan has seen it)
+        self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        self.shared.idle.store(false, Ordering::Relaxed);
+    }
+
     /// Nothing to do and nothing waiting: the tree matches the camera.
     pub fn settled(&self) -> bool {
         self.shared.idle.load(Ordering::Relaxed)
@@ -1137,6 +1163,59 @@ fn locate(nodes: &[GpuNode], root: u32, root_size: i64, origin: [i64; 3], size: 
 /// size)` and the child slot of it that leads there: (parent index, bit,
 /// slot origin, slot size, occupied). The slot is the region itself when
 /// its parent exists, otherwise a larger empty region that contains it.
+/// What a tree holds of the voxels `lo..=hi`, as the regions to build
+/// again for them: every block, solid region and prefab link that
+/// reaches into the box, and every empty slot that does (something may
+/// have been put where there was nothing).
+fn touched_by(
+    nodes: &[GpuNode],
+    links: &std::ops::Range<u32>,
+    root: u32,
+    root_size: i64,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    out: &mut Vec<([i64; 3], i64)>,
+) {
+    let meets = |o: [i64; 3], s: i64| (0..3).all(|a| o[a] <= hi[a] && o[a] + s > lo[a]);
+    if !meets([0; 3], root_size) {
+        return;
+    }
+    // A subtree a good deal smaller than the box is built again whole,
+    // not block by block: the same blocks are made either way, and a pit
+    // two metres wide at the camera's feet is two hundred regions to take
+    // in, not five thousand.
+    let extent = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap_or(1);
+    let mut whole = 4i64;
+    while whole * 8 <= extent {
+        whole *= 4;
+    }
+    let mut stack = vec![(root, [0i64; 3], root_size)];
+    while let Some((idx, o, s)) = stack.pop() {
+        let n = &nodes[idx as usize];
+        if !is_inner(n) || is_link(n, links) || s <= whole {
+            out.push((o, s));
+            continue;
+        }
+        let cell = s / 4;
+        let mask = mask_of(n);
+        for bit in 0..64u32 {
+            let co = [
+                o[0] + (bit & 3) as i64 * cell,
+                o[1] + ((bit >> 2) & 3) as i64 * cell,
+                o[2] + (bit >> 4) as i64 * cell,
+            ];
+            if !meets(co, cell) {
+                continue;
+            }
+            if mask & (1u64 << bit) != 0 {
+                stack.push((n.base + (mask & ((1u64 << bit) - 1)).count_ones(), co, cell));
+            } else {
+                out.push((co, cell));
+            }
+        }
+    }
+}
+
 fn locate_slot(
     nodes: &[GpuNode],
     links: &std::ops::Range<u32>,
@@ -1462,6 +1541,14 @@ struct Worker {
     /// What is being generated right now (see `run`): not handed out
     /// again until it has arrived.
     flying: KeyMap,
+    /// How many batches have been sent off.
+    sends: u64,
+    /// Boxes whose content changed, each with how many batches had been
+    /// sent off when it was heard of: a batch sent before that may have
+    /// been made from the world as it was, and nothing of it that touches
+    /// the box is taken in (the box is being built again anyway). Kept
+    /// until every such batch has arrived.
+    edit_boxes: Vec<(u64, u8, [i64; 3], [i64; 3])>,
     pending: KeyMap,
     /// Coarsening waits apart from everything else: there is usually a lot
     /// of it, none of it urgent, and the urgent work must not have to wade
@@ -1607,7 +1694,7 @@ impl Worker {
         // the batch being generated, if any
         // (with it: what it was cut for - where the camera was - and its
         // tasks' keys, which leave `flying` when it has been taken in)
-        type Flight = (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>);
+        type Flight = (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>, u64);
         let mut landing: Option<Flight> = None;
         let nap = std::time::Duration::from_millis(2);
         let check_plans = std::env::var_os("LV_PLAN_CHECK").is_some();
@@ -1617,13 +1704,14 @@ impl Worker {
             .unwrap_or(LOOKAHEAD_S);
         while !self.shared.stop.load(Ordering::Relaxed) {
             if self.shared.paused.load(Ordering::Relaxed) {
-                if let Some((rx, built_for, keys)) = landing.take() {
+                if let Some((rx, built_for, keys, id)) = landing.take() {
                     if let Ok(results) = rx.recv() {
-                        self.land(results, self.last_cam, built_for);
+                        self.land(results, self.last_cam, built_for, id);
                     }
                     for k in &keys {
                         self.flying.remove(k);
                     }
+                    self.edit_boxes.retain(|b| b.0 > id + 1);
                 }
                 std::thread::sleep(nap);
                 continue;
@@ -1645,6 +1733,11 @@ impl Worker {
                 let k = if len > LOOKAHEAD_MAX_M { LOOKAHEAD_MAX_M / len } else { 1.0 };
                 [0, 1, 2].map(|i| eye[i] + ahead[i] * k)
             };
+            // what has changed in the world since the last pass
+            let edits = std::mem::take(&mut *self.shared.edits.lock().unwrap());
+            if !edits.is_empty() {
+                self.changed(&edits);
+            }
             if self.shared.stats.queued_bytes.load(Ordering::Relaxed) > QUEUE_HIGH_WATER {
                 std::thread::sleep(nap);
                 continue;
@@ -1698,21 +1791,26 @@ impl Worker {
             // passes and a quarter more coarsening. Better only where the
             // streamer is furthest behind, worse where it nearly keeps
             // up: the order stays.)
-            let arrived = landing.take().map(|(rx, built_for, keys)| (rx.recv().ok(), built_for, keys));
+            let arrived = landing.take().map(|(rx, built_for, keys, id)| (rx.recv().ok(), built_for, keys, id));
             let mut next = None;
             let mut batch = Some(batch).filter(|b| !b.is_empty());
             if !travelling {
                 next = batch.take().map(|b| self.send_off(b, cam, &gen_pool));
             }
             let mut landed = false;
-            if let Some((results, built_for, keys)) = arrived {
+            if let Some((results, built_for, keys, id)) = arrived {
                 if let Some(results) = results {
-                    self.land(results, cam, built_for);
+                    self.land(results, cam, built_for, id);
                     landed = true;
                 }
                 for k in &keys {
                     self.flying.remove(k);
                 }
+                // (every batch sent before this one has arrived too)
+                self.edit_boxes.retain(|b| b.0 > id + 1);
+            } else if next.is_none() {
+                // nothing in flight at all
+                self.edit_boxes.clear();
             }
             if let Some(b) = batch.take() {
                 next = Some(self.send_off(b, cam, &gen_pool));
@@ -1756,7 +1854,9 @@ impl Worker {
         batch: Vec<Task>,
         cam: [f64; 3],
         gen_pool: &rayon::ThreadPool,
-    ) -> (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>) {
+    ) -> (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>, u64) {
+        let id = self.sends;
+        self.sends += 1;
         let keys: Vec<Key> = batch.iter().map(|t| t.key).collect();
         self.flying.extend(batch.iter().map(|t| (t.key, *t)));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1831,7 +1931,7 @@ impl Worker {
                         Kind::Coarsen => {
                             sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
                         }
-                        Kind::Probe => build_node(
+                        Kind::Probe | Kind::Rebuild => build_node(
                             tree.source.as_ref(),
                             &BuildParams {
                                 depth: tree.depth,
@@ -1851,12 +1951,38 @@ impl Worker {
             shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             let _ = tx.send(results);
         });
-        (rx, cam, keys)
+        (rx, cam, keys, id)
+    }
+
+    /// The content of these boxes has changed: queue what the trees hold
+    /// of them to be built again, and take in nothing that touches them
+    /// from a batch already sent off.
+    fn changed(&mut self, edits: &[(u8, [i64; 3], [i64; 3])]) {
+        let shared = self.shared.clone();
+        let nodes = shared.nodes.read().unwrap();
+        let mut keys = Vec::new();
+        for &(tree, lo, hi) in edits {
+            let Some(desc) = self.trees.get(tree as usize) else { continue };
+            self.edit_boxes.push((self.sends, tree, lo, hi));
+            keys.clear();
+            touched_by(&nodes, &self.links, desc.root, desc.size(), lo, hi, &mut keys);
+            for &(origin, size) in &keys {
+                let key = Key { tree, origin, size };
+                self.pending_coarsen.remove(&key);
+                self.pending.insert(
+                    key,
+                    Task { key, kind: Kind::Rebuild, prio: f32::MAX, levels: u32::MAX, cell: 0.0, kids: 0 },
+                );
+                self.fresh.push(key);
+            }
+        }
+        // (nothing else is to be planned for it: what the tree wants of
+        // these regions at this distance the builds themselves decide)
     }
 
     /// Take a generated batch into the tree, and queue what that changed
     /// for the GPU.
-    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3]) {
+    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3], batch: u64) {
         let t3 = std::time::Instant::now();
         let ga = self.gen_angle;
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
@@ -1882,9 +2008,18 @@ impl Worker {
         while results.peek().is_some() {
             let mut nodes = shared.nodes.write().unwrap();
             for (t, node) in results.by_ref().take(48) {
+                // (made, perhaps, from the world as it was before a
+                // change to it: see `edit_boxes`)
+                if self.edit_boxes.iter().any(|&(heard, tree, lo, hi)| {
+                    heard > batch
+                        && tree == t.key.tree
+                        && (0..3).all(|a| t.key.origin[a] <= hi[a] && t.key.origin[a] + t.key.size > lo[a])
+                }) {
+                    continue;
+                }
                 // where does the new content reach the edge of its region?
                 let touched = match (&node, t.kind) {
-                    (Some(n), Kind::Refine | Kind::Probe) => n.faces(),
+                    (Some(n), Kind::Refine | Kind::Probe | Kind::Rebuild) => n.faces(),
                     _ => [false; 6],
                 };
                 let traced = trace_key().is_some_and(|k| {
@@ -1960,6 +2095,9 @@ impl Worker {
                             self.recheck.push(t.key);
                         }
                         shared.stats.probed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Kind::Rebuild => {
+                        shared.stats.rebuilt.fetch_add(1, Ordering::Relaxed);
                     }
                     Kind::RefineKids => unreachable!("built child by child"),
                 }
@@ -2234,6 +2372,16 @@ impl Worker {
                     Some((_, _, so, ss, false)) if so == t.key.origin && ss == t.key.size
                 );
             }
+            if t.kind == Kind::Rebuild {
+                // still a node of the tree, or exactly an empty slot.
+                // (If not, what is there now was built since the change:
+                // nothing that was not is ever taken in.)
+                return locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size).is_some()
+                    || matches!(
+                        locate_slot(&nodes, links, tree.root, tree.size(), t.key.origin, t.key.size),
+                        Some((_, _, so, ss, false)) if so == t.key.origin && ss == t.key.size
+                    );
+            }
             let Some(path) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size)
             else {
                 return false;
@@ -2285,7 +2433,7 @@ impl Worker {
                         && ((t.key.size / 4) as f64) < d * ga * hyst
                         && path.len() > 1
                 }
-                Kind::Probe | Kind::RefineKids => unreachable!(),
+                Kind::Probe | Kind::RefineKids | Kind::Rebuild => unreachable!(),
             }
         };
         // worst refinements first; a quarter of a full batch is coarsening,
@@ -2781,7 +2929,11 @@ impl Worker {
         let [tn, tm, old_nodes, old_mats] = lists;
         let tree = &self.trees[t.key.tree as usize];
         let (root, root_size) = (tree.root, tree.size());
-        if t.kind == Kind::Probe {
+        // (a region to build again that the tree has nothing in is a slot
+        // to fill, like a probe's)
+        if t.kind == Kind::Probe
+            || (t.kind == Kind::Rebuild && locate(nodes, root, root_size, t.key.origin, t.key.size).is_none())
+        {
             let Some(node) = new else {
                 return false; // the slot really is empty
             };

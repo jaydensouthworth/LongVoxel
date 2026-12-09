@@ -109,6 +109,7 @@ struct Args {
     /// Start from the long view: high over the spawn point, looking out.
     vista: bool,
     stream_test: Option<Vec3>,
+    edit_test: bool,
 }
 
 fn parse_args() -> Args {
@@ -170,6 +171,7 @@ fn parse_args() -> Args {
         bench_agl: 34.0,
         vista: false,
         stream_test: None,
+        edit_test: false,
     };
     let vec3 = |s: String| {
         let v: Vec<f32> = s.split(',').map(|s| s.parse().unwrap()).collect();
@@ -252,6 +254,8 @@ fn parse_args() -> Args {
                 a.bench_agl = VISTA_AGL_M;
             }
             "--stream-test" => a.stream_test = Some(vec3(val())),
+            // (with --stream-test: then change the world, and compare again)
+            "--edit-test" => a.edit_test = true,
             other => panic!("unknown flag {other}"),
         }
     }
@@ -453,8 +457,10 @@ fn stream_test(
     from: Vec3,
     delta: Vec3,
     far_root: Option<u32>,
+    edits: Option<Arc<voxel_engine::edit::Edited>>,
 ) -> Result<()> {
     let to = from + delta;
+    let near_units = trees[0].units_per_m;
     let params: Vec<(Arc<dyn VoxelSource + Send + Sync>, BuildParams)> = trees
         .iter()
         .map(|t| {
@@ -533,6 +539,59 @@ fn stream_test(
             st.out_of_space.load(Relaxed),
             st.replanned.load(Relaxed)
         );
+    }
+    // (--edit-test) Then the world is changed under the settled tree - a
+    // pit dug at the camera's feet, a ball of rock put in the air beside
+    // it, a crater blown a few hundred metres off where the tree is
+    // coarse, a tree cut through - and the streamer told. What it makes
+    // of that must again be what a fresh build of the changed world is.
+    if let Some(edits) = &edits {
+        let vox = |m: [f64; 3]| m.map(|c| c * near_units);
+        let eye = vec_f64(to);
+        // the ground under a point: the first voxel down from well above it
+        let ground = |x: f64, z: f64| -> f64 {
+            let (vx, vz) = ((x * near_units) as i64, (z * near_units) as i64);
+            let top = ((eye[1] + 400.0) * near_units) as i64;
+            (0..top).rev().step_by(4).find(|&y| edits.voxel([vx, y, vz]) != 0).unwrap_or(0) as f64 / near_units
+        };
+        let stone = voxel_engine::alpine::mat::ROCK;
+        let far = [eye[0] + 260.0, 0.0, eye[2] + 140.0];
+        let changes: [([f64; 3], f64, u8); 4] = [
+            ([eye[0] + 1.0, ground(eye[0] + 1.0, eye[2] + 2.0), eye[2] + 2.0], 2.3, 0),
+            ([eye[0] - 4.0, eye[1] + 1.5, eye[2] + 3.0], 0.9, stone),
+            ([far[0], ground(far[0], far[2]) - 2.0, far[2]], 6.0, 0),
+            ([eye[0] + 9.0, ground(eye[0] + 9.0, eye[2] - 6.0) + 3.0, eye[2] - 6.0], 2.6, 0),
+        ];
+        use std::sync::atomic::Ordering::Relaxed;
+        let settle = |what: &str, t1: std::time::Instant, before: u64| {
+            let mut bytes = 0usize;
+            loop {
+                bytes += streamer.drain(usize::MAX).iter().map(|p| p.blob.len()).sum::<usize>();
+                if streamer.settled() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            log::info!(
+                "{what} taken in after {:.1} ms: {} regions built again, {:.2} MB to the GPU",
+                t1.elapsed().as_secs_f64() * 1e3,
+                streamer.stats().rebuilt.load(Relaxed) - before,
+                bytes as f64 / 1e6
+            );
+        };
+        // (one spadeful first, for how long a small change takes)
+        let t1 = std::time::Instant::now();
+        let spade = [eye[0] + 2.0, ground(eye[0] + 2.0, eye[2] - 1.0), eye[2] - 1.0];
+        let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(spade), 0.4 * near_units, 0));
+        streamer.rebuild(0, lo, hi);
+        settle("a spadeful dug", t1, 0);
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        for (centre, radius, mat) in changes {
+            let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(centre), radius * near_units, mat));
+            streamer.rebuild(0, lo, hi);
+        }
+        settle("four larger changes", t1, before);
     }
     let _ = far_root;
     if std::env::var_os("LV_STREAM_ONLY").is_some() {
@@ -728,13 +787,18 @@ fn main() -> Result<()> {
     // stand-ins and all, to compare; `--no-placed`: that, and nothing
     // placed. The far tree, beyond the near one's 32 km, is still the
     // scene's own.)
-    let world_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
+    let scene_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
         near_src.clone()
     } else if !args.scene_forest {
         Arc::new(voxel_engine::alpine_place::compose_all(args.seed as u64, !args.no_forest))
     } else {
         Arc::new(voxel_engine::alpine_place::compose(near_src.clone()))
     };
+    // ... and over all of it the voxels that have been changed since:
+    // what is dug, built or broken in the world. The tree, the simulation
+    // and everything else that reads the world read it through this.
+    let edits = Arc::new(voxel_engine::edit::Edited::new(scene_src));
+    let world_src: Arc<dyn VoxelSource + Send + Sync> = edits.clone();
     let t_world = std::time::Instant::now();
     let mut world = match load_cached(&near_asked(gen_angle), "near") {
         Some(w) => w,
@@ -906,7 +970,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(delta) = args.stream_test {
-        return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root);
+        return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
     }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
