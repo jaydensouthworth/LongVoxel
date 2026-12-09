@@ -515,11 +515,34 @@ impl ModelLod {
 
 /// What the voxels of the cube of `c` at `o` in a block of edge `b` look
 /// like from outside it.
+/// Blocks of cells this size and larger are kept in the tree though no
+/// cell of theirs came up filled (`VoxelSource::kept_empty`); in blocks
+/// of smaller cells the likeliest cell is filled instead.
+///
+/// None are, as things stand. Kept empty from the smallest cells up, a
+/// forest in cells of four metres is the colour of its voxels (93 122 58
+/// for 95 124 54, where a forced cell makes it 86 116 55). But a ray
+/// that takes such a block whole has to be told it is nothing, and the
+/// only place that can be said without slowing every ray is the walk
+/// through what is clear - which is the walk the slowest frames of a
+/// flight over a lake are made of: with the question in it, at every
+/// clear cell or once a ray, the benchmark's slowest hundredth of
+/// frames fell from 237 fps to 160-207 (svo.glsl, traceThrough). What
+/// would do it without that is the tree keeping such blocks in mind and
+/// not in itself - a list beside it that the planner looks through.
+const KEEP_EMPTY_FROM: i64 = i64::MAX;
+
 /// Rays are cast this far apart, voxels.
 const ASLANT_STEP: i64 = 6;
-/// What a ray aslant counts for beside a line along an axis: the rays
-/// are a third as many again as the lines of the three axes, at this.
-const ASLANT_WEIGHT: f64 = 6.0;
+/// What a ray aslant counts for beside a line along an axis (6: the rays
+/// then count twice what the three axes do). 0: not counted, and not
+/// cast - as things stand. Counted, the scene's trees in metre cells
+/// hide 14% too much aslant and 10% too little along the axes, where
+/// without they hide 24-37% too much aslant; but with a cell forced
+/// into every block a tree reaches (see `KEEP_EMPTY_FROM`) that is
+/// little of what shows, and the thinner crowns cost the benchmark
+/// flight 0.03 ms and, two runs in three, its slowest frames more.
+const ASLANT_WEIGHT: f64 = 0.0;
 
 /// A model seen aslant, by parallel rays through it going down at 37
 /// degrees: how many of them its voxels stop, and for each size of cell
@@ -533,6 +556,9 @@ impl Aslant {
     fn through(blocks: &[Option<Box<[u8]>>], solid: &[bool], dims: [i64; 3], b: usize, sizes: &[i64]) -> Self {
         let n = dims.map(|d| d * b as i64);
         let mut out = Self { met: 0, cells: sizes.iter().map(|_| Vec::new()).collect() };
+        if ASLANT_WEIGHT == 0.0 {
+            return out;
+        }
         // down at 37 degrees, and across the grid at an angle to both
         // its horizontal axes
         let dir = [0.5647f32, -0.6018, 0.5647];
@@ -1188,6 +1214,9 @@ impl VoxelSource for Composed {
         if self.base.kept_empty(origin, size) {
             return true;
         }
+        if size / 4 < KEEP_EMPTY_FROM {
+            return false;
+        }
         if self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
             return true;
         }
@@ -1256,7 +1285,32 @@ impl VoxelSource for Composed {
                 self.strew(st, ground, origin, cell, mats, &mut mask);
             }
         });
+        if mask == 0 && cell < KEEP_EMPTY_FROM {
+            // A block that models are in is not left empty (where it is
+            // not kept empty: see `KEEP_EMPTY_FROM`). How thickly things
+            // stand does not say whether one is here - the tops of trees
+            // on the slope below, in a block with nothing else in it,
+            // are there or not by chance - so the layers that go by that
+            // are asked what they have placed, where the stand has any
+            // at this height, and a model whose box is in the block is
+            // given the cell its corner is in.
+            for layer in &self.layers {
+                let Some(st) = Self::stand_of(layer, origin, 4 * cell) else { continue };
+                let may = st.per_area > 0.0
+                    && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
+                    && (origin[1] + 4 * cell) as f64 > st.ground[0] - self.block as f64;
+                if !may {
+                    continue;
+                }
+                if let Some((bit, of)) = self.one_in(layer, origin, cell) {
+                    mask = 1u64 << bit;
+                    mats[bit] = of;
+                    break;
+                }
+            }
+        }
         self.over(origin, 4 * cell, |list| {
+            let mut likeliest = (0f32, 0usize, 0u8);
             for p in list {
                 let local = [0, 1, 2].map(|a| origin[a] - p.origin[a]);
                 if cell == 1 {
@@ -1316,10 +1370,18 @@ impl VoxelSource for Composed {
                             if unit(h) < chance {
                                 mask |= 1u64 << bit;
                                 mats[bit] = of;
+                            } else if chance > likeliest.0 {
+                                likeliest = (chance, bit, of);
                             }
                         }
                     }
                 }
+            }
+            // (where a block is not kept empty - see `KEEP_EMPTY_FROM` -
+            // its likeliest cell stands for it)
+            if mask == 0 && likeliest.0 > 0.0 && cell < KEEP_EMPTY_FROM {
+                mask = 1u64 << likeliest.1;
+                mats[likeliest.1] = likeliest.2;
             }
         });
         mask
@@ -1716,10 +1778,11 @@ mod tests {
                         tinted += (mats[i] != STONE) as u32;
                     }
                 }
-                // (over it nothing is drawn: the bushes that stand in
-                // that block show in the ground's cell - but where there
-                // is one, the block is kept to be looked into)
-                assert_eq!(w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n), 0, "nothing over it");
+                // (over it: the bushes stand in that block, and it is
+                // not empty where there is one - one cell says so, or
+                // the block is kept with none: `KEEP_EMPTY_FROM`)
+                let over = w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n);
+                assert!(over.count_ones() <= 1, "over the ground: {over:x}");
             }
         }
         let got = tinted as f32 / cells as f32;

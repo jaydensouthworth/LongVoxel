@@ -608,12 +608,16 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 }
                 return h;
             }
-            // (a block kept with nothing drawn in it - clear, of no
-            // material: svo_walk.glsl - is empty space and no more)
-            if (one || (cm & 0xFFu) != 0u) {
             // Transparent: note where the ray first met any, and walk on
             // as through empty space. How far it goes inside is added up
             // as it leaves each such cell.
+            // (Tried here, 2026-12-09: telling apart what is clear and of
+            // no material - a block kept in the tree with nothing drawn
+            // in it, see `VoxelSource::kept_empty` - so that no water
+            // begins at one. Asked of every clear cell, the question
+            // made the slowest frames of a flight over a lake 6 ms of
+            // GPU for 4.5; asked once a ray, 4.5 for 3.3. This walk is
+            // what those frames are made of.)
             if (clearT < 0.0) {
                 clearT = tc;
                 clearMat = one ? matId : (cm & 0xFFu);
@@ -628,7 +632,6 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             // (in a node that is one transparent material through and
             // through, the whole node is left at once)
             if (isHomog) ae = e + 2;
-            }
         } else if (!oct) {
             // an empty 2x2x2 group of cells is left in one step
             uint g = bit & 42u;
