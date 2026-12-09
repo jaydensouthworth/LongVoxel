@@ -531,6 +531,7 @@ fn flow(world: &mut World) {
 pub fn world_changed(world: &mut World, lo: Cell, hi: Cell) {
     crate::physics::world_changed(world, lo, hi);
     disturbed(world, lo, hi);
+    crate::sheet::disturbed(world, lo, hi);
 }
 
 /// As [`disturbed`], of a ball taken out of the world (voxels).

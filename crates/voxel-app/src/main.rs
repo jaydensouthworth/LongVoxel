@@ -103,6 +103,12 @@ struct Args {
     /// `--blast-test <n>`: no picture - n great blasts side by side where
     /// the camera looks, and what the simulation costs after each.
     blast_test: u32,
+    /// `--spring-test <seconds>`: no window and no GPU - a spring is set
+    /// going where the camera looks and let run so long; says where the
+    /// water went and what it cost.
+    spring_test: f32,
+    /// ... so many cubic metres a second (`--spring <m3/s>`).
+    spring: f32,
     /// `--dig-row <n>`: `--dig` n times over, side by side.
     dig_row: u32,
     dig: f32,
@@ -184,6 +190,8 @@ fn parse_args() -> Args {
         no_sim: false,
         bodies: 0,
         blast_test: 0,
+        spring_test: 0.0,
+        spring: 3.0,
         dig_row: 1,
         dig: 0.0,
         dig_at: None,
@@ -267,6 +275,8 @@ fn parse_args() -> Args {
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--blast-test" => a.blast_test = val().parse().unwrap(),
+            "--spring-test" => a.spring_test = val().parse().unwrap(),
+            "--spring" => a.spring = val().parse().unwrap(),
             "--dig-row" => a.dig_row = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--dig-at" => {
@@ -501,6 +511,78 @@ fn vec_f64(v: Vec3) -> [f64; 3] {
 /// said - all of a step, and the physics' and the gases' share of it. A
 /// step that takes longer than the sixtieth of a second it stands for is
 /// a simulation falling behind.
+/// A spring where the camera looks, run for `seconds` with no window and
+/// no GPU: how far the water gets, how much ground it takes, what a step
+/// of it costs.
+#[allow(clippy::too_many_arguments)]
+fn spring_test(
+    seconds: f32,
+    m3_s: f32,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    edits: Arc<voxel_engine::edit::Edited>,
+    registry: &MaterialRegistry,
+    cam_pos: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Result<()> {
+    use voxel_sim::sheet::{SheetConfig, SheetPlugin, Sheeted};
+    let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    let _settled = scene_sim::settling(&mut sim, edits.clone());
+    sim.add_plugin(SheetPlugin(SheetConfig::default()));
+    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 800.0) else {
+        anyhow::bail!("nothing within 800 m of where the camera looks");
+    };
+    log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
+    {
+        let voxels = sim.world.resource::<voxel_sim::voxels::WorldVoxels>();
+        let mut sheeted = sim.world.resource_mut::<Sheeted>();
+        sheeted.spring(&voxels, [hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
+    }
+    let began = std::time::Instant::now();
+    let steps = (seconds * 60.0) as u32;
+    let (mut worst_step, mut worst_arm, mut sum_step) = (0f32, 0f32, 0f32);
+    for k in 1..=steps {
+        sim.step();
+        let st = sim.world.resource::<Sheeted>().stats;
+        worst_step = worst_step.max(st.step_ms);
+        worst_arm = worst_arm.max(st.arm_ms);
+        sum_step += st.step_ms;
+        if k % 600 == 0 || k == steps {
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            // (the lowest and the furthest the sheet has come; how deep it
+            // lies, and over how many cells it is a voxel deep or more)
+            let (mut low, mut far) = (f32::MAX, 0f64);
+            let (mut deepest, mut voxel_deep) = (0f32, 0u32);
+            let tile_m = s.tile_m();
+            for t in s.tiles() {
+                for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth[c] > 0.0) {
+                    low = low.min(t.ground[c] + t.depth[c]);
+                    deepest = deepest.max(t.depth[c]);
+                    voxel_deep += (t.depth[c] >= voxel_sim::VOXEL_M) as u32;
+                    let x = t.key[0] as f64 * tile_m + (c % voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
+                    let z = t.key[1] as f64 * tile_m + (c / voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
+                    far = far.max(((x - hit.x as f64).powi(2) + (z - hit.z as f64).powi(2)).sqrt());
+                }
+            }
+            log::info!(
+                "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms, the dearest arming {:.1} ms",
+                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, voxel_deep, deepest, s.volume(), s.taken, far, low, hit.y,
+                sum_step / k as f32, worst_step, worst_arm,
+            );
+        }
+    }
+    let wall = began.elapsed().as_secs_f32();
+    log::info!(
+        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s: {}",
+        if wall > seconds { "it fell behind" } else { "it kept up" }
+    );
+    Ok(())
+}
+
 fn blast_test(
     n: u32,
     world_src: Arc<dyn VoxelSource + Send + Sync>,
@@ -1198,6 +1280,9 @@ fn main() -> Result<()> {
 
     if let Some(delta) = args.stream_test {
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
+    }
+    if args.spring_test > 0.0 {
+        return spring_test(args.spring_test, args.spring, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
     }
     if args.blast_test > 0 {
         return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);

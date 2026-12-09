@@ -50,8 +50,14 @@ pub struct SheetConfig {
     /// A cell's edge, metres.
     pub cell_m: f32,
     pub gravity: f32,
-    /// The share of a flow the ground takes of it a second.
+    /// The share of a flow lost a second whatever it is (a little: what
+    /// stops a pond sloshing for ever).
     pub drag: f32,
+    /// How rough the ground is to what runs over it (Manning's n: 0.03
+    /// for a clean channel, 0.06 and more for stones and turf). What it
+    /// takes of a flow grows with the flow's speed and is the greater the
+    /// shallower it runs: a film creeps, a stream a metre deep runs.
+    pub rough: f32,
     /// Liquid thinner than this over a cell does not run (metres): a wet
     /// place, not a sheet.
     pub film_m: f32,
@@ -70,10 +76,11 @@ impl Default for SheetConfig {
         Self {
             cell_m: 0.5,
             gravity: 9.81,
-            drag: 0.5,
+            drag: 0.1,
+            rough: 0.06,
             film_m: 0.002,
-            soak_m_s: 0.002,
-            soak_below_m: 0.02,
+            soak_m_s: 0.0005,
+            soak_below_m: 0.01,
             rest_s: 1.5,
         }
     }
@@ -347,7 +354,20 @@ impl Sheets {
                                 continue;
                             }
                             let dh = h - surface(n);
-                            f[s] = (t.flux[c][s] * (1.0 - cfg.drag * dt).max(0.0) + dt * cfg.gravity * l * dh).max(0.0);
+                            // How deep it runs over the sill between the
+                            // two - the higher of their grounds: that
+                            // deep is the pipe (and a cell wide), and so
+                            // much slower is a film than a stream. What
+                            // the ground takes of it is by how fast it
+                            // already runs there, and how shallow.
+                            let deep = (h - me.ground.max(n.ground)).max(0.0);
+                            if dh <= 0.0 || deep <= 0.0 {
+                                continue;
+                            }
+                            let was = t.flux[c][s];
+                            let speed = was / (l * deep.max(cfg.film_m));
+                            let takes = cfg.drag + cfg.gravity * cfg.rough * cfg.rough * speed / deep.max(cfg.film_m).powf(4.0 / 3.0);
+                            f[s] = ((was + dt * cfg.gravity * deep * dh) / (1.0 + dt * takes)).max(0.0);
                         }
                         if !lake {
                             let leaving = (f[0] + f[1] + f[2] + f[3]) * dt;
@@ -432,15 +452,20 @@ impl Sheets {
                         given += (from_lake * dt) as f64;
                         let was = depth[c];
                         let mut d = (was + dt * (came - out) / area).max(0.0);
-                        if d > 0.0 && d < cfg.soak_below_m && came <= 0.0 {
+                        if d > 0.0 && d < cfg.soak_below_m {
                             let soaked = (cfg.soak_m_s * dt).min(d);
                             d -= soaked;
                             taken += (soaked * area) as f64;
+                            // (a film being drunk is not at rest)
+                            moving |= soaked > 0.0;
                         }
                         depth[c] = d;
                         wet += (d > 0.0) as u32;
                         changed |= (d - was).abs() > 2e-4;
-                        moving |= (d - was).abs() > 2e-5 || out > 1e-5;
+                        // (a depth changing by a millimetre a second, or
+                        // a litre a second leaving the cell: a river in
+                        // steady flow is moving though no depth changes)
+                        moving |= (d - was).abs() > 2e-5 || out > 1e-3;
                     }
                 }
                 Some(Moved { depth, wet, changed, moving, given, taken })
@@ -479,5 +504,257 @@ impl Sheets {
             }
         }
         note
+    }
+}
+
+
+// ---- the sheets of a world, joined to it ------------------------------------
+
+use crate::app::{Plugin, Sim, StepSet, Time};
+use crate::ecs::World;
+use crate::runner::SnapshotOut;
+use crate::voxels::WorldVoxels;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// The sheets of a simulation's world: tiles armed from the world's own
+/// voxels as liquid comes to them, stepped with the rest, and shown.
+pub struct Sheeted {
+    pub sheets: Sheets,
+    /// A cell's edge in voxels (a multiple of 4).
+    pub cell_vox: i64,
+    /// No more tiles than this are kept (a sheet that would run further
+    /// stops at the last tile's edge, as at a wall).
+    pub most_tiles: usize,
+    /// Tiles armed in a step at the most: finding a tile's ground is some
+    /// thousands of questions to the world.
+    pub arm_at_once: usize,
+    wanted: VecDeque<[i64; 2]>,
+    /// Boxes of the world's voxels changed from outside since the last step.
+    disturbed: Vec<([i64; 3], [i64; 3])>,
+    /// Springs: where liquid comes out of the ground (metres: x, y, z),
+    /// and how much of it a second.
+    pub springs: Vec<([f64; 3], f32)>,
+    shown: HashMap<[i64; 2], SheetShot>,
+    pub stats: SheetStats,
+}
+
+/// A tile of a sheet, as it is shown: the height of the liquid's surface
+/// over each of its cells.
+#[derive(Clone, Debug)]
+pub struct SheetShot {
+    pub key: [i64; 2],
+    /// The tile's low corner (metres: x, z) and a cell's edge.
+    pub origin_m: [f64; 2],
+    pub cell_m: f32,
+    /// The surface over each cell, metres up (x within z, [`TILE`] a
+    /// side); [`NONE`] where there is no sheet. Where the world gives a
+    /// body, none either: that is in the world as it is.
+    pub top: Arc<[f32]>,
+    /// The lowest and the highest of them.
+    pub span: [f32; 2],
+    pub version: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SheetStats {
+    pub tiles: u32,
+    pub awake: u32,
+    pub wet_cells: u32,
+    /// Milliseconds the last step's liquid took, and the arming of tiles
+    /// in it.
+    pub step_ms: f32,
+    pub arm_ms: f32,
+    pub armed: u64,
+}
+
+impl Sheeted {
+    pub fn new(cfg: SheetConfig) -> Self {
+        let cell_vox = ((cfg.cell_m / crate::VOXEL_M / 4.0).round() as i64).max(1) * 4;
+        let cfg = SheetConfig { cell_m: cell_vox as f32 * crate::VOXEL_M, ..cfg };
+        Self {
+            sheets: Sheets::new(cfg),
+            cell_vox,
+            most_tiles: 256,
+            arm_at_once: 2,
+            wanted: VecDeque::new(),
+            disturbed: Vec::new(),
+            springs: Vec::new(),
+            shown: HashMap::new(),
+            stats: SheetStats::default(),
+        }
+    }
+
+    fn tile_vox(&self) -> i64 {
+        self.cell_vox * TILE as i64
+    }
+
+    /// Arm (or arm again) the tile `key` from the world, looking for its
+    /// ground between two heights (voxels).
+    fn arm_from(&mut self, voxels: &WorldVoxels, key: [i64; 2], y_hi: i64, y_lo: i64) {
+        let t = self.tile_vox();
+        let (ground, lake) = voxels.tops(key[0] * t, key[1] * t, TILE, self.cell_vox, y_hi, y_lo);
+        self.sheets.arm(key, ground, lake);
+        self.stats.armed += 1;
+    }
+
+    /// The heights between which the ground of a tile is to be looked
+    /// for, by the tiles there are beside it: a little above the highest
+    /// surface among them, well below their lowest ground.
+    fn band_about(&self, key: [i64; 2]) -> Option<(i64, i64)> {
+        let (mut hi, mut lo) = (f32::MIN, f32::MAX);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let Some(t) = self.sheets.tile([key[0] + dx, key[1] + dz]) else { continue };
+                for c in 0..TILE * TILE {
+                    lo = lo.min(t.ground[c]);
+                    hi = hi.max(t.surface(c).unwrap_or(t.ground[c]));
+                }
+            }
+        }
+        (hi >= lo).then(|| (((hi + 8.0) / crate::VOXEL_M) as i64, ((lo - 48.0) / crate::VOXEL_M) as i64))
+    }
+
+    /// Have liquid come out of the ground at a place (metres), so much a
+    /// second, from now on. Its tile is armed if it is not.
+    pub fn spring(&mut self, voxels: &WorldVoxels, at: [f64; 3], m3_s: f32) {
+        let (key, _) = self.sheets.cell_of(at[0], at[2]);
+        if !self.sheets.has(key) {
+            let y = (at[1] / crate::VOXEL_M as f64) as i64;
+            self.arm_from(voxels, key, y + 256, y - 768);
+        }
+        self.springs.push((at, m3_s));
+    }
+
+    /// Pour so much at a place, once (as [`Self::spring`]).
+    pub fn pour(&mut self, voxels: &WorldVoxels, at: [f64; 3], m3: f32) -> bool {
+        let (key, _) = self.sheets.cell_of(at[0], at[2]);
+        if !self.sheets.has(key) {
+            let y = (at[1] / crate::VOXEL_M as f64) as i64;
+            self.arm_from(voxels, key, y + 256, y - 768);
+        }
+        self.sheets.pour(at[0], at[2], m3)
+    }
+
+    fn step(&mut self, voxels: &WorldVoxels, dt: f32) {
+        let began = std::time::Instant::now();
+        // The world has changed under or beside a tile: its ground is
+        // found again. (Beside liquid where no tile is yet - a pit dug at
+        // a lake's shore: one is armed.)
+        let t = self.tile_vox();
+        for (lo, hi) in std::mem::take(&mut self.disturbed) {
+            let m = self.cell_vox;
+            for kz in (lo[2] - m).div_euclid(t)..=(hi[2] + m).div_euclid(t) {
+                for kx in (lo[0] - m).div_euclid(t)..=(hi[0] + m).div_euclid(t) {
+                    let key = [kx, kz];
+                    let there = self.sheets.has(key);
+                    if !there && (self.sheets.tiles().len() >= self.most_tiles || !voxels.liquid_about(lo.map(|v| v - 64), hi.map(|v| v + 64)))
+                    {
+                        continue;
+                    }
+                    let (mut y_hi, mut y_lo) = (hi[1] + 256, lo[1] - 512);
+                    if let Some((a, b)) = self.band_about(key) {
+                        (y_hi, y_lo) = (y_hi.max(a), y_lo.min(b));
+                    }
+                    self.arm_from(voxels, key, y_hi, y_lo);
+                }
+            }
+        }
+        // ... and the tiles liquid has come to the edge of
+        for _ in 0..self.arm_at_once {
+            let Some(key) = self.wanted.pop_front() else { break };
+            if self.sheets.has(key) || self.sheets.tiles().len() >= self.most_tiles {
+                continue;
+            }
+            if let Some((y_hi, y_lo)) = self.band_about(key) {
+                self.arm_from(voxels, key, y_hi, y_lo);
+            }
+        }
+        let armed = began.elapsed().as_secs_f32() * 1e3;
+        for i in 0..self.springs.len() {
+            let (at, rate) = self.springs[i];
+            self.sheets.pour(at[0], at[2], rate * dt);
+        }
+        let note = self.sheets.step(dt);
+        for key in note.wants {
+            if !self.wanted.contains(&key) {
+                self.wanted.push_back(key);
+            }
+        }
+        self.stats = SheetStats {
+            tiles: self.sheets.tiles().len() as u32,
+            awake: self.sheets.awake() as u32,
+            wet_cells: self.sheets.tiles().iter().map(|t| t.wet).sum(),
+            arm_ms: armed,
+            step_ms: began.elapsed().as_secs_f32() * 1e3 - armed,
+            armed: self.stats.armed,
+        };
+    }
+
+    /// The tiles with a sheet on them, as they are to be shown.
+    fn shots(&mut self) -> Vec<SheetShot> {
+        let cell_m = self.sheets.cfg.cell_m;
+        let tile_m = self.sheets.tile_m();
+        let mut out = Vec::new();
+        for t in self.sheets.tiles() {
+            if t.wet == 0 {
+                self.shown.remove(&t.key);
+                continue;
+            }
+            if self.shown.get(&t.key).is_none_or(|s| s.version != t.version) {
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                let top: Vec<f32> = (0..TILE * TILE)
+                    .map(|c| {
+                        if t.fixed[c] > NONE || t.depth[c] <= 0.0 {
+                            return NONE;
+                        }
+                        let s = t.ground[c] + t.depth[c];
+                        lo = lo.min(s);
+                        hi = hi.max(s);
+                        s
+                    })
+                    .collect();
+                self.shown.insert(
+                    t.key,
+                    SheetShot {
+                        key: t.key,
+                        origin_m: [t.key[0] as f64 * tile_m, t.key[1] as f64 * tile_m],
+                        cell_m,
+                        top: top.into(),
+                        span: [lo, hi],
+                        version: t.version,
+                    },
+                );
+            }
+            out.push(self.shown[&t.key].clone());
+        }
+        out
+    }
+}
+
+/// Liquid that runs as a body, in a simulation.
+pub struct SheetPlugin(pub SheetConfig);
+
+impl Plugin for SheetPlugin {
+    fn build(self, sim: &mut Sim) {
+        sim.world.insert_resource(Sheeted::new(self.0));
+        sim.on_step(StepSet::After, |world: &mut World| {
+            let dt = world.resource::<Time>().dt;
+            let mut sheeted = world.resource_mut::<Sheeted>();
+            let voxels = world.resource::<WorldVoxels>();
+            sheeted.step(&voxels, dt);
+        });
+        sim.on_extract(|world: &mut World| {
+            let shots = world.resource_mut::<Sheeted>().shots();
+            world.resource_mut::<SnapshotOut>().0.sheets = shots;
+        });
+    }
+}
+
+/// The world's voxels `lo..=hi` have been changed from outside the
+/// simulation: the ground under the sheets there is found again.
+pub fn disturbed(world: &World, lo: [i64; 3], hi: [i64; 3]) {
+    if world.has_resource::<Sheeted>() {
+        world.resource_mut::<Sheeted>().disturbed.push((lo, hi));
     }
 }

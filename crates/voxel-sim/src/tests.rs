@@ -1544,8 +1544,9 @@ mod sheets {
         // 12 x 24 cells of pit two metres deep, and the channel
         assert!(s.volume() > 144.0 && s.volume() < 152.0, "{} m3", s.volume());
         // ... and with nothing moving any more, nothing is stepped
-        run(&mut s, 10.0);
-        assert_eq!(s.awake(), 0);
+        let given = s.given;
+        run(&mut s, 120.0);
+        assert_eq!(s.awake(), 0, "{} m3 more given in two minutes after it was full", s.given - given);
     }
 
     /// A hillside falling along x (a voxel down every eight along), with a
@@ -1638,9 +1639,18 @@ mod sheets {
     fn a_film_on_a_hillside_is_drunk_by_the_ground() {
         let mut s = Sheets::new(SheetConfig::default());
         land(&mut s, [0, 0], |x, z| if x == 0 || z == 0 || x == 63 || z == 63 { 70.0 } else { 20.0 });
-        s.pour(16.0, 16.0, 2.0);
-        run(&mut s, 90.0);
-        assert!(s.volume() < 0.01, "{} m3 still lying", s.volume());
-        assert!((s.taken - 2.0).abs() < 0.01);
+        // (a bucketful, spread thin: over a square of cells, half a
+        // centimetre deep)
+        for z in 0..20 {
+            for x in 0..20 {
+                s.pour(11.0 + x as f64 * 0.5, 11.0 + z as f64 * 0.5, 0.005 * 0.25);
+            }
+        }
+        run(&mut s, 60.0);
+        assert!(s.volume() < 0.001, "{} m3 still lying", s.volume());
+        assert!((s.taken - 0.5).abs() < 0.01, "{} m3 taken of half a cubic metre", s.taken);
+        // ... and the tile, dry and still, is no longer stepped
+        run(&mut s, 5.0);
+        assert_eq!(s.awake(), 0);
     }
 }

@@ -55,6 +55,8 @@ pub struct Snapshot {
     pub bodies: Vec<BodyPose>,
     /// The puffs of gas there are (see [`crate::gas`]).
     pub gases: Vec<crate::gas::GasShot>,
+    /// The tiles of liquid lying as sheets (see [`crate::sheet`]).
+    pub sheets: Vec<crate::sheet::SheetShot>,
     pub stats: PhysStats,
 }
 
