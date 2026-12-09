@@ -352,9 +352,14 @@ impl BodyRenderer {
             let (was, when) = self.lit[slot];
             let age = frame - when;
             if was != key {
-                list.push((u64::MAX - i as u64, i as u32));
+                // (of those that have moved, the longest unlit first -
+                // one never lit before any: with more of them moving
+                // than a frame lights, the same ones were lit every
+                // frame and the rest never, and a blast's pieces flew
+                // black)
+                list.push(((1u64 << 62) + age.min(1 << 61), i as u32));
             } else if age >= RELIGHT_EVERY {
-                list.push((age, i as u32));
+                list.push((age.min(1 << 61), i as u32));
             }
         }
         list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -397,7 +402,7 @@ impl BodyRenderer {
         }
         let first = parity * MAX_BODIES;
         unsafe {
-            if self.relit[parity] > 0 {
+            if self.relit[parity] > 0 && std::env::var_os("LV_NO_BODY_LIGHT").is_none() {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
                 d.cmd_bind_descriptor_sets(
                     cb,
