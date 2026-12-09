@@ -186,6 +186,9 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         recent: std::collections::VecDeque::new(),
         body_list: Vec::new(),
         sim_said: std::time::Instant::now(),
+        awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
+        last_submit: Instant::now(),
+        gpu_expect: 0.0,
         dumped: false,
         exit_requested: false,
         tour_on,
@@ -239,6 +242,10 @@ struct App {
     /// simulation last said how it is doing.
     body_list: Vec<voxel_engine::bodies::BodyInstance>,
     sim_said: std::time::Instant,
+    /// See the wait before a frame is presented (`draw`).
+    awake_wait: bool,
+    last_submit: Instant,
+    gpu_expect: f32,
     dumped: bool,
     last_report: Instant,
     time0: Instant,
@@ -949,6 +956,31 @@ impl App {
             // longer - 348-352 fps against 400-401 at an eighth, three
             // pairs. The saved patch is in the commit that says so.)
             if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+                // The end of the frame before is waited for here, awake:
+                // asleep in the driver until half a millisecond before
+                // it is due, then watching for it. Left to the present
+                // to wait for, this thread was asleep when the frame
+                // ended, and in one frame in a hundred the half
+                // millisecond it took to be woken and running again was
+                // time the GPU stood idle. The same flight in a tiled
+                // window at a quarter of the image a frame, five
+                // interleaved pairs, 2026-12-09: 1% low 230-240 fps
+                // without (mean 235), 241-265 with (mean 251); average
+                // 304 and 308. It costs a seventh of one thread.
+                // (LV_NO_AWAKE: without.)
+                if self.awake_wait {
+                    let prev_fence = self.frames[(slot + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT].fence;
+                    let left = self.gpu_expect - self.last_submit.elapsed().as_secs_f32() - 0.0005;
+                    if left > 0.0 {
+                        match d.wait_for_fences(&[prev_fence], true, (left * 1e9) as u64) {
+                            Ok(()) | Err(vk::Result::TIMEOUT) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    while !d.get_fence_status(prev_fence)? {
+                        std::hint::spin_loop();
+                    }
+                }
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
                 }
@@ -971,6 +1003,12 @@ impl App {
                     .signal_semaphore_infos(&signal)],
                 fence,
             )?;
+            self.last_submit = Instant::now();
+            if let Some(t) = self.gpu_times.last() {
+                // (what its passes took, and its copy to the screen's image)
+                let took = (t.total() as f32 + 0.12) * 1e-3;
+                self.gpu_expect = if self.gpu_expect == 0.0 { took } else { 0.8 * self.gpu_expect + 0.2 * took };
+            }
             if swap.two_held {
                 self.pending_present = Some((img_idx, suboptimal));
             } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {
