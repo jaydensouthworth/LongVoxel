@@ -136,16 +136,28 @@ void main() {
                 // a walk in hand: on from where it stopped
                 from = tS + max(sofar - 0.5, 0.0) / VOXEL_M;
             } else if (known && pc.cloudN.w > 0.5) {
-                // the nearest thing the rays two pixels to each side met
+                // The nearest thing the rays beside this one met: two
+                // pixels to each side - and with the camera moving,
+                // further, twelve ways round. What is kept of a ray goes
+                // with its water, and the image goes over the water as
+                // the camera does: by this pixel's next turn a tree's
+                // image has come as far across it as the water slides in
+                // the frames between (the pixels a frame, times the
+                // frames a pixel waits).
                 ivec2 last = ivec2(res) - 1;
+                float slide = pc.tops.z / max(tS * 2.0 * pc.params.x / pc.params.w, 1e-3);
+                bool moving = pc.light2.y < 0.5;
+                float reach = moving ? clamp(slide * exp2(float(traceMode())), 2.0, 16.0) : 2.0;
                 float beside = 1e30;
-                for (int k = 0; k < 4; k++) {
-                    ivec2 cc = clamp(c + 2 * ivec2(k == 0 ? -1 : (k == 1 ? 1 : 0), k == 2 ? -1 : (k == 3 ? 1 : 0)),
-                                     ivec2(0), last);
+                for (int k = 0; k < (moving ? 12 : 4); k++) {
+                    int j = k & 3;
+                    vec2 way = vec2(j == 0 ? -1 : (j == 1 ? 1 : 0), j == 2 ? -1 : (j == 3 ? 1 : 0));
+                    if (k >= 4 && k < 8) way = vec2((j & 1) == 0 ? -0.7 : 0.7, j < 2 ? -0.7 : 0.7);
+                    if (k >= 8) way *= 0.5;
+                    ivec2 cc = clamp(c + ivec2(round(way * reach)), ivec2(0), last);
                     uint far = (imageLoad(gbufMirror, cc).g >> 22) & 511u;
                     if (far != 0u) beside = min(beside, mirrorDistMetres(far));
                 }
-                float slide = pc.tops.z / max(tS * 2.0 * pc.params.x / pc.params.w, 1e-3);
                 uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x3D1u);
                 bool check = rand01(rng) < clamp(0.25 * slide, 0.125, 1.0);
                 float anywhere = rand01(rng);
@@ -162,8 +174,18 @@ void main() {
                     // reach leaves what is kept as it was.
                     float met = mirrorDistMetres(ownFar);
                     float just = max(0.955 * met - 0.5, 0.0);
-                    bool nearer = beside < 0.8 * met && rand01(rng) < 0.25;
-                    if (check || nearer) {
+                    bool nearer = beside < 0.8 * met && (moving || rand01(rng) < 0.25);
+                    if (moving && nearer) {
+                        // The camera is moving and something much nearer
+                        // is mirrored close by: it may stand in front of
+                        // this ray by now. From short of it, and whatever
+                        // is met stands. (One time in four, and from
+                        // somewhere at random, as below: a strafe along a
+                        // lake wore the far shore's trees out of the
+                        // mountain mirrored behind them, and they did not
+                        // come back while the camera moved.)
+                        from = tS + max(0.85 * beside - 0.5, 0.0) / VOXEL_M;
+                    } else if (check || nearer) {
                         float least = nearer && !check ? max(0.85 * beside - 0.5, 0.0) : 0.0;
                         from = tS + mix(least, just, anywhere) / VOXEL_M;
                         keep = MIRROR_KEEP;

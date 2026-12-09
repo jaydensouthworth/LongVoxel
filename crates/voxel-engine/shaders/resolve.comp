@@ -319,8 +319,24 @@ void main() {
         tEst = pattern ? imageLoad(tRay, gbufCell(pix)).r : imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
-            if (tImage > 0.0) h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
-            else h = fetchHistory(dir, tEst, pixCenter, res, motion);
+            if (tImage > 0.0) {
+                h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
+                // What stands in rippled water changes as the water goes
+                // by, though the thing mirrored be at rest on the screen
+                // - a far mountain seen from a camera moving along a lake
+                // - : each ripple shows its own piece of it. The picture
+                // is moving as fast as its surface is. (With only the
+                // image's own motion asked, such a pixel kept 96% of its
+                // history at every visit, and a mirrored skyline dragged
+                // a smear of itself across the lake.)
+                vec2 sp;
+                float sd;
+                if (pc.light2.y < 0.5 && toPrev(camDelta() + dir * tEst, res, sp, sd)) {
+                    motion = max(motion, length(sp - pixCenter));
+                }
+            } else {
+                h = fetchHistory(dir, tEst, pixCenter, res, motion);
+            }
         }
         if (ray.a > 0.5 && pc.cloudN.z > 0.0) motion = max(motion, swayMotion(ro, dir, tEst));
         if (h.a >= 0.0) {
@@ -441,6 +457,22 @@ void main() {
                     }
                 }
                 h = fetchMirror(dir, tFirst, tImage, pixCenter, res, motion);
+                // ... and with the camera moving, what it showed is held
+                // to what the four samples of this frame beside it show:
+                // where they are all sky it is not still mountain. (Its
+                // history is found by where the image was, and the image
+                // in each ripple has since moved with the ripple: at the
+                // edge of a mirrored skyline the pixels not traced this
+                // frame stood as a comb of the old picture in the new.
+                // With the camera at rest the picture has settled and
+                // is left alone.)
+                if (h.a >= 0.0 && pc.light2.y < 0.5) {
+                    vec3 c1 = imageLoad(rayColor, gbufCell(uvec2(d1))).rgb;
+                    vec3 c2 = imageLoad(rayColor, gbufCell(uvec2(d2))).rgb;
+                    vec3 c3 = imageLoad(rayColor, gbufCell(uvec2(d3))).rgb;
+                    vec3 c4 = imageLoad(rayColor, gbufCell(uvec2(d4))).rgb;
+                    h.rgb = clamp(h.rgb, min(min(c1, c2), min(c3, c4)), max(max(c1, c2), max(c3, c4)));
+                }
             } else {
                 h = fetchHistory(dir, tFirst, pixCenter, res, motion);
                 if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
