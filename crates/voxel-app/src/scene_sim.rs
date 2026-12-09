@@ -643,6 +643,71 @@ impl DigJob {
     }
 }
 
+/// A bridge of planks from `from` to `to` (metres; laid level, at the
+/// height of `to`): each plank held to the next at both its ends, the
+/// first and the last to the world. It bears what is put on it, sways,
+/// and gives way where it has to hold more than it can. Returns how many
+/// planks it is of.
+pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: Vec3, to: Vec3) -> usize {
+    use voxel_sim::joints::{Joint, JointKind};
+    use voxel_sim::physics::Pose;
+    let Some(&model) = lib.by_name.get("plank") else { return 0 };
+    let dims = lib.models[model as usize].dims;
+    // (a plank lies across the bridge: its length is the bridge's width,
+    // its width a step along it)
+    let (wide, step) = (dims[0] as f32 * VOXEL_M, dims[2] as f32 * VOXEL_M + 0.06);
+    let from = Vec3::new(from.x, to.y, from.z);
+    let span = (to - from).length();
+    let along = (to - from).normalize_or(Vec3::X);
+    let across = Vec3::new(along.z, 0.0, -along.x);
+    // It hangs in a curve, a twelfth of its span deep at the middle:
+    // laid straight from end to end it would be drawn as taut as a wire
+    // by its own weight (the tighter a bridge is hung the harder it
+    // pulls on its ends), and gave way at once.
+    let sag = span / 12.0;
+    let curve = |t: f32| from + along * (t * span) - Vec3::Y * (4.0 * sag * t * (1.0 - t));
+    // (places along it, evenly spaced by the length of the curve)
+    let pieces = 256;
+    let mut run = vec![0.0f32; pieces + 1];
+    for k in 1..=pieces {
+        run[k] = run[k - 1] + (curve(k as f32 / pieces as f32) - curve((k - 1) as f32 / pieces as f32)).length();
+    }
+    let n = ((run[pieces] / step).round() as usize).clamp(2, 60);
+    let place = |i: usize| {
+        let want = run[pieces] * i as f32 / n as f32;
+        let k = run.partition_point(|&r| r < want).clamp(1, pieces);
+        let f = (want - run[k - 1]) / (run[k] - run[k - 1]).max(1e-6);
+        curve((k as f32 - 1.0 + f) / pieces as f32)
+    };
+    let mut last: Option<(voxel_sim::ecs::Entity, Pose)> = None;
+    for i in 0..n {
+        let (p0, p1) = (place(i), place(i + 1));
+        let dir = (p1 - p0).normalize_or(along);
+        // (the plank's own x across the bridge, its z along it)
+        let rot = Quat::from_mat3(&glam::Mat3::from_cols(across, dir.cross(across), dir));
+        let at = ((p0 + p1) * 0.5).as_dvec3();
+        let Some(body) = lib.body("plank", at, rot) else { return i };
+        let pose = Pose { pos: at, rot };
+        let e = world.spawn(body);
+        // held at both ends of its near edge - to the plank before it,
+        // or (the first) to the world - and the last at its far edge too
+        let mut hold = |end: Vec3, other: Option<(voxel_sim::ecs::Entity, Pose)>| {
+            for side in [-1.0f32, 1.0] {
+                let on = (end + across * (side * (0.5 * wide - 0.1))).as_dvec3();
+                let joint = Joint::new(JointKind::Ball, (e, &pose), on, other.as_ref().map(|(e, p)| (*e, p)), on, Vec3::Y)
+                    .breaking_at(150_000.0);
+                world.spawn((joint,));
+            }
+        };
+        hold(p0, last);
+        if i + 1 == n {
+            hold(p1, None);
+        }
+        last = Some((e, pose));
+    }
+    n
+}
+
 /// The library's models, as the renderer takes them.
 pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
     library.models.iter().map(|m| (m.dims, &m.mats[..])).collect()
@@ -782,6 +847,14 @@ impl SceneSim {
     pub fn heap(&self, n: u32, at: Vec3) {
         let at = at.as_dvec3();
         self.handle.send(move |world: &mut World| drop_heap(world, n, at));
+    }
+
+    /// A bridge of planks from `from` to `to` ([`lay_bridge`]).
+    pub fn bridge(&self, from: Vec3, to: Vec3) {
+        let lib = self.library.clone();
+        self.handle.send(move |world: &mut World| {
+            lay_bridge(world, &lib, from, to);
+        });
     }
 
     /// Take every body out of the world.

@@ -24,6 +24,7 @@
 
 use crate::app::{Sim, StepSet, Time};
 use crate::ecs::{Bundle, Entity, World};
+use crate::joints::Joint;
 use crate::runner::{BodyPose, SnapshotOut};
 use crate::shape::VoxelShape;
 use crate::voxels::{Phase, Window, WorldVoxels};
@@ -179,6 +180,7 @@ impl crate::app::Plugin for PhysicsPlugin {
         sim.world.register::<PrevPose>();
         sim.world.register::<Velocity>();
         sim.world.register::<Sleep>();
+        sim.world.register::<Joint>();
         sim.on_step(StepSet::Physics, step);
         sim.on_extract(extract);
     }
@@ -312,13 +314,13 @@ fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3,
     }
 }
 
-struct Solid {
-    pos: DVec3,
-    rot: Quat,
-    lin: Vec3,
-    ang: Vec3,
-    inv_mass: f32,
-    inv_i: Mat3,
+pub(crate) struct Solid {
+    pub(crate) pos: DVec3,
+    pub(crate) rot: Quat,
+    pub(crate) lin: Vec3,
+    pub(crate) ang: Vec3,
+    pub(crate) inv_mass: f32,
+    pub(crate) inv_i: Mat3,
     shape: Arc<VoxelShape>,
     /// How far it has moved this step.
     dp: Vec3,
@@ -338,12 +340,12 @@ struct Solid {
 
 impl Solid {
     #[inline]
-    fn vel_at(&self, r: Vec3) -> Vec3 {
+    pub(crate) fn vel_at(&self, r: Vec3) -> Vec3 {
         self.lin + self.ang.cross(r)
     }
 
     #[inline]
-    fn push(&mut self, r: Vec3, j: Vec3) {
+    pub(crate) fn push(&mut self, r: Vec3, j: Vec3) {
         self.lin += j * self.inv_mass;
         self.ang += self.inv_i * r.cross(j);
     }
@@ -560,13 +562,13 @@ fn relative(c: &Contact, bodies: &[Solid]) -> Vec3 {
     }
 }
 
-struct Soft {
-    bias_rate: f32,
-    mass_scale: f32,
-    impulse_scale: f32,
+pub(crate) struct Soft {
+    pub(crate) bias_rate: f32,
+    pub(crate) mass_scale: f32,
+    pub(crate) impulse_scale: f32,
 }
 
-fn soft(hertz: f32, zeta: f32, h: f32) -> Soft {
+pub(crate) fn soft(hertz: f32, zeta: f32, h: f32) -> Soft {
     let omega = 2.0 * std::f32::consts::PI * hertz;
     let a1 = 2.0 * zeta + h * omega;
     let a2 = h * omega * a1;
@@ -666,6 +668,9 @@ pub struct Scratch {
     pairs: Vec<(u32, u32)>,
     order: Vec<u32>,
     warm: HashMap<u64, Vec3>,
+    joints: Vec<crate::joints::Live>,
+    /// Pairs of bodies a joint keeps from striking each other.
+    apart: std::collections::HashSet<(u32, u32)>,
 }
 
 fn step(world: &mut World) {
@@ -722,6 +727,29 @@ fn step(world: &mut World) {
     }
     let n = sc.bodies.len();
 
+    // the joints between them (one whose body is gone is gone with it)
+    let mut joints = world.write::<Joint>();
+    sc.joints.clear();
+    sc.apart.clear();
+    if !joints.is_empty() {
+        let place: HashMap<Entity, usize> = sc.entities.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+        for (e, j) in joints.iter() {
+            let (a, b) = (place.get(&j.a).copied(), j.b.map(|b| place.get(&b).copied()));
+            let (Some(a), Some(b)) = (a, match b {
+                Some(None) => None,
+                Some(Some(b)) => Some(Some(b)),
+                None => Some(None),
+            }) else {
+                world.despawn_later(e);
+                continue;
+            };
+            if let (Some(b), false) = (b, j.collide) {
+                sc.apart.insert((a.min(b) as u32, a.max(b) as u32));
+            }
+            sc.joints.push(crate::joints::Live { entity: e, a, b, j: *j, force: 0.0 });
+        }
+    }
+
     // the world round each body that is awake, wide enough for the step
     // (what of it has not been asked about before is asked for first,
     // all of it together: see `WorldVoxels::prepare`)
@@ -771,7 +799,7 @@ fn step(world: &mut World) {
             if a.asleep && b.asleep {
                 continue;
             }
-            if a.pos.distance_squared(b.pos) < ((ra + rb) as f64).powi(2) {
+            if a.pos.distance_squared(b.pos) < ((ra + rb) as f64).powi(2) && !sc.apart.contains(&(i.min(j), i.max(j))) {
                 sc.pairs.push((i.min(j), i.max(j)));
             }
         }
@@ -865,6 +893,10 @@ fn step(world: &mut World) {
             let c = sc.contacts[i];
             apply(&c, &mut sc.bodies, c.n * c.jn + c.t1 * c.jt1 + c.t2 * c.jt2);
         }
+        // (joints before contacts: what holds a thing up is solved last,
+        // and holds)
+        crate::joints::begin(&sc.joints, &mut sc.bodies);
+        crate::joints::solve(&mut sc.joints, &mut sc.bodies, h, true);
         solve(&mut sc.contacts, &mut sc.bodies, h, true);
         for b in sc.bodies.iter_mut().filter(|b| !b.asleep) {
             let step = b.lin * h;
@@ -875,7 +907,33 @@ fn step(world: &mut World) {
             b.rot = Quat::from_xyzw(b.rot.x + dq.x, b.rot.y + dq.y, b.rot.z + dq.z, b.rot.w + dq.w).normalize();
             b.turned();
         }
+        crate::joints::solve(&mut sc.joints, &mut sc.bodies, h, false);
         solve(&mut sc.contacts, &mut sc.bodies, h, false);
+    }
+
+    // joints: what each pushed with is kept for the next step; one that
+    // had more to hold than it can gives way; and of two things joined,
+    // one asleep is woken by the other's moving
+    {
+        let wake = 4.0 * cfg.sleep_speed;
+        for l in &sc.joints {
+            if l.j.breaks_at > 0.0 && l.force > l.j.breaks_at {
+                world.despawn_later(l.entity);
+                continue;
+            }
+            if let Some(j) = joints.get_mut(l.entity) {
+                j.lin = l.j.lin;
+                j.ang = l.j.ang;
+            }
+            let Some(b) = l.b else { continue };
+            let fast = |b: &Solid| !b.asleep && b.lin.length() + b.ang.length() * b.shape.radius > wake;
+            if sc.bodies[l.a].asleep && fast(&sc.bodies[b]) {
+                sc.bodies[l.a].wake = true;
+            }
+            if sc.bodies[b].asleep && fast(&sc.bodies[l.a]) {
+                sc.bodies[b].wake = true;
+            }
+        }
     }
 
     // a blow gives back part of its speed

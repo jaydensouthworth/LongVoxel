@@ -301,6 +301,21 @@ struct App {
 
 impl App {
 
+    /// A bridge of planks, jointed, from under the camera to where it
+    /// looks.
+    fn build_bridge(&mut self) {
+        if let Some(sim) = &self.cfg.sim {
+            let dir = self.cam.basis().z_axis;
+            match sim.breaker.look(self.cam.pos, dir, 40.0) {
+                Some((_, before)) => {
+                    sim.bridge(self.cam.pos, before + glam::Vec3::Y * 0.3);
+                    log::info!("a bridge of planks to {:.1},{:.1},{:.1}", before.x, before.y, before.z);
+                }
+                None => log::info!("nothing within 40 m to bridge to"),
+            }
+        }
+    }
+
     /// The world changed where the camera looks, by a key or (a test:
     /// LV_VIEW_ACTS) by the clock.
     fn change_world(&mut self, code: KeyCode) {
@@ -693,6 +708,8 @@ impl App {
                         "F" => KeyCode::KeyF,
                         "R" => KeyCode::KeyR,
                         "X" => KeyCode::KeyX,
+                        "K" => KeyCode::KeyK,
+                        "H" => KeyCode::KeyH,
                         "T" => KeyCode::KeyT,
                         "Y" => KeyCode::KeyY,
                         "Q" => KeyCode::KeyQ,
@@ -707,10 +724,18 @@ impl App {
         let now = self.time0.elapsed().as_secs_f32();
         while self.acts.as_ref().is_some_and(|a| a.last().is_some_and(|x| x.0 <= now)) {
             let (_, code) = self.acts.as_mut().unwrap().pop().unwrap();
-            if code == KeyCode::KeyQ {
-                return true;
+            match code {
+                KeyCode::KeyQ => return true,
+                KeyCode::KeyK => self.build_bridge(),
+                KeyCode::KeyH => {
+                    if let Some(sim) = &self.cfg.sim {
+                        let ahead = self.cam.basis().z_axis;
+                        let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
+                        sim.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                    }
+                }
+                _ => self.change_world(code),
             }
-            self.change_world(code);
         }
         false
     }
@@ -1548,6 +1573,7 @@ impl ApplicationHandler for App {
                                         log::info!("a heap of 40 bodies, 7 m ahead");
                                     }
                                 }
+                                KeyCode::KeyK => self.build_bridge(),
                                 KeyCode::KeyJ => {
                                     if let Some(sim) = &self.cfg.sim {
                                         sim.clear();

@@ -104,6 +104,10 @@ struct Args {
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless).
     pour: f32,
+    /// A jointed bridge of planks this many metres long, ten metres
+    /// ahead and across the view, a little under the eye (`--bodies`
+    /// then fall on it).
+    bridge: f32,
     sim_steps: u32,
     settle: bool,
     exact_stream: bool,
@@ -170,6 +174,7 @@ fn parse_args() -> Args {
         bodies: 0,
         dig: 0.0,
         pour: 0.0,
+        bridge: 0.0,
         sim_steps: 360,
         settle: false,
         exact_stream: false,
@@ -247,6 +252,7 @@ fn parse_args() -> Args {
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--pour" => a.pour = val().parse().unwrap(),
+            "--bridge" => a.bridge = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
@@ -1232,7 +1238,7 @@ fn main() -> Result<()> {
     // breaks into pieces.
     let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
-    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 {
+    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
         let settled = scene_sim::settling(&mut sim, edits.clone());
@@ -1300,8 +1306,15 @@ fn main() -> Result<()> {
                 None => log::warn!("--dig: nothing within 600 m of where the camera looks"),
             }
         }
+        let mut at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
+        if args.bridge > 0.0 {
+            let mid = cam_pos + Vec3::new(cy, 0.0, sy) * 10.0 - Vec3::Y * 2.0;
+            let half = Vec3::new(-sy, 0.0, cy) * (0.5 * args.bridge);
+            let n = scene_sim::lay_bridge(&mut sim.world, &library, mid - half, mid + half);
+            log::info!("a bridge of {n} planks, {:.1} m long", args.bridge);
+            at = mid + Vec3::Y * 2.0;
+        }
         let library = models;
-        let at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
         let began = std::time::Instant::now();
         let (mut worst, mut total) = (0f32, 0f32);

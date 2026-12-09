@@ -854,3 +854,137 @@ fn the_rim_of_a_ball() {
         assert_eq!(n, got.len());
     }
 }
+
+// ---- joints ----
+
+use crate::joints::{Joint, JointKind};
+
+/// Join `a` to `b` (none: the world) as they stand, holding them at the
+/// places `on_a` and `on_b` (metres).
+fn join(sim: &mut Sim, kind: JointKind, a: Entity, on_a: [f64; 3], b: Option<Entity>, on_b: [f64; 3], axis: Vec3) -> Entity {
+    let pa = pose(sim, a);
+    let pb = b.map(|b| pose(sim, b));
+    let j = Joint::new(kind, (a, &pa), DVec3::from(on_a), b.zip(pb.as_ref()), DVec3::from(on_b), axis);
+    sim.world.spawn((j,))
+}
+
+#[test]
+fn a_ball_on_a_rod_swings_as_a_pendulum() {
+    let mut sim = sim(0, 0);
+    // two metres of rod from a point six metres up, let go twenty
+    // degrees off the plumb
+    let (anchor, len, off) = (DVec3::new(0.0, 6.0, 0.0), 2.0f64, 20f64.to_radians());
+    let at = anchor + DVec3::new(off.sin(), -off.cos(), 0.0) * len;
+    let ball = put(&mut sim, &stone_ball(), at.into());
+    join(&mut sim, JointKind::Rod(len as f32), ball, at.into(), None, anchor.into(), Vec3::Y);
+    // the times it passes under the point it hangs from
+    let (mut crossings, mut was) = (Vec::new(), pose(&sim, ball).pos.x);
+    for step in 0..240 {
+        sim.step();
+        let p = pose(&sim, ball).pos;
+        assert!(((p - anchor).length() - len).abs() < 0.01, "the rod is {:.3} m long at step {step}", (p - anchor).length());
+        if (p.x > 0.0) != (was > 0.0) {
+            crossings.push(step as f64 / 60.0);
+        }
+        was = p.x;
+    }
+    // half a swing: pi sqrt(l / g), and a little more for the width of it
+    let half = std::f64::consts::PI * (len / 9.81).sqrt() * (1.0 + off * off / 16.0);
+    assert!(crossings.len() >= 2, "it swung through {} times in four seconds", crossings.len());
+    let took = crossings[1] - crossings[0];
+    assert!((took - half).abs() < 0.05, "half a swing took {took:.3} s, not {half:.3}");
+}
+
+#[test]
+fn a_chain_holds_together() {
+    let mut sim = sim(0, 0);
+    let shape = wood_crate();
+    let top = DVec3::new(0.0, 10.0, 0.0);
+    // five crates a metre apart under a point, each held to the one over
+    // it half way between them
+    let links: Vec<Entity> = (0..5).map(|i| put(&mut sim, &shape, [0.0, 9.5 - i as f64, 0.0])).collect();
+    let mut holds = Vec::new();
+    for (i, &e) in links.iter().enumerate() {
+        let at = [0.0, 10.0 - i as f64, 0.0];
+        let j = join(&mut sim, JointKind::Ball, e, at, (i > 0).then(|| links[i - 1]), at, Vec3::Y);
+        holds.push(j);
+    }
+    // the lowest struck sideways
+    sim.world.get_mut::<Velocity>(links[4]).unwrap().lin = Vec3::new(4.0, 0.0, 1.0);
+    let mut fastest = 0f32;
+    for step in 0..300 {
+        sim.step();
+        // every joint's two anchors are one place
+        for (i, &j) in holds.iter().enumerate() {
+            let joint = *sim.world.get::<Joint>(j).expect("no link gives way");
+            let a = pose(&sim, joint.a);
+            let on_a = a.pos + (a.rot * joint.at_a).as_dvec3();
+            let on_b = match joint.b {
+                Some(b) => {
+                    let b = pose(&sim, b);
+                    b.pos + (b.rot * joint.at_b.as_vec3()).as_dvec3()
+                }
+                None => joint.at_b,
+            };
+            assert!((on_a - on_b).length() < 0.02, "link {i} is {:.3} m apart at step {step}", (on_a - on_b).length());
+        }
+        fastest = fastest.max(sim.world.get::<Velocity>(links[4]).unwrap().lin.length());
+    }
+    assert!(fastest < 6.0, "the chain did not take off ({fastest:.1} m/s)");
+    assert!((pose(&sim, links[0]).pos - (top - DVec3::Y * 0.5)).length() < 0.6, "it still hangs from where it hung");
+}
+
+#[test]
+fn two_crates_fixed_are_one_thing() {
+    let mut sim = sim(0, 0);
+    let shape = wood_crate();
+    // one held fast in the air, the other fixed to its side
+    let a = put(&mut sim, &shape, [0.0, 5.0, 0.0]);
+    let b = put(&mut sim, &shape, [0.75, 5.0, 0.0]);
+    join(&mut sim, JointKind::Fixed, a, [0.0, 5.0, 0.0], None, [0.0, 5.0, 0.0], Vec3::Y);
+    join(&mut sim, JointKind::Fixed, b, [0.375, 5.0, 0.0], Some(a), [0.375, 5.0, 0.0], Vec3::Y);
+    run(&mut sim, 180);
+    for (e, at) in [(a, [0.0, 5.0, 0.0]), (b, [0.75, 5.0, 0.0])] {
+        let p = pose(&sim, e);
+        assert!((p.pos - DVec3::from(at)).length() < 0.02, "it has moved to {:?}", p.pos);
+        assert!(p.rot.angle_between(Quat::IDENTITY).to_degrees() < 1.5, "it has turned {:.2} degrees", p.rot.angle_between(Quat::IDENTITY).to_degrees());
+    }
+}
+
+#[test]
+fn a_rod_too_weak_for_its_load_gives_way() {
+    for (holds_n, holds) in [(2000.0, false), (20000.0, true)] {
+        let mut sim = sim(0, 0);
+        // a stone ball of some 570 kg: 5.6 kN of it
+        let ball = put(&mut sim, &stone_ball(), [0.0, 6.0, 0.0]);
+        let pa = pose(&sim, ball);
+        let rod = Joint::new(JointKind::Rod(1.0), (ball, &pa), pa.pos, None, DVec3::new(0.0, 7.0, 0.0), Vec3::Y).breaking_at(holds_n);
+        let rod = sim.world.spawn((rod,));
+        run(&mut sim, 60);
+        assert_eq!(sim.world.is_alive(rod), holds, "a rod good for {holds_n} N");
+        let y = pose(&sim, ball).pos.y;
+        assert_eq!(y > 5.9, holds, "the ball is {y:.2} m up");
+    }
+}
+
+#[test]
+fn a_plank_on_a_hinge_swings_in_its_plane() {
+    let mut sim = sim(0, 0);
+    let plank = Arc::new(VoxelShape::cuboid([24, 4, 8], WOOD, 600.0));
+    // level, hinged at one end about the axis across it; struck sideways
+    // too, which a hinge does not give to
+    let e = put(&mut sim, &plank, [0.75, 5.0, 0.0]);
+    join(&mut sim, JointKind::Hinge, e, [0.0, 5.0, 0.0], None, [0.0, 5.0, 0.0], Vec3::Z);
+    sim.world.get_mut::<Velocity>(e).unwrap().lin = Vec3::new(0.0, 0.0, 2.0);
+    let mut lowest = f64::MAX;
+    for step in 0..150 {
+        sim.step();
+        let p = pose(&sim, e);
+        assert!(p.pos.z.abs() < 0.02, "it is {:.3} m out of its plane at step {step}", p.pos.z);
+        assert!((p.rot * Vec3::Z).angle_between(Vec3::Z).to_degrees() < 2.0, "its axis has tipped at step {step}");
+        let arm = (p.pos - DVec3::new(0.0, 5.0, 0.0)).length();
+        assert!((arm - 0.75).abs() < 0.02, "it has come off its hinge at step {step}: {arm:.3} m from it");
+        lowest = lowest.min(p.pos.y);
+    }
+    assert!(lowest < 4.4, "it swung down ({lowest:.2} m)");
+}

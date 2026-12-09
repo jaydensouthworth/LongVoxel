@@ -37,6 +37,7 @@ pub mod data;
 pub mod ecs;
 pub mod fluid;
 pub mod fracture;
+pub mod joints;
 pub mod physics;
 pub mod rubble;
 pub mod runner;
