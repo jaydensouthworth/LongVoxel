@@ -32,7 +32,7 @@ const MODEL_HEAD: usize = 4 * MAX_MODELS;
 /// Words of light kept for a body (body_common.glsl).
 const LIGHT_WORDS: usize = 512;
 /// Most bodies whose light is worked out in a frame (520 rays each).
-const RELIGHT_MAX: usize = 48;
+const RELIGHT_MAX: usize = 24;
 /// The most bodies that cast a shadow on the world (the nearest). A
 /// shadow is drawn as the box it can lie in, from the body down the
 /// sun's way to the ground, and every pixel of that box is asked: for a

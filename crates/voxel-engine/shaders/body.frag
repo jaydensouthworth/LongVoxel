@@ -122,6 +122,27 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                         cbase = n.base;
                         cm = n.mask;
                     }
+                    if (b.more.y > 0.5) {
+                        // A thing that is moving is taken a cell of four
+                        // at a time: a tree coming down is a model walked
+                        // through over a large part of the picture, most
+                        // of the walk between its needles, and for the
+                        // two seconds it falls no one can tell a voxel
+                        // of it from the next. (Eight of them falling
+                        // were 0.27 ms of a frame.)
+                        ivec3 at = ivec3(co) + 2;
+                        if (!cutAway(b, at)) {
+                            tHit = tc;
+                            axis = axc;
+                            cell = at;
+                            if (ch) {
+                                mat = cbase;
+                            } else {
+                                mat = (mats[cbase >> 2] >> ((cbase & 3u) * 8u)) & 0xFFu;
+                            }
+                            return true;
+                        }
+                    }
                     float tv = tc;
                     int axv = axc;
                     ivec3 vc = clamp(ivec3(floor(ro + rd * (tv + 1e-3) - co)), ivec3(0), ivec3(3));
@@ -295,9 +316,24 @@ void main() {
     if (tHit > scene) {
         float clearT, clearLen;
         bool clearTop;
-        Hit past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), tHit,
+        // First only a step past the surface: is it water at all? Where
+        // it is not, the body is behind it and that is that. (The walk
+        // was made the whole way to the body for every such pixel - and
+        // the frame's depth for a pixel is often that of a thing beside
+        // it, a trunk the ray in fact slips past: for a fallen tree
+        // lying among standing ones that was a walk through the forest
+        // for most of its pixels, and most of what bodies cost - a
+        // quarter of a millisecond of a frame with eight trees down.)
+        float first = min(tHit, scene + 16.0);
+        Hit past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), first,
                                 VOXEL_M, clearT, clearLen, wetMat, clearTop);
         if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
+        if (first < tHit) {
+            // (water: now all the way, for what may lie between)
+            past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), tHit,
+                                VOXEL_M, clearT, clearLen, wetMat, clearTop);
+            if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
+        }
         wet = max(tHit - clearT, 0.0) * VOXEL_M;
     }
     gl_FragDepth = max(bodyDepth(tHit * VOXEL_M * dot(rd, pc.forward.xyz)), gl_FragCoord.z);

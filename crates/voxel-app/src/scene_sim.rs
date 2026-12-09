@@ -991,12 +991,26 @@ pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
 
 /// What to draw of a step, seen from `cam` (metres): each body `alpha`
 /// of the way from its last pose to this one.
+/// Is a body moving more than a crawl (by its last step)?
+fn moving(b: &voxel_sim::runner::BodyPose, dt: f32) -> bool {
+    let dt = dt.max(1e-4);
+    let lin = (b.cur.pos - b.prev.pos).length() as f32 / dt;
+    let ang = b.cur.rot.angle_between(b.prev.rot) / dt;
+    lin > 1.0 || ang > 0.5
+}
+
 pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
         // (a model of the library's or of the run-time's, or one of the
         // world's prefabs)
         if b.model < voxel_engine::bodies::PREFAB_BASE && models.get(b.model as usize).is_none() {
+            continue;
+        }
+        // (diagnostic: LV_NO_TREE_DRAW leaves the world's prefabs that are
+        // bodies undrawn, LV_NO_PIECE_DRAW everything else)
+        let whole = b.model >= voxel_engine::bodies::PREFAB_BASE;
+        if std::env::var_os(if whole { "LV_NO_TREE_DRAW" } else { "LV_NO_PIECE_DRAW" }).is_some() {
             continue;
         }
         let pose = b.at(alpha);
@@ -1013,7 +1027,9 @@ pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: V
             slot: (b.id as usize % voxel_engine::bodies::MAX_BODIES) as f32,
             cut: b.cut.ball,
             below: b.cut.below,
-            spare: [0.0; 3],
+            // (one of the world's prefabs that is moving - a tree coming
+            // down - is drawn in cells of four voxels while it does)
+            spare: [(b.model >= voxel_engine::bodies::PREFAB_BASE && !b.asleep && moving(b, snap.dt)) as u32 as f32, 0.0, 0.0],
         });
     }
 }
