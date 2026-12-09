@@ -72,7 +72,7 @@ impl Fallen {
 
 /// The most things come down whole that are left to come to rest in
 /// their own time (see `settle_fallen`).
-const FALLEN_AT_ONCE: usize = 16;
+const FALLEN_AT_ONCE: usize = 8;
 
 /// Is a body moving so little that it may be taken to lie where it is?
 fn calm(sleep: &Sleep, vel: Option<&crate::physics::Velocity>, by: f32) -> bool {
