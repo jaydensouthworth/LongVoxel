@@ -39,6 +39,9 @@ pub struct Change {
     pub models: Vec<(usize, Arc<VoxelShape>)>,
     /// What the simulation is to be told (see [`Change::apply`]).
     bodies: Vec<BodyBundle>,
+    /// A blast that throws what already lies about: where (metres), how
+    /// far it reaches, how fast it throws what is beside it.
+    blast: Option<(DVec3, f32, f32)>,
 }
 
 impl Change {
@@ -48,6 +51,10 @@ impl Change {
     /// taken out: the slots are theirs no longer.)
     pub fn apply(self, world: &mut World) {
         voxel_sim::physics::world_changed(world, self.lo, self.hi);
+        // (before the pieces are put in: they have their own way to go)
+        if let Some((at, reach, speed)) = self.blast {
+            voxel_sim::physics::blast(world, at, reach, speed);
+        }
         if self.bodies.is_empty() {
             return;
         }
@@ -177,7 +184,10 @@ impl Breaker {
             .collect();
         pieces.sort_unstable_by_key(|p| (std::cmp::Reverse(p.2), p.0));
         pieces.truncate(most.min(self.slots));
-        let mut change = Change { lo, hi, models: Vec::new(), bodies: Vec::new() };
+        // (a dig with force behind it - a crater, not a spadeful - throws
+        // what lies about it too)
+        let blast = (speed >= 6.0).then(|| (centre.as_dvec3(), 3.0 * radius, speed));
+        let mut change = Change { lo, hi, models: Vec::new(), bodies: Vec::new(), blast };
         for (k, grid, _) in pieces {
             let density = |m: u8| self.matters.0[m as usize].density;
             let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
@@ -210,7 +220,7 @@ impl Breaker {
         let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
         let (lo, hi) = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
         let (lo, hi) = Edited::reach(lo, hi);
-        Change { lo, hi, models: Vec::new(), bodies: Vec::new() }
+        Change { lo, hi, models: Vec::new(), bodies: Vec::new(), blast: None }
     }
 }
 

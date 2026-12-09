@@ -938,6 +938,32 @@ pub fn world_changed(world: &mut World, lo: [i64; 3], hi: [i64; 3]) {
     }
 }
 
+/// A blast at `centre` (metres): every body within `reach` of it is
+/// woken and thrown from it - at `speed` (m/s) beside it, less with
+/// distance, nothing at `reach` - with a turn of its own.
+pub fn blast(world: &mut World, centre: DVec3, reach: f32, speed: f32) {
+    let poses = world.read::<Pose>();
+    let mut vels = world.write::<Velocity>();
+    let mut sleeps = world.write::<Sleep>();
+    for (e, pose) in poses.iter() {
+        let (Some(vel), Some(sleep)) = (vels.get_mut(e), sleeps.get_mut(e)) else { continue };
+        let away = (pose.pos - centre).as_vec3();
+        let d = away.length();
+        if d >= reach {
+            continue;
+        }
+        let push = speed * (1.0 - d / reach).powi(2);
+        // (outward, and up: what lies on the ground beside it is lifted,
+        // not driven along it)
+        let dir = (away.normalize_or_zero() + Vec3::Y * 0.6).normalize_or_zero();
+        vel.lin += dir * push;
+        let h = e.index.wrapping_mul(0x9E37_79B9);
+        let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0 - 0.5;
+        vel.ang += Vec3::new(unit(0), unit(8), unit(16)) * push;
+        *sleep = Sleep::default();
+    }
+}
+
 fn extract(world: &mut World) {
     let time = *world.resource::<Time>();
     let stats = *world.resource::<PhysStats>();

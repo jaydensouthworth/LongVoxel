@@ -337,6 +337,24 @@ fn a_piece_at_rest_becomes_ground_again() {
 }
 
 #[test]
+fn a_blast_throws_what_lies_near_and_leaves_what_lies_far() {
+    let mut s = sim(0, 0);
+    let near = put(&mut s, &wood_crate(), [2.0, 0.5, 0.0]);
+    let far = put(&mut s, &wood_crate(), [30.0, 0.5, 0.0]);
+    run(&mut s, 240);
+    let (was_near, was_far) = (pose(&s, near).pos, pose(&s, far).pos);
+    assert!(s.world.read::<Sleep>().get(near).unwrap().asleep);
+    blast(&mut s.world, DVec3::new(0.0, 0.3, 0.0), 6.0, 8.0);
+    run(&mut s, 20);
+    assert!(pose(&s, near).pos.y > was_near.y + 0.1, "the near one is in the air");
+    run(&mut s, 400);
+    let moved = pose(&s, near).pos.x - was_near.x;
+    assert!(moved > 0.5, "the near one was thrown {moved:.2} m from the blast");
+    assert!((pose(&s, far).pos - was_far).length() < 1e-6, "the far one has not stirred");
+    assert!(s.world.read::<Sleep>().get(far).unwrap().asleep);
+}
+
+#[test]
 fn the_scene_file_is_read() {
     let defs = PhysicsDefs::parse(BUILTIN).unwrap();
     assert!(defs.bodies.len() >= 4);
