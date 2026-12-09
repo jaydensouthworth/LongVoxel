@@ -26,19 +26,160 @@ const CHUNK: i64 = 16;
 /// 16 * 4^(LEVELS-1) voxels (65 km).
 const LEVELS: usize = 11;
 
+/// A shape whose voxels can all be made one thing at a stroke
+/// ([`EditLayer::fill`]): a crater, a tunnel's bore, a wall. Kept as
+/// itself, a large one costs nothing to hold however many voxels it is
+/// of, and is the same at every size of cell it is asked about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Every voxel whose middle is within `r` (voxels) of `c`.
+    Ball { c: [f64; 3], r: f64 },
+    /// The voxels `lo..=hi`.
+    Box { lo: [i64; 3], hi: [i64; 3] },
+}
+
+/// How much of a box of voxels a shape holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    None,
+    Some,
+    All,
+}
+
+impl Shape {
+    /// The box of voxels it may hold, both corners included.
+    pub fn bounds(&self) -> ([i64; 3], [i64; 3]) {
+        match *self {
+            Shape::Ball { c, r } => (c.map(|v| (v - r).floor() as i64), c.map(|v| (v + r).ceil() as i64)),
+            Shape::Box { lo, hi } => (lo, hi),
+        }
+    }
+
+    /// Is the voxel `p` of it?
+    #[inline]
+    pub fn holds(&self, p: [i64; 3]) -> bool {
+        match *self {
+            Shape::Ball { c, r } => {
+                let d = [p[0] as f64 + 0.5 - c[0], p[1] as f64 + 0.5 - c[1], p[2] as f64 + 0.5 - c[2]];
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r * r
+            }
+            Shape::Box { lo, hi } => (0..3).all(|a| p[a] >= lo[a] && p[a] <= hi[a]),
+        }
+    }
+
+    /// Of the voxels `lo..=hi`: all of them, some, none? (Exactly: the
+    /// voxel of a box nearest a ball's middle is the nearest on each
+    /// axis, the farthest is at a corner.)
+    pub fn cover(&self, lo: [i64; 3], hi: [i64; 3]) -> Cover {
+        match *self {
+            Shape::Ball { c, r } => {
+                let (mut near, mut far) = (0.0f64, 0.0f64);
+                for a in 0..3 {
+                    let (l, h) = (lo[a] as f64 + 0.5, hi[a] as f64 + 0.5);
+                    let n = (c[a].floor() + 0.5).clamp(l, h) - c[a];
+                    let f = (l - c[a]).abs().max((h - c[a]).abs());
+                    near += n * n;
+                    far += f * f;
+                }
+                if far <= r * r {
+                    Cover::All
+                } else if near <= r * r {
+                    Cover::Some
+                } else {
+                    Cover::None
+                }
+            }
+            Shape::Box { lo: l, hi: h } => {
+                if (0..3).any(|a| hi[a] < l[a] || lo[a] > h[a]) {
+                    Cover::None
+                } else if (0..3).all(|a| lo[a] >= l[a] && hi[a] <= h[a]) {
+                    Cover::All
+                } else {
+                    Cover::Some
+                }
+            }
+        }
+    }
+
+    /// Is every voxel of `other` one of this?
+    fn holds_all(&self, other: &Shape) -> bool {
+        match (*self, *other) {
+            (Shape::Ball { c, r }, Shape::Ball { c: oc, r: or }) => {
+                let d: f64 = (0..3).map(|a| (c[a] - oc[a]).powi(2)).sum();
+                d.sqrt() + or <= r
+            }
+            _ => {
+                let (lo, hi) = other.bounds();
+                self.cover(lo, hi) == Cover::All
+            }
+        }
+    }
+
+    /// How many voxels its box is of (what it would be to keep voxel by
+    /// voxel).
+    fn box_voxels(&self) -> f64 {
+        let (lo, hi) = self.bounds();
+        (0..3).map(|a| (hi[a] - lo[a] + 1) as f64).product()
+    }
+}
+
+/// A shape larger than this many voxels (its box) is kept as a shape;
+/// a smaller one is written out voxel by voxel, so that no number of
+/// spadefuls makes a list to be gone through (a ball of 2.5 m).
+const KEPT_AS_SHAPE: f64 = 81.0 * 81.0 * 81.0;
+
 struct EditChunk {
     /// Which voxels are changed: row `y + 16 z`, bit `x`.
     set: [u16; 256],
-    /// What a changed voxel is now (0: nothing), `x + 16 (y + 16 z)`.
-    mats: [u8; 4096],
+    /// What every changed voxel is now (0: nothing), while they are all
+    /// the same - as those of a pit, or of a tree taken away, are: a
+    /// ninth of the room.
+    one: u8,
+    /// What each is, `x + 16 (y + 16 z)`, once they differ.
+    mats: Option<Box<[u8; 4096]>>,
 }
 
-/// The voxels that have been changed, and to what.
+impl EditChunk {
+    #[inline]
+    fn mat(&self, i: usize) -> u8 {
+        match &self.mats {
+            Some(m) => m[i],
+            None => self.one,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.set.iter().any(|&r| r != 0)
+    }
+}
+
+/// A shape made one thing (`mat`; 0: nothing), and its box.
+struct Op {
+    shape: Shape,
+    mat: u8,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    /// (taken out again: a later one holds all of it)
+    dead: bool,
+}
+
+/// The voxels that have been changed, and to what: shapes, in the order
+/// they were made, and over them single voxels. (A voxel changed by
+/// itself is as it was last made; one in a shape made since is the
+/// shape's.)
 #[derive(Default)]
 pub struct EditLayer {
     chunks: HashMap<[i64; 3], Box<EditChunk>>,
-    /// By level: the blocks of 16 * 4^level voxels that hold a change.
+    /// By level: the blocks of 16 * 4^level voxels that hold a changed
+    /// voxel.
     index: [HashSet<[i64; 3]>; LEVELS],
+    ops: Vec<Op>,
+    /// By level: the shapes no larger than that level's blocks (and
+    /// larger than the level's below), by the blocks they are in.
+    op_blocks: [HashMap<[i64; 3], Vec<u32>>; LEVELS],
+    op_level: [Vec<u32>; LEVELS],
+    /// The box of all the shapes.
+    op_bounds: Option<([i64; 3], [i64; 3])>,
 }
 
 fn level_of(size: i64) -> Option<usize> {
@@ -52,9 +193,20 @@ fn level_of(size: i64) -> Option<usize> {
     None
 }
 
+/// What has been done to a box of voxels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Touch {
+    /// Nothing.
+    None,
+    /// All of it has been made this (0: nothing).
+    All(u8),
+    /// Some of it has been changed.
+    Some,
+}
+
 impl EditLayer {
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.chunks.is_empty() && self.op_bounds.is_none()
     }
 
     /// Make the voxel at `p` be `mat` (0: nothing).
@@ -64,9 +216,18 @@ impl EditLayer {
         let chunk = self
             .chunks
             .entry(key)
-            .or_insert_with(|| Box::new(EditChunk { set: [0; 256], mats: [0; 4096] }));
+            .or_insert_with(|| Box::new(EditChunk { set: [0; 256], one: mat, mats: None }));
+        if chunk.mats.is_none() && chunk.one != mat {
+            if chunk.any() {
+                chunk.mats = Some(Box::new([chunk.one; 4096]));
+            } else {
+                chunk.one = mat;
+            }
+        }
         chunk.set[l[1] + 16 * l[2]] |= 1 << l[0];
-        chunk.mats[l[0] + 16 * (l[1] + 16 * l[2])] = mat;
+        if let Some(m) = chunk.mats.as_mut() {
+            m[l[0] + 16 * (l[1] + 16 * l[2])] = mat;
+        }
         let mut k = key;
         for level in self.index.iter_mut() {
             if !level.insert(k) {
@@ -76,16 +237,67 @@ impl EditLayer {
         }
     }
 
+    /// The shapes that may hold any of the voxels `lo..=hi`, oldest
+    /// first.
+    fn ops_in(&self, lo: [i64; 3], hi: [i64; 3], out: &mut Vec<u32>) {
+        out.clear();
+        let Some((blo, bhi)) = self.op_bounds else { return };
+        if (0..3).any(|a| hi[a] < blo[a] || lo[a] > bhi[a]) {
+            return;
+        }
+        let mut block = CHUNK;
+        for l in 0..LEVELS {
+            if !self.op_level[l].is_empty() {
+                let (kl, kh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
+                let blocks = (0..3).map(|a| kh[a] - kl[a] + 1).product::<i64>();
+                let mut take = |i: u32| {
+                    let op = &self.ops[i as usize];
+                    if !op.dead && (0..3).all(|a| hi[a] >= op.lo[a] && lo[a] <= op.hi[a]) {
+                        out.push(i);
+                    }
+                };
+                if blocks <= 8 {
+                    for z in kl[2]..=kh[2] {
+                        for y in kl[1]..=kh[1] {
+                            for x in kl[0]..=kh[0] {
+                                if let Some(list) = self.op_blocks[l].get(&[x, y, z]) {
+                                    list.iter().for_each(|&i| take(i));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.op_level[l].iter().for_each(|&i| take(i));
+                }
+            }
+            block *= 4;
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// What the shapes have made of the voxel at `p`, if it is in any.
+    fn op_at(&self, p: [i64; 3]) -> Option<u8> {
+        self.op_bounds?;
+        let mut ops = Vec::new();
+        self.ops_in(p, p, &mut ops);
+        ops.iter().rev().map(|&i| &self.ops[i as usize]).find(|op| op.shape.holds(p)).map(|op| op.mat)
+    }
+
     /// What the voxel at `p` has been made, if it has been changed.
     pub fn get(&self, p: [i64; 3]) -> Option<u8> {
-        let chunk = self.chunks.get(&p.map(|v| v.div_euclid(CHUNK)))?;
-        let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
-        ((chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0).then(|| chunk.mats[l[0] + 16 * (l[1] + 16 * l[2])])
+        if let Some(chunk) = self.chunks.get(&p.map(|v| v.div_euclid(CHUNK))) {
+            let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
+            if (chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0 {
+                return Some(chunk.mat(l[0] + 16 * (l[1] + 16 * l[2])));
+            }
+        }
+        self.op_at(p)
     }
 
     /// Of the voxels of the cube at `origin` (an aligned one, `size` a
-    /// power of four up to 16): how many have been changed to something,
-    /// how many to nothing, and one of the somethings.
+    /// power of four up to 16): how many have been changed one by one to
+    /// something, how many to nothing, and one of the somethings.
     fn count(&self, origin: [i64; 3], size: i64) -> (u32, u32, u8) {
         let Some(chunk) = self.chunks.get(&origin.map(|v| v.div_euclid(CHUNK))) else { return (0, 0, 0) };
         let l = origin.map(|v| v.rem_euclid(CHUNK) as usize);
@@ -97,7 +309,7 @@ impl EditLayer {
                 while row != 0 {
                     let x = l[0] + row.trailing_zeros() as usize;
                     row &= row - 1;
-                    match chunk.mats[x + 16 * (y + 16 * z)] {
+                    match chunk.mat(x + 16 * (y + 16 * z)) {
                         0 => none += 1,
                         m => {
                             some += 1;
@@ -110,21 +322,91 @@ impl EditLayer {
         (some, none, which)
     }
 
+    /// The corners of the cell `bit` of the block at `origin` whose
+    /// cells are `cell` wide.
+    #[inline]
+    fn cell_box(origin: [i64; 3], cell: i64, bit: i64) -> ([i64; 3], [i64; 3]) {
+        let o = [origin[0] + (bit & 3) * cell, origin[1] + ((bit >> 2) & 3) * cell, origin[2] + (bit >> 4) * cell];
+        (o, o.map(|v| v + cell - 1))
+    }
+
+    /// Lay the shapes `ops` (oldest first) over the 64 cells of a block:
+    /// a cell all in a shape is what the shape is of; one partly in a
+    /// shape that is of something is filled (a cell is filled if
+    /// anything in it may be), one partly in a shape of nothing is as it
+    /// was.
+    fn lay_ops(&self, ops: &[u32], origin: [i64; 3], cell: i64, mask: &mut u64, mats: &mut [u8; 64]) {
+        let hi = origin.map(|v| v + 4 * cell - 1);
+        for &i in ops {
+            let op = &self.ops[i as usize];
+            match op.shape.cover(origin, hi) {
+                Cover::None => {}
+                Cover::All => {
+                    if op.mat == 0 {
+                        *mask = 0;
+                    } else {
+                        *mask = u64::MAX;
+                        *mats = [op.mat; 64];
+                    }
+                }
+                Cover::Some => {
+                    for bit in 0..64i64 {
+                        let (lo, hi) = Self::cell_box(origin, cell, bit);
+                        match op.shape.cover(lo, hi) {
+                            Cover::None => {}
+                            Cover::All if op.mat == 0 => *mask &= !(1u64 << bit),
+                            Cover::Some if op.mat == 0 || (*mask >> bit) & 1 != 0 => {}
+                            _ => {
+                                *mask |= 1u64 << bit;
+                                mats[bit as usize] = op.mat;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Of the block at `origin` with cells `cell` wide: the cells that
-    /// have been emptied - every voxel of them taken away. (Cells larger
-    /// than a chunk are never counted so.)
+    /// have been emptied - every voxel of them taken away, one by one or
+    /// by a shape, and nothing put there since.
     fn taken(&self, origin: [i64; 3], cell: i64) -> u64 {
         let mut mask = 0u64;
-        if cell > CHUNK {
-            return 0;
-        }
+        let mut ops = Vec::new();
+        self.ops_in(origin, origin.map(|v| v + 4 * cell - 1), &mut ops);
         for bit in 0..64i64 {
-            let o = [origin[0] + (bit & 3) * cell, origin[1] + ((bit >> 2) & 3) * cell, origin[2] + (bit >> 4) * cell];
-            let gone = if cell == 1 {
-                self.get(o) == Some(0)
+            let (lo, hi) = Self::cell_box(origin, cell, bit);
+            // one by one (cells larger than a chunk are never counted so)
+            let (some, none) = if cell == 1 {
+                match self.voxel_set(lo) {
+                    Some(0) => (0, 1),
+                    Some(_) => (1, 0),
+                    None => (0, 0),
+                }
+            } else if cell <= CHUNK {
+                let (some, none, _) = self.count(lo, cell);
+                (some as i64, none as i64)
             } else {
-                self.count(o, cell).1 as i64 == cell * cell * cell
+                (0, 0)
             };
+            if some > 0 {
+                continue;
+            }
+            let mut gone = none == cell * cell * cell;
+            // by a shape: the newest that holds all of it, if none that
+            // is of something has been laid over any of it since
+            for &i in ops.iter().rev() {
+                if gone {
+                    break;
+                }
+                let op = &self.ops[i as usize];
+                match op.shape.cover(lo, hi) {
+                    Cover::None => {}
+                    Cover::All if op.mat == 0 => gone = true,
+                    Cover::Some if op.mat == 0 => {}
+                    _ => break,
+                }
+            }
             if gone {
                 mask |= 1u64 << bit;
             }
@@ -132,21 +414,32 @@ impl EditLayer {
         mask
     }
 
+    /// What the voxel at `p` has been made by itself (not by a shape).
+    #[inline]
+    fn voxel_set(&self, p: [i64; 3]) -> Option<u8> {
+        let chunk = self.chunks.get(&p.map(|v| v.div_euclid(CHUNK)))?;
+        let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
+        ((chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0).then(|| chunk.mat(l[0] + 16 * (l[1] + 16 * l[2])))
+    }
+
     /// Of the 64 voxels of the block at `origin`: those that have been
     /// changed, to something or to nothing.
-    fn changed(&self, origin: [i64; 3]) -> u64 {
+    pub fn changed(&self, origin: [i64; 3]) -> u64 {
+        let mut ops = Vec::new();
+        self.ops_in(origin, origin.map(|v| v + 3), &mut ops);
         let mut mask = 0u64;
         for bit in 0..64i64 {
-            if self.get([origin[0] + (bit & 3), origin[1] + ((bit >> 2) & 3), origin[2] + (bit >> 4)]).is_some() {
+            let p = [origin[0] + (bit & 3), origin[1] + ((bit >> 2) & 3), origin[2] + (bit >> 4)];
+            if self.voxel_set(p).is_some() || ops.iter().any(|&i| self.ops[i as usize].shape.holds(p)) {
                 mask |= 1u64 << bit;
             }
         }
         mask
     }
 
-    /// Has anything in the cube at `origin` been changed? (`size`: a power
-    /// of four, the cube aligned to it.)
-    pub fn any_in(&self, origin: [i64; 3], size: i64) -> bool {
+    /// Has any voxel of the cube at `origin` been changed by itself?
+    /// (`size`: a power of four, the cube aligned to it.)
+    fn voxels_in(&self, origin: [i64; 3], size: i64) -> bool {
         if self.chunks.is_empty() {
             return false;
         }
@@ -160,47 +453,180 @@ impl EditLayer {
         }
     }
 
+    /// What has been done to the cube at `origin` (`size`: a power of
+    /// four, the cube aligned to it).
+    fn touch(&self, origin: [i64; 3], size: i64) -> Touch {
+        if self.voxels_in(origin, size) {
+            return Touch::Some;
+        }
+        if self.op_bounds.is_none() {
+            return Touch::None;
+        }
+        let hi = origin.map(|v| v + size - 1);
+        let mut ops = Vec::new();
+        self.ops_in(origin, hi, &mut ops);
+        // (newest first: the first that holds all of it is what it is,
+        // unless something newer has changed a part of it - a part of it
+        // taken away again from what is all nothing changes nothing)
+        let mut part = false;
+        for &i in ops.iter().rev() {
+            let op = &self.ops[i as usize];
+            match op.shape.cover(origin, hi) {
+                Cover::None => {}
+                Cover::All if !part || op.mat == 0 => return Touch::All(op.mat),
+                Cover::All => return Touch::Some,
+                Cover::Some if op.mat == 0 => part = true,
+                Cover::Some => return Touch::Some,
+            }
+        }
+        if part { Touch::Some } else { Touch::None }
+    }
+
+    /// Has anything in the cube at `origin` been changed? (`size`: a power
+    /// of four, the cube aligned to it.)
+    pub fn any_in(&self, origin: [i64; 3], size: i64) -> bool {
+        self.touch(origin, size) != Touch::None
+    }
+
     /// Has anything been changed in the cube at `origin` or right beside
     /// it - within a chunk of it, at the least? (For a cube of a chunk or
-    /// more: in it or in any of the cubes its size around it.)
+    /// more: in it or in any of the cubes its size around it.) Deep in a
+    /// shape is not beside a change: its edge is.
     pub fn any_near(&self, origin: [i64; 3], size: i64) -> bool {
-        if self.chunks.is_empty() {
-            return false;
-        }
-        let (unit, l) = match level_of(size.max(CHUNK)) {
-            Some(l) => (size.max(CHUNK), l),
-            None => return true,
-        };
-        let k = origin.map(|v| v.div_euclid(unit));
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if self.index[l].contains(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                        return true;
+        let unit = size.max(CHUNK);
+        if !self.chunks.is_empty() {
+            let Some(l) = level_of(unit) else { return true };
+            let k = origin.map(|v| v.div_euclid(unit));
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if self.index[l].contains(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                            return true;
+                        }
                     }
                 }
             }
         }
+        if self.op_bounds.is_some() {
+            let (lo, hi) = (origin.map(|v| v - unit), origin.map(|v| v + size - 1 + unit));
+            let mut ops = Vec::new();
+            self.ops_in(lo, hi, &mut ops);
+            return ops.iter().any(|&i| self.ops[i as usize].shape.cover(lo, hi) == Cover::Some);
+        }
         false
+    }
+
+    /// Make every voxel of `shape` be `mat` (0: take them away). Returns
+    /// the box of voxels touched, both corners included. A large shape
+    /// is kept as itself - a crater a hundred metres across is no more
+    /// to hold or to make than a spadeful.
+    pub fn fill(&mut self, shape: Shape, mat: u8) -> ([i64; 3], [i64; 3]) {
+        let (lo, hi) = shape.bounds();
+        if shape.box_voxels() <= KEPT_AS_SHAPE {
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        if shape.holds([x, y, z]) {
+                            self.set([x, y, z], mat);
+                        }
+                    }
+                }
+            }
+            return (lo, hi);
+        }
+        // voxels changed one by one that are now the shape's: forgotten
+        let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
+        let within = |k: &[i64; 3]| (0..3).all(|a| k[a] >= kl[a] && k[a] <= kh[a]);
+        let keys: Vec<[i64; 3]> = self.chunks.keys().filter(|k| within(k)).copied().collect();
+        let mut gone = false;
+        for key in keys {
+            let o = key.map(|v| v * CHUNK);
+            match shape.cover(o, o.map(|v| v + CHUNK - 1)) {
+                Cover::None => continue,
+                Cover::All => {
+                    self.chunks.remove(&key);
+                    gone = true;
+                }
+                Cover::Some => {
+                    let chunk = self.chunks.get_mut(&key).unwrap();
+                    for z in 0..16 {
+                        for y in 0..16 {
+                            let mut row = chunk.set[y + 16 * z];
+                            while row != 0 {
+                                let x = row.trailing_zeros() as usize;
+                                row &= row - 1;
+                                if shape.holds([o[0] + x as i64, o[1] + y as i64, o[2] + z as i64]) {
+                                    chunk.set[y + 16 * z] &= !(1 << x);
+                                }
+                            }
+                        }
+                    }
+                    if !chunk.any() {
+                        self.chunks.remove(&key);
+                        gone = true;
+                    }
+                }
+            }
+        }
+        if gone {
+            // (the note of where voxels are changed, made again)
+            self.index.iter_mut().for_each(|l| l.clear());
+            for key in self.chunks.keys() {
+                let mut k = *key;
+                for level in self.index.iter_mut() {
+                    if !level.insert(k) {
+                        break;
+                    }
+                    k = k.map(|v| v.div_euclid(4));
+                }
+            }
+        }
+        // shapes that are now all inside this one: forgotten too
+        for i in 0..self.ops.len() {
+            if !self.ops[i].dead && shape.holds_all(&self.ops[i].shape) {
+                self.ops[i].dead = true;
+            }
+        }
+        let widest = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap();
+        let (mut level, mut block) = (0, CHUNK);
+        while block < widest && level + 1 < LEVELS {
+            block *= 4;
+            level += 1;
+        }
+        let i = self.ops.len() as u32;
+        self.ops.push(Op { shape, mat, lo, hi, dead: false });
+        self.op_level[level].push(i);
+        let (bl, bh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
+        for z in bl[2]..=bh[2] {
+            for y in bl[1]..=bh[1] {
+                for x in bl[0]..=bh[0] {
+                    self.op_blocks[level].entry([x, y, z]).or_default().push(i);
+                }
+            }
+        }
+        self.op_bounds = Some(match self.op_bounds {
+            Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
+            None => (lo, hi),
+        });
+        (lo, hi)
     }
 
     /// Make every voxel whose middle is within `radius` (voxels) of
     /// `centre` be `mat` (0: dig it out). Returns the box of voxels
     /// touched, both corners included.
     pub fn fill_sphere(&mut self, centre: [f64; 3], radius: f64, mat: u8) -> ([i64; 3], [i64; 3]) {
-        let lo = centre.map(|c| (c - radius).floor() as i64);
-        let hi = centre.map(|c| (c + radius).ceil() as i64);
-        for z in lo[2]..=hi[2] {
-            for y in lo[1]..=hi[1] {
-                for x in lo[0]..=hi[0] {
-                    let d = [x as f64 + 0.5 - centre[0], y as f64 + 0.5 - centre[1], z as f64 + 0.5 - centre[2]];
-                    if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= radius * radius {
-                        self.set([x, y, z], mat);
-                    }
-                }
-            }
-        }
-        (lo, hi)
+        self.fill(Shape::Ball { c: centre, r: radius }, mat)
+    }
+
+    /// How much there is of it: voxels changed one by one are kept in
+    /// this many blocks (of which this many hold more than one thing),
+    /// and this many shapes.
+    pub fn size(&self) -> (usize, usize, usize) {
+        (
+            self.chunks.len(),
+            self.chunks.values().filter(|c| c.mats.is_some()).count(),
+            self.ops.iter().filter(|o| !o.dead).count(),
+        )
     }
 }
 
@@ -247,8 +673,11 @@ impl Edited {
     }
 
     #[inline]
-    fn edited(&self, origin: [i64; 3], size: i64) -> bool {
-        self.any.load(Ordering::Acquire) && self.layer.read().unwrap().any_in(origin, size)
+    fn touch(&self, origin: [i64; 3], size: i64) -> Touch {
+        if !self.any.load(Ordering::Acquire) {
+            return Touch::None;
+        }
+        self.layer.read().unwrap().touch(origin, size)
     }
 
     /// In or beside a change: where what the source leaves out as not to
@@ -279,15 +708,20 @@ impl VoxelSource for Edited {
     fn instance_at(&self, origin_vox: [i64; 3]) -> Option<InstanceRef> {
         // (a block of a prefab that has been edited is no longer that
         // prefab's: it is sampled, edits and all)
-        if self.edited(origin_vox, self.inner.instance_block()) {
+        if self.touch(origin_vox, self.inner.instance_block()) != Touch::None {
             return None;
         }
         self.inner.instance_at(origin_vox)
     }
 
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass {
-        if self.edited(origin_vox, size_vox) {
-            return RegionClass::Mixed;
+        match self.touch(origin_vox, size_vox) {
+            // (all of it in a shape, and no voxel of it changed since:
+            // the middle of a crater is one empty region, unasked)
+            Touch::All(0) => return RegionClass::Empty,
+            Touch::All(m) => return RegionClass::Solid(m),
+            Touch::Some => return RegionClass::Mixed,
+            Touch::None => {}
         }
         match self.inner.classify(origin_vox, size_vox) {
             // (empty as the source draws it - but beside a change, what
@@ -335,11 +769,20 @@ impl VoxelSource for Edited {
     }
 
     fn sample_block(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
-        let mut mask = self.inner.sample_block(origin_vox, cell_vox, mats, normal);
         if !self.any.load(Ordering::Acquire) {
-            return mask;
+            return self.inner.sample_block(origin_vox, cell_vox, mats, normal);
         }
         let layer = self.layer.read().unwrap();
+        let touch = layer.touch(origin_vox, 4 * cell_vox);
+        match touch {
+            Touch::All(0) => return 0,
+            Touch::All(m) => {
+                *mats = [m; 64];
+                return u64::MAX;
+            }
+            _ => {}
+        }
+        let mut mask = self.inner.sample_block(origin_vox, cell_vox, mats, normal);
         if layer.any_near(origin_vox, 4 * cell_vox) {
             // beside a change, what the source leaves out is drawn too
             let mut under = [0u8; 64];
@@ -351,7 +794,14 @@ impl VoxelSource for Edited {
                 mats[bit] = under[bit];
             }
         }
-        if !layer.any_in(origin_vox, 4 * cell_vox) {
+        if touch == Touch::None {
+            return mask;
+        }
+        // shapes first, oldest first; then the voxels changed one by one
+        let mut ops = Vec::new();
+        layer.ops_in(origin_vox, origin_vox.map(|v| v + 4 * cell_vox - 1), &mut ops);
+        layer.lay_ops(&ops, origin_vox, cell_vox, &mut mask, mats);
+        if !layer.voxels_in(origin_vox, 4 * cell_vox) {
             return mask;
         }
         for bit in 0..64i64 {
@@ -361,7 +811,7 @@ impl VoxelSource for Edited {
                 origin_vox[2] + (bit >> 4) * cell_vox,
             ];
             if cell_vox == 1 {
-                match layer.get(o) {
+                match layer.voxel_set(o) {
                     Some(0) => mask &= !(1u64 << bit),
                     Some(m) => {
                         mask |= 1u64 << bit;
@@ -378,9 +828,10 @@ impl VoxelSource for Edited {
                     mats[bit as usize] = which;
                 }
             }
-            // (a cell larger than a chunk is left as the source has it:
-            // a change that small is nothing at the distance such a cell
-            // is drawn from)
+            // (voxels changed one by one are nothing to a cell larger
+            // than a chunk: a change that small is nothing at the
+            // distance such a cell is drawn from. A shape is laid over
+            // cells of every size, above.)
         }
         mask
     }
@@ -478,6 +929,152 @@ mod tests {
         assert_eq!(w.voxel([520, -5, 520]), 0);
         // the box to build again reaches the chunks around the change
         assert_eq!(Edited::reach([4, -12, 4], [11, -1, 11]), ([-16, -32, -16], [31, 15, 31]));
+    }
+
+    /// Every voxel of `shape` taken away one by one: what a shape kept as
+    /// itself has to be the same as.
+    fn written_out(w: &Edited, shape: Shape, mat: u8) {
+        let (lo, hi) = shape.bounds();
+        w.edit(|l| {
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        if shape.holds([x, y, z]) {
+                            l.set([x, y, z], mat);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// The two worlds are the same voxel for voxel in and about the box
+    /// `lo..=hi`: what is there (drawn or, under a crust, only to be
+    /// had for the asking) is the same, and whatever either draws the
+    /// other has. (How far beside a change what is under a crust is
+    /// drawn is each one's own affair: `drawn` is the most they may
+    /// differ in it, voxels.)
+    fn same_voxels(a: &Edited, b: &Edited, lo: [i64; 3], hi: [i64; 3]) {
+        let (lo, hi) = (lo.map(|v| v.div_euclid(4) - 2), hi.map(|v| v.div_euclid(4) + 2));
+        let (mut ma, mut mb, mut ua, mut ub, mut n) = ([0u8; 64], [0u8; 64], [0u8; 64], [0u8; 64], [0f32; 3]);
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    let o = [x * 4, y * 4, z * 4];
+                    let (ka, kb) = (a.sample_block(o, 1, &mut ma, &mut n), b.sample_block(o, 1, &mut mb, &mut n));
+                    let (ba, bb) = (a.buried(o, 1, &mut ua), b.buried(o, 1, &mut ub));
+                    assert_eq!(ka | ba, kb | bb, "the block at {o:?}");
+                    for i in 0..64 {
+                        let at = |k: u64, m: &[u8; 64], u: &[u8; 64]| if (k >> i) & 1 == 1 { m[i] } else { u[i] };
+                        if ((ka | ba) >> i) & 1 == 1 {
+                            assert_eq!(at(ka, &ma, &ua), at(kb, &mb, &ub), "voxel {i} of the block at {o:?}");
+                        }
+                    }
+                    assert_eq!(a.grounded(o), b.grounded(o), "the ground of the block at {o:?}");
+                }
+            }
+        }
+    }
+
+    /// Every voxel of the world that touches an empty one, in and about
+    /// the box `lo..=hi`, is drawn: no way through a wall into what a
+    /// crust leaves out.
+    fn no_way_through(w: &Edited, lo: [i64; 3], hi: [i64; 3]) {
+        let (mut m, mut u, mut n) = ([0u8; 64], [0u8; 64], [0f32; 3]);
+        let there = |p: [i64; 3]| {
+            let o = p.map(|v| v.div_euclid(4) * 4);
+            let (mut m, mut u, mut n) = ([0u8; 64], [0u8; 64], [0f32; 3]);
+            let bit = (p[0] - o[0]) + 4 * (p[1] - o[1]) + 16 * (p[2] - o[2]);
+            ((w.sample_block(o, 1, &mut m, &mut n) | w.buried(o, 1, &mut u)) >> bit) & 1 == 1
+        };
+        for z in (lo[2]..=hi[2]).step_by(4) {
+            for y in (lo[1]..=hi[1]).step_by(4) {
+                for x in (lo[0]..=hi[0]).step_by(4) {
+                    let o = [x, y, z].map(|v: i64| v.div_euclid(4) * 4);
+                    let drawn = w.sample_block(o, 1, &mut m, &mut n);
+                    let mut hid = w.buried(o, 1, &mut u) & !drawn;
+                    while hid != 0 {
+                        let i = hid.trailing_zeros() as i64;
+                        hid &= hid - 1;
+                        let p = [o[0] + (i & 3), o[1] + ((i >> 2) & 3), o[2] + (i >> 4)];
+                        for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                            let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                            assert!(there(q), "{p:?} is not drawn, and {q:?} beside it is empty");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_crater_is_kept_as_a_shape() {
+        for crust in [false, true] {
+            let new = || if crust { Edited::new(Arc::new(Crust)) } else { world() };
+            let (a, b) = (new(), new());
+            let ball = Shape::Ball { c: [10.3, -20.0, 7.7], r: 60.0 };
+            let (lo, hi) = a.edit(|l| l.fill(ball, 0));
+            written_out(&b, ball, 0);
+            // one shape, and not a voxel kept
+            assert_eq!(a.read(|l| l.size()), (0, 0, 1));
+            same_voxels(&a, &b, lo, hi);
+            no_way_through(&a, lo, hi);
+            // its middle is one empty region, its rim is looked into
+            assert_eq!(a.classify([0, -32, 0], 16), RegionClass::Empty);
+            assert_eq!(a.classify([64, -64, 0], 64), RegionClass::Mixed);
+            // a voxel put into it afterwards is there; a later crater
+            // over that takes it away again - and, holding all of the
+            // first, is the only shape kept
+            for w in [&a, &b] {
+                w.edit(|l| l.set([10, -20, 8], 9));
+                assert_eq!(w.voxel([10, -20, 8]), 9);
+            }
+            assert_eq!(a.classify([0, -32, 0], 16), RegionClass::Mixed);
+            same_voxels(&a, &b, lo, hi);
+            let wider = Shape::Ball { c: [12.0, -18.0, 7.0], r: 70.0 };
+            let (lo, hi) = a.edit(|l| l.fill(wider, 0));
+            written_out(&b, wider, 0);
+            assert_eq!(a.read(|l| l.size()), (0, 0, 1));
+            assert_eq!(a.voxel([10, -20, 8]), 0);
+            same_voxels(&a, &b, lo, hi);
+            // a hill put half into it, and a bite out of the hill
+            let hill = Shape::Ball { c: [60.0, -10.0, 0.0], r: 45.0 };
+            let bite = Shape::Box { lo: [40, -30, -60], hi: [140, 60, 0] };
+            for (shape, mat) in [(hill, 9), (bite, 0)] {
+                a.edit(|l| l.fill(shape, mat));
+                written_out(&b, shape, mat);
+            }
+            assert_eq!(a.read(|l| l.size()).2, 3);
+            assert_eq!(a.voxel([60, -10, 10]), 9);
+            assert_eq!(a.voxel([60, -10, -10]), 0);
+            same_voxels(&a, &b, [-70, -90, -70], [140, 60, 80]);
+            no_way_through(&a, [-70, -90, -70], [140, 60, 80]);
+            assert_eq!(a.classify([64, -16, 16], 16), RegionClass::Solid(9));
+            // coarser cells: one that comes back empty holds no voxel,
+            // one all inside the hill is the hill's
+            let mut mats = [0u8; 64];
+            let mut n = [0f32; 3];
+            for cell in [4i64, 16, 64] {
+                for bz in -2..2 {
+                    for by in -2..2 {
+                        for bx in -2..2 {
+                            let o = [bx * 4 * cell, by * 4 * cell, bz * 4 * cell];
+                            let coarse = a.sample_block(o, cell, &mut mats, &mut n);
+                            for i in 0..64i64 {
+                                if (coarse >> i) & 1 == 1 {
+                                    continue;
+                                }
+                                let c = [o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell];
+                                for (dx, dy, dz) in [(0, 0, 0), (cell - 1, cell - 1, cell - 1), (cell / 2, 0, cell / 2)] {
+                                    let p = [c[0] + dx, c[1] + dy, c[2] + dz];
+                                    assert_eq!(a.voxel(p), 0, "cell {c:?} of {cell} is empty, voxel {p:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -794,3 +794,29 @@ fn what_is_built_stands_while_it_reaches_the_ground_and_a_great_thing_is_left_al
     // ... but a thing too large to break up is taken to stand
     assert!(crate::fracture::loose(&edits, &phase, [20, 3, 20], [20, 5, 20], &|_| true, 50, 10_000).is_empty());
 }
+
+/// A ball's rim, gone along directly, is every voxel of its box that
+/// is just outside it - once each.
+#[test]
+fn the_rim_of_a_ball() {
+    type Cell = [i64; 3];
+    for (c, r) in [([3.3, -7.0, 10.6], 9.4), ([0.0, 0.0, 0.0], 0.4), ([100.5, 3.2, -40.1], 41.0)] {
+        let got: Vec<Cell> = crate::fracture::rim_of_ball(c, r, 2.0).collect();
+        let set: std::collections::HashSet<Cell> = got.iter().copied().collect();
+        assert_eq!(set.len(), got.len(), "none twice");
+        let (lo, hi) = (c.map(|v: f64| (v - r).floor() as i64 - 4), c.map(|v: f64| (v + r).ceil() as i64 + 4));
+        let mut n = 0;
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    let d2: f64 = (0..3).map(|a| ([x, y, z][a] as f64 + 0.5 - c[a]).powi(2)).sum();
+                    if d2 > r * r && d2 <= (r + 2.0) * (r + 2.0) {
+                        n += 1;
+                        assert!(set.contains(&[x, y, z]), "{:?} is of the rim", [x, y, z]);
+                    }
+                }
+            }
+        }
+        assert_eq!(n, got.len());
+    }
+}

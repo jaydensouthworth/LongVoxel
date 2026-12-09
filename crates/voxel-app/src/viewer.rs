@@ -304,65 +304,54 @@ impl App {
     /// The world changed where the camera looks, by a key or (a test:
     /// LV_VIEW_ACTS) by the clock.
     fn change_world(&mut self, code: KeyCode) {
-        // The world changed where the camera
-        // looks: F digs a spadeful, R blasts
-        // a crater, T puts a ball of rock
-        // there, Y a ball of water, which
-        // runs off. What was solid breaks
-        // into pieces the simulation takes.
+        // The world changed where the camera looks: F digs a spadeful,
+        // R blasts a crater, X a great one (twenty-four metres across),
+        // T puts a ball of rock there, Y a ball of water, which runs
+        // off. What was solid breaks into pieces the simulation takes.
         if let Some(sim) = &self.cfg.sim {
             let dir = self.cam.basis().z_axis;
-            match sim.breaker.look(self.cam.pos, dir, 150.0) {
+            match sim.breaker.look(self.cam.pos, dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
                 Some((hit, before)) => {
+                    // (a dig is a thread's work: what it changed comes
+                    // back by `Breaker::fallen`, a few frames on)
+                    let dug = match code {
+                        KeyCode::KeyF => Some(0.6),
+                        KeyCode::KeyR => Some(2.2),
+                        KeyCode::KeyX => Some(12.0),
+                        _ => None,
+                    };
+                    if let Some(radius) = dug {
+                        let (speed, most) = match code {
+                            KeyCode::KeyF => (3.0, 24),
+                            KeyCode::KeyR => (9.0, 96),
+                            _ => (22.0, 240),
+                        };
+                        sim.breaker.dig(hit, radius, speed, most);
+                        // (what it throws up, if the scene has them)
+                        if let Some(swap) = self.swap.as_mut() {
+                            let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
+                            for (name, scale) in crate::scene_sim::dig_throws(radius) {
+                                if let Some(effect) = self.cfg.effects.effect_named(name) {
+                                    swap.particles.burst(effect, at, scale);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     let change = match code {
-                        KeyCode::KeyF => sim.breaker.dig(hit, 0.6, 3.0, 24),
-                        KeyCode::KeyR => sim.breaker.dig(hit, 2.2, 9.0, 96),
                         KeyCode::KeyY => {
                             sim.breaker.fill(before + Vec3::Y * 0.6, 0.5, voxel_engine::alpine::mat::WATER)
                         }
                         _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
                     };
-                    // (most of what it broke is rubble, not bodies)
-                    if let Some(swap) = self.swap.as_mut() {
-                        crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
-                            swap.particles.burst(e, at, scale)
-                        });
-                    }
-                    let (lo, hi, models) = sim.change(change);
+                    let (lo, hi, _) = sim.change(change);
                     if let Some(streamer) = &self.streamer {
                         streamer.rebuild(0, lo, hi);
                     }
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.note_changed_box(lo, hi);
                     }
-                    // (what it throws up: dust
-                    // from a spade, smoke and
-                    // dust from a blast - if
-                    // the scene has them)
-                    if let Some(swap) = self.swap.as_mut() {
-                        let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
-                        let throws: &[(&str, f32)] = match code {
-                            KeyCode::KeyF => &[("dust", 1.0)],
-                            KeyCode::KeyR => &[("smoke", 1.0), ("dust", 3.0)],
-                            _ => &[],
-                        };
-                        for (name, scale) in throws {
-                            if let Some(effect) = self.cfg.effects.effect_named(name) {
-                                swap.particles.burst(effect, at, *scale);
-                            }
-                        }
-                    }
-                    if let Some(swap) = &mut self.swap {
-                        for (slot, shape) in &models {
-                            if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
-                                log::warn!("a piece not drawn: {e}");
-                            }
-                        }
-                    }
-                    log::info!(
-                        "the world changed at {:.1},{:.1},{:.1}: {} pieces broke off",
-                        hit.x, hit.y, hit.z, models.len()
-                    );
+                    log::info!("the world changed at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
                 }
                 None => log::info!("nothing within 150 m to change"),
             }
@@ -703,6 +692,7 @@ impl App {
                     let code = match k.trim() {
                         "F" => KeyCode::KeyF,
                         "R" => KeyCode::KeyR,
+                        "X" => KeyCode::KeyX,
                         "T" => KeyCode::KeyT,
                         "Y" => KeyCode::KeyY,
                         "Q" => KeyCode::KeyQ,
@@ -890,7 +880,7 @@ impl App {
             // (what a dig has been found to have cut loose - a tree gone
             // through at the trunk - leaves the world and comes down)
             for change in sim.breaker.fallen(false) {
-                let pieces = change.models.len();
+                let (pieces, dug) = (change.models.len(), change.dug);
                 if let Some(swap) = self.swap.as_mut() {
                     crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
                         swap.particles.burst(e, at, scale)
@@ -908,7 +898,10 @@ impl App {
                         }
                     }
                 }
-                log::info!("cut loose: it comes down in {pieces} pieces");
+                match dug {
+                    Some(ms) => log::info!("dug: {pieces} pieces broke off ({ms:.1} ms of a thread's time)"),
+                    None => log::info!("cut loose: it comes down in {pieces} pieces"),
+                }
             }
             if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
                 self.sim_said = std::time::Instant::now();
@@ -1561,7 +1554,7 @@ impl ApplicationHandler for App {
                                         log::info!("bodies cleared");
                                     }
                                 }
-                                KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyT | KeyCode::KeyY => {
+                                KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyX | KeyCode::KeyT | KeyCode::KeyY => {
                                     self.change_world(code);
                                 }
                                 KeyCode::KeyV => {

@@ -73,10 +73,44 @@ impl<'a> Reader<'a> {
 }
 
 /// A thing that has come loose: its solid voxels and what they are of,
-/// and the slight voxels that hang on it.
+/// the slight voxels that hang on it, and the box of whatever liquid it
+/// stood in (which has room to run into now).
 pub struct Loose {
     pub solid: Vec<(Cell, u8)>,
     pub slight: Vec<Cell>,
+    pub wet: Option<(Cell, Cell)>,
+}
+
+/// The voxels just outside a ball taken out of the world (middle `c`,
+/// radius `r`, voxels): those within `thick` of it. A blast's rim, to
+/// look along for what it cut loose - a ball of thirty metres has six
+/// million voxels of rim and nine hundred million of box.
+pub fn rim_of_ball(c: [f64; 3], r: f64, thick: f64) -> impl Iterator<Item = Cell> {
+    let out = r + thick;
+    let (lo, hi) = (c.map(|v| (v - out).floor() as i64 - 1), c.map(|v| (v + out).ceil() as i64 + 1));
+    (lo[2]..=hi[2]).flat_map(move |z| (lo[1]..=hi[1]).map(move |y| (y, z))).flat_map(move |(y, z)| {
+        let (dy, dz) = (y as f64 + 0.5 - c[1], z as f64 + 0.5 - c[2]);
+        let rest = dy * dy + dz * dz;
+        // (along x: from the outer ball's edge in to the inner's, on
+        // either side - or straight across, where the inner is not met)
+        let reach = (out * out - rest).max(-1.0);
+        let inner = r * r - rest;
+        let (a, b) = if reach < 0.0 {
+            (0, -1)
+        } else {
+            ((c[0] - reach.sqrt()).floor() as i64 - 1, (c[0] + reach.sqrt()).ceil() as i64 + 1)
+        };
+        let gap = if inner > 0.0 {
+            ((c[0] - inner.sqrt()).ceil() as i64 + 1, (c[0] + inner.sqrt()).floor() as i64 - 1)
+        } else {
+            (0, -1)
+        };
+        let spans = if gap.0 <= gap.1 { [(a, gap.0 - 1), (gap.1 + 1, b)] } else { [(a, b), (0, -1)] };
+        spans.into_iter().flat_map(|(a, b)| a..=b).map(move |x| [x, y, z]).filter(move |p| {
+            let d2: f64 = (0..3).map(|a| (p[a] as f64 + 0.5 - c[a]).powi(2)).sum();
+            d2 > r * r && d2 <= out * out
+        })
+    })
 }
 
 /// How far from the solid part of a thing its slight part is followed,
@@ -100,16 +134,30 @@ pub fn loose(
     most_solid: usize,
     most_slight: usize,
 ) -> Vec<Loose> {
+    let mut seeds = (lo[2] - 1..=hi[2] + 1)
+        .flat_map(|z| (lo[1] - 1..=hi[1] + 1).map(move |y| (y, z)))
+        .flat_map(|(y, z)| (lo[0] - 1..=hi[0] + 1).map(move |x| [x, y, z]))
+        .filter(|&p| beside(p));
+    loose_from(src, phase, &mut seeds, most_solid, most_slight)
+}
+
+/// As [`loose`], looking at the voxels `seeds` for things to follow.
+pub fn loose_from(
+    src: &dyn VoxelSource,
+    phase: &[Phase; 256],
+    seeds: &mut dyn Iterator<Item = Cell>,
+    most_solid: usize,
+    most_slight: usize,
+) -> Vec<Loose> {
     let mut r = Reader::new(src);
     // voxels of things found to stand, and of things found loose
     let mut held: HashSet<Cell> = HashSet::new();
     let mut taken: HashSet<Cell> = HashSet::new();
     let mut out = Vec::new();
-    for z in lo[2] - 1..=hi[2] + 1 {
-        for y in lo[1] - 1..=hi[1] + 1 {
-            for x in lo[0] - 1..=hi[0] + 1 {
-                let p = [x, y, z];
-                if !beside(p) || held.contains(&p) || taken.contains(&p) {
+    {
+        {
+            for p in seeds {
+                if held.contains(&p) || taken.contains(&p) {
                     continue;
                 }
                 let (m, ground) = r.at(p);
@@ -120,6 +168,7 @@ pub fn loose(
                 let mut seen: HashSet<Cell> = HashSet::from([p]);
                 let mut thing = vec![(p, m)];
                 let mut stands = false;
+                let mut wet: Option<(Cell, Cell)> = None;
                 let mut i = 0;
                 'thing: while i < thing.len() {
                     let (c, _) = thing[i];
@@ -129,6 +178,12 @@ pub fn loose(
                             continue;
                         }
                         let (nm, ng) = r.at(n);
+                        if nm != 0 && phase[nm as usize] == Phase::Liquid {
+                            wet = Some(match wet {
+                                Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(n[k])), [0, 1, 2].map(|k| b[k].max(n[k]))),
+                                None => (n, n),
+                            });
+                        }
                         if nm == 0 || phase[nm as usize] != Phase::Solid {
                             continue;
                         }
@@ -181,7 +236,7 @@ pub fn loose(
                     }
                 }
                 taken.extend(thing.iter().map(|t| t.0));
-                out.push(Loose { solid: thing, slight });
+                out.push(Loose { solid: thing, slight, wet });
             }
         }
     }

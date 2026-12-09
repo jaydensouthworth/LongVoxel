@@ -262,6 +262,11 @@ impl WorldVoxels {
 
     /// Every liquid voxel of the box `lo..=hi`, given to `f`.
     pub fn liquid_in(&mut self, lo: [i64; 3], hi: [i64; 3], mut f: impl FnMut([i64; 3])) {
+        let chunks = (0..3).map(|a| (hi[a].div_euclid(CHUNK) - lo[a].div_euclid(CHUNK) + 1).max(0) as u128).product::<u128>();
+        if chunks > 512 {
+            // (a large box: not chunk by chunk)
+            return self.liquid_where(lo, hi, &|_, _| true, &mut |p| f(p));
+        }
         self.prepare(&[(lo, hi)]);
         let (k0, k1) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
         for kz in k0[2]..=k1[2] {
@@ -287,6 +292,74 @@ impl WorldVoxels {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// As [`WorldVoxels::liquid_in`], of a box that may be very large:
+    /// only cubes of voxels that `may(lo, hi)` says are worth looking
+    /// into, and that the source does not say are empty or solid all
+    /// through, are looked into. (A crater thirty metres across is asked
+    /// about along its rim, where the rim is in water - not through its
+    /// million chunks.)
+    pub fn liquid_where(
+        &mut self,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        may: &dyn Fn([i64; 3], [i64; 3]) -> bool,
+        f: &mut dyn FnMut([i64; 3]),
+    ) {
+        const TOP: i64 = CHUNK * 64;
+        let (k0, k1) = (lo.map(|v| v.div_euclid(TOP)), hi.map(|v| v.div_euclid(TOP)));
+        for z in k0[2]..=k1[2] {
+            for y in k0[1]..=k1[1] {
+                for x in k0[0]..=k1[0] {
+                    self.liquid_cube([x * TOP, y * TOP, z * TOP], TOP, lo, hi, may, f);
+                }
+            }
+        }
+    }
+
+    fn liquid_cube(
+        &mut self,
+        o: [i64; 3],
+        size: i64,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        may: &dyn Fn([i64; 3], [i64; 3]) -> bool,
+        f: &mut dyn FnMut([i64; 3]),
+    ) {
+        let top = o.map(|v| v + size - 1);
+        if (0..3).any(|a| top[a] < lo[a] || o[a] > hi[a]) || !may(o, top) {
+            return;
+        }
+        if size > CHUNK {
+            match self.source.classify(o, size) {
+                RegionClass::Empty => return,
+                RegionClass::Solid(m) if self.phase[m as usize] != Phase::Liquid => return,
+                _ => {}
+            }
+            let s = size / 4;
+            for i in 0..64i64 {
+                self.liquid_cube([o[0] + (i & 3) * s, o[1] + ((i >> 2) & 3) * s, o[2] + (i >> 4) * s], s, lo, hi, may, f);
+            }
+            return;
+        }
+        let c = self.chunk(o.map(|v| v.div_euclid(CHUNK)));
+        let mx = match &*c {
+            Chunk::Empty | Chunk::Solid(_) => return,
+            Chunk::Liquid(_) => None,
+            Chunk::Mixed(mx) => Some(mx),
+        };
+        let (a, b) = ([0, 1, 2].map(|i| lo[i].max(o[i]) - o[i]), [0, 1, 2].map(|i| hi[i].min(top[i]) - o[i]));
+        for z in a[2]..=b[2] {
+            for y in a[1]..=b[1] {
+                let row = mx.map_or(u16::MAX, |m| m.liquid[(y + 16 * z) as usize]);
+                for x in a[0]..=b[0] {
+                    if (row >> x) & 1 != 0 {
+                        f([o[0] + x, o[1] + y, o[2] + z]);
                     }
                 }
             }

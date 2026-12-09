@@ -116,6 +116,27 @@ impl Flow {
         });
     }
 
+    /// A ball has been taken out of the world (middle `c`, radius `r`,
+    /// voxels): the liquid at its rim has room to run into. (Looked for
+    /// along the rim only: see `WorldVoxels::liquid_where`.)
+    pub fn disturbed_ball(&mut self, voxels: &mut WorldVoxels, c: [f64; 3], r: f64) {
+        use voxel_engine::edit::{Cover, Shape};
+        self.heads.clear();
+        let (inner, outer) = (Shape::Ball { c, r }, Shape::Ball { c, r: r + 2.0 });
+        let (lo, hi) = outer.bounds();
+        let awake = &mut self.awake;
+        voxels.liquid_where(
+            lo,
+            hi,
+            &|a, b| outer.cover(a, b) != Cover::None && inner.cover(a, b) != Cover::All,
+            &mut |p| {
+                if outer.holds(p) && !inner.holds(p) {
+                    awake.insert(p);
+                }
+            },
+        );
+    }
+
     fn roll(&mut self) -> u32 {
         // (xorshift: which way a voxel tries first)
         self.rng ^= self.rng << 13;
@@ -421,6 +442,15 @@ pub fn world_changed(world: &mut World, lo: Cell, hi: Cell) {
 /// The liquid in and beside the voxels `lo..=hi` is looked at again (if
 /// this simulation has liquids that run): for whoever has told the rest
 /// of the simulation already, of a larger box perhaps.
+/// As [`disturbed`], of a ball taken out of the world (voxels).
+pub fn disturbed_ball(world: &World, c: [f64; 3], r: f64) {
+    if world.has_resource::<Flow>() {
+        let mut flow = world.resource_mut::<Flow>();
+        let mut voxels = world.resource_mut::<WorldVoxels>();
+        flow.disturbed_ball(&mut voxels, c, r);
+    }
+}
+
 pub fn disturbed(world: &World, lo: Cell, hi: Cell) {
     if world.has_resource::<Flow>() {
         let mut flow = world.resource_mut::<Flow>();

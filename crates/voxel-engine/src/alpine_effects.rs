@@ -88,6 +88,8 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
     const MOTES: usize = 4;
     const SPARKS: usize = 5;
     const SPARK_BITS: usize = 6;
+    // (and of the dust a spade throws up: what a lump of debris knocks up)
+    const DUST: usize = 7;
     // Leaves the storm tears from the trees. Each begins on a tree (found
     // by a ray down from above the forest) where a gust is passing, is
     // carried off by the wind - a dash, at the speed it goes - comes down
@@ -332,6 +334,125 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         rubble("turf", [0.36, 0.44, 0.20]),
         rubble("snow", [0.93, 0.95, 0.97]),
     ];
+    // What a great blast throws: lumps the size of four voxels, to be
+    // seen from as far off as the blast is (bits of one voxel are not),
+    // and its cloud - smoke in puffs a metre and more across that rolls
+    // up and hangs, dust that spreads low and wide. Sized for a crater
+    // eight metres across; whoever blasts scales them to the blast.
+    let debris = |name: &str, c: [f32; 3]| ParticleEffect {
+        name: format!("debris {name}"),
+        shape: EmitShape::Sphere(4.0),
+        burst: 170,
+        life_s: [2.5, 7.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.7,
+        speed: [5.0, 21.0],
+        gravity: 9.8,
+        drag: 0.05,
+        collide: Collide::Bounce(0.25),
+        rest_s: 2.5,
+        size_m: [0.25, 0.25],
+        color: [[c[0], c[1], c[2], 1.0], [c[0], c[1], c[2], 1.0], [c[0], c[1], c[2], 0.0]],
+        color_mid_at: 0.9,
+        lit: 1.0,
+        range_m: 3000.0,
+        collide_m: 500.0,
+        clear_s: 0.35,
+        // (where a lump comes down it knocks up dust)
+        on_hit: Some((DUST, 1)),
+        ..Default::default()
+    };
+    let debrises = [
+        debris("earth", [0.36, 0.27, 0.18]),
+        debris("rock", [0.50, 0.50, 0.50]),
+        debris("sand", [0.76, 0.70, 0.55]),
+        debris("snow", [0.93, 0.95, 0.97]),
+    ];
+    // (a flash, gone in a quarter of a second; a ball of fire that
+    // swells, rises and goes dark; smoke that goes up in a column and
+    // drifts off; dust that boils up off the whole of the crater)
+    let blast_flash = ParticleEffect {
+        name: "blast flash".into(),
+        shape: EmitShape::Sphere(1.2),
+        burst: 70,
+        life_s: [0.12, 0.3],
+        direction: [0.0, 1.0, 0.0],
+        spread: 1.0,
+        speed: [10.0, 30.0],
+        drag: 5.0,
+        collide: Collide::None,
+        size_m: [1.6, 0.6],
+        color: [[1.0, 0.97, 0.8, 1.0], [1.0, 0.8, 0.35, 0.9], [1.0, 0.45, 0.1, 0.0]],
+        color_mid_at: 0.4,
+        glow: 1.0,
+        lit: 0.0,
+        range_m: 4000.0,
+        near_m: 2.0,
+        ..Default::default()
+    };
+    let blast_fire = ParticleEffect {
+        name: "blast fire".into(),
+        shape: EmitShape::Sphere(2.2),
+        burst: 300,
+        life_s: [0.5, 1.5],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.8,
+        speed: [4.0, 17.0],
+        gravity: -3.5,
+        drag: 2.2,
+        turbulence: 3.0,
+        collide: Collide::None,
+        size_m: [0.7, 1.9],
+        color: [[1.0, 0.78, 0.3, 1.0], [0.95, 0.33, 0.06, 0.9], [0.12, 0.11, 0.1, 0.0]],
+        color_mid_at: 0.45,
+        glow: 0.7,
+        lit: 0.0,
+        range_m: 4000.0,
+        near_m: 2.5,
+        ..Default::default()
+    };
+    let blast_smoke = ParticleEffect {
+        name: "blast smoke".into(),
+        shape: EmitShape::Sphere(2.6),
+        burst: 420,
+        life_s: [4.0, 11.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.5,
+        speed: [3.0, 15.0],
+        gravity: -2.0,
+        drag: 0.8,
+        wind: 1.0,
+        turbulence: 3.0,
+        collide: Collide::None,
+        size_m: [0.8, 3.0],
+        color: [[0.09, 0.085, 0.08, 0.95], [0.26, 0.25, 0.24, 0.7], [0.5, 0.5, 0.5, 0.0]],
+        color_mid_at: 0.25,
+        lit: 0.85,
+        range_m: 4000.0,
+        near_m: 3.0,
+        ..Default::default()
+    };
+    let blast_dust = ParticleEffect {
+        name: "blast dust".into(),
+        shape: EmitShape::Disc(5.0),
+        burst: 380,
+        life_s: [2.0, 6.0],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.75,
+        speed: [1.0, 7.0],
+        gravity: 0.8,
+        drag: 1.6,
+        wind: 0.7,
+        turbulence: 2.0,
+        collide: Collide::None,
+        size_m: [0.5, 1.4],
+        color: [[0.50, 0.44, 0.33, 0.6], [0.56, 0.50, 0.40, 0.35], [0.6, 0.55, 0.47, 0.0]],
+        color_mid_at: 0.35,
+        lit: 1.0,
+        range_m: 4000.0,
+        near_m: 3.0,
+        ..Default::default()
+    };
     let meadow = [spawn[0] - 20.0, spawn[2] - 8.0];
     let meadow_y = source.height_m(meadow[0], meadow[1], 1.0).0;
     let mut emitters = vec![
@@ -414,6 +535,8 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         particle_effects: [leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits, dust, smoke]
             .into_iter()
             .chain(rubbles)
+            .chain(debrises)
+            .chain([blast_flash, blast_fire, blast_smoke, blast_dust])
             .collect(),
         emitters,
     }

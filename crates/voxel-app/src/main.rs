@@ -609,6 +609,21 @@ fn stream_test(
             streamer.rebuild(0, lo, hi);
         }
         settle("four larger changes", t1, before);
+        // Changes too large to keep voxel by voxel (`edit::Shape`): a
+        // crater eighteen metres across near by, a hill put half into
+        // it, and a crater sixty metres across six hundred metres off,
+        // which is drawn in cells of a metre and more.
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        let near = [eye[0] - 30.0, ground(eye[0] - 30.0, eye[2] + 20.0), eye[2] + 20.0];
+        let far = [eye[0] + 420.0, ground(eye[0] + 420.0, eye[2] - 430.0), eye[2] - 430.0];
+        for (centre, radius, mat) in [(near, 9.0, 0), ([near[0] + 8.0, near[1] - 1.0, near[2]], 4.0, stone), (far, 30.0, 0)] {
+            let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(centre), radius * near_units, mat));
+            let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
+            streamer.rebuild(0, lo, hi);
+        }
+        settle("two craters and a hill, kept as shapes", t1, before);
+        log::info!("edits kept: {:?} (blocks of voxels, of them mixed, shapes)", edits.read(|l| l.size()));
         // And something put in the air and taken away again - a ball of
         // water poured, that has since run off: nothing of it may be left
         // in the tree. (It is put, taken in, and then removed a slice at
@@ -1243,34 +1258,20 @@ fn main() -> Result<()> {
             let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             let dir = Vec3::new(cy * cp, sp, sy * cp);
-            match breaker.look(cam_pos, dir, 200.0) {
+            match breaker.look(cam_pos, dir, 600.0) {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
-                    let change = breaker.dig(hit, args.dig, 2.0 + 3.0 * args.dig, 96);
-                    for (slot, shape) in &change.models {
-                        let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
-                        if models.len() <= index {
-                            models.resize(index + 1, shape.clone());
-                        }
-                        models[index] = shape.clone();
-                    }
-                    streamer.rebuild(0, change.lo, change.hi);
-                    renderer.note_changed_box(change.lo, change.hi);
+                    breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });
                     // (and throws up what the viewer's dig does - when the
                     // simulation sets off: see LV_SIM_AFTER)
-                    for (name, scale) in if args.dig >= 1.5 { &[("smoke", 1.0), ("dust", 3.0)][..] } else { &[("dust", 1.0)][..] } {
+                    for (name, scale) in scene_sim::dig_throws(args.dig) {
                         if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
-                            bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], *scale));
+                            bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], scale));
                         }
                     }
-                    scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
-                    log::info!(
-                        "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms)",
-                        args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
-                    );
-                    change.apply(&mut sim.world);
-                    // ... and what the dig cut loose (waited for here: a
-                    // run without a window is to be the same every time)
+                    // The dig's own change and what it cut loose (waited
+                    // for here: a run without a window is to be the same
+                    // every time).
                     for change in breaker.fallen(true) {
                         for (slot, shape) in &change.models {
                             let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
@@ -1282,15 +1283,21 @@ fn main() -> Result<()> {
                         streamer.rebuild(0, change.lo, change.hi);
                         renderer.note_changed_box(change.lo, change.hi);
                         scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
-                        log::info!(
-                            "cut loose: it comes down in {} pieces ({:.1} ms after the dig began)",
-                            change.models.len(),
-                            t.elapsed().as_secs_f64() * 1e3
-                        );
+                        match change.dug {
+                            Some(ms) => log::info!(
+                                "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms; edits kept: {:?})",
+                                args.dig, hit.x, hit.y, hit.z, change.models.len(), ms, edits.read(|l| l.size())
+                            ),
+                            None => log::info!(
+                                "cut loose: it comes down in {} pieces ({:.1} ms after the dig began)",
+                                change.models.len(),
+                                t.elapsed().as_secs_f64() * 1e3
+                            ),
+                        }
                         change.apply(&mut sim.world);
                     }
                 }
-                None => log::warn!("--dig: nothing within 200 m of where the camera looks"),
+                None => log::warn!("--dig: nothing within 600 m of where the camera looks"),
             }
         }
         let library = models;
