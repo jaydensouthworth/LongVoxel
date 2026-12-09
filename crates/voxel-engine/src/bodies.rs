@@ -169,7 +169,7 @@ impl BodyRenderer {
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
 
-            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(16)];
+            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(24)];
             let layouts = [frame_layout, set_layout];
             let layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
@@ -365,7 +365,7 @@ impl BodyRenderer {
                     &[frame_set, self.set],
                     &[],
                 );
-                let pass = [(parity * RELIGHT_MAX) as u32, 0, 0, 0];
+                let pass = [(parity * RELIGHT_MAX) as u32, 0, 0, 0, 0, 0];
                 d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
                 d.cmd_dispatch(cb, self.relit[parity] * 8, 1, 1);
             }
@@ -436,8 +436,14 @@ impl BodyRenderer {
                 area.offset.x as f32,
                 area.offset.y as f32,
             ];
-            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
-            d.cmd_draw(cb, 36, count, 0, first as u32);
+            // their shadows on the world, then the bodies (body.frag)
+            for mode in [1u32, 0] {
+                let mut push = [0u8; 24];
+                push[..16].copy_from_slice(bytemuck::cast_slice(&pass));
+                push[16..20].copy_from_slice(&mode.to_ne_bytes());
+                d.cmd_push_constants(cb, self.layout, STAGES, 0, &push);
+                d.cmd_draw(cb, 36, count, 0, first as u32);
+            }
             d.cmd_end_rendering(cb);
         }
     }

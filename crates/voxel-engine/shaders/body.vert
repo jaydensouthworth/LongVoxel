@@ -5,7 +5,17 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "frame.glsl"
+#include "svo.glsl"
 #include "body_common.glsl"
+
+layout(push_constant) uniform Pass {
+    vec2 target;
+    vec2 origin;
+    uint mode; // 0: the bodies; 1: their shadows on the world (body.frag)
+} pp;
+
+// How far a body's shadow is looked for, voxels (four metres).
+const float SHADOW_REACH = 64.0;
 
 layout(location = 0) flat out uint vInst;
 layout(location = 1) flat out float vFacing;
@@ -26,14 +36,53 @@ void main() {
     c[(a + 2) % 3] = q.y;
     vec3 nl = vec3(0.0);
     nl[a] = far * 2.0 - 1.0;
-    vec3 W = b.pos.xyz + turn(b.rot, c * dims * VOXEL_M - b.com.xyz);
+    vec3 W, nw;
+    bool none = false;
+    if (pp.mode == 1u) {
+        // For its shadow: a box along the sun's rays, as wide as the body
+        // is seen from the sun, from the body to where its shadow falls -
+        // every point it can shade is in it. (A box in the body's own
+        // axes that held the body and its furthest shadow was three
+        // times the body each way with the sun aslant; one as wide as
+        // the body's longest diagonal, fourteen times a plank's own
+        // width. The pixels of such boxes were most of a millisecond.)
+        vec3 s = pc.sun.xyz;
+        vec3 u = normalize(abs(s.y) < 0.99 ? cross(s, vec3(0.0, 1.0, 0.0)) : cross(s, vec3(1.0, 0.0, 0.0)));
+        vec3 w = cross(s, u);
+        vec3 lo = vec3(1e9), hi = vec3(-1e9);
+        for (int i = 0; i < 8; i++) {
+            vec3 corner = turn(b.rot, vec3(i & 1, (i >> 1) & 1, i >> 2) * dims * VOXEL_M - b.com.xyz);
+            vec3 q = vec3(dot(corner, u), dot(corner, w), dot(corner, s));
+            lo = min(lo, q);
+            hi = max(hi, q);
+        }
+        lo.xy -= VOXEL_M;
+        hi.xy += VOXEL_M;
+        // ... and no further than there is anything for it to fall on: a
+        // ray from its middle, away from the sun, says how far that is.
+        // (With nothing within reach - a body in the air - there is no
+        // box at all.)
+        float reach = SHADOW_REACH * VOXEL_M + hi.z - lo.z;
+        Hit under = traceSVO(0u, pc.misc.y, (pc.pos.xyz + b.pos.xyz) / VOXEL_M, -s, 0.002, 0.0, reach / VOXEL_M, 1e30, 1e30);
+        none = !under.valid;
+        float far = min(under.t * VOXEL_M + hi.z - lo.z + 0.5, reach);
+        W = b.pos.xyz + u * mix(lo.x, hi.x, c.x) + w * mix(lo.y, hi.y, c.y) + s * (c.z > 0.5 ? hi.z : -far);
+        nw = nl.x * u + nl.y * w + nl.z * s;
+    } else {
+        W = b.pos.xyz + turn(b.rot, c * dims * VOXEL_M - b.com.xyz);
+        nw = turn(b.rot, nl);
+    }
     vec3 v = vec3(dot(W, pc.right.xyz), dot(W, pc.up.xyz), dot(W, pc.forward.xyz));
     vec2 proj = vec2(1.0 / (pc.params.x * pc.params.y), -1.0 / pc.params.x);
     gl_Position = vec4(v.xy * proj, 0.5 * v.z, v.z);
+    // (no sun, or nothing to fall on: no shadow)
+    if (pp.mode == 1u && (pc.sun.y <= 0.02 || none)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vInst = uint(gl_InstanceIndex);
     // Only the faces turned away from the eye are drawn: one fragment a
     // pixel, and there is one even with the eye inside the box.
-    vFacing = dot(turn(b.rot, nl), W);
+    vFacing = dot(nw, W);
+    // (a face turned toward the eye is not drawn: it has no pixels at all)
+    if (vFacing <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 
     // how much of the sky the body sees (bodylight.comp): sixteen rays
     uint slot = uint(b.com.w) * LIGHT_WORDS;

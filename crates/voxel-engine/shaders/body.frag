@@ -8,8 +8,15 @@
 // Drawn onto the finished frame, every pixel every frame, and so always
 // where the body is - nothing of it is carried over from frames before
 // (but what light reaches it past the world: bodylight.comp).
-// Not yet: its shadow on the world, its image in water, itself seen
-// through water.
+// Before the bodies, their shadows on the world (mode 1): the box a
+// body's shadow can lie in is rasterised the same way, and where the
+// world's surface in a pixel has the body between it and the sun - and
+// the sun does reach the body there - the frame's colour is taken down to
+// what the sky alone would light. Decided for the voxel the surface
+// belongs to, not the pixel: a shadow in voxels, as the world's are.
+//
+// Not yet: a body's shadow on another body, its image in water, itself
+// seen through water.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -21,9 +28,13 @@
 // this frame's depths, along the ray, in voxels (resolve.comp)
 layout(binding = 5, r32f) uniform readonly image2D tOut;
 
+// this frame's picture, as it will be shown (resolve.comp)
+layout(binding = 0, rgba16f) uniform readonly image2D frameColor;
+
 layout(push_constant) uniform Pass {
     vec2 target;
     vec2 origin;
+    uint mode;
 } pp;
 
 layout(location = 0) flat in uint vInst;
@@ -72,6 +83,54 @@ vec3 nonzero(vec3 d) {
     return mix(d, vec3(1e-7), lessThan(abs(d), vec3(1e-7)));
 }
 
+// The curve of atmo.glsl's tonemap() (without its exposure), and back.
+vec3 toDisplay(vec3 x) {
+    x = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    return pow(x, vec3(1.0 / 2.2));
+}
+
+vec3 fromDisplay(vec3 c) {
+    vec3 y = pow(clamp(c, 0.0, 0.999), vec3(2.2));
+    vec3 A = 2.43 * y - 2.51, B = 0.59 * y - 0.03, C = 0.14 * y;
+    return (-B - sqrt(max(B * B - 4.0 * A * C, 0.0))) / (2.0 * A);
+}
+
+// A body's shadow on what the frame shows in this pixel.
+void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
+    ivec2 ip = ivec2(at * pc.params.zw);
+    float scene = imageLoad(tOut, ip).r;
+    if (scene > 1e29) discard;
+    // the middle of the empty cell the surface is seen from: one answer
+    // for all the pixels of a voxel's face
+    vec3 eye = pc.pos.xyz / VOXEL_M;
+    vec3 cell = floor(eye + rd * scene - rd * 0.02) + 0.5;
+    vec3 from = (unturn(b.rot, (cell - eye) * VOXEL_M - b.pos.xyz) + b.com.xyz) / VOXEL_M;
+    vec3 sl = nonzero(unturn(b.rot, pc.sun.xyz));
+    vec3 inv = 1.0 / sl;
+    vec3 ta = -from * inv, tb = (vec3(dims) - from) * inv;
+    vec3 tmn = min(ta, tb), tmx = max(ta, tb);
+    float t0 = max(max(tmn.x, tmn.y), max(tmn.z, 0.0));
+    float t1 = min(min(tmx.x, tmx.y), tmx.z);
+    if (t1 <= t0) discard;
+    int axis = 0;
+    float tHit;
+    ivec3 hit;
+    if (!march(m, dims, from, sl, inv, t0, axis, tHit, hit)) discard;
+    // (where the world keeps the sun from the body, it keeps it from what
+    // lies behind the body too: that shadow is in the picture already)
+    ivec3 lc = clamp(ivec3(floor((vec3(hit) + 0.5) / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
+    if ((bodyLight[uint(b.com.w) * LIGHT_WORDS + uint(lc.x + 8 * lc.y + 64 * lc.z)] & 1u) == 0u) discard;
+    // from what sun and sky light to what the sky lights (as a level
+    // surface has them: which way this one faces is not known here)
+    vec3 sky = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.85;
+    vec3 sun = pc.sunColor.rgb * max(pc.sun.y, 0.15);
+    vec3 lit = fromDisplay(imageLoad(frameColor, ip).rgb);
+    outColor = vec4(toDisplay(lit * (sky / (sky + sun))), 1.0);
+    // (so that a second body's shadow on the same place changes nothing,
+    // and a body in front is drawn over it)
+    gl_FragDepth = scene / (scene + 256.0);
+}
+
 void main() {
     if (vFacing <= 0.0) discard;
     BodyInst b = insts[vInst];
@@ -82,6 +141,10 @@ void main() {
     vec2 uv = at * 2.0 - 1.0;
     uv.y = -uv.y;
     vec3 rd = cameraRay(uv);
+    if (pp.mode == 1u) {
+        shadow(b, m, dims, at, rd);
+        return;
+    }
     vec3 ro = (unturn(b.rot, -b.pos.xyz) + b.com.xyz) / VOXEL_M;
     vec3 rl = nonzero(unturn(b.rot, rd));
     vec3 inv = 1.0 / rl;
