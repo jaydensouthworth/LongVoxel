@@ -1,6 +1,7 @@
 pub mod alpine;
 pub mod alpine_effects;
 pub mod atmosphere;
+pub mod bodies;
 pub mod cache;
 pub mod effects;
 pub mod gpu;
@@ -36,6 +37,9 @@ pub mod shaders {
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
+    pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
+    pub const BODY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.vert.spv"));
+    pub const BODY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.frag.spv"));
     pub const PARTICLE_VERT: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.vert.spv"));
     pub const PARTICLE_FRAG: &[u8] =

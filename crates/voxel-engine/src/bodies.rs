@@ -1,0 +1,459 @@
+//! Bodies: voxels that are not part of the world's tree. Each is a small
+//! grid of its own (a *model*: a crate, a boulder), placed and turned
+//! anywhere, any number of times - whatever moves in a scene.
+//!
+//! They are drawn onto the finished frame (`body.vert`, `body.frag`): the
+//! rasteriser finds the pixels a body's box covers, and in each the eye's
+//! ray is walked through the body's grid. So a body costs what it covers
+//! of the screen, is exactly where it is in every frame, and needs
+//! nothing of the tree's machinery. The renderer is told what to draw and
+//! where; what the bodies are and how they move is not its business.
+//!
+//! What light reaches a body past the world is kept from frame to frame
+//! (`bodylight.comp`), by the slot a body is given: worked out again for
+//! those that have moved, and for the rest in turn.
+
+use crate::gpu::{Buffer, Gpu, Image};
+use anyhow::{Context, Result};
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use gpu_allocator::MemoryLocation;
+
+/// Most bodies drawn in a frame.
+pub const MAX_BODIES: usize = 4096;
+/// Most models.
+pub const MAX_MODELS: usize = 64;
+/// Words of voxels (four to a word) all models may have between them.
+const MODEL_WORDS: usize = 1 << 19;
+const MODEL_HEAD: usize = 4 * MAX_MODELS;
+/// Words of light kept for a body (body_common.glsl).
+const LIGHT_WORDS: usize = 512;
+/// Most bodies whose light is worked out in a frame (520 rays each).
+const RELIGHT_MAX: usize = 96;
+/// A body lying still has its light looked at again this often, frames.
+const RELIGHT_EVERY: u64 = 512;
+
+/// One body to draw.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
+pub struct BodyInstance {
+    /// Its centre of mass, metres from the camera.
+    pub pos: [f32; 3],
+    /// Which model (as given to `set_models`).
+    pub model: f32,
+    /// How it is turned (quaternion x y z w).
+    pub rot: [f32; 4],
+    /// Its centre of mass, metres from its grid's corner.
+    pub com: [f32; 3],
+    /// A number below [`MAX_BODIES`] that is this body's and no other's
+    /// for as long as it is drawn: what is remembered of it from frame
+    /// to frame is kept under it.
+    pub slot: f32,
+}
+
+pub struct BodyRenderer {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    models: Buffer,
+    /// This frame's bodies and last frame's (two frames may be in flight).
+    insts: Buffer,
+    depth: Image,
+    model_count: usize,
+    light_pipeline: vk::Pipeline,
+    light: Buffer,
+    /// Each frame's list of bodies to light (two may be in flight), and
+    /// how many are on it.
+    relight: Buffer,
+    relit: [u32; 2],
+    /// By slot: where its body was (and which) when its light was last
+    /// worked out, and in which frame.
+    lit: Vec<(u64, u64)>,
+    frame: u64,
+}
+
+/// Which body is where, turned how: the same for as long as it lies
+/// still (to a millimetre: where it is from the camera changes with the
+/// camera, and comes back to the same place in the world only so nearly).
+fn where_key(cam: &[f64; 3], b: &BodyInstance) -> u64 {
+    let mut h = b.model.to_bits() as u64;
+    for a in 0..3 {
+        let mm = ((cam[a] + b.pos[a] as f64) * 1000.0).round() as i64 as u64;
+        h = h.rotate_left(21) ^ mm.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    for w in b.rot {
+        h = h.rotate_left(13) ^ w.to_bits() as u64;
+    }
+    h
+}
+
+const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::VERTEX.as_raw()
+        | vk::ShaderStageFlags::FRAGMENT.as_raw()
+        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+);
+
+impl BodyRenderer {
+    /// `frame_layout`: the layout of the trace renderer's descriptor sets;
+    /// `format` and `extent`: of the images bodies will be drawn onto.
+    pub fn new(
+        gpu: &mut Gpu,
+        frame_layout: vk::DescriptorSetLayout,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<Self> {
+        let models = gpu.create_buffer(
+            "body-models",
+            ((MODEL_HEAD + MODEL_WORDS) * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let insts = gpu.create_buffer(
+            "body-instances",
+            (2 * MAX_BODIES * std::mem::size_of::<BodyInstance>()) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let depth = gpu.create_depth_image("body-depth", extent.width.max(1), extent.height.max(1))?;
+        let light = gpu.create_buffer(
+            "body-light",
+            (MAX_BODIES * LIGHT_WORDS * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let relight = gpu.create_buffer(
+            "body-relight",
+            (2 * RELIGHT_MAX * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let raw_light = light.raw;
+        gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
+        unsafe {
+            let d = &gpu.device;
+            let bindings = [0u32, 1, 2, 3].map(|b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(STAGES)
+            });
+            let set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 4,
+                }]),
+                None,
+            )?;
+            let set = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]),
+            )?[0];
+            let infos = [&models, &insts, &light, &relight]
+                .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.raw).offset(0).range(vk::WHOLE_SIZE)]);
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(b, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(b as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
+                .collect();
+            d.update_descriptor_sets(&writes, &[]);
+
+            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(16)];
+            let layouts = [frame_layout, set_layout];
+            let layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
+                None,
+            )?;
+            let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
+            let vert = gpu.create_shader_module(crate::shaders::BODY_VERT)?;
+            let frag = gpu.create_shader_module(crate::shaders::BODY_FRAG)?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vert).name(entry),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(frag)
+                    .name(entry),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly =
+                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample =
+                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::LESS);
+            // (the image's fourth component is left as it is)
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
+                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
+            )];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let formats = [format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(&formats)
+                .depth_attachment_format(depth.format);
+            let pipeline = d
+                .create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::GraphicsPipelineCreateInfo::default()
+                        .stages(&stages)
+                        .vertex_input_state(&vertex_input)
+                        .input_assembly_state(&assembly)
+                        .viewport_state(&viewport)
+                        .rasterization_state(&raster)
+                        .multisample_state(&multisample)
+                        .depth_stencil_state(&depth_state)
+                        .color_blend_state(&blend)
+                        .dynamic_state(&dynamic_state)
+                        .layout(layout)
+                        .push_next(&mut rendering)],
+                    None,
+                )
+                .map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(vert, None);
+            d.destroy_shader_module(frag, None);
+            let comp = gpu.create_shader_module(crate::shaders::BODY_LIGHT)?;
+            let light_pipeline = d
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(comp)
+                                .name(entry),
+                        )
+                        .layout(layout)],
+                    None,
+                )
+                .map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(comp, None);
+            Ok(Self {
+                layout,
+                pipeline,
+                set_layout,
+                pool,
+                set,
+                models,
+                insts,
+                depth,
+                model_count: 0,
+                light_pipeline,
+                light,
+                relight,
+                relit: [0; 2],
+                lit: vec![(u64::MAX, 0); MAX_BODIES],
+                frame: 0,
+            })
+        }
+    }
+
+    /// The models there are: for each, its size in voxels and a material
+    /// for every voxel (0: none), `x + dx (y + dy z)`. Call with no frame
+    /// in flight that draws bodies.
+    pub fn set_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
+        anyhow::ensure!(models.len() <= MAX_MODELS, "more than {MAX_MODELS} body models");
+        let out = self.models.mapped_slice_mut().context("body models not mapped")?;
+        let mut word = MODEL_HEAD;
+        for (i, (dims, mats)) in models.iter().enumerate() {
+            let n = (dims[0] * dims[1] * dims[2]) as usize;
+            anyhow::ensure!(mats.len() == n, "body model {i}: {} voxels for {dims:?}", mats.len());
+            let words = n.div_ceil(4);
+            anyhow::ensure!(word + words <= MODEL_HEAD + MODEL_WORDS, "body models: too many voxels");
+            let head = [word as u32, dims[0], dims[1], dims[2]];
+            out[i * 16..i * 16 + 16].copy_from_slice(bytemuck::cast_slice(&head));
+            out[word * 4..word * 4 + n].copy_from_slice(mats);
+            word += words;
+        }
+        self.model_count = models.len();
+        Ok(())
+    }
+
+    /// The bodies of the frame of `parity`, seen from `cam` (metres): how
+    /// many of them will be drawn (give it to `record`).
+    pub fn upload(&mut self, parity: usize, cam: [f64; 3], bodies: &[BodyInstance]) -> u32 {
+        let count = if self.model_count == 0 { 0 } else { bodies.len().min(MAX_BODIES) };
+        let size = std::mem::size_of::<BodyInstance>();
+        let Some(out) = self.insts.mapped_slice_mut() else { return 0 };
+        let first = parity * MAX_BODIES;
+        out[first * size..(first + count) * size].copy_from_slice(bytemuck::cast_slice(&bodies[..count]));
+
+        // whose light is worked out this frame: those that are not where
+        // they were lit, then those lit longest ago
+        self.frame += 1;
+        let frame = self.frame;
+        let mut list: Vec<(u64, u32)> = Vec::new();
+        for (i, b) in bodies[..count].iter().enumerate() {
+            let slot = b.slot as usize;
+            if slot >= MAX_BODIES {
+                continue;
+            }
+            let key = where_key(&cam, b);
+            let (was, when) = self.lit[slot];
+            let age = frame - when;
+            if was != key {
+                list.push((u64::MAX - i as u64, i as u32));
+            } else if age >= RELIGHT_EVERY {
+                list.push((age, i as u32));
+            }
+        }
+        list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        list.truncate(RELIGHT_MAX);
+        if let Some(out) = self.relight.mapped_slice_mut() {
+            for (k, (_, i)) in list.iter().enumerate() {
+                let at = (parity * RELIGHT_MAX + k) * 4;
+                out[at..at + 4].copy_from_slice(&i.to_ne_bytes());
+                let b = &bodies[*i as usize];
+                let key = where_key(&cam, b);
+                self.lit[b.slot as usize] = (key, frame);
+            }
+            self.relit[parity] = list.len() as u32;
+        } else {
+            self.relit[parity] = 0;
+        }
+        count as u32
+    }
+
+    /// Draw the `count` bodies `upload` was given for this frame onto
+    /// `target`, which is in the layout COLOR_ATTACHMENT_OPTIMAL and
+    /// shows the frame whose depths `frame_set` (the trace renderer's set
+    /// for the frame of `parity`) holds, on the part `area` of it. Before
+    /// the frame's particles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        count: u32,
+    ) {
+        let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
+            && area.offset.y as u32 + area.extent.height <= self.depth.height;
+        if count == 0 || !fits {
+            return;
+        }
+        let first = parity * MAX_BODIES;
+        unsafe {
+            if self.relit[parity] > 0 {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.layout,
+                    0,
+                    &[frame_set, self.set],
+                    &[],
+                );
+                let pass = [(parity * RELIGHT_MAX) as u32, 0, 0, 0];
+                d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
+                d.cmd_dispatch(cb, self.relit[parity] * 8, 1, 1);
+            }
+            let mem = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::UNIFORM_READ)];
+            let depth_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let img = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .dst_access_mask(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .image(self.depth.raw)
+                .subresource_range(depth_range)];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().memory_barriers(&mem).image_memory_barriers(&img),
+            );
+            let colors = [vk::RenderingAttachmentInfo::default()
+                .image_view(target)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let depth = vk::RenderingAttachmentInfo::default()
+                .image_view(self.depth.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+            d.cmd_begin_rendering(
+                cb,
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&colors)
+                    .depth_attachment(&depth),
+            );
+            d.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: area.offset.x as f32,
+                    y: area.offset.y as f32,
+                    width: area.extent.width as f32,
+                    height: area.extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            d.cmd_set_scissor(cb, 0, &[area]);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
+            let pass = [
+                area.extent.width as f32,
+                area.extent.height as f32,
+                area.offset.x as f32,
+                area.offset.y as f32,
+            ];
+            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
+            d.cmd_draw(cb, 36, count, 0, first as u32);
+            d.cmd_end_rendering(cb);
+        }
+    }
+
+    pub fn destroy(self, gpu: &mut Gpu) {
+        unsafe {
+            gpu.device.destroy_pipeline(self.pipeline, None);
+            gpu.device.destroy_pipeline(self.light_pipeline, None);
+            gpu.device.destroy_pipeline_layout(self.layout, None);
+            gpu.device.destroy_descriptor_pool(self.pool, None);
+            gpu.device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+        gpu.destroy_buffer(self.models);
+        gpu.destroy_buffer(self.insts);
+        gpu.destroy_buffer(self.light);
+        gpu.destroy_buffer(self.relight);
+        gpu.destroy_image(self.depth);
+    }
+}

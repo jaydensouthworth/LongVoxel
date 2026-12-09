@@ -1,6 +1,7 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
 mod governor;
+mod scene_sim;
 mod viewer;
 
 // The streamer builds what it generates as small heap blocks on a dozen
@@ -90,6 +91,12 @@ struct Args {
     tour_stop: Option<usize>,
     /// Leave out what the scene draws besides voxels (particles).
     no_effects: bool,
+    /// No simulation beside the viewer.
+    no_sim: bool,
+    /// Headless: bodies let fall ahead of the camera, and steps simulated
+    /// before the first frame.
+    bodies: u32,
+    sim_steps: u32,
     settle: bool,
     exact_stream: bool,
     bench_speed: f32,
@@ -147,6 +154,9 @@ fn parse_args() -> Args {
         tour: false,
         tour_stop: None,
         no_effects: false,
+        no_sim: false,
+        bodies: 0,
+        sim_steps: 360,
         settle: false,
         exact_stream: false,
         bench_speed: 40.0,
@@ -213,6 +223,9 @@ fn parse_args() -> Args {
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
             "--no-effects" => a.no_effects = true,
+            "--no-sim" => a.no_sim = true,
+            "--bodies" => a.bodies = val().parse().unwrap(),
+            "--sim-steps" => a.sim_steps = val().parse().unwrap(),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
             "--settle" => a.settle = true,
@@ -922,6 +935,17 @@ fn main() -> Result<()> {
             viewer::ViewerConfig {
                 tour: if args.tour { tour } else { Vec::new() },
                 effects,
+                sim: if args.no_sim {
+                    None
+                } else {
+                    let sim = scene_sim::SceneSim::start(near_src.clone(), &registry)?;
+                    if args.bodies > 0 {
+                        // (`--bodies <n>`: a heap of them ahead, to begin with)
+                        let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+                        sim.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5);
+                    }
+                    Some(sim)
+                },
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,
@@ -970,6 +994,34 @@ fn main() -> Result<()> {
     renderer.inner.set_environment(env);
     renderer.set_effects(&mut gpu, effects)?;
     renderer.inner.light_budget = args.light_budget;
+
+    // `--bodies <n>`: that many bodies let fall seven metres ahead of
+    // the camera and simulated for `--sim-steps` steps (six seconds,
+    // unless said) before the first frame; one step more each frame.
+    let mut bodies_sim = None;
+    if args.bodies > 0 {
+        let (mut sim, library) = scene_sim::build(near_src.clone(), &registry)?;
+        renderer.set_body_models(&scene_sim::models(&library))?;
+        let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+        let at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
+        scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
+        let began = std::time::Instant::now();
+        let (mut worst, mut total) = (0f32, 0f32);
+        for _ in 0..args.sim_steps {
+            sim.step();
+            let ms = sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms;
+            worst = worst.max(ms);
+            total += ms;
+        }
+        let st = *sim.world.resource::<voxel_sim::physics::PhysStats>();
+        log::info!(
+            "simulation: {} bodies, {} steps in {:.2} s ({:.2} ms a step, worst {:.2}); {} awake, {} contacts, {} chunks of the world asked for",
+            st.bodies, args.sim_steps, began.elapsed().as_secs_f32(),
+            total / args.sim_steps.max(1) as f32, worst, st.awake, st.contacts, st.chunks
+        );
+        bodies_sim = Some((sim, library));
+    }
+    let mut body_list = Vec::new();
 
     let cam = Camera {
         pos: cam_pos,
@@ -1038,6 +1090,12 @@ fn main() -> Result<()> {
     let mut seen_turn = 0u32;
     // one frame: tell the streamer where we are, apply what it has, render
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
+        if let Some((sim, library)) = &mut bodies_sim {
+            sim.step();
+            let snap = &sim.world.resource::<voxel_sim::runner::SnapshotOut>().0;
+            scene_sim::instances(snap, 1.0, library, camera.pos, &mut body_list);
+            renderer.set_bodies(body_list.clone());
+        }
         if streaming {
             streamer.set_camera(vec_f64(camera.pos));
             streamer.set_view(vec_f64(camera.basis().z_axis));

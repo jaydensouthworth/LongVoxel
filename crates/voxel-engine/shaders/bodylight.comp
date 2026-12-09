@@ -1,0 +1,53 @@
+#version 460
+// What light reaches a body past the world's voxels: for each of the 8 x
+// 8 x 8 cells its box is taken as, whether the sun reaches the middle of
+// the cell; and for the body as a whole, how many of sixteen rays from
+// its middle reach the sky (body_common.glsl says how it is kept). Eight
+// groups of 64 a body - a layer of cells each, a ray a cell: no ray waits
+// on another (a row of eight to a thread, one after the other, made the
+// pass 0.3 ms for eight bodies).
+//
+// Not every body every frame: those that have moved, and the rest in
+// turn (bodies.rs chooses). A body lying still keeps its light.
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 64) in;
+
+#include "frame.glsl"
+#include "svo.glsl"
+#define BODY_LIGHT_WRITE
+#include "body_common.glsl"
+
+layout(push_constant) uniform Pass {
+    uint first; // where this frame's list begins in `relight`
+} pp;
+
+void main() {
+    BodyInst b = insts[relight[pp.first + (gl_WorkGroupID.x >> 3)]];
+    vec3 dims = vec3(modelDims(uint(b.pos.w)));
+    uvec3 c = uvec3(gl_LocalInvocationID.x & 7u, gl_LocalInvocationID.x >> 3, gl_WorkGroupID.x & 7u);
+    uint at = c.x + 8u * c.y + 64u * c.z;
+    vec3 cam = pc.pos.xyz / VOXEL_M;
+    uint word = 0u;
+    if (pc.sun.y > 0.0) {
+        vec3 cell = (vec3(c) + 0.5) * (dims / 8.0);
+        vec3 w = cam + (b.pos.xyz + turn(b.rot, cell * VOXEL_M - b.com.xyz)) / VOXEL_M;
+        float cap = min(4800.0, (pc.tops.x - w.y) / pc.sun.y);
+        float vis = cap <= 1.0 ? 1.0
+            : traceOcc(0u, pc.misc.y, w, pc.sun.xyz, max(pc.sun.w, 0.004), 1.0, cap, 0.5, true);
+        if (vis > 0.5) word = 1u;
+    }
+    if (at < 16u) {
+        // the sky: rays spread over it, more of them high than low (as a
+        // level surface is lit)
+        float up = sqrt(1.0 - (float(at) + 0.5) / 16.0);
+        float ang = 2.3999632 * float(at);
+        vec3 d = vec3(sqrt(1.0 - up * up) * cos(ang), up, sqrt(1.0 - up * up) * sin(ang));
+        vec3 w = cam + b.pos.xyz / VOXEL_M;
+        float reach = min(400.0, (pc.tops.x - w.y) / max(d.y, 0.05));
+        float vis = reach <= 1.0 ? 1.0 : traceOcc(0u, pc.misc.y, w, d, 0.15, 1.0, reach, 0.5, false);
+        if (vis > 0.5) word |= 1u << 8;
+    }
+    bodyLight[uint(b.com.w) * LIGHT_WORDS + at] = word;
+}

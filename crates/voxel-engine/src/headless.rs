@@ -2,6 +2,7 @@
 
 use crate::effects::Effects;
 use crate::gpu::{Buffer, Gpu, Image};
+use crate::bodies::{BodyInstance, BodyRenderer};
 use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
@@ -15,6 +16,9 @@ pub struct HeadlessRenderer {
     /// What the scene has to draw over each frame.
     effects: Effects,
     particles: ParticleRenderer,
+    bodies: BodyRenderer,
+    /// The bodies to draw over the next frame (see `set_bodies`).
+    body_list: Vec<BodyInstance>,
     /// The frame with its effects drawn over it, when it had any (the
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
@@ -57,12 +61,13 @@ fn overlay(
     frame: vk::Image,
     present: &Image,
     particles: &ParticleRenderer,
+    bodies: (&BodyRenderer, u32),
     dset: vk::DescriptorSet,
     parity: usize,
     draws: &ParticleFrame,
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-    if draws.is_empty() {
+    if draws.is_empty() && bodies.1 == 0 {
         return;
     }
     let layers = vk::ImageSubresourceLayers {
@@ -103,6 +108,7 @@ fn overlay(
         offset: vk::Offset2D::default(),
         extent,
     };
+    bodies.0.record(d, cb, dset, parity, present.view, area, bodies.1);
     particles.record(d, cb, dset, parity, present.view, area, draws);
     layout_change(
         d,
@@ -123,6 +129,7 @@ impl HeadlessRenderer {
             MemoryLocation::GpuToCpu,
         )?;
         let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
+        let bodies = BodyRenderer::new(gpu, inner.set_layout(), HDR, vk::Extent2D { width, height })?;
         let present = gpu.create_storage_image(
             "hl-present",
             width,
@@ -137,6 +144,8 @@ impl HeadlessRenderer {
             readback,
             effects: Effects::default(),
             particles,
+            bodies,
+            body_list: Vec::new(),
             present,
             overlaid: false,
             frames: 0,
@@ -152,6 +161,16 @@ impl HeadlessRenderer {
         Ok(())
     }
 
+    /// The models bodies are drawn from (see `BodyRenderer::set_models`).
+    pub fn set_body_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
+        self.bodies.set_models(models)
+    }
+
+    /// The bodies to draw over the frames from now on.
+    pub fn set_bodies(&mut self, bodies: Vec<BodyInstance>) {
+        self.body_list = bodies;
+    }
+
     fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
         let p = setup.camera.pos;
         let draws = self.particles.prepare(
@@ -164,7 +183,7 @@ impl HeadlessRenderer {
             self.inner.wind_speed(),
             setup.clearance_vox * crate::VOXEL_SIZE_M,
         )?;
-        self.overlaid = !draws.is_empty();
+        self.overlaid = !draws.is_empty() || !self.body_list.is_empty();
         self.frames += 1;
         Ok(draws)
     }
@@ -175,6 +194,10 @@ impl HeadlessRenderer {
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
         let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
+        let eye = setup.camera.pos;
+        let body_count =
+            self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
+        let bodies = &self.bodies;
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
@@ -183,7 +206,7 @@ impl HeadlessRenderer {
             });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;
@@ -202,6 +225,10 @@ impl HeadlessRenderer {
     ) -> Result<PassTimes> {
         let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
+        let eye = setup.camera.pos;
+        let body_count =
+            self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
+        let bodies = &self.bodies;
         let inner = &mut self.inner;
         if !packets.is_empty() {
             inner.note_world_changed();
@@ -217,7 +244,7 @@ impl HeadlessRenderer {
                 });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, inner.frame_set(parity), parity, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;
@@ -279,6 +306,7 @@ impl HeadlessRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         self.particles.destroy(gpu);
+        self.bodies.destroy(gpu);
         self.inner.destroy(gpu);
         gpu.destroy_buffer(self.readback);
         gpu.destroy_image(self.present);

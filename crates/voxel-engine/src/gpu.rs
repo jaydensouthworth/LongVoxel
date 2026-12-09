@@ -267,6 +267,30 @@ impl Gpu {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
+        self.create_image_2d(name, width, height, format, usage, vk::ImageAspectFlags::COLOR)
+    }
+
+    /// A depth buffer to draw into.
+    pub fn create_depth_image(&mut self, name: &str, width: u32, height: u32) -> Result<Image> {
+        self.create_image_2d(
+            name,
+            width,
+            height,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageAspectFlags::DEPTH,
+        )
+    }
+
+    fn create_image_2d(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image> {
         unsafe {
             let image = self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -301,7 +325,7 @@ impl Gpu {
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
                     .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        aspect_mask: aspect,
                         base_mip_level: 0,
                         level_count: 1,
                         base_array_layer: 0,

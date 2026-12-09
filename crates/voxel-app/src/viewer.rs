@@ -51,6 +51,9 @@ pub struct ViewerConfig {
     pub tour: Vec<voxel_engine::alpine_effects::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
+    /// The scene's simulation, if it runs one: its bodies are drawn, and
+    /// G throws one, H drops a heap, J clears them.
+    pub sim: Option<crate::scene_sim::SceneSim>,
     pub world: WorldInfo,
     /// Keep the LOD centred on the camera (off: the world stays as built).
     pub streaming: bool,
@@ -78,6 +81,8 @@ struct SwapCtx {
     /// been copied there (particles).
     views: Vec<vk::ImageView>,
     particles: voxel_engine::particles::ParticleRenderer,
+    /// What draws the simulation's bodies onto the frame.
+    bodies: voxel_engine::bodies::BodyRenderer,
     extent: vk::Extent2D,
     render_done: Vec<vk::Semaphore>, // per swapchain image
     /// Can two images be held at once - one being drawn to while the one
@@ -179,6 +184,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         phases: Vec::with_capacity(4096),
         draw_end: Instant::now(),
         recent: std::collections::VecDeque::new(),
+        body_list: Vec::new(),
+        sim_said: std::time::Instant::now(),
         dumped: false,
         exit_requested: false,
         tour_on,
@@ -228,6 +235,10 @@ struct App {
     draw_end: Instant,
     /// The last few frames' cameras and clearances (diagnostics).
     recent: std::collections::VecDeque<(voxel_engine::types::Camera, f32)>,
+    /// This frame's bodies (see `ViewerConfig::sim`), and when the
+    /// simulation last said how it is doing.
+    body_list: Vec<voxel_engine::bodies::BodyInstance>,
+    sim_said: std::time::Instant,
     dumped: bool,
     last_report: Instant,
     time0: Instant,
@@ -357,12 +368,22 @@ impl App {
                 self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
                 format.format,
             )?;
+            let mut bodies = voxel_engine::bodies::BodyRenderer::new(
+                gpu,
+                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
+                format.format,
+                extent,
+            )?;
+            if let Some(sim) = &self.cfg.sim {
+                bodies.set_models(&crate::scene_sim::models(&sim.library))?;
+            }
             self.swap = Some(SwapCtx {
                 loader,
                 swapchain,
                 images,
                 views,
                 particles,
+                bodies,
                 extent,
                 render_done,
                 two_held,
@@ -382,6 +403,7 @@ impl App {
                     gpu.device.destroy_image_view(v, None);
                 }
                 swap.particles.destroy(gpu);
+                swap.bodies.destroy(gpu);
                 swap.loader.destroy_swapchain(swap.swapchain, None);
             }
         }
@@ -663,6 +685,24 @@ impl App {
             renderer.wind_speed(),
             setup.clearance_vox * voxel_engine::VOXEL_SIZE_M,
         )?;
+        // ... and the simulation's bodies, where they are at this moment
+        self.body_list.clear();
+        if let Some(sim) = &self.cfg.sim {
+            let st = sim.frame(self.cam.pos, &mut self.body_list);
+            if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
+                self.sim_said = std::time::Instant::now();
+                log::info!(
+                    "simulation: {} bodies ({} awake), {} contacts, {:.2} ms a step",
+                    st.bodies, st.awake, st.contacts, st.step_ms
+                );
+            }
+        }
+        let eye = self.cam.pos;
+        let body_count = self.swap.as_mut().unwrap().bodies.upload(
+            renderer.next_parity(),
+            [eye.x as f64, eye.y as f64, eye.z as f64],
+            &self.body_list,
+        );
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 
@@ -821,7 +861,7 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, || {
-                if draws.is_empty() {
+                if draws.is_empty() && body_count == 0 {
                     return;
                 }
                 let to_draw = vk::ImageMemoryBarrier2::default()
@@ -840,6 +880,15 @@ impl App {
                     cb,
                     &vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&to_draw)),
+                );
+                swap.bodies.record(
+                    d,
+                    cb,
+                    renderer.frame_set(parity),
+                    parity,
+                    swap.views[img_idx as usize],
+                    shown_at,
+                    body_count,
                 );
                 swap.particles.record(
                     d,
@@ -1159,6 +1208,28 @@ impl ApplicationHandler for App {
                                             [ahead.x as f64, ahead.y as f64, ahead.z as f64],
                                             1.0,
                                         );
+                                    }
+                                }
+                                KeyCode::KeyG => {
+                                    // throw a body where the camera looks
+                                    if let Some(sim) = &self.cfg.sim {
+                                        let kind = sim.throw(self.cam.pos, self.cam.basis().z_axis);
+                                        log::info!("thrown: {kind}");
+                                    }
+                                }
+                                KeyCode::KeyH => {
+                                    // a heap of them, let fall ahead
+                                    if let Some(sim) = &self.cfg.sim {
+                                        let ahead = self.cam.basis().z_axis;
+                                        let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
+                                        sim.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                                        log::info!("a heap of 40 bodies, 7 m ahead");
+                                    }
+                                }
+                                KeyCode::KeyJ => {
+                                    if let Some(sim) = &self.cfg.sim {
+                                        sim.clear();
+                                        log::info!("bodies cleared");
                                     }
                                 }
                                 KeyCode::KeyV => {
