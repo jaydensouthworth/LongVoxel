@@ -95,6 +95,10 @@ pub struct PassTimes {
     /// What the frame does before its first pass (resets, clears): not a
     /// pass, and not in `total`.
     pub setup: f64,
+    /// Between the last pass and what is drawn over the frame: in the
+    /// viewer, the frame's copy to the image it is shown in. Not in
+    /// `total`.
+    pub copy: f64,
 }
 
 impl PassTimes {
@@ -1631,6 +1635,7 @@ impl TraceRenderer {
             resolve: ms(6, 7),
             effects: ms(9, 10),
             setup: ms(8, 0),
+            copy: ms(7, 9),
         }))
     }
 

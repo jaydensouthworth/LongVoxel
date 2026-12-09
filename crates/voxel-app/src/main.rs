@@ -341,6 +341,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         resolve: m(|t| t.resolve),
         effects: m(|t| t.effects),
         setup: m(|t| t.setup),
+        copy: m(|t| t.copy),
     }
 }
 
