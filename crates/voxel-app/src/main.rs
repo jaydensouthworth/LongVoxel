@@ -103,6 +103,8 @@ struct Args {
     /// `--blast-test <n>`: no picture - n great blasts side by side where
     /// the camera looks, and what the simulation costs after each.
     blast_test: u32,
+    /// `--dig-row <n>`: `--dig` n times over, side by side.
+    dig_row: u32,
     dig: f32,
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless).
@@ -179,6 +181,7 @@ fn parse_args() -> Args {
         no_sim: false,
         bodies: 0,
         blast_test: 0,
+        dig_row: 1,
         dig: 0.0,
         pour: 0.0,
         bridge: 0.0,
@@ -260,6 +263,7 @@ fn parse_args() -> Args {
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--blast-test" => a.blast_test = val().parse().unwrap(),
+            "--dig-row" => a.dig_row = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
@@ -500,7 +504,7 @@ fn blast_test(
 ) -> Result<()> {
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(edits, registry, library.models.len())?;
+    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
     let began = std::time::Instant::now();
     let mut steps_all = 0u32;
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
@@ -551,6 +555,11 @@ fn blast_test(
     }
     run(&mut sim, &breaker, 600, "ten seconds on");
     let wall = began.elapsed().as_secs_f32();
+    log::info!(
+        "{} things that came down whole still lie as bodies; the edit layer holds {:?} (chunks, of mixed materials, shapes)",
+        sim.world.read::<voxel_sim::rubble::Fallen>().len(),
+        edits.read(|l| l.size()),
+    );
     log::info!(
         "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
         steps_all as f32 / 60.0,
@@ -1370,9 +1379,11 @@ fn main() -> Result<()> {
                 None => log::warn!("--pour: nothing within 200 m of where the camera looks"),
             }
         }
-        if args.dig > 0.0 {
+        // (`--dig-row <n>`: n of them side by side, a few degrees apart)
+        for k in 0..if args.dig > 0.0 { args.dig_row.max(1) } else { 0 } {
             let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
+            let (sy, cy) = (args.yaw_deg + (k as f32 - (args.dig_row.max(1) as f32 - 1.0) * 0.5) * 6.0).to_radians().sin_cos();
             let dir = Vec3::new(cy * cp, sp, sy * cp);
             match breaker.look(cam_pos, dir, 600.0) {
                 Some((hit, _)) => {

@@ -300,7 +300,7 @@ fn a_piece_at_rest_becomes_ground_again() {
         matters: matters(),
         voxels: WorldVoxels::new(edits.clone(), phases()),
     });
-    s.add_plugin(RubblePlugin(Settling { edits: edits.clone(), after_s: 1.0, most: 4, changed: changed.clone() }));
+    s.add_plugin(RubblePlugin(Settling { edits: edits.clone(), after_s: 1.0, most: 4, changed: changed.clone(), writing: Default::default() }));
     // a wooden block let fall askew, and a ball beside it that is no rubble
     let shape = Arc::new(VoxelShape::cuboid([8, 6, 8], WOOD, 600.0));
     let e = s.world.spawn(BodyBundle::new(shape.clone(), 0, DVec3::new(3.0, 0.8, 3.0), Quat::from_rotation_z(0.5)));

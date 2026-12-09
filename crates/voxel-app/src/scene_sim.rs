@@ -24,7 +24,7 @@ use voxel_sim::VOXEL_M;
 /// `Change::apply`).
 const BODIES_MOST: usize = 2400;
 /// ... and of those, the most that are things come down whole (trees).
-const WHOLES_MOST: usize = 24;
+const WHOLES_MOST: usize = 96;
 
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
@@ -232,11 +232,12 @@ impl Change {
         let pieces = self.bodies.len() - wholes;
         let share = (1.0 - about as f32 / 750.0).clamp(0.2, 1.0);
         let room = BODIES_MOST.saturating_sub(about).max(24).min(wholes + (pieces as f32 * share) as usize);
-        // No more than so many things that came down whole lie about:
-        // past that the longest fallen go. (A fallen tree stays a body -
-        // it cannot yet be made world again as rubble is - and ten
-        // blasts in a forest felled seventy-four: most of what drawing
-        // the bodies cost, and of the simulation's slow steps.)
+        // No more than so many things that came down whole are bodies at
+        // once: past that the longest fallen go. (Only a guard now: a
+        // fallen tree is world again a second or two after it comes to
+        // rest - `rubble::Fallen`. When it stayed a body, ten blasts in
+        // a forest felled seventy-four: most of what drawing the bodies
+        // cost, and of the simulation's slow steps.)
         if wholes > 0 {
             let mut lying: Vec<_> =
                 world.read::<RigidBody>().iter().filter(|(_, b)| b.model >= prefab).map(|(e, _)| e).collect();
@@ -252,9 +253,13 @@ impl Change {
         for b in bodies {
             // (... but for what came down whole: it lies as it fell)
             let whole = b.body.model >= prefab;
+            let model = b.body.model;
             let e = world.spawn(b);
             if settles && !whole {
                 world.insert(e, voxel_sim::rubble::Rubble::default());
+            } else if settles {
+                // (and it is forest floor again once it lies still)
+                world.insert(e, voxel_sim::rubble::Fallen::of(model - prefab));
             }
         }
     }
@@ -268,9 +273,13 @@ pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<(
     let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
     sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
         edits: edits.clone(),
-        after_s: 1.5,
-        most: 4,
+        // (a piece is ground again a second after it comes to rest, and
+        // eight of them a step: the sooner, the fewer are bodies to step
+        // and to draw while a hillside is coming down)
+        after_s: 1.0,
+        most: 8,
         changed: changed.clone(),
+        writing: Default::default(),
     }));
     let liquids = *sim.world.resource::<voxel_sim::data::LiquidDefs>();
     let mut flow = liquids.flow(edits);

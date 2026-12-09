@@ -147,7 +147,7 @@ impl GasRenderer {
             // own detail is no finer than shows.
             let cell_px = p.cell_m * 0.5 / view.tan * height_px / near_m.max(0.05);
             let mut sub = (p.cell_m / 0.25).round().clamp(4.0, 16.0);
-            while sub > 1.0 && (cell_px / sub < 3.5 || p.cell_m / sub < 0.99 * crate::VOXEL_SIZE_M) {
+            while sub > 1.0 && (cell_px / sub < 5.0 || p.cell_m / sub < 0.99 * crate::VOXEL_SIZE_M) {
                 sub *= 0.5;
             }
             out.lo[n] = [low[0], low[1], low[2], p.cell_m];

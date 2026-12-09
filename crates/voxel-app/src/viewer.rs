@@ -956,7 +956,11 @@ impl App {
                 if let Some(streamer) = &self.streamer {
                     streamer.rebuild(0, lo, hi);
                 }
-                renderer.note_changed_box(lo, hi);
+                // (experiment: LV_QUIET_SETTLE leaves the picture's
+                // history alone where rubble has settled)
+                if std::env::var_os("LV_QUIET_SETTLE").is_none() {
+                    renderer.note_changed_box(lo, hi);
+                }
             }
             // (what a dig has been found to have cut loose - a tree gone
             // through at the trunk - leaves the world and comes down)
@@ -1000,6 +1004,10 @@ impl App {
         );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
+        // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn)
+        if std::env::var_os("LV_NO_GAS_DRAW").is_some() {
+            self.gas_list.clear();
+        }
         let gases =
             self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list, renderer.height as f32);
         renderer.set_gases(gases);
