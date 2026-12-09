@@ -43,10 +43,12 @@ pub enum Chunk {
     Mixed(Box<Mixed>),
 }
 
+use voxel_engine::edit::Keyed;
+
 pub struct WorldVoxels {
     source: Arc<dyn VoxelSource + Send + Sync>,
     phase: [Phase; 256],
-    chunks: HashMap<[i64; 3], Arc<Chunk>>,
+    chunks: HashMap<[i64; 3], Arc<Chunk>, Keyed>,
     /// Most chunks kept; past it, all are let go and asked for again as
     /// they are needed.
     pub capacity: usize,
@@ -56,7 +58,7 @@ pub struct WorldVoxels {
 
 impl WorldVoxels {
     pub fn new(source: Arc<dyn VoxelSource + Send + Sync>, phase: [Phase; 256]) -> Self {
-        Self { source, phase, chunks: HashMap::new(), capacity: 1 << 17, built: 0 }
+        Self { source, phase, chunks: HashMap::default(), capacity: 1 << 17, built: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -171,7 +173,7 @@ impl WorldVoxels {
     pub fn prepare(&mut self, boxes: &[([i64; 3], [i64; 3])]) {
         use rayon::prelude::*;
         let mut missing: Vec<[i64; 3]> = Vec::new();
-        let mut asked = std::collections::HashSet::new();
+        let mut asked = std::collections::HashSet::<[i64; 3], Keyed>::default();
         for &(min, max) in boxes {
             let (k0, k1) = (min.map(|v| v.div_euclid(CHUNK)), max.map(|v| v.div_euclid(CHUNK)));
             for z in k0[2]..=k1[2] {
@@ -195,7 +197,7 @@ impl WorldVoxels {
             // the same step, one by one. (Five hundred pieces of three
             // blasts flying: six to nine thousand chunks in one step,
             // a fifth of a second, every few seconds.)
-            let mut needed = std::collections::HashSet::new();
+            let mut needed = std::collections::HashSet::<[i64; 3], Keyed>::default();
             for &(min, max) in boxes {
                 let (k0, k1) = (min.map(|v| v.div_euclid(CHUNK)), max.map(|v| v.div_euclid(CHUNK)));
                 for z in k0[2]..=k1[2] {

@@ -837,6 +837,10 @@ fn step(world: &mut World) {
             if a.asleep && b.asleep {
                 continue;
             }
+            // (rubble passes through rubble: see `VoxelShape::as_rubble`)
+            if a.shape.rubble && b.shape.rubble {
+                continue;
+            }
             if a.pos.distance_squared(b.pos) < ((ra + rb) as f64).powi(2) && !sc.apart.contains(&(i.min(j), i.max(j))) {
                 sc.pairs.push((i.min(j), i.max(j)));
             }

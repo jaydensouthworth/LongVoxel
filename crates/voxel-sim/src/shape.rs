@@ -20,6 +20,9 @@ pub struct VoxelShape {
     /// Inverse of the inertia tensor about the centre of mass, in the
     /// grid's axes.
     pub inv_inertia: Mat3,
+    /// Rubble (see [`VoxelShape::as_rubble`]): it passes through other
+    /// rubble.
+    pub rubble: bool,
     /// The middle of every voxel on the surface, metres from the centre
     /// of mass: the body touches the world with a ball of half a voxel
     /// round each (see `physics`).
@@ -83,6 +86,7 @@ impl VoxelShape {
             mass: mass as f32,
             com,
             inv_inertia: Mat3::IDENTITY,
+            rubble: false,
             shell: Vec::new(),
             shell_mat: Vec::new(),
             samples: Vec::new(),
@@ -132,6 +136,39 @@ impl VoxelShape {
     }
 
     /// A full box of one material.
+    /// The same thing as rubble: a piece of what a blast broke, of which
+    /// there are hundreds at once. It touches the world at a few points
+    /// only - of the voxels of its surface, the furthest out each of
+    /// twenty-six ways - and other rubble not at all (`physics`): a heap
+    /// of it comes about by each piece becoming ground again where it
+    /// comes to rest. (With a ball for every voxel of its surface, two
+    /// hundred to a piece, finding what five hundred pieces touched was
+    /// most of a step and as many as could be stepped in time.)
+    pub fn as_rubble(mut self) -> Self {
+        let mut far: Vec<usize> = Vec::new();
+        for dz in -1i32..=1 {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let d = Vec3::new(dx as f32, dy as f32, dz as f32);
+                    let best = (0..self.shell.len()).max_by(|&a, &b| self.shell[a].dot(d).total_cmp(&self.shell[b].dot(d)));
+                    if let Some(k) = best {
+                        if !far.contains(&k) {
+                            far.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        far.sort_unstable();
+        self.shell = far.iter().map(|&k| self.shell[k]).collect();
+        self.shell_mat = far.iter().map(|&k| self.shell_mat[k]).collect();
+        self.rubble = true;
+        self
+    }
+
     pub fn cuboid(size: [u32; 3], mat: u8, density: f32) -> Self {
         Self::from_fn(size.map(|s| s.max(1)), |_, _, _| mat, |_| density).unwrap()
     }

@@ -855,12 +855,22 @@ fn step(world: &mut World) {
         let voxels = world.resource::<WorldVoxels>();
         let dt = time.dt * every as f32;
         let mut stats = GasStats::default();
-        for (e, v) in volumes.iter_mut() {
-            let Some(kind) = kinds.kinds.get(v.kind as usize) else {
+        // (each puff is its own: they are stepped side by side)
+        let mut puffs: Vec<(Entity, &mut GasVolume)> = volumes.iter_mut().collect();
+        {
+            use rayon::prelude::*;
+            let (kinds, voxels): (&GasKinds, &WorldVoxels) = (&kinds, &voxels);
+            puffs.par_iter_mut().for_each(|(_, v)| {
+                if let Some(kind) = kinds.kinds.get(v.kind as usize) {
+                    v.step(kind, dt, wind, voxels);
+                }
+            });
+        }
+        for (e, v) in puffs {
+            if kinds.kinds.get(v.kind as usize).is_none() {
                 gone.push(e);
                 continue;
-            };
-            v.step(kind, dt, wind, &voxels);
+            }
             // (thinned to where none of it shows)
             if v.mass < 0.05 {
                 gone.push(e);
@@ -889,12 +899,22 @@ fn extract(world: &mut World) {
     }
     let kinds = world.resource::<GasKinds>();
     let sun = world.resource::<GasSun>().0;
-    for (e, v) in volumes.iter_mut() {
+    // (what is shown of each is worked out side by side)
+    let mut puffs: Vec<(Entity, &mut GasVolume)> = volumes.iter_mut().collect();
+    let shown: Vec<Option<Arc<[u8]>>> = {
+        use rayon::prelude::*;
+        let kinds: &GasKinds = &kinds;
+        puffs
+            .par_iter_mut()
+            .map(|(_, v)| {
+                let kind = kinds.kinds.get(v.kind as usize)?;
+                (v.mass > 0.0).then(|| v.shown(kind.thick, sun))
+            })
+            .collect()
+    };
+    for ((e, v), cells) in puffs.into_iter().zip(shown) {
         let Some(kind) = kinds.kinds.get(v.kind as usize) else { continue };
-        if v.mass <= 0.0 {
-            continue;
-        }
-        let cells = v.shown(kind.thick, sun);
+        let Some(cells) = cells else { continue };
         if v.shown_box().0 == v.shown_box().1 {
             // (too thin to be seen anywhere)
             continue;

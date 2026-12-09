@@ -22,7 +22,7 @@ use voxel_sim::VOXEL_M;
 
 /// The most bodies the scene's simulation is given to step (see
 /// `Change::apply`).
-const BODIES_MOST: usize = 420;
+const BODIES_MOST: usize = 2400;
 
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
@@ -619,7 +619,9 @@ impl DigJob {
         }
         for (k, grid, _) in pieces {
             let density = |m: u8| self.matters.0[m as usize].density;
-            let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
+            let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density)
+                .map(VoxelShape::as_rubble)
+            else {
                 continue;
             };
             let corner = [0, 1, 2].map(|a| grid0[a] + k[a] * PIECE);
@@ -752,7 +754,9 @@ impl DigJob {
         // foot - and comes apart as it goes.
         for (k, grid, _) in grids {
             let density = |m: u8| matters.0[m as usize].density;
-            let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
+            let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density)
+                .map(VoxelShape::as_rubble)
+            else {
                 continue;
             };
             let corner = [0, 1, 2].map(|a| lo0[a] + k[a] * PIECE);

@@ -17,6 +17,37 @@
 
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
 use std::collections::{HashMap, HashSet};
+
+/// The hash of a block's or a chunk's place. (The standard one, made to
+/// stand up to keys chosen in malice, was a tenth of the simulation's
+/// time with a dozen blasts going: every chunk it builds, and every dig's
+/// search for what has come loose, asks these maps many times over.)
+#[derive(Default, Clone, Copy)]
+pub struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut v = [0u8; 8];
+            v[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(v));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+pub type Keyed = std::hash::BuildHasherDefault<KeyHasher>;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -193,14 +224,14 @@ impl Op {
 /// shape's.)
 #[derive(Default)]
 pub struct EditLayer {
-    chunks: HashMap<[i64; 3], Box<EditChunk>>,
+    chunks: HashMap<[i64; 3], Box<EditChunk>, Keyed>,
     /// By level: the blocks of 16 * 4^level voxels that hold a changed
     /// voxel.
-    index: [HashSet<[i64; 3]>; LEVELS],
+    index: [HashSet<[i64; 3], Keyed>; LEVELS],
     ops: Vec<Op>,
     /// By level: the shapes no larger than that level's blocks (and
     /// larger than the level's below), by the blocks they are in.
-    op_blocks: [HashMap<[i64; 3], Vec<u32>>; LEVELS],
+    op_blocks: [HashMap<[i64; 3], Vec<u32>, Keyed>; LEVELS],
     op_level: [Vec<u32>; LEVELS],
     /// The box of all the shapes.
     op_bounds: Option<([i64; 3], [i64; 3])>,
