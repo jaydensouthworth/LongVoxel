@@ -547,6 +547,12 @@ struct Near {
     list: Vec<Placement>,
 }
 
+thread_local! {
+    /// Stands lately asked for: by whose placements, over which stretch.
+    static STOOD: RefCell<Vec<(usize, [i64; 2], [i64; 2], Option<Stand>)>> =
+        RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], None)).collect());
+}
+
 /// Models and where they stand: one kind of thing a scene places.
 struct Layer {
     placed: Arc<dyn Placements>,
@@ -626,40 +632,59 @@ impl Composed {
         if size <= layer.placed.list_most() {
             return None;
         }
-        layer.placed.stand([origin[0], origin[2]], [origin[0] + size, origin[2] + size])
+        // (a stretch is asked about several times running - is anything
+        // in it, in which parts, what - and over every block of the
+        // column: the last answers are kept)
+        let (min, max) = ([origin[0], origin[2]], [origin[0] + size, origin[2] + size]);
+        let who = Arc::as_ptr(&layer.placed) as *const () as usize;
+        let slot = (hash3([min[0], size, min[1]], who as u64) & 255) as usize;
+        if let Some(st) = STOOD.with(|c| {
+            let c = c.borrow();
+            let e = &c[slot];
+            (e.0 == who && e.1 == min && e.2 == max).then(|| e.3.clone())
+        }) {
+            return st;
+        }
+        let st = layer.placed.stand(min, max);
+        STOOD.with(|c| c.borrow_mut()[slot] = (who, min, max, st.clone()));
+        st
     }
 
     /// Give `f` the placements (of the layers that are listed at this
     /// size) whose models reach into the cube at `origin`.
     fn over<R>(&self, origin: [i64; 3], size: i64, f: impl FnOnce(&[Placement]) -> R) -> R {
+        // What stands over a square of ground is listed once for the
+        // square, and for small cubes the square is four metres: every
+        // cube in it, of every size up to that, at every height, is
+        // answered from the one list. (Listed for each quarter-metre
+        // footprint afresh, a forest's trees were a third of the time a
+        // world took to build.)
+        const SQUARE: i64 = 64;
+        let wide = size.max(SQUARE);
+        let at = [origin[0].div_euclid(wide) * wide, origin[2].div_euclid(wide) * wide];
         NEAR.with(|cell| {
             let mut near = cell.take();
             let me = self as *const Self as usize;
-            if !(near.world == me && near.at == [origin[0], origin[2]] && near.size == size) {
+            if !(near.world == me && near.at == at && near.size == wide) {
                 near.column.clear();
                 for layer in &self.layers {
                     if Self::stand_of(layer, origin, size).is_some() {
                         continue;
                     }
                     let from = near.column.len();
-                    let min = [origin[0] - layer.reach[0] + 1, i64::MIN / 4, origin[2] - layer.reach[2] + 1];
-                    layer.placed.within(min, [origin[0] + size, i64::MAX / 4, origin[2] + size], &mut near.column);
+                    let min = [at[0] - layer.reach[0] + 1, i64::MIN / 4, at[1] - layer.reach[2] + 1];
+                    layer.placed.within(min, [at[0] + wide, i64::MAX / 4, at[1] + wide], &mut near.column);
                     for p in &mut near.column[from..] {
                         p.model += layer.first;
                     }
                 }
-                let (models, block) = (&self.models, self.block);
-                near.column.retain(|p| {
-                    let d = models[p.model as usize].dims();
-                    [0, 2].iter().all(|&a| p.origin[a] + d[a] as i64 * block > origin[a] && p.origin[a] < origin[a] + size)
-                });
-                (near.world, near.at, near.size) = (me, [origin[0], origin[2]], size);
+                (near.world, near.at, near.size) = (me, at, wide);
             }
             let Near { column, list, .. } = &mut near;
             list.clear();
             list.extend(column.iter().filter(|p| {
-                let tall = self.models[p.model as usize].dims()[1] as i64 * self.block;
-                p.origin[1] + tall > origin[1] && p.origin[1] < origin[1] + size
+                let d = self.models[p.model as usize].dims();
+                (0..3).all(|a| p.origin[a] + d[a] as i64 * self.block > origin[a] && p.origin[a] < origin[a] + size)
             }));
             let r = f(&near.list);
             cell.replace(near);
@@ -854,20 +879,47 @@ impl VoxelSource for Composed {
                     continue;
                 }
                 let lod = self.lod(p.model);
-                for bit in 0..64usize {
-                    let k = [(bit & 3) as i64, ((bit >> 2) & 3) as i64, (bit >> 4) as i64];
-                    let c = lod.cell([0, 1, 2].map(|a| local[a] + k[a] * cell), cell);
-                    let chance = c.chance();
-                    if chance <= 0.0 {
-                        continue;
-                    }
-                    let h = hash3([0, 1, 2].map(|a| origin[a] + k[a] * cell), self.seed ^ cell as u64);
-                    if unit(h) < chance {
-                        mask |= 1u64 << bit;
-                        mats[bit] = c.pick(unit(mix(h)));
-                        placed_any = true;
-                    } else if chance > likeliest.0 {
-                        likeliest = (chance, bit, c.pick(unit(mix(h))));
+                // the cells of the block the model's box is in
+                let size = self.models[p.model as usize].dims().map(|d| d as i64 * self.block);
+                let lo = [0, 1, 2].map(|a| (-local[a]).div_euclid(cell).clamp(0, 3));
+                let hi = [0, 1, 2].map(|a| (size[a] - 1 - local[a]).div_euclid(cell).clamp(0, 3));
+                for kz in lo[2]..=hi[2] {
+                    for ky in lo[1]..=hi[1] {
+                        for kx in lo[0]..=hi[0] {
+                            let k = [kx, ky, kz];
+                            let bit = (kx + 4 * ky + 16 * kz) as usize;
+                            let at = [0, 1, 2].map(|a| local[a] + k[a] * cell);
+                            let (chance, c) = if cell <= self.block {
+                                let c = lod.cell(at, cell);
+                                (c.chance(), c)
+                            } else {
+                                // A cell larger than a block: the model's
+                                // slice at that height, as much of it as
+                                // stands over this cell's ground. (Made
+                                // from every block of the model in the
+                                // cell, each time, a forest's blocks of
+                                // sixteen metres took a quarter of a
+                                // millisecond apiece.)
+                                let band = lod.band(at[1].max(0) / cell * cell, cell);
+                                let part: f32 = [0, 2]
+                                    .iter()
+                                    .map(|&a| ((at[a] + cell).min(size[a]) - at[a].max(0)).max(0) as f32 / size[a] as f32)
+                                    .product();
+                                let cover = band.area * part / (cell * cell) as f32;
+                                (1.0 - (-cover).exp(), LodCell { cover: [0; 3], mats: band.mats, share: band.share })
+                            };
+                            if chance <= 0.0 || c.mats[0] == 0 {
+                                continue;
+                            }
+                            let h = hash3([0, 1, 2].map(|a| origin[a] + k[a] * cell), self.seed ^ cell as u64);
+                            if unit(h) < chance {
+                                mask |= 1u64 << bit;
+                                mats[bit] = c.pick(unit(mix(h)));
+                                placed_any = true;
+                            } else if chance > likeliest.0 {
+                                likeliest = (chance, bit, c.pick(unit(mix(h))));
+                            }
+                        }
                     }
                 }
             }
@@ -971,25 +1023,8 @@ impl Placements for Scatter {
     }
 
     fn stand(&self, min: [i64; 2], max: [i64; 2]) -> Option<Stand> {
-        // (a stretch is asked about three times running - is anything
-        // in it, in which parts, what - so the last answers are kept)
-        let slot = (hash3([min[0], max[0] - min[0], min[1]], self.seed ^ 0x57A) & 255) as usize;
-        if let Some(st) = STANDS.with(|c| {
-            let c = c.borrow();
-            let e = &c[slot];
-            (e.0 == self.seed && e.1 == min && e.2 == max).then(|| e.3.clone())
-        }) {
-            return Some(st);
-        }
-        let st = self.stand_new(min, max);
-        STANDS.with(|c| c.borrow_mut()[slot] = (self.seed, min, max, st.clone()));
-        Some(st)
+        Some(self.stand_new(min, max))
     }
-}
-
-thread_local! {
-    static STANDS: RefCell<Vec<(u64, [i64; 2], [i64; 2], Stand)>> =
-        RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], Stand::default())).collect());
 }
 
 impl Scatter {

@@ -93,6 +93,7 @@ struct Args {
     no_effects: bool,
     /// The scene's ground alone, without what it places over it.
     no_placed: bool,
+    placed_forest: bool,
     /// No simulation beside the viewer.
     no_sim: bool,
     /// Headless: bodies let fall ahead of the camera, and steps simulated
@@ -157,6 +158,7 @@ fn parse_args() -> Args {
         tour_stop: None,
         no_effects: false,
         no_placed: false,
+        placed_forest: false,
         no_sim: false,
         bodies: 0,
         sim_steps: 360,
@@ -227,6 +229,7 @@ fn parse_args() -> Args {
             "--no-stream" => a.no_stream = true,
             "--no-effects" => a.no_effects = true,
             "--no-placed" => a.no_placed = true,
+            "--placed-forest" => a.placed_forest = true,
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
@@ -674,7 +677,7 @@ fn main() -> Result<()> {
         format!(
             "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
             args.seed, args.depth, angle, pos.x, pos.y, pos.z,
-            if args.no_placed { "|ground only" } else { "" }
+            if args.no_placed { "|ground only" } else if args.placed_forest { "|forest placed" } else { "" }
         )
     };
     let near_params = |angle: f64| BuildParams {
@@ -692,6 +695,10 @@ fn main() -> Result<()> {
     // the ground alone: nothing placed this way is a pixel from there.)
     let world_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
         near_src.clone()
+    } else if args.placed_forest {
+        // (the forest too placed by the engine, and none of the scene's
+        // own stand-ins for it: `--placed-forest`, to compare)
+        Arc::new(voxel_engine::alpine_place::compose_all(args.seed as u64))
     } else {
         Arc::new(voxel_engine::alpine_place::compose(near_src.clone()))
     };

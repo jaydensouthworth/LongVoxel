@@ -6,8 +6,8 @@
 //! one lies, how it meets the ground, and what a slope strewn with them
 //! looks like from across the valley are the engine's business.
 
-use crate::alpine::{mat, AlpineSource, INST_VOX};
-use crate::place::{chance_of, Composed, Scatter, VoxelModel};
+use crate::alpine::{mat, tree_prefabs, AlpineSource, INST_VOX, TREE_GRID_M};
+use crate::place::{chance_of, Composed, Placement, Placements, Scatter, Stand, VoxelModel};
 use crate::source::Prefab;
 use std::sync::Arc;
 
@@ -61,8 +61,90 @@ fn boulder(which: u32) -> VoxelModel {
 /// How far a boulder sits in the ground, voxels.
 const SUNK: i64 = 6;
 
-/// The scene's ground with what it places laid over it.
+/// The scene's forest, as the placement layer takes it: where the trees
+/// stand, and how thickly. (The scene's own rule for that - a tree to a
+/// plot of six metres, as the forest's density has it, its kind by the
+/// height of the place - stays the scene's; what a tree or a hillside of
+/// them is at any size is no longer said here at all.)
+struct Forest {
+    src: Arc<AlpineSource>,
+    /// The widest tree model, metres.
+    widest: f64,
+}
+
+impl Placements for Forest {
+    fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+        // a tree's corner is half its width from its axis: the plots a
+        // tree with its corner in the box can stand in
+        let (x0, z0) = self.src.metres(min[0] as f64, min[2] as f64);
+        let (x1, z1) = self.src.metres(max[0] as f64, max[2] as f64);
+        let pad = 0.5 * self.widest + 1.0;
+        let plot = |m: f64| (m / TREE_GRID_M).floor() as i64;
+        for gz in plot(z0 - 1.0)..=plot(z1 + 2.0 * pad) {
+            for gx in plot(x0 - 1.0)..=plot(x1 + 2.0 * pad) {
+                if let Some((model, origin)) = self.src.tree_placement(gx, gz) {
+                    if (0..3).all(|a| origin[a] >= min[a] && origin[a] < max[a]) {
+                        out.push(Placement { model, origin });
+                    }
+                }
+            }
+        }
+    }
+
+    fn stand(&self, min: [i64; 2], max: [i64; 2]) -> Option<Stand> {
+        let v = self.src.voxel_m();
+        let mut st = Stand { per_area: 0.0, models: Vec::new(), ground: [f64::MAX, f64::MIN] };
+        let mut shares: [(u32, f32); 3] = [(0, 0.0); 3];
+        for (fx, fz) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+            let x = min[0] as f64 + (max[0] - min[0]) as f64 * fx;
+            let z = min[1] as f64 + (max[1] - min[1]) as f64 * fz;
+            let (mx, mz) = self.src.metres(x, z);
+            let (chance, ground, kinds) = self.src.forest_stand(mx, mz);
+            st.per_area += chance / 5.0;
+            st.ground = [st.ground[0].min(ground / v), st.ground[1].max(ground / v)];
+            if (fx, fz) == (0.5, 0.5) {
+                shares = kinds;
+            }
+        }
+        let plot = TREE_GRID_M / v;
+        st.per_area /= (plot * plot) as f32;
+        let slack = st.ground[1] - st.ground[0] + 16.0;
+        st.ground = [st.ground[0] - slack, st.ground[1] + slack];
+        st.models = shares.iter().filter(|k| k.1 > 0.0).copied().collect();
+        Some(st)
+    }
+
+    /// Trees are listed while cells are four metres or finer: a single
+    /// tree on a slope is where it stands from as far as it can be told
+    /// from its neighbours.
+    fn list_most(&self) -> i64 {
+        256
+    }
+}
+
+/// The scene's ground alone, with everything that stands on it placed by
+/// the engine: boulders, and the forest.
+pub fn compose_all(seed: u64) -> Composed {
+    let ground = Arc::new(AlpineSource::new(seed).ground_only());
+    let trees = tree_prefabs();
+    let widest = trees.iter().map(|m| m.dims()[0].max(m.dims()[2])).max().unwrap_or(1) as f64
+        * INST_VOX as f64
+        * ground.voxel_m();
+    let (models, scatter) = boulders(ground.clone());
+    Composed::over_base(ground.clone(), INST_VOX, 0x51A6)
+        .with(models, scatter)
+        .with(trees, Arc::new(Forest { src: ground, widest }))
+}
+
+/// The scene's ground - with its forest, as the scene itself draws it -
+/// and the boulders laid over it.
 pub fn compose(src: Arc<AlpineSource>) -> Composed {
+    let (models, scatter) = boulders(src.clone());
+    Composed::new(src, models, scatter, INST_VOX, 0x51A6)
+}
+
+/// The boulders: their models, and where they lie.
+fn boulders(src: Arc<AlpineSource>) -> (Vec<Arc<dyn Prefab>>, Arc<dyn Placements>) {
     let models: Vec<Arc<dyn Prefab>> = (0..5).map(|k| Arc::new(boulder(k)) as Arc<dyn Prefab>).collect();
     let v = src.voxel_m();
     let (for_density, for_ground) = (src.clone(), src.clone());
@@ -90,5 +172,5 @@ pub fn compose(src: Arc<AlpineSource>) -> Composed {
         whole_blocks: false,
         block: INST_VOX,
     };
-    Composed::new(src, models, Arc::new(scatter), INST_VOX, 0x51A6)
+    (models, Arc::new(scatter))
 }

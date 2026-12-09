@@ -98,7 +98,7 @@ pub fn materials() -> MaterialRegistry {
 /// Trees never exceed this height above ground (classify margin).
 const TREE_H_MAX: f64 = 24.0;
 /// Jittered placement grid pitch in meters.
-const TREE_GRID_M: f64 = 6.0;
+pub const TREE_GRID_M: f64 = 6.0;
 /// Trees are only resolved as geometry at cells this fine or finer;
 /// beyond that, forests tint the terrain surface instead.
 const TREE_GEOM_MAX_CELL_M: f64 = 2.0;
@@ -748,6 +748,11 @@ fn model_index(kind: u8, hidx: usize, var: usize) -> usize {
     (kind as usize * H_CLASSES + hidx) * VARIANTS + var
 }
 
+/// The forest's tree models, as the engine takes models.
+pub fn tree_prefabs() -> Vec<std::sync::Arc<dyn crate::source::Prefab>> {
+    tree_models().iter().map(|m| m.clone() as std::sync::Arc<dyn crate::source::Prefab>).collect()
+}
+
 /// Every tree model, built on first use (in parallel; a few seconds).
 fn tree_models() -> &'static [std::sync::Arc<TreeModel>] {
     static MODELS: std::sync::OnceLock<Vec<std::sync::Arc<TreeModel>>> = std::sync::OnceLock::new();
@@ -955,6 +960,10 @@ pub struct AlpineSource {
     /// World-coordinate xz rectangle whose content this source skips
     /// (the near tree owns it): x0, z0, x1, z1.
     carve: Option<[f64; 4]>,
+    /// Does this source put the forest's trees into what it answers -
+    /// their voxels, and its own stand-ins for them at coarser sizes? Not
+    /// when the trees are placed by the engine instead (`ground_only`).
+    trees: bool,
     base_octs: Vec<Octave>,     // continental swell
     mountain_octs: Vec<Octave>, // ridged ranges
     detail_octs: Vec<Octave>,   // fine surface detail
@@ -999,6 +1008,7 @@ impl AlpineSource {
             voxel_m,
             off_m: (0.0, 0.0),
             carve: None,
+            trees: true,
             base_octs: make_octaves(45_000.0, 520.0, 4, 2.1, 0.55),
             mountain_octs: make_octaves(12_000.0, 2250.0, 11, 2.05, 0.50),
             detail_octs: make_octaves(60.0, 5.0, 5, 2.2, 0.5),
@@ -1029,6 +1039,49 @@ impl AlpineSource {
     pub fn with_water_level(mut self, level_m: f64) -> Self {
         self.water_level = level_m;
         self
+    }
+
+    /// The ground alone: no trees in what this source answers, at any
+    /// size. Where they stand is still its to say (`tree_placement`,
+    /// `forest_stand`) - for the engine's placement layer, which then
+    /// makes everything of them itself (`alpine_place.rs`).
+    pub fn ground_only(mut self) -> Self {
+        self.trees = false;
+        self
+    }
+
+    /// The tree in the plot `(gx, gz)` of the forest's grid
+    /// (`TREE_GRID_M` across), if one stands there: which model (of
+    /// `tree_prefabs`) and the voxel of its corner.
+    pub fn tree_placement(&self, gx: i64, gz: i64) -> Option<(u32, [i64; 3])> {
+        self.tree_in_grid_cell(gx, gz).map(|t| (t.model, t.org))
+    }
+
+    /// The forest at a point (metres): how likely a plot there is to
+    /// hold a tree, the ground's height (m), and the three kinds of tree
+    /// that stand there with their shares - each as a model of middling
+    /// height for the place.
+    pub fn forest_stand(&self, x: f64, z: f64) -> (f32, f64, [(u32, f32); 3]) {
+        let g = self.height_m(x, z, 4.0).0;
+        let density = self.forest_at(x, z, g);
+        let chance = (density * 1.35).clamp(0.0, 1.0) as f32;
+        let treeline = self.snow_line(x, z) - 520.0;
+        let high = (1.0 - (treeline - g) / 450.0).clamp(0.0, 1.0);
+        let (larch, arolla_to) = (0.10 + 0.32 * high, 0.16 + 0.55 * high);
+        // (a tree's height is (7 + 17 u^0.8) of the place's vigour, u
+        // even over 0..1: on average 16.4 of it)
+        let h = (16.4 * self.vigor(x, z, g, density)).max(2.5);
+        let hidx = (((h - H_CLASS_MIN) / H_CLASS_STEP).round() as i64).clamp(0, H_CLASSES as i64 - 1) as usize;
+        let of = |kind: u8| model_index(kind, hidx, 0) as u32;
+        (
+            chance,
+            g,
+            [
+                (of(LARCH_K), larch as f32),
+                (of(AROLLA), (arolla_to - larch) as f32),
+                (of(SPRUCE), (1.0 - arolla_to) as f32),
+            ],
+        )
     }
 
     /// Where a column of voxels is in the scene's metres (x, z).
@@ -2397,7 +2450,7 @@ impl VoxelSource for AlpineSource {
         if y0 >= mx + 0.7 {
             // Above the terrain (0.7 m: grass blades + slack): only
             // vegetation can reach in here.
-            if y0 >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
+            if !self.trees || y0 >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
                 return RegionClass::Empty;
             }
             if size_m > TREE_CLASSIFY_MAX_M {
@@ -2468,10 +2521,10 @@ impl VoxelSource for AlpineSource {
             if y_hi <= col.floor_min {
                 return None;
             }
-            col.with_canopy(self, bx0, bz0, cell_m, far_forest);
+            col.with_canopy(self, bx0, bz0, cell_m, far_forest && self.trees);
             let forest_alt = col.h_min < FOREST_MAX_ALT_M;
             // trees that can actually reach this block (geometry mode only)
-            if !far_forest && forest_alt && y_lo < col.top_max + TREE_H_MAX {
+            if self.trees && !far_forest && forest_alt && y_lo < col.top_max + TREE_H_MAX {
                 col.with_trees(self, near, bx0, bz0, span);
                 if col.n_near as usize > NEAR_MOST {
                     // (too many to have kept: asked for again)
@@ -2647,7 +2700,12 @@ impl VoxelSource for AlpineSource {
                         mask |= 1u64 << bit;
                         terrain_cells += 1;
                         let mut m = self.material_for(hc, y_top.min(hc), slope, lie, snow, shell);
-                        if !far_forest && forestable && (m == mat::GRASS || m == mat::MEADOW) {
+                        // (the forest's floor: under trees this source
+                        // draws, only where they are drawn as trees - a
+                        // stand seen from afar is its canopy. Under trees
+                        // placed by the engine, at every size: what shows
+                        // of the ground between them is its litter.)
+                        if (!far_forest || !self.trees) && forestable && (m == mat::GRASS || m == mat::MEADOW) {
                             if density.is_nan() {
                                 // the stand varies over hundreds of
                                 // meters: one value serves a small block
@@ -2839,12 +2897,14 @@ impl VoxelSource for AlpineSource {
                         }
                     }
                 }
-                self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
-                    let l = [0, 1, 2].map(|a| (origin_vox[a] - t.org[a]) >> 4);
-                    if let Some(b) = tree_models()[t.model as usize].block(l) {
-                        mask |= b.mask25;
-                    }
-                });
+                if self.trees {
+                    self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
+                        let l = [0, 1, 2].map(|a| (origin_vox[a] - t.org[a]) >> 4);
+                        if let Some(b) = tree_models()[t.model as usize].block(l) {
+                            mask |= b.mask25;
+                        }
+                    });
+                }
                 mask
             }
             // children are instance-sized blocks: exactly what `classify`
@@ -2852,12 +2912,14 @@ impl VoxelSource for AlpineSource {
             64 => {
                 let mut p = [0f32; 256];
                 self.lattice_patch(0, li, lj, 16, &mut p);
-                self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
-                    if n_trees < trees.len() && t.reaches(origin_vox, size_vox) {
-                        trees[n_trees] = *t;
-                        n_trees += 1;
-                    }
-                });
+                if self.trees {
+                    self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
+                        if n_trees < trees.len() && t.reaches(origin_vox, size_vox) {
+                            trees[n_trees] = *t;
+                            n_trees += 1;
+                        }
+                    });
+                }
                 let full = n_trees == trees.len(); // too many to list: assume any
                 let unseen = self.unresolved(LAT_M);
                 for cz in 0..4usize {
@@ -2876,7 +2938,7 @@ impl VoxelSource for AlpineSource {
                                 mask |= bit; // water
                             } else if yl >= mx + 0.7 {
                                 // above the terrain: only a tree can be here
-                                if yl >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
+                                if !self.trees || yl >= mx + VEG_TOP_M + 0.7 || mn >= FOREST_MAX_ALT_M {
                                     continue;
                                 }
                                 let o = [
@@ -2900,7 +2962,7 @@ impl VoxelSource for AlpineSource {
     }
 
     fn instance_block(&self) -> i64 {
-        if self.voxel_m < 0.1 {
+        if self.voxel_m < 0.1 && self.trees {
             INST_VOX
         } else {
             0 // the far field has no tree geometry
@@ -2908,7 +2970,7 @@ impl VoxelSource for AlpineSource {
     }
 
     fn prefabs(&self) -> Vec<std::sync::Arc<dyn crate::source::Prefab>> {
-        if self.voxel_m >= 0.1 {
+        if self.voxel_m >= 0.1 || !self.trees {
             return Vec::new();
         }
         tree_models()
@@ -2918,6 +2980,9 @@ impl VoxelSource for AlpineSource {
     }
 
     fn instance_at(&self, origin_vox: [i64; 3]) -> Option<crate::source::InstanceRef> {
+        if !self.trees {
+            return None;
+        }
         // clear of the terrain and everything growing on it (the same test
         // `classify` uses), and inside exactly one tree
         let (mn, mx, _) = self.region_bounds(origin_vox, INST_VOX);
