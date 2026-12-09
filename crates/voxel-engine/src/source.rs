@@ -79,6 +79,19 @@ pub trait VoxelSource: Sync {
     /// produces holes; returning Mixed is always safe (just slower).
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass;
 
+    /// Is there something in the cube that [`VoxelSource::sample_block`]
+    /// gave no cell for - too slight to show in cells a quarter of its
+    /// size, there when it is looked at closer? Asked of a block that
+    /// came back empty. The tree then keeps the block, drawn as nothing,
+    /// and looks into it again as the camera nears: a block it does not
+    /// keep is never asked about again. (A source that fills cells by
+    /// how likely a ray is to meet something in them needs this: the tip
+    /// of a bough in a block of four metres is no cell of one, and is a
+    /// bough when the camera comes.) Default: no - what is empty is empty.
+    fn kept_empty(&self, _origin_vox: [i64; 3], _size_vox: i64) -> bool {
+        false
+    }
+
     /// What is there that [`VoxelSource::sample_block`] leaves out because
     /// it cannot be seen. A source may draw only the skin of what is
     /// solid - ground a few cells deep and nothing under it - and a world

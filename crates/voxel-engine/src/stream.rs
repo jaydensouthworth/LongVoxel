@@ -2696,7 +2696,11 @@ impl Worker {
         let n = &nodes[idx as usize];
         let count = mask_of(n).count_ones() as usize;
         if n.meta & META_LEAF != 0 {
-            mat_blocks.push((n.base, crate::world::leaf_bytes(mask_of(n), n.meta)));
+            // (a leaf kept with no cells has no materials to hand back)
+            let bytes = crate::world::leaf_bytes(mask_of(n), n.meta);
+            if bytes > 0 {
+                mat_blocks.push((n.base, bytes));
+            }
         } else if n.meta & META_HOMOG == 0 && !links.contains(&n.base) {
             node_blocks.push((n.base, count));
             for i in 0..count as u32 {
@@ -2728,6 +2732,14 @@ impl Worker {
                 // the instance is this record; everything below is shared
                 nodes[idx as usize] = link.node;
                 self.normals[idx as usize] = link.normal;
+            }
+            BNode::Leaf { mask, avg, class, sway, .. } if mask == 0 => {
+                // (kept though nothing is drawn in it: no materials)
+                nodes[idx as usize] = GpuNode {
+                    mask: [0, 0],
+                    base: 0,
+                    meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
+                };
             }
             BNode::Leaf { mask, mats, avg, class, sway, .. } => {
                 let off = match mats_at {

@@ -287,6 +287,12 @@ impl VoxelSource for Edited {
         self.inner.child_mask(origin_vox, size_vox)
     }
 
+    fn kept_empty(&self, origin_vox: [i64; 3], size_vox: i64) -> bool {
+        // (a voxel put into a cell fills the cell at every size: no
+        // change of this layer's is ever too slight to show)
+        self.inner.kept_empty(origin_vox, size_vox)
+    }
+
     fn buried(&self, origin_vox: [i64; 3], cell_vox: i64, mats: &mut [u8; 64]) -> u64 {
         let mut mask = self.inner.buried(origin_vox, cell_vox, mats);
         if mask != 0 && self.any.load(Ordering::Acquire) {

@@ -245,6 +245,16 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 // it stands for - the test scene's meadows do, see
                 // alpine.rs, `GRASS_SWARD`.)
             } else {
+                // (A node of its own, taken whole. It may be a block the
+                // tree keeps with nothing drawn in it - world.rs,
+                // sample_cut: clear, and of no material. It is returned
+                // as the clear thing it says it is, and whoever walks on
+                // through what is clear - traceThrough - passes it as
+                // empty. Tried, 2026-12-09, was telling it apart here and
+                // walking on: asked before the hit is written, 0.05 ms on
+                // the benchmark flight for every ray; as a return only
+                // if it is a hit, 0.2 ms; and such a block not gone into
+                // but passed at its parent's level, 0.15.)
                 uint childIdx = node.base + popBelow(node.mask, bit);
                 uint cm = nodes[childIdx].meta;
                 h.color = metaColor(cm);

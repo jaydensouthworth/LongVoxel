@@ -1069,6 +1069,33 @@ impl VoxelSource for Composed {
         RegionClass::Empty
     }
 
+    /// A block every cell of which came up empty has models in it all
+    /// the same, if any reaches into it: each cell was filled as often as
+    /// a ray through it would meet one, and none was. The tree keeps the
+    /// block, with nothing drawn in it. (Its likeliest cell was filled
+    /// instead once, so that the block was there to look into: a cube of
+    /// a metre in every block of four that a tree's boughs reach was a
+    /// tree half again as wide seen from the side, and a forest in cells
+    /// of one to four metres 8/255 darker than its voxels.)
+    fn kept_empty(&self, origin: [i64; 3], size: i64) -> bool {
+        if self.base.kept_empty(origin, size) {
+            return true;
+        }
+        if self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
+            return true;
+        }
+        // (the layers that go by how thickly their models stand: asked
+        // what they have placed, where the stand has any at this height)
+        let cell = size / 4;
+        self.layers.iter().any(|layer| {
+            let Some(st) = Self::stand_of(layer, origin, size) else { return false };
+            st.per_area > 0.0
+                && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
+                && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
+                && self.one_in(layer, origin, cell).is_some()
+        })
+    }
+
     fn buried(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
         // (models are drawn whole: what is left out is the base's)
         self.base.buried(origin, cell, mats)
@@ -1122,46 +1149,7 @@ impl VoxelSource for Composed {
                 self.strew(st, ground, origin, cell, mats, &mut mask);
             }
         });
-        if mask == 0 {
-            // A block that models are in is never left empty: one that
-            // comes back empty is not looked into again, and what is in
-            // it would be missing when the camera came near. How thickly
-            // things stand does not say whether one is here - the tops
-            // of trees on the slope below, in a block with nothing else
-            // in it, are there or not by chance. So for a block that
-            // would come back empty the layers that go by that are
-            // asked what they have placed, and a model whose box is in
-            // the block is given the cell its corner is in. (Only where
-            // the stand has any, at heights it can reach: the asking is
-            // a list of everything over the block.)
-            for layer in &self.layers {
-                let Some(st) = Self::stand_of(layer, origin, 4 * cell) else { continue };
-                let may = st.per_area > 0.0
-                    && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
-                    && (origin[1] + 4 * cell) as f64 > st.ground[0] - self.block as f64;
-                if !may {
-                    continue;
-                }
-                if let Some((bit, of)) = self.one_in(layer, origin, cell) {
-                    mask = 1u64 << bit;
-                    mats[bit] = of;
-                    break;
-                }
-            }
-        }
         self.over(origin, 4 * cell, |list| {
-            // (Should every cell of a coarse block miss, the likeliest
-            // stands for it: a block that comes back empty is never
-            // looked into again. In cells of four metres this is a
-            // forest 8/255 darker than its voxels: every block of
-            // sixteen that only treetops reach has a cube in it. Tried,
-            // 2026-12-09: the cube put where it stands on a filled cell
-            // of the block beneath, so that it hides nothing more from
-            // above - 87 117 56 for 86 116 55, of 95 124 54: seen from
-            // the side it is as much in the way. What would cure it is a
-            // block the tree keeps though nothing is drawn in it.)
-            let mut likeliest = (0f32, 0usize, 0u8);
-            let mut placed_any = false;
             for p in list {
                 let local = [0, 1, 2].map(|a| origin[a] - p.origin[a]);
                 if cell == 1 {
@@ -1209,22 +1197,22 @@ impl VoxelSource for Composed {
                             if chance <= 0.0 || c.mats[0] == 0 {
                                 continue;
                             }
-                            let h = hash3([0, 1, 2].map(|a| origin[a] + k[a] * cell), self.seed ^ cell as u64);
+                            // (each model its own throw for the cell: sixteen
+                            // bushes in a cell of four metres hide sixteen
+                            // times what one does - with one throw for the
+                            // cell they hid what the largest did)
+                            let h = hash3(
+                                [0, 1, 2].map(|a| origin[a] + k[a] * cell),
+                                self.seed ^ cell as u64 ^ mix(hash3(p.origin, 0x51AB)),
+                            );
                             let of = c.pick(unit(mix(h)));
                             if unit(h) < chance {
                                 mask |= 1u64 << bit;
                                 mats[bit] = of;
-                                placed_any = true;
-                            } else if chance > likeliest.0 {
-                                likeliest = (chance, bit, of);
                             }
                         }
                     }
                 }
-            }
-            if mask == 0 && !placed_any && likeliest.0 > 0.0 {
-                mask = 1u64 << likeliest.1;
-                mats[likeliest.1] = likeliest.2;
             }
         });
         mask
@@ -1530,8 +1518,9 @@ mod tests {
                                 leaf += (mats[i as usize] == LEAF) as u32;
                             }
                         }
-                        // a block that comes back empty holds no voxel
-                        if mask == 0 {
+                        // a block that comes back empty, and is not one
+                        // to keep and look into again, holds no voxel
+                        if mask == 0 && !w.kept_empty(o, edge) {
                             for (dx, dy, dz) in [(7, 22, 7), (7, 3, 7), (2, 22, 7)] {
                                 let p = [o[0] + dx % edge, o[1] + dy % edge, o[2] + dz % edge];
                                 assert_eq!(voxel(&w, p), 0, "block {o:?} of {cell} came back empty");
@@ -1573,7 +1562,15 @@ mod tests {
         let mut mats = [0u8; 64];
         let mut n = [0f32; 3];
         assert_ne!(w.sample_block([0, 0, 0], 16, &mut mats, &mut n), 0);
-        assert_ne!(w.sample_block([0, 0, 0], 64, &mut mats, &mut n), 0);
+        // In cells of four metres it is there as often as a line down
+        // through one would meet it - seldom - and where it is not, the
+        // block it is in is one to keep and look into again; a block it
+        // is not in, is not.
+        if w.sample_block([0, 0, 0], 64, &mut mats, &mut n) == 0 {
+            assert!(w.kept_empty([0, 0, 0], 256));
+        }
+        assert!(w.kept_empty([0, 0, 0], 64) || w.sample_block([0, 0, 0], 16, &mut mats, &mut n) != 0);
+        assert!(!w.kept_empty([1024, 0, 1024], 256));
     }
 
     #[test]
@@ -1612,10 +1609,10 @@ mod tests {
                         tinted += (mats[i] != STONE) as u32;
                     }
                 }
-                // (over it: the bushes stand in that block, and it is
-                // not empty where there is one - one cell says so)
-                let over = w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n);
-                assert!(over.count_ones() <= 1, "over the ground: {over:x}");;
+                // (over it nothing is drawn: the bushes that stand in
+                // that block show in the ground's cell - but where there
+                // is one, the block is kept to be looked into)
+                assert_eq!(w.sample_block([bx * 1024, 0, bz * 1024], 256, &mut mats, &mut n), 0, "nothing over it");
             }
         }
         let got = tinted as f32 / cells as f32;
@@ -1739,6 +1736,88 @@ mod tests {
                 cols.len() as f32 / seeds as f32,
                 lod.band(0, 4096).area / 256.0
             );
+        }
+    }
+
+    /// (to look at: what a tree hides seen from several directions, in
+    /// voxels and in metre cells each filled by its chance)
+    #[test]
+    #[ignore]
+    fn a_tree_seen_aslant() {
+        let trees = crate::alpine::tree_prefabs();
+        for which in [40usize, 90, 150] {
+            let t = &trees[which];
+            let lod = ModelLod::build(t.as_ref(), 16);
+            let d = lod.dims;
+            let n = [d[0] * 16, d[1] * 16, d[2] * 16];
+            let mut vox = vec![false; (n[0] * n[1] * n[2]) as usize];
+            let mut mats = [0u8; 64];
+            let mut nn = [0f32; 3];
+            for z in (0..n[2]).step_by(4) {
+                for y in (0..n[1]).step_by(4) {
+                    for x in (0..n[0]).step_by(4) {
+                        let mut m = t.sample_block([x, y, z], 1, &mut mats, &mut nn);
+                        while m != 0 {
+                            let b = m.trailing_zeros() as i64;
+                            m &= m - 1;
+                            vox[((x + (b & 3)) + n[0] * ((y + ((b >> 2) & 3)) + n[1] * (z + (b >> 4)))) as usize] = true;
+                        }
+                    }
+                }
+            }
+            let fine = |p: [f32; 3]| -> bool {
+                let q = p.map(|v| v.floor() as i64);
+                (0..3).all(|a| q[a] >= 0 && q[a] < n[a]) && vox[(q[0] + n[0] * (q[1] + n[1] * q[2])) as usize]
+            };
+            let mut line = format!("tree {which}:");
+            for (name, el, az) in [("from above", 90f32, 0f32), ("from the side", 0.0, 0.0), ("38 deg down", 38.0, 45.0), ("sun, 35 deg", 35.0, 200.0)] {
+                let (se, ce) = el.to_radians().sin_cos();
+                let (sa, ca) = az.to_radians().sin_cos();
+                let dir = [ce * ca, -se, ce * sa];
+                // two axes across the direction
+                let up = if se.abs() > 0.99 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let norm = |a: [f32; 3]| {
+                    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                    a.map(|v| v / l)
+                };
+                let u = norm(cross(dir, up));
+                let v = cross(dir, u);
+                let c = [n[0] as f32 * 0.5, n[1] as f32 * 0.5, n[2] as f32 * 0.5];
+                let r = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                let (mut hit_fine, mut hit_coarse) = (0u32, 0f32);
+                let seeds = 6u64;
+                let steps = (2.0 * r / 0.5) as i32;
+                let mut k = -r;
+                while k < r {
+                    let mut j = -r;
+                    while j < r {
+                        let o = [0, 1, 2].map(|a| c[a] + u[a] * j + v[a] * k - dir[a] * r);
+                        let mut f = false;
+                        let mut cells: Vec<[i64; 3]> = Vec::new();
+                        for s in 0..steps {
+                            let p = [0, 1, 2].map(|a| o[a] + dir[a] * 0.5 * s as f32);
+                            f |= fine(p);
+                            let q = p.map(|x| (x / 16.0).floor() as i64);
+                            if (0..3).all(|a| q[a] >= 0 && q[a] < d[a]) && cells.last() != Some(&q) {
+                                cells.push(q);
+                            }
+                        }
+                        hit_fine += f as u32;
+                        for seed in 0..seeds {
+                            let h = cells.iter().any(|q| {
+                                let ch = (lod.cell([q[0] * 16, q[1] * 16, q[2] * 16], 16).chance() * lod.gain(16)).min(1.0);
+                                ch > 0.0 && unit(hash3(*q, seed)) < ch
+                            });
+                            hit_coarse += h as u32 as f32 / seeds as f32;
+                        }
+                        j += 1.0;
+                    }
+                    k += 1.0;
+                }
+                line += &format!(" | {name}: {:.1} m2 in voxels, {:.1} in metre cells", hit_fine as f32 / 256.0, hit_coarse / 256.0);
+            }
+            println!("{line}");
         }
     }
 

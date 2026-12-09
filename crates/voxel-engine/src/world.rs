@@ -349,7 +349,20 @@ pub(crate) fn sample_cut(
     let mut normal = [0.0f32, 1.0, 0.0];
     let mask = src.sample_block(origin, cell, &mut mats, &mut normal);
     if mask == 0 {
-        return None;
+        // Nothing to draw. But if the source has something here too
+        // slight for cells this size, the block is kept: a leaf with no
+        // cells, which a ray walks through as through any empty block
+        // and which, taken whole from further off, lets it by (it is
+        // marked as clear, of no material: svo_walk.glsl). It is looked
+        // into again when the camera nears, as an absent block is not.
+        return (size > 4 && src.kept_empty(origin, size)).then(|| BNode::Leaf {
+            mask: 0,
+            mats: Vec::new(),
+            avg: clear_avg(0),
+            normal,
+            class: CLASS_CLEAR,
+            sway: false,
+        });
     }
     // Fully solid block -> homogeneous node. Interior material variation
     // is invisible; keep the dominant material of the top layer (the one
@@ -486,7 +499,13 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
             mask |= 1u64 << i;
             if child.class() & CLASS_CLEAR != 0 {
                 clear += 1;
-                clear_mat = child.clear_material();
+                // (of no material: a block kept with nothing drawn in
+                // it - see `sample_cut` - which names nothing where a
+                // sibling is water)
+                let m = child.clear_material();
+                if m != 0 || clear_mat == 0 {
+                    clear_mat = m;
+                }
             } else {
                 // (a transparent child's colour is not a colour)
                 let a = child.avg();
