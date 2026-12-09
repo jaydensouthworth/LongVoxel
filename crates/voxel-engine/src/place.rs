@@ -1137,9 +1137,16 @@ impl VoxelSource for Composed {
             }
         }
         self.over(origin, 4 * cell, |list| {
-            // (should every cell of a coarse block miss, the likeliest
+            // (Should every cell of a coarse block miss, the likeliest
             // stands for it: a block that comes back empty is never
-            // looked into again)
+            // looked into again. In cells of four metres this is a
+            // forest 8/255 darker than its voxels: every block of
+            // sixteen that only treetops reach has a cube in it. Tried,
+            // 2026-12-09: the cube put where it stands on a filled cell
+            // of the block beneath, so that it hides nothing more from
+            // above - 87 117 56 for 86 116 55, of 95 124 54: seen from
+            // the side it is as much in the way. What would cure it is a
+            // block the tree keeps though nothing is drawn in it.)
             let mut likeliest = (0f32, 0usize, 0u8);
             let mut placed_any = false;
             for p in list {
