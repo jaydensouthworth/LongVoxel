@@ -146,6 +146,11 @@ pub struct Sleep {
     /// Seconds it has been all but still.
     pub still_s: f32,
     pub asleep: bool,
+    /// Liquid stood within a metre of it when it was last looked for
+    /// (every step it is awake, twice a second asleep): only then can
+    /// any of it be seen through water from the air, and whoever draws
+    /// it need ask the world nothing about what of it is hidden.
+    pub wet: bool,
 }
 
 /// Everything a body needs, to spawn one with.
@@ -726,6 +731,7 @@ fn step(world: &mut World) {
     let mut sleeps = world.write::<Sleep>();
     let subs = cfg.substeps.max(1);
     let h = dt / subs as f32;
+    let step_no = world.resource::<Time>().step;
 
     sc.bodies.clear();
     sc.entities.clear();
@@ -799,16 +805,26 @@ fn step(world: &mut World) {
             [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
         )
     };
-    let boxes: Vec<([i64; 3], [i64; 3])> = sc.bodies.iter().filter(|b| !b.asleep).map(round).collect();
+    // (a body asleep is looked at twice a second, for liquid that has
+    // come to stand about it since: see `Sleep::wet`)
+    let looked = |b: &Solid| !b.asleep || (b.id as u64).wrapping_add(step_no) % 32 == 0;
+    let boxes: Vec<([i64; 3], [i64; 3])> = sc.bodies.iter().filter(|b| looked(b)).map(round).collect();
     voxels.prepare(&boxes);
     sc.windows.clear();
-    for b in sc.bodies.iter_mut() {
-        if b.asleep {
+    for (b, &e) in sc.bodies.iter_mut().zip(&sc.entities) {
+        if !looked(b) {
             sc.windows.push(None);
             continue;
         }
         let (min, max) = round(b);
         let win = voxels.window(min, max);
+        if let Some(sleep) = sleeps.get_mut(e) {
+            sleep.wet = win.any_liquid;
+        }
+        if b.asleep {
+            sc.windows.push(None);
+            continue;
+        }
         immerse(b, &win, &matters, &cfg);
         sc.windows.push(Some(win));
     }
@@ -1020,7 +1036,7 @@ fn step(world: &mut World) {
         }
         if b.asleep {
             if b.wake {
-                *sleep = Sleep::default();
+                *sleep = Sleep { wet: sleep.wet, ..Sleep::default() };
                 awake += 1;
             }
             continue;
@@ -1075,7 +1091,7 @@ pub fn wake_near(world: &World, lo: [i64; 3], hi: [i64; 3]) {
         // (how far its middle is from the box, against how far it reaches)
         let d = (lo - pose.pos).max(pose.pos - hi).max(DVec3::ZERO).length();
         if d <= body.shape.radius as f64 + 2.0 * v {
-            *sleep = Sleep::default();
+            *sleep = Sleep { wet: sleep.wet, ..Sleep::default() };
         }
     }
 }
@@ -1102,7 +1118,7 @@ pub fn blast(world: &mut World, centre: DVec3, reach: f32, speed: f32) {
         let h = e.index.wrapping_mul(0x9E37_79B9);
         let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0 - 0.5;
         vel.ang += Vec3::new(unit(0), unit(8), unit(16)) * push;
-        *sleep = Sleep::default();
+        *sleep = Sleep { wet: sleep.wet, ..Sleep::default() };
     }
 }
 
@@ -1112,6 +1128,9 @@ fn extract(world: &mut World) {
     let mut out = world.resource_mut::<SnapshotOut>();
     let (shapes, poses, prevs, sleeps) =
         (world.read::<RigidBody>(), world.read::<Pose>(), world.read::<PrevPose>(), world.read::<Sleep>());
+    // (liquid on the move may stand in the air between the eye and a
+    // body that is dry)
+    let loose = world.has_resource::<crate::fluid::Flow>() && world.resource::<crate::fluid::Flow>().awake() > 0;
     let snap = &mut out.0;
     snap.step = time.step;
     snap.dt = time.dt;
@@ -1128,6 +1147,7 @@ fn extract(world: &mut World) {
             com: body.shape.com,
             radius: body.shape.radius,
             cut: body.cut,
+            wet: sleep.wet || loose,
         });
     }
 }

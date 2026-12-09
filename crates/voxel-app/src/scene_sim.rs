@@ -1029,7 +1029,12 @@ pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: V
             below: b.cut.below,
             // (one of the world's prefabs that is moving - a tree coming
             // down - is drawn in cells of four voxels while it does)
-            spare: [(b.model >= voxel_engine::bodies::PREFAB_BASE && !b.asleep && moving(b, snap.dt)) as u32 as f32, 0.0, 0.0],
+            spare: [
+                (b.model >= voxel_engine::bodies::PREFAB_BASE && !b.asleep && moving(b, snap.dt)) as u32 as f32,
+                // (liquid stands by it: some of it may be seen through water)
+                b.wet as u32 as f32,
+                0.0,
+            ],
         });
     }
 }

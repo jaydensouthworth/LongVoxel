@@ -303,18 +303,28 @@ void main() {
     float tHit;
     ivec3 cell;
     uint mat;
-    if (!marchBody(m, dims, ro, rl, inv, t0, b, axis, tHit, cell, mat)) discard;
     ivec2 ip = ivec2(at * pc.params.zw);
     float scene = imageLoad(tOut, ip).r;
-    // Behind what the frame shows in this pixel - but if that is water,
-    // and nothing else lies between, it is seen through the water: the
-    // eye's ray is walked on from the surface as far as the body. (Not
-    // bent at the surface as the frame's own rays are: a body lying on
-    // the bed stands a little off where the bed is drawn.)
+    // Behind what the frame shows in this pixel, a body is hidden -
+    // unless what the frame shows is water. That can only be where
+    // liquid stands by the body (the simulation says so: BodyInst.more.z)
+    // or the eye is itself under water. Elsewhere a pixel all of whose
+    // body lies behind the frame is done with here, before its voxels
+    // are walked and with nothing asked of the world: with ten blasts'
+    // rubble and fallen trees in a forest those pixels, walked and asked
+    // about, were 0.05 ms of a frame.
+    bool dry = b.more.z < 0.5 && pc.light2.w < 0.5;
+    if (dry && t0 > scene) discard;
+    if (!marchBody(m, dims, ro, rl, inv, t0, b, axis, tHit, cell, mat)) discard;
+    // Seen through water: the eye's ray is walked on from the surface
+    // as far as the body. (Not bent at the surface as the frame's own
+    // rays are: a body lying on the bed stands a little off where the
+    // bed is drawn.)
     float wet = 0.0; // metres of water the body is seen through
     uint wetMat = 0u;
     if (tHit > scene) {
-        float clearT, clearLen;
+        if (dry) discard;
+        float clearT = -1.0, clearLen;
         bool clearTop;
         // First only a step past the surface: is it water at all? Where
         // it is not, the body is behind it and that is that. (The walk
@@ -322,17 +332,17 @@ void main() {
         // the frame's depth for a pixel is often that of a thing beside
         // it, a trunk the ray in fact slips past: for a fallen tree
         // lying among standing ones that was a walk through the forest
-        // for most of its pixels, and most of what bodies cost - a
-        // quarter of a millisecond of a frame with eight trees down.)
-        float first = min(tHit, scene + 16.0);
-        Hit past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), first,
-                                VOXEL_M, clearT, clearLen, wetMat, clearTop);
-        if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
-        if (first < tHit) {
-            // (water: now all the way, for what may lie between)
-            past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), tHit,
-                                VOXEL_M, clearT, clearLen, wetMat, clearTop);
+        // for most of its pixels.) Then, where it is water, all the way,
+        // for what may lie between. (One walk written here, gone through
+        // twice: written a second and a third time the pass was slower
+        // for every pixel of every body, 0.07 ms of a frame.)
+        float upTo = min(tHit, scene + 16.0);
+        for (int k = 0; k < 2; k++) {
+            Hit past = traceThrough(0u, pc.misc.y, pc.pos.xyz / VOXEL_M, rd, 0.0008, max(scene - 2.0, 0.0), upTo,
+                                    VOXEL_M, clearT, clearLen, wetMat, clearTop);
             if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
+            if (upTo >= tHit) break;
+            upTo = tHit;
         }
         wet = max(tHit - clearT, 0.0) * VOXEL_M;
     }

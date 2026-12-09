@@ -195,6 +195,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         draw_end: Instant::now(),
         recent: std::collections::VecDeque::new(),
         body_list: Vec::new(),
+        bodies_most: (0, 0),
         gas_list: Vec::new(),
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
@@ -266,6 +267,9 @@ struct App {
     /// This frame's bodies (see `ViewerConfig::sim`), and when the
     /// simulation last said how it is doing.
     body_list: Vec<voxel_engine::bodies::BodyInstance>,
+    /// The most bodies drawn in a frame, and the most of them that had
+    /// liquid by them (for the benchmark's report).
+    bodies_most: (usize, usize),
     /// The simulation's puffs of gas, as of this frame.
     gas_list: Vec<voxel_engine::gas::GasPuff>,
     sim_said: std::time::Instant,
@@ -951,6 +955,8 @@ impl App {
         self.body_list.clear();
         if let Some(sim) = &self.cfg.sim {
             let st = sim.frame(self.cam.pos, &mut self.body_list, &mut self.gas_list);
+            let by_liquid = self.body_list.iter().filter(|b| b.spare[1] > 0.5).count();
+            self.bodies_most = (self.bodies_most.0.max(self.body_list.len()), self.bodies_most.1.max(by_liquid));
             // (rubble that came to rest is world again: draw it so)
             for (lo, hi) in sim.world_changes() {
                 if let Some(streamer) = &self.streamer {
@@ -1854,6 +1860,12 @@ impl ApplicationHandler for App {
                     log::info!(
                         "BENCH the eye was reported under water in {} frames of the run; {} frames were traced without the temporal start",
                         r.wet_frames, r.unstarted_frames
+                    );
+                }
+                if self.bodies_most.0 > 0 {
+                    log::info!(
+                        "BENCH bodies: at most {} drawn in a frame, at most {} with liquid by them",
+                        self.bodies_most.0, self.bodies_most.1
                     );
                 }
                 if self.frame_gap > 0.0 {

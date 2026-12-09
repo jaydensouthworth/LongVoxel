@@ -560,6 +560,12 @@ fn blast_test(
         sim.world.read::<voxel_sim::rubble::Fallen>().len(),
         edits.read(|l| l.size()),
     );
+    {
+        let sleeps = sim.world.read::<voxel_sim::physics::Sleep>();
+        let wet = sleeps.iter().filter(|(_, s)| s.wet).count();
+        let loose = sim.world.has_resource::<voxel_sim::fluid::Flow>() && sim.world.resource::<voxel_sim::fluid::Flow>().awake() > 0;
+        log::info!("{wet} of {} bodies have liquid by them; liquid is on the move: {loose}", sleeps.len());
+    }
     log::info!(
         "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
         steps_all as f32 / 60.0,

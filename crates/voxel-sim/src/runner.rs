@@ -28,6 +28,9 @@ pub struct BodyPose {
     pub com: glam::Vec3,
     pub radius: f32,
     pub cut: crate::physics::Cut,
+    /// Some of it may be seen through liquid (see
+    /// [`crate::physics::Sleep::wet`]).
+    pub wet: bool,
 }
 
 impl BodyPose {

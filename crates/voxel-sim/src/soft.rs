@@ -432,6 +432,8 @@ fn extract(world: &mut World) {
                 com: body.shape.com,
                 radius: body.shape.radius,
                 cut: Cut::default(),
+                // (not looked for: taken to be)
+                wet: true,
             });
         }
     }
