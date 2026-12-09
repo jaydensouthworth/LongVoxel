@@ -681,8 +681,18 @@ thread_local! {
         RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], None)).collect());
 }
 
+/// A number no other layer of any world in this process has: what a
+/// thread's memos know a layer by. (Its address would do while it lives;
+/// but a world made after another is gone may lie where that one lay,
+/// and was answered with the other's placements.)
+fn fresh_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Models and where they stand: one kind of thing a scene places.
 struct Layer {
+    id: usize,
     placed: Arc<dyn Placements>,
     /// Where its models begin among all of the world's.
     first: u32,
@@ -693,6 +703,8 @@ struct Layer {
 
 /// A base source with models placed over it, as one source.
 pub struct Composed {
+    /// (see `fresh_id`)
+    id: usize,
     base: Arc<dyn VoxelSource + Send + Sync>,
     layers: Vec<Layer>,
     models: Vec<Arc<dyn Prefab>>,
@@ -714,6 +726,7 @@ impl Composed {
         assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
         assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
         Self {
+            id: fresh_id(),
             base_prefabs: base.prefabs().len() as u32,
             lods: Vec::new(),
             base,
@@ -735,7 +748,7 @@ impl Composed {
                 reach[a] = reach[a].max(d[a] as i64 * self.block);
             }
         }
-        self.layers.push(Layer { placed, first: self.models.len() as u32, reach });
+        self.layers.push(Layer { id: fresh_id(), placed, first: self.models.len() as u32, reach });
         self.lods.extend(models.iter().map(|_| OnceLock::new()));
         self.sizes.extend(models.iter().map(|m| m.dims().map(|d| d as i64 * self.block)));
         self.models.extend(models);
@@ -768,7 +781,7 @@ impl Composed {
         // in it, in which parts, what - and over every block of the
         // column: the last answers are kept)
         let (min, max) = ([origin[0], origin[2]], [origin[0] + size, origin[2] + size]);
-        let who = Arc::as_ptr(&layer.placed) as *const () as usize;
+        let who = layer.id;
         let slot = (hash3([min[0], size, min[1]], who as u64) & 255) as usize;
         if let Some(st) = STOOD.with(|c| {
             let c = c.borrow();
@@ -799,7 +812,7 @@ impl Composed {
             // again: `f` is given the placements and looks at models)
             let mut near = cell.borrow_mut();
             let near = &mut *near;
-            let me = self as *const Self as usize;
+            let me = self.id;
             if near.squares.is_empty() {
                 near.squares.resize_with(KEPT, Default::default);
                 near.wides.resize_with(KEPT, Default::default);
@@ -1656,6 +1669,76 @@ mod tests {
                 line += &format!(" | size {}: {} cells, mean chance {:.2}, cover x {:.2} y {:.2} z {:.2}", 4 << (2 * l), some.len(), mean, cover[0], cover[1], cover[2]);
             }
             println!("{line}");
+        }
+    }
+
+    /// (to look at: one of the scene's trees alone, in cells of a metre -
+    /// how many are filled, against how many its chances say)
+    #[test]
+    #[ignore]
+    fn a_tree_in_metre_cells() {
+        struct Air;
+        impl VoxelSource for Air {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+                RegionClass::Empty
+            }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                0
+            }
+        }
+        let trees = crate::alpine::tree_prefabs();
+        for which in [40usize, 90, 150] {
+            let (mut filled, mut blocks_with, mut forced_like, mut expect) = (0u32, 0u32, 0u32, 0f64);
+            let mut cols = std::collections::HashSet::new();
+            let seeds = 16u64;
+            for seed in 0..seeds {
+                let w = Composed::new(
+                    Arc::new(Air),
+                    trees.clone(),
+                    Arc::new(PlacementList::new([Placement { model: which as u32, origin: [64, 64, 64] }])),
+                    16,
+                    seed,
+                );
+                let lod = w.lod(which as u32);
+                let d = lod.dims;
+                if seed == 0 {
+                    for z in 0..d[2] {
+                        for y in 0..d[1] {
+                            for x in 0..d[0] {
+                                expect += (lod.cell([x * 16, y * 16, z * 16], 16).chance() * lod.gain(16)).min(1.0) as f64;
+                            }
+                        }
+                    }
+                }
+                let mut mats = [0u8; 64];
+                let mut n = [0f32; 3];
+                for bz in 0..(d[2] + 8) / 4 + 2 {
+                    for by in 0..(d[1] + 8) / 4 + 2 {
+                        for bx in 0..(d[0] + 8) / 4 + 2 {
+                            let m = w.sample_block([bx * 64, by * 64, bz * 64], 16, &mut mats, &mut n);
+                            filled += m.count_ones();
+                            blocks_with += (m != 0) as u32;
+                            forced_like += (m.count_ones() == 1) as u32;
+                            let mut mm = m;
+                            while mm != 0 {
+                                let bit = mm.trailing_zeros() as i64;
+                                mm &= mm - 1;
+                                cols.insert((seed, bx * 4 + (bit & 3), bz * 4 + (bit >> 4)));
+                            }
+                        }
+                    }
+                }
+            }
+            let lod = ModelLod::build(trees[which].as_ref(), 16);
+            println!(
+                "tree {which}: {} cells filled a tree ({} by its chances), in {} blocks of 4 m ({} of them with one cell); from above it covers {} m2, the voxels {} m2",
+                filled as f32 / seeds as f32,
+                expect as f32,
+                blocks_with as f32 / seeds as f32,
+                forced_like as f32 / seeds as f32,
+                cols.len() as f32 / seeds as f32,
+                lod.band(0, 4096).area / 256.0
+            );
         }
     }
 
