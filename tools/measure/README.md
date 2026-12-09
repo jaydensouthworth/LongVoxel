@@ -28,6 +28,12 @@ window; check that no other instance of the viewer holds the GPU first.
   48 m/s, 0.05% at 100, 0.95% at 180, 7.2% at 300. (Before blocks were
   ranked by how long they stay in view: 6% and 33%; before rays said
   what they met too coarse: 0.8% at 100, 7.9% at 190.)
+- `lod_truth.sh <label> <camera args>` - does a place look from afar like
+  what it is made of: one view at full detail and with every cell 4, 16
+  and 64 pixels wide, mean colour of each. (The forest placed by the
+  engine, 2026-12-09: 95 124 54 in voxels; 96 124 56, 87 115 54 and
+  86 116 55 coarser. The scene's own hand-written far forest: 95 123 56,
+  77 104 49, 50 78 40.)
 - `lod_light.sh <label> <camera args>` - is a place lit the same at one
   level of detail as at the next: the view as it is against the same view
   a level coarser, band by band (mean colour, 0-255). A difference of more
