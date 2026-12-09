@@ -268,7 +268,7 @@ struct Contact {
 /// cube's cell). A ball whose middle is inside a cube gets the nearest
 /// way out instead.
 #[inline]
-fn nearest(pv: Vec3, r: f32, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
+pub(crate) fn nearest(pv: Vec3, r: f32, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
     let c = pv.floor().as_ivec3();
     if solid(c) {
         let mut best = (f32::MAX, Vec3::ZERO);

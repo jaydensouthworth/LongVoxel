@@ -1015,3 +1015,82 @@ fn a_thing_of_coarse_cells_lies_on_the_ground_and_bears_a_crate() {
     run(&mut sim, 30);
     assert!(pose(&sim, e).pos.y > pose(&sim, c).pos.y + 0.375, "the trunk has not gone through the crate");
 }
+
+// ---- soft things ----
+
+use crate::soft::{SoftBody, SoftKind};
+
+fn soft_world() -> WorldVoxels {
+    WorldVoxels::new(Arc::new(Layers { ground: 0, water: 0 }), phases())
+}
+
+fn run_soft(body: &mut SoftBody, voxels: &mut WorldVoxels, steps: u32) {
+    for _ in 0..steps {
+        body.step(voxels, Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0, 8);
+    }
+}
+
+#[test]
+fn a_cloth_held_by_its_top_hangs_from_it() {
+    let mut voxels = soft_world();
+    let tile = Arc::new(VoxelShape::cuboid([4, 1, 4], WOOD, 300.0));
+    // two metres wide and three long, held level by one edge five metres
+    // up, and let go
+    let mut cloth = SoftBody::cloth(
+        SoftKind::default(),
+        0,
+        tile,
+        DVec3::new(0.0, 5.0, 0.0),
+        Vec3::Z,
+        Vec3::X,
+        (8, 12),
+        |_, j| j == 0,
+    );
+    assert_eq!(cloth.pieces(), 96);
+    run_soft(&mut cloth, &mut voxels, 360);
+    assert!(cloth.points.iter().all(|p| p.pos.is_finite()));
+    assert!(cloth.strain() < 0.12, "its links are {:.0}% off their length", cloth.strain() * 100.0);
+    let lowest = cloth.points.iter().map(|p| p.pos.y).fold(f64::MAX, f64::min);
+    assert!((lowest - 2.0).abs() < 0.4, "it hangs down to {lowest:.2} m (three metres under five)");
+    // the edge it is held by is where it was
+    assert!(cloth.points.iter().take(9).all(|p| (p.pos.y - 5.0).abs() < 1e-9 && p.pos.x.abs() < 1e-9));
+    // and it has all but stopped swinging
+    let fastest = cloth.points.iter().map(|p| p.vel.length()).fold(0.0f32, f32::max);
+    assert!(fastest < 1.5, "after six seconds it still moves at {fastest:.2} m/s");
+}
+
+#[test]
+fn a_cloth_let_fall_lies_on_the_ground() {
+    let mut voxels = soft_world();
+    let tile = Arc::new(VoxelShape::cuboid([4, 1, 4], WOOD, 300.0));
+    let mut cloth =
+        SoftBody::cloth(SoftKind::default(), 0, tile, DVec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::Z, (8, 8), |_, _| false);
+    run_soft(&mut cloth, &mut voxels, 300);
+    let r = 0.5 * VOXEL_M as f64;
+    for p in &cloth.points {
+        assert!(p.pos.y > r - 0.01 && p.pos.y < r + 0.03, "a point of it is {:.3} m up", p.pos.y);
+    }
+    assert!(cloth.strain() < 0.05);
+    assert!(cloth.asleep, "it has come to rest");
+}
+
+#[test]
+fn a_lump_let_fall_keeps_its_shape_on_the_ground() {
+    let mut voxels = soft_world();
+    let block = Arc::new(VoxelShape::cuboid([4, 4, 4], WOOD, 300.0));
+    // three blocks each way - three quarters of a metre - from a metre up
+    let kind = SoftKind { stretch: 2e-5, shear: 4e-5, ..SoftKind::default() };
+    let mut lump = SoftBody::lump(kind, 0, block, DVec3::new(0.0, 1.0, 0.0), [3, 3, 3]);
+    assert_eq!(lump.pieces(), 27);
+    let mut squashed = f64::MAX;
+    for _ in 0..240 {
+        run_soft(&mut lump, &mut voxels, 1);
+        let (lo, hi) = lump.points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.pos.y), hi.max(p.pos.y)));
+        assert!(lo > 0.0, "it has gone into the ground: {lo:.3} m");
+        squashed = squashed.min(hi - lo);
+    }
+    let (lo, hi) = lump.points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.pos.y), hi.max(p.pos.y)));
+    assert!(lo < 0.06, "it lies on the ground ({lo:.3} m)");
+    assert!((hi - lo) > 0.6 && (hi - lo) < 0.8, "it is {:.2} m high at rest, of 0.75", hi - lo);
+    assert!(squashed < 0.74, "it gave when it landed ({squashed:.2} m at its flattest)");
+}

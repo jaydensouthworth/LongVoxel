@@ -25,6 +25,36 @@ pub struct PhysicsDefs {
     pub materials: BTreeMap<String, MatterDef>,
     pub bodies: BTreeMap<String, BodyDef>,
     pub liquids: LiquidDefs,
+    pub soft: BTreeMap<String, SoftDef>,
+}
+
+/// A kind of soft thing (see [`crate::soft`]): the body its pieces are,
+/// and how its points and links behave.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoftDef {
+    pub piece: String,
+    pub mass: f32,
+    pub stretch: f32,
+    pub shear: f32,
+    pub bend: f32,
+    pub damping: f32,
+    pub friction: f32,
+}
+
+impl Default for SoftDef {
+    fn default() -> Self {
+        let k = crate::soft::SoftKind::default();
+        Self {
+            piece: String::new(),
+            mass: k.mass,
+            stretch: k.stretch,
+            shear: k.shear,
+            bend: k.bend,
+            damping: k.damping,
+            friction: k.friction,
+        }
+    }
 }
 
 /// How liquids run (see [`crate::fluid`]).
@@ -65,6 +95,7 @@ impl Default for PhysicsDefs {
             materials: BTreeMap::new(),
             bodies: BTreeMap::new(),
             liquids: LiquidDefs::default(),
+            soft: BTreeMap::new(),
         }
     }
 }
@@ -106,6 +137,9 @@ pub struct BodyDef {
 pub struct BodyLibrary {
     pub by_name: HashMap<String, u32>,
     pub models: Vec<Arc<VoxelShape>>,
+    /// The kinds of soft thing there are: how each behaves, and the
+    /// model its pieces are.
+    pub soft: HashMap<String, (crate::soft::SoftKind, u32)>,
 }
 
 impl BodyLibrary {
@@ -183,6 +217,22 @@ impl PhysicsDefs {
             lib.by_name.insert(name.clone(), lib.models.len() as u32);
             lib.models.push(Arc::new(shape));
         }
+        for (name, def) in &self.soft {
+            let Some(&model) = lib.by_name.get(&def.piece) else {
+                log::warn!("soft thing {name:?} is made of a body there is none of: {:?}", def.piece);
+                continue;
+            };
+            let kind = crate::soft::SoftKind {
+                spacing: lib.models[model as usize].dims[0],
+                mass: def.mass,
+                stretch: def.stretch,
+                shear: def.shear,
+                bend: def.bend,
+                damping: def.damping,
+                friction: def.friction,
+            };
+            lib.soft.insert(name.clone(), (kind, model));
+        }
         lib
     }
 
@@ -201,6 +251,7 @@ impl PhysicsDefs {
             matters,
             voxels: WorldVoxels::new(source, phase),
         });
+        sim.add_plugin(crate::soft::SoftPlugin);
         sim
     }
 }

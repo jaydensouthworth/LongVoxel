@@ -59,5 +59,20 @@
         "boulder": (shape: Ball(7.5),       material: "rock"),
         "stone":   (shape: Ball(3.5),       material: "stone"),
         "slab":    (shape: Box(24, 5, 16),  material: "stone"),
+        // (what soft things are made of: below)
+        "tile":    (shape: Box(4, 1, 4),    material: "snow"),
+        "block":   (shape: Box(4, 4, 4),    material: "moss"),
+    },
+
+    // Soft things: points a piece apart, each joined to its neighbours,
+    // and one of the bodies above riding on every square (or cube) of
+    // them - a cloth of tiles, a lump of blocks.
+    //   mass: kg a point    damping: the share of its speed a point
+    //   loses a second     friction: of its sliding on what it lies on
+    //   stretch, shear, bend: how much its links give, metres to a
+    //   newton - along the grid, across its squares, against folding
+    soft: {
+        "cloth": (piece: "tile",  mass: 0.4, stretch: 0.000001, shear: 0.00002, bend: 0.002, damping: 0.4, friction: 0.6),
+        "jelly": (piece: "block", mass: 2.0, stretch: 0.00002,  shear: 0.00004, bend: 0.0,   damping: 0.6, friction: 0.7),
     },
 )

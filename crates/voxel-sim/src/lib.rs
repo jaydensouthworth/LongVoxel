@@ -42,6 +42,7 @@ pub mod physics;
 pub mod rubble;
 pub mod runner;
 pub mod shape;
+pub mod soft;
 pub mod voxels;
 
 /// Edge of a voxel, metres.

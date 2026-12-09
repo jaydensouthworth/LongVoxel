@@ -304,6 +304,26 @@ struct App {
 
 impl App {
 
+    /// L: a cloth hung by one edge three metres over where the camera
+    /// looks. O: a lump of jelly let fall five metres ahead.
+    fn soft_thing(&mut self, code: KeyCode) {
+        let Some(sim) = &self.cfg.sim else { return };
+        let dir = self.cam.basis().z_axis;
+        let flat = glam::Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+        if code == KeyCode::KeyO {
+            sim.lump(self.cam.pos + flat * 5.0 + glam::Vec3::Y * 2.0);
+            log::info!("a lump of jelly, 5 m ahead");
+            return;
+        }
+        match sim.breaker.look(self.cam.pos, dir, 40.0) {
+            Some((_, before)) => {
+                sim.cloth(before + glam::Vec3::Y * 3.0, -flat);
+                log::info!("a cloth hung over {:.1},{:.1},{:.1}", before.x, before.y, before.z);
+            }
+            None => log::info!("nothing within 40 m to hang a cloth over"),
+        }
+    }
+
     /// A bridge of planks, jointed, from under the camera to where it
     /// looks.
     fn build_bridge(&mut self) {
@@ -715,6 +735,8 @@ impl App {
                         "R" => KeyCode::KeyR,
                         "X" => KeyCode::KeyX,
                         "K" => KeyCode::KeyK,
+                        "L" => KeyCode::KeyL,
+                        "O" => KeyCode::KeyO,
                         "H" => KeyCode::KeyH,
                         "T" => KeyCode::KeyT,
                         "Y" => KeyCode::KeyY,
@@ -733,6 +755,7 @@ impl App {
             match code {
                 KeyCode::KeyQ => return true,
                 KeyCode::KeyK => self.build_bridge(),
+                KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
                 KeyCode::KeyH => {
                     if let Some(sim) = &self.cfg.sim {
                         let ahead = self.cam.basis().z_axis;
@@ -1580,6 +1603,7 @@ impl ApplicationHandler for App {
                                     }
                                 }
                                 KeyCode::KeyK => self.build_bridge(),
+                                KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
                                 KeyCode::KeyJ => {
                                     if let Some(sim) = &self.cfg.sim {
                                         sim.clear();

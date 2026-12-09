@@ -131,6 +131,7 @@ impl Change {
     /// taken out: the slots are theirs no longer.)
     pub fn apply(self, world: &mut World) {
         voxel_sim::physics::world_changed(world, self.lo, self.hi);
+        voxel_sim::soft::wake_near(world, self.lo, self.hi);
         match self.wet {
             Wet::Nowhere => {}
             Wet::Box(lo, hi) => voxel_sim::fluid::disturbed(world, lo, hi),
@@ -793,6 +794,23 @@ fn whole_of(
     })
 }
 
+/// See [`SceneSim::cloth`].
+pub fn hang_cloth(world: &mut World, lib: &BodyLibrary, at: Vec3, toward: Vec3) {
+    let toward = Vec3::new(toward.x, 0.0, toward.z).normalize_or(Vec3::X);
+    let across = Vec3::new(toward.z, 0.0, -toward.x);
+    let corner = (at - across * 1.0).as_dvec3();
+    if let Some(cloth) = lib.cloth("cloth", corner, across, toward, (8, 12), |_, j| j == 0) {
+        world.spawn((cloth,));
+    }
+}
+
+/// See [`SceneSim::lump`].
+pub fn drop_lump(world: &mut World, lib: &BodyLibrary, at: Vec3) {
+    if let Some(lump) = lib.lump("jelly", (at - Vec3::splat(0.5)).as_dvec3(), [4, 4, 4]) {
+        world.spawn((lump,));
+    }
+}
+
 /// A bridge of planks from `from` to `to` (metres; laid level, at the
 /// height of `to`): each plank held to the next at both its ends, the
 /// first and the last to the world. It bears what is put on it, sways,
@@ -1004,6 +1022,20 @@ impl SceneSim {
     pub fn heap(&self, n: u32, at: Vec3) {
         let at = at.as_dvec3();
         self.handle.send(move |world: &mut World| drop_heap(world, n, at));
+    }
+
+    /// A cloth two metres wide and three long, held by one edge on a
+    /// rail at `at` (metres) that runs across the way `toward` (level),
+    /// and let go lying out level toward it: it swings down and hangs.
+    pub fn cloth(&self, at: Vec3, toward: Vec3) {
+        let lib = self.library.clone();
+        self.handle.send(move |world: &mut World| hang_cloth(world, &lib, at, toward));
+    }
+
+    /// A lump of jelly a metre each way, let fall from `at` (metres).
+    pub fn lump(&self, at: Vec3) {
+        let lib = self.library.clone();
+        self.handle.send(move |world: &mut World| drop_lump(world, &lib, at));
     }
 
     /// A bridge of planks from `from` to `to` ([`lay_bridge`]).

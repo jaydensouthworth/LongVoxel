@@ -108,6 +108,9 @@ struct Args {
     /// ahead and across the view, a little under the eye (`--bodies`
     /// then fall on it).
     bridge: f32,
+    /// A cloth hung, and a lump of jelly let fall, eight metres ahead.
+    cloth: bool,
+    lump: bool,
     sim_steps: u32,
     settle: bool,
     exact_stream: bool,
@@ -175,6 +178,8 @@ fn parse_args() -> Args {
         dig: 0.0,
         pour: 0.0,
         bridge: 0.0,
+        cloth: false,
+        lump: false,
         sim_steps: 360,
         settle: false,
         exact_stream: false,
@@ -253,6 +258,8 @@ fn parse_args() -> Args {
             "--dig" => a.dig = val().parse().unwrap(),
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
+            "--cloth" => a.cloth = true,
+            "--lump" => a.lump = true,
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
@@ -1241,7 +1248,7 @@ fn main() -> Result<()> {
     // breaks into pieces.
     let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
-    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 {
+    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
         if let Some(table) = near_prefabs.as_deref() {
@@ -1320,6 +1327,13 @@ fn main() -> Result<()> {
             let n = scene_sim::lay_bridge(&mut sim.world, &library, mid - half, mid + half);
             log::info!("a bridge of {n} planks, {:.1} m long", args.bridge);
             at = mid + Vec3::Y * 2.0;
+        }
+        let ahead = Vec3::new(cy, 0.0, sy);
+        if args.cloth {
+            scene_sim::hang_cloth(&mut sim.world, &library, cam_pos + ahead * 8.0 + Vec3::Y * 1.0, -ahead);
+        }
+        if args.lump {
+            scene_sim::drop_lump(&mut sim.world, &library, cam_pos + ahead * 6.0 + Vec3::new(-sy, 0.0, cy) * 2.5 + Vec3::Y * 1.0);
         }
         let library = models;
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
