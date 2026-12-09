@@ -933,7 +933,7 @@ fn step(world: &mut World) {
         }
         // (joints before contacts: what holds a thing up is solved last,
         // and holds)
-        crate::joints::begin(&sc.joints, &mut sc.bodies);
+        crate::joints::begin(&mut sc.joints, &mut sc.bodies);
         crate::joints::solve(&mut sc.joints, &mut sc.bodies, h, true);
         solve(&mut sc.contacts, &mut sc.bodies, h, true);
         for b in sc.bodies.iter_mut().filter(|b| !b.asleep) {

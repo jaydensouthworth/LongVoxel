@@ -1286,3 +1286,105 @@ fn gases_are_data_and_are_shown() {
     assert!(lit.iter().max() > lit.iter().min(), "it shades itself");
     assert!((0..3).all(|a| big.lo[a] < big.hi[a]));
 }
+
+
+// ---- joints: springs, limits, motors -------------------------------------
+
+/// How far a hinge between `e` and the world is turned.
+fn hinge_angle(sim: &Sim, joint: Entity, e: Entity) -> f32 {
+    let j = *sim.world.get::<Joint>(joint).unwrap();
+    j.angle(pose(sim, e).rot, Quat::IDENTITY)
+}
+
+#[test]
+fn a_weight_on_a_spring_bobs_at_its_own_rate_and_comes_to_rest() {
+    let mut sim = sim(0, 0);
+    // a ball hung from a point six metres up by a spring a metre long:
+    // stiff enough that the ball's weight draws it out 10 cm
+    let ball = put(&mut sim, &stone_ball(), [0.0, 5.0, 0.0]);
+    let mass = sim.world.get::<RigidBody>(ball).unwrap().shape.mass;
+    let stiffness = mass * 9.81 / 0.1;
+    let spring = JointKind::Spring { length: 1.0, stiffness, damping: 0.0 };
+    join(&mut sim, spring, ball, [0.0, 5.0, 0.0], None, [0.0, 6.0, 0.0], Vec3::Y);
+    // (let go at the spring's own length: it bobs about 10 cm lower,
+    // once round in 2 pi sqrt(m / k) = 0.634 s)
+    let (mut low, mut crossings, mut was) = (f64::MAX, Vec::new(), 0.0f64);
+    for step in 0..240 {
+        sim.step();
+        let y = pose(&sim, ball).pos.y - 4.9;
+        low = low.min(y);
+        if step > 0 && was < 0.0 && y >= 0.0 {
+            crossings.push(step as f64 / 60.0);
+        }
+        was = y;
+    }
+    assert!((low + 0.1).abs() < 0.03, "it goes down 20 cm from where it was let go: {:.3} m", low + 4.9 - 5.0);
+    assert!(crossings.len() >= 4, "it bobs: {crossings:?}");
+    let period = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
+    assert!((period - 0.634).abs() < 0.05, "once in {period:.3} s");
+    // the same with a damper on it: at rest, 10 cm down
+    let mut sim = self::sim(0, 0);
+    let ball = put(&mut sim, &stone_ball(), [0.0, 5.0, 0.0]);
+    let spring = JointKind::Spring { length: 1.0, stiffness, damping: 2.0 * (stiffness * mass).sqrt() };
+    join(&mut sim, spring, ball, [0.0, 5.0, 0.0], None, [0.0, 6.0, 0.0], Vec3::Y);
+    run(&mut sim, 180);
+    let y = pose(&sim, ball).pos.y;
+    assert!((y - 4.9).abs() < 0.01, "it hangs 10 cm down: {y:.3}");
+    let v = sim.world.get::<Velocity>(ball).unwrap().lin.length();
+    assert!(v < 0.02, "and is still: {v:.3} m/s");
+}
+
+#[test]
+fn a_hinge_stops_at_its_limits() {
+    let mut sim = sim(0, 0);
+    // a plank level, hinged at one end, let fall: it may go down no more
+    // than thirty degrees (and up no more than ten)
+    let plank = Arc::new(VoxelShape::cuboid([24, 4, 8], WOOD, 600.0));
+    let e = put(&mut sim, &plank, [0.75, 5.0, 0.0]);
+    let pa = pose(&sim, e);
+    let hinge = Joint::new(JointKind::Hinge, (e, &pa), DVec3::new(0.0, 5.0, 0.0), None, DVec3::new(0.0, 5.0, 0.0), Vec3::Z)
+        .with_limits(-30f32.to_radians(), 10f32.to_radians());
+    let joint = sim.world.spawn((hinge,));
+    let mut least = f32::MAX;
+    for _ in 0..300 {
+        sim.step();
+        least = least.min(hinge_angle(&sim, joint, e).to_degrees());
+    }
+    let angle = hinge_angle(&sim, joint, e).to_degrees();
+    // (the world is `b` here, so it is the world that is turned as the
+    // plank has it: the plank going down is the angle going up)
+    let down = -angle.min(least).abs();
+    assert!(least > -33.0 && angle.abs() < 33.0, "it went no further than its limit: {least:.1}, then {angle:.1} degrees");
+    let y = pose(&sim, e).pos.y;
+    assert!(y < 4.9 && y > 5.0 - 0.75 * 33f64.to_radians().sin() - 0.01, "and hangs there: {y:.3} m ({down:.1})");
+    let w = sim.world.get::<Velocity>(e).unwrap().ang.length();
+    assert!(w < 0.05, "at rest: {w:.3} rad/s");
+}
+
+#[test]
+fn a_motor_turns_a_wheel_and_a_weak_one_is_stopped() {
+    // a wheel on an axle through its middle, driven at 3 rad/s
+    let wheel = Arc::new(VoxelShape::cuboid([16, 16, 4], WOOD, 600.0));
+    let turned = |torque: f32, load: bool| -> (f32, f32) {
+        let mut sim = sim(0, 0);
+        let e = put(&mut sim, &wheel, [0.0, 5.0, 0.0]);
+        let pa = pose(&sim, e);
+        let at = DVec3::new(0.0, 5.0, 0.0);
+        let hinge = Joint::new(JointKind::Hinge, (e, &pa), at, None, at, Vec3::Z).with_motor(3.0, torque);
+        sim.world.spawn((hinge,));
+        if load {
+            // (a stone hung from its rim: 0.45 m out)
+            let ball = put(&mut sim, &stone_ball(), [0.45, 4.0, 0.0]);
+            join(&mut sim, JointKind::Rod(1.0), ball, [0.45, 4.0, 0.0], Some(e), [0.45, 5.0, 0.0], Vec3::Y);
+        }
+        run(&mut sim, 120);
+        let w = sim.world.get::<Velocity>(e).unwrap().ang;
+        let stone = stone_ball().mass;
+        (w.z.abs(), stone * 9.81 * 0.45)
+    };
+    let (free, _) = turned(50.0, false);
+    assert!((free - 3.0).abs() < 0.1, "free, it turns at its speed: {free:.2} rad/s");
+    let (_, needs) = turned(1.0, true);
+    let (weak, _) = turned(0.2 * needs, true);
+    assert!(weak < 0.5, "a fifth of the torque the stone's weight takes ({needs:.0} N m) does not turn it: {weak:.2} rad/s");
+}

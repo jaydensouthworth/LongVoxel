@@ -2,8 +2,14 @@
 //! a point they both turn about ([`JointKind::Ball`]), about one axis
 //! only ([`JointKind::Hinge`]), not turning at all ([`JointKind::Fixed`]),
 //! or no further apart than a length ([`JointKind::Rope`]) or just that
-//! far ([`JointKind::Rod`]). A chain, a door, a bridge of planks, a
+//! far ([`JointKind::Rod`]), or drawn to that length as a spring draws
+//! ([`JointKind::Spring`]). A chain, a door, a bridge of planks, a
 //! boulder on a rope, a thing built of several pieces.
+//!
+//! A hinge may turn only so far each way ([`Joint::with_limits`]: a door
+//! against its frame, a knee) and may be driven ([`Joint::with_motor`]: a
+//! wheel, a windmill, a gate that opens) - at a speed, with no more than
+//! a given torque, so that what it cannot move stops it.
 //!
 //! A joint is an entity of its own with a [`Joint`] on it; the physics
 //! step solves them with its contacts, in the same sub-steps and by the
@@ -27,6 +33,10 @@ pub enum JointKind {
     Rope(f32),
     /// The anchors are kept this far apart.
     Rod(f32),
+    /// The anchors are drawn to `length` apart (metres) as by a spring:
+    /// with `stiffness` newtons for each metre they are off it, less
+    /// `damping` newtons for each metre a second they close or part at.
+    Spring { length: f32, stiffness: f32, damping: f32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +60,17 @@ pub struct Joint {
     pub breaks_at: f32,
     /// Whether the two still strike each other (links of a chain do not).
     pub collide: bool,
+    /// A hinge's limits: how far `b` may be turned about the axis from
+    /// where it was when the joint was made, the one way and the other
+    /// (radians; none: all the way round).
+    pub limits: Option<(f32, f32)>,
+    /// A hinge's motor: the speed it turns `b` about the axis at
+    /// (radians a second), and the most torque it does so with (newton
+    /// metres).
+    pub motor: Option<(f32, f32)>,
+    /// (what the limit and the motor have turned with this sub-step)
+    pub(crate) lim: f32,
+    pub(crate) mot: f32,
     /// (what it pushed and twisted with last sub-step: begun from again)
     pub(crate) lin: Vec3,
     pub(crate) ang: Vec3,
@@ -81,6 +102,10 @@ impl Joint {
             rest,
             breaks_at: 0.0,
             collide: false,
+            limits: None,
+            motor: None,
+            lim: 0.0,
+            mot: 0.0,
             lin: Vec3::ZERO,
             ang: Vec3::ZERO,
         }
@@ -89,6 +114,35 @@ impl Joint {
     pub fn breaking_at(mut self, newtons: f32) -> Self {
         self.breaks_at = newtons;
         self
+    }
+
+    /// A hinge that turns no further than `low` and `high` (radians,
+    /// from how the two stand now; `low` below zero, `high` above).
+    pub fn with_limits(mut self, low: f32, high: f32) -> Self {
+        self.limits = Some((low.min(high), high.max(low)));
+        self
+    }
+
+    /// A hinge driven at `speed` (radians a second) with at most `torque`
+    /// (newton metres). At speed 0 it is a brake.
+    pub fn with_motor(mut self, speed: f32, torque: f32) -> Self {
+        self.motor = Some((speed, torque.max(0.0)));
+        self
+    }
+
+    /// How far a hinge is turned from where it was made (radians,
+    /// -pi..pi): `b` about the axis, as `a` has it.
+    pub fn angle(&self, a_rot: Quat, b_rot: Quat) -> f32 {
+        let d = (a_rot * self.rest).inverse() * b_rot;
+        let along = Vec3::new(d.x, d.y, d.z).dot(self.axis_b);
+        let angle = 2.0 * along.atan2(d.w);
+        if angle > std::f32::consts::PI {
+            angle - std::f32::consts::TAU
+        } else if angle < -std::f32::consts::PI {
+            angle + std::f32::consts::TAU
+        } else {
+            angle
+        }
     }
 }
 
@@ -137,8 +191,10 @@ fn twist(l: &Live, bodies: &mut [Solid], j: Vec3) {
 }
 
 /// What each joint pushed with last sub-step, it pushes with again.
-pub(crate) fn begin(joints: &[Live], bodies: &mut [Solid]) {
-    for l in joints {
+/// (But a limit and a motor begin each sub-step from nothing.)
+pub(crate) fn begin(joints: &mut [Live], bodies: &mut [Solid]) {
+    for l in joints.iter_mut() {
+        (l.j.lim, l.j.mot) = (0.0, 0.0);
         let ra = bodies[l.a].rot * l.j.at_a;
         let (_, rb, ..) = other(l, bodies);
         push(l, bodies, ra, rb, l.j.lin);
@@ -195,6 +251,32 @@ pub(crate) fn solve(joints: &mut [Live], bodies: &mut [Solid], h: f32, pull: boo
                     }
                 }
                 l.j.ang = acc;
+                // About the axis: driven, and stopped at its limits.
+                // (`rel`: how fast b turns about it as a has it.)
+                let k = ua.dot((a_ii + b_ii) * ua);
+                if k > 1e-12 && (l.j.motor.is_some() || l.j.limits.is_some()) {
+                    let rel = |bodies: &[Solid]| -(bodies[l.a].ang - l.b.map_or(Vec3::ZERO, |b| bodies[b].ang)).dot(ua);
+                    if let Some((speed, torque)) = l.j.motor {
+                        let most = torque * h;
+                        let now = (l.j.mot + (speed - rel(bodies)) / k).clamp(-most, most);
+                        twist(l, bodies, -ua * (now - l.j.mot));
+                        l.j.mot = now;
+                    }
+                    if let Some((low, high)) = l.j.limits {
+                        let angle = l.j.angle(a_rot, b_rot);
+                        // (past a limit: turned back, softly, and held
+                        // from going further; never drawn towards one)
+                        if angle < low {
+                            let now = (l.j.lim + (-(angle - low) * rate - rel(bodies)) / k).max(0.0);
+                            twist(l, bodies, -ua * (now - l.j.lim));
+                            l.j.lim = now;
+                        } else if angle > high {
+                            let now = (l.j.lim + (-(angle - high) * rate - rel(bodies)) / k).min(0.0);
+                            twist(l, bodies, -ua * (now - l.j.lim));
+                            l.j.lim = now;
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -205,6 +287,26 @@ pub(crate) fn solve(joints: &mut [Live], bodies: &mut [Solid], h: f32, pull: boo
         let (sa, sb) = (skew(ra), skew(rb));
         let k = Mat3::from_diagonal(Vec3::splat(a_im + b_im)) - sa * a_ii * sa - sb * b_ii * sb;
         match l.j.kind {
+            JointKind::Spring { length, stiffness, damping } => {
+                // A force, not a hold: worked out once a sub-step, as
+                // what a spring that stiff and that damped does over it.
+                let dist = c.length();
+                let denom = damping + h * stiffness;
+                if !pull || dist < 1e-6 || denom <= 0.0 {
+                    continue;
+                }
+                let d = c / dist;
+                let kd = d.dot(k * d);
+                if kd <= 1e-12 {
+                    continue;
+                }
+                let (gamma, beta) = (1.0 / (h * denom), h * stiffness / denom);
+                let dj = -(v.dot(d) + beta * (dist - length) / h) / (kd + gamma);
+                l.j.lin = Vec3::ZERO; // (nothing of it is begun from again)
+                push(l, bodies, ra, rb, d * dj);
+                l.force = l.force.max(dj.abs() / h);
+                continue;
+            }
             JointKind::Rope(length) | JointKind::Rod(length) => {
                 let dist = c.length();
                 if dist < 1e-6 {
