@@ -187,6 +187,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         body_list: Vec::new(),
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
+        dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
+        all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
         gpu_expect: 0.0,
@@ -245,6 +247,10 @@ struct App {
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
+    /// (diagnostic: LV_DUMP_CAMS=file writes every frame's camera at the
+    /// end of a benchmark, for LV_REPLAY in the headless renderer)
+    dump_cams: Option<String>,
+    all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
     present_calls: Vec<f32>,
     last_submit: Instant,
@@ -659,6 +665,9 @@ impl App {
             time_s: self.time0.elapsed().as_secs_f64(),
         };
         self.recent.push_back((setup.camera, setup.clearance_vox));
+        if self.dump_cams.is_some() {
+            self.all_cams.push((setup.camera, setup.clearance_vox));
+        }
         if self.recent.len() > 12 {
             self.recent.pop_front();
         }
@@ -1508,6 +1517,37 @@ impl ApplicationHandler for App {
                     };
                     log::info!("BENCH cpu, all frames:  {}", line(&mean_all));
                     log::info!("BENCH cpu, slowest 1%:  {}", line(&mean_worst));
+                }
+                if let Some(r) = &self.renderer {
+                    log::info!(
+                        "BENCH the eye was reported under water in {} frames of the run; {} frames were traced without the temporal start",
+                        r.wet_frames, r.unstarted_frames
+                    );
+                }
+                if let Ok(path) = std::env::var("LV_DUMP_PHASES") {
+                    // (diagnostic: each measured frame's CPU phases and
+                    // megabytes uploaded, a line a frame)
+                    let lines: Vec<String> =
+                        self.phases.iter().map(|p| p.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")).collect();
+                    let _ = std::fs::write(path, lines.join("\n"));
+                }
+                if let Some(path) = &self.dump_cams {
+                    let lines: Vec<String> = self
+                        .all_cams
+                        .iter()
+                        .map(|(c, clr)| {
+                            format!(
+                                "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                                c.pos.x.to_bits(),
+                                c.pos.y.to_bits(),
+                                c.pos.z.to_bits(),
+                                c.yaw.to_bits(),
+                                c.pitch.to_bits(),
+                                clr.to_bits()
+                            )
+                        })
+                        .collect();
+                    let _ = std::fs::write(path, lines.join("\n"));
                 }
                 if self.awake_wait && self.present_calls.len() > 200 {
                     let mut c = self.present_calls[self.present_calls.len() / 4..].to_vec();

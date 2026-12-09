@@ -203,6 +203,11 @@ pub struct TraceRenderer {
     rest_frames: u32,
     /// Frames since the camera was last inside transparent matter.
     dry_frames: u32,
+    /// Frames recorded with the eye reported under water, and frames
+    /// recorded without the temporal start (rays from the eye itself):
+    /// for whoever measures to say.
+    pub wet_frames: u64,
+    pub unstarted_frames: u64,
     /// The world's buffers were edited since the last frame.
     world_dirty: bool,
     world: WorldInfo,
@@ -744,6 +749,8 @@ impl TraceRenderer {
                 mirror_hints: std::env::var_os("LV_NO_MIRROR_HINT").is_none(),
                 rest_frames: 0,
                 dry_frames: DRY_WARMUP,
+                wet_frames: 0,
+                unstarted_frames: 0,
                 world_dirty: false,
                 world: WorldInfo {
                     root_size_vox: 0.0,
@@ -1160,6 +1167,8 @@ impl TraceRenderer {
         let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
         self.dry_frames = if setup.eye_submerged { 0 } else { self.dry_frames.saturating_add(1) };
         let ts = self.temporal_start_active(setup);
+        self.wet_frames += setup.eye_submerged as u64;
+        self.unstarted_frames += !ts as u64;
         let fp = self.frame_params(setup, ts);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
