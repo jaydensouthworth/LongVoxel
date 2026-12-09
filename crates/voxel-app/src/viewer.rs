@@ -1116,7 +1116,7 @@ impl App {
             if self.gpu_expect > GAP_FROM_MS * 1e-3 {
                 self.gap_on = true;
             } else if self.gpu_expect > 0.0 && self.gpu_expect < GAP_BELOW_MS * 1e-3 {
-                self.gap_on = false;
+                self.gap_on = std::env::var_os("LV_GAP_ALWAYS").is_some();
             }
             if self.frame_gap > 0.0 && self.gap_on && self.presented_before {
                 self.gap_frames += 1;
