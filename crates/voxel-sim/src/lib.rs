@@ -23,6 +23,9 @@
 //! - **liquids** ([`fluid`]): voxels of the world that run - a lake into
 //!   what is dug beside it, what is poured to the lowest place it can
 //!   reach;
+//! - **gases** ([`gas`]): smoke and dust as how much of them there is in
+//!   each cell of a grid, rising, spreading and thinning, kept out of
+//!   what the world fills;
 //! - **what comes loose** ([`fracture`]): a thing that is not the ground
 //!   and is no longer joined to it - a tree cut through - is found, for
 //!   whoever cut it to let fall.
@@ -37,6 +40,7 @@ pub mod data;
 pub mod ecs;
 pub mod fluid;
 pub mod fracture;
+pub mod gas;
 pub mod joints;
 pub mod physics;
 pub mod rubble;

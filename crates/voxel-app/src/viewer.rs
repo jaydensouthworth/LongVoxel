@@ -92,6 +92,7 @@ struct SwapCtx {
     particles: voxel_engine::particles::ParticleRenderer,
     /// What draws the simulation's bodies onto the frame.
     bodies: voxel_engine::bodies::BodyRenderer,
+    gas: voxel_engine::gas::GasRenderer,
     extent: vk::Extent2D,
     render_done: Vec<vk::Semaphore>, // per swapchain image
     /// Can two images be held at once - one being drawn to while the one
@@ -194,6 +195,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         draw_end: Instant::now(),
         recent: std::collections::VecDeque::new(),
         body_list: Vec::new(),
+        gas_list: Vec::new(),
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
@@ -264,6 +266,8 @@ struct App {
     /// This frame's bodies (see `ViewerConfig::sim`), and when the
     /// simulation last said how it is doing.
     body_list: Vec<voxel_engine::bodies::BodyInstance>,
+    /// The simulation's puffs of gas, as of this frame.
+    gas_list: Vec<voxel_engine::gas::GasPuff>,
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
@@ -324,6 +328,19 @@ impl App {
         }
     }
 
+    /// M: a smoke pot where the camera looks (within 150 m) - a puff of
+    /// hot smoke and nothing else, to watch a gas by itself.
+    fn smoke_pot(&mut self) {
+        let Some(sim) = &self.cfg.sim else { return };
+        match sim.breaker.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
+            Some((_, before)) => {
+                sim.puff("smoke", before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
+                log::info!("smoke let out at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
+            }
+            None => log::info!("nothing within 150 m to set a smoke pot on"),
+        }
+    }
+
     /// A bridge of planks, jointed, from under the camera to where it
     /// looks.
     fn build_bridge(&mut self) {
@@ -365,6 +382,8 @@ impl App {
                             _ => (22.0, 240),
                         };
                         sim.breaker.dig(hit, radius, speed, most);
+                        // (its dust and smoke: gases, in the simulation)
+                        sim.let_out(hit + Vec3::Y * 0.2, radius);
                         // (what it throws up, if the scene has them)
                         if let Some(swap) = self.swap.as_mut() {
                             let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
@@ -529,6 +548,11 @@ impl App {
                 format.format,
                 extent,
             )?;
+            let gas = voxel_engine::gas::GasRenderer::new(
+                gpu,
+                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
+                format.format,
+            )?;
             if let Some(table) = &self.cfg.prefabs {
                 bodies.set_prefabs(gpu, table)?;
             }
@@ -545,6 +569,7 @@ impl App {
                 views,
                 particles,
                 bodies,
+                gas,
                 extent,
                 render_done,
                 two_held,
@@ -565,6 +590,7 @@ impl App {
                 }
                 swap.particles.destroy(gpu);
                 swap.bodies.destroy(gpu);
+                swap.gas.destroy(gpu);
                 swap.loader.destroy_swapchain(swap.swapchain, None);
             }
         }
@@ -737,6 +763,7 @@ impl App {
                         "K" => KeyCode::KeyK,
                         "L" => KeyCode::KeyL,
                         "O" => KeyCode::KeyO,
+                        "M" => KeyCode::KeyM,
                         "H" => KeyCode::KeyH,
                         "T" => KeyCode::KeyT,
                         "Y" => KeyCode::KeyY,
@@ -756,6 +783,7 @@ impl App {
                 KeyCode::KeyQ => return true,
                 KeyCode::KeyK => self.build_bridge(),
                 KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
+                KeyCode::KeyM => self.smoke_pot(),
                 KeyCode::KeyH => {
                     if let Some(sim) = &self.cfg.sim {
                         let ahead = self.cam.basis().z_axis;
@@ -923,7 +951,7 @@ impl App {
         // ... and the simulation's bodies, where they are at this moment
         self.body_list.clear();
         if let Some(sim) = &self.cfg.sim {
-            let st = sim.frame(self.cam.pos, &mut self.body_list);
+            let st = sim.frame(self.cam.pos, &mut self.body_list, &mut self.gas_list);
             // (rubble that came to rest is world again: draw it so)
             for (lo, hi) in sim.world_changes() {
                 if let Some(streamer) = &self.streamer {
@@ -971,6 +999,8 @@ impl App {
             [eye.x as f64, eye.y as f64, eye.z as f64],
             &self.body_list,
         );
+        let gas_view = voxel_engine::gas::GasView::of(&self.cam, renderer.width as f32 / renderer.height as f32);
+        let gas_count = self.swap.as_mut().unwrap().gas.prepare(renderer.next_parity(), &gas_view, &self.gas_list);
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 
@@ -1129,9 +1159,10 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, || {
-                if draws.is_empty() && body_count == 0 {
+                if draws.is_empty() && body_count == 0 && gas_count == 0 {
                     return;
                 }
+                swap.gas.record_sends(d, cb, parity);
                 let to_draw = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(shown.1)
                     .src_access_mask(shown.2)
@@ -1158,6 +1189,7 @@ impl App {
                     shown_at,
                     body_count,
                 );
+                swap.gas.record(d, cb, renderer.frame_set(parity), parity, swap.views[img_idx as usize], shown_at);
                 swap.particles.record(
                     d,
                     cb,
@@ -1604,6 +1636,7 @@ impl ApplicationHandler for App {
                                 }
                                 KeyCode::KeyK => self.build_bridge(),
                                 KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
+                                KeyCode::KeyM => self.smoke_pot(),
                                 KeyCode::KeyJ => {
                                     if let Some(sim) = &self.cfg.sim {
                                         sim.clear();

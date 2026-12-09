@@ -75,4 +75,18 @@
         "cloth": (piece: "tile",  mass: 0.4, stretch: 0.000001, shear: 0.00002, bend: 0.002, damping: 0.4, friction: 0.6),
         "jelly": (piece: "block", mass: 2.0, stretch: 0.00002,  shear: 0.00004, bend: 0.0,   damping: 0.6, friction: 0.7),
     },
+
+    // Gases: how much of each there is in every cell of a grid about the
+    // place it was let out, stepped gas_steps_hz times a second.
+    //   rise:   m/s upward while hot       settle: m/s downward once cold
+    //   spread: m2/s from more to less     press:  ... more for each unit of density
+    //   swirl:  m/s it is thrown about     drift:  share of the wind it takes
+    //   fade:   share lost a second        cool:   share of its heat lost a second
+    //   colour, and thick: how much a metre of it at density 1 hides
+    gas_steps_hz: 30.0,
+    gases: {
+        "smoke": (rise: 4.5, settle: -0.4, spread: 0.35, press: 1.6, swirl: 0.9, drift: 1.0, fade: 0.07, cool: 0.35, colour: (0.17, 0.16, 0.15), thick: 1.2),
+        "dust":  (rise: 2.2, settle: 0.5,  spread: 0.5,  press: 1.2, swirl: 0.6, drift: 1.0, fade: 0.16, cool: 1.4,  colour: (0.46, 0.39, 0.30),   thick: 0.8),
+        "steam": (rise: 2.5, settle: -0.8, spread: 0.9,  press: 0.8, swirl: 0.7, drift: 1.0, fade: 0.45, cool: 0.2,  colour: (0.86, 0.87, 0.90),   thick: 0.5),
+    },
 )

@@ -199,6 +199,41 @@ impl WorldVoxels {
         }
     }
 
+    /// Is the cube of `size` voxels at `origin` closed to what drifts - a
+    /// gas? It is if more than half of it is something: solid or liquid,
+    /// drawn by the source or only said to be there ([`VoxelSource::buried`]).
+    /// Leaves and grass are not in its way. Asked of the source itself,
+    /// at a quarter of the cube's edge - so `size` is to be a size the
+    /// source's blocks come in, 4, 16, 64 ... - and nothing is kept of the
+    /// answer here.
+    pub fn blocked(&self, origin: [i64; 3], size: i64) -> bool {
+        use voxel_engine::source::RegionClass;
+        let class = self.source.classify(origin, size);
+        if let RegionClass::Solid(m) = class {
+            return self.phase[m as usize] != Phase::Nothing;
+        }
+        let cell = (size / 4).max(1);
+        let mut mats = [0u8; 64];
+        let mut mask = self.source.buried(origin, cell, &mut mats);
+        if class == RegionClass::Mixed {
+            let (mut drawn, mut n) = ([0u8; 64], [0f32; 3]);
+            let shows = self.source.sample_block(origin, cell, &mut drawn, &mut n);
+            for b in 0..64 {
+                if (shows >> b) & 1 == 1 && (mask >> b) & 1 == 0 {
+                    mats[b] = drawn[b];
+                }
+            }
+            mask |= shows;
+        }
+        let mut filled = 0;
+        for b in 0..64 {
+            if (mask >> b) & 1 == 1 && self.phase[mats[b] as usize] != Phase::Nothing {
+                filled += 1;
+            }
+        }
+        filled > 32
+    }
+
     /// What the voxel at `p` is to a body, and its material (nothing: 0).
     pub fn at(&mut self, p: [i64; 3]) -> (Phase, u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));

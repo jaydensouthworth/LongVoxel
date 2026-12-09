@@ -1094,3 +1094,195 @@ fn a_lump_let_fall_keeps_its_shape_on_the_ground() {
     assert!((hi - lo) > 0.6 && (hi - lo) < 0.8, "it is {:.2} m high at rest, of 0.75", hi - lo);
     assert!(squashed < 0.74, "it gave when it landed ({squashed:.2} m at its flattest)");
 }
+
+
+// ---- gases ---------------------------------------------------------------
+
+use crate::gas::{self, GasKind, GasKinds, GasPlugin, GasVolume, GAS_DIMS};
+
+/// Stone below voxel height 0, and a roof of it from `roof` up.
+struct Room {
+    roof: i64,
+}
+
+impl Room {
+    fn at(&self, y: i64) -> u8 {
+        if y < 0 || y >= self.roof { STONE } else { 0 }
+    }
+}
+
+impl VoxelSource for Room {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        if o[1] + s <= 0 || o[1] >= self.roof {
+            RegionClass::Solid(STONE)
+        } else if o[1] >= 0 && o[1] + s <= self.roof {
+            RegionClass::Empty
+        } else {
+            RegionClass::Mixed
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64usize {
+            let m = self.at(o[1] + ((i >> 2) & 3) as i64 * cell);
+            if m != 0 {
+                mask |= 1 << i;
+                mats[i] = m;
+            }
+        }
+        mask
+    }
+}
+
+/// A simulation with one kind of gas in it, under a roof at `roof`
+/// voxels (far overhead: none).
+fn gas_sim(kind: GasKind, roof: i64) -> Sim {
+    let mut sim = Sim::new(60.0);
+    sim.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: matters(),
+        voxels: WorldVoxels::new(Arc::new(Room { roof }), phases()),
+    });
+    sim.add_plugin(GasPlugin { kinds: vec![("gas".into(), kind)], steps_hz: 30.0 });
+    sim
+}
+
+/// (all there is of it, the height of its middle in metres, how far it
+/// lies about its middle sideways in metres, and the least height any of
+/// it is at)
+fn gas_state(sim: &Sim) -> (f32, f64, f64, f64) {
+    let volumes = sim.world.read::<GasVolume>();
+    let (mut all, mut up, mut wide, mut low) = (0f32, 0f64, 0f64, f64::MAX);
+    for (_, v) in volumes.iter() {
+        let cm = v.cell_m() as f64;
+        let mid = v.middle();
+        let mut spread = 0f64;
+        for z in 0..GAS_DIMS[2] {
+            for y in 0..GAS_DIMS[1] {
+                for x in 0..GAS_DIMS[0] {
+                    let r = v.rho[x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z)] as f64;
+                    if r > 0.0 {
+                        let p = [x, y, z].map(|c| c as f64 + 0.5);
+                        let d = [0usize, 2].map(|a| v.origin[a] as f64 / v.cell as f64 + p[a] - mid[a] / v.cell as f64);
+                        spread += r * (d[0] * d[0] + d[1] * d[1]);
+                        low = low.min((v.origin[1] as f64 / v.cell as f64 + y as f64) * cm);
+                    }
+                }
+            }
+        }
+        // (cubic metres, so that puffs of different cells add up)
+        all += v.mass * (cm * cm * cm) as f32;
+        up += mid[1] * VOXEL_M as f64;
+        wide += (spread / v.mass.max(1e-9) as f64).sqrt() * cm;
+    }
+    (all, up, wide, low)
+}
+
+fn still() -> GasKind {
+    GasKind { rise: 0.0, settle: 0.0, spread: 0.3, press: 0.0, swirl: 0.0, fade: 0.0, cool: 0.0, drift: 0.0, ..GasKind::default() }
+}
+
+#[test]
+fn hot_gas_rises_and_none_is_lost() {
+    let mut sim = gas_sim(GasKind { rise: 3.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 8.0, 1.0, 1.0);
+    let (m0, y0, ..) = gas_state(&sim);
+    assert!((m0 - 8.0).abs() < 0.01, "all of it is there: {m0}");
+    run(&mut sim, 120);
+    let (m1, y1, ..) = gas_state(&sim);
+    assert!(y1 > y0 + 3.0, "two seconds at 3 m/s: from {y0:.2} m to {y1:.2}");
+    assert!((m1 - m0).abs() < 0.02 * m0, "none lost on the way: {m0} then {m1}");
+}
+
+#[test]
+fn gas_spreads_and_stays_out_of_the_ground() {
+    let mut sim = gas_sim(GasKind { press: 2.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 0.3, 0.0), 6.0, 0.6, 0.0);
+    let (m0, _, w0, _) = gas_state(&sim);
+    run(&mut sim, 240);
+    let (m1, _, w1, low) = gas_state(&sim);
+    assert!(w1 > 1.5 * w0, "it has spread: {w0:.2} m about its middle, then {w1:.2}");
+    assert!(low >= -1e-6, "none of it is under the ground: {low}");
+    assert!((m1 - m0).abs() < 0.02 * m0, "and none is lost: {m0} then {m1}");
+}
+
+#[test]
+fn cold_heavy_gas_sinks_to_the_floor_and_lies_there() {
+    let mut sim = gas_sim(GasKind { settle: 2.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 4.0, 0.0), 6.0, 0.8, 0.0);
+    let (m0, y0, ..) = gas_state(&sim);
+    run(&mut sim, 360);
+    let (m1, y1, _, low) = gas_state(&sim);
+    assert!(y1 < 1.2 && y1 < y0 - 2.5, "it lies on the floor: from {y0:.2} m to {y1:.2}");
+    assert!(low >= -1e-6, "and not under it: {low}");
+    assert!((m1 - m0).abs() < 0.02 * m0, "all of it: {m0} then {m1}");
+}
+
+#[test]
+fn smoke_gathers_under_a_roof_and_runs_out_along_it() {
+    // a roof three metres up
+    let roof = 48;
+    let mut sim = gas_sim(GasKind { rise: 3.0, press: 2.0, ..still() }, roof);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 0.8, 0.0), 10.0, 0.6, 1.0);
+    let (m0, _, w0, _) = gas_state(&sim);
+    run(&mut sim, 360);
+    let (m1, y1, w1, _) = gas_state(&sim);
+    assert!(y1 > 1.8 && y1 < 3.0, "it is up under the roof, not through it: {y1:.2} m");
+    assert!(w1 > 2.0 * w0, "and has run out along it: {w0:.2} m, then {w1:.2}");
+    assert!((m1 - m0).abs() < 0.02 * m0, "all of it: {m0} then {m1}");
+    let volumes = sim.world.read::<GasVolume>();
+    for (_, v) in volumes.iter() {
+        assert_eq!(v.density_at([0.0, roof as f64 + v.cell as f64 * 0.5, 0.0]), 0.0, "none in the roof");
+    }
+}
+
+#[test]
+fn a_puff_thins_and_is_gone() {
+    let mut sim = gas_sim(GasKind { fade: 1.5, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 2.0, 0.5, 0.0);
+    assert_eq!(sim.world.read::<GasVolume>().len(), 1);
+    run(&mut sim, 60);
+    let (m1, ..) = gas_state(&sim);
+    assert!(m1 > 0.2 && m1 < 0.9, "a second on, e^-1.5 of two cubic metres is left: {m1}");
+    run(&mut sim, 600);
+    assert_eq!(sim.world.read::<GasVolume>().len(), 0, "and then none, and no grid for it");
+}
+
+#[test]
+fn a_grid_follows_its_gas() {
+    let mut sim = gas_sim(GasKind { rise: 4.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 4.0, 0.5, 1.0);
+    let o0 = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin;
+    let (m0, ..) = gas_state(&sim);
+    // (ten seconds: forty metres up, in a grid ten metres high)
+    run(&mut sim, 600);
+    let (m1, y1, ..) = gas_state(&sim);
+    let o1 = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin;
+    assert!(o1[1] > o0[1], "the grid has gone up with it: {o0:?} then {o1:?}");
+    assert!(y1 > 30.0, "it is {y1:.1} m up");
+    assert!(m1 > 0.9 * m0, "and most of it came along: {m0} then {m1}");
+}
+
+#[test]
+fn gases_are_data_and_are_shown() {
+    let defs = PhysicsDefs::parse(BUILTIN).expect("the scene's physics file");
+    assert!(defs.gases.contains_key("smoke") && defs.gases.contains_key("dust"));
+    let mut sim = defs.into_sim(&voxel_engine::material::MaterialRegistry::default(), Arc::new(Room { roof: 1 << 20 }));
+    let smoke = sim.world.resource::<GasKinds>().named("smoke").expect("smoke");
+    // a great blast's worth: cells of four metres
+    gas::emit(&mut sim.world, smoke, DVec3::new(10.0, 3.0, -4.0), 20000.0, 30.0, 1.0);
+    // ... and a spade's, somewhere else: a grid of its own
+    gas::emit(&mut sim.world, smoke, DVec3::new(300.0, 1.0, 0.0), 0.5, 0.5, 0.5);
+    run(&mut sim, 30);
+    let snap = &sim.world.resource::<crate::runner::SnapshotOut>().0;
+    assert_eq!(snap.gases.len(), 2);
+    let big = snap.gases.iter().max_by_key(|g| g.cell).unwrap();
+    assert_eq!(big.cell, 64);
+    assert_eq!(big.cells.len(), 4 * GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2]);
+    // (something in it, and its sunny side brighter than its far side)
+    let lit: Vec<u8> = big.cells.chunks(4).filter(|c| c[0] > 0).map(|c| c[1]).collect();
+    assert!(!lit.is_empty());
+    assert!(lit.iter().max() > lit.iter().min(), "it shades itself");
+    assert!((0..3).all(|a| big.lo[a] < big.hi[a]));
+}

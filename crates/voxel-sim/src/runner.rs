@@ -50,6 +50,8 @@ pub struct Snapshot {
     /// When the step was due (it is shown from then on, for `dt`).
     pub at: Option<Instant>,
     pub bodies: Vec<BodyPose>,
+    /// The puffs of gas there are (see [`crate::gas`]).
+    pub gases: Vec<crate::gas::GasShot>,
     pub stats: PhysStats,
 }
 

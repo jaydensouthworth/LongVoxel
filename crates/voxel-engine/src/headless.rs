@@ -3,6 +3,7 @@
 use crate::effects::Effects;
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::bodies::{BodyInstance, BodyRenderer};
+use crate::gas::{GasPuff, GasRenderer, GasView};
 use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
@@ -17,6 +18,8 @@ pub struct HeadlessRenderer {
     effects: Effects,
     particles: ParticleRenderer,
     bodies: BodyRenderer,
+    gas: GasRenderer,
+    gas_list: Vec<GasPuff>,
     /// The bodies to draw over the next frame (see `set_bodies`).
     body_list: Vec<BodyInstance>,
     /// The frame with its effects drawn over it, when it had any (the
@@ -62,14 +65,16 @@ fn overlay(
     present: &Image,
     particles: &ParticleRenderer,
     bodies: (&BodyRenderer, u32),
+    gas: (&GasRenderer, usize),
     dset: vk::DescriptorSet,
     parity: usize,
     draws: &ParticleFrame,
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-    if draws.is_empty() && bodies.1 == 0 {
+    if draws.is_empty() && bodies.1 == 0 && gas.1 == 0 {
         return;
     }
+    gas.0.record_sends(d, cb, parity);
     let layers = vk::ImageSubresourceLayers {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: 0,
@@ -109,6 +114,7 @@ fn overlay(
         extent,
     };
     bodies.0.record(d, cb, dset, parity, present.view, area, bodies.1);
+    gas.0.record(d, cb, dset, parity, present.view, area);
     particles.record(d, cb, dset, parity, present.view, area, draws);
     layout_change(
         d,
@@ -130,6 +136,7 @@ impl HeadlessRenderer {
         )?;
         let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
         let bodies = BodyRenderer::new(gpu, inner.set_layout(), HDR, vk::Extent2D { width, height })?;
+        let gas = GasRenderer::new(gpu, inner.set_layout(), HDR)?;
         let present = gpu.create_storage_image(
             "hl-present",
             width,
@@ -145,6 +152,8 @@ impl HeadlessRenderer {
             effects: Effects::default(),
             particles,
             bodies,
+            gas,
+            gas_list: Vec::new(),
             body_list: Vec::new(),
             present,
             overlaid: false,
@@ -182,6 +191,11 @@ impl HeadlessRenderer {
         self.body_list = bodies;
     }
 
+    /// The puffs of gas to draw over the frames from now on.
+    pub fn set_gases(&mut self, puffs: Vec<GasPuff>) {
+        self.gas_list = puffs;
+    }
+
     fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
         let p = setup.camera.pos;
         let draws = self.particles.prepare(
@@ -194,7 +208,7 @@ impl HeadlessRenderer {
             self.inner.wind_speed(),
             setup.clearance_vox * crate::VOXEL_SIZE_M,
         )?;
-        self.overlaid = !draws.is_empty() || !self.body_list.is_empty();
+        self.overlaid = !draws.is_empty() || !self.body_list.is_empty() || !self.gas_list.is_empty();
         self.frames += 1;
         Ok(draws)
     }
@@ -209,6 +223,9 @@ impl HeadlessRenderer {
         let body_count =
             self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
         let bodies = &self.bodies;
+        let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
+        let gas_count = self.gas.prepare(self.inner.next_parity(), &view, &self.gas_list);
+        let gas = &self.gas;
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
@@ -217,7 +234,7 @@ impl HeadlessRenderer {
             });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), (gas, gas_count), inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;
@@ -251,6 +268,9 @@ impl HeadlessRenderer {
         let body_count =
             self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
         let bodies = &self.bodies;
+        let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
+        let gas_count = self.gas.prepare(self.inner.next_parity(), &view, &self.gas_list);
+        let gas = &self.gas;
         let inner = &mut self.inner;
         if !packets.is_empty() {
             inner.note_world_changed();
@@ -266,7 +286,7 @@ impl HeadlessRenderer {
                 });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
+                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), (gas, gas_count), inner.frame_set(parity), parity, &draws)
                 });
             }
         })?;
@@ -329,6 +349,7 @@ impl HeadlessRenderer {
     pub fn destroy(self, gpu: &mut Gpu) {
         self.particles.destroy(gpu);
         self.bodies.destroy(gpu);
+        self.gas.destroy(gpu);
         self.inner.destroy(gpu);
         gpu.destroy_buffer(self.readback);
         gpu.destroy_image(self.present);

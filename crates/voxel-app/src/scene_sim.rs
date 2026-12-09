@@ -6,12 +6,14 @@ use anyhow::Result;
 use glam::{DVec3, Quat, Vec3};
 use std::sync::Arc;
 use voxel_engine::bodies::BodyInstance;
+use voxel_engine::gas::GasPuff;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::VoxelSource;
 use voxel_sim::app::Sim;
 use voxel_engine::edit::Edited;
 use voxel_sim::data::{BodyLibrary, PhysicsDefs};
 use voxel_sim::ecs::World;
+use voxel_sim::gas::GasKinds;
 use voxel_sim::physics::{BodyBundle, Matters, PhysStats, RigidBody};
 use voxel_sim::runner::{SimHandle, Snapshot};
 use voxel_sim::shape::VoxelShape;
@@ -78,14 +80,64 @@ pub struct Thrown {
 /// effects by name, each with its scale: dust from a spade, smoke and
 /// dust from a blast, and from a great one the cloud that goes with it.
 pub fn dig_throws(radius: f32) -> Vec<(&'static str, f32)> {
-    if radius < 1.5 {
-        vec![("dust", 1.0)]
-    } else if radius < 5.0 {
-        vec![("smoke", radius / 2.2), ("dust", 3.0 * radius / 2.2)]
+    if radius < 5.0 {
+        // (its dust and smoke are gases: `dig_gases`)
+        Vec::new()
     } else {
         let s = (radius / 4.0).min(10.0);
-        vec![("blast flash", s), ("blast fire", s), ("blast smoke", s), ("blast dust", s)]
+        vec![("blast flash", s), ("blast fire", s)]
     }
+}
+
+/// The gases a dig of `radius` metres lets out, of the simulation's kinds
+/// by name: how many cubic metres of each (at density 1), within how far
+/// of the middle of the dig, and how hot (0..1). A spade raises dust; a
+/// blast, smoke that goes up and dust that hangs about and settles.
+pub fn dig_gases(radius: f32) -> Vec<(&'static str, f32, f32, f32)> {
+    let r3 = radius * radius * radius;
+    if radius < 1.5 {
+        vec![("dust", 2.5 * r3, radius, 0.15)]
+    } else if radius < 5.0 {
+        vec![("smoke", 1.5 * r3, 0.7 * radius, 1.0), ("dust", 2.0 * r3, radius, 0.3)]
+    } else {
+        vec![("smoke", 1.0 * r3, 0.6 * radius, 1.0), ("dust", 1.2 * r3, radius, 0.35)]
+    }
+}
+
+/// Let the gases of a dig of `radius` metres out at `at` (metres).
+pub fn let_out(world: &mut World, at: Vec3, radius: f32) {
+    for (name, cubic_m, within, heat) in dig_gases(radius) {
+        let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(name)).flatten();
+        if let Some(kind) = kind {
+            voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, within, heat);
+        }
+    }
+}
+
+/// Where the sun stands and how the wind blows, for the gases.
+pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
+    world.insert_resource(voxel_sim::gas::GasSun(sun.to_array()));
+    world.insert_resource(voxel_sim::gas::GasWind(wind.to_array()));
+}
+
+/// The simulation's puffs of gas as the renderer takes them.
+pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
+    let v = voxel_sim::VOXEL_M as f64;
+    snap.gases
+        .iter()
+        .map(|g| GasPuff {
+            id: g.id,
+            version: g.version,
+            origin_m: g.origin.map(|o| o as f64 * v),
+            cell_m: g.cell as f32 * voxel_sim::VOXEL_M,
+            lo: g.lo,
+            hi: g.hi,
+            colour: g.colour,
+            thick: g.thick,
+            full: voxel_sim::gas::SHOWN_FULL,
+            cells: g.cells.clone(),
+        })
+        .collect()
 }
 
 /// Begin the rubble of `thrown`, by `burst` (effect, where, scale): of
@@ -962,11 +1014,33 @@ impl SceneSim {
         Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, settled, thrown: std::cell::Cell::new(0) })
     }
 
-    /// This frame's bodies, and what the last step did.
-    pub fn frame(&self, cam: Vec3, out: &mut Vec<BodyInstance>) -> PhysStats {
+    /// This frame's bodies and puffs of gas, and what the last step did.
+    pub fn frame(&self, cam: Vec3, out: &mut Vec<BodyInstance>, gases: &mut Vec<GasPuff>) -> PhysStats {
         let snap = self.handle.snapshot();
         instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
+        *gases = puffs(&snap);
         snap.stats
+    }
+
+    /// A dig of `radius` metres at `at` lets its dust and smoke out.
+    pub fn let_out(&self, at: Vec3, radius: f32) {
+        self.handle.send(move |world| let_out(world, at, radius));
+    }
+
+    /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
+    /// hot as `heat` (see `voxel_sim::gas::emit`).
+    pub fn puff(&self, name: &'static str, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
+        self.handle.send(move |world| {
+            let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(name)).flatten();
+            if let Some(kind) = kind {
+                voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, radius_m, heat);
+            }
+        });
+    }
+
+    /// See [`set_sky`].
+    pub fn set_sky(&self, sun: Vec3, wind: Vec3) {
+        self.handle.send(move |world| set_sky(world, sun, wind));
     }
 
     /// The boxes of the world that have changed since this was last

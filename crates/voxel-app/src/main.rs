@@ -1100,6 +1100,16 @@ fn main() -> Result<()> {
         env.haze = h;
     }
     env.exposure = args.exposure;
+    // (the wind the simulation's gases drift on: the scene's, at a walk -
+    // or a light air from the west if it has none)
+    let scene_wind = match &effects.wind {
+        Some(w) => {
+            let len = (w.direction[0] * w.direction[0] + w.direction[1] * w.direction[1]).sqrt().max(1e-6);
+            let speed = (0.6 * w.strength).clamp(0.2, 3.0);
+            Vec3::new(w.direction[0] / len * speed, 0.0, w.direction[1] / len * speed)
+        }
+        None => Vec3::new(0.4, 0.0, 0.1),
+    };
 
     let mut gpu = Gpu::new(args.view)?;
 
@@ -1180,6 +1190,7 @@ fn main() -> Result<()> {
                     None
                 } else {
                     let sim = scene_sim::SceneSim::start(edits.clone(), &registry)?;
+                    sim.set_sky(env.sun_dir, scene_wind);
                     if args.bodies > 0 {
                         // (`--bodies <n>`: a heap of them ahead, to begin with)
                         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
@@ -1250,6 +1261,7 @@ fn main() -> Result<()> {
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
     if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
+        scene_sim::set_sky(&mut sim.world, env.sun_dir, scene_wind);
         renderer.set_body_models(&scene_sim::models(&library))?;
         if let Some(table) = near_prefabs.as_deref() {
             renderer.set_body_prefabs(&mut gpu, table)?;
@@ -1281,6 +1293,8 @@ fn main() -> Result<()> {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
                     breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });
+                    // (its dust and smoke: gases, in the simulation)
+                    scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, args.dig);
                     // (and throws up what the viewer's dig does - when the
                     // simulation sets off: see LV_SIM_AFTER)
                     for (name, scale) in scene_sim::dig_throws(args.dig) {
@@ -1463,6 +1477,11 @@ fn main() -> Result<()> {
     // what a dig set going begins once the detail around it has streamed
     // in, as it does for someone playing)
     let sim_after: u32 = std::env::var("LV_SIM_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // (LV_SIM_UNTIL=n: ... and stands still again from frame n on, so
+    // that what flickers in a picture of it is the picture's doing)
+    let sim_until: u32 = std::env::var("LV_SIM_UNTIL").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+    let mut gas_most = (0u32, 0u32, 0f32, 0u32, 0f32);
+    let mut gas_all: Vec<f32> = Vec::new();
     let mut frames_made = 0u32;
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
@@ -1472,8 +1491,16 @@ fn main() -> Result<()> {
             }
         }
         if let Some((sim, library, settled)) = &mut bodies_sim {
-            if frames_made > sim_after {
+            if frames_made > sim_after && frames_made <= sim_until {
                 sim.step();
+                // (what the gases cost at their most, said once at the end)
+                let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+                if g.step_ms > gas_most.2 {
+                    gas_most = (g.volumes, g.cells, g.step_ms, g.asked, g.ask_ms);
+                }
+                if g.volumes > 0 {
+                    gas_all.push(g.step_ms);
+                }
             }
             for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
                 streamer.rebuild(0, lo, hi);
@@ -1482,6 +1509,11 @@ fn main() -> Result<()> {
             let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
             scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
             renderer.set_bodies(body_list.clone());
+            // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn, to
+            // tell what drawing them costs)
+            if std::env::var_os("LV_NO_GAS_DRAW").is_none() {
+                renderer.set_gases(scene_sim::puffs(&out.0));
+            }
         }
         if streaming {
             streamer.set_camera(vec_f64(camera.pos));
@@ -1912,6 +1944,18 @@ fn main() -> Result<()> {
             }
         }
         save_png(&args.out, args.width, args.height, &pixels)?;
+        if gas_most.2 > 0.0 {
+            log::info!(
+                "gases: at their dearest {} puff(s) over {} cells, {:.2} ms of a step ({} cells asked about in {:.2} ms of it); over the {} steps there were any, {:.2} ms a step, the dearest but ten {:.2}",
+                gas_most.0, gas_most.1, gas_most.2, gas_most.3, gas_most.4,
+                gas_all.len(),
+                gas_all.iter().sum::<f32>() / gas_all.len().max(1) as f32,
+                {
+                    gas_all.sort_by(|a, b| b.total_cmp(a));
+                    gas_all.get(10).copied().unwrap_or(0.0)
+                }
+            );
+        }
         log::info!("wrote {}", args.out.display());
     }
 

@@ -26,6 +26,10 @@ pub struct PhysicsDefs {
     pub bodies: BTreeMap<String, BodyDef>,
     pub liquids: LiquidDefs,
     pub soft: BTreeMap<String, SoftDef>,
+    /// The kinds of gas there are (see [`crate::gas`]), and how many
+    /// times a second they are stepped.
+    pub gases: BTreeMap<String, crate::gas::GasKind>,
+    pub gas_steps_hz: f32,
 }
 
 /// A kind of soft thing (see [`crate::soft`]): the body its pieces are,
@@ -96,6 +100,8 @@ impl Default for PhysicsDefs {
             bodies: BTreeMap::new(),
             liquids: LiquidDefs::default(),
             soft: BTreeMap::new(),
+            gases: BTreeMap::new(),
+            gas_steps_hz: 30.0,
         }
     }
 }
@@ -252,6 +258,7 @@ impl PhysicsDefs {
             voxels: WorldVoxels::new(source, phase),
         });
         sim.add_plugin(crate::soft::SoftPlugin);
+        sim.add_plugin(crate::gas::GasPlugin { kinds: self.gases.into_iter().collect(), steps_hz: self.gas_steps_hz });
         sim
     }
 }
