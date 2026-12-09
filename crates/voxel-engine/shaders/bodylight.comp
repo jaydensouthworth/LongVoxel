@@ -25,18 +25,21 @@ layout(push_constant) uniform Pass {
 
 void main() {
     BodyInst b = insts[relight[pp.first + (gl_WorkGroupID.x >> 3)]];
-    vec3 dims = vec3(modelDims(uint(b.pos.w)));
+    ivec3 idims = modelDims(uint(b.pos.w));
+    vec3 dims = vec3(idims);
+    int stepc = lightStep(idims);
     uvec3 c = uvec3(gl_LocalInvocationID.x & 7u, gl_LocalInvocationID.x >> 3, gl_WorkGroupID.x & 7u);
     uint at = c.x + 8u * c.y + 64u * c.z;
     vec3 cam = pc.pos.xyz / VOXEL_M;
     uint word = 0u;
-    if (pc.sun.y > 0.0) {
+    // (only the cells that are read: body_common.glsl, lightStep)
+    if (pc.sun.y > 0.0 && all(equal(ivec3(c) % stepc, ivec3(0)))) {
         // From where the sun's ray out of this cell leaves the body's own
         // box, not from the cell's middle: the ray is half a voxel wide
         // from its start, and begun inside a plank lying on the ground -
         // a voxel and a half above it, the sun low - it met the ground
         // beside the plank at once. Such a body's top was black.
-        vec3 cell = (vec3(c) + 0.5) * (dims / 8.0);
+        vec3 cell = (vec3(c) + 0.5 * float(stepc)) * (dims / 8.0);
         vec3 sl = unturn(b.rot, pc.sun.xyz);
         sl = mix(sl, vec3(1e-6), lessThan(abs(sl), vec3(1e-6)));
         vec3 tx = (mix(vec3(0.0), dims, greaterThan(sl, vec3(0.0))) - cell) / sl;

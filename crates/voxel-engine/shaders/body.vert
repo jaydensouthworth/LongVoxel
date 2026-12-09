@@ -74,14 +74,28 @@ void main() {
     }
     vec3 v = vec3(dot(W, pc.right.xyz), dot(W, pc.up.xyz), dot(W, pc.forward.xyz));
     vec2 proj = vec2(1.0 / (pc.params.x * pc.params.y), -1.0 / pc.params.x);
-    gl_Position = vec4(v.xy * proj, 0.5 * v.z, v.z);
+    // One fragment a pixel: the faces of the box turned toward the eye,
+    // at the depth they are at (BODY_NEAR: body_common.glsl). What the
+    // fragment finds inside the box lies behind its face, so a pixel
+    // where a nearer body has been drawn already is given up before
+    // anything is worked out for it - in a heap, most of them: every
+    // body's pixels were walked through its voxels and lit, and then
+    // found to be behind another's. (The bodies are drawn nearest first:
+    // bodies.rs.) With the eye in the box, or all but - a face might
+    // then cross the eye's own plane - the faces turned away are drawn
+    // instead, as nearer than anything: nothing is given up early there.
+    // A shadow's box likewise: what it writes is the depth of the world
+    // it falls on.
+    vec3 eyeL = unturn(b.rot, -b.pos.xyz) + b.com.xyz;
+    vec3 boxM = dims * VOXEL_M;
+    bool within = all(greaterThan(eyeL, vec3(-0.3))) && all(lessThan(eyeL, boxM + 0.3));
+    bool back = pp.mode == 1u || within;
+    gl_Position = vec4(v.xy * proj, back ? 0.0 : v.z - BODY_NEAR, v.z);
     // (no sun, or nothing to fall on: no shadow)
     if (pp.mode == 1u && (pc.sun.y <= 0.02 || none)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vInst = uint(gl_InstanceIndex);
-    // Only the faces turned away from the eye are drawn: one fragment a
-    // pixel, and there is one even with the eye inside the box.
-    vFacing = dot(nw, W);
-    // (a face turned toward the eye is not drawn: it has no pixels at all)
+    vFacing = back ? dot(nw, W) : -dot(nw, W);
+    // (the other faces are not drawn: they have no pixels at all)
     if (vFacing <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 
     // how much of the sky the body sees (bodylight.comp): sixteen rays

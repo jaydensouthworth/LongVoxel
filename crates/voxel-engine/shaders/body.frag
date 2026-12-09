@@ -41,6 +41,9 @@ layout(location = 1) flat in float vFacing;
 layout(location = 2) flat in float vSky;
 
 layout(location = 0) out vec4 outColor;
+// (never nearer than the triangle it is a fragment of: so the depth test
+// can be made before the fragment is worked out - body.vert)
+layout(depth_greater) out float gl_FragDepth;
 
 // The first voxel of model `m` along a ray (grid coordinates, voxels;
 // `inv` = 1 / rd) from `t0` on, which is inside the grid. `axis`: the one
@@ -118,7 +121,7 @@ void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
     // (where the world keeps the sun from the body, it keeps it from what
     // lies behind the body too: that shadow is in the picture already)
     ivec3 lc = clamp(ivec3(floor((vec3(hit) + 0.5) / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
-    if ((bodyLight[uint(b.com.w) * LIGHT_WORDS + uint(lc.x + 8 * lc.y + 64 * lc.z)] & 1u) == 0u) discard;
+    if ((bodyLight[uint(b.com.w) * LIGHT_WORDS + lightCell(dims, lc)] & 1u) == 0u) discard;
     // from what sun and sky light to what the sky lights (as a level
     // surface has them: which way this one faces is not known here)
     vec3 sky = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.85;
@@ -127,7 +130,7 @@ void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
     outColor = vec4(toDisplay(lit * (sky / (sky + sun))), 1.0);
     // (so that a second body's shadow on the same place changes nothing,
     // and a body in front is drawn over it)
-    gl_FragDepth = scene / (scene + 256.0);
+    gl_FragDepth = bodyDepth(scene * VOXEL_M * dot(rd, pc.forward.xyz));
 }
 
 void main() {
@@ -173,7 +176,7 @@ void main() {
         if (clearT < 0.0 || (past.valid && past.t < tHit - 0.5)) discard;
         wet = max(tHit - clearT, 0.0) * VOXEL_M;
     }
-    gl_FragDepth = tHit / (tHit + 256.0);
+    gl_FragDepth = max(bodyDepth(tHit * VOXEL_M * dot(rd, pc.forward.xyz)), gl_FragCoord.z);
 
     vec3 nl = vec3(0.0);
     nl[axis] = -sign(rl[axis]);
@@ -204,7 +207,7 @@ void main() {
         }
         if (!own) {
             ivec3 lc = clamp(ivec3(floor(from / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
-            sunVis = float(bodyLight[uint(b.com.w) * LIGHT_WORDS + uint(lc.x + 8 * lc.y + 64 * lc.z)] & 1u);
+            sunVis = float(bodyLight[uint(b.com.w) * LIGHT_WORDS + lightCell(dims, lc)] & 1u);
         }
     }
     vec3 bounce = pc.ambDown.rgb * (1.0 - vSky) * 0.55;

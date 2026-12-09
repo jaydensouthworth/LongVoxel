@@ -320,6 +320,18 @@ impl BodyRenderer {
     /// The bodies of the frame of `parity`, seen from `cam` (metres): how
     /// many of them will be drawn (give it to `record`).
     pub fn upload(&mut self, parity: usize, cam: [f64; 3], bodies: &[BodyInstance]) -> u32 {
+        // Nearest first (and, of more than there is room for, the
+        // nearest): a body behind one drawn already has its pixels given
+        // up before they are worked out (body.vert).
+        let mut sorted: Vec<BodyInstance>;
+        let bodies = if bodies.len() > 1 {
+            sorted = bodies.to_vec();
+            let d2 = |b: &BodyInstance| b.pos[0] * b.pos[0] + b.pos[1] * b.pos[1] + b.pos[2] * b.pos[2];
+            sorted.sort_unstable_by(|a, b| d2(a).total_cmp(&d2(b)));
+            &sorted[..]
+        } else {
+            bodies
+        };
         let count = if self.model_count == 0 { 0 } else { bodies.len().min(MAX_BODIES) };
         let size = std::mem::size_of::<BodyInstance>();
         let Some(out) = self.insts.mapped_slice_mut() else { return 0 };

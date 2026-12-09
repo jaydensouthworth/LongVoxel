@@ -35,8 +35,34 @@ vec3 unturn(vec4 q, vec3 v) {
     return turn(vec4(-q.xyz, q.w), v);
 }
 
+// Depth among the bodies: 1 - BODY_NEAR / (metres along the eye's
+// forward): what a triangle's own depth is, drawn with the eye's plane
+// that near (body.vert), and what a fragment writes for what it found
+// (body.frag).
+const float BODY_NEAR = 0.02;
+float bodyDepth(float forwardM) {
+    return 1.0 - BODY_NEAR / max(forwardM, BODY_NEAR);
+}
+
 ivec3 modelDims(uint m) {
     return ivec3(modelData[m * 4u + 1u], modelData[m * 4u + 2u], modelData[m * 4u + 3u]);
+}
+
+// Of the 8 x 8 x 8 cells a body's box is lit in, how many across are
+// worked out - every one, every second, every fourth: a piece of rubble
+// eight voxels long is lit as two cells each way, not eight (512 rays
+// toward the sun for it, every frame it moved, were most of what a heap
+// of falling pieces cost to light). The cell to read for another is the
+// one below it that is worked out: `lightCell`.
+int lightStep(ivec3 dims) {
+    int most = max(dims.x, max(dims.y, dims.z));
+    return most <= 8 ? 4 : (most <= 16 ? 2 : 1);
+}
+
+uint lightCell(ivec3 dims, ivec3 lc) {
+    int s = lightStep(dims);
+    lc = (lc / s) * s;
+    return uint(lc.x + 8 * lc.y + 64 * lc.z);
 }
 
 uint modelVoxel(uint m, ivec3 dims, ivec3 c) {
