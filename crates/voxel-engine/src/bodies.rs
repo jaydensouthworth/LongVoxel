@@ -211,7 +211,11 @@ impl BodyRenderer {
                 None,
             )?;
             let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-            let vert = gpu.create_shader_module(crate::shaders::BODY_VERT)?;
+            // (where the device can: a body that is moving is shaded a
+            // fragment to four pixels - body.vert says which)
+            let coarse = gpu.coarse_shading;
+            let vert = gpu
+                .create_shader_module(if coarse { crate::shaders::BODY_VERT_COARSE } else { crate::shaders::BODY_VERT })?;
             let frag = gpu.create_shader_module(crate::shaders::BODY_FRAG)?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vert).name(entry),
@@ -245,24 +249,27 @@ impl BodyRenderer {
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&formats)
                 .depth_attachment_format(depth.format);
-            let pipeline = d
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&multisample)
-                        .depth_stencil_state(&depth_state)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic_state)
-                        .layout(layout)
-                        .push_next(&mut rendering)],
-                    None,
-                )
-                .map_err(|(_, e)| e)?[0];
+            // (a fragment a pixel, unless the primitive says otherwise)
+            let mut rate = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+                .fragment_size(vk::Extent2D { width: 1, height: 1 })
+                .combiner_ops([vk::FragmentShadingRateCombinerOpKHR::REPLACE, vk::FragmentShadingRateCombinerOpKHR::KEEP]);
+            let mut info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_state)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic_state)
+                .layout(layout)
+                .push_next(&mut rendering);
+            if coarse {
+                info = info.push_next(&mut rate);
+            }
+            let pipeline =
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
             d.destroy_shader_module(vert, None);
             d.destroy_shader_module(frag, None);
             let comp = gpu.create_shader_module(crate::shaders::BODY_LIGHT)?;

@@ -3,6 +3,9 @@
 // triangles, an instance a body.
 
 #extension GL_GOOGLE_include_directive : enable
+#ifdef COARSE
+#extension GL_EXT_fragment_shading_rate : require
+#endif
 
 #include "frame.glsl"
 #include "svo.glsl"
@@ -93,6 +96,17 @@ void main() {
     gl_Position = vec4(v.xy * proj, back ? 0.0 : v.z - BODY_NEAR, v.z);
     // (no sun, or nothing to fall on: no shadow)
     if (pp.mode == 1u && (pc.sun.y <= 0.02 || none)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+#ifdef COARSE
+    // A body that is moving is shaded a fragment to four pixels (two by
+    // two). Its pixels are walked through its voxels every one, every
+    // frame - the world's are traced one in sixteen - and with a blast's
+    // pieces in the air they were half a millisecond of a frame at
+    // 2560x1440. What flies and tumbles is not looked at a pixel at a
+    // time; come to rest, it is drawn in full again. (Not its shadow:
+    // that is laid over what the frame shows, pixel by pixel.)
+    gl_PrimitiveShadingRateEXT = pp.mode == 0u && b.more.y > 0.5
+        ? (gl_ShadingRateFlag2HorizontalPixelsEXT | gl_ShadingRateFlag2VerticalPixelsEXT) : 0;
+#endif
     vInst = uint(gl_InstanceIndex);
     vFacing = back ? dot(nw, W) : -dot(nw, W);
     // (the other faces are not drawn: they have no pixels at all)

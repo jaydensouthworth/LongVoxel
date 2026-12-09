@@ -151,6 +151,14 @@ struct Frame {
     cb: vk::CommandBuffer,
     acquire: vk::Semaphore,
     fence: vk::Fence,
+    /// Which of the renderer's two sets of pass timings the frame last
+    /// recorded here wrote. (Not this slot's number: the renderer counts
+    /// the frames it records, the viewer the frames it begins, and a
+    /// frame begun and not recorded - the window resized - puts them out
+    /// of step. Read by slot then, the timings asked for were those of
+    /// the frame still being drawn: not ready, nine times in ten, and
+    /// the benchmark's GPU figures were of the tenth.)
+    timings: usize,
 }
 
 pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> Result<()> {
@@ -1026,7 +1034,7 @@ impl App {
             let t_fence = Instant::now();
             // this slot's previous frame is done: collect its pass timings
             if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-                if let Some(t) = renderer.read_times(gpu, slot, false)? {
+                if let Some(t) = renderer.read_times(gpu, self.frames[slot].timings, false)? {
                     if t.total() > 100.0 && !self.dumped {
                         // diagnostic: LV_DUMP_SLOW=file records the exact
                         // cameras of the frames leading up to a stall, for
@@ -1095,6 +1103,7 @@ impl App {
             let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws)
             })?;
+            self.frames[slot].timings = parity;
 
             let out_img = renderer.output().raw;
 
@@ -1580,6 +1589,7 @@ impl ApplicationHandler for App {
                             None,
                         )
                         .unwrap(),
+                    timings: 0,
                 });
             }
         }

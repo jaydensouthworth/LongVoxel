@@ -6,7 +6,7 @@ struct BodyInst {
     vec4 rot; // quaternion: its axes in the world's
     vec4 com; // xyz = its centre of mass from its grid's corner (m), w = its slot (the same from frame to frame)
     vec4 cut; // a ball of its model that is not there: xyz = its middle, w = its radius (its own voxels; 0: none)
-    vec4 more; // x: nothing of its model lower than this is there (its own voxels); y: 1 if it is to be drawn in cells of four voxels (it is moving); z: 1 if liquid stands by it (some of it may be seen through water)
+    vec4 more; // x: nothing of its model lower than this is there (its own voxels); y: 1 if it is moving (drawn more coarsely: body.vert, and body.frag for a model that is the world's); z: 1 if liquid stands by it (some of it may be seen through water)
 };
 
 // Models: four words a model (where its voxels begin; its size in voxels,

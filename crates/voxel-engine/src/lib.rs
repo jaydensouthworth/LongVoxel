@@ -43,6 +43,7 @@ pub mod shaders {
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
     pub const BODY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.vert.spv"));
+    pub const BODY_VERT_COARSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body_coarse.vert.spv"));
     pub const BODY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.frag.spv"));
     pub const PARTICLE_VERT: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.vert.spv"));

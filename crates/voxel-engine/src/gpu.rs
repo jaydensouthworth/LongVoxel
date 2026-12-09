@@ -12,6 +12,10 @@ use std::mem::ManuallyDrop;
 pub struct Gpu {
     /// The device says how much memory it has left (VK_EXT_memory_budget).
     has_budget: bool,
+    /// A primitive can say how coarsely its fragments are to be shaded
+    /// (VK_KHR_fragment_shading_rate, by pipeline and by primitive, with
+    /// a fragment shader that writes its own depth): see `bodies.rs`.
+    pub coarse_shading: bool,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
@@ -128,6 +132,34 @@ impl Gpu {
             if has_budget {
                 dev_exts.push(ash::ext::memory_budget::NAME.as_ptr());
             }
+            // (shading a primitive more coarsely than a fragment a pixel)
+            let has_rate_ext = instance
+                .enumerate_device_extension_properties(pdev)
+                .map(|exts| {
+                    exts.iter().any(|e| {
+                        CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::fragment_shading_rate::NAME
+                    })
+                })
+                .unwrap_or(false);
+            let mut rate_feats = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+            let mut rate_props = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
+            if has_rate_ext {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut rate_feats);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut rate_props);
+                instance.get_physical_device_properties2(pdev, &mut p2);
+            }
+            let coarse_shading = has_rate_ext
+                && rate_feats.pipeline_fragment_shading_rate == vk::TRUE
+                && rate_feats.primitive_fragment_shading_rate == vk::TRUE
+                && rate_props.fragment_shading_rate_with_shader_depth_stencil_writes == vk::TRUE
+                && std::env::var_os("LV_NO_COARSE").is_none();
+            let mut rate_on = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+                .pipeline_fragment_shading_rate(true)
+                .primitive_fragment_shading_rate(true);
+            if coarse_shading {
+                dev_exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
+            }
 
             let mut feats12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
@@ -154,16 +186,16 @@ impl Gpu {
             let qinfos = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfi)
                 .queue_priorities(&prios)];
-            let device = instance.create_device(
-                pdev,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&qinfos)
-                    .enabled_extension_names(&dev_exts)
-                    .enabled_features(&feats)
-                    .push_next(&mut feats12)
-                    .push_next(&mut feats13),
-                None,
-            )?;
+            let mut device_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&qinfos)
+                .enabled_extension_names(&dev_exts)
+                .enabled_features(&feats)
+                .push_next(&mut feats12)
+                .push_next(&mut feats13);
+            if coarse_shading {
+                device_info = device_info.push_next(&mut rate_on);
+            }
+            let device = instance.create_device(pdev, &device_info, None)?;
             let queue = device.get_device_queue(qfi, 0);
 
             let cmd_pool = device.create_command_pool(
@@ -184,6 +216,7 @@ impl Gpu {
 
             Ok(Self {
                 has_budget,
+                coarse_shading,
                 entry,
                 instance,
                 pdev,
