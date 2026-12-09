@@ -102,7 +102,8 @@ float cloudWet(vec3 p) {
 // The puffs' grids, side by side along x. Of each cell: r = the square
 // root of its density (of what a full byte stands for), g = how much of
 // the sun's light reaches it, b = whether it or a cell beside it holds
-// enough to be seen. Read cell by cell, and smoothly from cell to cell.
+// enough to be seen, a = the most (as r) that it or any cell beside it
+// holds. Read cell by cell, and smoothly from cell to cell.
 layout(binding = 29) uniform sampler3D gasVol;
 layout(binding = 30) uniform sampler3D gasSmooth;
 
@@ -155,11 +156,38 @@ void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add
         for (int k = 0; k < 360 && t < t1 && through > 0.03; k++) {
             vec3 p = g0 + gd * t;
             ivec3 ci = clamp(ivec3(floor(p)), n0, n1);
-            if (texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0).b == 0.0) {
+            vec4 about = texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0);
+            if (about.b == 0.0) {
                 // (none in this cell or beside it: on to the next)
                 vec3 tx = ((vec3(ci) + pos) * cell + low) * inv;
                 side = gasLeast(tx);
                 t = max(tx[side], t) + eps;
+                continue;
+            }
+            if (pc.gasColour[g].a * about.a * about.a * pc.gasUpto[g].w * vox < GAS_LEAST * GAS_TAU) {
+                // Thin all through this cell and those beside it: its
+                // cubes would be faint ones, and what the ray gathers
+                // from them is taken in one piece - as much as they
+                // would give between them. (Walked cube by cube, the
+                // veil about ten blasts was 0.4 ms of a frame, and
+                // nothing of it a cube that could be told from the
+                // next.)
+                vec3 tx = ((vec3(ci) + pos) * cell + low) * inv;
+                int out_ = gasLeast(tx);
+                float tGo = min(max(tx[out_], t), t1);
+                vec3 c = g0 + gd * (0.5 * (t + tGo));
+                vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
+                                c.y / GAS_GRID.y, c.z / GAS_GRID.z);
+                vec2 v = textureLod(gasSmooth, uvw, 0.0).rg;
+                float takes = 1.0 - exp(-pc.gasColour[g].a * v.r * v.r * pc.gasUpto[g].w * (tGo - t));
+                if (takes > 0.002) {
+                    vec3 light = pc.sunColor.rgb * (v.g * (0.5 + 0.8 * ahead)) + skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
+                    mine += through * takes * pc.gasColour[g].rgb * light;
+                    through *= 1.0 - takes;
+                    if (first < 0.0) first = t;
+                }
+                side = out_;
+                t = max(tx[out_], t) + eps;
                 continue;
             }
             ivec3 vi = clamp(ivec3(floor(p * sub)), v0, v1);

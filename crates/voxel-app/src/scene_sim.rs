@@ -220,7 +220,16 @@ impl Change {
         // anyway. (Six great blasts running: five hundred pieces in the
         // air and steps of 15-18 ms for the sixtieth of a second they
         // stand for; thirty, uncapped, would be seven thousand.)
-        let room = BODIES_MOST.saturating_sub(world.read::<RigidBody>().len()).max(24);
+        // (... and the more there are about already, the fewer of a
+        // blast's pieces are bodies: all of them with none about, a
+        // fifth with six hundred. Ten blasts in ten seconds had 570
+        // pieces in the air at once, and drawing them was a third of a
+        // millisecond of every frame.)
+        let about = world.read::<RigidBody>().len();
+        let wholes = self.bodies.iter().filter(|b| b.body.model >= prefab).count();
+        let pieces = self.bodies.len() - wholes;
+        let share = (1.0 - about as f32 / 750.0).clamp(0.2, 1.0);
+        let room = BODIES_MOST.saturating_sub(about).max(24).min(wholes + (pieces as f32 * share) as usize);
         let mut bodies = self.bodies;
         bodies.sort_by_key(|b| b.body.model < prefab);
         bodies.truncate(room);

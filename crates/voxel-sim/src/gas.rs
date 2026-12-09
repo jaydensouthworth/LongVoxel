@@ -691,7 +691,8 @@ pub struct GasShot {
     /// Four bytes a cell, `x + dims.x (y + dims.y z)`: the square root of
     /// its density over [`SHOWN_FULL`], how much of the sun's light
     /// reaches it through the rest of the puff (each times 255), 255 if
-    /// it or a cell beside it holds any, and one to spare.
+    /// it or a cell beside it holds any, and the most (as the first) that
+    /// it or any cell beside it holds.
     pub cells: Arc<[u8]>,
 }
 
@@ -939,10 +940,16 @@ fn gather(
                     bytes[4 * i] = ((rho[i] / SHOWN_FULL).sqrt() * 255.0).round().clamp(1.0, 255.0) as u8;
                     // ... and it and the cells beside it are marked as
                     // having some near
+                    // (... and with the most that any of them holds:
+                    // what is worked out between this cell and the
+                    // next is no more than that)
+                    let most = bytes[4 * i];
                     for nz in z.saturating_sub(1)..(z + 2).min(GAS_DIMS[2]) {
                         for ny in y.saturating_sub(1)..(y + 2).min(GAS_DIMS[1]) {
                             for nx in x.saturating_sub(1)..(x + 2).min(GAS_DIMS[0]) {
-                                bytes[4 * at(nx, ny, nz) + 2] = 255;
+                                let j = 4 * at(nx, ny, nz);
+                                bytes[j + 2] = 255;
+                                bytes[j + 3] = bytes[j + 3].max(most);
                             }
                         }
                     }

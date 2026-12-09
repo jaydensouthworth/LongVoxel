@@ -33,6 +33,8 @@ const MODEL_HEAD: usize = 4 * MAX_MODELS;
 const LIGHT_WORDS: usize = 512;
 /// Most bodies whose light is worked out in a frame (520 rays each).
 const RELIGHT_MAX: usize = 96;
+/// The most bodies that cast a shadow on the world (the nearest).
+const SHADOWS_MOST: u32 = 96;
 /// A body lying still has its light looked at again this often, frames.
 const RELIGHT_EVERY: u64 = 512;
 
@@ -567,7 +569,13 @@ impl BodyRenderer {
                 push[..16].copy_from_slice(bytemuck::cast_slice(&pass));
                 push[16..20].copy_from_slice(&mode.to_ne_bytes());
                 d.cmd_push_constants(cb, self.layout, STAGES, 0, &push);
-                d.cmd_draw(cb, 36, count, 0, first as u32);
+                // (Shadows on the world of the nearest only - the list
+                // is nearest first: with five hundred pieces of ten
+                // blasts about, every one's shadow box was drawn, most
+                // of them a few pixels of shade under a piece a few
+                // pixels wide.)
+                let of = if mode == 1 { count.min(SHADOWS_MOST) } else { count };
+                d.cmd_draw(cb, 36, of, 0, first as u32);
             }
             d.cmd_end_rendering(cb);
         }
