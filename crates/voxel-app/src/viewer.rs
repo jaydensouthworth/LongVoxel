@@ -550,8 +550,7 @@ impl App {
             )?;
             let gas = voxel_engine::gas::GasRenderer::new(
                 gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
-                format.format,
+                self.renderer.as_ref().context("renderer before swapchain")?.gas_image(),
             )?;
             if let Some(table) = &self.cfg.prefabs {
                 bodies.set_prefabs(gpu, table)?;
@@ -1000,7 +999,10 @@ impl App {
             &self.body_list,
         );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, renderer.width as f32 / renderer.height as f32);
-        let gas_count = self.swap.as_mut().unwrap().gas.prepare(renderer.next_parity(), &gas_view, &self.gas_list);
+        let gas_parity = renderer.next_parity();
+        let gases =
+            self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list, renderer.height as f32);
+        renderer.set_gases(gases);
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 
@@ -1073,6 +1075,9 @@ impl App {
                 renderer.note_world_changed();
             }
             let t_writes = Instant::now();
+            // (the cells of the puffs of gas that have changed, before
+            // the passes that read them)
+            swap.gas.record_sends(d, cb, gas_parity);
             let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws)
             })?;
@@ -1159,10 +1164,9 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, || {
-                if draws.is_empty() && body_count == 0 && gas_count == 0 {
+                if draws.is_empty() && body_count == 0 {
                     return;
                 }
-                swap.gas.record_sends(d, cb, parity);
                 let to_draw = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(shown.1)
                     .src_access_mask(shown.2)
@@ -1189,7 +1193,6 @@ impl App {
                     shown_at,
                     body_count,
                 );
-                swap.gas.record(d, cb, renderer.frame_set(parity), parity, swap.views[img_idx as usize], shown_at);
                 swap.particles.record(
                     d,
                     cb,

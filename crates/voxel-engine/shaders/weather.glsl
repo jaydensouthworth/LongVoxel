@@ -75,6 +75,130 @@ float cloudWet(vec3 p) {
     return wet;
 }
 
+// ---- gases ----------------------------------------------------------------
+//
+// A puff of gas, drawn as voxels: the simulation has how much of it there
+// is in each cell of a coarse grid (voxel-sim, gas.rs); what is drawn is
+// finer cubes - a quarter of a cell at most, coarser the farther off, as
+// the world's own detail is - each of which is there or is not. How much
+// gas there is at a cube (the grid's cells, read smoothly from one to the
+// next) decides how likely it is to be there, and a number that belongs
+// to the cube's place in the world decides whether it is: thick smoke is
+// a mass of cubes, thin smoke a few, and where it thins the cubes go out
+// one by one. No big squares and no soft fog - the picture's grain is
+// the voxel.
+//
+// Laid over what a ray shows, as the clouds are, sample by sample: so a
+// puff ends exactly where that sample's own ray met the world, is in
+// what the water mirrors, and is steadied from frame to frame with the
+// rest of the picture. (It was drawn onto the finished frame at first,
+// every pixel every frame, cut off at the frame's depth for the pixel -
+// which for a pixel not traced that frame is a guess from its
+// neighbours, different every frame: a puff shimmered round every tree,
+// 0.11% of the picture changing by more than 8/255 a frame at rest. With
+// each such pixel's own ray walked through the world to settle it,
+// 0.044%, and 2.3 ms of a frame for a blast's smoke among trees.)
+
+// The puffs' grids, side by side along x. Of each cell: r = the square
+// root of its density (of what a full byte stands for), g = how much of
+// the sun's light reaches it, b = whether it or a cell beside it holds
+// enough to be seen. Read cell by cell, and smoothly from cell to cell.
+layout(binding = 29) uniform sampler3D gasVol;
+layout(binding = 30) uniform sampler3D gasSmooth;
+
+const vec3 GAS_GRID = vec3(48.0, 40.0, 48.0);
+const float GAS_SLOTS = 4.0;
+// What a cube takes of what is behind it, as an exponent: enough that a
+// cube is a thing seen, not a tint.
+const float GAS_TAU = 0.75;
+
+int gasLeast(vec3 v) {
+    return v.x <= v.y && v.x <= v.z ? 0 : (v.y <= v.z ? 1 : 2);
+}
+
+// What the puffs do to what is seen along `rd` from `origin` (m), of
+// something `len` metres along it: as `cloudAffine`, and laid over what
+// that has made of it (a puff is nearer than the clouds).
+void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add) {
+    vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-9);
+    vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
+    // (towards the sun its thin parts are bright)
+    float ahead = pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
+    for (int g = 0; g < int(pc.gasN.x); g++) {
+        float cell = pc.gasLo[g].w, sub = pc.gasMore[g].x, vox = cell / sub;
+        // the grid's low corner from where the ray begins, and the box
+        // of the cells to look at
+        vec3 low = pc.gasLo[g].xyz - (origin - pc.pos.xyz);
+        vec3 lo = low + pc.gasFrom[g].xyz * cell, hi = low + pc.gasUpto[g].xyz * cell;
+        vec3 ta = lo * inv, tb = hi * inv;
+        vec3 tn = min(ta, tb), tf = max(ta, tb);
+        float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));
+        float t1 = min(min(tf.x, tf.y), min(tf.z, len));
+        if (t1 <= t0) continue;
+        vec3 g0 = -low / cell, gd = rd / cell; // the ray, in cells
+        ivec3 n0 = ivec3(pc.gasFrom[g].xyz), n1 = ivec3(pc.gasUpto[g].xyz) - 1;
+        ivec3 v0 = n0 * int(sub), v1 = (n1 + 1) * int(sub) - 1;
+        ivec3 world = ivec3(pc.gasMore[g].yzw);
+        int slot = int(pc.gasFrom[g].w);
+        float eps = 1e-3 * vox;
+        float t = t0 + eps;
+        float through = 1.0;   // how much still shows through
+        vec3 mine = vec3(0.0); // the puff's light gathered so far
+        float first = -1.0;
+        int side = gasLeast(-tn); // the side of a cube the ray comes in by
+        for (int k = 0; k < 360 && t < t1 && through > 0.03; k++) {
+            vec3 p = g0 + gd * t;
+            ivec3 ci = clamp(ivec3(floor(p)), n0, n1);
+            if (texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0).b == 0.0) {
+                // (none in this cell or beside it: on to the next)
+                vec3 tx = ((vec3(ci) + pos) * cell + low) * inv;
+                side = gasLeast(tx);
+                t = max(tx[side], t) + eps;
+                continue;
+            }
+            ivec3 vi = clamp(ivec3(floor(p * sub)), v0, v1);
+            vec3 tx = ((vec3(vi) + pos) * vox + low) * inv;
+            int out_ = gasLeast(tx);
+            // how much gas there is at the cube's middle
+            vec3 c = (vec3(vi) + 0.5) / sub;
+            vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
+                            c.y / GAS_GRID.y, c.z / GAS_GRID.z);
+            vec2 v = textureLod(gasSmooth, uvw, 0.0).rg;
+            float rho = v.r * v.r * pc.gasUpto[g].w;
+            // ... and so how likely the cube is to be there
+            float likely = pc.gasColour[g].a * rho * vox / GAS_TAU;
+            ivec3 w = vi + world;
+            uint h = pcgHash(uint(w.x * 73856093 ^ w.y * 19349663 ^ w.z * 83492791));
+            if (float(h & 0xFFFFu) < likely * 65535.0) {
+                float takes = 1.0 - exp(-GAS_TAU * max(likely, 1.0));
+                vec3 n = vec3(0.0);
+                n[side] = -sign(rd[side]);
+                float sun = v.g * (0.36 + 0.5 * max(dot(n, pc.sun.xyz), 0.0) + 0.8 * ahead);
+                vec3 light = pc.sunColor.rgb * sun + skyAmbient(n) * 0.85;
+                // (each cube its own shade, a little)
+                float shade = 0.9 + 0.2 * float((h >> 16u) & 255u) / 255.0;
+                mine += through * takes * pc.gasColour[g].rgb * light * shade;
+                through *= 1.0 - takes;
+                if (first < 0.0) first = t;
+            }
+            side = out_;
+            t = max(tx[out_], t) + eps;
+        }
+        if (first >= 0.0) {
+            // (haze between the eye and the puff, as on anything)
+            float got = 1.0 - through;
+            keep *= through;
+            add = add * through + aerialPerspective(mine / max(got, 1e-3), rd, first) * got;
+        }
+    }
+}
+
+// Is there anything of this kind - a cloud, a puff of gas - to lay over
+// what the rays show?
+bool veils() {
+    return pc.cloudN.x > 0.0 || pc.gasN.x > 0.0;
+}
+
 // What the clouds do to what is seen along `dir` from `origin` (m), of
 // something `len` metres along it (a large number for the sky): its
 // radiance comes through as `keep` times itself, plus `add`. (Both are
@@ -182,6 +306,7 @@ void cloudAffine(vec3 origin, vec3 dir, float len, out float keep, out vec3 add)
             }
         }
     }
+    if (pc.gasN.x > 0.0) gasAffine(origin, dir, len, keep, add);
 }
 
 // What is seen along `dir` from `origin`, once the clouds are in the way:

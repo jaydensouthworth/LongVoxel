@@ -168,6 +168,11 @@ pub struct TraceRenderer {
     /// of them, and the volume they march through.
     clouds: crate::types::CloudParams,
     cloud_volume: Image,
+    /// The cells of the puffs of gas, side by side (gas.rs), the sampler
+    /// that reads them smoothly, and this frame's puffs.
+    gas_volume: Image,
+    gas_smooth: vk::Sampler,
+    gases: crate::types::GasParams,
     /// ... and its wind.
     wind: Option<crate::effects::Wind>,
     /// (how many, and each as the shaders take it)
@@ -451,7 +456,8 @@ impl TraceRenderer {
             }
             // last frame's colour again, through a sampler (resolve.comp),
             // and the scene's clouds, a volume (weather.glsl)
-            for b in [28u32, 31] {
+            // ... and the puffs of gas, another (cell by cell, and smoothly)
+            for b in [28u32, 31, 29, 30] {
                 bindings.push(
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(b)
@@ -472,6 +478,27 @@ impl TraceRenderer {
             )?;
             // (no clouds until a scene gives some: one empty cell)
             let cloud_volume = gpu.create_volume_rgba8("clouds", [1, 1, 1], &[0, 0, 0, 0])?;
+            // (the puffs of gas: their cells, none in any yet)
+            let gas_dims = [
+                crate::gas::GAS_GRID[0] * crate::gas::GAS_SLOTS as u32,
+                crate::gas::GAS_GRID[1],
+                crate::gas::GAS_GRID[2],
+            ];
+            let gas_volume = gpu.create_volume_rgba8(
+                "gas",
+                gas_dims,
+                &vec![0u8; (gas_dims[0] * gas_dims[1] * gas_dims[2] * 4) as usize],
+            )?;
+            let gas_smooth = gpu.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
             // Addressed in pixels, a tap beyond the edge is the edge pixel.
             let history_sampler = gpu.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -510,7 +537,7 @@ impl TraceRenderer {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: 4,
+                    descriptor_count: 8,
                 },
             ];
             let dpool = gpu.device.create_descriptor_pool(
@@ -621,6 +648,21 @@ impl TraceRenderer {
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&clouds),
                 );
+                let gas = [volume_sampler, gas_smooth].map(|s| {
+                    [vk::DescriptorImageInfo::default()
+                        .sampler(s)
+                        .image_view(gas_volume.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+                });
+                for (b, info) in [29u32, 30].into_iter().zip(&gas) {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(*set)
+                            .dst_binding(b)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(info),
+                    );
+                }
                 gpu.device.update_descriptor_sets(&writes, &[]);
             }
 
@@ -731,6 +773,9 @@ impl TraceRenderer {
                 volume_sampler,
                 cloud_volume,
                 clouds: Default::default(),
+                gas_volume,
+                gas_smooth,
+                gases: Default::default(),
                 wind: None,
                 wind_zones: (0, [[0.0; 4]; 2]),
                 dsets,
@@ -844,6 +889,16 @@ impl TraceRenderer {
 
     pub fn set_environment(&mut self, env: Environment) {
         self.env = env;
+    }
+
+    /// The puffs of gas the next frame draws (see `gas::GasRenderer`).
+    pub fn set_gases(&mut self, gases: crate::types::GasParams) {
+        self.gases = gases;
+    }
+
+    /// The image the puffs' cells are kept in: `gas::GasRenderer` writes it.
+    pub fn gas_image(&self) -> vk::Image {
+        self.gas_volume.raw
     }
 
     pub fn environment(&self) -> Environment {
@@ -1161,6 +1216,12 @@ impl TraceRenderer {
             wind_zone: self.wind_zones.1,
             hot_lo: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.0[0], b.0[1], b.0[2], 1.0])),
             hot_hi: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.1[0], b.1[1], b.1[2], 0.0])),
+            gas_n: self.gases.n,
+            gas_lo: self.gases.lo,
+            gas_colour: self.gases.colour,
+            gas_from: self.gases.from,
+            gas_upto: self.gases.upto,
+            gas_more: self.gases.more,
         }
     }
 
@@ -1721,6 +1782,7 @@ impl TraceRenderer {
             gpu.device.destroy_descriptor_pool(self.dpool, None);
             gpu.device.destroy_sampler(self.history_sampler, None);
             gpu.device.destroy_sampler(self.volume_sampler, None);
+            gpu.device.destroy_sampler(self.gas_smooth, None);
             gpu.device
                 .destroy_descriptor_set_layout(self.dset_layout, None);
         }
@@ -1735,6 +1797,7 @@ impl TraceRenderer {
             n0,
             n1,
             self.cloud_volume,
+            self.gas_volume,
             self.shaded,
             self.ray_color,
             self.ray_t,

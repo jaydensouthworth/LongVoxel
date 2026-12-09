@@ -132,7 +132,7 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
             }
         }
         // Clouds stand along the mirrored ray, this side of what it met.
-        if (pc.cloudN.x > 0.0 && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach);
+        if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach);
         col = mix(col, sky, fres);
     }
     return col;
@@ -214,7 +214,7 @@ void main() {
             // sky: laid over the water instead, a cloud and its rain
             // stood at full strength in a look through forty metres of
             // lake.)
-            if (eyeInClear() && pc.cloudN.x > 0.0) {
+            if (eyeInClear() && veils()) {
                 col = cloudOver(col, dir, far);
                 // (and the water between is lit as it is where the eye
                 // is: most of what it scatters towards the eye, it
@@ -225,7 +225,7 @@ void main() {
                                pc.sunColor.rgb * (max(pc.sun.y, 0.0) * under.x) + pc.ambUp.rgb * under.y,
                                code);
         }
-        if (pc.cloudN.x > 0.0 && !(clear && eyeInClear())) col = cloudOver(col, dir, far);
+        if (veils() && !(clear && eyeInClear())) col = cloudOver(col, dir, far);
     } else if (kind == 3u) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
@@ -343,7 +343,7 @@ void main() {
                 float through = clearMetres(g.a, VOXEL_M);
                 if (through < 0.95 * t * VOXEL_M - 0.3) {
                     col = aerialPerspective(col, dir, t * VOXEL_M);
-                    if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, t * VOXEL_M);
+                    if (veils()) col = cloudOver(col, dir, t * VOXEL_M);
                 }
                 // The water between is lit as it is where the eye is:
                 // most of what it scatters towards the eye, it scatters
@@ -362,7 +362,7 @@ void main() {
                                    + pc.ambUp.rgb * open.y, code);
         }
         col = aerialPerspective(col, dir, t * VOXEL_M);
-        if (pc.cloudN.x > 0.0) col = cloudOver(col, dir, t * VOXEL_M);
+        if (veils()) col = cloudOver(col, dir, t * VOXEL_M);
     }
     emit(tonemap(col), code);
 }

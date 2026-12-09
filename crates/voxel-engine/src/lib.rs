@@ -49,8 +49,6 @@ pub mod shaders {
     pub const PARTICLE_FRAG: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.frag.spv"));
     pub const LANDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/landing.comp.spv"));
-    pub const GAS_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.vert.spv"));
-    pub const GAS_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.frag.spv"));
     pub const PSIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/psim.comp.spv"));
 }
 

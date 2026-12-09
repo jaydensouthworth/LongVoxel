@@ -70,6 +70,32 @@ pub struct FrameParams {
     /// a moving picture does (resolve.comp).
     pub hot_lo: [[f32; 4]; 4],
     pub hot_hi: [[f32; 4]; 4],
+    /// The puffs of gas there are to draw (see [`GasParams`]).
+    pub gas_n: [f32; 4],
+    pub gas_lo: [[f32; 4]; 4],
+    pub gas_colour: [[f32; 4]; 4],
+    pub gas_from: [[f32; 4]; 4],
+    pub gas_upto: [[f32; 4]; 4],
+    pub gas_more: [[f32; 4]; 4],
+}
+
+/// Puffs of gas as the shaders take them (weather.glsl, `gasAffine`): a
+/// frame's worth, from `gas::GasRenderer::prepare`.
+#[derive(Clone, Copy, Default)]
+pub struct GasParams {
+    /// x = how many puffs
+    pub n: [f32; 4],
+    /// xyz = a puff's grid's low corner from the eye (m), w = a cell's edge (m)
+    pub lo: [[f32; 4]; 4],
+    /// rgb = what colour it is, a = how much a metre of it at density 1 hides
+    pub colour: [[f32; 4]; 4],
+    /// xyz = the first cell to look at, w = which grid of the image
+    pub from: [[f32; 4]; 4],
+    /// xyz = one past the last, w = the density a full byte stands for
+    pub upto: [[f32; 4]; 4],
+    /// x = cubes to a cell's edge, yzw = where the grid's corner is in the
+    /// world, in cubes
+    pub more: [[f32; 4]; 4],
 }
 
 /// The clouds of a scene as the shaders take them (see [`FrameParams`]).
