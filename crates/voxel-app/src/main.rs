@@ -1635,13 +1635,38 @@ fn main() -> Result<()> {
             let n = (args.width * args.height) as usize;
             let mut acc = vec![0u32; n];
             let mut prev = pixels.clone();
-            for _ in 0..args.flicker {
+            // (With a simple --path, the camera goes on along it: how much
+            // the picture changes from frame to frame in a slow move, of
+            // which what the move itself changes is the smallest part.)
+            // (With a simple --path, the camera goes on along it, and what
+            // is measured is how a pixel flashes as the picture moves: half
+            // its difference from the mean of the frames before and after,
+            // which a picture sliding evenly across the screen keeps
+            // small and a pixel that jumps and comes back does not.)
+            let moving = args.path.as_deref().filter(|p| !p.starts_with("bench:"));
+            let mut before: Option<Vec<u8>> = None;
+            for k in 0..args.flicker {
+                let camera = moving.map_or(camera, |p| path_camera(cam, p, args.frames + k));
                 frame(&mut renderer, camera)?;
                 let cur = renderer.read_pixels(&gpu)?;
-                for (i, (a, b)) in prev.chunks_exact(4).zip(cur.chunks_exact(4)).enumerate() {
-                    acc[i] += (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap();
+                if moving.is_some() {
+                    if let Some(b0) = &before {
+                        for (i, ((a, b), c)) in
+                            b0.chunks_exact(4).zip(prev.chunks_exact(4)).zip(cur.chunks_exact(4)).enumerate()
+                        {
+                            acc[i] += (0..3)
+                                .map(|ch| (a[ch] as i32 + c[ch] as i32 - 2 * b[ch] as i32).unsigned_abs() / 2)
+                                .max()
+                                .unwrap();
+                        }
+                    }
+                    before = Some(std::mem::replace(&mut prev, cur));
+                } else {
+                    for (i, (a, b)) in prev.chunks_exact(4).zip(cur.chunks_exact(4)).enumerate() {
+                        acc[i] += (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap();
+                    }
+                    prev = cur;
                 }
-                prev = cur;
             }
             let f = args.flicker as f64;
             let mut vals: Vec<f64> = acc.iter().map(|&a| a as f64 / f).collect();

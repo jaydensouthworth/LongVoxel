@@ -17,6 +17,28 @@
 // really moved away - a disocclusion - does the pixel start over.
 
 #extension GL_GOOGLE_include_directive : enable
+// The most of a pixel that a fresh sample replaces while the picture
+// moves. A ray is one point of its pixel: where what it sees is finer
+// than a pixel - a far forest, crowns a few pixels wide - each sample is
+// another piece of it, and a pixel that takes its samples whole flashes
+// from one to the next. Left to the rule below alone, a sample replaced
+// 97% of the pixel with a sixteenth of the image traced a frame and 83%
+// with an eighth, and the moving picture had more fine contrast than the
+// converged still of the same camera (107% and 103% of it, flying over
+// forest at 40 m/s): the excess is noise. With three quarters at most:
+// flashing (voxel --flicker with a --path) down from 1.14 to 0.88 /255 a
+// frame at a sixteenth and 1.59 to 1.43 at an eighth, the moving frame
+// nearer the still (mean error 5.59 to 5.16 and 4.36 to 4.24 /255), fine
+// contrast 94% and 98%, ghosts the same; walking sideways through the
+// forest, error and ghosts the same and fine contrast 105% for 110%. A
+// quarter of the image a frame is under the limit as it is (59%).
+//   Tried instead: 60% (flashing 0.72, but fine contrast 85%: soft); and
+// a pixel keeping its history until the picture had moved two or four
+// pixels since its last sample, not a quarter of one - flashing 0.89 and
+// 0.74, fine contrast 80% and 68%, and at a quarter of the image a frame
+// 67% and 60% for 93%: every frame of slow motion resamples the history,
+// and a history kept that long is worn smooth.
+#define FRESH_MOST 0.75
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
@@ -352,7 +374,7 @@ void main() {
             // moving frame is 3-7% closer and visibly sharper than at
             // 0.88, which kept more of a history that every resampling
             // had worn; lower still and single samples start to show)
-            float moving = 1.0 - pow(0.80, interval);
+            float moving = min(1.0 - pow(0.80, interval), FRESH_MOST);
             float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
