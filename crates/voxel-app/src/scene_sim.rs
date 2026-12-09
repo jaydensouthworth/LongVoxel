@@ -45,6 +45,51 @@ pub struct Change {
     /// A blast that throws what already lies about: where (metres), how
     /// far it reaches, how fast it throws what is beside it.
     blast: Option<(DVec3, f32, f32)>,
+    /// What was broken, for whoever shows it to throw up as rubble: most
+    /// of what a dig takes out is too small to be bodies.
+    pub thrown: Vec<Thrown>,
+}
+
+/// So much solid broken about a place: where (metres), within what
+/// radius, its mean colour (the materials' own), and how many voxels.
+#[derive(Clone, Copy, Debug)]
+pub struct Thrown {
+    pub at: [f64; 3],
+    pub radius: f32,
+    pub colour: [f32; 3],
+    pub voxels: u32,
+}
+
+/// Begin the rubble of `thrown`, by `burst` (effect, where, scale): of
+/// the scene's effects named "rubble ...", the one nearest in colour.
+pub fn throw_rubble(
+    effects: &voxel_engine::effects::Effects,
+    thrown: &[Thrown],
+    mut burst: impl FnMut(usize, [f64; 3], f32),
+) {
+    for t in thrown {
+        let shown = t.colour.map(|c| c.max(0.0).powf(1.0 / 2.2));
+        let nearest = effects
+            .particle_effects
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.name.starts_with("rubble"))
+            .min_by(|a, b| {
+                let d = |e: &voxel_engine::effects::ParticleEffect| -> f32 {
+                    (0..3).map(|i| (e.color[0][i] - shown[i]).powi(2)).sum()
+                };
+                d(a.1).total_cmp(&d(b.1))
+            });
+        let Some((effect, fx)) = nearest else { continue };
+        // (as wide as what was broken; no more bits than there were
+        // voxels, nor than a burst can well hold)
+        let wide = match fx.shape {
+            voxel_engine::effects::EmitShape::Sphere(r) => r.max(0.05),
+            _ => 0.6,
+        };
+        let scale = (t.radius / wide).min(t.voxels as f32 / fx.burst.max(1) as f32).clamp(0.05, 16.0);
+        burst(effect, t.at, scale);
+    }
 }
 
 impl Change {
@@ -115,6 +160,8 @@ pub struct Breaker {
     fallen_tx: std::sync::mpsc::Sender<Fallen>,
     fallen_rx: std::sync::mpsc::Receiver<Fallen>,
     looking: std::cell::Cell<usize>,
+    /// The colour of each material (for the rubble of what is broken).
+    albedo: Arc<Vec<[f32; 3]>>,
 }
 
 /// What a dig cut loose: the box of voxels taken out of the world for it
@@ -123,6 +170,8 @@ pub struct Breaker {
 struct Fallen {
     touched: Option<([i64; 3], [i64; 3])>,
     pieces: Vec<(DVec3, Arc<VoxelShape>, Vec3, Vec3)>,
+    /// (what of it is rubble: every three metres of its height)
+    thrown: Vec<Thrown>,
 }
 
 /// Edge of the pieces the ground breaks into, voxels (a run-time body
@@ -151,6 +200,7 @@ impl Breaker {
             fallen_tx,
             fallen_rx,
             looking: std::cell::Cell::new(0),
+            albedo: Arc::new((0..=255u8).map(|m| if (m as usize) < registry.len() { registry.albedo(m) } else { [0.4; 3] }).collect()),
         })
     }
 
@@ -187,7 +237,8 @@ impl Breaker {
         let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
         let r = (radius / VOXEL_M) as f64;
         let (lo, hi) = (c.map(|v| (v - r).floor() as i64), c.map(|v| (v + r).ceil() as i64));
-        // what is there, piece by piece
+        // what is there, piece by piece (and all together: its colour)
+        let mut broken = ([0f32; 3], 0u32);
         let mut pieces: std::collections::HashMap<[i64; 3], Box<[u8; 512]>> = Default::default();
         let mut mats = [0u8; 64];
         let mut normal = [0f32; 3];
@@ -208,6 +259,8 @@ impl Breaker {
                         let k = [0, 1, 2].map(|a| (p[a] - lo[a]).div_euclid(PIECE));
                         let l = [0, 1, 2].map(|a| (p[a] - lo[a]).rem_euclid(PIECE) as usize);
                         pieces.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = m;
+                        let c = self.albedo[m as usize];
+                        broken = ([broken.0[0] + c[0], broken.0[1] + c[1], broken.0[2] + c[2]], broken.1 + 1);
                     }
                 }
             }
@@ -229,7 +282,15 @@ impl Breaker {
         // (a dig with force behind it - a crater, not a spadeful - throws
         // what lies about it too)
         let blast = (speed >= 6.0).then(|| (centre.as_dvec3(), 3.0 * radius, speed));
-        let mut change = Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast };
+        let mut change = Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast, thrown: Vec::new() };
+        if broken.1 > 0 {
+            change.thrown.push(Thrown {
+                at: [centre.x as f64, centre.y as f64, centre.z as f64],
+                radius,
+                colour: broken.0.map(|c| c / broken.1 as f32),
+                voxels: broken.1,
+            });
+        }
         for (k, grid, _) in pieces {
             let density = |m: u8| self.matters.0[m as usize].density;
             let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
@@ -266,7 +327,8 @@ impl Breaker {
     /// following of its leaves. What it finds is taken out of the world
     /// there and then, and is to be had from [`Breaker::fallen`].
     fn look_for_loose(&self, centre: Vec3, c: [f64; 3], r: f64, touched: ([i64; 3], [i64; 3])) {
-        let (edits, matters, tx) = (self.edits.clone(), self.matters.clone(), self.fallen_tx.clone());
+        let (edits, matters, tx, albedo) =
+            (self.edits.clone(), self.matters.clone(), self.fallen_tx.clone(), self.albedo.clone());
         self.looking.set(self.looking.get() + 1);
         std::thread::spawn(move || {
             let mut phase = [Phase::Solid; 256];
@@ -279,7 +341,7 @@ impl Breaker {
                 d2 > r * r && d2 <= (r + 2.0) * (r + 2.0)
             };
             let loose = voxel_sim::fracture::loose(&*edits, &phase, touched.0, touched.1, &rim, LOOSE_MOST, LOOSE_SLIGHT);
-            let mut fallen = Fallen { touched: None, pieces: Vec::new() };
+            let mut fallen = Fallen { touched: None, pieces: Vec::new(), thrown: Vec::new() };
             if loose.is_empty() {
                 let _ = tx.send(fallen);
                 return;
@@ -297,10 +359,27 @@ impl Breaker {
                 }
             });
             fallen.touched = Some((blo, bhi));
+            // (its rubble: by slices of its height, three metres each)
+            let mut slices: std::collections::BTreeMap<i64, ([f64; 3], [f32; 3], u32)> = Default::default();
             for (p, m) in loose.iter().flat_map(|t| &t.solid) {
                 let k = [0, 1, 2].map(|a| (p[a] - lo0[a]).div_euclid(PIECE));
                 let l = [0, 1, 2].map(|a| (p[a] - lo0[a]).rem_euclid(PIECE) as usize);
                 grids.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = *m;
+                let s = slices.entry(p[1].div_euclid(48)).or_insert(([0.0; 3], [0.0; 3], 0));
+                let c = albedo[*m as usize];
+                *s = (
+                    [s.0[0] + p[0] as f64, s.0[1] + p[1] as f64, s.0[2] + p[2] as f64],
+                    [s.1[0] + c[0], s.1[1] + c[1], s.1[2] + c[2]],
+                    s.2 + 1,
+                );
+            }
+            for (sum, colour, n) in slices.into_values().filter(|s| s.2 >= 24) {
+                fallen.thrown.push(Thrown {
+                    at: sum.map(|v| v / n as f64 * VOXEL_M as f64),
+                    radius: 0.5,
+                    colour: colour.map(|c| c / n as f32),
+                    voxels: n,
+                });
             }
             // the largest of its pieces; crumbs are dust
             let mut grids: Vec<([i64; 3], Box<[u8; 512]>, usize)> = grids
@@ -357,7 +436,8 @@ impl Breaker {
             self.looking.set(self.looking.get() - 1);
             let Some(touched) = fallen.touched else { continue };
             let (lo, hi) = Edited::reach(touched.0, touched.1);
-            let mut change = Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None };
+            let mut change =
+                Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None, thrown: fallen.thrown };
             for (pos, shape, lin, ang) in fallen.pieces.into_iter().take(self.slots) {
                 let slot = self.next.get();
                 self.next.set((slot + 1) % self.slots.max(1));
@@ -376,7 +456,7 @@ impl Breaker {
         let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
         let touched = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
         let (lo, hi) = Edited::reach(touched.0, touched.1);
-        Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None }
+        Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None, thrown: Vec::new() }
     }
 }
 

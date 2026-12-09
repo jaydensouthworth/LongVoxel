@@ -322,6 +322,12 @@ impl App {
                         }
                         _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
                     };
+                    // (most of what it broke is rubble, not bodies)
+                    if let Some(swap) = self.swap.as_mut() {
+                        crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
+                            swap.particles.burst(e, at, scale)
+                        });
+                    }
                     let (lo, hi, models) = sim.change(change);
                     if let Some(streamer) = &self.streamer {
                         streamer.rebuild(0, lo, hi);
@@ -885,6 +891,11 @@ impl App {
             // through at the trunk - leaves the world and comes down)
             for change in sim.breaker.fallen(false) {
                 let pieces = change.models.len();
+                if let Some(swap) = self.swap.as_mut() {
+                    crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
+                        swap.particles.burst(e, at, scale)
+                    });
+                }
                 let (lo, hi, models) = sim.change(change);
                 if let Some(streamer) = &self.streamer {
                     streamer.rebuild(0, lo, hi);

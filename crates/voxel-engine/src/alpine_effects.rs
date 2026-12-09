@@ -299,6 +299,39 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         near_m: 1.0,
         ..Default::default()
     };
+    // Rubble: what a dig or a blast breaks that is too small to be a
+    // body of its own - most of it. Voxel-sized bits that fly, fall,
+    // bounce and lie a moment, in the colour of what was broken (whoever
+    // breaks it takes the effect named "rubble ..." nearest in colour).
+    let rubble = |name: &str, c: [f32; 3]| ParticleEffect {
+        name: format!("rubble {name}"),
+        shape: EmitShape::Sphere(0.6),
+        burst: 420,
+        life_s: [1.6, 4.5],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.8,
+        speed: [1.5, 8.0],
+        gravity: 9.8,
+        drag: 0.2,
+        collide: Collide::Bounce(0.3),
+        rest_s: 1.5,
+        size_m: [0.07, 0.07],
+        color: [[c[0], c[1], c[2], 1.0], [c[0], c[1], c[2], 1.0], [c[0], c[1], c[2], 0.0]],
+        color_mid_at: 0.85,
+        lit: 1.0,
+        range_m: 300.0,
+        collide_m: 100.0,
+        clear_s: 0.12,
+        ..Default::default()
+    };
+    let rubbles = [
+        rubble("earth", [0.36, 0.27, 0.18]),
+        rubble("rock", [0.50, 0.50, 0.50]),
+        rubble("sand", [0.76, 0.70, 0.55]),
+        rubble("wood", [0.32, 0.22, 0.14]),
+        rubble("turf", [0.36, 0.44, 0.20]),
+        rubble("snow", [0.93, 0.95, 0.97]),
+    ];
     let meadow = [spawn[0] - 20.0, spawn[2] - 8.0];
     let meadow_y = source.height_m(meadow[0], meadow[1], 1.0).0;
     let mut emitters = vec![
@@ -378,7 +411,10 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             extra: 1.6,
         }],
         // (diagnostic: LV_ONLY=name keeps one effect's emitters only)
-        particle_effects: vec![leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits, dust, smoke],
+        particle_effects: [leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits, dust, smoke]
+            .into_iter()
+            .chain(rubbles)
+            .collect(),
         emitters,
     }
 }

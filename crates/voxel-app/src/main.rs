@@ -1205,6 +1205,7 @@ fn main() -> Result<()> {
     // (what a dig throws up is looked for by name, further down)
     let thrown: Vec<(String, usize)> =
         effects.particle_effects.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect();
+    let effects_too = effects.clone();
     renderer.set_effects(&mut gpu, effects)?;
     renderer.inner.light_budget = args.light_budget;
 
@@ -1262,6 +1263,7 @@ fn main() -> Result<()> {
                             bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], *scale));
                         }
                     }
+                    scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
                     log::info!(
                         "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms)",
                         args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
@@ -1279,6 +1281,7 @@ fn main() -> Result<()> {
                         }
                         streamer.rebuild(0, change.lo, change.hi);
                         renderer.note_changed_box(change.lo, change.hi);
+                        scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
                         log::info!(
                             "cut loose: it comes down in {} pieces ({:.1} ms after the dig began)",
                             change.models.len(),
