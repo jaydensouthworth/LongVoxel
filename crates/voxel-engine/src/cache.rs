@@ -418,7 +418,13 @@ pub fn build_in_background(
         pool.install(|| {
             for w in worlds {
                 let t = std::time::Instant::now();
-                let world = crate::world::build_world(w.source.as_ref(), &w.params, &registry);
+                let world = match crate::world::try_build_world(w.source.as_ref(), &w.params, &registry) {
+                    Ok(world) => world,
+                    Err(e) => {
+                        log::warn!("a world for the cache was not built: {e}");
+                        continue;
+                    }
+                };
                 let built = t.elapsed().as_secs_f32();
                 let file = slot_path(w.kind, &w.asked);
                 match save(&world, &file, content_key(&w.asked)) {

@@ -266,6 +266,9 @@ pub(crate) fn build_node(
     size: i64,
     budget: u32,
 ) -> Option<BNode> {
+    if BUILD_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     if let Some(table) = p.prefabs.as_deref() {
         if size == table.block {
             if let Some(r) = src.instance_at(origin) {
@@ -934,7 +937,68 @@ const PAR_MIN_SIZE: i64 = 1024;
 pub static CLASSIFY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SAMPLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set while a build is being given up: every `build_node` under way
+/// returns at once, with nothing.
+static BUILD_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A build that was given up before it could take the machine down.
+#[derive(Debug, Clone)]
+pub struct BuildTooLarge {
+    /// Blocks sampled when it was stopped.
+    pub blocks: u64,
+    /// Memory the machine had left then, and has in all (bytes).
+    pub available: u64,
+    pub total: u64,
+}
+
+impl std::fmt::Display for BuildTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the world asked for is too large for this machine: stopped after {:.1} million blocks with {:.1} of {:.1} GB \
+             of memory left (a smaller generation angle is a finer world: each halving is about four times the blocks)",
+            self.blocks as f64 / 1e6,
+            self.available as f64 / 1e9,
+            self.total as f64 / 1e9
+        )
+    }
+}
+
+impl std::error::Error for BuildTooLarge {}
+
+/// Memory the machine has left for programs, and has in all, in bytes
+/// (`None` where that cannot be told: then builds are not watched).
+pub fn memory_left() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        let line = text.lines().find(|l| l.starts_with(name))?;
+        line[name.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok().map(|kb| kb * 1024)
+    };
+    Some((field("MemAvailable:")?, field("MemTotal:")?))
+}
+
+/// The least memory a build leaves the machine: a tenth of what it has,
+/// and no less than 2 GB. (The flatten that follows a build wants about
+/// a fifth again of what the build took; a desktop wants the rest.)
+fn memory_floor(total: u64) -> u64 {
+    // (LV_BUILD_FLOOR_GB: another floor, to see the watch work)
+    if let Some(gb) = std::env::var("LV_BUILD_FLOOR_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return (gb * 1e9) as u64;
+    }
+    (total / 10).max(2 << 30)
+}
+
+/// [`try_build_world`], for callers with nothing to do about a world too
+/// large but stop: panics with what [`BuildTooLarge`] says.
 pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistry) -> World {
+    try_build_world(src, p, reg).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Build the world's tree. The build watches the machine's memory, and
+/// gives up (freeing what it had made) rather than run it out: a
+/// generation angle a few times too small asks for tens of times the
+/// blocks, and a machine out of memory does not come back.
+pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistry) -> Result<World, BuildTooLarge> {
     let size = 4i64.pow(p.depth);
     let t0 = std::time::Instant::now();
     // node 0 is the root; prefabs follow it, then the world itself
@@ -951,12 +1015,20 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
     use std::sync::atomic::Ordering::Relaxed;
     let (c0, s0) = (CLASSIFY_CALLS.load(Relaxed), SAMPLE_CALLS.load(Relaxed));
     let done = std::sync::atomic::AtomicBool::new(false);
+    let too_large: std::sync::Mutex<Option<BuildTooLarge>> = std::sync::Mutex::new(None);
     let root = std::thread::scope(|sc| {
-        // heartbeat so a long build is never silent
+        // heartbeat so a long build is never silent - and the watch on
+        // the machine's memory
         sc.spawn(|| {
             let mut last = std::time::Instant::now();
             while !done.load(Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some((available, total)) = memory_left() {
+                    if available < memory_floor(total) && !BUILD_STOP.swap(true, Relaxed) {
+                        *too_large.lock().unwrap() =
+                            Some(BuildTooLarge { blocks: SAMPLE_CALLS.load(Relaxed) - s0, available, total });
+                    }
+                }
                 if last.elapsed().as_secs_f32() >= 2.0 {
                     last = std::time::Instant::now();
                     log::info!(
@@ -971,8 +1043,14 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
         let root = build_node(src, p, reg, [0, 0, 0], size, u32::MAX);
         done.store(true, Relaxed);
         root
-    })
-    .expect("world is entirely empty");
+    });
+    if let Some(e) = too_large.lock().unwrap().take() {
+        // (what was built is dropped here, before the flag is cleared)
+        drop(root);
+        BUILD_STOP.store(false, Relaxed);
+        return Err(e);
+    }
+    let root = root.expect("world is entirely empty");
     log::info!(
         "classify calls: {}, sample calls: {}",
         CLASSIFY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
@@ -1046,14 +1124,14 @@ pub fn build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialRegistr
     for (i, &nrm) in normals.iter().enumerate() {
         normals_packed[i / 2] |= (nrm as u32) << ((i % 2) * 16);
     }
-    World {
+    Ok(World {
         nodes,
         materials_packed,
         normals_packed,
         root_size_vox: size as u64,
         material_count,
         prefabs,
-    }
+    })
 }
 
 impl World {
