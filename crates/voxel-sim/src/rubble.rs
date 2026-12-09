@@ -125,6 +125,12 @@ fn settle(world: &mut World) {
         // (Woken, a heap of forty pieces settled four at a time, each
         // four rousing the rest for another two seconds.)
         world.resource_mut::<WorldVoxels>().forget(blo, bhi);
+        // (liquid it has come to lie in or beside has it to run round)
+        if world.has_resource::<crate::fluid::Flow>() {
+            let mut flow = world.resource_mut::<crate::fluid::Flow>();
+            let mut voxels = world.resource_mut::<WorldVoxels>();
+            flow.disturbed(&mut voxels, blo, bhi);
+        }
         world.resource::<Settling>().changed.lock().unwrap().push(Edited::reach(blo, bhi));
     }
 }

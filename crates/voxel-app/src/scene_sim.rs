@@ -36,6 +36,9 @@ pub fn build(source: Arc<dyn VoxelSource + Send + Sync>, registry: &MaterialRegi
 pub struct Change {
     pub lo: [i64; 3],
     pub hi: [i64; 3],
+    /// The voxels that were in fact changed (`lo..=hi` is what may look
+    /// different for it, which is more): where liquid is to look again.
+    touched: ([i64; 3], [i64; 3]),
     pub models: Vec<(usize, Arc<VoxelShape>)>,
     /// What the simulation is to be told (see [`Change::apply`]).
     bodies: Vec<BodyBundle>,
@@ -51,6 +54,7 @@ impl Change {
     /// taken out: the slots are theirs no longer.)
     pub fn apply(self, world: &mut World) {
         voxel_sim::physics::world_changed(world, self.lo, self.hi);
+        voxel_sim::fluid::disturbed(world, self.touched.0, self.touched.1);
         // (before the pieces are put in: they have their own way to go)
         if let Some((at, reach, speed)) = self.blast {
             voxel_sim::physics::blast(world, at, reach, speed);
@@ -76,16 +80,21 @@ impl Change {
 }
 
 /// Have what breaks off the world in `sim` go back into it once it lies
-/// still. Returns where the boxes of world that changes are left: take
-/// them (`std::mem::take`) and tell the streamer of each.
+/// still, and its liquids run. Returns where the boxes of world that
+/// changes are left: take them (`std::mem::take`) and tell the streamer
+/// of each.
 pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
     let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
     sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
-        edits,
+        edits: edits.clone(),
         after_s: 1.5,
         most: 4,
         changed: changed.clone(),
     }));
+    let liquids = *sim.world.resource::<voxel_sim::data::LiquidDefs>();
+    let mut flow = liquids.flow(edits);
+    flow.changed = changed.clone();
+    sim.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
     changed
 }
 
@@ -171,8 +180,8 @@ impl Breaker {
                 }
             }
         }
-        let (lo, hi) = self.edits.edit(|layer| layer.fill_sphere(c, r, 0));
-        let (lo, hi) = Edited::reach(lo, hi);
+        let touched = self.edits.edit(|layer| layer.fill_sphere(c, r, 0));
+        let (lo, hi) = Edited::reach(touched.0, touched.1);
         // the largest pieces fly; crumbs are dust
         let mut pieces: Vec<([i64; 3], Box<[u8; 512]>, usize)> = pieces
             .into_iter()
@@ -187,7 +196,7 @@ impl Breaker {
         // (a dig with force behind it - a crater, not a spadeful - throws
         // what lies about it too)
         let blast = (speed >= 6.0).then(|| (centre.as_dvec3(), 3.0 * radius, speed));
-        let mut change = Change { lo, hi, models: Vec::new(), bodies: Vec::new(), blast };
+        let mut change = Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast };
         for (k, grid, _) in pieces {
             let density = |m: u8| self.matters.0[m as usize].density;
             let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], density) else {
@@ -218,9 +227,9 @@ impl Breaker {
     /// Put a ball of `material`, `radius` metres, at `centre`.
     pub fn fill(&self, centre: Vec3, radius: f32, material: u8) -> Change {
         let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
-        let (lo, hi) = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
-        let (lo, hi) = Edited::reach(lo, hi);
-        Change { lo, hi, models: Vec::new(), bodies: Vec::new(), blast: None }
+        let touched = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
+        let (lo, hi) = Edited::reach(touched.0, touched.1);
+        Change { lo, hi, touched, models: Vec::new(), bodies: Vec::new(), blast: None }
     }
 }
 

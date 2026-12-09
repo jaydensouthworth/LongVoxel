@@ -43,6 +43,14 @@
         "arolla-tip":    (phase: Nothing),
     },
 
+    // Liquids that run: the lake into what is dug beside or under it,
+    // what is poured to the lowest place it can reach.
+    //   steps_hz: steps a second - a voxel of liquid moves one voxel a step
+    //   most_a_step: voxels changed in a step at the most
+    //   most_made: voxels a lake ever lets out (one let out down a
+    //              mountainside has no end)
+    liquids: (steps_hz: 30.0, most_a_step: 4096, most_made: 2097152),
+
     // Shapes are in voxels (6.25 cm): Box(x, y, z), Ball(radius).
     bodies: {
         "crate":   (shape: Box(12, 12, 12), material: "bark"),

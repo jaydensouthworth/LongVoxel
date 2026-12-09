@@ -1432,12 +1432,13 @@ impl ApplicationHandler for App {
                                         log::info!("bodies cleared");
                                     }
                                 }
-                                KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyT => {
+                                KeyCode::KeyF | KeyCode::KeyR | KeyCode::KeyT | KeyCode::KeyY => {
                                     // The world changed where the camera
                                     // looks: F digs a spadeful, R blasts
                                     // a crater, T puts a ball of rock
-                                    // there. What was solid breaks into
-                                    // pieces the simulation takes.
+                                    // there, Y a ball of water, which
+                                    // runs off. What was solid breaks
+                                    // into pieces the simulation takes.
                                     if let Some(sim) = &self.cfg.sim {
                                         let dir = self.cam.basis().z_axis;
                                         match sim.breaker.look(self.cam.pos, dir, 150.0) {
@@ -1445,6 +1446,9 @@ impl ApplicationHandler for App {
                                                 let change = match code {
                                                     KeyCode::KeyF => sim.breaker.dig(hit, 0.6, 3.0, 24),
                                                     KeyCode::KeyR => sim.breaker.dig(hit, 2.2, 9.0, 96),
+                                                    KeyCode::KeyY => {
+                                                        sim.breaker.fill(before + Vec3::Y * 0.6, 0.5, voxel_engine::alpine::mat::WATER)
+                                                    }
                                                     _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
                                                 };
                                                 let (lo, hi, models) = sim.change(change);

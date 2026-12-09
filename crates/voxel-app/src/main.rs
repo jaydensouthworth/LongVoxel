@@ -727,7 +727,10 @@ fn main() -> Result<()> {
     );
     let mut args = args;
     if let Some(stop) = args.tour_stop.and_then(|n| tour.get(n.wrapping_sub(1))) {
-        log::info!("tour stop: {}", stop.caption);
+        log::info!(
+            "tour stop: {} (--view-pos {:.1},{:.1},{:.1} --yaw {:.1} --pitch {:.1})",
+            stop.caption, stop.pos[0], stop.pos[1], stop.pos[2], stop.yaw_deg, stop.pitch_deg
+        );
         args.view_pos = Some(Vec3::new(stop.pos[0] as f32, stop.pos[1] as f32, stop.pos[2] as f32));
         args.yaw_deg = stop.yaw_deg;
         args.pitch_deg = stop.pitch_deg;

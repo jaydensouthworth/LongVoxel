@@ -430,3 +430,236 @@ fn pile() {
     }
     println!("mean {:.2} ms, worst {:.2} ms a step", total / 900.0, worst);
 }
+
+// ---- liquids ----
+
+/// A lake beside land: where x < 0 the ground is `bed` high and water
+/// stands on it up to `water`; where x >= 0 the ground is `land` high.
+struct Shore {
+    bed: i64,
+    water: i64,
+    land: i64,
+}
+
+impl Shore {
+    fn at(&self, x: i64, y: i64) -> u8 {
+        if x < 0 {
+            if y < self.bed {
+                STONE
+            } else if y < self.water {
+                WATER
+            } else {
+                0
+            }
+        } else if y < self.land {
+            STONE
+        } else {
+            0
+        }
+    }
+}
+
+impl VoxelSource for Shore {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        let first = self.at(o[0], o[1]);
+        for x in [o[0], o[0] + s - 1] {
+            for y in o[1]..o[1] + s {
+                if self.at(x, y) != first {
+                    return RegionClass::Mixed;
+                }
+            }
+        }
+        if (o[0] < 0) != (o[0] + s - 1 < 0) {
+            return RegionClass::Mixed;
+        }
+        if first == 0 {
+            RegionClass::Empty
+        } else {
+            RegionClass::Solid(first)
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64usize {
+            let m = self.at(o[0] + (i & 3) as i64 * cell, o[1] + ((i >> 2) & 3) as i64 * cell);
+            if m != 0 {
+                mask |= 1 << i;
+                mats[i] = m;
+            }
+        }
+        mask
+    }
+}
+
+use crate::fluid::Flow;
+use voxel_engine::edit::Edited;
+
+/// A shore with an edit layer over it, what the simulation knows of it,
+/// and its liquids.
+fn shore(bed: i64, water: i64, land: i64) -> (Arc<Edited>, WorldVoxels, Flow) {
+    let edits = Arc::new(Edited::new(Arc::new(Shore { bed, water, land })));
+    let voxels = WorldVoxels::new(edits.clone(), phases());
+    let flow = Flow::new(edits.clone());
+    (edits, voxels, flow)
+}
+
+/// Make the voxels `lo..=hi` be `m`, and tell the simulation.
+fn set_box(edits: &Edited, voxels: &mut WorldVoxels, flow: &mut Flow, lo: [i64; 3], hi: [i64; 3], m: u8) {
+    edits.edit(|l| {
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    l.set([x, y, z], m);
+                }
+            }
+        }
+    });
+    voxels.forget(lo, hi);
+    flow.disturbed(voxels, lo, hi);
+}
+
+/// Step until nothing moves (at most `most` steps); the steps it took.
+fn settle(voxels: &mut WorldVoxels, flow: &mut Flow, most: u32) -> u32 {
+    for i in 0..most {
+        if flow.awake() == 0 {
+            return i;
+        }
+        flow.step(voxels);
+    }
+    most
+}
+
+fn liquid_in(voxels: &mut WorldVoxels, lo: [i64; 3], hi: [i64; 3]) -> usize {
+    let mut n = 0;
+    voxels.liquid_in(lo, hi, |_| n += 1);
+    n
+}
+
+#[test]
+fn a_trench_dug_from_a_lake_fills_to_the_lakes_level() {
+    // water stands 8 voxels deep; the land beside it is 12 high
+    let (edits, mut voxels, mut flow) = shore(0, 8, 12);
+    // a trench from the shore inland: 10 long, 3 wide, down to 4
+    set_box(&edits, &mut voxels, &mut flow, [0, 4, 0], [9, 11, 2], 0);
+    let steps = settle(&mut voxels, &mut flow, 400);
+    assert!(steps < 400, "the water never came to rest");
+    // full to the lake's surface and no higher
+    assert_eq!(liquid_in(&mut voxels, [0, 4, 0], [9, 7, 2]), 10 * 4 * 3);
+    assert_eq!(liquid_in(&mut voxels, [0, 8, 0], [9, 11, 2]), 0);
+    assert_eq!(flow.made(), 10 * 4 * 3);
+    // ... and the world has it: what draws it reads the same voxels
+    assert_eq!(edits.voxel([9, 4, 1]), WATER);
+    assert_eq!(edits.voxel([9, 8, 1]), 0);
+    // it came in a voxel a step along the floor, each layer behind the
+    // one under it - not all at once
+    assert!((13..=20).contains(&steps), "a trench ten long and four deep filled in {steps} steps");
+}
+
+#[test]
+fn a_hole_dug_in_a_lake_bed_fills_and_water_taken_out_comes_back() {
+    let (edits, mut voxels, mut flow) = shore(0, 8, 12);
+    // a pit in the bed, under the water
+    set_box(&edits, &mut voxels, &mut flow, [-9, -5, 0], [-6, -1, 3], 0);
+    // ... and a box of the lake itself taken out
+    set_box(&edits, &mut voxels, &mut flow, [-20, 2, 0], [-17, 7, 3], 0);
+    assert!(settle(&mut voxels, &mut flow, 400) < 400);
+    assert_eq!(liquid_in(&mut voxels, [-9, -5, 0], [-6, -1, 3]), 4 * 5 * 4);
+    assert_eq!(liquid_in(&mut voxels, [-20, 2, 0], [-17, 7, 3]), 4 * 6 * 4);
+    // nothing stands above the lake
+    assert_eq!(liquid_in(&mut voxels, [-24, 8, -2], [-2, 12, 6]), 0);
+}
+
+#[test]
+fn water_shut_in_rises_to_the_lakes_level_and_no_higher() {
+    let (edits, mut voxels, mut flow) = shore(0, 8, 12);
+    // a passage under the land at the lake's bed, and a shaft up from
+    // its far end to the open air
+    set_box(&edits, &mut voxels, &mut flow, [0, 0, 0], [7, 1, 1], 0);
+    set_box(&edits, &mut voxels, &mut flow, [6, 2, 0], [7, 11, 1], 0);
+    assert!(settle(&mut voxels, &mut flow, 600) < 600);
+    assert_eq!(liquid_in(&mut voxels, [6, 2, 0], [7, 7, 1]), 2 * 6 * 2);
+    assert_eq!(liquid_in(&mut voxels, [6, 8, 0], [7, 11, 1]), 0);
+}
+
+#[test]
+fn poured_water_falls_and_lies_a_voxel_deep() {
+    // no lake here: land everywhere we look
+    let (edits, mut voxels, mut flow) = shore(0, 0, 12);
+    // a block of water let go in the air over the land
+    set_box(&edits, &mut voxels, &mut flow, [40, 20, 40], [43, 23, 43], WATER);
+    assert!(settle(&mut voxels, &mut flow, 2000) < 2000, "it never lay still");
+    // all of it is there, on the ground, one deep
+    assert_eq!(liquid_in(&mut voxels, [0, 12, 0], [90, 12, 90]), 64);
+    assert_eq!(liquid_in(&mut voxels, [0, 13, 0], [90, 40, 90]), 0);
+    assert_eq!(flow.made(), 0);
+}
+
+#[test]
+fn poured_water_runs_into_a_pit_and_stays_what_it_was() {
+    let (edits, mut voxels, mut flow) = shore(0, 0, 12);
+    // a pit 6 x 6 and 4 deep, and 100 voxels of water let go over its rim
+    set_box(&edits, &mut voxels, &mut flow, [40, 8, 40], [45, 11, 45], 0);
+    set_box(&edits, &mut voxels, &mut flow, [44, 14, 42], [48, 17, 46], WATER);
+    assert!(settle(&mut voxels, &mut flow, 4000) < 4000, "it never lay still");
+    let (pit, around) = (
+        liquid_in(&mut voxels, [40, 8, 40], [45, 11, 45]),
+        liquid_in(&mut voxels, [20, 12, 20], [70, 30, 70]),
+    );
+    assert_eq!(pit + around, 100, "water was made or lost");
+    // most of it went down the hole; what lies about lies a voxel deep
+    assert!(pit >= 60, "{pit} of 100 in the pit");
+    assert_eq!(liquid_in(&mut voxels, [20, 13, 20], [70, 30, 70]), 0);
+}
+
+#[test]
+fn water_poured_on_a_lake_becomes_lake() {
+    let (edits, mut voxels, mut flow) = shore(0, 8, 12);
+    set_box(&edits, &mut voxels, &mut flow, [-30, 14, 10], [-27, 17, 13], WATER);
+    assert!(settle(&mut voxels, &mut flow, 400) < 400);
+    assert_eq!(liquid_in(&mut voxels, [-40, 8, 0], [-20, 30, 24]), 0, "water stands on the lake");
+}
+
+#[test]
+fn a_crate_asleep_in_a_trench_floats_when_the_lake_comes_in() {
+    let edits = Arc::new(Edited::new(Arc::new(Shore { bed: 0, water: 40, land: 44 })));
+    let mut sim = Sim::new(60.0);
+    sim.add_plugin(PhysicsPlugin {
+        config: PhysicsConfig::default(),
+        matters: matters(),
+        voxels: WorldVoxels::new(edits.clone(), phases()),
+    });
+    sim.add_plugin(crate::fluid::FlowPlugin(Flow::new(edits.clone())));
+    // a pit beside the lake, 2 voxels of land left between them
+    edits.edit(|l| {
+        for z in 0..24 {
+            for y in 8..44 {
+                for x in 2..26 {
+                    l.set([x, y, z], 0);
+                }
+            }
+        }
+    });
+    crate::fluid::world_changed(&mut sim.world, [2, 8, 0], [25, 43, 23]);
+    let v = VOXEL_M as f64;
+    let e = put(&mut sim, &wood_crate(), [14.0 * v, 15.0 * v, 12.0 * v]);
+    run(&mut sim, 240);
+    let low = pose(&sim, e).pos.y;
+    assert!((low - 14.0 * v).abs() < 0.03, "the crate lies at {low}");
+    // the wall between is taken away
+    edits.edit(|l| {
+        for z in 0..24 {
+            for y in 8..44 {
+                for x in 0..2 {
+                    l.set([x, y, z], 0);
+                }
+            }
+        }
+    });
+    crate::fluid::world_changed(&mut sim.world, [0, 8, 0], [1, 43, 23]);
+    run(&mut sim, 1500);
+    // the pit is full to the lake's level, and the crate rides on it
+    let high = pose(&sim, e).pos.y;
+    assert!(high > 30.0 * v && high < 42.0 * v, "the crate is at {} voxels", high / v);
+    assert_eq!(sim.world.resource::<Flow>().awake(), 0);
+}

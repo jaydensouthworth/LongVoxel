@@ -19,7 +19,10 @@
 //!   of the world as the scene's `VoxelSource` gives them ([`voxels`]) -
 //!   the same ones the renderer draws, whatever the camera is looking at;
 //! - **rubble** ([`rubble`]): what breaks off the world is a body while it
-//!   moves, and world again once it lies still.
+//!   moves, and world again once it lies still;
+//! - **liquids** ([`fluid`]): voxels of the world that run - a lake into
+//!   what is dug beside it, what is poured to the lowest place it can
+//!   reach.
 //!
 //! The dependency goes one way: this crate reads the engine's content
 //! interface and material table; the engine does not know this crate
@@ -29,6 +32,7 @@
 pub mod app;
 pub mod data;
 pub mod ecs;
+pub mod fluid;
 pub mod physics;
 pub mod rubble;
 pub mod runner;

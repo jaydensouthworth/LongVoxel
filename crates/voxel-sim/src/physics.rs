@@ -955,6 +955,11 @@ fn step(world: &mut World) {
 /// it lay on may be gone, or something may have been put in its way.
 pub fn world_changed(world: &mut World, lo: [i64; 3], hi: [i64; 3]) {
     world.resource_mut::<WorldVoxels>().forget(lo, hi);
+    wake_near(world, lo, hi);
+}
+
+/// Every body asleep within reach of the voxels `lo..=hi` is woken.
+pub fn wake_near(world: &World, lo: [i64; 3], hi: [i64; 3]) {
     let v = VOXEL_M as f64;
     let (lo, hi) = (
         DVec3::new(lo[0] as f64, lo[1] as f64, lo[2] as f64) * v,

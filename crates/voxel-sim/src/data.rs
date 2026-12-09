@@ -24,6 +24,36 @@ pub struct PhysicsDefs {
     pub gravity: [f32; 3],
     pub materials: BTreeMap<String, MatterDef>,
     pub bodies: BTreeMap<String, BodyDef>,
+    pub liquids: LiquidDefs,
+}
+
+/// How liquids run (see [`crate::fluid`]).
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiquidDefs {
+    /// Steps a second: a voxel of liquid moves one voxel a step.
+    pub steps_hz: f32,
+    /// Most voxels changed in a step.
+    pub most_a_step: usize,
+    /// Most voxels of liquid the world's own bodies ever let out.
+    pub most_made: usize,
+}
+
+impl Default for LiquidDefs {
+    fn default() -> Self {
+        Self { steps_hz: 30.0, most_a_step: 4096, most_made: 1 << 21 }
+    }
+}
+
+impl LiquidDefs {
+    /// The liquids of the world `edits` is the edit layer of, run so.
+    pub fn flow(&self, edits: Arc<voxel_engine::edit::Edited>) -> crate::fluid::Flow {
+        let mut flow = crate::fluid::Flow::new(edits);
+        flow.hz = self.steps_hz.clamp(1.0, 240.0);
+        flow.most = self.most_a_step.max(1);
+        flow.most_made = self.most_made;
+        flow
+    }
 }
 
 impl Default for PhysicsDefs {
@@ -34,6 +64,7 @@ impl Default for PhysicsDefs {
             gravity: [0.0, -9.81, 0.0],
             materials: BTreeMap::new(),
             bodies: BTreeMap::new(),
+            liquids: LiquidDefs::default(),
         }
     }
 }
@@ -164,6 +195,7 @@ impl PhysicsDefs {
         }
         let mut sim = Sim::new(self.tick_hz.clamp(10.0, 480.0));
         sim.world.insert_resource(self.library(reg, &matters));
+        sim.world.insert_resource(self.liquids);
         sim.add_plugin(PhysicsPlugin {
             config: self.config(),
             matters,

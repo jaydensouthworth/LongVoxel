@@ -26,6 +26,7 @@ pub enum Phase {
     Nothing,
 }
 
+#[derive(Clone)]
 pub struct Mixed {
     /// A bit per voxel: row `y + 16 z`, bit `x`.
     pub solid: [u16; 256],
@@ -34,6 +35,7 @@ pub struct Mixed {
     pub mats: [u8; 4096],
 }
 
+#[derive(Clone)]
 pub enum Chunk {
     Empty,
     Solid(u8),
@@ -194,6 +196,100 @@ impl WorldVoxels {
         self.built += built.len() as u64;
         for (key, chunk) in missing.into_iter().zip(built) {
             self.chunks.insert(key, Arc::new(chunk));
+        }
+    }
+
+    /// What the voxel at `p` is to a body, and its material (nothing: 0).
+    pub fn at(&mut self, p: [i64; 3]) -> (Phase, u8) {
+        let key = p.map(|v| v.div_euclid(CHUNK));
+        if !self.chunks.contains_key(&key) {
+            self.chunk(key);
+        }
+        match &**self.chunks.get(&key).unwrap() {
+            Chunk::Empty => (Phase::Nothing, 0),
+            Chunk::Solid(m) => (Phase::Solid, *m),
+            Chunk::Liquid(m) => (Phase::Liquid, *m),
+            Chunk::Mixed(mx) => {
+                let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
+                let row = l[1] + 16 * l[2];
+                if (mx.solid[row] >> l[0]) & 1 != 0 {
+                    (Phase::Solid, mx.mats[l[0] + 16 * row])
+                } else if (mx.liquid[row] >> l[0]) & 1 != 0 {
+                    (Phase::Liquid, mx.mats[l[0] + 16 * row])
+                } else {
+                    (Phase::Nothing, 0)
+                }
+            }
+        }
+    }
+
+    /// The voxel at `p` has been made `mat` (0: nothing): what is kept of
+    /// its chunk is put right where it stands. (For what changes a voxel
+    /// at a time, many times a second - a liquid running: forgetting the
+    /// chunk has the source asked for all of it again.)
+    pub fn patch(&mut self, p: [i64; 3], mat: u8) {
+        let phase = if mat == 0 { Phase::Nothing } else { self.phase[mat as usize] };
+        let Some(c) = self.chunks.get_mut(&p.map(|v| v.div_euclid(CHUNK))) else { return };
+        let chunk = Arc::make_mut(c);
+        if !matches!(chunk, Chunk::Mixed(_)) {
+            let mut mx = Box::new(Mixed { solid: [0; 256], liquid: [0; 256], mats: [0; 4096] });
+            match *chunk {
+                Chunk::Solid(m) => {
+                    mx.solid = [u16::MAX; 256];
+                    mx.mats = [m; 4096];
+                }
+                Chunk::Liquid(m) => {
+                    mx.liquid = [u16::MAX; 256];
+                    mx.mats = [m; 4096];
+                }
+                _ => {}
+            }
+            *chunk = Chunk::Mixed(mx);
+        }
+        let Chunk::Mixed(mx) = chunk else { unreachable!() };
+        let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
+        let (row, bit) = (l[1] + 16 * l[2], 1u16 << l[0]);
+        mx.solid[row] &= !bit;
+        mx.liquid[row] &= !bit;
+        mx.mats[l[0] + 16 * row] = 0;
+        match phase {
+            Phase::Solid => mx.solid[row] |= bit,
+            Phase::Liquid => mx.liquid[row] |= bit,
+            Phase::Nothing => return,
+        }
+        mx.mats[l[0] + 16 * row] = mat;
+    }
+
+    /// Every liquid voxel of the box `lo..=hi`, given to `f`.
+    pub fn liquid_in(&mut self, lo: [i64; 3], hi: [i64; 3], mut f: impl FnMut([i64; 3])) {
+        self.prepare(&[(lo, hi)]);
+        let (k0, k1) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
+        for kz in k0[2]..=k1[2] {
+            for ky in k0[1]..=k1[1] {
+                for kx in k0[0]..=k1[0] {
+                    let c = self.chunk([kx, ky, kz]);
+                    let mx = match &*c {
+                        Chunk::Empty | Chunk::Solid(_) => continue,
+                        Chunk::Liquid(_) => None,
+                        Chunk::Mixed(mx) => Some(mx),
+                    };
+                    let o = [kx * CHUNK, ky * CHUNK, kz * CHUNK];
+                    let (a, b) = (
+                        [0, 1, 2].map(|i| lo[i].max(o[i]) - o[i]),
+                        [0, 1, 2].map(|i| hi[i].min(o[i] + CHUNK - 1) - o[i]),
+                    );
+                    for z in a[2]..=b[2] {
+                        for y in a[1]..=b[1] {
+                            let row = mx.map_or(u16::MAX, |m| m.liquid[(y + 16 * z) as usize]);
+                            for x in a[0]..=b[0] {
+                                if (row >> x) & 1 != 0 {
+                                    f([o[0] + x, o[1] + y, o[2] + z]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

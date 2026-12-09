@@ -215,6 +215,11 @@ impl Edited {
         r
     }
 
+    /// Look at the layer.
+    pub fn read<R>(&self, f: impl FnOnce(&EditLayer) -> R) -> R {
+        f(&self.layer.read().unwrap())
+    }
+
     /// The material of one voxel as the world now has it (0: none).
     pub fn voxel(&self, p: [i64; 3]) -> u8 {
         let o = p.map(|v| v.div_euclid(4) * 4);
