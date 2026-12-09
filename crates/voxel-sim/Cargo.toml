@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon.workspace = true
 voxel-engine = { path = "../voxel-engine" }
 glam.workspace = true
 log.workspace = true

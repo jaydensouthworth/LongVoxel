@@ -161,6 +161,42 @@ impl WorldVoxels {
         c
     }
 
+    /// Have every chunk the boxes `min..=max` (voxel coordinates) reach
+    /// asked for now, those not yet known side by side: what a step with
+    /// many bodies in a place nothing has been before would otherwise ask
+    /// for one after another (a blast's hundred pieces: a thousand chunks
+    /// in their first step, and forty milliseconds of it).
+    pub fn prepare(&mut self, boxes: &[([i64; 3], [i64; 3])]) {
+        use rayon::prelude::*;
+        let mut missing: Vec<[i64; 3]> = Vec::new();
+        let mut asked = std::collections::HashSet::new();
+        for &(min, max) in boxes {
+            let (k0, k1) = (min.map(|v| v.div_euclid(CHUNK)), max.map(|v| v.div_euclid(CHUNK)));
+            for z in k0[2]..=k1[2] {
+                for y in k0[1]..=k1[1] {
+                    for x in k0[0]..=k1[0] {
+                        let key = [x, y, z];
+                        if !self.chunks.contains_key(&key) && asked.insert(key) {
+                            missing.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        if missing.len() < 8 {
+            return; // (as soon asked for as they are wanted)
+        }
+        if self.chunks.len() + missing.len() >= self.capacity {
+            self.chunks.clear();
+        }
+        let this = &*self;
+        let built: Vec<Chunk> = missing.par_iter().map(|&key| this.build(key)).collect();
+        self.built += built.len() as u64;
+        for (key, chunk) in missing.into_iter().zip(built) {
+            self.chunks.insert(key, Arc::new(chunk));
+        }
+    }
+
     /// The voxels from `min` to `max` (voxel coordinates, both included),
     /// to be asked about without looking anything up.
     pub fn window(&mut self, min: [i64; 3], max: [i64; 3]) -> Window {

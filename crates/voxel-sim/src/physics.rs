@@ -723,18 +723,26 @@ fn step(world: &mut World) {
     let n = sc.bodies.len();
 
     // the world round each body that is awake, wide enough for the step
+    // (what of it has not been asked about before is asked for first,
+    // all of it together: see `WorldVoxels::prepare`)
+    let round = |b: &Solid| -> ([i64; 3], [i64; 3]) {
+        let reach = (b.shape.radius + b.lin.length() * dt) as f64 / VOXEL_M as f64 + 2.0;
+        let c = b.pos / VOXEL_M as f64;
+        (
+            [(c.x - reach).floor() as i64, (c.y - reach).floor() as i64, (c.z - reach).floor() as i64],
+            [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
+        )
+    };
+    let boxes: Vec<([i64; 3], [i64; 3])> = sc.bodies.iter().filter(|b| !b.asleep).map(round).collect();
+    voxels.prepare(&boxes);
     sc.windows.clear();
     for b in sc.bodies.iter_mut() {
         if b.asleep {
             sc.windows.push(None);
             continue;
         }
-        let reach = (b.shape.radius + b.lin.length() * dt) as f64 / VOXEL_M as f64 + 2.0;
-        let c = b.pos / VOXEL_M as f64;
-        let win = voxels.window(
-            [(c.x - reach).floor() as i64, (c.y - reach).floor() as i64, (c.z - reach).floor() as i64],
-            [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
-        );
+        let (min, max) = round(b);
+        let win = voxels.window(min, max);
         immerse(b, &win, &matters, &cfg);
         sc.windows.push(Some(win));
     }
@@ -786,28 +794,57 @@ fn step(world: &mut World) {
             });
         }
         let fresh = sc.contacts.len();
-        for i in 0..n {
-            let b = &sc.bodies[i];
-            if !again(b) {
-                continue;
+        {
+            // Finding what touches what is most of a step with many
+            // bodies about (four times the solving of it, in a heap of a
+            // hundred pieces), and each body's and each pair's part of it
+            // is its own: they are found side by side, and taken in the
+            // order they would have been found in one after another -
+            // the same contacts in the same order, whatever the threads.
+            use rayon::prelude::*;
+            let (bodies, windows, matters): (&[Solid], &[Option<Window>], &Matters) = (&sc.bodies, &sc.windows, &matters);
+            let world_of = |i: usize| -> (u32, Vec<Contact>) {
+                let mut list = Vec::new();
+                let mut t = 0;
+                if let Some(win) = &windows[i] {
+                    t = against_world(i, &bodies[i], win, matters, &mut list);
+                }
+                reduce(&mut list, 0);
+                (t, list)
+            };
+            let pair_of = |&(i, j): &(u32, u32)| -> (u32, Vec<Contact>) {
+                let (a, b) = (&bodies[i as usize], &bodies[j as usize]);
+                let mut list = Vec::new();
+                let mut t = against_body(i as usize, a, j as usize, b, matters, &mut list);
+                reduce(&mut list, 0);
+                let start = list.len();
+                t += against_body(j as usize, b, i as usize, a, matters, &mut list);
+                reduce(&mut list, start);
+                (t, list)
+            };
+            let singles: Vec<usize> = (0..n).filter(|&i| again(&bodies[i])).collect();
+            let pairs: Vec<(u32, u32)> = sc
+                .pairs
+                .iter()
+                .copied()
+                .filter(|&(i, j)| {
+                    let (a, b) = (&bodies[i as usize], &bodies[j as usize]);
+                    (again(a) || again(b)) && !(s > 0 && a.stride == subs && b.stride == subs)
+                })
+                .collect();
+            // (a few are sooner done than handed out)
+            let aside = singles.len() + pairs.len() >= 24;
+            let found: Vec<(u32, Vec<Contact>)> = if aside {
+                let mut f: Vec<_> = singles.par_iter().map(|&i| world_of(i)).collect();
+                f.par_extend(pairs.par_iter().map(pair_of));
+                f
+            } else {
+                singles.iter().map(|&i| world_of(i)).chain(pairs.iter().map(pair_of)).collect()
+            };
+            for (t, list) in found {
+                tests += t;
+                sc.contacts.extend(list);
             }
-            let start = sc.contacts.len();
-            if let Some(win) = &sc.windows[i] {
-                tests += against_world(i, b, win, &matters, &mut sc.contacts);
-            }
-            reduce(&mut sc.contacts, start);
-        }
-        for &(i, j) in &sc.pairs {
-            let (a, b) = (&sc.bodies[i as usize], &sc.bodies[j as usize]);
-            if !(again(a) || again(b)) || (s > 0 && a.stride == subs && b.stride == subs) {
-                continue;
-            }
-            let start = sc.contacts.len();
-            tests += against_body(i as usize, a, j as usize, b, &matters, &mut sc.contacts);
-            reduce(&mut sc.contacts, start);
-            let start = sc.contacts.len();
-            tests += against_body(j as usize, b, i as usize, a, &matters, &mut sc.contacts);
-            reduce(&mut sc.contacts, start);
         }
         {
             let (bodies, warm) = (&sc.bodies, &sc.warm);
