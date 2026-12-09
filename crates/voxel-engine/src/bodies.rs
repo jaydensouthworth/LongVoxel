@@ -33,8 +33,12 @@ const MODEL_HEAD: usize = 4 * MAX_MODELS;
 const LIGHT_WORDS: usize = 512;
 /// Most bodies whose light is worked out in a frame (520 rays each).
 const RELIGHT_MAX: usize = 96;
-/// The most bodies that cast a shadow on the world (the nearest).
-const SHADOWS_MOST: u32 = 96;
+/// The most bodies that cast a shadow on the world (the nearest). A
+/// shadow is drawn as the box it can lie in, from the body down the
+/// sun's way to the ground, and every pixel of that box is asked: for a
+/// piece in the air it is a long box. (Ninety-six of them, with ten
+/// blasts' pieces about, were 0.2 ms of a frame; all 570, 0.4.)
+const SHADOWS_MOST: u32 = 32;
 /// A body lying still has its light looked at again this often, frames.
 const RELIGHT_EVERY: u64 = 512;
 
