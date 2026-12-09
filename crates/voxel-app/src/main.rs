@@ -1093,8 +1093,8 @@ fn main() -> Result<()> {
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         if let Some((sim, library)) = &mut bodies_sim {
             sim.step();
-            let snap = &sim.world.resource::<voxel_sim::runner::SnapshotOut>().0;
-            scene_sim::instances(snap, 1.0, library, camera.pos, &mut body_list);
+            let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
+            scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
             renderer.set_bodies(body_list.clone());
         }
         if streaming {

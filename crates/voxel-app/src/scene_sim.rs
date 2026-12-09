@@ -10,7 +10,7 @@ use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::VoxelSource;
 use voxel_sim::app::Sim;
 use voxel_sim::data::{BodyLibrary, PhysicsDefs};
-use voxel_sim::ecs::prelude::World;
+use voxel_sim::ecs::World;
 use voxel_sim::physics::PhysStats;
 use voxel_sim::runner::{SimHandle, Snapshot};
 
@@ -128,7 +128,7 @@ impl SceneSim {
     /// Take every body out of the world.
     pub fn clear(&self) {
         self.handle.send(|world: &mut World| {
-            let all: Vec<_> = world.query::<(voxel_sim::ecs::entity::Entity, &voxel_sim::physics::RigidBody)>().iter(world).map(|(e, _)| e).collect();
+            let all = world.read::<voxel_sim::physics::RigidBody>().entities().to_vec();
             for e in all {
                 world.despawn(e);
             }

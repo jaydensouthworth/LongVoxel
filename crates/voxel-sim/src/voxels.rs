@@ -6,7 +6,6 @@
 //! whether or not anything is looking at it. What has been asked is kept,
 //! in chunks of 16³ voxels, for as long as there is room.
 
-use bevy_ecs::prelude::Resource;
 use glam::IVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,7 +41,6 @@ pub enum Chunk {
     Mixed(Box<Mixed>),
 }
 
-#[derive(Resource)]
 pub struct WorldVoxels {
     source: Arc<dyn VoxelSource + Send + Sync>,
     phase: [Phase; 256],

@@ -9,7 +9,7 @@
 
 use crate::app::Sim;
 use crate::physics::{PhysStats, Pose};
-use bevy_ecs::prelude::{Resource, World};
+use crate::ecs::World;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,9 +58,8 @@ impl Snapshot {
     }
 }
 
-/// What the systems of the `Extract` schedule write for the thread to
-/// publish.
-#[derive(Resource, Default)]
+/// What the systems run after a step write for the thread to publish.
+#[derive(Default)]
 pub struct SnapshotOut(pub Snapshot);
 
 type Job = Box<dyn FnOnce(&mut World) + Send>;

@@ -4,11 +4,11 @@
 //! The renderer (`voxel-engine`) draws a world and knows nothing of what
 //! is in it. This crate is where a game's things live:
 //!
-//! - an **ECS** ([`ecs`], which is `bevy_ecs` on its own - no other part
-//!   of Bevy): entities are ids, what they are is the components they
-//!   carry, what happens to them is systems run in a schedule;
-//! - a **fixed step** ([`app::Sim`]): the schedule [`app::Step`] runs at a
-//!   set rate whatever the frame rate is, on a thread of its own
+//! - an **ECS** ([`ecs`], the engine's own): entities are ids, what they
+//!   are is the components they carry, what happens to them is systems
+//!   run in a set order;
+//! - a **fixed step** ([`app::Sim`]): its systems run at a set rate
+//!   whatever the frame rate is, on a thread of its own
 //!   ([`runner`]) that the renderer never waits for - a frame takes the
 //!   last finished state and shows a moment between its last two steps;
 //! - **definitions as data** ([`data`]): what materials weigh and how they
@@ -24,10 +24,9 @@
 //! exists. An application joins the two (it hands the renderer the poses
 //! this crate publishes).
 
-pub use bevy_ecs as ecs;
-
 pub mod app;
 pub mod data;
+pub mod ecs;
 pub mod physics;
 pub mod runner;
 pub mod shape;

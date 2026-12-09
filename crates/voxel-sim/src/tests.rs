@@ -5,7 +5,7 @@ use crate::runner::SimHandle;
 use crate::shape::VoxelShape;
 use crate::voxels::{Phase, WorldVoxels};
 use crate::VOXEL_M;
-use bevy_ecs::prelude::*;
+use crate::ecs::{Entity, World};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::sync::Arc;
 use voxel_engine::source::{RegionClass, VoxelSource};
@@ -88,7 +88,7 @@ fn stone_ball() -> Arc<VoxelShape> {
 }
 
 fn put(sim: &mut Sim, shape: &Arc<VoxelShape>, pos: [f64; 3]) -> Entity {
-    sim.world.spawn(BodyBundle::new(shape.clone(), 0, DVec3::from(pos), Quat::IDENTITY)).id()
+    sim.world.spawn(BodyBundle::new(shape.clone(), 0, DVec3::from(pos), Quat::IDENTITY))
 }
 
 fn pose(sim: &Sim, e: Entity) -> Pose {

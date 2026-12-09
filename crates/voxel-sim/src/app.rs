@@ -1,37 +1,22 @@
-//! The frame of a simulation: a world, three schedules, and plugins that
-//! fill them.
+//! The frame of a simulation: a world, and the systems run on it - once
+//! at the start, at every step, and after every step to write down what
+//! the rest of the application is shown.
 
-use bevy_ecs::prelude::*;
-use bevy_ecs::schedule::ScheduleLabel;
-use bevy_ecs::system::ScheduleSystem;
+use crate::ecs::World;
 
-/// Run once, before the first step.
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Startup;
-
-/// One step of simulated time ([`Time::dt`] seconds), at a fixed rate.
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Step;
-
-/// After each step: systems here write down what the rest of the
-/// application is shown (see [`crate::runner::Snapshot`]). Nothing in it
-/// changes the simulation.
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Extract;
-
-/// The order of things within a [`Step`]. A game's own systems go in
+/// The order of things within a step. A game's own systems go in
 /// `Control` (decide what is wanted: input, AI, spawning) or `After`
 /// (react to what happened); the engine's physics is in between.
-#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepSet {
-    Control,
-    Physics,
-    After,
+    Control = 0,
+    Physics = 1,
+    After = 2,
 }
 
 /// Simulated time. Advances by `dt` a step, exactly: nothing in a step
 /// depends on how long the last frame or the last step took to compute.
-#[derive(Resource, Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Time {
     /// Seconds a step covers.
     pub dt: f32,
@@ -51,8 +36,15 @@ pub trait Plugin {
     fn build(self, sim: &mut Sim);
 }
 
+/// A system: a function of the world. What it keeps between runs it
+/// keeps itself (a closure's captures) or as a resource.
+pub type System = Box<dyn FnMut(&mut World) + Send>;
+
 pub struct Sim {
     pub world: World,
+    startup: Vec<System>,
+    step: [Vec<System>; 3],
+    extract: Vec<System>,
     started: bool,
 }
 
@@ -61,12 +53,7 @@ impl Sim {
     pub fn new(hz: f32) -> Self {
         let mut world = World::new();
         world.insert_resource(Time { dt: 1.0 / hz, step: 0 });
-        world.add_schedule(Schedule::new(Startup));
-        let mut step = Schedule::new(Step);
-        step.configure_sets((StepSet::Control, StepSet::Physics, StepSet::After).chain());
-        world.add_schedule(step);
-        world.add_schedule(Schedule::new(Extract));
-        Self { world, started: false }
+        Self { world, startup: Vec::new(), step: [Vec::new(), Vec::new(), Vec::new()], extract: Vec::new(), started: false }
     }
 
     pub fn add_plugin(&mut self, plugin: impl Plugin) -> &mut Self {
@@ -74,12 +61,23 @@ impl Sim {
         self
     }
 
-    pub fn add_systems<M>(
-        &mut self,
-        schedule: impl ScheduleLabel,
-        systems: impl IntoScheduleConfigs<ScheduleSystem, M>,
-    ) -> &mut Self {
-        self.world.resource_mut::<Schedules>().add_systems(schedule, systems);
+    /// Run once, before the first step.
+    pub fn on_startup(&mut self, system: impl FnMut(&mut World) + Send + 'static) -> &mut Self {
+        self.startup.push(Box::new(system));
+        self
+    }
+
+    /// Run every step, with the others of its set in the order added.
+    pub fn on_step(&mut self, set: StepSet, system: impl FnMut(&mut World) + Send + 'static) -> &mut Self {
+        self.step[set as usize].push(Box::new(system));
+        self
+    }
+
+    /// Run after every step: systems here write down what the rest of
+    /// the application is shown (see `runner::Snapshot`). Nothing in
+    /// them changes the simulation.
+    pub fn on_extract(&mut self, system: impl FnMut(&mut World) + Send + 'static) -> &mut Self {
+        self.extract.push(Box::new(system));
         self
     }
 
@@ -89,12 +87,20 @@ impl Sim {
 
     /// One step of simulated time, and what it left written down.
     pub fn step(&mut self) {
+        fn run(world: &mut World, systems: &mut [System]) {
+            for system in systems {
+                system(world);
+                world.apply_deferred();
+            }
+        }
         if !self.started {
             self.started = true;
-            self.world.run_schedule(Startup);
+            run(&mut self.world, &mut self.startup);
         }
-        self.world.run_schedule(Step);
+        for set in &mut self.step {
+            run(&mut self.world, set);
+        }
         self.world.resource_mut::<Time>().step += 1;
-        self.world.run_schedule(Extract);
+        run(&mut self.world, &mut self.extract);
     }
 }

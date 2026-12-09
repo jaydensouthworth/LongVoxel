@@ -22,12 +22,12 @@
 //! **Liquid.** A cell of liquid lifts the part of a body that is in it by
 //! the weight of what it displaces, and drags on it.
 
-use crate::app::{Extract, Sim, Step, StepSet, Time};
+use crate::app::{Sim, StepSet, Time};
+use crate::ecs::{Bundle, Entity, World};
 use crate::runner::{BodyPose, SnapshotOut};
 use crate::shape::VoxelShape;
 use crate::voxels::{Phase, Window, WorldVoxels};
 use crate::VOXEL_M;
-use bevy_ecs::prelude::*;
 use glam::{DVec3, IVec3, Mat3, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,10 +50,10 @@ impl Default for Matter {
 }
 
 /// [`Matter`] by material id.
-#[derive(Resource, Clone)]
+#[derive(Clone)]
 pub struct Matters(pub Box<[Matter; 256]>);
 
-#[derive(Resource, Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PhysicsConfig {
     pub gravity: Vec3,
     /// Sub-steps a step is solved in.
@@ -82,7 +82,7 @@ impl Default for PhysicsConfig {
 }
 
 /// What the last step did.
-#[derive(Resource, Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PhysStats {
     pub bodies: u32,
     pub awake: u32,
@@ -97,30 +97,30 @@ pub struct PhysStats {
 
 /// A rigid body: which voxels (and which model the renderer draws for
 /// them).
-#[derive(Component, Clone)]
+#[derive(Clone)]
 pub struct RigidBody {
     pub shape: Arc<VoxelShape>,
     pub model: u32,
 }
 
 /// Where a body's centre of mass is (metres, world) and how it is turned.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Pose {
     pub pos: DVec3,
     pub rot: Quat,
 }
 
 /// Its pose a step ago (what is shown is between the two).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PrevPose(pub Pose);
 
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Velocity {
     pub lin: Vec3,
     pub ang: Vec3,
 }
 
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Sleep {
     /// Seconds it has been all but still.
     pub still_s: f32,
@@ -128,13 +128,18 @@ pub struct Sleep {
 }
 
 /// Everything a body needs, to spawn one with.
-#[derive(Bundle)]
 pub struct BodyBundle {
     pub body: RigidBody,
     pub pose: Pose,
     pub prev: PrevPose,
     pub velocity: Velocity,
     pub sleep: Sleep,
+}
+
+impl Bundle for BodyBundle {
+    fn give(self, world: &mut World, e: Entity) {
+        (self.body, self.pose, self.prev, self.velocity, self.sleep).give(world, e);
+    }
 }
 
 impl BodyBundle {
@@ -168,8 +173,14 @@ impl crate::app::Plugin for PhysicsPlugin {
         sim.world.insert_resource(self.voxels);
         sim.world.insert_resource(PhysStats::default());
         sim.world.insert_resource(SnapshotOut::default());
-        sim.add_systems(Step, step.in_set(StepSet::Physics));
-        sim.add_systems(Extract, extract);
+        sim.world.insert_resource(Scratch::default());
+        sim.world.register::<RigidBody>();
+        sim.world.register::<Pose>();
+        sim.world.register::<PrevPose>();
+        sim.world.register::<Velocity>();
+        sim.world.register::<Sleep>();
+        sim.on_step(StepSet::Physics, step);
+        sim.on_extract(extract);
     }
 }
 
@@ -651,26 +662,29 @@ pub struct Scratch {
     warm: HashMap<u64, Vec3>,
 }
 
-#[allow(clippy::type_complexity)]
-fn step(
-    mut commands: Commands,
-    time: Res<Time>,
-    cfg: Res<PhysicsConfig>,
-    matters: Res<Matters>,
-    mut voxels: ResMut<WorldVoxels>,
-    mut stats: ResMut<PhysStats>,
-    mut sc: Local<Scratch>,
-    mut q: Query<(Entity, &RigidBody, &mut Pose, &mut PrevPose, &mut Velocity, &mut Sleep)>,
-) {
+fn step(world: &mut World) {
     let began = std::time::Instant::now();
+    let dt = world.resource::<Time>().dt;
+    let cfg = *world.resource::<PhysicsConfig>();
+    let matters = world.resource::<Matters>();
+    let mut voxels = world.resource_mut::<WorldVoxels>();
+    let mut sc = world.resource_mut::<Scratch>();
     let sc = &mut *sc;
-    let dt = time.dt;
+    let shapes = world.read::<RigidBody>();
+    let mut poses = world.write::<Pose>();
+    let mut prevs = world.write::<PrevPose>();
+    let mut vels = world.write::<Velocity>();
+    let mut sleeps = world.write::<Sleep>();
     let subs = cfg.substeps.max(1);
     let h = dt / subs as f32;
 
     sc.bodies.clear();
     sc.entities.clear();
-    for (e, body, pose, mut prev, vel, sleep) in q.iter_mut() {
+    for (e, body) in shapes.iter() {
+        let (Some(pose), Some(prev), Some(vel), Some(sleep)) = (poses.get(e), prevs.get_mut(e), vels.get(e), sleeps.get(e))
+        else {
+            continue;
+        };
         prev.0 = *pose;
         let mut b = Solid {
             pos: pose.pos,
@@ -684,7 +698,7 @@ fn step(
             asleep: sleep.asleep,
             wake: false,
             stride: subs,
-            id: e.index_u32(),
+            id: e.index,
             lift: Vec3::ZERO,
             twist: Vec3::ZERO,
             drag: 0.0,
@@ -854,9 +868,11 @@ fn step(
 
     let mut awake = 0;
     for (b, &e) in sc.bodies.iter().zip(&sc.entities) {
-        let Ok((_, _, mut pose, _, mut vel, mut sleep)) = q.get_mut(e) else { continue };
+        let (Some(pose), Some(vel), Some(sleep)) = (poses.get_mut(e), vels.get_mut(e), sleeps.get_mut(e)) else {
+            continue;
+        };
         if b.pos.y < cfg.floor_y || !b.pos.is_finite() {
-            commands.entity(e).despawn();
+            world.despawn_later(e);
             continue;
         }
         if b.asleep {
@@ -879,7 +895,7 @@ fn step(
             awake += 1;
         }
     }
-    *stats = PhysStats {
+    *world.resource_mut::<PhysStats>() = PhysStats {
         bodies: n as u32,
         awake,
         contacts: sc.contacts.len() as u32,
@@ -890,22 +906,19 @@ fn step(
     sc.windows.clear();
 }
 
-fn extract(
-    time: Res<Time>,
-    stats: Res<PhysStats>,
-    mut out: ResMut<SnapshotOut>,
-    q: Query<(Entity, &RigidBody, &Pose, &PrevPose, &Sleep)>,
-) {
+fn extract(world: &mut World) {
+    let time = *world.resource::<Time>();
+    let stats = *world.resource::<PhysStats>();
+    let mut out = world.resource_mut::<SnapshotOut>();
+    let (shapes, poses, prevs, sleeps) =
+        (world.read::<RigidBody>(), world.read::<Pose>(), world.read::<PrevPose>(), world.read::<Sleep>());
     let snap = &mut out.0;
     snap.step = time.step;
     snap.dt = time.dt;
-    snap.stats = *stats;
+    snap.stats = stats;
     snap.bodies.clear();
-    snap.bodies.extend(q.iter().map(|(e, body, pose, prev, sleep)| BodyPose {
-        id: e.index_u32(),
-        model: body.model,
-        prev: prev.0,
-        cur: *pose,
-        asleep: sleep.asleep,
-    }));
+    for (e, body) in shapes.iter() {
+        let (Some(pose), Some(prev), Some(sleep)) = (poses.get(e), prevs.get(e), sleeps.get(e)) else { continue };
+        snap.bodies.push(BodyPose { id: e.index, model: body.model, prev: prev.0, cur: *pose, asleep: sleep.asleep });
+    }
 }

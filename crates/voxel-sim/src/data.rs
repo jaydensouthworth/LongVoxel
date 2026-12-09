@@ -6,7 +6,6 @@ use crate::physics::{BodyBundle, Matter, Matters, PhysicsConfig, PhysicsPlugin};
 use crate::shape::VoxelShape;
 use crate::voxels::{Phase, WorldVoxels};
 use crate::app::Sim;
-use bevy_ecs::prelude::Resource;
 use glam::{DVec3, Quat, Vec3};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -72,7 +71,7 @@ pub struct BodyDef {
 
 /// The bodies there are, by name; `models` is what the renderer draws
 /// them from (a body carries its index).
-#[derive(Resource, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct BodyLibrary {
     pub by_name: HashMap<String, u32>,
     pub models: Vec<Arc<VoxelShape>>,
