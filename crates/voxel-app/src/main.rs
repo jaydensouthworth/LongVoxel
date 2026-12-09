@@ -101,6 +101,9 @@ struct Args {
     /// before the first frame.
     bodies: u32,
     dig: f32,
+    /// Pour a ball of water this many metres across... in radius, where
+    /// the camera looks (headless).
+    pour: f32,
     sim_steps: u32,
     settle: bool,
     exact_stream: bool,
@@ -166,6 +169,7 @@ fn parse_args() -> Args {
         no_sim: false,
         bodies: 0,
         dig: 0.0,
+        pour: 0.0,
         sim_steps: 360,
         settle: false,
         exact_stream: false,
@@ -242,6 +246,7 @@ fn parse_args() -> Args {
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
+            "--pour" => a.pour = val().parse().unwrap(),
             "--sim-steps" => a.sim_steps = val().parse().unwrap(),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
@@ -604,6 +609,36 @@ fn stream_test(
             streamer.rebuild(0, lo, hi);
         }
         settle("four larger changes", t1, before);
+        // And something put in the air and taken away again - a ball of
+        // water poured, that has since run off: nothing of it may be left
+        // in the tree. (It is put, taken in, and then removed a slice at
+        // a time, as a liquid leaves.)
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        let ball = vox([eye[0] + 5.0, eye[1] + 2.5, eye[2] - 3.0]);
+        let r = 0.5 * near_units;
+        let (lo, hi) = edits.edit(|layer| layer.fill_sphere(ball, r, stone));
+        let (rlo, rhi) = voxel_engine::edit::Edited::reach(lo, hi);
+        streamer.rebuild(0, rlo, rhi);
+        settle("a ball put in the air", t1, before);
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        for y in (lo[1]..=hi[1]).rev() {
+            edits.edit(|layer| {
+                for z in lo[2]..=hi[2] {
+                    for x in lo[0]..=hi[0] {
+                        if layer.get([x, y, z]) == Some(stone) {
+                            layer.set([x, y, z], 0);
+                        }
+                    }
+                }
+            });
+            let (slo, shi) = voxel_engine::edit::Edited::reach([lo[0], y, lo[2]], [hi[0], y, hi[2]]);
+            streamer.rebuild(0, slo, shi);
+            streamer.drain(usize::MAX);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        settle("... and taken away again a layer at a time", t1, before);
         // (LV_TEST_ROUND_TRIP) And a place changed many times over while
         // its detail is still coming in - liquid rising in a pit as the
         // camera arrives: the camera goes off 300 m and comes back, and
@@ -1177,12 +1212,28 @@ fn main() -> Result<()> {
     // camera looks is taken out of the world, and what was solid there
     // breaks into pieces.
     let mut bodies_sim = None;
-    if args.bodies > 0 || args.dig > 0.0 {
+    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
         let settled = scene_sim::settling(&mut sim, edits.clone());
         let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+        if args.pour > 0.0 {
+            // (`--pour <r>`: a ball of water r metres in radius let go a
+            // little over where the camera looks)
+            let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
+            let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
+            match breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 200.0) {
+                Some((_, before)) => {
+                    let change = breaker.fill(before + Vec3::Y * (args.pour + 0.3), args.pour, voxel_engine::alpine::mat::WATER);
+                    streamer.rebuild(0, change.lo, change.hi);
+                    renderer.note_changed_box(change.lo, change.hi);
+                    log::info!("poured {:.1} m of water at {:.1},{:.1},{:.1}", args.pour, before.x, before.y, before.z);
+                    change.apply(&mut sim.world);
+                }
+                None => log::warn!("--pour: nothing within 200 m of where the camera looks"),
+            }
+        }
         if args.dig > 0.0 {
             let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
@@ -1199,6 +1250,7 @@ fn main() -> Result<()> {
                         models[index] = shape.clone();
                     }
                     streamer.rebuild(0, change.lo, change.hi);
+                    renderer.note_changed_box(change.lo, change.hi);
                     log::info!(
                         "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms)",
                         args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
@@ -1217,6 +1269,7 @@ fn main() -> Result<()> {
             sim.step();
             for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
                 streamer.rebuild(0, lo, hi);
+                renderer.note_changed_box(lo, hi);
             }
             let ms = sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms;
             worst = worst.max(ms);
@@ -1345,6 +1398,7 @@ fn main() -> Result<()> {
             }
             for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
                 streamer.rebuild(0, lo, hi);
+                renderer.note_changed_box(lo, hi);
             }
             let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
             scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
@@ -1755,6 +1809,18 @@ fn main() -> Result<()> {
                 "flicker over {} frames: mean {:.3}/255 per frame, p99 {:.2}, {:.2}% of pixels > 2, {:.3}% > 8",
                 args.flicker, mean, vals[(n as f64 * 0.99) as usize], over2, over8
             );
+        }
+        if let Some((sim, _, _)) = &bodies_sim {
+            if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
+                let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
+                if flow.steps > 0 {
+                    log::info!(
+                        "liquids, in all: {} steps, {} voxels changed, {} let out of the world's own, {} still awake; the streamer built {} regions again for all changes",
+                        flow.steps, flow.moved, flow.made(), flow.awake(),
+                        streamer.stats().rebuilt.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
+            }
         }
         save_png(&args.out, args.width, args.height, &pixels)?;
         log::info!("wrote {}", args.out.display());

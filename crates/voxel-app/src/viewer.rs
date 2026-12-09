@@ -780,6 +780,7 @@ impl App {
                 if let Some(streamer) = &self.streamer {
                     streamer.rebuild(0, lo, hi);
                 }
+                renderer.note_changed_box(lo, hi);
             }
             if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
                 self.sim_said = std::time::Instant::now();
@@ -1454,6 +1455,9 @@ impl ApplicationHandler for App {
                                                 let (lo, hi, models) = sim.change(change);
                                                 if let Some(streamer) = &self.streamer {
                                                     streamer.rebuild(0, lo, hi);
+                                                }
+                                                if let Some(renderer) = self.renderer.as_mut() {
+                                                    renderer.note_changed_box(lo, hi);
                                                 }
                                                 if let Some(swap) = &mut self.swap {
                                                     for (slot, shape) in &models {

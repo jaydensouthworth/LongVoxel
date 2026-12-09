@@ -215,6 +215,9 @@ pub struct TraceRenderer {
     pub unstarted_frames: u64,
     /// The world's buffers were edited since the last frame.
     world_dirty: bool,
+    /// Boxes of the world just changed (voxels), and the frames each is
+    /// still to be told of to the shaders (see `note_changed_box`).
+    hot: Vec<([f32; 3], [f32; 3], u32)>,
     world: WorldInfo,
     env: Environment,
     /// Refinement samples per frame the lighting cache aims for. Texels
@@ -757,6 +760,7 @@ impl TraceRenderer {
                 wet_frames: 0,
                 unstarted_frames: 0,
                 world_dirty: false,
+                hot: Vec::new(),
                 world: WorldInfo {
                     root_size_vox: 0.0,
                     far: [0.0; 4],
@@ -937,6 +941,32 @@ impl TraceRenderer {
     /// and the exact resting image is rebuilt once they have.
     pub fn note_world_changed(&mut self) {
         self.world_dirty = true;
+    }
+
+    /// Tell the renderer that the content of the voxels `lo..=hi` has been
+    /// changed (dug, built on, a liquid run through it - not merely drawn
+    /// at another level of detail). For a third of a second's frames what
+    /// is seen through that box takes its new samples as a moving picture
+    /// does. Otherwise a camera standing still keeps what it had: a pixel
+    /// whose samples have met two surfaces is taken for an edge between
+    /// them, and one that sees the same ground through water that is no
+    /// longer there has no cause to doubt its history at all - a ball of
+    /// water poured in front of it hung in the air for a second after it
+    /// had run off, and a pit dug before it came in like a slow fade.
+    pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        const FRAMES: u32 = 96;
+        let (lo, hi) = (lo.map(|v| v as f32), hi.map(|v| v as f32 + 1.0));
+        let meets = |b: &([f32; 3], [f32; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16.0 && b.1[a] + 16.0 >= lo[a]);
+        // (with one it touches, or - four being all there is room for -
+        // with the first, it is one box)
+        let at = self.hot.iter().position(meets).or((self.hot.len() >= 4).then_some(0));
+        match at {
+            Some(i) => {
+                let b = &mut self.hot[i];
+                *b = ([0, 1, 2].map(|a| b.0[a].min(lo[a])), [0, 1, 2].map(|a| b.1[a].max(hi[a])), FRAMES);
+            }
+            None => self.hot.push((lo, hi, FRAMES)),
+        }
     }
 
     /// Is the temporal start in effect for the frame about to be recorded?
@@ -1129,6 +1159,8 @@ impl TraceRenderer {
                 None => [0.0; 4],
             },
             wind_zone: self.wind_zones.1,
+            hot_lo: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.0[0], b.0[1], b.0[2], 1.0])),
+            hot_hi: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.1[0], b.1[1], b.1[2], 0.0])),
         }
     }
 
@@ -1581,6 +1613,10 @@ impl TraceRenderer {
 
         self.rest_frames = if moved { 0 } else { self.rest_frames + 1 };
         self.world_dirty = false;
+        for b in &mut self.hot {
+            b.2 -= 1;
+        }
+        self.hot.retain(|b| b.2 > 0);
         self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
         self.prev_time_s = Some(setup.time_s);
         let mode = Self::trace_mode(setup);

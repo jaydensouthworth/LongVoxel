@@ -64,6 +64,12 @@ pub struct FrameParams {
     /// Where the wind blows harder: xy = centre (world m: x, z), z =
     /// radius (m), w = how much harder (in multiples, added)
     pub wind_zone: [[f32; 4]; 2],
+    /// Boxes of the world that have just been changed (dug, built on, a
+    /// liquid run through): xyz = their corners (voxels), `hot_lo.w` = 1
+    /// for one in use. What is seen through one takes its new samples as
+    /// a moving picture does (resolve.comp).
+    pub hot_lo: [[f32; 4]; 4],
+    pub hot_hi: [[f32; 4]; 4],
 }
 
 /// The clouds of a scene as the shaders take them (see [`FrameParams`]).

@@ -219,6 +219,11 @@ impl HeadlessRenderer {
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
+    /// See [`TraceRenderer::note_changed_box`].
+    pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        self.inner.note_changed_box(lo, hi);
+    }
+
     /// Like [`render`](Self::render), first applying streamed world
     /// updates so the frame sees them.
     pub fn render_streamed(

@@ -2009,12 +2009,23 @@ impl Worker {
             let mut nodes = shared.nodes.write().unwrap();
             for (t, node) in results.by_ref().take(48) {
                 // (made, perhaps, from the world as it was before a
-                // change to it: see `edit_boxes`)
-                if self.edit_boxes.iter().any(|&(heard, tree, lo, hi)| {
-                    heard > batch
-                        && tree == t.key.tree
-                        && (0..3).all(|a| t.key.origin[a] <= hi[a] && t.key.origin[a] + t.key.size > lo[a])
-                }) {
+                // change to it: see `edit_boxes`. Not what was built
+                // again for a change: that is of the world as it was
+                // after the change it was built for, which is newer than
+                // what the tree holds, and each later change has queued
+                // the same region to be built again after it. Left out
+                // with the rest, a place that changed in every pass -
+                // water running - was never taken in at all until it
+                // stopped: every batch had a newer change behind it. A
+                // poured ball of water hung in the air in the picture
+                // while the simulation had it long since on the ground.)
+                if t.kind != Kind::Rebuild
+                    && self.edit_boxes.iter().any(|&(heard, tree, lo, hi)| {
+                        heard > batch
+                            && tree == t.key.tree
+                            && (0..3).all(|a| t.key.origin[a] <= hi[a] && t.key.origin[a] + t.key.size > lo[a])
+                    })
+                {
                     continue;
                 }
                 // where does the new content reach the edge of its region?

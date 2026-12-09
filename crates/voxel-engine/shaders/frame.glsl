@@ -29,9 +29,26 @@ layout(std140, binding = 12) uniform Frame {
     vec4 wind;        // xy = where the wind blows to (x, z; unit length), z = how far a gust moves what sways (voxels; 0: calm), w = how far the gusts have travelled (radians of their wave)
     vec4 wind2;       // x = how far from the eye sway is worked out (voxels), y = radians of a gust's wave per voxel along the wind, z = how many wind zones, w = the swell's phase (radians)
     vec4 windZone[2]; // where the wind blows harder: xy = centre (world m: x, z), z = radius (m), w = how much harder (in multiples, added)
+    vec4 hotLo[4];    // boxes of the world just changed: xyz = corner (voxels), w = 1 if in use
+    vec4 hotHi[4];    // ... and the opposite corner
 } pc;
 
 const float VOXEL_M = 0.0625;
+
+// Does the ray from `ro` (voxels) along `dir`, as far as `tMost`, pass
+// through a box of the world that has just been changed?
+bool throughChange(vec3 ro, vec3 dir, float tMost) {
+    for (int i = 0; i < 4; i++) {
+        if (pc.hotLo[i].w < 0.5) break;
+        vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
+        vec3 a = (pc.hotLo[i].xyz - ro) * inv, b = (pc.hotHi[i].xyz - ro) * inv;
+        vec3 lo = min(a, b), hi = max(a, b);
+        float t0 = max(max(lo.x, lo.y), max(lo.z, 0.0));
+        float t1 = min(min(hi.x, hi.y), hi.z);
+        if (t0 <= min(t1, tMost)) return true;
+    }
+    return false;
+}
 
 vec3 cameraRay(vec2 uv) {
     return normalize(

@@ -361,6 +361,10 @@ void main() {
             }
         }
         if (ray.a > 0.5 && pc.cloudN.z > 0.0) motion = max(motion, swayMotion(ro, dir, tEst));
+        // What this pixel looks through has just been changed - dug,
+        // built on, water run off (renderer.rs, `note_changed_box`): its
+        // history is of what was there, however still the camera stands.
+        if (pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0)) motion = max(motion, 1.0);
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear
