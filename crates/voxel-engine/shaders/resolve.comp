@@ -43,7 +43,22 @@
 // moving frame is further from the still, not nearer (mean error 7.1 and
 // 8.6 for 5.2 at a sixteenth, 6.3 and 8.3 for 3.6 at a quarter) and has
 // 75% and 65% of its fine contrast.
-#define FRESH_MOST 0.75
+//   Two thirds, with a sharper cubic for the history at these two rates
+// (fetchHistory: Keys' a = -0.65 for -0.5), 2026-12-09. The sharper
+// cubic alone keeps 6-9 points more of the still's fine contrast at
+// the same error, and flashes more with it (a = -0.8: 16-22 points,
+// and the error up by as much as a sixth); spent in part on a smaller
+// share for the fresh sample, against three quarters and Catmull-Rom:
+// fine contrast 79.5 for 75.7% and 89.8 for 87.9% at an eighth (a turn
+// over the valley; a flight at head height), 70.0 for 64.5% and 85.0
+// for 81.2% at a sixteenth; mean error 4.95 for 5.02 and 3.80 for 3.84,
+// 5.90 for 5.99 and 4.43 for 4.45; flashing in a slow turn 3.00 for
+// 3.23 /255 a frame at an eighth and 2.27 for 2.25 at a sixteenth, the
+// pixels that flash by more than 8/255 5.5% for 7.3% and 2.4% for
+// 2.7%; in a turn a quarter as fast 0.99 for 1.16 and 0.53 for 0.60.
+// At rest and at a quarter of the image a frame nothing changes. (55%:
+// flashing 2.05 at a sixteenth, fine contrast back to what it was.)
+#define FRESH_MOST 0.65
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
@@ -181,14 +196,20 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     // often, wears fine detail down to mush, and the less often a pixel
     // gets a fresh sample the further it wears. The cubic keeps it, held
     // to the range of the four nearest so it cannot ring.
-    vec4 wx = vec4(((-0.5 * f.x + 1.0) * f.x - 0.5) * f.x,
-                   (1.5 * f.x - 2.5) * f.x * f.x + 1.0,
-                   ((-1.5 * f.x + 2.0) * f.x + 0.5) * f.x,
-                   (0.5 * f.x - 0.5) * f.x * f.x);
-    vec4 wy = vec4(((-0.5 * f.y + 1.0) * f.y - 0.5) * f.y,
-                   (1.5 * f.y - 2.5) * f.y * f.y + 1.0,
-                   ((-1.5 * f.y + 2.0) * f.y + 0.5) * f.y,
-                   (0.5 * f.y - 0.5) * f.y * f.y);
+    // (Keys' cubic: -0.5 is Catmull-Rom. With an eighth or a sixteenth
+    // of the image traced a frame a pixel's history is resampled eight
+    // or sixteen times between its samples, and a little more of the
+    // negative lobes keeps what that wears off: see FRESH_MOST.)
+    float KA = traceMode() >= 3 ? -0.65 : -0.5;
+    vec2 g = 1.0 - f;
+    vec4 wx = vec4(KA * f.x * g.x * g.x,
+                   ((KA + 2.0) * f.x - (KA + 3.0)) * f.x * f.x + 1.0,
+                   ((KA + 2.0) * g.x - (KA + 3.0)) * g.x * g.x + 1.0,
+                   KA * f.x * f.x * g.x);
+    vec4 wy = vec4(KA * f.y * g.y * g.y,
+                   ((KA + 2.0) * f.y - (KA + 3.0)) * f.y * f.y + 1.0,
+                   ((KA + 2.0) * g.y - (KA + 3.0)) * g.y * g.y + 1.0,
+                   KA * f.y * f.y * g.y);
     // Eight reads, not seventeen: a read of the history costs this pass
     // 0.01-0.02 ms a frame whatever it reads. The four nearest are read
     // as they are, since their range is wanted (and the pixel count comes
