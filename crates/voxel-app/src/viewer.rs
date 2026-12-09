@@ -1477,6 +1477,23 @@ impl ApplicationHandler for App {
                                                 if let Some(renderer) = self.renderer.as_mut() {
                                                     renderer.note_changed_box(lo, hi);
                                                 }
+                                                // (what it throws up: dust
+                                                // from a spade, smoke and
+                                                // dust from a blast - if
+                                                // the scene has them)
+                                                if let Some(swap) = self.swap.as_mut() {
+                                                    let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
+                                                    let throws: &[(&str, f32)] = match code {
+                                                        KeyCode::KeyF => &[("dust", 1.0)],
+                                                        KeyCode::KeyR => &[("smoke", 1.0), ("dust", 3.0)],
+                                                        _ => &[],
+                                                    };
+                                                    for (name, scale) in throws {
+                                                        if let Some(effect) = self.cfg.effects.effect_named(name) {
+                                                            swap.particles.burst(effect, at, *scale);
+                                                        }
+                                                    }
+                                                }
                                                 if let Some(swap) = &mut self.swap {
                                                     for (slot, shape) in &models {
                                                         if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {

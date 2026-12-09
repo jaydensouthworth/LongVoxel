@@ -219,6 +219,12 @@ impl HeadlessRenderer {
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
+    /// Begin a particle effect once at `pos` (world metres): see
+    /// [`ParticleRenderer::burst`].
+    pub fn burst(&mut self, effect: usize, pos: [f64; 3], scale: f32) {
+        self.particles.burst(effect, pos, scale);
+    }
+
     /// See [`TraceRenderer::note_changed_box`].
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         self.inner.note_changed_box(lo, hi);

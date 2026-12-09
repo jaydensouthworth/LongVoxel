@@ -1202,6 +1202,9 @@ fn main() -> Result<()> {
     );
     renderer.inner.set_materials(&mut gpu, &registry)?;
     renderer.inner.set_environment(env);
+    // (what a dig throws up is looked for by name, further down)
+    let thrown: Vec<(String, usize)> =
+        effects.particle_effects.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect();
     renderer.set_effects(&mut gpu, effects)?;
     renderer.inner.light_budget = args.light_budget;
 
@@ -1212,6 +1215,7 @@ fn main() -> Result<()> {
     // camera looks is taken out of the world, and what was solid there
     // breaks into pieces.
     let mut bodies_sim = None;
+    let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
     if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
@@ -1251,6 +1255,13 @@ fn main() -> Result<()> {
                     }
                     streamer.rebuild(0, change.lo, change.hi);
                     renderer.note_changed_box(change.lo, change.hi);
+                    // (and throws up what the viewer's dig does - when the
+                    // simulation sets off: see LV_SIM_AFTER)
+                    for (name, scale) in if args.dig >= 1.5 { &[("smoke", 1.0), ("dust", 3.0)][..] } else { &[("dust", 1.0)][..] } {
+                        if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
+                            bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], *scale));
+                        }
+                    }
                     log::info!(
                         "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms)",
                         args.dig, hit.x, hit.y, hit.z, change.models.len(), t.elapsed().as_secs_f64() * 1e3
@@ -1411,6 +1422,11 @@ fn main() -> Result<()> {
     let mut frames_made = 0u32;
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
+        if frames_made > sim_after {
+            for (effect, at, scale) in bursts.drain(..) {
+                renderer.burst(effect, at, scale);
+            }
+        }
         if let Some((sim, library, settled)) = &mut bodies_sim {
             if frames_made > sim_after {
                 sim.step();

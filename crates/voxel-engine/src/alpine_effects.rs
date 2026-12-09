@@ -250,6 +250,55 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
         lit: 0.0,
         ..Default::default()
     };
+    // What a spade throws up, and what a blast does: dust that hangs a
+    // moment in the wind and is gone, smoke that rises and thins as it
+    // goes. (Neither has an emitter: whoever digs or blasts throws them
+    // where it does - the viewer's F and R.)
+    let dust = ParticleEffect {
+        name: "dust".into(),
+        shape: EmitShape::Sphere(0.45),
+        burst: 260,
+        life_s: [0.7, 2.2],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.75,
+        speed: [0.4, 2.6],
+        gravity: 1.6,
+        drag: 2.2,
+        wind: 0.7,
+        turbulence: 1.5,
+        collide: Collide::Die,
+        through_foliage: true,
+        size_m: [0.06, 0.13],
+        color: [[0.52, 0.45, 0.33, 0.85], [0.56, 0.50, 0.40, 0.5], [0.6, 0.55, 0.47, 0.0]],
+        color_mid_at: 0.35,
+        lit: 1.0,
+        range_m: 250.0,
+        collide_m: 60.0,
+        clear_s: 0.25,
+        near_m: 0.6,
+        ..Default::default()
+    };
+    let smoke = ParticleEffect {
+        name: "smoke".into(),
+        shape: EmitShape::Sphere(0.9),
+        burst: 700,
+        life_s: [1.8, 5.5],
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.9,
+        speed: [0.6, 4.5],
+        gravity: -1.1,
+        drag: 1.3,
+        wind: 1.0,
+        turbulence: 2.2,
+        collide: Collide::None,
+        size_m: [0.12, 0.42],
+        color: [[0.10, 0.10, 0.10, 0.9], [0.28, 0.27, 0.26, 0.6], [0.5, 0.5, 0.5, 0.0]],
+        color_mid_at: 0.3,
+        lit: 0.85,
+        range_m: 400.0,
+        near_m: 1.0,
+        ..Default::default()
+    };
     let meadow = [spawn[0] - 20.0, spawn[2] - 8.0];
     let meadow_y = source.height_m(meadow[0], meadow[1], 1.0).0;
     let mut emitters = vec![
@@ -329,7 +378,7 @@ pub fn alpine_effects(source: &AlpineSource, spawn: [f64; 3]) -> Effects {
             extra: 1.6,
         }],
         // (diagnostic: LV_ONLY=name keeps one effect's emitters only)
-        particle_effects: vec![leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits],
+        particle_effects: vec![leaves, leaf_ring, whitecaps, swash, motes, sparks, spark_bits, dust, smoke],
         emitters,
     }
 }
