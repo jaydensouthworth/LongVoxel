@@ -1320,6 +1320,8 @@ struct PlanCtx<'a> {
     /// (the smallest cells each tree's source keeps anything out of
     /// the tree for: `VoxelSource::keeps_from`)
     keeps: Vec<i64>,
+    /// ... and the largest (`VoxelSource::keeps_to`)
+    keeps_to: Vec<i64>,
     /// Every distance at which a decision changes, with the cell size it
     /// is about: s/ga (refine) and s/(ga*hyst) (coarsen), s a power of
     /// four.
@@ -1560,7 +1562,7 @@ impl PlanCtx<'_> {
         // fresh tree would have it - a probe - and is there if that
         // finds anything. (A block of voxels is what it is: nothing
         // slighter than a voxel.)
-        if cell >= 16 && ccell >= self.keeps[tree] as f64 {
+        if cell >= 16 && ccell >= self.keeps[tree] as f64 && ccell <= self.keeps_to[tree] as f64 {
             // (which of them are near enough to matter, first: that is
             // arithmetic; then the source is asked once, of them all)
             let mut near_enough = 0u64;
@@ -1619,6 +1621,12 @@ impl PlanCtx<'_> {
                     continue;
                 }
                 let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
+                // (Tried, 2026-12-09: built as it would be kept - at the
+                // coarsening's angle, which coming nearer is that margin
+                // early - and three times as urgent as a refinement, so
+                // that a block that shows nothing is there before it is
+                // wanted. More of the moving picture was behind for it,
+                // not less: see `KEEP_EMPTY_TO` in place.rs.)
                 out.push(Task {
                     key,
                     kind: Kind::Probe,
@@ -2327,6 +2335,7 @@ impl Worker {
             trees: &self.trees,
             slots: &self.slots,
             keeps: self.trees.iter().map(|t| t.source.keeps_from()).collect(),
+            keeps_to: self.trees.iter().map(|t| t.source.keeps_to()).collect(),
             thresholds: lod_thresholds(self.gen_angle, self.hysteresis),
         };
         // The top of each tree is walked here; subtrees below the frontier

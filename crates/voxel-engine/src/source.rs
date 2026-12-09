@@ -101,6 +101,11 @@ pub trait VoxelSource: Sync {
         i64::MAX
     }
 
+    /// ... and the largest (none larger, unless said).
+    fn keeps_to(&self) -> i64 {
+        i64::MAX
+    }
+
     /// [`VoxelSource::kept_empty`] of each of the 64 cubes a quarter the
     /// size that the cube at `origin_vox` is made of, a bit each (x + 4y
     /// + 16z): what a streamer asks of a node when it looks through its

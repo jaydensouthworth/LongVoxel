@@ -852,6 +852,10 @@ impl VoxelSource for Edited {
         self.inner.keeps_from()
     }
 
+    fn keeps_to(&self) -> i64 {
+        self.inner.keeps_to()
+    }
+
     fn grounded(&self, origin_vox: [i64; 3]) -> u64 {
         // (what has been put there is not the ground, and what has been
         // taken away is not there)

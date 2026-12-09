@@ -546,8 +546,10 @@ impl ModelLod {
 /// the camera is ever waited for: the same colours, and 2.8% at
 /// 170 m/s all the same - it is the far forest that is waited for; and
 /// a streamed tree then lacked a block of sixteen metres or sixty-four
-/// that a fresh one had, at two places of three in the streamer's test.
-/// Why was not found. With 0 the test passes.)
+/// that a fresh one had, at two places of three in the streamer's test:
+/// `kept_slots` answered for a node from one listing of what stands over
+/// it, which leaves out the slots that go by how thickly things stand.
+/// Answered slot by slot there, the test passes in every mode.)
 ///
 /// (Before that, such blocks were kept in the tree as leaves with no
 /// cell: the same colours, but a ray that takes such a block whole has
@@ -555,6 +557,37 @@ impl ModelLod {
 /// what is clear the benchmark's slowest hundredth of frames fell from
 /// 237 fps to 160-207.)
 const KEEP_EMPTY_FROM: i64 = i64::MAX;
+/// ... and of cells no larger than this (voxels: four metres). Beyond,
+/// the likeliest cell is filled whatever the above says. With no bound
+/// (2026-12-09, 0 above, three seconds of the benchmark flight) four
+/// probes in ten were of blocks 64 m and wider, nineteen parts in twenty
+/// of the time all probes took, and one in a hundred and fifty of them
+/// found anything: a block that wide is "reached" wherever the ground
+/// under it may come within a tree's height, and what is in it is a few
+/// treetops at the foot of it or nothing. Looking into those, the
+/// streamer refined 300 000 blocks in the flight for the 650 000 it
+/// does with the cells forced.
+///
+/// With this bound, and such blocks looked into before they are wanted
+/// (see the planner): 460 000 blocks, and more of the moving picture
+/// behind than before, not less - 0.54% at 88 m/s, 5.6% at 165, 12% at
+/// 209, for 0.06-0.1%, 0.17% and 4.9% with the cells forced
+/// (tools/measure/lod_lag_moving.sh). A probe builds a block's
+/// sixty-four children to find out whether one of them has anything,
+/// and there is one to make for every empty block the boughs reach at
+/// every level the camera crosses: a batch took 2.4 times as long to
+/// generate. Leaving blocks out costs what it saves in colour several
+/// times over in detail that comes late, however they are looked into;
+/// what is left to try is in the cells themselves - forcing one only
+/// where what is in the block would cover a fair part of it, and
+/// keeping the rest for good.
+const KEEP_EMPTY_TO: i64 = 64;
+
+/// Is a block of cells this size left out of the tree when it samples
+/// empty (and looked into later), or its likeliest cell filled?
+fn left_empty(cell: i64) -> bool {
+    (KEEP_EMPTY_FROM..=KEEP_EMPTY_TO).contains(&cell)
+}
 
 /// Rays are cast this far apart, voxels.
 const ASLANT_STEP: i64 = 6;
@@ -1240,7 +1273,7 @@ impl VoxelSource for Composed {
         if self.base.kept_empty(origin, size) {
             return true;
         }
-        if size / 4 < KEEP_EMPTY_FROM {
+        if !left_empty(size / 4) {
             return false;
         }
         if self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
@@ -1248,13 +1281,22 @@ impl VoxelSource for Composed {
         }
         // (the layers that go by how thickly their models stand: asked
         // what they have placed, where the stand has any at this height)
+        // Whether one of them is in fact in the block is only looked up
+        // where it is in doubt and the block small: more than this may
+        // be said to hold something that turns out to hold nothing (it
+        // is then looked into, and nothing found), never less. (Looked
+        // up always, a streamer's plan listed every plot of ground under
+        // blocks hundreds of metres wide, a height apiece, sixty-four
+        // times a node, and did not come to the end of one in a flight.)
         let cell = size / 4;
         self.layers.iter().any(|layer| {
             let Some(st) = Self::stand_of(layer, origin, size) else { return false };
             st.per_area > 0.0
                 && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
-                && self.one_in(layer, origin, cell).is_some()
+                && (size > 256
+                    || st.per_area as f64 * (size as f64) * (size as f64) >= 0.5
+                    || self.one_in(layer, origin, cell).is_some())
         })
     }
 
@@ -1262,28 +1304,62 @@ impl VoxelSource for Composed {
         KEEP_EMPTY_FROM.min(self.base.keeps_from())
     }
 
+    fn keeps_to(&self) -> i64 {
+        if self.base.keeps_from() == i64::MAX { KEEP_EMPTY_TO } else { KEEP_EMPTY_TO.max(self.base.keeps_to()) }
+    }
+
     fn kept_slots(&self, origin: [i64; 3], size: i64) -> u64 {
-        // (one listing of what stands over the cube for all 64 of its
-        // slots: asked slot by slot, a streamer's first look through a
-        // forest was three seconds of listing)
         let mut mask = self.base.kept_slots(origin, size);
         let c = size / 4;
-        if c / 4 < KEEP_EMPTY_FROM || c < 4 {
+        if !left_empty(c / 4) || c < 4 {
             return mask;
         }
-        self.over(origin, size, |list| {
-            for p in list {
-                for bit in 0..64i64 {
-                    if (mask >> bit) & 1 != 0 {
-                        continue;
-                    }
-                    let o = [origin[0] + (bit & 3) * c, origin[1] + ((bit >> 2) & 3) * c, origin[2] + (bit >> 4) * c];
-                    if self.reaches(p, o, c) {
-                        mask |= 1u64 << bit;
+        let slot = |bit: i64| [origin[0] + (bit & 3) * c, origin[1] + ((bit >> 2) & 3) * c, origin[2] + (bit >> 4) * c];
+        if size <= 64 && self.layers.iter().all(|l| size <= l.placed.list_most()) {
+            // A cube small enough that everything over it is listed, and
+            // in one square of ground: one listing for all 64 of its
+            // slots. (Asked slot by slot, a streamer's first look through
+            // a forest was three seconds of listing.)
+            self.over(origin, size, |list| {
+                for p in list {
+                    for bit in 0..64i64 {
+                        if (mask >> bit) & 1 == 0 && self.reaches(p, slot(bit), c) {
+                            mask |= 1u64 << bit;
+                        }
                     }
                 }
+            });
+        } else {
+            // (a larger one: slot by slot, as `kept_empty` has it - its
+            // slots may go by how thickly things stand, not by a list.
+            // Answered for the node from one listing as above, a
+            // streamed tree lacked blocks of sixteen metres and of
+            // sixty-four that a fresh one had.)
+            // (... those of them, that is, at a height where anything
+            // stands over the cube's ground at all: most of a large
+            // cube's empty slots are air over the treetops, and asking
+            // of each was a streamer's first look through the world
+            // nine seconds long)
+            let mut band: Option<(f64, f64)> = None;
+            for layer in &self.layers {
+                let b = match Self::stand_of(layer, origin, size) {
+                    Some(st) if st.per_area > 0.0 => (st.ground[0] - self.block as f64, st.ground[1] + layer.reach[1] as f64),
+                    Some(_) => continue,
+                    None => (f64::MIN, f64::MAX),
+                };
+                band = Some(match band {
+                    Some(a) => (a.0.min(b.0), a.1.max(b.1)),
+                    None => b,
+                });
             }
-        });
+            let Some((low, high)) = band else { return mask };
+            for bit in 0..64i64 {
+                let o = slot(bit);
+                if (mask >> bit) & 1 == 0 && (o[1] as f64) < high && (o[1] + c) as f64 > low && self.kept_empty(o, c) {
+                    mask |= 1u64 << bit;
+                }
+            }
+        }
         mask
     }
 
@@ -1345,7 +1421,7 @@ impl VoxelSource for Composed {
                 self.strew(st, ground, origin, cell, mats, &mut mask);
             }
         });
-        if mask == 0 && cell < KEEP_EMPTY_FROM {
+        if mask == 0 && !left_empty(cell) {
             // A block that models are in is not left empty (where it is
             // not kept empty: see `KEEP_EMPTY_FROM`). How thickly things
             // stand does not say whether one is here - the tops of trees
@@ -1439,7 +1515,7 @@ impl VoxelSource for Composed {
             }
             // (where a block is not kept empty - see `KEEP_EMPTY_FROM` -
             // its likeliest cell stands for it)
-            if mask == 0 && likeliest.0 > 0.0 && cell < KEEP_EMPTY_FROM {
+            if mask == 0 && likeliest.0 > 0.0 && !left_empty(cell) {
                 mask = 1u64 << likeliest.1;
                 mats[likeliest.1] = likeliest.2;
             }
