@@ -65,6 +65,28 @@ pub struct Flow {
     /// Steps taken, and voxels changed in them.
     pub steps: u64,
     pub moved: u64,
+    /// Hollows the world's own liquid has broken into (see
+    /// [`Flow::disturbed_ball`]): a ball of at least `flood_from` voxels'
+    /// radius fills from below as one shape, at most so fast that
+    /// `flood_blocks_s` blocks of four voxels a second are covered by
+    /// its surface (what a streamer has to build again for it).
+    floods: Vec<Flood>,
+    pub flood_from: f64,
+    pub flood_blocks_s: f64,
+}
+
+/// A hollow filling from below with the world's own liquid.
+struct Flood {
+    /// (the edit layer's name for it: `EditLayer::fill_from_below`)
+    fill: usize,
+    c: [f64; 3],
+    r: f64,
+    /// How far up the liquid is (voxels), and how far the world has been
+    /// told it is.
+    level: f64,
+    top: i64,
+    /// Where it stops: the surface of what feeds it.
+    head: i64,
 }
 
 impl Flow {
@@ -83,6 +105,9 @@ impl Flow {
             rng: 0x9E37_79B9,
             steps: 0,
             moved: 0,
+            floods: Vec::new(),
+            flood_from: 48.0,
+            flood_blocks_s: 40_000.0,
         }
     }
 
@@ -119,22 +144,81 @@ impl Flow {
     /// A ball has been taken out of the world (middle `c`, radius `r`,
     /// voxels): the liquid at its rim has room to run into. (Looked for
     /// along the rim only: see `WorldVoxels::liquid_where`.)
+    ///
+    /// A large ball that the world's own liquid stands at the rim of - a
+    /// crater blown in a lake's shore - is not left to fill a voxel at a
+    /// time, which for thirty metres of crater would be half an hour and
+    /// two hundred million voxels kept: it fills from below as the ball
+    /// itself up to a level that rises to the liquid's surface
+    /// ([`Flow::floods`]). The liquid at the rim runs in as it would
+    /// anyway, over the edge, and the level comes up to meet it.
     pub fn disturbed_ball(&mut self, voxels: &mut WorldVoxels, c: [f64; 3], r: f64) {
         use voxel_engine::edit::{Cover, Shape};
         self.heads.clear();
         let (inner, outer) = (Shape::Ball { c, r }, Shape::Ball { c, r: r + 2.0 });
         let (lo, hi) = outer.bounds();
-        let awake = &mut self.awake;
+        let mut rim: Vec<Cell> = Vec::new();
         voxels.liquid_where(
             lo,
             hi,
             &|a, b| outer.cover(a, b) != Cover::None && inner.cover(a, b) != Cover::All,
             &mut |p| {
                 if outer.holds(p) && !inner.holds(p) {
-                    awake.insert(p);
+                    rim.push(p);
                 }
             },
         );
+        self.awake.extend(rim.iter().copied());
+        if r < self.flood_from || rim.is_empty() {
+            return;
+        }
+        // the highest of the world's own liquid at the rim (or of a
+        // hollow that has filled from it): its surface
+        let floods = &self.floods;
+        let own = self.edits.read(|layer| {
+            rim.iter()
+                .filter(|&&p| {
+                    layer.get(p).is_none()
+                        || floods.iter().any(|f| f.top >= f.head && p[1] <= f.head && Shape::Ball { c: f.c, r: f.r }.holds(p))
+                })
+                .max_by_key(|p| p[1])
+                .copied()
+        });
+        let Some(surface) = own else { return };
+        let mat = voxels.at(surface).1;
+        let bottom = inner.bounds().0[1];
+        let fill = self.edits.edit(|layer| layer.fill_from_below(inner, mat));
+        self.floods.push(Flood { fill, c, r, level: bottom as f64, top: bottom - 1, head: surface[1] });
+    }
+
+    /// Hollows still filling.
+    pub fn floods(&self) -> usize {
+        self.floods.iter().filter(|f| f.top < f.head).count()
+    }
+
+    /// The hollows that are filling fill for `dt` seconds more. Returns
+    /// the boxes of voxels changed (as they are, not yet `Edited::reach`).
+    pub fn flood(&mut self, voxels: &mut WorldVoxels, dt: f32) -> Vec<(Cell, Cell)> {
+        let mut out = Vec::new();
+        for f in self.floods.iter_mut().filter(|f| f.top < f.head) {
+            // (as fast as its surface may be built again: a wide one
+            // rises slowly, a narrow one at two metres a second)
+            let dy = f.level - f.c[1];
+            let area = std::f64::consts::PI * (f.r * f.r - dy * dy).max(0.0) + 1.0;
+            let rate = (64.0 * self.flood_blocks_s / area).clamp(1.0, 32.0);
+            f.level = (f.level + rate * dt as f64).min(f.head as f64);
+            let to = f.level.floor() as i64;
+            // (four voxels at a time, and the last of it)
+            if to >= f.top + 4 || (to > f.top && to >= f.head) {
+                f.top = to;
+                if let Some((lo, hi)) = self.edits.edit(|layer| layer.raise(f.fill, to)) {
+                    let (rlo, rhi) = Edited::reach(lo, hi);
+                    voxels.forget(rlo, rhi);
+                    out.push((lo, hi));
+                }
+            }
+        }
+        out
     }
 
     fn roll(&mut self) -> u32 {
@@ -419,6 +503,7 @@ fn flow(world: &mut World) {
             boxes.extend(flow.step(&mut voxels));
         }
         flow.due = flow.due.min(1.0);
+        boxes.extend(flow.flood(&mut voxels, dt));
     }
     if boxes.is_empty() {
         return;
@@ -439,9 +524,6 @@ pub fn world_changed(world: &mut World, lo: Cell, hi: Cell) {
     disturbed(world, lo, hi);
 }
 
-/// The liquid in and beside the voxels `lo..=hi` is looked at again (if
-/// this simulation has liquids that run): for whoever has told the rest
-/// of the simulation already, of a larger box perhaps.
 /// As [`disturbed`], of a ball taken out of the world (voxels).
 pub fn disturbed_ball(world: &World, c: [f64; 3], r: f64) {
     if world.has_resource::<Flow>() {
@@ -451,6 +533,9 @@ pub fn disturbed_ball(world: &World, c: [f64; 3], r: f64) {
     }
 }
 
+/// The liquid in and beside the voxels `lo..=hi` is looked at again (if
+/// this simulation has liquids that run): for whoever has told the rest
+/// of the simulation already, of a larger box perhaps.
 pub fn disturbed(world: &World, lo: Cell, hi: Cell) {
     if world.has_resource::<Flow>() {
         let mut flow = world.resource_mut::<Flow>();

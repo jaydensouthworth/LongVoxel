@@ -557,6 +557,40 @@ fn a_trench_dug_from_a_lake_fills_to_the_lakes_level() {
 }
 
 #[test]
+fn a_crater_in_a_lakes_shore_fills_as_one_shape() {
+    use voxel_engine::edit::Shape;
+    // water stands 40 voxels deep; the land beside it is 60 high. A ball
+    // of 64 voxels' radius is taken out of the shore, its middle at the
+    // water's level
+    let (edits, mut voxels, mut flow) = shore(0, 40, 60);
+    let (c, r) = ([30.0, 40.0, 0.0], 64.0);
+    let (lo, hi) = edits.edit(|l| l.fill(Shape::Ball { c, r }, 0));
+    voxels.forget(lo, hi);
+    flow.disturbed_ball(&mut voxels, c, r);
+    assert_eq!(flow.floods(), 1, "the lake stands at its rim: it fills as a shape");
+    // it rises, and is not there at once
+    let mut seconds = 0.0;
+    flow.flood(&mut voxels, 0.25);
+    assert_eq!(edits.voxel([30, -20, 0]), WATER, "its bottom is under water first");
+    assert_eq!(edits.voxel([30, 30, 0]), 0, "and its top not yet");
+    while flow.floods() > 0 && seconds < 60.0 {
+        flow.flood(&mut voxels, 1.0 / 60.0);
+        seconds += 1.0 / 60.0;
+    }
+    assert!((1.0..20.0).contains(&seconds), "it filled in {seconds:.1} s");
+    // full to the lake's surface and no higher, to its far wall; the
+    // simulation and whatever draws it read the same
+    for (p, m) in [([30, 39, 0], WATER), ([30, 40, 0], 0), ([80, 39, 20], WATER), ([30, -23, 0], WATER), ([30, -25, 0], STONE)] {
+        assert_eq!(edits.voxel(p), m, "the world at {p:?}");
+    }
+    assert_eq!(liquid_in(&mut voxels, [60, 30, -8], [67, 39, 7]), 8 * 10 * 16);
+    assert_eq!(liquid_in(&mut voxels, [60, 40, -8], [67, 47, 7]), 0);
+    // ... and it is kept as two shapes, however many voxels it is of
+    // (what ran in over the edge meanwhile apart)
+    assert_eq!(edits.read(|l| l.size()).2, 2);
+}
+
+#[test]
 fn a_hole_dug_in_a_lake_bed_fills_and_water_taken_out_comes_back() {
     let (edits, mut voxels, mut flow) = shore(0, 8, 12);
     // a pit in the bed, under the water

@@ -159,8 +159,32 @@ struct Op {
     mat: u8,
     lo: [i64; 3],
     hi: [i64; 3],
+    /// Only its voxels at or below this height are made so (`i64::MAX`:
+    /// all of them): a hollow filling with water is its shape up to the
+    /// water's level, which rises ([`EditLayer::raise`]).
+    top: i64,
     /// (taken out again: a later one holds all of it)
     dead: bool,
+}
+
+impl Op {
+    #[inline]
+    fn holds(&self, p: [i64; 3]) -> bool {
+        p[1] <= self.top && self.shape.holds(p)
+    }
+
+    fn cover(&self, lo: [i64; 3], hi: [i64; 3]) -> Cover {
+        if lo[1] > self.top {
+            Cover::None
+        } else if hi[1] <= self.top {
+            self.shape.cover(lo, hi)
+        } else {
+            match self.shape.cover(lo, [hi[0], self.top, hi[2]]) {
+                Cover::None => Cover::None,
+                _ => Cover::Some,
+            }
+        }
+    }
 }
 
 /// The voxels that have been changed, and to what: shapes, in the order
@@ -281,7 +305,7 @@ impl EditLayer {
         self.op_bounds?;
         let mut ops = Vec::new();
         self.ops_in(p, p, &mut ops);
-        ops.iter().rev().map(|&i| &self.ops[i as usize]).find(|op| op.shape.holds(p)).map(|op| op.mat)
+        ops.iter().rev().map(|&i| &self.ops[i as usize]).find(|op| op.holds(p)).map(|op| op.mat)
     }
 
     /// What the voxel at `p` has been made, if it has been changed.
@@ -339,7 +363,7 @@ impl EditLayer {
         let hi = origin.map(|v| v + 4 * cell - 1);
         for &i in ops {
             let op = &self.ops[i as usize];
-            match op.shape.cover(origin, hi) {
+            match op.cover(origin, hi) {
                 Cover::None => {}
                 Cover::All => {
                     if op.mat == 0 {
@@ -352,7 +376,7 @@ impl EditLayer {
                 Cover::Some => {
                     for bit in 0..64i64 {
                         let (lo, hi) = Self::cell_box(origin, cell, bit);
-                        match op.shape.cover(lo, hi) {
+                        match op.cover(lo, hi) {
                             Cover::None => {}
                             Cover::All if op.mat == 0 => *mask &= !(1u64 << bit),
                             Cover::Some if op.mat == 0 || (*mask >> bit) & 1 != 0 => {}
@@ -400,7 +424,7 @@ impl EditLayer {
                     break;
                 }
                 let op = &self.ops[i as usize];
-                match op.shape.cover(lo, hi) {
+                match op.cover(lo, hi) {
                     Cover::None => {}
                     Cover::All if op.mat == 0 => gone = true,
                     Cover::Some if op.mat == 0 => {}
@@ -430,7 +454,7 @@ impl EditLayer {
         let mut mask = 0u64;
         for bit in 0..64i64 {
             let p = [origin[0] + (bit & 3), origin[1] + ((bit >> 2) & 3), origin[2] + (bit >> 4)];
-            if self.voxel_set(p).is_some() || ops.iter().any(|&i| self.ops[i as usize].shape.holds(p)) {
+            if self.voxel_set(p).is_some() || ops.iter().any(|&i| self.ops[i as usize].holds(p)) {
                 mask |= 1u64 << bit;
             }
         }
@@ -471,7 +495,7 @@ impl EditLayer {
         let mut part = false;
         for &i in ops.iter().rev() {
             let op = &self.ops[i as usize];
-            match op.shape.cover(origin, hi) {
+            match op.cover(origin, hi) {
                 Cover::None => {}
                 Cover::All if !part || op.mat == 0 => return Touch::All(op.mat),
                 Cover::All => return Touch::Some,
@@ -511,7 +535,7 @@ impl EditLayer {
             let (lo, hi) = (origin.map(|v| v - unit), origin.map(|v| v + size - 1 + unit));
             let mut ops = Vec::new();
             self.ops_in(lo, hi, &mut ops);
-            return ops.iter().any(|&i| self.ops[i as usize].shape.cover(lo, hi) == Cover::Some);
+            return ops.iter().any(|&i| self.ops[i as usize].cover(lo, hi) == Cover::Some);
         }
         false
     }
@@ -587,6 +611,13 @@ impl EditLayer {
                 self.ops[i].dead = true;
             }
         }
+        self.keep(shape, mat, i64::MAX);
+        (lo, hi)
+    }
+
+    /// Keep `shape` as a shape, made `mat` up to the height `top`.
+    fn keep(&mut self, shape: Shape, mat: u8, top: i64) -> usize {
+        let (lo, hi) = shape.bounds();
         let widest = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap();
         let (mut level, mut block) = (0, CHUNK);
         while block < widest && level + 1 < LEVELS {
@@ -594,7 +625,7 @@ impl EditLayer {
             level += 1;
         }
         let i = self.ops.len() as u32;
-        self.ops.push(Op { shape, mat, lo, hi, dead: false });
+        self.ops.push(Op { shape, mat, lo, hi, top, dead: false });
         self.op_level[level].push(i);
         let (bl, bh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
         for z in bl[2]..=bh[2] {
@@ -608,7 +639,71 @@ impl EditLayer {
             Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
             None => (lo, hi),
         });
-        (lo, hi)
+        i as usize
+    }
+
+    /// Begin filling `shape` with `mat` from the bottom: none of it is
+    /// made so yet - [`EditLayer::raise`] says how far up it is. (A
+    /// crater a lake has broken into: the water in it is the crater's
+    /// own shape up to a level, whatever its size.) Returns what to
+    /// raise it by.
+    pub fn fill_from_below(&mut self, shape: Shape, mat: u8) -> usize {
+        let bottom = shape.bounds().0[1];
+        self.keep(shape, mat, bottom - 1)
+    }
+
+    /// The filling `fill` (of [`EditLayer::fill_from_below`]) now
+    /// reaches the height `top` (voxels; it only rises). Voxels in what
+    /// it has risen through that were emptied one by one, or made what
+    /// it is of, are its own now. Returns the box of voxels changed, if
+    /// any were.
+    pub fn raise(&mut self, fill: usize, top: i64) -> Option<([i64; 3], [i64; 3])> {
+        let (shape, mat, was, lo, hi) = {
+            let op = self.ops.get(fill)?;
+            (op.shape, op.mat, op.top, op.lo, op.hi)
+        };
+        let top = top.min(hi[1]);
+        if top <= was {
+            return None;
+        }
+        self.ops[fill].top = top;
+        let (lo, hi) = ([lo[0], (was + 1).max(lo[1]), lo[2]], [hi[0], top, hi[2]]);
+        if !self.chunks.is_empty() {
+            let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
+            let within = |k: &[i64; 3]| (0..3).all(|a| k[a] >= kl[a] && k[a] <= kh[a]);
+            let keys: Vec<[i64; 3]> = self.chunks.keys().filter(|k| within(k)).copied().collect();
+            for key in keys {
+                let o = key.map(|v| v * CHUNK);
+                if shape.cover(o, o.map(|v| v + CHUNK - 1)) == Cover::None {
+                    continue;
+                }
+                let chunk = self.chunks.get_mut(&key).unwrap();
+                for z in 0..16usize {
+                    for y in 0..16usize {
+                        let wy = o[1] + y as i64;
+                        if wy < lo[1] || wy > top {
+                            continue;
+                        }
+                        let mut row = chunk.set[y + 16 * z];
+                        while row != 0 {
+                            let x = row.trailing_zeros() as usize;
+                            row &= row - 1;
+                            let m = chunk.mat(x + 16 * (y + 16 * z));
+                            if (m == 0 || m == mat) && shape.holds([o[0] + x as i64, wy, o[2] + z as i64]) {
+                                chunk.set[y + 16 * z] &= !(1 << x);
+                            }
+                        }
+                    }
+                }
+                // (a block with nothing left set stays noted as changed:
+                // no harm, it is looked into and found as the shapes
+                // have it)
+                if !self.chunks[&key].any() {
+                    self.chunks.remove(&key);
+                }
+            }
+        }
+        Some((lo, hi))
     }
 
     /// Make every voxel whose middle is within `radius` (voxels) of
@@ -1075,6 +1170,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_crater_fills_from_below() {
+        let (a, b) = (world(), world());
+        let ball = Shape::Ball { c: [10.3, -20.0, 7.7], r: 60.0 };
+        let (lo, hi) = a.edit(|l| l.fill(ball, 0));
+        written_out(&b, ball, 0);
+        // something lying in it, and a voxel of water that ran down ahead
+        for w in [&a, &b] {
+            w.edit(|l| {
+                l.set([10, -70, 8], 3);
+                l.set([10, -60, 8], 7);
+                l.set([12, -60, 8], 0);
+            });
+        }
+        let fill = a.edit(|l| l.fill_from_below(ball, 7));
+        same_voxels(&a, &b, lo, hi);
+        for top in [-70i64, -41, -40, -12] {
+            let changed = a.edit(|l| l.raise(fill, top)).expect("it rose");
+            assert_eq!(changed.1[1], top);
+            // (written out: every voxel of the ball up to there that is
+            // not the stone lying in it)
+            b.edit(|l| {
+                for z in lo[2]..=hi[2] {
+                    for y in lo[1]..=top {
+                        for x in lo[0]..=hi[0] {
+                            if ball.holds([x, y, z]) && [x, y, z] != [10, -70, 8] {
+                                l.set([x, y, z], 7);
+                            }
+                        }
+                    }
+                }
+            });
+            same_voxels(&a, &b, lo, hi);
+            assert_eq!(a.voxel([14, top, 8]), 7);
+            assert_eq!(a.voxel([14, top + 1, 8]), 0);
+        }
+        assert_eq!(a.voxel([10, -70, 8]), 3, "what lay in it lies there still");
+        assert_eq!(a.voxel([12, -60, 8]), 7, "a voxel emptied before the water came is water");
+        assert!(a.edit(|l| l.raise(fill, -30)).is_none(), "it does not sink");
+        // deep in it is one region of water; nothing but two shapes and
+        // the stone is kept
+        assert_eq!(a.classify([0, -48, 0], 16), RegionClass::Solid(7));
+        assert_eq!(a.read(|l| l.size()), (1, 0, 2));
     }
 
     #[test]
