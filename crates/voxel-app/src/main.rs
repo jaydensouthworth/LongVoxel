@@ -945,6 +945,8 @@ fn main() -> Result<()> {
         world.nodes.len() as f64 * grown(!deferred.is_empty()),
         world.material_count as f64 * grown(!deferred.is_empty()),
     ];
+    // (the near world's prefabs: a body can be one of them)
+    let near_prefabs = world.prefabs.clone();
     let mut trees = vec![TreeDesc {
         root: 0,
         depth: args.depth,
@@ -1164,6 +1166,7 @@ fn main() -> Result<()> {
             gpu_world,
             streamer,
             viewer::ViewerConfig {
+                prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
                 effects,
                 sim: if args.no_sim {
@@ -1241,6 +1244,9 @@ fn main() -> Result<()> {
     if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         renderer.set_body_models(&scene_sim::models(&library))?;
+        if let Some(table) = near_prefabs.as_deref() {
+            renderer.set_body_prefabs(&mut gpu, table)?;
+        }
         let settled = scene_sim::settling(&mut sim, edits.clone());
         let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
@@ -1295,7 +1301,8 @@ fn main() -> Result<()> {
                                 args.dig, hit.x, hit.y, hit.z, change.models.len(), ms, edits.read(|l| l.size())
                             ),
                             None => log::info!(
-                                "cut loose: it comes down in {} pieces ({:.1} ms after the dig began)",
+                                "cut loose: {} whole, and {} pieces ({:.1} ms after the dig began)",
+                                change.wholes,
                                 change.models.len(),
                                 t.elapsed().as_secs_f64() * 1e3
                             ),

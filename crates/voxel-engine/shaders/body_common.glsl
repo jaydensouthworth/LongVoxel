@@ -5,6 +5,8 @@ struct BodyInst {
     vec4 pos; // xyz = its centre of mass from the camera (m), w = which model
     vec4 rot; // quaternion: its axes in the world's
     vec4 com; // xyz = its centre of mass from its grid's corner (m), w = its slot (the same from frame to frame)
+    vec4 cut; // a ball of its model that is not there: xyz = its middle, w = its radius (its own voxels; 0: none)
+    vec4 more; // x: nothing of its model lower than this is there (its own voxels)
 };
 
 // Models: four words a model (where its voxels begin; its size in voxels,
@@ -27,6 +29,24 @@ layout(std430, set = 1, binding = 2) readonly buffer BodyLight { uint bodyLight[
 // The bodies whose light is worked out this frame (which of `insts`).
 layout(std430, set = 1, binding = 3) readonly buffer BodyRelight { uint relight[]; };
 
+// Bodies that are one of the world's prefabs - a tree come down - have
+// no grid of their own: model PREFAB_BASE + p is prefab p, drawn from
+// the one copy of it the world's tree holds (world.rs, PrefabTable).
+// Here: word 0, the edge of a prefab's blocks in voxels; from word 4,
+// four words a prefab (where its blocks' records begin; its size in
+// blocks, x y z); then the records, four words a block (a node of the
+// world's tree, as its parent holds it: mask, mask, base, meta - all
+// nothing where the block is empty), x + dx (y + dy z).
+const uint PREFAB_BASE = 0x8000u;
+layout(std430, set = 1, binding = 4) readonly buffer BodyPrefabs { uint prefabData[]; };
+
+// Is the voxel `at` of a body's model not of the body?
+bool cutAway(BodyInst b, ivec3 at) {
+    if (float(at.y) < b.more.x) return true;
+    vec3 d = vec3(at) + 0.5 - b.cut.xyz;
+    return b.cut.w > 0.0 && dot(d, d) <= b.cut.w * b.cut.w;
+}
+
 vec3 turn(vec4 q, vec3 v) {
     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
@@ -45,6 +65,10 @@ float bodyDepth(float forwardM) {
 }
 
 ivec3 modelDims(uint m) {
+    if (m >= PREFAB_BASE) {
+        uint h = 4u + (m - PREFAB_BASE) * 4u;
+        return ivec3(prefabData[h + 1u], prefabData[h + 2u], prefabData[h + 3u]) * int(prefabData[0]);
+    }
     return ivec3(modelData[m * 4u + 1u], modelData[m * 4u + 2u], modelData[m * 4u + 3u]);
 }
 

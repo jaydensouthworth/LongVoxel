@@ -738,6 +738,11 @@ impl Edited {
         Self { inner, layer: RwLock::new(EditLayer::default()), any: AtomicBool::new(false) }
     }
 
+    /// The source the edits are laid over, as it is without them.
+    pub fn inner(&self) -> &Arc<dyn VoxelSource + Send + Sync> {
+        &self.inner
+    }
+
     /// Change the layer. (Whoever draws or simulates the world has then
     /// to be told what box of it changed: `Streamer::rebuild`, and the
     /// like.)

@@ -52,7 +52,18 @@ pub struct BodyInstance {
     /// for as long as it is drawn: what is remembered of it from frame
     /// to frame is kept under it.
     pub slot: f32,
+    /// A ball of its model that is not there: its middle and its radius,
+    /// in the model's own voxels (radius 0: none).
+    pub cut: [f32; 4],
+    /// Nothing of its model lower than this (its own voxels) is there.
+    pub below: f32,
+    pub spare: [f32; 3],
 }
+
+/// The model of a body that is the world's prefab `p` (see
+/// [`BodyRenderer::set_prefabs`]): drawn from the one copy of it the
+/// world's tree holds, whatever its size.
+pub const PREFAB_BASE: u32 = 0x8000;
 
 pub struct BodyRenderer {
     layout: vk::PipelineLayout,
@@ -61,6 +72,8 @@ pub struct BodyRenderer {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     models: Buffer,
+    /// The world's prefabs, for bodies that are one (body_common.glsl).
+    prefabs: Buffer,
     /// This frame's bodies and last frame's (two frames may be in flight).
     insts: Buffer,
     depth: Image,
@@ -115,6 +128,17 @@ impl BodyRenderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
+        // (none, until `set_prefabs`: a block size and no prefab)
+        let mut prefabs = gpu.create_buffer(
+            "body-prefabs",
+            64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        if let Some(out) = prefabs.mapped_slice_mut() {
+            out[..64].fill(0);
+            out[..4].copy_from_slice(&16u32.to_ne_bytes());
+        }
         let insts = gpu.create_buffer(
             "body-instances",
             (2 * MAX_BODIES * std::mem::size_of::<BodyInstance>()) as u64,
@@ -138,7 +162,7 @@ impl BodyRenderer {
         gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -152,14 +176,14 @@ impl BodyRenderer {
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 4,
+                    descriptor_count: 5,
                 }]),
                 None,
             )?;
             let set = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]),
             )?[0];
-            let infos = [&models, &insts, &light, &relight]
+            let infos = [&models, &insts, &light, &relight, &prefabs]
                 .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.raw).offset(0).range(vk::WHOLE_SIZE)]);
             let writes: Vec<_> = infos
                 .iter()
@@ -258,6 +282,7 @@ impl BodyRenderer {
                 pool,
                 set,
                 models,
+            prefabs,
                 insts,
                 depth,
                 model_count: 0,
@@ -275,6 +300,56 @@ impl BodyRenderer {
     /// The models there are: for each, its size in voxels and a material
     /// for every voxel (0: none), `x + dx (y + dy z)`. Call with no frame
     /// in flight that draws bodies.
+    /// The world's prefabs (`World::prefabs`), so that a body can be one
+    /// of them - model [`PREFAB_BASE`] + its index. To be called while no
+    /// frame is being drawn (it replaces a buffer the shaders read).
+    pub fn set_prefabs(&mut self, gpu: &mut Gpu, table: &crate::world::PrefabTable) -> Result<()> {
+        let count = table.dims.len();
+        let blocks: usize = table.blocks.iter().map(|b| b.len()).sum();
+        let words = 4 + 4 * count + 4 * blocks;
+        let mut fresh = gpu.create_buffer(
+            "body-prefabs",
+            (words * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        {
+            let out = fresh.mapped_slice_mut().context("body prefabs not mapped")?;
+            let mut put = |word: usize, v: u32| out[word * 4..word * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            put(0, table.block as u32);
+            put(1, count as u32);
+            let mut at = 4 + 4 * count;
+            for (p, (dims, recs)) in table.dims.iter().zip(&table.blocks).enumerate() {
+                put(4 + 4 * p, at as u32);
+                for a in 0..3 {
+                    put(5 + 4 * p + a, dims[a]);
+                }
+                for rec in recs {
+                    let n = rec.map(|r| r.node).unwrap_or(crate::world::GpuNode { mask: [0; 2], base: 0, meta: 0 });
+                    put(at, n.mask[0]);
+                    put(at + 1, n.mask[1]);
+                    put(at + 2, n.base);
+                    put(at + 3, n.meta);
+                    at += 4;
+                }
+            }
+        }
+        let info = [vk::DescriptorBufferInfo::default().buffer(fresh.raw).offset(0).range(vk::WHOLE_SIZE)];
+        unsafe {
+            gpu.device.device_wait_idle()?;
+            gpu.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&info)],
+                &[],
+            );
+        }
+        gpu.destroy_buffer(std::mem::replace(&mut self.prefabs, fresh));
+        Ok(())
+    }
+
     pub fn set_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
         anyhow::ensure!(models.len() <= MAX_MODELS, "more than {MAX_MODELS} body models");
         let out = self.models.mapped_slice_mut().context("body models not mapped")?;
@@ -507,6 +582,7 @@ impl BodyRenderer {
             gpu.device.destroy_descriptor_set_layout(self.set_layout, None);
         }
         gpu.destroy_buffer(self.models);
+        gpu.destroy_buffer(self.prefabs);
         gpu.destroy_buffer(self.insts);
         gpu.destroy_buffer(self.light);
         gpu.destroy_buffer(self.relight);

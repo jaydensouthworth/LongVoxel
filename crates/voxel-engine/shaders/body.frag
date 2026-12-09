@@ -81,6 +81,128 @@ bool march(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, inout int a
     return false;
 }
 
+// As `march`, of a body that is one of the world's prefabs: through the
+// prefab's own part of the world's tree, three levels of it - its blocks,
+// their cells of four voxels, the voxels - and past whatever of it is
+// not of the body (`cutAway`). `mat`: what the voxel is of.
+bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyInst b, inout int axis,
+                 out float tHit, out ivec3 cell, out uint mat) {
+    uint head = 4u + (m - PREFAB_BASE) * 4u;
+    uint off = prefabData[head];
+    int B = int(prefabData[0]);
+    ivec3 bd = dims / B;
+    ivec3 stp = ivec3(sign(rd));
+    vec3 ahead = max(vec3(stp), 0.0);
+    float t = t0;
+    ivec3 bc = clamp(ivec3(floor((ro + rd * (t0 + 1e-3)) / float(B))), ivec3(0), bd - 1);
+    for (int i = 0; i < 160; i++) {
+        vec3 bo = vec3(bc * B);
+        // (where the ray leaves this block, by each axis)
+        vec3 tb = (bo + ahead * float(B) - ro) * inv;
+        uint r = off + uint(bc.x + bd.x * (bc.y + bd.y * bc.z)) * 4u;
+        uvec2 bm = uvec2(prefabData[r], prefabData[r + 1u]);
+        uint bbase = prefabData[r + 2u];
+        bool bh = (prefabData[r + 3u] & META_HOMOG) != 0u;
+        if (bh || (bm.x | bm.y) != 0u) {
+            float tc = t;
+            int axc = axis;
+            ivec3 cc = clamp(ivec3(floor((ro + rd * (tc + 1e-3) - bo) * 0.25)), ivec3(0), ivec3(3));
+            for (int j = 0; j < 12; j++) {
+                vec3 co = bo + vec3(cc) * 4.0;
+                vec3 tcn = (co + ahead * 4.0 - ro) * inv;
+                uint cb = uint(cc.x + 4 * cc.y + 16 * cc.z);
+                if (bh || maskHas(bm, cb)) {
+                    // (a cell of four: a leaf of voxels, or all of one thing)
+                    bool ch = bh;
+                    uint cbase = bbase;
+                    uvec2 cm = uvec2(0xFFFFFFFFu);
+                    if (!bh) {
+                        Node n = nodes[bbase + popBelow(bm, cb)];
+                        ch = (n.meta & META_HOMOG) != 0u;
+                        cbase = n.base;
+                        cm = n.mask;
+                    }
+                    float tv = tc;
+                    int axv = axc;
+                    ivec3 vc = clamp(ivec3(floor(ro + rd * (tv + 1e-3) - co)), ivec3(0), ivec3(3));
+                    for (int k = 0; k < 12; k++) {
+                        uint vb = uint(vc.x + 4 * vc.y + 16 * vc.z);
+                        if (ch || maskHas(cm, vb)) {
+                            ivec3 at = ivec3(co) + vc;
+                            if (!cutAway(b, at)) {
+                                tHit = tv;
+                                axis = axv;
+                                cell = at;
+                                if (ch) {
+                                    mat = cbase;
+                                } else {
+                                    uint mi = cbase + popBelow(cm, vb);
+                                    mat = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                                }
+                                return true;
+                            }
+                        }
+                        vec3 tvn = (co + vec3(vc) + ahead - ro) * inv;
+                        if (tvn.x < tvn.y && tvn.x < tvn.z) {
+                            tv = tvn.x;
+                            vc.x += stp.x;
+                            axv = 0;
+                        } else if (tvn.y < tvn.z) {
+                            tv = tvn.y;
+                            vc.y += stp.y;
+                            axv = 1;
+                        } else {
+                            tv = tvn.z;
+                            vc.z += stp.z;
+                            axv = 2;
+                        }
+                        if (any(lessThan(vc, ivec3(0))) || any(greaterThan(vc, ivec3(3)))) break;
+                    }
+                }
+                if (tcn.x < tcn.y && tcn.x < tcn.z) {
+                    tc = tcn.x;
+                    cc.x += stp.x;
+                    axc = 0;
+                } else if (tcn.y < tcn.z) {
+                    tc = tcn.y;
+                    cc.y += stp.y;
+                    axc = 1;
+                } else {
+                    tc = tcn.z;
+                    cc.z += stp.z;
+                    axc = 2;
+                }
+                if (any(lessThan(cc, ivec3(0))) || any(greaterThan(cc, ivec3(3)))) break;
+            }
+        }
+        if (tb.x < tb.y && tb.x < tb.z) {
+            t = tb.x;
+            bc.x += stp.x;
+            axis = 0;
+        } else if (tb.y < tb.z) {
+            t = tb.y;
+            bc.y += stp.y;
+            axis = 1;
+        } else {
+            t = tb.z;
+            bc.z += stp.z;
+            axis = 2;
+        }
+        if (any(lessThan(bc, ivec3(0))) || any(greaterThanEqual(bc, bd))) return false;
+    }
+    return false;
+}
+
+// The first voxel of a body along a ray, whatever kind of model it has,
+// and what it is of.
+bool marchBody(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyInst b, inout int axis,
+               out float tHit, out ivec3 cell, out uint mat) {
+    if (m >= PREFAB_BASE) return marchPrefab(m, dims, ro, rd, inv, t0, b, axis, tHit, cell, mat);
+    bool hit = march(m, dims, ro, rd, inv, t0, axis, tHit, cell);
+    mat = hit ? modelVoxel(m, dims, cell) : 0u;
+    return hit;
+}
+
 vec3 nonzero(vec3 d) {
     return mix(d, vec3(1e-7), lessThan(abs(d), vec3(1e-7)));
 }
@@ -117,7 +239,8 @@ void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
     int axis = 0;
     float tHit;
     ivec3 hit;
-    if (!march(m, dims, from, sl, inv, t0, axis, tHit, hit)) discard;
+    uint hitMat;
+    if (!marchBody(m, dims, from, sl, inv, t0, b, axis, tHit, hit, hitMat)) discard;
     // (where the world keeps the sun from the body, it keeps it from what
     // lies behind the body too: that shadow is in the picture already)
     ivec3 lc = clamp(ivec3(floor((vec3(hit) + 0.5) / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
@@ -158,7 +281,8 @@ void main() {
     int axis = tmn.x >= tmn.y && tmn.x >= tmn.z ? 0 : (tmn.y >= tmn.z ? 1 : 2);
     float tHit;
     ivec3 cell;
-    if (!march(m, dims, ro, rl, inv, t0, axis, tHit, cell)) discard;
+    uint mat;
+    if (!marchBody(m, dims, ro, rl, inv, t0, b, axis, tHit, cell, mat)) discard;
     ivec2 ip = ivec2(at * pc.params.zw);
     float scene = imageLoad(tOut, ip).r;
     // Behind what the frame shows in this pixel - but if that is water,
@@ -181,7 +305,7 @@ void main() {
     vec3 nl = vec3(0.0);
     nl[axis] = -sign(rl[axis]);
     vec3 n = turn(b.rot, nl);
-    MaterialDef md = materials[modelVoxel(m, dims, cell)];
+    MaterialDef md = materials[mat];
     // (a grain to each voxel, as the world's have: svo.glsl, voxelShade)
     uint vh = pcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ uint(cell.z) * 83492791u
                       ^ (m + 1u) * 2654435761u);
@@ -194,24 +318,38 @@ void main() {
     // 1.6 ms of a frame with a heap of thirty in a forest clearing; the
     // world's own surfaces are not lit that way either.)
     float ndl = dot(n, pc.sun.xyz);
+    // (leaves, as the world's are lit - shade.comp: light wraps round
+    // them and leaks through from behind, they pass some of it on to
+    // what they shade, and they are not shaded voxel by voxel by the
+    // rest of their own crown, which the world lights as a medium. A
+    // tree come down as a body was half as bright as those standing
+    // round it.)
+    bool leaf = (md.flags & MAT_FOLIAGE) != 0u;
+    float diff = leaf ? clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0) : max(ndl, 0.0);
     float sunVis = 0.0;
-    if (ndl > 0.0 && pc.sun.y > 0.0) {
+    if ((leaf || ndl > 0.0) && pc.sun.y > 0.0) {
         vec3 from = ro + rl * tHit + nl * 0.5;
         vec3 sl = nonzero(unturn(b.rot, pc.sun.xyz));
         bool own = false;
-        if (all(greaterThanEqual(from, vec3(0.0))) && all(lessThan(from, vec3(dims)))) {
+        if (!leaf && all(greaterThanEqual(from, vec3(0.0))) && all(lessThan(from, vec3(dims)))) {
             int ax = 0;
             float ts;
             ivec3 cs;
-            own = march(m, dims, from, sl, 1.0 / sl, 0.0, ax, ts, cs);
+            uint ms;
+            own = marchBody(m, dims, from, sl, 1.0 / sl, 0.0, b, ax, ts, cs, ms);
         }
         if (!own) {
             ivec3 lc = clamp(ivec3(floor(from / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
             sunVis = float(bodyLight[uint(b.com.w) * LIGHT_WORDS + lightCell(dims, lc)] & 1u);
         }
     }
-    vec3 bounce = pc.ambDown.rgb * (1.0 - vSky) * 0.55;
-    vec3 light = pc.sunColor.rgb * (max(ndl, 0.0) * sunVis) + skyAmbient(n) * vSky + bounce;
+    float skyVis = vSky;
+    if (leaf) {
+        sunVis = 0.8 * sunVis + (1.0 - 0.8 * sunVis) * 0.07;
+        skyVis += (1.0 - skyVis) * 0.22;
+    }
+    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
+    vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
     vec3 col = aerialPerspective(albedo * light, rd, tHit * VOXEL_M);
     if (wet > 0.0) {
         // Under water: what reaches the eye of it is what the water lets

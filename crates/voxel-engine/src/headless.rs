@@ -166,6 +166,12 @@ impl HeadlessRenderer {
         self.bodies.set_models(models)
     }
 
+    /// The world's prefabs, for bodies that are one (see
+    /// `BodyRenderer::set_prefabs`).
+    pub fn set_body_prefabs(&mut self, gpu: &mut Gpu, table: &crate::world::PrefabTable) -> Result<()> {
+        self.bodies.set_prefabs(gpu, table)
+    }
+
     /// A model made at run time (see `BodyRenderer::set_dynamic`).
     pub fn set_body_model(&mut self, slot: usize, dims: [u32; 3], mats: &[u8]) -> Result<u32> {
         self.bodies.set_dynamic(slot, dims, mats)

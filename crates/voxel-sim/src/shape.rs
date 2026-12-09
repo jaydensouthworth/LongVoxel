@@ -6,7 +6,10 @@ use crate::VOXEL_M;
 use glam::{IVec3, Mat3, Vec3};
 
 pub struct VoxelShape {
-    /// Size of the grid, voxels.
+    /// Edge of a cell of the grid, metres: a voxel's, or - of a thing too
+    /// large to be felt voxel by voxel, a tree - several voxels'.
+    pub cell: f32,
+    /// Size of the grid, cells.
     pub dims: [u32; 3],
     /// Material of each voxel, 0 where there is none: `x + dx (y + dy z)`.
     pub mats: Vec<u8>,
@@ -40,11 +43,21 @@ impl VoxelShape {
         cell: impl Fn(u32, u32, u32) -> u8,
         density: impl Fn(u8) -> f32,
     ) -> Option<Self> {
+        Self::of_cells(dims, VOXEL_M, cell, density)
+    }
+
+    /// As [`VoxelShape::from_fn`], of cells `size` metres wide.
+    pub fn of_cells(
+        dims: [u32; 3],
+        size: f32,
+        cell: impl Fn(u32, u32, u32) -> u8,
+        density: impl Fn(u8) -> f32,
+    ) -> Option<Self> {
         let [dx, dy, dz] = dims;
         let mut mats = vec![0u8; (dx * dy * dz) as usize];
-        let vol = VOXEL_M * VOXEL_M * VOXEL_M;
+        let vol = size * size * size;
         let (mut mass, mut moment, mut count) = (0f64, glam::DVec3::ZERO, 0usize);
-        let middle = |x: u32, y: u32, z: u32| (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * VOXEL_M;
+        let middle = |x: u32, y: u32, z: u32| (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * size;
         for z in 0..dz {
             for y in 0..dy {
                 for x in 0..dx {
@@ -64,6 +77,7 @@ impl VoxelShape {
         }
         let com = (moment / mass).as_vec3();
         let mut shape = Self {
+            cell: size,
             dims,
             mats,
             mass: mass as f32,
@@ -90,10 +104,10 @@ impl VoxelShape {
                     let r = middle(x, y, z) - com;
                     let w = density(m).max(1.0) * vol;
                     // a point mass at r, and the cube's own share
-                    let own = w * VOXEL_M * VOXEL_M / 6.0;
+                    let own = w * size * size / 6.0;
                     inertia += Mat3::from_diagonal(Vec3::splat(w * r.length_squared() + own))
                         - Mat3::from_cols(r * (w * r.x), r * (w * r.y), r * (w * r.z));
-                    shape.radius = shape.radius.max(r.length() + 0.87 * VOXEL_M);
+                    shape.radius = shape.radius.max(r.length() + 0.87 * size);
                     let open = [IVec3::X, IVec3::Y, IVec3::Z]
                         .iter()
                         .any(|&a| !shape.solid(c + a) || !shape.solid(c - a));

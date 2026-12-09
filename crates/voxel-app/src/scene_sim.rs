@@ -50,6 +50,8 @@ pub struct Change {
     /// A dig's own change (and how long the digging took, ms), or what a
     /// dig cut loose.
     pub dug: Option<f32>,
+    /// How many things came loose whole (a tree, as one body).
+    pub wholes: usize,
 }
 
 /// Where a change has made room for liquid to run into.
@@ -141,7 +143,10 @@ impl Change {
         if self.bodies.is_empty() {
             return;
         }
-        let reused: Vec<u32> = self.bodies.iter().map(|b| b.body.model).collect();
+        // (a body that is one of the world's prefabs has no slot: there
+        // may be any number of a kind)
+        let prefab = voxel_engine::bodies::PREFAB_BASE;
+        let reused: Vec<u32> = self.bodies.iter().map(|b| b.body.model).filter(|&m| m < prefab).collect();
         let gone: Vec<_> =
             world.read::<RigidBody>().iter().filter(|(_, b)| reused.contains(&b.model)).map(|(e, _)| e).collect();
         for e in gone {
@@ -150,8 +155,10 @@ impl Change {
         // (pieces are rubble: once they lie still they are ground again)
         let settles = world.has_resource::<voxel_sim::rubble::Settling>();
         for b in self.bodies {
+            // (... but for what came down whole: it lies as it fell)
+            let whole = b.body.model >= prefab;
             let e = world.spawn(b);
-            if settles {
+            if settles && !whole {
                 world.insert(e, voxel_sim::rubble::Rubble::default());
             }
         }
@@ -204,6 +211,8 @@ pub struct Breaker {
 struct Fallen {
     touched: Option<([i64; 3], [i64; 3])>,
     pieces: Vec<(DVec3, Arc<VoxelShape>, Vec3, Vec3)>,
+    /// (things that came loose whole: one of the world's prefabs each)
+    whole: Vec<Whole>,
     /// (what of it is rubble)
     thrown: Vec<Thrown>,
     /// (a dig's own: what it throws of what lay about)
@@ -211,6 +220,24 @@ struct Fallen {
     wet: Wet,
     dug: Option<f32>,
 }
+
+/// A thing that came loose whole - a tree gone through at the trunk: it
+/// is one of the world's prefabs, and comes down as one body, drawn from
+/// the prefab's own model (but for what was cut out of it) and felt in
+/// cells of four voxels.
+struct Whole {
+    prefab: u32,
+    pos: DVec3,
+    shape: Arc<VoxelShape>,
+    cut: voxel_sim::physics::Cut,
+    lin: Vec3,
+    ang: Vec3,
+}
+
+/// Cells a whole thing is felt in, voxels; and the most of them that
+/// come down whole for one dig (the rest come down in pieces).
+const WHOLE_CELL: i64 = 4;
+const WHOLE_MOST: usize = 48;
 
 /// Edge of the pieces the ground breaks into, voxels (a run-time body
 /// model is at most that large: `voxel_engine::bodies::DYN_VOXELS`).
@@ -319,7 +346,16 @@ impl Breaker {
                 thrown: fallen.thrown,
                 wet: fallen.wet,
                 dug: fallen.dug,
+                wholes: 0,
             };
+            for w in fallen.whole {
+                change.wholes += 1;
+                change.bodies.push(
+                    BodyBundle::new(w.shape, voxel_engine::bodies::PREFAB_BASE + w.prefab, w.pos, Quat::IDENTITY)
+                        .with_velocity(w.lin, w.ang)
+                        .with_cut(w.cut),
+                );
+            }
             for (pos, shape, lin, ang) in fallen.pieces.into_iter().take(self.slots) {
                 let slot = self.next.get();
                 self.next.set((slot + 1) % self.slots.max(1));
@@ -347,6 +383,7 @@ impl Breaker {
             thrown: Vec::new(),
             wet: Wet::Box(touched.0, touched.1),
             dug: None,
+            wholes: 0,
         }
     }
 }
@@ -494,6 +531,7 @@ impl DigJob {
         let mut fallen = Fallen {
             touched: Some(touched),
             pieces: Vec::new(),
+            whole: Vec::new(),
             thrown: Vec::new(),
             // (a dig with force behind it - a crater, not a spadeful -
             // throws what lies about it too)
@@ -547,8 +585,15 @@ impl DigJob {
         }
         let mut rim = voxel_sim::fracture::rim_of_ball(c, r, 2.0);
         let loose = voxel_sim::fracture::loose_from(&*edits, &phase, &mut rim, LOOSE_MOST, LOOSE_SLIGHT);
-        let mut fallen =
-            Fallen { touched: None, pieces: Vec::new(), thrown: Vec::new(), blast: None, wet: Wet::Nowhere, dug: None };
+        let mut fallen = Fallen {
+            touched: None,
+            pieces: Vec::new(),
+            whole: Vec::new(),
+            thrown: Vec::new(),
+            blast: None,
+            wet: Wet::Nowhere,
+            dug: None,
+        };
         if loose.is_empty() {
             let _ = tx.send(fallen);
             return;
@@ -579,9 +624,23 @@ impl DigJob {
                 },
             );
         }
+        // What is one of the world's prefabs comes down whole; the rest
+        // of what came loose, in pieces.
+        let prefabs = edits.prefabs();
+        let block = edits.instance_block();
+        let mut in_pieces = Vec::new();
+        for thing in &loose {
+            let whole = (fallen.whole.len() < WHOLE_MOST && block > 0)
+                .then(|| whole_of(&edits, &prefabs, block, &matters, thing, centre, c, r))
+                .flatten();
+            match whole {
+                Some(w) => fallen.whole.push(w),
+                None => in_pieces.push(thing),
+            }
+        }
         // (its rubble: by slices of its height, three metres each)
         let mut slices: std::collections::BTreeMap<i64, ([f64; 3], [f32; 3], u32)> = Default::default();
-        for (p, m) in loose.iter().flat_map(|t| &t.solid) {
+        for (p, m) in in_pieces.iter().flat_map(|t| &t.solid) {
             let k = [0, 1, 2].map(|a| (p[a] - lo0[a]).div_euclid(PIECE));
             let l = [0, 1, 2].map(|a| (p[a] - lo0[a]).rem_euclid(PIECE) as usize);
             grids.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = *m;
@@ -641,6 +700,97 @@ impl DigJob {
         }
         let _ = tx.send(fallen);
     }
+}
+
+/// If `thing`, which a dig (middle `c`, radius `r`, voxels; `centre`,
+/// metres) has cut loose, is one of the world's prefabs - what is left
+/// of one - it as a body of its own.
+#[allow(clippy::too_many_arguments)]
+fn whole_of(
+    edits: &Edited,
+    prefabs: &[Arc<dyn voxel_engine::source::Prefab>],
+    block: i64,
+    matters: &Matters,
+    thing: &voxel_sim::fracture::Loose,
+    centre: Vec3,
+    c: [f64; 3],
+    r: f64,
+) -> Option<Whole> {
+    // which prefab, standing where: as the world without its edits has
+    // the blocks some of its voxels are in (a block shared with the
+    // ground, or with another tree, is no one's: others are asked)
+    let source = edits.inner();
+    let n = thing.solid.len();
+    let mut found: Option<(u32, [i64; 3])> = None;
+    for k in 0..24.min(n) {
+        let p = thing.solid[k * n / 24.min(n)].0;
+        let o = p.map(|v| v.div_euclid(block) * block);
+        if let Some(inst) = source.instance_at(o) {
+            let corner = [0, 1, 2].map(|a| o[a] - inst.block[a] as i64 * block);
+            match found {
+                None => found = Some((inst.prefab, corner)),
+                Some(f) if f == (inst.prefab, corner) => break,
+                Some(_) => return None, // (two trees grown into one thing)
+            }
+        }
+    }
+    let (prefab, corner) = found?;
+    let dims = prefabs.get(prefab as usize)?.dims().map(|d| d as i64 * block);
+    // felt in cells of several voxels: a cell is there if enough of it is
+    let gd = dims.map(|d| (d / WHOLE_CELL) as u32);
+    let mut cells = vec![(0u8, 0u8); (gd[0] * gd[1] * gd[2]) as usize];
+    let (mut outside, mut lowest, mut foot) = (0usize, i64::MAX, [0i64; 3]);
+    for &(p, m) in &thing.solid {
+        let l = [0, 1, 2].map(|a| p[a] - corner[a]);
+        if (0..3).any(|a| l[a] < 0 || l[a] >= dims[a]) {
+            outside += 1;
+            continue;
+        }
+        if l[1] < lowest {
+            (lowest, foot) = (l[1], l);
+        }
+        let g = l.map(|v| (v / WHOLE_CELL) as u32);
+        let cell = &mut cells[(g[0] + gd[0] * (g[1] + gd[1] * g[2])) as usize];
+        *cell = (cell.0.saturating_add(1), m);
+    }
+    if outside * 20 > n {
+        return None;
+    }
+    let enough = (WHOLE_CELL * WHOLE_CELL * WHOLE_CELL / 10) as u8;
+    let shape = VoxelShape::of_cells(
+        gd,
+        WHOLE_CELL as f32 * VOXEL_M,
+        |x, y, z| {
+            let (count, m) = cells[(x + gd[0] * (y + gd[1] * z)) as usize];
+            if count >= enough { m } else { 0 }
+        },
+        |m| matters.0[m as usize].density,
+    )?;
+    let corner_m = DVec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * VOXEL_M as f64;
+    let pos = corner_m + shape.com.as_dvec3();
+    // It goes over away from the dig, about its foot: slowly to begin
+    // with - its weight does the rest.
+    let foot_m = corner_m + DVec3::new(foot[0] as f64 + 0.5, foot[1] as f64, foot[2] as f64 + 0.5) * VOXEL_M as f64;
+    let away = Vec3::new((pos.x - centre.x as f64) as f32, 0.0, (pos.z - centre.z as f64) as f32);
+    let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
+    let ang = Vec3::Y.cross(away) * 0.35;
+    let lin = ang.cross((pos - foot_m).as_vec3());
+    Some(Whole {
+        prefab,
+        pos,
+        shape: Arc::new(shape),
+        cut: voxel_sim::physics::Cut {
+            ball: [
+                (c[0] - corner[0] as f64) as f32,
+                (c[1] - corner[1] as f64) as f32,
+                (c[2] - corner[2] as f64) as f32,
+                r as f32,
+            ],
+            below: lowest as f32,
+        },
+        lin,
+        ang,
+    })
 }
 
 /// A bridge of planks from `from` to `to` (metres; laid level, at the
@@ -718,19 +868,26 @@ pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
 pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
-        let Some(model) = models.get(b.model as usize) else { continue };
+        // (a model of the library's or of the run-time's, or one of the
+        // world's prefabs)
+        if b.model < voxel_engine::bodies::PREFAB_BASE && models.get(b.model as usize).is_none() {
+            continue;
+        }
         let pose = b.at(alpha);
         let rel = (pose.pos - cam.as_dvec3()).as_vec3();
         // (too far to be a pixel: not drawn)
-        if rel.length() > 4000.0 * model.radius {
+        if rel.length() > 4000.0 * b.radius {
             continue;
         }
         out.push(BodyInstance {
             pos: rel.to_array(),
             model: b.model as f32,
             rot: pose.rot.to_array(),
-            com: model.com.to_array(),
+            com: b.com.to_array(),
             slot: (b.id as usize % voxel_engine::bodies::MAX_BODIES) as f32,
+            cut: b.cut.ball,
+            below: b.cut.below,
+            spare: [0.0; 3],
         });
     }
 }

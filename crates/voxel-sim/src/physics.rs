@@ -102,6 +102,26 @@ pub struct PhysStats {
 pub struct RigidBody {
     pub shape: Arc<VoxelShape>,
     pub model: u32,
+    /// What of its model is not there (for whoever draws it): see
+    /// [`Cut`].
+    pub cut: Cut,
+}
+
+/// What of a body's model is not of the body: a tree that has come down
+/// is its whole model but for the ball a blast took out of it and the
+/// stump it left standing. In the model's own voxels, from its corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    /// A ball taken out of it: its middle and its radius (0: none).
+    pub ball: [f32; 4],
+    /// Nothing of it lower than this.
+    pub below: f32,
+}
+
+impl Default for Cut {
+    fn default() -> Self {
+        Self { ball: [0.0; 4], below: -1e9 }
+    }
 }
 
 /// Where a body's centre of mass is (metres, world) and how it is turned.
@@ -147,7 +167,7 @@ impl BodyBundle {
     pub fn new(shape: Arc<VoxelShape>, model: u32, pos: DVec3, rot: Quat) -> Self {
         let pose = Pose { pos, rot };
         Self {
-            body: RigidBody { shape, model },
+            body: RigidBody { shape, model, cut: Cut::default() },
             pose,
             prev: PrevPose(pose),
             velocity: Velocity::default(),
@@ -157,6 +177,11 @@ impl BodyBundle {
 
     pub fn with_velocity(mut self, lin: Vec3, ang: Vec3) -> Self {
         self.velocity = Velocity { lin, ang };
+        self
+    }
+
+    pub fn with_cut(mut self, cut: Cut) -> Self {
+        self.body.cut = cut;
         self
     }
 }
@@ -237,12 +262,13 @@ struct Contact {
     vn0: f32,
 }
 
-/// The nearest cubes to a ball at `pv` (voxel units of the grid `solid`
-/// answers for): up to two, of different directions, given to `found` as
-/// (direction from the cube to the ball, gap in voxels, the cube's cell).
-/// A ball whose middle is inside a cube gets the nearest way out instead.
+/// The nearest cubes to a ball at `pv`, of radius `r` (units of the grid
+/// `solid` answers for): up to two, of different directions, given to
+/// `found` as (direction from the cube to the ball, gap in cells, the
+/// cube's cell). A ball whose middle is inside a cube gets the nearest
+/// way out instead.
 #[inline]
-fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
+fn nearest(pv: Vec3, r: f32, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
     let c = pv.floor().as_ivec3();
     if solid(c) {
         let mut best = (f32::MAX, Vec3::ZERO);
@@ -265,22 +291,26 @@ fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3,
         if best.0 < f32::MAX {
             let d = best.0.sqrt();
             if d > 1e-5 {
-                found((best.1 - pv) / d, -(d + BALL), c);
+                found((best.1 - pv) / d, -(d + r), c);
             }
         } else {
             // Deeper in than that, with solid all round: the way out is
             // up. (Without this a piece shoved a hand's breadth into the
             // ground by its neighbours - forty of them breaking off at
             // once - met nothing at all, and fell through the world.)
-            found(Vec3::Y, -(ESCAPE as f32 + BALL), c);
+            found(Vec3::Y, -(ESCAPE as f32 + r), c);
         }
         return;
     }
-    let mut first = (REACH * REACH, Vec3::ZERO, IVec3::ZERO);
+    // (as far as the ball reaches, and as far again as a voxel's ball
+    // looks: a ball of half a cell looks at the cells round its own)
+    let reach = r + REACH - BALL;
+    let span = reach.ceil() as i32;
+    let mut first = (reach * reach, Vec3::ZERO, IVec3::ZERO);
     let mut second = first;
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
+    for dz in -span..=span {
+        for dy in -span..=span {
+            for dx in -span..=span {
                 let n = c + IVec3::new(dx, dy, dz);
                 if !solid(n) {
                     continue;
@@ -297,19 +327,19 @@ fn nearest(pv: Vec3, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3,
             }
         }
     }
-    if first.0 >= REACH * REACH {
+    if first.0 >= reach * reach {
         return;
     }
     let d1 = first.0.sqrt().max(1e-5);
     let n1 = (pv - first.1) / d1;
-    found(n1, d1 - BALL, first.2);
+    found(n1, d1 - r, first.2);
     // a second one only if it holds the ball from another side (a floor
     // and a wall), not the next cube of the same face
-    if second.0 < REACH * REACH {
+    if second.0 < reach * reach {
         let d2 = second.0.sqrt().max(1e-5);
         let n2 = (pv - second.1) / d2;
         if n1.dot(n2) < 0.5 {
-            found(n2, d2 - BALL, second.2);
+            found(n2, d2 - r, second.2);
         }
     }
 }
@@ -369,16 +399,18 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(b.rot);
     let solid = |c: IVec3| win.solid(c);
+    // (the body's balls: half a cell of its own each, whatever its cells)
+    let ball = BALL * b.shape.cell;
     for (k, p) in b.shape.shell.iter().enumerate() {
         let w = rot * *p;
         let pv = org + w / VOXEL_M;
-        nearest(pv, &solid, |n, gap, cell| {
+        nearest(pv, ball / VOXEL_M, &solid, |n, gap, cell| {
             let ma = matters.0[b.shape.shell_mat[k] as usize];
             let mb = matters.0[win.material(cell) as usize];
             out.push(contact(
                 i as u32,
                 WORLD,
-                w - n * (BALL * VOXEL_M),
+                w - n * ball,
                 Vec3::ZERO,
                 n,
                 gap * VOXEL_M,
@@ -398,28 +430,34 @@ fn against_body(ai: usize, a: &Solid, bi: usize, b: &Solid, matters: &Matters, o
     let rb_inv = rb.transpose();
     let d = (a.pos - b.pos).as_vec3();
     let into = rb_inv * ra;
-    let org = (rb_inv * d + b.shape.com) / VOXEL_M;
-    let hi = Vec3::new(b.shape.dims[0] as f32, b.shape.dims[1] as f32, b.shape.dims[2] as f32) + REACH;
+    // (in b's cells, which may not be a's size: a's balls are as large
+    // in them as they are)
+    let size = b.shape.cell;
+    let ball = BALL * a.shape.cell;
+    let r = ball / size;
+    let reach = r + REACH - BALL;
+    let org = (rb_inv * d + b.shape.com) / size;
+    let hi = Vec3::new(b.shape.dims[0] as f32, b.shape.dims[1] as f32, b.shape.dims[2] as f32) + reach;
     let solid = |c: IVec3| b.shape.solid(c);
     let mut tests = 0;
     for (k, p) in a.shape.shell.iter().enumerate() {
-        let g = org + (into * *p) / VOXEL_M;
-        if g.cmplt(Vec3::splat(-REACH)).any() || g.cmpgt(hi).any() {
+        let g = org + (into * *p) / size;
+        if g.cmplt(Vec3::splat(-reach)).any() || g.cmpgt(hi).any() {
             continue;
         }
         tests += 1;
-        nearest(g, &solid, |nb, gap, cell| {
+        nearest(g, r, &solid, |nb, gap, cell| {
             let n = rb * nb;
             let ma = matters.0[a.shape.shell_mat[k] as usize];
             let mb = matters.0[b.shape.material(cell) as usize];
-            let at_a = ra * *p - n * (BALL * VOXEL_M);
+            let at_a = ra * *p - n * ball;
             out.push(contact(
                 ai as u32,
                 bi as u32,
                 at_a,
-                d + at_a - n * (gap * VOXEL_M),
+                d + at_a - n * (gap * size),
                 n,
-                gap * VOXEL_M,
+                gap * size,
                 (ma.friction * mb.friction).sqrt(),
                 ma.restitution.max(mb.restitution),
                 ((a.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | (b.id as u64 & 0xFFF),
@@ -1077,6 +1115,15 @@ fn extract(world: &mut World) {
     snap.bodies.clear();
     for (e, body) in shapes.iter() {
         let (Some(pose), Some(prev), Some(sleep)) = (poses.get(e), prevs.get(e), sleeps.get(e)) else { continue };
-        snap.bodies.push(BodyPose { id: e.index, model: body.model, prev: prev.0, cur: *pose, asleep: sleep.asleep });
+        snap.bodies.push(BodyPose {
+            id: e.index,
+            model: body.model,
+            prev: prev.0,
+            cur: *pose,
+            asleep: sleep.asleep,
+            com: body.shape.com,
+            radius: body.shape.radius,
+            cut: body.cut,
+        });
     }
 }

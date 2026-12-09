@@ -988,3 +988,30 @@ fn a_plank_on_a_hinge_swings_in_its_plane() {
     }
     assert!(lowest < 4.4, "it swung down ({lowest:.2} m)");
 }
+
+#[test]
+fn a_thing_of_coarse_cells_lies_on_the_ground_and_bears_a_crate() {
+    let mut sim = sim(0, 0);
+    // a trunk four metres long and half a metre through, of cells four
+    // voxels wide: let fall from a little above the ground
+    let cell = 4.0 * VOXEL_M;
+    let trunk = Arc::new(VoxelShape::of_cells([16, 2, 2], cell, |_, _, _| WOOD, |_| 600.0).unwrap());
+    assert!((trunk.mass - 600.0 * 4.0 * 0.5 * 0.5).abs() < 1.0);
+    let e = put(&mut sim, &trunk, [0.0, 0.45, 0.0]);
+    run(&mut sim, 180);
+    let p = pose(&sim, e);
+    assert!((p.pos.y - 0.25).abs() < 0.03, "its middle lies {:.3} m up", p.pos.y);
+    assert!(p.rot.angle_between(Quat::IDENTITY).to_degrees() < 3.0, "it lies as it fell");
+    // ... and a crate of voxels let fall on it lies on it
+    let c = put(&mut sim, &wood_crate(), [0.3, 1.1, 0.0]);
+    run(&mut sim, 240);
+    let top = pose(&sim, e).pos.y + 0.25 + 0.375;
+    assert!((pose(&sim, c).pos.y - top).abs() < 0.04, "the crate's middle is {:.3} m up, the trunk's top {:.3}", pose(&sim, c).pos.y, top - 0.375);
+    // ... and the trunk, let fall on a crate, lies on that
+    let mut sim = self::sim(0, 0);
+    let c = put(&mut sim, &wood_crate(), [0.0, 0.375, 0.0]);
+    run(&mut sim, 60);
+    let e = put(&mut sim, &trunk, [0.0, 1.2, 0.0]);
+    run(&mut sim, 30);
+    assert!(pose(&sim, e).pos.y > pose(&sim, c).pos.y + 0.375, "the trunk has not gone through the crate");
+}

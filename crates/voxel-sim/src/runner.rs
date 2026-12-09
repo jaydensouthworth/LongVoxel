@@ -23,6 +23,11 @@ pub struct BodyPose {
     pub prev: Pose,
     pub cur: Pose,
     pub asleep: bool,
+    /// Its centre of mass from its model's corner (metres), how far it
+    /// reaches from there, and what of its model is not there.
+    pub com: glam::Vec3,
+    pub radius: f32,
+    pub cut: crate::physics::Cut,
 }
 
 impl BodyPose {

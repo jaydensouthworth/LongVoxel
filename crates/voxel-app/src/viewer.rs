@@ -26,6 +26,9 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
 
 pub struct ViewerConfig {
+    /// The near world's prefabs: a body can be one of them (a tree
+    /// come down).
+    pub prefabs: Option<std::sync::Arc<voxel_engine::world::PrefabTable>>,
     pub width: u32,
     pub height: u32,
     pub lod_bias: f32,
@@ -506,6 +509,9 @@ impl App {
                 format.format,
                 extent,
             )?;
+            if let Some(table) = &self.cfg.prefabs {
+                bodies.set_prefabs(gpu, table)?;
+            }
             if let Some(sim) = &self.cfg.sim {
                 bodies.set_models(&crate::scene_sim::models(&sim.library))?;
                 for (slot, shape) in sim.broken_off() {
@@ -905,7 +911,7 @@ impl App {
             // (what a dig has been found to have cut loose - a tree gone
             // through at the trunk - leaves the world and comes down)
             for change in sim.breaker.fallen(false) {
-                let (pieces, dug) = (change.models.len(), change.dug);
+                let (pieces, dug, wholes) = (change.models.len(), change.dug, change.wholes);
                 if let Some(swap) = self.swap.as_mut() {
                     crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
                         swap.particles.burst(e, at, scale)
@@ -925,7 +931,7 @@ impl App {
                 }
                 match dug {
                     Some(ms) => log::info!("dug: {pieces} pieces broke off ({ms:.1} ms of a thread's time)"),
-                    None => log::info!("cut loose: it comes down in {pieces} pieces"),
+                    None => log::info!("cut loose: {wholes} whole, and {pieces} pieces"),
                 }
             }
             if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
