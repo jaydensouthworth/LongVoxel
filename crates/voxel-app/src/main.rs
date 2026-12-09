@@ -366,6 +366,13 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
         effects: m(|t| t.effects),
+        trace_parts: [
+            m(|t| t.trace_parts[0]),
+            m(|t| t.trace_parts[1]),
+            m(|t| t.trace_parts[2]),
+            m(|t| t.trace_parts[3]),
+            m(|t| t.trace_parts[4]),
+        ],
         setup: m(|t| t.setup),
         copy: m(|t| t.copy),
     }

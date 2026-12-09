@@ -33,7 +33,7 @@ const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
 const UBO_SLOT: u64 = 1024;
-const TIMESTAMPS: u32 = 11;
+const TIMESTAMPS: u32 = 15;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -92,6 +92,11 @@ pub struct PassTimes {
     pub resolve: f64,
     /// What is drawn over the frame once it is resolved (particles).
     pub effects: f64,
+    /// The parts of `trace`, for diagnosis: the list of holes; what runs
+    /// beside the rays; the walk of the pattern's rays; the holes' rays
+    /// and the walks of tiles that sway; the rays water mirrors (and the
+    /// copy of what was seen too coarse).
+    pub trace_parts: [f64; 5],
     /// What the frame does before its first pass (resets, clears): not a
     /// pass, and not in `total`.
     pub setup: f64,
@@ -1423,7 +1428,9 @@ impl TraceRenderer {
 
             // what is to run beside the rays (it may have bound sets of
             // its own: ours again after it)
+            stamp(11);
             beside_trace(parity, self.dsets[parity]);
+            stamp(12);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1446,6 +1453,7 @@ impl TraceRenderer {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
             list_params(0, 0);
             d.cmd_dispatch(cb, tiles_x * tiles_y * 16, 1, 1);
+            stamp(13);
             list_params(hole_base, 1);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_sway_pipeline);
@@ -1460,6 +1468,7 @@ impl TraceRenderer {
             // and no dispatch, with no water in view. Before the lighting
             // pass, whose samples those rays ask for. From under water
             // nothing is mirrored.
+            stamp(14);
             if !setup.eye_submerged {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_list_pipeline);
                 list_params(0, 0);
@@ -1639,6 +1648,7 @@ impl TraceRenderer {
             beam: ms(1, 2),
             schedule: ms(2, 3),
             trace: ms(3, 4),
+            trace_parts: [ms(3, 11), ms(11, 12), ms(12, 13), ms(13, 14), ms(14, 4)],
             light: ms(4, 5),
             shade: ms(5, 6),
             resolve: ms(6, 7),

@@ -72,6 +72,12 @@ pub struct ViewerConfig {
 }
 
 const FRAMES_IN_FLIGHT: usize = 2;
+/// The idle gap after a present is on while a frame's GPU work is more
+/// than this (ms), and off again below the second: between the 1.9 ms of
+/// the governor's lighter rates and the 3.3 ms of a quarter of the image a
+/// frame on the benchmark flight.
+const GAP_FROM_MS: f32 = 2.6;
+const GAP_BELOW_MS: f32 = 2.3;
 
 struct SwapCtx {
     loader: ash::khr::swapchain::Device,
@@ -188,6 +194,16 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
+        ray_stats: Vec::new(),
+        frame_gap: std::env::var("LV_GAP_MS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.2)
+            .clamp(0.0, 5.0)
+            * 1e-3,
+        gap_on: true,
+        gap_frames: 0,
+        presented_before: false,
         all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
@@ -250,6 +266,15 @@ struct App {
     /// (diagnostic: LV_DUMP_CAMS=file writes every frame's camera at the
     /// end of a benchmark, for LV_REPLAY in the headless renderer)
     dump_cams: Option<String>,
+    ray_stats: Vec<[u32; 13]>,
+    /// The idle gap between a present and the next frame's submit (see
+    /// where it is waited out): its length in seconds (0: never), whether
+    /// the frames are heavy enough for it to be on, and in how many
+    /// frames it was.
+    frame_gap: f32,
+    gap_on: bool,
+    gap_frames: u64,
+    presented_before: bool,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
     present_calls: Vec<f32>,
@@ -664,6 +689,28 @@ impl App {
             },
             time_s: self.time0.elapsed().as_secs_f64(),
         };
+        if self.cfg.debug == 2.0 {
+            if let Some(r) = self.renderer.as_mut() {
+                let st = r.take_trace_stats();
+                let mut row = [0u32; 13];
+                row[0] = st[0];
+                row[1] = st[1];
+                row[2] = st[4];
+                row[3] = st[6];
+                // (the turns of every lane while its group of rays ran:
+                // over the rays' own turns, how much of the GPU idled)
+                row[4] = st[2];
+                row[5] = st[3];
+                row[6] = st[5];
+                row[7] = st[32];
+                row[8] = st[33];
+                row[9] = st[34];
+                row[10] = st[112];
+                row[11] = st[113];
+                row[12] = st[7];
+                self.ray_stats.push(row);
+            }
+        }
         self.recent.push_back((setup.camera, setup.clearance_vox));
         if self.dump_cams.is_some() {
             self.all_cams.push((setup.camera, setup.clearance_vox));
@@ -967,6 +1014,7 @@ impl App {
             // millisecond, and the frame takes a third of a millisecond
             // longer - 348-352 fps against 400-401 at an eighth, three
             // pairs. The saved patch is in the commit that says so.)
+            self.presented_before = self.pending_present.is_some();
             if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
                 // The end of the frame before is waited for here, awake:
                 // asleep in the driver until half a millisecond before
@@ -998,6 +1046,66 @@ impl App {
                     self.needs_recreate = true;
                 }
                 self.present_calls.push(t_call.elapsed().as_secs_f32() * 1e3);
+            }
+            // Where frames are heavy, a fifth of a millisecond is let
+            // pass between presenting one and handing over the next.
+            //   With each frame handed over the moment the last is done
+            // and shown, whatever else wants the GPU - the compositor, to
+            // draw the screen this window is on - can only break into a
+            // frame. Mostly that costs a third of a millisecond. But
+            // where a frame is some 3 ms of GPU work (a quarter of the
+            // image traced), there are stretches of five to forty frames
+            // on end that each take 1.3 ms longer, always in the first
+            // large pass after the present, with the rays doing exactly
+            // the work they did in the frames around (their counters say
+            // so; the same cameras replayed with no window show none of
+            // it). Those stretches were the slowest 1% of the benchmark.
+            // Given the gap, there is no such stretch, and the passes
+            // themselves are 0.15-0.2 ms shorter in the middle frame,
+            // which pays for most of it.
+            //   The benchmark flight (12 s, a quarter of the image a
+            // frame, all effects, tiled window on a 144 Hz screen beside
+            // two others; niri, NVIDIA 595.71), three interleaved pairs,
+            // 2026-12-09: without, 1% low 193-197 fps, average 285-286,
+            // 56-61 frames stalled; with, 1% low 226-229, average
+            // 276-277, none stalled. (Two more pairs later that day, the
+            // desktop busier: 191 and 199 without, 215 and 209 with.)
+            //   Where frames are light (the governor's eighth and
+            // sixteenth: 1.8 ms of GPU work) there is no stall to
+            // prevent and the gap only costs: average 433 fps to 408, 1%
+            // low 267-279 to 271-275, two pairs. So it is on while a
+            // frame's GPU work is above GAP_FROM_MS, and on at the
+            // start, before anything is known.
+            //   What was tried: 0.05, 0.1 and 0.15 ms are not enough
+            // (18-48 frames still stalled); 0.3 ms is no better than 0.2
+            // and costs its length (1% low 218-221); a gap in every
+            // second or third frame only is not enough (23-40 stalled);
+            // asleep for a tenth of a millisecond instead of spinning,
+            // 14 still stalled; before the present instead of after it,
+            // as good; asking the
+            // driver whether the queue is idle, nothing; the rays' pass
+            // as four or eight dispatches instead of one, nothing (20-58
+            // stalled). It has to be there before a stretch begins:
+            // switched on once two frames running had stalled, it left
+            // 20-23 frames stalled and the 1% low at 196. And it has to
+            // come after the present: a quarter of a millisecond counted
+            // from when the frame before ended, the present included,
+            // left 21-22 stalled. Nor is it the spinning on the fence
+            // above (LV_NO_AWAKE: the same stretches), the streamer, the
+            // scene's effects or the simulation (all off: the same
+            // stretches), or what the streamer uploads.
+            // (LV_GAP_MS: another length; 0 for none.)
+            if self.gpu_expect > GAP_FROM_MS * 1e-3 {
+                self.gap_on = true;
+            } else if self.gpu_expect > 0.0 && self.gpu_expect < GAP_BELOW_MS * 1e-3 {
+                self.gap_on = false;
+            }
+            if self.frame_gap > 0.0 && self.gap_on && self.presented_before {
+                self.gap_frames += 1;
+                let t = Instant::now();
+                while t.elapsed().as_secs_f32() < self.frame_gap {
+                    std::hint::spin_loop();
+                }
             }
             let t_presented = Instant::now();
 
@@ -1524,6 +1632,25 @@ impl ApplicationHandler for App {
                         r.wet_frames, r.unstarted_frames
                     );
                 }
+                if self.frame_gap > 0.0 {
+                    log::info!(
+                        "BENCH idle gap of {:.2} ms after a present: in {:.0}% of the run's frames",
+                        self.frame_gap * 1e3,
+                        self.gap_frames as f32 / (self.frame_idx.max(1)) as f32 * 100.0,
+                    );
+                }
+                if let Ok(path) = std::env::var("LV_DUMP_STATS") {
+                    // (diagnostic, with --debug 2: what the pattern's
+                    // rays did each frame - how many, their iterations,
+                    // those before a first step, the far tree's share,
+                    // every lane's turns, descents, climbs; the hole
+                    // rays' count, turns and lanes' turns; rays through
+                    // water and their turns; rays with a stretch not
+                    // vouched for)
+                    let lines: Vec<String> =
+                        self.ray_stats.iter().map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).collect();
+                    let _ = std::fs::write(path, lines.join("\n"));
+                }
                 if let Ok(path) = std::env::var("LV_DUMP_PHASES") {
                     // (diagnostic: each measured frame's CPU phases and
                     // megabytes uploaded, a line a frame)
@@ -1566,9 +1693,11 @@ impl ApplicationHandler for App {
                     let text: String = g
                         .iter()
                         .map(|t| {
+                            // (after the total: the trace's parts)
                             format!(
-                                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
-                                t.schedule, t.trace, t.light, t.shade, t.resolve, t.total()
+                                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                                t.schedule, t.trace, t.light, t.shade, t.resolve, t.total(),
+                                t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4]
                             )
                         })
                         .collect();

@@ -241,6 +241,20 @@ impl Gpu {
             })?;
             self.device
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
+            if location != MemoryLocation::GpuOnly {
+                // (where the driver put what the CPU is to see: on the
+                // card, through its small mapped window, or in system
+                // memory, which the GPU reaches across the bus)
+                log::debug!(
+                    "buffer {name}: {:.2} MB, {}",
+                    size as f64 / 1e6,
+                    if allocation.memory_properties().contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                        "on the card"
+                    } else {
+                        "in system memory"
+                    }
+                );
+            }
             let device_address = if usage
                 .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
             {
