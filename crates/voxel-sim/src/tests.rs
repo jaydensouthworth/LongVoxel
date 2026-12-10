@@ -1460,7 +1460,7 @@ mod sheets {
         assert!((s.volume() - 40.0).abs() < 0.01, "{} m3 of 40 left", s.volume());
         // level: every wet cell's surface within two centimetres of the rest
         let t = s.tile([0, 0]).unwrap();
-        let tops: Vec<f32> = (0..TILE * TILE).filter(|&c| t.depth[c] > 0.02).map(|c| t.ground[c] + t.depth[c]).collect();
+        let tops: Vec<f32> = (0..TILE * TILE).filter(|&c| t.depth(c) > 0.02).map(|c| t.ground(c) + t.depth(c)).collect();
         let (lo, hi) = tops.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
         assert!(tops.len() > 200 && hi - lo < 0.02, "{} cells wet, surface from {lo} to {hi}", tops.len());
         // ... and in the middle of the bowl, not where it was poured
@@ -1513,7 +1513,8 @@ mod sheets {
         assert!(asked, "the sheet came to the tile's edge and did not ask for the next");
         assert!((s.volume() - 30.0).abs() < 0.02, "{} m3 of 30", s.volume());
         // most of it is in the second tile by now (the slope goes on)
-        let second: f32 = s.tile([1, 0]).unwrap().depth.iter().sum::<f32>() * 0.25;
+        let t = s.tile([1, 0]).unwrap();
+        let second: f32 = (0..TILE * TILE).map(|c| t.depth(c)).sum::<f32>() * 0.25;
         assert!(second > 15.0, "{second} m3 in the second tile");
     }
 
@@ -1547,6 +1548,178 @@ mod sheets {
         let given = s.given;
         run(&mut s, 120.0);
         assert_eq!(s.awake(), 0, "{} m3 more given in two minutes after it was full", s.given - given);
+    }
+
+    /// Level ground at `floor` metres under every cell of the tiles `keys`,
+    /// and `deep` metres of liquid over it.
+    fn flat(s: &mut Sheets, keys: &[[i64; 2]], floor: f32, deep: f32) {
+        let cell = s.cfg.cell_m as f64;
+        for &key in keys {
+            land(s, key, |_, _| floor);
+            for z in 0..TILE as i64 {
+                for x in 0..TILE as i64 {
+                    let (px, pz) = ((key[0] * TILE as i64 + x) as f64 + 0.5, (key[1] * TILE as i64 + z) as f64 + 0.5);
+                    s.pour(px * cell, pz * cell, deep * (cell * cell) as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hump_on_still_water_travels_at_the_speed_of_a_wave() {
+        // Two metres of water on level ground, three tiles of metre cells
+        // in a row, and a ridge of water 20 cm high across the middle. On
+        // shallow water a wave goes at the square root of gravity times
+        // the depth - 4.43 m/s here. (As sheets were, a flow was dropped
+        // the moment the slope against it turned: the ridge sagged where
+        // it stood, its crest in the middle still after six seconds.)
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let keys = [[0, 0], [1, 0], [2, 0]];
+        flat(&mut s, &keys, 100.0, 2.0);
+        let mid = 96.0f64;
+        for z in 0..TILE {
+            for x in 0..3 * TILE {
+                let dx = x as f64 + 0.5 - mid;
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, (0.2 * (-dx * dx / 18.0).exp()) as f32);
+            }
+        }
+        let before = s.volume();
+        // where the crest is, of what has gone toward +x: the highest surface beyond the middle
+        let crest = |s: &Sheets| {
+            let (mut at, mut top) = (0.0f64, f32::MIN);
+            for x in 96..3 * TILE {
+                let h = s.surface_at(x as f64 + 0.5, 32.5).unwrap();
+                if h > top {
+                    (at, top) = (x as f64 + 0.5 - mid, h);
+                }
+            }
+            (at, top - 102.0)
+        };
+        let speed = (9.81f64 * 2.0).sqrt();
+        let mut t = 0.0;
+        for until in [1.0, 3.0, 6.0, 12.0] {
+            run(&mut s, until - t);
+            t = until;
+            let (at, high) = crest(&s);
+            let want = speed * until as f64;
+            println!("after {until:>4} s the crest is {at:5.1} m out ({want:5.1} m for a wave), {high:.3} m high");
+            assert!((at - want).abs() < 0.12 * want + 1.5, "after {until} s the crest is {at:.1} m out, {high:.3} m high: a wave is {want:.1} m out");
+            // (half the ridge goes each way, and it loses a little as it goes)
+            assert!(high > 0.04 && high < 0.12, "after {until} s the crest stands {high:.3} m over the water");
+        }
+        assert!((s.volume() - before).abs() < 1e-3 * before, "{} m3 of {before}", s.volume());
+    }
+
+    #[test]
+    fn nothing_is_made_or_lost_between_cells_or_between_tiles() {
+        // Four tiles of rough ground with a wall round all of them, water
+        // heaped in one corner: it runs through every border there is,
+        // wets and leaves cells, and sloshes. To the rounding of the
+        // numbers it is all there at every step.
+        let mut s = Sheets::new(quiet());
+        let rough = |x: i64, z: i64| {
+            if x == 0 || z == 0 || x == 127 || z == 127 {
+                60.0
+            } else {
+                20.0 + 0.3 * ((x as f32 * 0.37).sin() + (z as f32 * 0.23).cos()) + 0.01 * (x + z) as f32
+            }
+        };
+        for key in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+            land(&mut s, key, rough);
+        }
+        for z in 40..80 {
+            for x in 90..126 {
+                s.pour(x as f64 * 0.5 + 0.25, z as f64 * 0.5 + 0.25, 0.4);
+            }
+        }
+        let before = s.volume();
+        assert!((before - 576.0).abs() < 1e-3);
+        let mut worst = 0f64;
+        for _ in 0..3600 {
+            s.step(1.0 / 60.0);
+            worst = worst.max((s.volume() - before).abs());
+        }
+        assert!(worst < 2e-3, "{worst} m3 of {before} made or lost at some step");
+        // (and it has been through all four)
+        for key in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+            assert!(s.tile(key).unwrap().wet > 100, "tile {key:?} has {} wet cells", s.tile(key).unwrap().wet);
+        }
+    }
+
+    #[test]
+    fn a_pond_stirred_comes_to_rest_and_is_no_longer_stepped() {
+        // A pond a metre deep in a walled tile, a heap of water let fall
+        // in it. It rocks - the heap goes out as a ring and comes back off
+        // the walls - and what it loses each second leaves it still.
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        land(&mut s, [0, 0], |x, z| if x == 0 || z == 0 || x == 63 || z == 63 { 30.0 } else { 10.0 });
+        for z in 1..63 {
+            for x in 1..63 {
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        for z in 18..24 {
+            for x in 18..24 {
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, 0.5);
+            }
+        }
+        let before = s.volume();
+        // it is rocking after ten seconds: the surface is not level yet
+        run(&mut s, 10.0);
+        let span = |s: &Sheets| {
+            let t = s.tile([0, 0]).unwrap();
+            let tops: Vec<f32> = (0..TILE * TILE).filter(|&c| t.depth(c) > 0.0).map(|c| t.surface(c).unwrap()).collect();
+            tops.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)))
+        };
+        let (lo, hi) = span(&s);
+        assert!(hi - lo > 0.002 && s.awake() == 1, "after 10 s the surface is from {lo} to {hi}");
+        let mut slept = None;
+        for second in 10..400 {
+            run(&mut s, 1.0);
+            if s.awake() == 0 {
+                slept = Some(second + 1);
+                break;
+            }
+        }
+        let (lo, hi) = span(&s);
+        assert!(slept.is_some_and(|t| t < 240), "still stepped after {slept:?} s; the surface is from {lo} to {hi}");
+        assert!(hi - lo < 0.005, "asleep with its surface from {lo} to {hi}");
+        assert!((s.volume() - before).abs() < 1e-3, "{} m3 of {before}", s.volume());
+        println!("the pond slept after {slept:?} s, level to {:.2} mm", (hi - lo) * 1e3);
+    }
+
+    #[test]
+    fn no_step_is_too_long_for_it() {
+        // Twenty metres of water with a heap on it, stepped twice a
+        // second: a wave on it would cross five cells a step. A pipe
+        // counts for no deeper than a wave can cross half a cell in, and
+        // carries no more than a quarter of its cell: it goes slowly, and
+        // it does not blow up.
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        land(&mut s, [0, 0], |x, z| if x == 0 || z == 0 || x == 63 || z == 63 { 90.0 } else { 10.0 });
+        for z in 1..63 {
+            for x in 1..63 {
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, 20.0);
+            }
+        }
+        for z in 28..36 {
+            for x in 28..36 {
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, 3.0);
+            }
+        }
+        let before = s.volume();
+        for _ in 0..240 {
+            s.step(0.5);
+            let t = s.tile([0, 0]).unwrap();
+            let high = (0..TILE * TILE).filter(|&c| t.depth(c) > 0.0).map(|c| t.surface(c).unwrap()).fold(f32::MIN, f32::max);
+            assert!(high.is_finite() && high < 33.5, "the surface stands at {high} m");
+        }
+        assert!((s.volume() - before).abs() < 1e-2, "{} m3 of {before}", s.volume());
+        // ... and two minutes on it is level to a few centimetres
+        let t = s.tile([0, 0]).unwrap();
+        let tops: Vec<f32> = (0..TILE * TILE).filter(|&c| t.depth(c) > 0.0).map(|c| t.surface(c).unwrap()).collect();
+        let (lo, hi) = tops.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(hi - lo < 0.05, "the surface is from {lo} to {hi}");
     }
 
     /// A hillside falling along x (a voxel down every eight along), with a

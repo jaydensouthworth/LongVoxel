@@ -576,14 +576,14 @@ fn spring_test(
             let mut mid = (0f64, 0f64, 0f64);
             let tile_m = s.tile_m();
             for t in s.tiles() {
-                for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth[c] > 0.0) {
-                    low = low.min(t.ground[c] + t.depth[c]);
-                    deepest = deepest.max(t.depth[c]);
-                    voxel_deep += (t.depth[c] >= voxel_sim::VOXEL_M) as u32;
+                for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth(c) > 0.0) {
+                    low = low.min(t.ground(c) + t.depth(c));
+                    deepest = deepest.max(t.depth(c));
+                    voxel_deep += (t.depth(c) >= voxel_sim::VOXEL_M) as u32;
                     let x = t.key[0] as f64 * tile_m + (c % voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     let z = t.key[1] as f64 * tile_m + (c / voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     far = far.max(((x - hit.x as f64).powi(2) + (z - hit.z as f64).powi(2)).sqrt());
-                    if t.depth[c] >= voxel_sim::VOXEL_M {
+                    if t.depth(c) >= voxel_sim::VOXEL_M {
                         (mid.0, mid.1, mid.2) = (mid.0 + x, mid.1 + z, mid.2 + 1.0);
                     }
                 }
@@ -610,7 +610,8 @@ fn spring_test(
 /// wet and all of it is running - stepped 600 times. 256 tiles (a
 /// million columns) and 1,024 (four million) on the machine's threads,
 /// and 256 on one thread alone: that last is what the kernel itself
-/// costs a cell.
+/// costs a cell. (What it said of the step before signed faces, and of
+/// that step: `Sheets::step`.)
 fn sheet_bench() -> Result<()> {
     use voxel_sim::sheet::{SheetConfig, Sheets, NONE, TILE};
     const STEPS: usize = 600;
