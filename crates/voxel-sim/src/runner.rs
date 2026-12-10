@@ -18,6 +18,19 @@ use std::time::{Duration, Instant};
 pub struct BodyPose {
     /// The same from step to step for the same body.
     pub id: u32,
+    /// Which thing of the scene it is: that thing's id
+    /// ([`voxel_ecs::id::Id`]) - what its file, a save and whatever is
+    /// said to the simulation about it call it by. Not `id` above, which
+    /// is the body's slot in this world, used again once the body is
+    /// gone, and what the renderer's slots and the contacts' keys are
+    /// made of. 0: no thing of a scene's - the body is of the
+    /// simulation's own making (a piece broken off, something thrown
+    /// in); no thing's id is 0.
+    ///
+    /// Every body says 0 as yet: none is made from a scene's entity
+    /// until a scene's things are mirrored into the simulation by id
+    /// (docs/design/scene-and-entities.md, step 8).
+    pub scene: u64,
     /// Which of the library's models it is.
     pub model: u32,
     pub prev: Pose,

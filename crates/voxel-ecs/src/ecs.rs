@@ -16,9 +16,16 @@
 //! put off ([`World::despawn_later`], [`World::later`]) until the system
 //! has returned.
 //!
+//! An entity's number means something in its own world, and while the
+//! entity is there: one that is gone names nothing, and nothing can be
+//! done to the world through it. What a thing is called anywhere else -
+//! in a file, in another world - is an id (`id`), which the world finds
+//! its entity by.
+//!
 //! Nothing here is from outside: any `Send + 'static` type is a
 //! component or a resource, with nothing to derive.
 
+use crate::id::{Id, Ids};
 use std::any::{Any, TypeId};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
@@ -79,7 +86,16 @@ impl<T> Storage<T> {
 
     /// Give `e` this component (in place of the one it had, which is
     /// returned).
-    pub fn insert(&mut self, e: Entity, value: T) -> Option<T> {
+    ///
+    /// The crate's own, where it was anyone's: a storage cannot tell
+    /// whether `e` is alive, and takes whatever it is handed. Handed an
+    /// entity that is gone, it pointed that entity's slot at the new
+    /// component - and the entity that has the slot now, if it had one
+    /// of this kind, was left with a component nobody could find by it,
+    /// which went on being walked over and was never taken out. So the
+    /// ways in are those that can ask first: [`World::insert`], and
+    /// [`Write::insert`] for a system that holds the kind.
+    pub(crate) fn insert(&mut self, e: Entity, value: T) -> Option<T> {
         if let Some(at) = self.slot(e) {
             return Some(std::mem::replace(&mut self.dense[at], value));
         }
@@ -120,6 +136,11 @@ impl<T> Storage<T> {
 
 trait AnyStorage: Send {
     fn drop_entity(&mut self, e: Entity);
+    /// Whether `e` has one, and what the kind is called: asked of every
+    /// kind there is, by whoever wants to know what an entity is made
+    /// of and cannot name the kinds ([`World::kinds_of`]).
+    fn contains(&self, e: Entity) -> bool;
+    fn name(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -129,12 +150,76 @@ impl<T: Send + 'static> AnyStorage for Storage<T> {
         self.remove(e);
     }
 
+    fn contains(&self, e: Entity) -> bool {
+        Storage::contains(self, e)
+    }
+
+    fn name(&self) -> &'static str {
+        name::<T>()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+/// All the components of a kind, held to change: what [`World::write`]
+/// gives. It is the kind's [`Storage`] and is used as one, with the one
+/// thing more that a storage cannot do by itself - give an entity a
+/// component - because it knows the world it is held in, and so who is
+/// alive. (Who is alive cannot change while it is held: that takes the
+/// whole world.)
+///
+/// ```
+/// let mut world = voxel_ecs::ecs::World::new();
+/// let e = world.spawn((1u32,));
+/// let mut held = world.write::<u32>();
+/// assert_eq!(held.insert(e, 2), Some(1));
+/// ```
+///
+/// The storage's own `insert` is not to be had from outside the crate
+/// (see there): this does not compile, and it is the last line of it
+/// that does not.
+///
+/// ```compile_fail
+/// let mut world = voxel_ecs::ecs::World::new();
+/// let e = world.spawn((1u32,));
+/// let mut held = world.write::<u32>();
+/// assert_eq!(voxel_ecs::ecs::Storage::insert(&mut *held, e, 2), Some(1));
+/// ```
+pub struct Write<'w, T> {
+    storage: RefMut<'w, Storage<T>>,
+    world: &'w World,
+}
+
+impl<T> Write<'_, T> {
+    /// Give a living entity this component (in place of the one it had,
+    /// which is returned). An entity that is gone is given nothing.
+    pub fn insert(&mut self, e: Entity, value: T) -> Option<T> {
+        if !self.world.is_alive(e) {
+            return None;
+        }
+        self.storage.insert(e, value)
+    }
+}
+
+impl<T> std::ops::Deref for Write<'_, T> {
+    type Target = Storage<T>;
+
+    #[inline]
+    fn deref(&self) -> &Storage<T> {
+        &self.storage
+    }
+}
+
+impl<T> std::ops::DerefMut for Write<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Storage<T> {
+        &mut self.storage
     }
 }
 
@@ -175,6 +260,8 @@ pub struct World {
     storages: HashMap<TypeId, RefCell<Box<dyn AnyStorage>>>,
     resources: HashMap<TypeId, RefCell<Box<dyn Any + Send>>>,
     deferred: RefCell<Vec<Deferred>>,
+    /// Which entity is found by which id (`id`).
+    pub(crate) ids: Ids,
 }
 
 fn name<T>() -> &'static str {
@@ -200,6 +287,39 @@ impl World {
             && self.generations[e.index as usize] == e.generation
     }
 
+    /// The entities there are, in the order of their slots.
+    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.alive
+            .iter()
+            .zip(&self.generations)
+            .enumerate()
+            .filter(|(_, (alive, _))| **alive)
+            .map(|(index, (_, &generation))| Entity { index: index as u32, generation })
+    }
+
+    /// What an entity is made of: the kinds of component it carries, by
+    /// name - as Rust calls the types, which is what this store knows
+    /// them by - and in the order of the names, so that it is the same
+    /// list from one run to the next. None for an entity that is gone.
+    ///
+    /// A reading of every kind there is: asked while one of them is
+    /// held to write, it stops the program saying so (and cannot say
+    /// which - the name is the held thing's to give).
+    pub fn kinds_of(&self, e: Entity) -> Vec<&'static str> {
+        let mut kinds: Vec<&'static str> = self
+            .storages
+            .values()
+            .filter_map(|cell| {
+                let kind = cell
+                    .try_borrow()
+                    .unwrap_or_else(|_| panic!("a kind of component is being written: what {e:?} is made of cannot be said"));
+                kind.contains(e).then(|| kind.name())
+            })
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
     /// A new entity with these components.
     pub fn spawn(&mut self, bundle: impl Bundle) -> Entity {
         let index = match self.free.pop() {
@@ -222,6 +342,16 @@ impl World {
     pub fn despawn(&mut self, e: Entity) -> bool {
         if !self.is_alive(e) {
             return false;
+        }
+        // (the id it was found by finds nothing from now on. Looked for
+        // only in a world where ids have been given at all: one in
+        // which none has - the simulation's, with its thousands of
+        // pieces come and gone - pays one test here, and nothing by the
+        // entity.)
+        if !self.ids.is_empty() {
+            if let Some(id) = self.remove::<Id>(e) {
+                self.ids.forget(id, e);
+            }
         }
         for s in self.storages.values_mut() {
             s.get_mut().drop_entity(e);
@@ -271,25 +401,37 @@ impl World {
     }
 
     /// All components of a kind, to change.
-    pub fn write<T: Send + 'static>(&self) -> RefMut<'_, Storage<T>> {
+    pub fn write<T: Send + 'static>(&self) -> Write<'_, T> {
         let cell = self.cell::<T>();
         let guard = cell.try_borrow_mut().unwrap_or_else(|_| panic!("{} is already held", name::<T>()));
-        RefMut::map(guard, |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap())
+        Write { storage: RefMut::map(guard, |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap()), world: self }
     }
 
     /// One entity's component of a kind.
     pub fn get<T: Send + 'static>(&self, e: Entity) -> Option<Ref<'_, T>> {
         let cell = self.storages.get(&TypeId::of::<T>())?;
-        Ref::filter_map(cell.borrow(), |s| s.as_any().downcast_ref::<Storage<T>>().unwrap().get(e)).ok()
+        // (as `read` and `write` do: a kind asked for while it is held
+        // the other way is named, where the cell by itself said only
+        // that something was borrowed)
+        let guard = cell.try_borrow().unwrap_or_else(|_| panic!("{} is being written", name::<T>()));
+        Ref::filter_map(guard, |s| s.as_any().downcast_ref::<Storage<T>>().unwrap().get(e)).ok()
     }
 
     pub fn get_mut<T: Send + 'static>(&self, e: Entity) -> Option<RefMut<'_, T>> {
         let cell = self.storages.get(&TypeId::of::<T>())?;
-        RefMut::filter_map(cell.borrow_mut(), |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap().get_mut(e)).ok()
+        let guard = cell.try_borrow_mut().unwrap_or_else(|_| panic!("{} is already held", name::<T>()));
+        RefMut::filter_map(guard, |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap().get_mut(e)).ok()
     }
 
     pub fn insert_resource<T: Send + 'static>(&mut self, value: T) {
         self.resources.insert(TypeId::of::<T>(), RefCell::new(Box::new(value)));
+    }
+
+    /// Take the one value of a kind out of the world: the value, or
+    /// nothing if the world had none.
+    pub fn remove_resource<T: Send + 'static>(&mut self) -> Option<T> {
+        let cell = self.resources.remove(&TypeId::of::<T>())?;
+        Some(*cell.into_inner().downcast::<T>().unwrap())
     }
 
     pub fn has_resource<T: 'static>(&self) -> bool {
@@ -412,5 +554,150 @@ mod tests {
         w.spawn((Pos(1.0),));
         let _a = w.write::<Pos>();
         let _b = w.write::<Pos>();
+    }
+
+    #[test]
+    fn an_entity_that_is_gone_is_given_nothing() {
+        let mut w = World::new();
+        let a = w.spawn((Pos(1.0),));
+        let b = w.spawn((Pos(2.0),));
+        assert!(w.despawn(a));
+        // its slot is another entity's, which has a component of the
+        // kind: the old number handed to the kind's storage was taken,
+        // the slot pointed at what it brought, and `c` left with a
+        // component nobody could find by it
+        let c = w.spawn((Pos(3.0),));
+        assert_eq!(c.index, a.index);
+        w.insert(a, Pos(9.0));
+        (Pos(9.0), Vel(9.0)).give(&mut w, a);
+        assert_eq!(w.write::<Pos>().insert(a, Pos(9.0)), None);
+        assert_eq!(*w.get::<Pos>(c).unwrap(), Pos(3.0));
+        assert!(w.get::<Pos>(a).is_none());
+        assert_eq!(w.read::<Pos>().iter().map(|(e, p)| (e, *p)).collect::<Vec<_>>(), [(b, Pos(2.0)), (c, Pos(3.0))]);
+        // ... and one that has none of the kind, where the storage had
+        // nothing to tell the old number from the new by
+        w.register::<Vel>();
+        assert_eq!(w.write::<Vel>().insert(a, Vel(9.0)), None);
+        assert!(w.read::<Vel>().is_empty());
+        assert!(w.kinds_of(a).is_empty());
+        // the living are given theirs through the same door: in place
+        // of the one they had, or where they had none
+        assert_eq!(w.write::<Pos>().insert(c, Pos(4.0)), Some(Pos(3.0)));
+        assert_eq!(w.write::<Vel>().insert(c, Vel(5.0)), None);
+        assert_eq!((*w.get::<Pos>(c).unwrap(), *w.get::<Vel>(c).unwrap()), (Pos(4.0), Vel(5.0)));
+        // nothing is left behind when they go: the storages hold what
+        // the living have, and are empty when no one is
+        assert!(w.despawn(b));
+        assert_eq!(w.read::<Pos>().entities(), [c]);
+        assert!(w.despawn(c));
+        assert!(w.read::<Pos>().is_empty() && w.read::<Vel>().is_empty());
+        assert!(w.write::<Pos>().remove(a).is_none());
+        assert!(w.write::<Pos>().remove(c).is_none());
+        // and who comes next finds its own, in any of those slots
+        let d = w.spawn((Pos(6.0), Vel(7.0)));
+        let e = w.spawn((Pos(8.0),));
+        assert_eq!(w.read::<Pos>().iter().map(|(e, p)| (e, *p)).collect::<Vec<_>>(), [(d, Pos(6.0)), (e, Pos(8.0))]);
+        assert_eq!(w.read::<Vel>().iter().map(|(e, v)| (e, *v)).collect::<Vec<_>>(), [(d, Vel(7.0))]);
+    }
+
+    #[test]
+    fn the_living_are_listed_and_no_one_else() {
+        let mut w = World::new();
+        assert_eq!(w.entities().count(), 0);
+        let all: Vec<Entity> = (0..6).map(|i| w.spawn((Pos(i as f32),))).collect();
+        assert_eq!(w.entities().collect::<Vec<_>>(), all);
+        assert!(w.despawn(all[1]) && w.despawn(all[4]));
+        assert_eq!(w.entities().collect::<Vec<_>>(), [all[0], all[2], all[3], all[5]]);
+        // a slot taken again is listed as the entity that has it now
+        let again = w.spawn((Vel(0.0),));
+        assert_eq!(again.index, all[4].index);
+        assert_eq!(w.entities().collect::<Vec<_>>(), [all[0], all[2], all[3], again, all[5]]);
+        // an entity is one whatever it carries: with its last component
+        // taken off it is listed still
+        assert_eq!(w.remove::<Vel>(again), Some(Vel(0.0)));
+        assert!(w.kinds_of(again).is_empty());
+        let living: Vec<Entity> = w.entities().collect();
+        assert_eq!(living.len(), w.len());
+        assert!(living.contains(&again) && !living.contains(&all[4]) && !living.contains(&all[1]));
+        assert!(living.iter().all(|&e| w.is_alive(e)));
+        // what is put off is not yet done, and then is
+        w.despawn_later(all[0]);
+        assert_eq!(w.entities().count(), 5);
+        w.apply_deferred();
+        assert_eq!(w.entities().collect::<Vec<_>>(), [all[2], all[3], again, all[5]]);
+        for e in living {
+            w.despawn(e);
+        }
+        assert_eq!(w.entities().count(), 0);
+    }
+
+    #[test]
+    fn what_an_entity_is_made_of_is_said_by_name() {
+        let mut w = World::new();
+        let a = w.spawn((Vel(1.0), Pos(1.0)));
+        let b = w.spawn((Pos(2.0),));
+        // (in the order of the names, whichever came first)
+        assert_eq!(w.kinds_of(a), ["voxel_ecs::ecs::tests::Pos", "voxel_ecs::ecs::tests::Vel"]);
+        assert_eq!(w.kinds_of(b), ["voxel_ecs::ecs::tests::Pos"]);
+        w.insert(b, 7u32);
+        assert_eq!(w.kinds_of(b), ["u32", "voxel_ecs::ecs::tests::Pos"]);
+        assert_eq!(w.remove::<Pos>(b), Some(Pos(2.0)));
+        assert_eq!(w.kinds_of(b), ["u32"]);
+        // asked while kinds are held to read: it is a reading itself
+        {
+            let _held = (w.read::<Pos>(), w.read::<Vel>());
+            assert_eq!(w.kinds_of(a).len(), 2);
+        }
+        // gone, it is made of nothing - nor is who has its slot now
+        // made of what it was
+        assert!(w.despawn(a));
+        assert!(w.kinds_of(a).is_empty());
+        let c = w.spawn((Vel(3.0),));
+        assert_eq!(c.index, a.index);
+        assert!(w.kinds_of(a).is_empty());
+        assert_eq!(w.kinds_of(c), ["voxel_ecs::ecs::tests::Vel"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "is being written: what Entity")]
+    fn what_an_entity_is_made_of_is_not_said_while_a_kind_is_written() {
+        let mut w = World::new();
+        let a = w.spawn((Pos(1.0), Vel(1.0)));
+        let _held = w.write::<Vel>();
+        w.kinds_of(a);
+    }
+
+    #[test]
+    fn a_resource_is_taken_out_whole() {
+        let mut w = World::new();
+        w.insert_resource(String::from("kept"));
+        w.insert_resource(7u32);
+        assert_eq!(w.remove_resource::<String>().as_deref(), Some("kept"));
+        assert!(!w.has_resource::<String>());
+        assert_eq!(w.remove_resource::<String>(), None);
+        // (the others are where they were, and one can be put back)
+        assert_eq!(*w.resource::<u32>(), 7);
+        w.insert_resource(String::from("again"));
+        assert_eq!(*w.resource::<String>(), "again");
+        assert_eq!(w.remove_resource::<u32>(), Some(7));
+        assert!(w.has_resource::<String>() && !w.has_resource::<u32>());
+    }
+
+    #[test]
+    #[should_panic(expected = "ecs::tests::Pos is being written")]
+    fn a_component_is_not_read_while_its_kind_is_written() {
+        let mut w = World::new();
+        let a = w.spawn((Pos(1.0),));
+        let _held = w.write::<Pos>();
+        let _ = w.get::<Pos>(a);
+    }
+
+    #[test]
+    #[should_panic(expected = "ecs::tests::Pos is already held")]
+    fn a_component_is_not_written_while_its_kind_is_held() {
+        let mut w = World::new();
+        let a = w.spawn((Pos(1.0),));
+        let _held = w.read::<Pos>();
+        let _ = w.get_mut::<Pos>(a);
     }
 }
