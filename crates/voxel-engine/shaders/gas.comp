@@ -18,18 +18,19 @@
 // squares the size of the cells: a metre, four, sixteen, as the grids
 // then were.)
 //
-// And each ray's first cube of gas is found here (see weather.glsl for
-// what a cube is): gas.frag, which draws the cubes pixel by pixel, takes
-// for each pixel the nearest that its own ray meets of the cubes the
-// four rays about it found.
+// And where each ray comes to its first cube of gas is found here (see
+// weather.glsl for what a cube is): gas.frag, which draws the cubes pixel
+// by pixel, walks each pixel's own ray through them from where the rays
+// about it say - a step or two, most of them.
 //   (Every pixel walked its own ray through the cubes, at first, from
 // where the gas thickened: most of them cubes that are not there, in
 // smoke that is lumps and gaps - 0.33 to 0.48 ms of a frame for one
-// blast's smoke from 24 m. And again from where the rays about the
-// pixel had come to their first cubes, a place or two for most pixels:
-// nothing drawn amiss, and 0.22 ms for the same smoke, 0.4 with smoke
-// over the whole frame - a pixel that looks at one place is drawn with
-// others that look at five, and waits for them.)
+// blast's smoke from 24 m. Then each of these rays found its first cube
+// and said which it was, and a pixel was given the nearest that its own
+// ray met of the four the rays about it had found: a cube with a ray
+// through no more than its corner had notches four pixels wide, and a
+// wall of cubes seen along itself was slivers - see gas.frag for what
+// that costs against this.)
 //
 // Run only while there is gas; see gas.rs.
 
@@ -47,7 +48,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D lightOut;
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D frontOut;
 layout(set = 1, binding = 5, rgba32f) uniform writeonly image2D depthOut;
-layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D cubeOut;
 
 // A cube can be where the most the gas hides within a cell or two is
 // more than the least that is asked for one anywhere (it is looked for
@@ -62,13 +62,30 @@ layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D cubeOut;
 // side was found by one ray and not by the next, and by the same ray in
 // one frame and not in the next - whole faces, and slabs thirty pixels by
 // a hundred, there and gone in a frame with the gas standing still.)
-const int LOOKS = 64;
 //   (Most of what finding the cubes costs - 0.21 ms of the 0.31 this
 // pass takes for one blast's smoke seen from 24 m - is rays that look at
 // forty places and more in thin gas beside thick, where a cube can be
 // and one place in four has one. Giving up after 40 lost a third of the
 // cubes in sight; giving up on a ray that had looked at 24 places
 // running with no gas at all in them saved nothing: those are few.)
+//   (A wider cube counted for more of the LOOKS - 32 m of metre cubes
+// looked through for 64: a row of ten plumes 90 m off lost most of its
+// cubes. Their rays go a long way through places a cube can be before
+// they come to one - see WIDE.)
+const int LOOKS = 64;
+// In the grids of wide cells - nine metres and twenty-seven - what a
+// cell says is near it is a cell and more away: a ray toward one plume
+// of a row was within reach of the others' gas for most of its way, and
+// had looked at its 64 places before it came to its own (dark patches
+// with no cubes in them, in the far plumes of a row of ten). There a
+// cube reads its gas no further to one side than a quarter of a cell,
+// and the gas at the ray's own places says nearly as much: each stretch
+// is taken in three, and cubes looked for in the thirds where the gas at
+// the ray's own place there, or at the next third's either way, hides a
+// third of the least that is asked. (Not so in the cells of a metre and
+// of three: a cube there reads its gas most of a cell to one side.)
+const int WIDE = 2;
+const float WIDE_FROM = 1.0 / 3.0;
 
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -83,11 +100,10 @@ void main() {
     float through = 1.0;    // how much still shows through
     vec3 light = vec3(0.0); // the gas's light gathered so far
     float m1 = 0.0, m2 = 0.0;
-    float met = 0.0;     // the first cube: how far off the middle of the ray's way through it is (0: none yet)
-    float tHit = 0.0;    // ... and how far off the ray comes to it
+    float tHit = 0.0;    // the first cube: how far off the ray comes to its place (0: none yet)
     float tLooked = 0.0; // how far cubes have been looked for
     int looks = 0;
-    vec4 cube = vec4(0.0);
+    float eLast = 0.0; // the gas at the last third of the stretch before (see WIDE)
     vec4 front = vec4(0.0);
     float far = gasCubeFar();
     // (towards the sun its thin parts are bright)
@@ -148,21 +164,37 @@ void main() {
             if (looking && tints.a * tints.a * pc.gasUpto[g].w * GAS_CUBE_GAIN[g] > GAS_CUBE_LO) {
                 float tc = max(t - 0.5 * step, tLooked);
                 tLooked = t + 0.5 * step;
-                for (; looks < LOOKS && tc < tLooked; looks++) {
+                // (which thirds of the stretch, in a grid of wide cells)
+                bvec3 thirds = bvec3(true);
+                bool wide = g >= WIDE;
+                if (wide) {
+                    float least = WIDE_FROM * GAS_CUBE_LO / GAS_CUBE_GAIN[g];
+                    float e0 = gasNow(textureLod(gasSmooth, gasUvw(g, rd * (t - step / 3.0)), 0.0), g).x;
+                    float e1 = none ? 0.0 : gasNow(cells, g).x;
+                    float e2 = gasNow(textureLod(gasSmooth, gasUvw(g, rd * (t + step / 3.0)), 0.0), g).x;
+                    thirds = bvec3(max(eLast, max(e0, e1)) > least, max(e0, max(e1, e2)) > least, max(e1, e2) > least);
+                    eLast = e2;
+                }
+                while (looks < LOOKS && tc < tLooked) {
+                    if (wide) {
+                        int third = clamp(int((tc - (t - 0.5 * step)) * (3.0 / step)), 0, 2);
+                        if (!thirds[third]) {
+                            tc = t - 0.5 * step + float(third + 1) * (step / 3.0) + 1e-3;
+                            continue;
+                        }
+                    }
                     vec3 c0;
                     float s = gasCubeOf(anchor + rd * (tc + 2e-3), tc, anchor, far, c0);
+                    looks++;
                     vec3 lo = c0 - anchor;
                     vec3 cf = (lo + pos * s) * inv;
                     int gc;
                     vec3 mid;
                     vec2 ec;
                     float lump;
-                    float there = gasCubeIs(c0, s, anchor, far, ec, mid, gc, lump);
-                    if (there > 0.0) {
+                    if (gasCubeIs(c0, s, anchor, far, ec, mid, gc, lump) > 0.0) {
                         vec3 cn = (lo + (1.0 - pos) * s) * inv;
                         tHit = max(max(cn.x, max(cn.y, cn.z)), 1e-3);
-                        met = max(0.5 * (tHit + min(cf.x, min(cf.y, cf.z))), 1e-3);
-                        cube = vec4(textureLod(gasSmooth, gasUvw(gc, mid) + GAS_TINTS, 0.0).rgb * gasCubeShade(c0, s, lump), gasCubeSays(ec.y, there));
                         // What stands before it: what was gathered up
                         // to this stretch, and of this stretch as much
                         // as lies before the cube. (Without that last,
@@ -177,6 +209,7 @@ void main() {
                     tc = max(min(cf.x, min(cf.y, cf.z)), tc + 1e-3);
                 }
             }
+            if (g >= WIDE && !looking) eLast = none ? 0.0 : gasNow(cells, g).x;
             if (none) {
                 t += step;
                 continue;
@@ -224,8 +257,7 @@ void main() {
     // those that did, each says whether it did).
     if (tHit <= 0.0) front = vec4(0.0);
     else if (front.a > 1e-4) front = vec4(aerialPerspective(front.rgb / front.a, rd, min(mean, tHit)) * front.a, front.a) * k;
-    imageStore(lightOut, at, vec4(light, float(met > 0.0)));
+    imageStore(lightOut, at, vec4(light, float(tHit > 0.0)));
     imageStore(frontOut, at, front);
-    imageStore(depthOut, at, vec4(m1, m2, all, met));
-    if (met > 0.0) imageStore(cubeOut, at, cube);
+    imageStore(depthOut, at, vec4(m1, m2, all, tHit));
 }

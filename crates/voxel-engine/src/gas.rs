@@ -14,13 +14,14 @@
 //! Each frame, while there is any gas:
 //!  - `gas.comp` walks a ray for every fourth pixel each way through all
 //!    of it - not stopping at what the frame shows - and writes what the
-//!    gas gives and hides along it, where along it the gas lies, and the
-//!    first cube of thick gas the ray meets;
+//!    gas gives and hides along it, where along it the gas lies, and how
+//!    far off the ray comes to its first cube of thick gas;
 //!  - `gas.frag`, drawn over the frame a tile at a time where there is
 //!    gas, lays that over each pixel as far as what the pixel shows (the
-//!    frame, or a body drawn before it), and gives the pixel the cube
-//!    its own ray meets of those the rays about it found: the smoke's
-//!    voxels, anchored in the world, a mass with faces.
+//!    frame, or a body drawn before it), and walks the pixel's own ray
+//!    through the cubes from where the rays about it came to theirs, to
+//!    the first it meets: the smoke's voxels, anchored in the world, a
+//!    mass with faces.
 //!
 //! (The gas was laid over each traced sample, before - shade.comp - and
 //! went through the temporal resolve with the surface behind it. A pixel
@@ -33,30 +34,40 @@
 //! in the resolve now: it has no history to be wrong.)
 //!
 //! What it costs, 2560x1440 on an RTX 2080 Super (headless, the median
-//! frame; `voxel --frames 700 ... --dig 12`, LV_SIM_EVERY=7, 2026-12-09)
-//! - the pass that makes the picture, then the draw that lays it over:
-//!   one 12 m blast's smoke seen from 24 m, a third of the frame:
-//!     0.19 + 0.25 ms;
-//!   ten of them in a row from above the trees, 90 m off: 0.11 + 0.15;
-//!   one from 60 m: 0.09 + 0.09; from 150 m: 0.06 + 0.04;
+//! frame at a sixteenth; `voxel --frames 700 ... --dig 12`,
+//! LV_SIM_EVERY=7, 2026-12-10) - the pass that makes the picture, then
+//! the draw that lays it over:
+//!   one 12 m blast's smoke seen from 24 m, over two fifths of the
+//!     frame: 0.32 + 0.45 ms;
+//!   the same from the ground 53 m off: 0.11 + 0.13; from 60 m, above
+//!     the trees: 0.14 + 0.14; from 150 m: 0.08 + 0.05;
+//!   ten of them in a row from above the trees, 90 m off: 0.15 + 0.27;
 //!   the eye inside a plume, every pixel of the frame in smoke:
-//!     0.10 + 0.52.
-//! The same whatever share of the frame is traced: laid over the traced
+//!     0.23 + 0.39; walking into one at 8 m/s: 0.33 + 0.49.
+//! The same whatever share of the frame is traced. Laid over the traced
 //! samples, as it was, the one blast from 24 m was 0.16 ms of the shading
-//! pass at a sixteenth and 0.53 at a quarter (the frame 1.90 ms for 2.14
-//! now, and 3.28 for 3.11), the ten 0.10 and 0.35 (1.97 for 2.13, 3.50
-//! for 3.40). With no gas there is no pass and no draw (the benchmark
-//! flight: 2.75 ms before and after).
-//!   What bounds it, however many plumes there are: the picture's rays
-//! (a sixteenth of the frame's pixels) each go through no more than the
-//! four grids - a cell at a time where there is gas, a block of four
-//! cells at a time where there is none - and look at no more than 80
-//! cubes for their first; and the draw touches a pixel once, with a
-//! dozen reads at the most. Every pixel in thick smoke is its worst.
-//!   (Of the draw's half-millisecond over a whole frame: 0.15 is being a
-//! draw over the whole frame that reads the picture at all, 0.11 the
-//! depths, 0.18 the cubes, 0.10 the frame's colour and the curve it is
-//! shown by.)
+//! pass at a sixteenth and 0.53 at a quarter (the frame 1.97 ms for 2.45
+//! now, and 3.26 for 3.43), the ten 0.10 and 0.35 (1.96 for 2.27, 3.51
+//! for 3.60): at a sixteenth this is three to five times what that was,
+//! at a quarter a tenth to a half more. With no gas there is no pass and
+//! no draw (the benchmark flight: 2.75 ms before and after).
+//!   What bounds it, however many plumes there are: it goes by how much
+//! of the frame the smoke is over, not by how many plumes that is. The
+//! picture's rays (a sixteenth of the frame's pixels) each go through
+//! no more than the four grids - a cell at a time where there is gas, a
+//! block of four cells at a time where there is none - and look at no
+//! more than 64 cubes' places for their first; and the draw touches a
+//! pixel once, with a dozen reads and a walk of seven places at the
+//! most.
+//!   Where it goes: of the pass, a third is the walk through the gas
+//! and two thirds finding each ray's first cube - a cube is looked for
+//! wherever there is gas enough within a cell or two, since it is drawn
+//! by the gas up to a metre and more to one side of it, and in thin gas
+//! beside thick one place in four has one. (Looked for only where the
+//! ray's own gas was thick, it was half the price, and cubes came and
+//! went by the frame: see gas.comp.) Of the draw, a little under half is
+//! the veil - the picture read, the frame's depths about the pixel, the
+//! frame's colour and the curve it is shown by - and the rest the cubes.
 
 use crate::bodies::BodyRenderer;
 use crate::gpu::{Buffer, Gpu, Image};
@@ -180,8 +191,9 @@ pub struct GasPuff {
     /// metre of it hides over `full`, how much of the sun's light reaches
     /// it - and the same two a step ago.
     pub cells: std::sync::Arc<[u8]>,
-    /// Four bytes a cell: its colour, and whether its block of four cells
-    /// each way, or a cell beside that, holds any.
+    /// Four bytes a cell: its colour, and how much gas there is within
+    /// a cell or two of it, as the first byte of `cells` has it - none:
+    /// its block of four cells each way has none near it at all.
     pub tints: std::sync::Arc<[u8]>,
 }
 
@@ -230,12 +242,10 @@ pub struct GasRenderer {
     /// Is there gas in the frame of each parity?
     any: [bool; 2],
     /// The gases' picture: what they give and how much they hide along
-    /// each of its rays; the same of what lies before the first place
-    /// thick enough for cubes; and where along the ray the gas lies.
+    /// each of its rays; the same of what lies before the first cube of
+    /// gas the ray comes to; and where along the ray the gas lies, and
+    /// that cube.
     layer: [Image; 3],
-    /// ... and of the first cube of gas each ray meets, its colour and
-    /// its light.
-    cube: Image,
     size: (u32, u32),
     smooth: vk::Sampler,
     nearest: vk::Sampler,
@@ -291,10 +301,9 @@ impl GasRenderer {
             // the other)
             gpu.create_storage_image("gas-depth", size.0, size.1, vk::Format::R32G32B32A32_SFLOAT, usage)?,
         ];
-        let cube = gpu.create_storage_image("gas-cube", size.0, size.1, half, usage)?;
         // (they are read by whatever is drawn over a frame, gas in it or
         // not: in the layout they are kept in from the first)
-        let raws = [layer[0].raw, layer[1].raw, layer[2].raw, cube.raw];
+        let raws = [layer[0].raw, layer[1].raw, layer[2].raw];
         gpu.one_shot(|d, cb| unsafe {
             let barriers = raws.map(|raw| {
                 vk::ImageMemoryBarrier2::default()
@@ -343,8 +352,7 @@ impl GasRenderer {
                 None,
             )?;
             // 0-2: the picture, read; 3-5: the same, written; 6: the
-            // bodies' depths; 7: the lumps; 8, 9: the rays' first cubes,
-            // written and read
+            // bodies' depths; 7: the lumps
             let binding = |b: u32, ty| {
                 vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(STAGES)
             };
@@ -358,15 +366,13 @@ impl GasRenderer {
                 binding(5, vk::DescriptorType::STORAGE_IMAGE),
                 binding(6, sampled),
                 binding(7, sampled),
-                binding(8, vk::DescriptorType::STORAGE_IMAGE),
-                binding(9, sampled),
             ];
             let set_layout =
                 d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[
-                    vk::DescriptorPoolSize { ty: sampled, descriptor_count: 6 },
-                    vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 4 },
+                    vk::DescriptorPoolSize { ty: sampled, descriptor_count: 5 },
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 3 },
                 ]),
                 None,
             )?;
@@ -402,17 +408,6 @@ impl GasRenderer {
                 .image_view(lumps.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(7).descriptor_type(sampled).image_info(&field));
-            let cube_write = [vk::DescriptorImageInfo::default().image_view(cube.view).image_layout(vk::ImageLayout::GENERAL)];
-            let cube_read =
-                [vk::DescriptorImageInfo::default().sampler(nearest).image_view(cube.view).image_layout(vk::ImageLayout::GENERAL)];
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(8)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&cube_write),
-            );
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9).descriptor_type(sampled).image_info(&cube_read));
             d.update_descriptor_sets(&writes, &[]);
 
             let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(24)];
@@ -496,7 +491,6 @@ impl GasRenderer {
                 clock: None,
                 any: [false; 2],
                 layer,
-                cube,
                 size,
                 smooth,
                 nearest,
@@ -769,7 +763,6 @@ impl GasRenderer {
         for image in self.layer {
             gpu.destroy_image(image);
         }
-        gpu.destroy_image(self.cube);
     }
 }
 

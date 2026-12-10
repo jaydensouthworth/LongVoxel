@@ -16,11 +16,13 @@
 // it is one colour - the gas's own, lit as much as the sun gets to it -
 // shaded by the face the ray comes in by and by where in its billow it
 // is, and it hides what is behind it. The picture's rays have each found
-// the first they meet (gas.comp); here a pixel is given the one its own
-// ray meets, cut by the cube's own sides. Where it meets none the
-// picture itself shows: a veil, about and between the cubes. The two
-// meet without a step: a cube comes by degrees as the gas thickens past
-// what is asked - over the cube behind it, where there is one.
+// how far off their first is (gas.comp); here a pixel's own ray is
+// walked through the cubes from the nearest of those the four rays about
+// it found - a few steps - and the pixel is given the first cube it
+// meets. Where it meets none the picture itself shows: a veil, about and
+// between the cubes. The two meet without a step: a cube comes by
+// degrees as the gas thickens past what is asked, laid over the cube
+// behind it until it is all there.
 //
 // Drawn with the frame's bodies behind it and its particles after it
 // (gas.rs, `OverFrame`), a tile at a time (gas.vert).
@@ -125,29 +127,31 @@ vec4 cubes; // the cubes the pixel's ray meets: their light, and how much they h
 vec4 front; // the veil before the first of them
 float tFace = 1e30; // how far off the first of them is (1e30: none)
 
-// The light of a cube that a ray of the picture met first - `of`: what
-// gas.comp says of it (gasCube); `place`: its low corner and its edge -
-// where the pixel's ray along `rd` comes to it `tIn` metres off, by its
-// sides at `tn`. One colour to the cube - the gas's there, lit as much
-// as the sun gets to it, shaded by where in its billow the cube is (so
-// far: gas.comp) - shaded by the face the ray comes in by, as it lies to
-// the sun and the sky; and each cube its own shade, a little (the same
-// wherever the eye is in the lattice).
-vec3 cubeLight(vec4 of, vec4 place, vec3 tn, vec3 rd, float tIn) {
-    vec3 nrm = tn.x >= tn.y && tn.x >= tn.z ? vec3(-sign(rd.x), 0.0, 0.0)
-        : (tn.y >= tn.z ? vec3(0.0, -sign(rd.y), 0.0) : vec3(0.0, 0.0, -sign(rd.z)));
-    ivec3 ci = ivec3(floor(mod(place.xyz, 64.0) / place.w + 0.5));
-    uint h = pcgHash(uint(ci.x * 73856093 ^ ci.y * 19349663 ^ ci.z * 83492791) + uint(place.w * 16.0));
-    float sun = GAS_FACE.x + GAS_FACE.y * max(dot(nrm, pc.sun.xyz), 0.0) + 0.5 * pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
-    // (the sky's light: a face's own way and straight up, half and half -
-    // by the face alone, a top was twice a side, and a billow seen from
-    // the ground was strata)
-    vec3 lit = of.rgb * gasLight(gasCubeLit(of.a), sun, skyAmbient(0.5 * nrm + vec3(0.0, 0.5, 0.0)) * 0.85)
-        * (0.96 + 0.08 * float(h & 255u) / 255.0);
-    // (haze between the eye and the cube, as on anything - where there
-    // is enough air between to matter)
-    return tIn > 60.0 ? aerialPerspective(lit, rd, tIn) : lit;
-}
+// A pixel's ray looks at no more than WALK cubes' places, from where the
+// nearest of the four rays about it came to its first cube; and after
+// every WALK_ON of them running with no cube in them it goes on from
+// where the next of the four came to its own, if that is further on.
+// Few: a pixel that looks at one place is drawn with others that look at
+// more, and waits for them - one blast's smoke from 24 m, over two
+// fifths of the frame, is 0.06 ms of it for the first place each pixel
+// looks at and 0.03 to 0.05 for each place more that any may.
+//   (Three places from the nearest of the four and two from the
+// farthest: the far plumes of a row of ten, whose cubes are little wider
+// than those rays are apart, were eaten into in dark patches - there a
+// pixel's own first cube is as often by the second or the third of the
+// four, or four places on from the first. And four places in all where
+// a cube is fourteen pixels wide and more, for 0.03 ms: dark specks
+// along the edges of the near cubes.)
+//   (Each pixel given, of the cubes the four rays about it had met
+// first, the nearest its own ray meets - no walk, and what the cube is
+// like said by gas.comp - was no cheaper once a cube that is part there
+// was laid over the one behind it, which has to be walked to: 0.17 ms
+// for the 0.19 that three and two places were. And it drew a wall of
+// cubes seen along itself as slivers four pixels wide: there the first
+// cube a ray meets is none of the four. The two together - the four
+// where they agree, the walk where they do not - cost more than
+// either.)
+const int WALK = 7, WALK_ON = 3;
 
 // What the gas does to the pixel if what the pixel shows is `scene`
 // metres along its ray: rgb = the light it adds, a = how much of what
@@ -220,16 +224,23 @@ void main() {
     ivec2 beside[4];
     vec4 around = vec4(scene);
     bool edged = false;
-    // (how far off the four rays of the picture about this pixel met
-    // their first cubes, and the farthest of those)
-    vec4 said = vec4(0.0);
-    float tHi = 0.0;
-    // (... and the nearest, if all four of them met one)
+    // (how far off the four rays of the picture about this pixel came to
+    // their first cubes: the nearest and the farthest of them)
+    float tLo = 1e30, tHi = 0.0;
+    // (... the four, the nearest first - 1e30: that ray came to none -
+    // and the nearest, if all four of them came to one)
+    vec4 came = vec4(1e30);
     float said4 = 0.0;
     if (whole.a > 0.0) {
-        said = textureGather(gasWhere, at, 3);
+        vec4 said = textureGather(gasWhere, at, 3);
         tHi = max(max(said.x, said.y), max(said.z, said.w));
-        said4 = min(min(said.x, said.y), min(said.z, said.w));
+        // (sorted: five exchanges)
+        vec4 c = mix(vec4(1e30), said, greaterThan(said, vec4(0.0)));
+        vec2 lo = min(c.xz, c.yw), hi = max(c.xz, c.yw);
+        c = vec4(min(lo.x, lo.y), max(lo.x, lo.y), min(hi.x, hi.y), max(hi.x, hi.y));
+        came = vec4(c.x, min(c.y, c.z), max(c.y, c.z), c.w);
+        tLo = came.x;
+        if (came.w < 1e29) said4 = tLo;
     }
     // (Only where what the pixel shows stands in the gas or before it, or
     // no further off than the cubes about: behind all of it, whatever
@@ -239,8 +250,7 @@ void main() {
     // was: 0.05 ms of a frame with a plume over a third of it.)
     // (Nor where the gas before what the pixel shows hides all but a
     // thirtieth of it - the eye in a cloud: what runs by the pixel is
-    // then hidden with it. Looked at all the same, the gases laid over a
-    // frame from inside a plume were 0.4 ms with the eye moving.)
+    // then hidden with it.)
     float before = gasNearer(dep, scene);
     bool looked = (before < 0.99 || scene < tHi + 4.0) && all.a * before < 0.97;
     if (looked) {
@@ -275,14 +285,13 @@ void main() {
     }
     if (!edged) farthest = scene;
 
-    // The cube. Each of the four rays of the picture about this pixel
-    // says which cube it met first: of those four cubes, the pixel shows
-    // the nearest that its own ray meets - cut by the cube's own sides,
-    // pixel by pixel. (A cube is twice as wide as those rays are apart,
-    // at the least: the cube a pixel's ray would meet first is nearly
-    // always one of them.) A cube that is part there is laid over the
-    // next of the four that the ray meets - the cube behind it, most
-    // often.
+    // The cube: the first that the pixel's own ray meets. The four rays
+    // of the picture about the pixel say how far off each of them came
+    // to its first cube; this one is walked from just short of the
+    // nearest of those - a cube is twice as wide as those rays are
+    // apart, at the least, so that the first this ray meets is nearly
+    // always one of theirs or one beside it - place by place. A cube
+    // that is part there is laid over what the ray meets next.
     cubes = vec4(0.0);
     front = vec4(0.0);
     // (the veil before the cubes, as the rays about this pixel that met
@@ -290,96 +299,88 @@ void main() {
     // twentieth of them: they go into it from where it hides nine
     // tenths. With the eye in a cloud that is every cube there is.)
     if (tHi > 0.0) front = textureLod(gasBefore, at, 0.0) / whole.a;
-    if (tHi > 0.0 && front.a < 0.95) {
-        ivec2 size = textureSize(gasWhere, 0);
-        ivec2 base = ivec2(floor(at * vec2(size) - 0.5));
-        const ivec2 BESIDE[4] = ivec2[4](ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0));
+    // (... nor any where the farthest of those the four rays came to is
+    // too near the eye to show: GAS_NEAR_PX)
+    if (tHi > 0.0 && front.a < 0.95 && gasCubeNearShows(tHi, gasCubeFar()) > 0.03) {
         vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-9);
         vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
         // (the eye's place in the cubes' lattice, which is the world's)
         vec3 anchor = pc.gasMore[0].xyz;
         float far = gasCubeFar();
-        // (the nearest the ray meets, and the next: which of the four
-        // rays met it, where the ray comes to it by each of its sides,
-        // its low corner and its edge)
-        float tA = farthest, tB = farthest;
-        int wA = -1, wB = -1;
-        vec3 sidesA = vec3(0.0), sidesB = vec3(0.0);
-        vec4 placeA = vec4(0.0), placeB = vec4(0.0);
-        for (int i = 0; i < 4; i++) {
-            if (said[i] <= 0.0) continue;
-            // the cube that ray met: the one the middle of its way
-            // through it is in
-            ivec2 ray = clamp(base + BESIDE[i], ivec2(0), size - 1);
-            vec2 ruv = (vec2(ray) + 0.5) / vec2(size) * 2.0 - 1.0;
+        // (From a quarter of a cube short of where the nearest of them
+        // came to its cube: this ray's own, if it comes to it sooner
+        // than that, it is nearly always still in by then - and a cube
+        // is known by any place in it. From a whole cube short, half the
+        // pixels looked at an empty place first.)
+        float t = max(tLo - 0.25 * gasCubeNear(tLo), 0.0);
+        // (which of the four is gone on to next, and how many places
+        // are left to look at from this one)
+        int next = 1, left = WALK_ON;
+        for (int k = 0; k < WALK && t < farthest; k++) {
+            if (left == 0 && tFace > 1e29) {
+                // (no cube met yet: on to the next of the four that is
+                // further on than has been looked)
+                float on = 0.0;
+                for (; next < 4 && on <= t; next++) on = came[next] > 1e29 ? 0.0 : came[next] - 0.25 * gasCubeNear(came[next]);
+                if (on > t) t = on;
+                left = WALK_ON;
+            }
+            left--;
             vec3 c0;
-            float s = gasCubeOf(anchor + cameraRay(vec2(ruv.x, -ruv.y)) * said[i], said[i], anchor, far, c0);
-            // ... and where this pixel's ray goes through it, if it does
+            float s = gasCubeOf(anchor + rd * (t + 2e-3), t, anchor, far, c0);
             vec3 lo = c0 - anchor;
-            vec3 tn = (lo + (1.0 - pos) * s) * inv, tf = (lo + pos * s) * inv;
-            float tIn = max(tn.x, max(tn.y, tn.z));
-            // (not one already looked at, which two rays met: that comes
-            // to the same place along this ray)
-            if (tIn < min(tf.x, min(tf.y, tf.z)) && tIn < tB && tIn != tA) {
-                if (tIn < tA) {
-                    tB = tA; wB = wA; sidesB = sidesA; placeB = placeA;
-                    tA = tIn; wA = i; sidesA = tn; placeA = vec4(c0, s);
-                } else {
-                    tB = tIn; wB = i; sidesB = tn; placeB = vec4(c0, s);
-                }
-            }
-        }
-        if (wA >= 0) {
-            vec4 of = texelFetch(gasCube, clamp(base + BESIDE[wA], ivec2(0), size - 1), 0);
-            tFace = max(tA, 0.0);
-            cubes = gasCubeIsThere(of.a) * vec4(cubeLight(of, placeA, sidesA, rd, tFace), 1.0);
-            // A cube that is part there is laid over what is behind it:
-            // the cube in the next place along the pixel's own ray, or
-            // in the one after - looked for as gas.comp looks - or, with
-            // neither there, the next of the four that the ray meets.
-            // (Over that next of the four alone, and the veil where the
-            // ray met no other: one cube in eight at the face of a mass
-            // is part there, and each was a dark square in it.)
-            if (cubes.a < 0.98) {
-                vec3 tf = (placeA.xyz - anchor + pos * placeA.w) * inv;
-                float t = min(tf.x, min(tf.y, tf.z));
-                for (int k = 0; k < 2 && cubes.a < 0.98 && t < farthest; k++) {
-                    vec3 c0;
-                    float s = gasCubeOf(anchor + rd * (t + 2e-3), t, anchor, far, c0);
-                    vec3 lo = c0 - anchor;
-                    vec2 e;
-                    vec3 mid;
-                    int g;
-                    float lump;
-                    float there = gasCubeIs(c0, s, anchor, far, e, mid, g, lump);
-                    if (there > 0.0) {
-                        of = vec4(textureLod(gasSmooth, gasUvw(g, mid) + GAS_TINTS, 0.0).rgb * gasCubeShade(c0, s, lump), gasCubeSays(e.y, 1.0));
-                        cubes += (1.0 - cubes.a) * there * vec4(cubeLight(of, vec4(c0, s), (lo + (1.0 - pos) * s) * inv, rd, t), 1.0);
-                    }
-                    tf = (lo + pos * s) * inv;
-                    t = max(min(tf.x, min(tf.y, tf.z)), t + 1e-3);
-                }
-                if (cubes.a < 0.98 && wB >= 0) {
-                    of = texelFetch(gasCube, clamp(base + BESIDE[wB], ivec2(0), size - 1), 0);
-                    cubes += (1.0 - cubes.a) * gasCubeIsThere(of.a) * vec4(cubeLight(of, placeB, sidesB, rd, max(tB, 0.0)), 1.0);
-                }
-            }
-        }
-        if (wA < 0 && said4 > 0.0 && tHi < farthest) {
-            // None of the four cubes met, and every one of the four rays
-            // about the pixel met one: the pixel is in among the cubes -
-            // beside the edge of one that stands out from a wall of
-            // them, where it is another cube of the wall that the ray
-            // meets. It is given the gas there as a cube would have it,
-            // with no face. (The veil, at first: a dark line down every
-            // such edge.)
+            vec2 e;
+            vec3 mid;
             int g;
-            vec3 p = rd * tHi;
+            float lump;
+            float there = gasCubeIs(c0, s, anchor, far, e, mid, g, lump);
+            if (there > 0.0) {
+                // One colour to the cube - the gas's there, lit as much
+                // as the sun gets to it - shaded by the face the ray
+                // comes in by, as it lies to the sun and the sky, and by
+                // where in its billow the cube is; and each cube its own
+                // shade, a little (the same wherever the eye is in the
+                // lattice).
+                vec3 tn = (lo + (1.0 - pos) * s) * inv;
+                int axis = tn.x >= tn.y && tn.x >= tn.z ? 0 : (tn.y >= tn.z ? 1 : 2);
+                vec3 nrm = vec3(0.0);
+                nrm[axis] = -sign(rd[axis]);
+                ivec3 ci = ivec3(floor(mod(c0, 64.0) / s + 0.5));
+                uint h = pcgHash(uint(ci.x * 73856093 ^ ci.y * 19349663 ^ ci.z * 83492791) + uint(s * 16.0));
+                float shade = (0.96 + 0.08 * float(h & 255u) / 255.0) * gasCubeShade(c0, s, lump);
+                float sun = GAS_FACE.x + GAS_FACE.y * max(dot(nrm, pc.sun.xyz), 0.0) + 0.5 * pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
+                // (the sky's light: a face's own way and straight up,
+                // half and half - by the face alone, a top was twice a
+                // side, and a billow seen from the ground was strata)
+                vec3 lit = textureLod(gasSmooth, gasUvw(g, mid) + GAS_TINTS, 0.0).rgb
+                    * gasLight(e.y, sun, skyAmbient(0.5 * nrm + vec3(0.0, 0.5, 0.0)) * 0.85) * shade;
+                float tIn = max(max(tn.x, max(tn.y, tn.z)), 0.0);
+                // (haze between the eye and the cube, as on anything -
+                // where there is enough air between to matter)
+                if (tIn > 60.0) lit = aerialPerspective(lit, rd, tIn);
+                if (tFace > 1e29) tFace = tIn;
+                // (a cube that is part there: over the one behind it)
+                cubes += (1.0 - cubes.a) * there * vec4(lit, 1.0);
+                if (cubes.a > 0.98) break;
+            }
+            vec3 cf = (lo + pos * s) * inv;
+            t = max(min(cf.x, min(cf.y, cf.z)), t + 1e-3);
+        }
+        if (cubes.a <= 0.0 && tLo == said4 && t < farthest) {
+            // No cube met in those few places, and every one of the four
+            // rays about the pixel met one: the pixel is in among the
+            // cubes - beside the edge of one that stands out from a wall
+            // of them, where the wall is further off than was looked.
+            // It is given the gas there as a cube would have it, with no
+            // face. (The veil, at first: a dark line down every such
+            // edge.)
+            int g;
+            vec3 p = rd * t;
             vec2 e = gasAt(p, g);
             vec3 lit = textureLod(gasSmooth, gasUvw(g, p) + GAS_TINTS, 0.0).rgb
                 * gasLight(e.y, GAS_FACE.x + 0.5 * GAS_FACE.y, skyAmbient(vec3(0.0, 0.5, 0.0)) * 0.85) * (0.8 * GAS_BILLOW.y + 0.2 * GAS_BILLOW.x);
             cubes = vec4(lit, 1.0);
-            tFace = tHi;
+            tFace = t;
         }
         // (near the eye the cubes go into the veil: GAS_NEAR_PX - and
         // behind a thick veil, as above)

@@ -1062,23 +1062,11 @@ const SHOWN_LEAST: f32 = SHOWN_FULL * (0.5 / 255.0) * (0.5 / 255.0);
 /// hides, and that times its colour. (The light is worked out after:
 /// `lit_of`.)
 fn gather_level(cell: i64, origin: [i64; 3], puffs: &[&GasVolume], kinds: &GasKinds) -> (Level, Vec<[f32; 3]>) {
-    // Many puffs: gathered a few at a time side by side, and the lots
-    // added up. (The grids are gathered side by side already, one to a
-    // thread; there are four of them, and more threads than that.)
-    let (ext, tint, tlo, thi) = if puffs.len() >= 8 {
-        use rayon::prelude::*;
-        puffs
-            .par_chunks(puffs.len().div_ceil(4))
-            .map(|some| gather_some(cell, origin, some, kinds))
-            .reduce_with(|mut a, b| {
-                a.0.iter_mut().zip(&b.0).for_each(|(a, b)| *a += b);
-                a.1.iter_mut().zip(&b.1).for_each(|(a, b)| (0..3).for_each(|k| a[k] += b[k]));
-                (a.0, a.1, [0, 1, 2].map(|k| a.2[k].min(b.2[k])), [0, 1, 2].map(|k| a.3[k].max(b.3[k])))
-            })
-            .unwrap()
-    } else {
-        gather_some(cell, origin, puffs, kinds)
-    };
+    // (Many puffs gathered a few at a time side by side, on the threads
+    // the four grids leave idle, and the lots added up: no sooner done -
+    // 3.25 ms of a step for 3.2 to 3.3, with 28 puffs over 360,000 cells
+    // - and four times as long at its worst.)
+    let (ext, tint, tlo, thi) = gather_some(cell, origin, puffs, kinds);
     // the cells that hold enough to be seen (of those a puff reaches:
     // all 92,000 of each grid were looked at for it, at first, every
     // step of the gas)
@@ -1336,7 +1324,11 @@ fn shot_of(
             for x in lo[0]..hi[0] {
                 let i = at(x, y, z);
                 tints[4 * i + 3] = if held[x / BLOCK + blocks[0] * (y / BLOCK + blocks[1] * (z / BLOCK))] { most[i].max(1) } else { 0 };
-                if cells[4 * i] > 0 || tints[4 * i + 3] == 0 {
+                // (only a cell with some beside it wants a colour: every
+                // empty cell of a block near any gas looked about itself
+                // for one, at first - most of the 3 ms a step that making
+                // these grids took for thirty blasts' smoke)
+                if cells[4 * i] > 0 || most[i] == 0 {
                     continue;
                 }
                 let (mut sum, mut all) = ([0f32; 3], 0f32);
