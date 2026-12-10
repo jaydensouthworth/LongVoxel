@@ -82,11 +82,13 @@
     //   spread: m2/s from more to less     press:  ... more for each unit of density
     //   swirl:  m/s it is thrown about     drift:  share of the wind it takes
     //   fade:   share lost a second        cool:   share of its heat lost a second
+    //   gone:   density lost a second besides, however little there is
+    //           (what ends a remnant: a share lost a second only thins it)
     //   colour, and thick: how much a metre of it at density 1 hides
     gas_steps_hz: 30.0,
     gases: {
-        "smoke": (rise: 4.5, settle: -0.4, spread: 0.35, press: 1.6, swirl: 0.9, drift: 1.0, fade: 0.07, cool: 0.35, colour: (0.17, 0.16, 0.15), thick: 1.2),
-        "dust":  (rise: 2.2, settle: 0.5,  spread: 0.5,  press: 1.2, swirl: 0.6, drift: 1.0, fade: 0.16, cool: 1.4,  colour: (0.46, 0.39, 0.30),   thick: 0.8),
-        "steam": (rise: 2.5, settle: -0.8, spread: 0.9,  press: 0.8, swirl: 0.7, drift: 1.0, fade: 0.45, cool: 0.2,  colour: (0.86, 0.87, 0.90),   thick: 0.5),
+        "smoke": (rise: 4.5, settle: -0.4, spread: 0.35, press: 1.6, swirl: 0.9, drift: 1.0, fade: 0.07, gone: 0.002, cool: 0.35, colour: (0.17, 0.16, 0.15), thick: 1.2),
+        "dust":  (rise: 2.2, settle: 0.5,  spread: 0.5,  press: 1.2, swirl: 0.6, drift: 1.0, fade: 0.16, gone: 0.003, cool: 1.4,  colour: (0.46, 0.39, 0.30),   thick: 0.8),
+        "steam": (rise: 2.5, settle: -0.8, spread: 0.9,  press: 0.8, swirl: 0.7, drift: 1.0, fade: 0.45, gone: 0.004, cool: 0.2,  colour: (0.86, 0.87, 0.90),   thick: 0.5),
     },
 )

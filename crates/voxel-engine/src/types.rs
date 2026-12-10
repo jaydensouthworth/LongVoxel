@@ -70,7 +70,7 @@ pub struct FrameParams {
     /// a moving picture does (resolve.comp).
     pub hot_lo: [[f32; 4]; 4],
     pub hot_hi: [[f32; 4]; 4],
-    /// The puffs of gas there are to draw (see [`GasParams`]).
+    /// The gases there are to draw (see [`GasParams`]).
     pub gas_n: [f32; 4],
     pub gas_lo: [[f32; 4]; 8],
     pub gas_colour: [[f32; 4]; 8],
@@ -96,26 +96,30 @@ pub struct SheetParams {
     pub map: [f32; 4],
 }
 
-/// Puffs of gas as the shaders take them (weather.glsl, `gasAffine`): a
-/// frame's worth, from `gas::GasRenderer::prepare`.
+/// The gases as the shaders take them (weather.glsl): a frame's worth,
+/// from `gas::GasRenderer::prepare`. Of the eight places each of these
+/// has, the first four are used - one to a grid: cells of a metre, of
+/// three, of nine, of twenty-seven.
 #[derive(Clone, Copy, Default)]
 pub struct GasParams {
-    /// x = how many puffs
+    /// x = how many grids (four, or none), y = how far this frame is
+    /// from the gases' state of a step ago to their last (0..1)
     pub n: [f32; 4],
-    /// xyz = a puff's grid's low corner from the eye (m), w = a cell's edge (m)
+    /// xyz = a grid's low corner from the eye (m), w = a cell's edge (m)
     pub lo: [[f32; 4]; 8],
-    /// rgb = what colour it is, a = how much a metre of it at density 1 hides
+    /// Unused (a cell's colour is in the image with it).
     pub colour: [[f32; 4]; 8],
     /// xyz = the first cell to look at, w = which grid of the image
     pub from: [[f32; 4]; 8],
-    /// xyz = one past the last, w = the density a full byte stands for
+    /// xyz = one past the last (the same as the first: nothing in this
+    /// grid), w = what a full byte stands for - how much a metre of a
+    /// cell hides
     pub upto: [[f32; 4]; 8],
-    /// x = cubes to a cell's edge, yzw = where the grid's corner is in the
-    /// world, in cubes
+    /// `[0]`: xyz = where the eye is in the lattice the gases' cubes are
+    /// of (m, within 64 each way). `[1]`: xyz = how far the lumps they
+    /// are drawn in have drifted (m, within 64).
     pub more: [[f32; 4]; 8],
-    /// The box a grid of finer cells shows, from the eye (m): xyz = its
-    /// corners, `inner_lo.w` = 1 if there is one. A ray is not walked
-    /// through this grid there.
+    /// Unused.
     pub inner_lo: [[f32; 4]; 8],
     pub inner_hi: [[f32; 4]; 8],
 }

@@ -1180,7 +1180,7 @@ fn gas_state(sim: &Sim) -> (f32, f64, f64, f64) {
 }
 
 fn still() -> GasKind {
-    GasKind { rise: 0.0, settle: 0.0, spread: 0.3, press: 0.0, swirl: 0.0, fade: 0.0, cool: 0.0, drift: 0.0, ..GasKind::default() }
+    GasKind { rise: 0.0, settle: 0.0, spread: 0.3, press: 0.0, swirl: 0.0, fade: 0.0, gone: 0.0, cool: 0.0, drift: 0.0, ..GasKind::default() }
 }
 
 #[test]
@@ -1283,11 +1283,11 @@ fn gases_are_data_and_are_shown() {
     cells.sort();
     assert_eq!(cells, [16, 64]);
     // What is shown is not the puffs but grids about the eye: the
-    // blast's smoke in cells of a metre and of four, and the other's,
-    // three hundred metres off, only in the grid of sixteen.
+    // blast's smoke in cells of a metre and upward, and the other's,
+    // three hundred metres off, only in the grid of the widest.
     let snap = &sim.world.resource::<crate::runner::SnapshotOut>().0;
     let sizes: Vec<i64> = snap.gases.iter().map(|g| g.cell).collect();
-    assert_eq!(sizes, [16, 64, 256], "a grid of each size");
+    assert_eq!(sizes, [16, 48, 144, 432], "a grid of each size");
     for g in &snap.gases {
         assert_eq!(g.cells.len(), 4 * GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2]);
         assert!((0..3).all(|a| g.lo[a] < g.hi[a]));
@@ -1301,10 +1301,376 @@ fn gases_are_data_and_are_shown() {
     assert!(!lit.is_empty());
     assert!(lit.iter().max() > lit.iter().min(), "it shades itself");
     // (the far one holds the other blast's smoke, 290 m from the first)
-    let far = &snap.gases[2];
+    let far = &snap.gases[3];
     let at_x = ((300.0 / v - far.origin[0] as f64) / far.cell as f64) as usize;
     let any = (0..GAS_DIMS[1]).any(|y| (0..GAS_DIMS[2]).any(|z| far.cells[4 * (at_x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z))] > 0));
-    assert!(any, "the far puff is in the grid of sixteen metres");
+    assert!(any, "the far puff is in the grid of the widest cells");
+}
+
+/// The most any cell at a puff's edge holds - one with some in it beside
+/// one with none - and how many puffs there are.
+fn gas_edge(sim: &Sim) -> (f32, usize) {
+    let volumes = sim.world.read::<GasVolume>();
+    let mut most = 0f32;
+    let step = [1, GAS_DIMS[0], GAS_DIMS[0] * GAS_DIMS[1]];
+    for (_, v) in volumes.iter() {
+        for z in 1..GAS_DIMS[2] - 1 {
+            for y in 1..GAS_DIMS[1] - 1 {
+                for x in 1..GAS_DIMS[0] - 1 {
+                    let i = x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z);
+                    if v.rho[i] > 0.0 && step.iter().any(|s| v.rho[i - s] <= 0.0 || v.rho[i + s] <= 0.0) {
+                        most = most.max(v.rho[i]);
+                    }
+                }
+            }
+        }
+    }
+    (most, volumes.len())
+}
+
+/// Cold smoke as the scene has it, in still air.
+fn cold_smoke() -> GasKind {
+    GasKind { rise: 0.0, settle: 0.0, spread: 0.35, press: 1.6, swirl: 0.0, drift: 0.0, fade: 0.07, cool: 0.35, gone: 0.002, ..GasKind::default() }
+}
+
+#[test]
+fn a_cold_puffs_edge_thins_away_and_the_puff_is_gone() {
+    let mut sim = gas_sim(cold_smoke(), 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 12.0, 0.0), 300.0, 3.0, 0.0);
+    // Once it has done billowing, its outermost cells hold next to
+    // nothing: it goes on spreading however thin it is. (They held 0.04
+    // to 0.07, beside cells that held none - a cliff five times what is
+    // seen - and only faded.)
+    run(&mut sim, 60 * 8);
+    let (edge, n) = gas_edge(&sim);
+    assert_eq!(n, 1);
+    assert!(edge < 0.012, "the most a cell at its edge holds, 8 s on: {edge}");
+    run(&mut sim, 60 * 8);
+    let (edge, _) = gas_edge(&sim);
+    assert!(edge < 0.012, "... and 16 s on: {edge}");
+    // ... and it does not hang about: what a share lost a second leaves
+    // for a minute, the little lost besides ends
+    run(&mut sim, 60 * 44);
+    assert_eq!(sim.world.read::<GasVolume>().len(), 0, "gone within a minute");
+}
+
+#[test]
+fn a_change_to_the_world_does_not_hold_the_gas() {
+    // A puff of a thousand cells and more, going up - and the world
+    // about it said to have changed, every step (as where blasts come one
+    // on another): it rises as it would have. (What was known of a
+    // changed cell was forgotten, and a cell of which nothing is known
+    // neither gives nor takes; with 800 asked about a step, most of this
+    // puff would never move at all.)
+    let rise = |disturbed: bool| -> (f32, f64) {
+        let mut sim = gas_sim(GasKind { rise: 3.0, ..still() }, 1 << 20);
+        gas::emit(&mut sim.world, 0, DVec3::new(0.0, 10.0, 0.0), 2000.0, 7.0, 1.0);
+        for _ in 0..120 {
+            if disturbed {
+                gas::world_changed(&sim.world, [-400, -400, -400], [400, 1200, 400]);
+            }
+            sim.step();
+        }
+        let (m, y, ..) = gas_state(&sim);
+        (m, y)
+    };
+    let ((m0, y0), (m1, y1)) = (rise(false), rise(true));
+    assert!(y0 > 14.0, "left alone it has risen: {y0:.2} m");
+    assert!((y1 - y0).abs() < 0.01 && (m1 - m0).abs() < 1e-3 * m0, "and no less with the world changing about it: {y1:.2} m for {y0:.2}");
+}
+
+/// What is shown of a simulation's gases after its last step.
+fn shots(sim: &Sim) -> Vec<gas::GasShot> {
+    sim.world.resource::<crate::runner::SnapshotOut>().0.gases.clone()
+}
+
+#[test]
+fn kinds_in_one_place_are_shown_as_one_gas_whichever_there_is_more_of() {
+    let defs = PhysicsDefs::parse(BUILTIN).expect("the scene's physics file");
+    let (smoke_colour, dust_colour) = (defs.gases["smoke"].colour, defs.gases["dust"].colour);
+    let mut sim = defs.into_sim(&voxel_engine::material::MaterialRegistry::default(), Arc::new(Room { roof: 1 << 20 }));
+    let smoke = sim.world.resource::<GasKinds>().named("smoke").expect("smoke");
+    let dust = sim.world.resource::<GasKinds>().named("dust").expect("dust");
+    let v = VOXEL_M as f64;
+    sim.world.insert_resource(gas::GasEye(Some([0.0, 4.0 / v, 0.0])));
+    // more dust than smoke, in the same place
+    gas::emit(&mut sim.world, smoke, DVec3::new(0.0, 6.0, 0.0), 100.0, 3.0, 0.0);
+    gas::emit(&mut sim.world, dust, DVec3::new(0.0, 6.0, 0.0), 300.0, 3.0, 0.0);
+    run(&mut sim, 2);
+    let first = shots(&sim);
+    // a grid to each size of cell, the finest first - not one to a kind
+    assert_eq!(first.iter().map(|g| (g.id, g.cell)).collect::<Vec<_>>(), [(0, 16), (1, 48), (2, 144), (3, 432)]);
+    // (where both are, the colour is between the two)
+    let mid = |g: &gas::GasShot| -> [u8; 4] {
+        let c = [0, 1, 2].map(|a| (([0.0, 6.0 / v, 0.0][a] - g.origin[a] as f64) / g.cell as f64) as usize);
+        let i = 4 * (c[0] + GAS_DIMS[0] * (c[1] + GAS_DIMS[1] * c[2]));
+        [g.tints[i], g.tints[i + 1], g.tints[i + 2], g.cells[i]]
+    };
+    let between = |t: [u8; 4]| (0..3).all(|k| {
+        let (a, b) = ((smoke_colour[k] * 255.0) as i32, (dust_colour[k] * 255.0) as i32);
+        (t[k] as i32) > a.min(b) && (t[k] as i32) < a.max(b)
+    });
+    let t0 = mid(&first[0]);
+    assert!(t0[3] > 0 && between(t0), "a cell with both in it: {t0:?}");
+    // Now far more smoke than dust: the same grids in the same order,
+    // and the cell a darker shade of the same - nothing changes places.
+    gas::emit(&mut sim.world, smoke, DVec3::new(0.0, 6.0, 0.0), 2000.0, 3.0, 0.0);
+    run(&mut sim, 2);
+    let second = shots(&sim);
+    assert_eq!(second.iter().map(|g| (g.id, g.cell)).collect::<Vec<_>>(), [(0, 16), (1, 48), (2, 144), (3, 432)]);
+    let t1 = mid(&second[0]);
+    assert!(between(t1) && t1[0] < t0[0], "darker for the smoke: {t1:?} after {t0:?}");
+}
+
+#[test]
+fn what_is_shown_has_the_state_before_with_it_and_every_size_shows_the_same() {
+    let mut sim = gas_sim(GasKind { rise: 2.0, press: 1.0, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    sim.world.insert_resource(gas::GasEye(Some([0.0, 4.0 / v, 0.0])));
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 6.0, 0.0), 1500.0, 5.0, 1.0);
+    // (twenty-one steps: the gases were stepped in the last of them)
+    run(&mut sim, 21);
+    let a = shots(&sim);
+    // (the gases are stepped every other step of the simulation)
+    run(&mut sim, 2);
+    let b = shots(&sim);
+    assert_eq!(a.len(), 4);
+    assert_eq!(b[0].since, a[0].since + 2, "a state of the gas every two steps");
+    assert!((b[0].over - 2.0 / 60.0).abs() < 1e-6);
+    assert_eq!(a[0].origin, b[0].origin);
+    // what each cell held a step of the gases ago is what was shown then
+    let n = GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2];
+    let moved = (0..n).filter(|&i| b[0].cells[4 * i] != b[0].cells[4 * i + 2]).count();
+    assert!(moved > 20, "and the gas has moved on since: {moved} cells");
+    for i in 0..n {
+        assert_eq!(b[0].cells[4 * i + 2], a[0].cells[4 * i], "cell {i}: as it was");
+    }
+    // The eye a little way off, the gas as it was: the same two states,
+    // told from another corner - not the newer one twice.
+    sim.world.insert_resource(gas::GasEye(Some([8.0 / v, 4.0 / v, 0.0])));
+    run(&mut sim, 1);
+    let c = shots(&sim);
+    assert_eq!(c[0].since, b[0].since);
+    let by = ((c[0].origin[0] - b[0].origin[0]) / 16) as usize;
+    assert_eq!(by, 8);
+    for z in 0..GAS_DIMS[2] {
+        for y in 0..GAS_DIMS[1] {
+            for x in 0..GAS_DIMS[0] - by {
+                let (i, j) = (x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z), x + by + GAS_DIMS[0] * (y + GAS_DIMS[1] * z));
+                assert_eq!(c[0].cells[4 * i..4 * i + 4], b[0].cells[4 * j..4 * j + 4]);
+            }
+        }
+    }
+    // Every size of cell shows as much: what the cells of a metre hide
+    // between them is what those of three do, and of nine. (Each had a
+    // least of its own, and thin smoke shown in the wide cells was not
+    // in the narrow ones.)
+    let all = |g: &gas::GasShot| -> f64 {
+        let m = (g.cell as f64 * v).powi(3);
+        g.cells.chunks(4).map(|c| (c[0] as f64 / 255.0).powi(2) * gas::SHOWN_FULL as f64 * m).sum()
+    };
+    let (fine, mid, coarse) = (all(&b[0]), all(&b[1]), all(&b[2]));
+    assert!(fine > 100.0);
+    assert!((mid - fine).abs() < 0.1 * fine && (coarse - fine).abs() < 0.15 * fine, "{fine:.0}, {mid:.0}, {coarse:.0}");
+}
+
+#[test]
+fn one_puff_too_many_is_let_go_not_dropped() {
+    let mut sim = gas_sim(still(), 1 << 20);
+    // as many puffs as there may be, each out of the others' reach - the
+    // first the thinnest
+    for k in 0..gas::MAX_GAS {
+        let at = DVec3::new(100.0 * (k % 16) as f64, 6.0, 100.0 * (k / 16) as f64);
+        gas::emit(&mut sim.world, 0, at, if k == 0 { 20.0 } else { 40.0 }, 1.5, 0.0);
+    }
+    run(&mut sim, 2);
+    assert_eq!(sim.world.read::<GasVolume>().len(), gas::MAX_GAS);
+    // one more: the thinnest is still there, and all of it - on its way
+    // out
+    gas::emit(&mut sim.world, 0, DVec3::new(-200.0, 6.0, 0.0), 40.0, 1.5, 0.0);
+    {
+        let volumes = sim.world.read::<GasVolume>();
+        assert_eq!(volumes.len(), gas::MAX_GAS + 1);
+        let going: Vec<f32> = volumes.iter().filter(|(_, v)| v.going).map(|(_, v)| v.mass).collect();
+        assert_eq!(going.len(), 1);
+        assert!((going[0] - 20.0).abs() < 0.5, "it holds what it held: {}", going[0]);
+    }
+    // half a second on there is some of it yet; in two seconds none
+    run(&mut sim, 30);
+    let left: f32 = sim.world.read::<GasVolume>().iter().filter(|(_, v)| v.going).map(|(_, v)| v.mass).sum();
+    assert!(left > 1.0 && left < 6.0, "half a second on: {left}");
+    run(&mut sim, 120);
+    assert_eq!(sim.world.read::<GasVolume>().len(), gas::MAX_GAS);
+    assert!(sim.world.read::<GasVolume>().iter().all(|(_, v)| !v.going));
+}
+
+#[test]
+fn a_grid_goes_after_its_gas_before_the_gas_is_at_its_side() {
+    // (A ball two cells through is not so hot at its rim as at its
+    // middle - `GasVolume::add` - and its middle goes up the faster: a
+    // gas that never cooled would be drawn out into a column taller than
+    // its grid, which can go after its head only by letting go of its
+    // tail. This one cools as smoke does, a little.)
+    let mut sim = gas_sim(GasKind { rise: 4.0, cool: 0.1, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 60.0, 2.0, 1.0);
+    // The four cells next to a side are shown the fainter the nearer the
+    // side: gas that rose into them dimmed, and came back at full
+    // strength in one step when the grid moved up after it.
+    let mut most = 0f32;
+    for _ in 0..600 {
+        sim.step();
+        let volumes = sim.world.read::<GasVolume>();
+        let (_, v) = volumes.iter().next().unwrap();
+        let top: f32 = (GAS_DIMS[1] - 4..GAS_DIMS[1])
+            .map(|y| (0..GAS_DIMS[2]).map(|z| (0..GAS_DIMS[0]).map(|x| v.rho[x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z)]).sum::<f32>()).sum::<f32>())
+            .sum();
+        most = most.max(top / v.mass);
+    }
+    let (m, y, ..) = gas_state(&sim);
+    assert!(y > 14.0 && m > 50.0, "it went up, and most of it came along: {y:.1} m, {m:.1}");
+    assert!(most < 0.02, "the most of it ever in the four cells under the top: {most}");
+}
+
+#[test]
+fn a_grid_that_has_gone_after_its_gas_does_not_go_back() {
+    // A column drawn out taller than the room a grid has between the
+    // cells near its top and those near its bottom: the grid went up ten
+    // cells after its head in one step and down ten after its tail in
+    // the next, for as long as the column stood.
+    let mut sim = gas_sim(GasKind { rise: 4.0, cool: 0.1, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 60.0, 2.0, 1.0);
+    let mut was = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin[1];
+    let (mut ups, mut downs) = (0, 0);
+    for _ in 0..900 {
+        sim.step();
+        let now = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin[1];
+        ups += (now > was) as u32;
+        downs += (now < was) as u32;
+        was = now;
+    }
+    assert!(ups >= 2, "the grid went up after it: {ups} times");
+    assert_eq!(downs, 0, "and never back down");
+}
+
+#[test]
+fn a_ball_of_gas_is_thickest_and_hottest_at_its_middle_and_rounds_over_as_it_rises() {
+    let mut sim = gas_sim(GasKind { rise: 3.0, cool: 0.3, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 10.5, 0.5), 2000.0, 8.0, 1.0);
+    let at = |sim: &Sim, x: f64, y: f64| sim.world.read::<GasVolume>().iter().next().unwrap().1.density_at([x / v, y / v, 0.5 / v]) as f64;
+    let (middle, rim) = (at(&sim, 0.5, 10.5), at(&sim, 6.5, 10.5));
+    assert!(middle > 2.0 * rim && rim > 0.0, "more of it at the middle than six metres out: {middle} and {rim}");
+    let (m0, ..) = gas_state(&sim);
+    assert!((m0 - 2000.0).abs() < 1.0, "and all of it there: {m0}");
+    // (how high the gas over a place stands, taken all together)
+    let height = |sim: &Sim, x: f64| {
+        let (mut sum, mut all) = (0.0, 0.0);
+        for y in 0..80 {
+            let r = at(sim, x, y as f64 + 0.5);
+            sum += r * (y as f64 + 0.5);
+            all += r;
+        }
+        sum / all.max(1e-9)
+    };
+    let (middle0, rim0) = (height(&sim, 0.5), height(&sim, 5.5));
+    run(&mut sim, 120);
+    let (middle1, rim1) = (height(&sim, 0.5), height(&sim, 5.5));
+    // As hot all through, it went up as a slab, flat on top; with the
+    // middle the hotter, the middle goes up first.
+    assert!(rim1 > rim0 + 1.0, "it has gone up five metres out: from {rim0:.1} m to {rim1:.1}");
+    assert!(middle1 - middle0 > rim1 - rim0 + 0.8, "and further at the middle: {:.1} m for {:.1}", middle1 - middle0, rim1 - rim0);
+}
+
+#[test]
+fn what_is_shown_says_how_much_gas_there_is_near_each_cell() {
+    let mut sim = gas_sim(GasKind { spread: 0.1, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    sim.world.insert_resource(gas::GasEye(Some([0.0, 6.0 / v, 0.0])));
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 6.5, 0.5), 60.0, 2.0, 0.0);
+    run(&mut sim, 2);
+    let i = |c: [usize; 3]| 4 * (c[0] + GAS_DIMS[0] * (c[1] + GAS_DIMS[1] * c[2]));
+    for (g, near) in shots(&sim).iter().zip([2usize, 1, 1, 1]) {
+        let mut some = 0;
+        for z in 0..GAS_DIMS[2] {
+            for y in 0..GAS_DIMS[1] {
+                for x in 0..GAS_DIMS[0] {
+                    let here = g.cells[i([x, y, z])].max(g.cells[i([x, y, z]) + 2]);
+                    if here == 0 {
+                        continue;
+                    }
+                    some += 1;
+                    // (whoever looks for cubes of gas looks wherever this
+                    // says there is enough near: a cube is drawn by the
+                    // gas up to a metre and more to one side of it)
+                    for (dx, dy, dz) in [(near, 0, 0), (0, near, 0), (0, 0, near), (near, near, near)] {
+                        for sign in [-1i64, 1] {
+                            let c = [x as i64 + sign * dx as i64, y as i64 + sign * dy as i64, z as i64 + sign * dz as i64];
+                            if (0..3).all(|a| c[a] >= 0 && c[a] < GAS_DIMS[a] as i64) {
+                                let said = g.tints[i(c.map(|c| c as usize)) + 3];
+                                assert!(said >= here, "grid {}: {said} said {near} cells from a cell that holds {here}", g.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(some > 0, "grid {} holds some", g.id);
+        // (and far from all of it: nothing, and a ray may pass by)
+        assert_eq!(g.tints[i([1, 1, 1]) + 3], 0, "grid {}: a corner of it", g.id);
+    }
+}
+
+#[test]
+fn what_is_shown_is_not_made_anew_for_a_step_with_another_at_its_heels() {
+    let mut sim = gas_sim(GasKind { rise: 2.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 6.5, 0.5), 60.0, 2.0, 1.0);
+    run(&mut sim, 4);
+    let before = shots(&sim)[0].version;
+    // (the simulation's thread is late, and says so: `runner`)
+    sim.world.insert_resource(gas::GasHurry(true));
+    run(&mut sim, 4);
+    assert_eq!(shots(&sim)[0].version, before, "late: what was shown stands");
+    sim.world.insert_resource(gas::GasHurry(false));
+    run(&mut sim, 2);
+    assert_ne!(shots(&sim)[0].version, before, "caught up: the gas as it is now");
+}
+
+#[test]
+fn a_blast_by_the_side_of_an_older_ones_grid_is_a_puff_of_its_own() {
+    let mut sim = gas_sim(still(), 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 8.0, 0.0), 500.0, 7.0, 0.0);
+    // five metres from the first: within its grid with room to spare
+    gas::emit(&mut sim.world, 0, DVec3::new(5.0, 8.0, 0.0), 500.0, 7.0, 0.0);
+    assert_eq!(sim.world.read::<GasVolume>().len(), 1);
+    // seventeen metres from it: its middle is in the grid (24 m to the
+    // side), its ball is not - a puff of its own, and none of it cut off
+    gas::emit(&mut sim.world, 0, DVec3::new(17.0, 8.0, 0.0), 500.0, 7.0, 0.0);
+    assert_eq!(sim.world.read::<GasVolume>().len(), 2);
+    let (m, ..) = gas_state(&sim);
+    assert!((m - 1500.0).abs() < 1.0, "all of all three: {m}");
+}
+
+#[test]
+fn smoke_over_the_finest_grid_shades_what_is_in_it() {
+    let mut sim = gas_sim(GasKind { thick: 1.2, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    // a ball of smoke forty metres through, from 10 m up to 50; the eye
+    // on the ground under it - whose grid of metre cells ends 20 m up
+    sim.world.insert_resource(gas::GasEye(Some([0.0, 2.0 / v, 0.0])));
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 30.0, 0.0), 30000.0, 20.0, 0.0);
+    run(&mut sim, 2);
+    let g = &shots(&sim)[0];
+    assert_eq!(g.cell, 16);
+    assert!(g.origin[1] + GAS_DIMS[1] as i64 * 16 <= (21.0 / v) as i64, "its top is at 20 m");
+    // the topmost of its cells that hold any, over the eye: thirty
+    // metres of smoke stand between them and the sun, in the grid of
+    // four-metre cells about this one. (Each grid was lit by its own
+    // cells alone: these were in full sun.)
+    let x = ((0.5 / v - g.origin[0] as f64) / 16.0) as usize;
+    let z = ((0.5 / v - g.origin[2] as f64) / 16.0) as usize;
+    let top = (0..GAS_DIMS[1]).rev().map(|y| 4 * (x + GAS_DIMS[0] * (y + GAS_DIMS[1] * z))).find(|&i| g.cells[i] > 0).expect("smoke over the eye");
+    assert!(g.cells[top] > 60, "thick smoke: {}", g.cells[top]);
+    assert!(g.cells[top + 1] < 40, "and dark, under what is above it: {} of 255", g.cells[top + 1]);
 }
 
 

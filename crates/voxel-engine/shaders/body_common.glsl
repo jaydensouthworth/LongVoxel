@@ -55,14 +55,8 @@ vec3 unturn(vec4 q, vec3 v) {
     return turn(vec4(-q.xyz, q.w), v);
 }
 
-// Depth among the bodies: 1 - BODY_NEAR / (metres along the eye's
-// forward): what a triangle's own depth is, drawn with the eye's plane
-// that near (body.vert), and what a fragment writes for what it found
-// (body.frag).
-const float BODY_NEAR = 0.02;
-float bodyDepth(float forwardM) {
-    return 1.0 - BODY_NEAR / max(forwardM, BODY_NEAR);
-}
+// (depth among the bodies: bodyDepth)
+#include "body_depth.glsl"
 
 ivec3 modelDims(uint m) {
     if (m >= PREFAB_BASE) {

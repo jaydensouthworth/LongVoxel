@@ -467,11 +467,41 @@ impl BodyRenderer {
         count as u32
     }
 
+    /// The depths of the bodies drawn (`record`), a pixel of the target
+    /// each: for what is laid over them afterwards (the gases).
+    pub fn depth_view(&self) -> vk::ImageView {
+        self.depth.view
+    }
+
+    /// Put the bodies' depths in the layout they are read in
+    /// (DEPTH_STENCIL_READ_ONLY_OPTIMAL). `drawn`: what `record` returned
+    /// for the frame - if nothing was drawn there is nothing in them, and
+    /// whoever reads them is to be told so.
+    pub fn depth_to_read(&self, d: &ash::Device, cb: vk::CommandBuffer, drawn: bool) {
+        let img = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+            .old_layout(if drawn { vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::UNDEFINED })
+            .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+            .image(self.depth.raw)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&img)) };
+    }
+
     /// Draw the `count` bodies `upload` was given for this frame onto
     /// `target`, which is in the layout COLOR_ATTACHMENT_OPTIMAL and
     /// shows the frame whose depths `frame_set` (the trace renderer's set
     /// for the frame of `parity`) holds, on the part `area` of it. Before
-    /// the frame's particles.
+    /// the frame's gases and particles. Returns whether anything was
+    /// drawn (and so whether there is anything in `depth_view`).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
@@ -482,11 +512,11 @@ impl BodyRenderer {
         target: vk::ImageView,
         area: vk::Rect2D,
         count: u32,
-    ) {
+    ) -> bool {
         let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
             && area.offset.y as u32 + area.extent.height <= self.depth.height;
         if count == 0 || !fits {
-            return;
+            return false;
         }
         let first = parity * MAX_BODIES;
         unsafe {
@@ -516,9 +546,14 @@ impl BodyRenderer {
                 base_array_layer: 0,
                 layer_count: 1,
             };
+            // (after whatever read the last frame's - the gases)
             let img = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
-                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::SHADER_READ)
                 .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
                 .dst_access_mask(
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
@@ -540,7 +575,9 @@ impl BodyRenderer {
                 .image_view(self.depth.view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                // (kept: the gases are laid over the frame as far as a
+                // body, where one is nearer than what the frame shows)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
             d.cmd_begin_rendering(
                 cb,
@@ -590,6 +627,7 @@ impl BodyRenderer {
             }
             d.cmd_end_rendering(cb);
         }
+        true
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {

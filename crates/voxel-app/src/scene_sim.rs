@@ -74,6 +74,15 @@ pub struct Change {
     /// `Edited::begin`): whose, and which.
     told: Option<(Arc<Edited>, u64)>,
     nothing: bool,
+    /// The dust and smoke a dig lets out: where its middle is (metres)
+    /// and how wide it was. They go with the dig's own change, into the
+    /// crater it has made.
+    /// (They were let out when the dig was asked for - at the key press -
+    /// and the crater came when the dig's thread was done, a third of a
+    /// second later for a large one: the gas was put into what air there
+    /// was over whole ground, a thick half-ball, and then the pit opened
+    /// under it.)
+    gases: Option<(Vec3, f32)>,
 }
 
 /// Where a change has made room for liquid to run into.
@@ -140,7 +149,6 @@ pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
     world.insert_resource(voxel_sim::gas::GasWind(wind.to_array()));
 }
 
-/// The simulation's puffs of gas as the renderer takes them.
 /// The tiles of liquid lying in sheets, as the renderer takes them.
 ///
 /// (The simulation now says more of a tile than the renderer's
@@ -183,7 +191,11 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
     world.resource_mut::<voxel_sim::sheet::Sheeted>().spring([at.x as f64, at.y as f64, at.z as f64], m3_s);
 }
 
-pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
+/// The simulation's gases as the renderer takes them: the grids they are
+/// shown in. `on`: how far the simulation is past the snapshot's step,
+/// in steps (as bodies are shown: `Snapshot::alpha`) - the gases are
+/// drawn as they were that long after the state before their last.
+pub fn puffs(snap: &Snapshot, on: f32) -> Vec<GasPuff> {
     let v = voxel_sim::VOXEL_M as f64;
     snap.gases
         .iter()
@@ -194,11 +206,12 @@ pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
             cell_m: g.cell as f32 * voxel_sim::VOXEL_M,
             lo: g.lo,
             hi: g.hi,
-            colour: g.colour,
-            thick: g.thick,
             full: voxel_sim::gas::SHOWN_FULL,
-            inner: g.inner.map(|(lo, hi)| (lo.map(|c| c as f64 * v), hi.map(|c| c as f64 * v))),
+            between: ((snap.step.saturating_sub(g.since) as f32 + on) * snap.dt / g.over.max(1e-6)).clamp(0.0, 1.0),
+            clock_s: (snap.step as f64 + on as f64) * snap.dt as f64,
+            drift: g.drift,
             cells: g.cells.clone(),
+            tints: g.tints.clone(),
         })
         .collect()
 }
@@ -272,6 +285,11 @@ impl Change {
         // reached a sheet: it lay over the crater as over the ground
         // that had been there.)
         voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+        // (... and into what is open there now, the dust and smoke of
+        // the dig that opened it)
+        if let Some((at, radius)) = self.gases {
+            let_out(world, at + Vec3::Y * 0.2, radius);
+        }
         match self.wet {
             Wet::Nowhere => {}
             Wet::Box(lo, hi) => voxel_sim::fluid::disturbed(world, lo, hi),
@@ -413,6 +431,8 @@ struct Fallen {
     told: Option<u64>,
     /// (... and nothing came loose: it is said only for that)
     nothing: bool,
+    /// (a dig's own: the dust and smoke it lets out - `Change::gases`)
+    gases: Option<(Vec3, f32)>,
 }
 
 /// A thing that came loose whole - a tree gone through at the trunk: it
@@ -559,6 +579,7 @@ impl Breaker {
                 wholes: 0,
                 told: fallen.told.map(|id| (self.edits.clone(), id)),
                 nothing: fallen.nothing,
+                gases: fallen.gases,
             };
             for w in fallen.whole {
                 change.wholes += 1;
@@ -598,6 +619,7 @@ impl Breaker {
             wholes: 0,
             told: None,
             nothing: false,
+            gases: None,
         }
     }
 }
@@ -756,6 +778,7 @@ impl DigJob {
             dug: None,
             told: None,
             nothing: false,
+            gases: Some((centre, radius)),
         };
         if seen > 0 {
             fallen.thrown.push(Thrown {
@@ -904,6 +927,7 @@ impl DigJob {
             // (the last the simulation hears of this dig)
             told: Some(afoot),
             nothing: false,
+            gases: None,
         };
         if loose.is_empty() {
             // (nothing: said all the same, as a change to the voxel at
@@ -1373,8 +1397,9 @@ impl SceneSim {
         sheets: &mut Vec<voxel_engine::sheet::SheetTile>,
     ) -> PhysStats {
         let snap = self.handle.snapshot();
-        instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
-        *gases = puffs(&snap);
+        let alpha = snap.alpha(std::time::Instant::now());
+        instances(&snap, alpha, &self.models.borrow(), cam, out);
+        *gases = puffs(&snap, alpha);
         *sheets = sheet_tiles(&snap);
         // (the gases are shown about the eye: said when it has moved)
         if cam.distance(self.eye.get()) > 1.0 {
@@ -1383,11 +1408,6 @@ impl SceneSim {
             self.handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
         }
         snap.stats
-    }
-
-    /// A dig of `radius` metres at `at` lets its dust and smoke out.
-    pub fn let_out(&self, at: Vec3, radius: f32) {
-        self.handle.send(move |world| let_out(world, at, radius));
     }
 
     /// A spring at `at`: `m3_s` cubic metres of water a second from now on.

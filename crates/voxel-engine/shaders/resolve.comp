@@ -59,8 +59,9 @@
 // At rest and at a quarter of the image a frame nothing changes. (55%:
 // flashing 2.05 at a sixteenth, fine contrast back to what it was.)
 #define FRESH_MOST 0.65
-// ... and the least, of a pixel seen through gas (see where it is used).
-#define GAS_FRESH 0.3
+// (what a sample seen through a sheet of liquid that is changing takes at
+// the least: see where it is used)
+#define RUNS_FRESH 0.3
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
@@ -391,11 +392,12 @@ void main() {
                 h = fetchHistory(dir, tEst, pixCenter, res, motion);
             }
         }
-        // (what the sample says of itself beside its colour: 1 - it is of
-        // something the wind moves; 2 - it is seen through gas; 4 -
-        // through liquid lying in a sheet that is changing)
-        // (the first, whatever else is said: is the number odd)
-        bool throughGas = ray.a > 1.5;
+        // (what the sample says of itself beside its colour, as bits of a
+        // whole number: 1 - it is of something the wind moves; 4 - it is
+        // seen through liquid lying in a sheet that is changing. 2 was
+        // "seen through gas": no sample is, now - the gases are laid
+        // over the finished frame, gas.frag.)
+        bool runsHere = ray.a > 1.5;
         if (fract(ray.a * 0.5) > 0.25 && pc.cloudN.z > 0.0) {
             motion = max(motion, swayMotion(ro, dir, tEst));
         }
@@ -419,27 +421,32 @@ void main() {
             // had worn; lower still and single samples start to show)
             float moving = min(1.0 - pow(0.80, interval), FRESH_MOST);
             float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
-            // A puff of gas is never the same from one frame to the
-            // next: what is seen through one takes a third of each
-            // sample at the least, however still the camera stands.
-            // (Kept as a thing at rest, its history was of what the
-            // puff had been over the last seconds: smoke rising drew
-            // itself out in streaks. Taken as a picture that moves -
-            // two thirds of each sample - a puff at rest flickered with
-            // its samples: 1.2% of the picture by more than 2/255 a
-            // frame for 0.15%.)
-            // Nor is liquid that runs in a sheet, while what is drawn of
-            // it changes: the shading pass says the same of a sample of
-            // that (whoever simulates the sheet says when: a tile's
-            // `runs` - not of a stream that flows as it flowed a moment
-            // ago, which is drawn the same and is to stand as still as a
-            // lake). Its history is of where its surface stood: a flood's
-            // front crossing dry ground, or a level falling, was a
-            // cross-fade twenty-five samples long - a second and a half
-            // with a sixteenth of the image traced a frame. (It is the
-            // same thing to ask of a pixel's history: `throughGas` is
-            // true of either.)
-            if (throughGas) aMin = max(aMin, GAS_FRESH);
+            // (Tried, while the gases were laid over the samples
+            // themselves: what was seen through gas taking a third of
+            // each sample at the least, however still the camera stood -
+            // kept as a thing at rest, its history was of what the puff
+            // had been over the last seconds, and smoke rising drew
+            // itself out in streaks; taken as a picture that moves, two
+            // thirds of each sample, a puff at rest flickered with its
+            // samples, 1.2% of the picture by more than 2/255 a frame
+            // for 0.15%. And an untraced pixel beside such a sample held
+            // to the range of the four samples about it, against the
+            // comb a fast-changing puff stood in the picture as. Both
+            // wiped the ground's own detail out behind thin haze and
+            // left the smoke standing where the gas had gone: the gases
+            // are not in the samples any more.)
+            // Liquid that runs in a sheet, while what is drawn of it
+            // changes, is not the same from one frame to the next: the
+            // shading pass says so of a sample of it (whoever simulates
+            // the sheet says when: a tile's `runs` - not of a stream
+            // that flows as it flowed a moment ago, which is drawn the
+            // same and is to stand as still as a lake), and it takes a
+            // third of each sample at the least. Its history is of where
+            // its surface stood: a flood's front crossing dry ground, or
+            // a level falling, was a cross-fade twenty-five samples long
+            // - a second and a half with a sixteenth of the image traced
+            // a frame.
+            if (runsHere) aMin = max(aMin, RUNS_FRESH);
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
@@ -612,54 +619,35 @@ void main() {
             col = h.rgb;
             count = h.a;
             // (... or are of liquid in a sheet that is changing, or of the
-            // ground it lies on: sheet.comp sets the same bit. Is there
-            // gas, or a sheet: asked as one number. As "this or that" it
-            // was 0.008 ms of the benchmark flight, which has neither -
-            // 0.565 -> 0.573 ms of this pass, three pairs - and as it is
-            // here, nothing: 0.566 for 0.566.)
-            if (pc.gasN.x + pc.sheetN.x > 0.25
+            // ground it lies on: sheet.comp sets the lowest bit of such a
+            // sample's depth - with the bit above it, from when the gases
+            // were in the samples too and said theirs by the lowest alone.
+            // Asked of every pixel as "is there gas, or a sheet" this was
+            // 0.008 ms of the benchmark flight, which has neither - 0.565
+            // -> 0.573 ms of this pass, three pairs - and as one number,
+            // nothing.)
+            if (pc.sheetN.x > 0.25
                 && ((floatBitsToUint(t1) | floatBitsToUint(t2) | floatBitsToUint(t3) | floatBitsToUint(t4)) & 1u) != 0u) {
-                // Where the samples beside this pixel are seen through
-                // gas, what it showed is held to what they show now - to
-                // their range, and half as much again either way. The
-                // gas has changed since this pixel was traced, up to
-                // sixteen frames ago; those samples are of this frame.
-                // Left as it was, each pixel showed the puff as of its
-                // own last sample, and a puff that was changing fast -
-                // a blast's dust, in its first second - stood in the
-                // picture as the pattern the pixels are traced in: a
-                // comb of lines four pixels apart. (Only there: held to
-                // its neighbours everywhere, an edge one pixel wide
-                // flickers as its samples fall to one side of it and
-                // the other.)
-                // (Which samples are: by the lowest bit of their depths,
-                // which this pixel has read already. Asked of their
-                // colours, every pixel of the picture read four more
-                // while there was gas anywhere: 0.06 ms.)
+                // Where the samples beside this pixel are of a sheet that
+                // is changing, what it showed is held to what they show
+                // now - to their range and as much again either way, and
+                // a sixteenth: the sheet has changed since this pixel was
+                // traced, up to sixteen frames ago, and those samples are
+                // of this frame. What is to be caught is a pixel that
+                // still shows water where the ground is now, or ground
+                // where the water is - not the fine things water mirrors,
+                // which at a narrower room were smeared, and flickered at
+                // twice as many pixels. (Which samples are: by their
+                // depths, which this pixel has read already. Asked of
+                // their colours' fourth number, this pass took 0.577 ms
+                // of the benchmark flight for 0.568.)
                 vec3 c1 = imageLoad(rayColor, gbufCell(uvec2(d1))).rgb;
                 vec3 c2 = imageLoad(rayColor, gbufCell(uvec2(d2))).rgb;
                 vec3 c3 = imageLoad(rayColor, gbufCell(uvec2(d3))).rgb;
                 vec3 c4 = imageLoad(rayColor, gbufCell(uvec2(d4))).rgb;
                 vec3 lo = min(min(c1, c2), min(c3, c4));
                 vec3 hi = max(max(c1, c2), max(c3, c4));
-                vec3 room = 0.5 * (hi - lo) + 1.5 / 255.0;
-                // (Where none of the four is seen through gas it is a
-                // sheet's doing, and the room is wider: what is to be
-                // caught there is a pixel that still shows water where
-                // the ground is now, or ground where the water is - not
-                // the fine things water mirrors, which at the gas's room
-                // were smeared, and flickered at twice as many pixels.
-                // Which it is, a sample's depth says in the bit above
-                // its lowest: set for a sheet, clear for gas. Asked of
-                // whether there was gas anywhere in the scene, one puff
-                // of smoke across a valley took the wider room from every
-                // stream in it. And asked of what the four samples say
-                // beside their colours, read here already, this pass
-                // took 0.577 ms of the benchmark flight for 0.568 - which
-                // has neither gas nor sheet, and never comes here.)
-                if (!any(equal(uvec4(floatBitsToUint(t1), floatBitsToUint(t2), floatBitsToUint(t3), floatBitsToUint(t4)) & 3u, uvec4(1u)))) {
-                    room = (hi - lo) + 16.0 / 255.0;
-                }
+                vec3 room = (hi - lo) + 16.0 / 255.0;
                 col = clamp(col, lo - room, hi + room);
             }
         } else {

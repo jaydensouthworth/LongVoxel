@@ -36,7 +36,7 @@ const UBO_SLOT: u64 = 4096;
 // (the frame's parameters fit in it: they outgrew 1024 once, and that was
 // a write past the buffer's end)
 const _: () = assert!(std::mem::size_of::<FrameParams>() as u64 <= UBO_SLOT);
-const TIMESTAMPS: u32 = 16;
+const TIMESTAMPS: u32 = 19;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -96,8 +96,14 @@ pub struct PassTimes {
     pub light: f64,
     pub shade: f64,
     pub resolve: f64,
-    /// What is drawn over the frame once it is resolved (particles).
+    /// What is drawn over the frame once it is resolved (bodies, gases,
+    /// particles).
     pub effects: f64,
+    /// The parts of `effects` that come first, for whoever drew them to
+    /// have said where each ends (`timed_effects`): as `gas::OverFrame`
+    /// draws, the gases' picture, the bodies, the gases laid over the
+    /// frame - and the rest of `effects` is the particles.
+    pub effects_parts: [f64; 3],
     /// The parts of `trace`, for diagnosis: the list of holes; what runs
     /// beside the rays; the walk of the pattern's rays; the holes' rays
     /// and the walks of tiles that sway; the rays water mirrors (and the
@@ -931,7 +937,7 @@ impl TraceRenderer {
         self.env = env;
     }
 
-    /// The puffs of gas the next frame draws (see `gas::GasRenderer`).
+    /// The gases the next frame draws (see `gas::GasRenderer`).
     pub fn set_gases(&mut self, gases: crate::types::GasParams) {
         self.gases = gases;
     }
@@ -996,21 +1002,36 @@ impl TraceRenderer {
     /// Record what is drawn over the frame `record` returned `parity`
     /// for, timing it as the frame's effects. To be called once for every
     /// frame recorded with `timed`, whether or not anything is drawn: the
-    /// frame's times are not complete until it has been.
+    /// frame's times are not complete until it has been. `draw` is given
+    /// what to call where the first, the second and the third part of
+    /// what it draws ends (0, 1, 2; see `PassTimes::effects_parts`) - or
+    /// not to call.
     pub fn timed_effects(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
         parity: usize,
         timed: bool,
-        draw: impl FnOnce(),
+        draw: impl FnOnce(&dyn Fn(u32)),
     ) {
         let qp = self.query_pools[parity];
+        let said = std::cell::Cell::new(0u32);
+        let mark = |part: u32| {
+            if timed && part < 3 && said.get() >> part & 1 == 0 {
+                said.set(said.get() | 1 << part);
+                unsafe { d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 16 + part) };
+            }
+        };
         unsafe {
             if timed {
                 d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 9);
             }
-            draw();
+            draw(&mark);
+            // (a part nobody said the end of ended here, or where the
+            // next one did)
+            for part in (0..3).rev() {
+                mark(part);
+            }
             if timed {
                 d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 10);
             }
@@ -1268,9 +1289,7 @@ impl TraceRenderer {
             wind_zone: self.wind_zones.1,
             hot_lo: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.0[0], b.0[1], b.0[2], 1.0])),
             hot_hi: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.1[0], b.1[1], b.1[2], 0.0])),
-            // (and the clock the billows drift by, in seconds - over a
-            // time after which they are where they began)
-            gas_n: [self.gases.n[0], (setup.time_s % 2048.0) as f32, 0.0, 0.0],
+            gas_n: self.gases.n,
             gas_lo: self.gases.lo,
             gas_colour: self.gases.colour,
             gas_from: self.gases.from,
@@ -1824,6 +1843,15 @@ impl TraceRenderer {
             shade: ms(5, 6),
             resolve: ms(6, 7),
             effects: ms(9, 10),
+            effects_parts: {
+                // (ends that were all said at once, after the last part,
+                // are in the order 2, 1, 0: a part is never less than
+                // nothing)
+                let ends = [stamps[16], stamps[17], stamps[18]];
+                let at = |k: usize| ends[k..].iter().copied().min().unwrap_or(stamps[10]);
+                let span = |a: u64, b: u64| b.saturating_sub(a) as f64 * period / 1e6;
+                [span(stamps[9], at(0)), span(at(0), at(1)), span(at(1), at(2))]
+            },
             setup: ms(8, 0),
             copy: ms(7, 9),
         }))

@@ -1,0 +1,193 @@
+worktree: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_32668cf5-c3b-1
+branch: smoke/own-layer
+commit: 296c81e (three commits on top of the reviewed 332ac7c: 880985d, 6f339e9, 296c81e). Main is still one commit ahead of the branch's base (f3814d0, touches scene_sim.rs, which I did not change).
+
+## summary
+The smoke now reads as chunky, lit, billowing voxel blocks that thin into haze, and the two "glitch" findings (faces flipping, trees sparkling) are fixed and measured. It costs more than the reviewed version at a sixteenth, not less, and one finding (the strafing rim) is not fixed.
+
+**The reviewer's findings, one by one**
+
+1. **Rectangle from eye level, tower from far off: real, fixed from the ground, weaker from 150 m.** From the ground at 53 m the plume is now rounded billows that rise and break up (`fix_from_the_ground_53m_*.png`). Three things did it:
+   - cubes are shaded by where they sit in their billow and which side of it the sun is on, with face contrast turned down;
+   - a blast's gas is let out thickest and hottest at its middle, so it rounds over as it rises;
+   - the billow pattern no longer switches scale for 1 m cubes.
+   From 150 m it is still a small pile of pale 1 m blocks in a haze, not a tower but not convincing smoke either.
+2. **Cube faces flip whole in one frame: real, fixed.** Pixels jumping by more than 24/255 in a single frame went from a median of 199 a frame to 2. The search for each ray's first cube now looks wherever the gas within a cell or two is thick enough (the simulation writes that per cell), with no window. Each pixel then walks its own ray to the first cube it meets, and a part-there cube is laid over the cube behind it, not over the veil.
+3. **See-through slabs and chessboards in thinning smoke: real, mostly fixed.** Cubes are opaque, and only about one in eight at a surface is in transition. What remains: for about a second as a cluster thins past the threshold, its cubes are translucent blocks (`fix_from_60m_10s_plume_2x.png`). In one frame from the ground at 3.3 s there is a pale straight-edged block in the crater dust.
+4. **Huge see-through squares near the eye: real, fixed.** Cubes are limited by size on screen (none over 110 px, fading from 70 px), so there are none within about 3 m of the eye, and near cubes go into the fog as one layer. Faint large faces 3 to 4.5 m from the eye are still there inside a plume, visible to me only with contrast raised three times.
+5. **Tree in front of smoke sparkles at rest: real, fixed.** The pixel's held depth is now kept for a full round of its rays. In a 180 by 200 patch of the tree, pixels changing only when gas is drawn fell from 42 a frame to 3.
+6. **Dotted lake-coloured rim while strafing: not fixed.** I could not reproduce it at the reviewer's size: 14 to 28 such pixels a frame with the reviewed binary on the same path, not 130 to 230. The suggested fix brought that to 7 to 23 but put grey specks in the tree's own crown and added four reads a pixel inside fog, so I took it out. The note is in gas.frag.
+7. **Plume re-forms as you walk up to it: improved.** The outline now holds from 91 m to 63 m with the gas frozen (`fix_walking_up_to_a_frozen_plume_91m_to_63m.png`). The cubes still go from 1 m to 0.5 m at 78 m, which is a visible change of grain. I left the handover band and the per-grid gains as they were.
+8. **Reads as grey rock: better, not gone.** From the ground and from 60 m it reads as smoke. From 24 m looking down on the sunlit side it is a pale blocky cloud that could still be taken for clay or pale stone.
+9. **Cost at a sixteenth: worse than the reviewed version.** One blast filling two fifths of the frame costs 0.77 ms (reviewed 0.44, main about 0.16). With no gas it is unchanged. Details in `numbers`.
+10. **Simulation thread cost: measured, partly reduced.** Making the grids that are shown takes about 3 ms a simulation step with 26 to 28 puffs, as much as the gas step itself. It is now timed, gathered by layers, and skipped for a step that is running late.
+11. **Bodies dimming over a very dark frame: fixed as suggested**, by reading only.
+
+**Found along the way**
+- A puff's grid swung up ten cells and down ten on alternate steps once its plume was taller than 24 cells, putting the plume's top in the faintly drawn cells every other step. Fixed, with a test.
+- The veil in front of a wall of cubes stepped where the wall crossed the rays' sample shells. Fixed.
+- Far plumes in a row had dark patches with no cubes. Two causes: rays ran out of looks inside the other plumes' reach, and the per-pixel walk was too short for cubes barely wider than the rays' spacing. Both fixed (`fix_far_plume_2x_long_walk_against_short.png`).
+
+**Tried and dropped** (each noted beside the code)
+- Cubes that shrink in place instead of fading: the surface became dots in rows, or bricks with dark joints.
+- Finer cubes near the eye (1/8 and 1/16 m): a smooth clay look, and a third more cost.
+- Taking each pixel's cube from the four rays' cubes with no walk: no cheaper once part-there cubes were handled, and it drew grazing walls as 4 px slivers.
+- Several ways to cut the search short: each lost cubes.
+
+**Decision for you:** the price at a sixteenth is the open question. Most of the pass is the search for cubes in thin gas beside thick, which is where the reviewed version was cheap and wrong. Dropping the sideways "warp" that gives billows their depth in the 3 m grid would allow a tight search there; I did not try it, because it changes the look that now works from the ground.
+
+## numbers
+All at 2560x1440, headless, "steady" = median of the back half, LV_SIM_EVERY=7 unless said. The machine was loaded by other builds throughout (load average 11 to 24), and I dropped runs that were plainly contended. "main" is the 22a4e6d binary run with main's own physics.ron. "reviewed" is the 332ac7c binary. Gas cost is picture pass + laid over the frame, from the "of effects:" line.
+
+**Standard flight, no gas** (`voxel --frames 1000 --path bench:40 --no-stream --quarter --no-effects --out x.png`, interleaved)
+| | run 1 | run 2 |
+|---|---|---|
+| mine | 2.75 ms | 2.76 ms |
+| main | 2.75 ms | 2.76 ms |
+
+**One 12 m blast from 24 m** (`--view-pos 30005,1300,30803 --yaw 213 --pitch -40 --dig-at 29986,1280,30788 --dig 12 --no-effects --frames 700`)
+| rate | mine, frame | mine, gas | mine, gas undrawn | main, frame | main, gas in shade |
+|---|---|---|---|---|---|
+| `--sixteenth` | 2.42, 2.51, 2.56 | 0.32 + 0.45 | 1.71 | 1.96, 1.98, 1.99 | about 0.16 |
+| `--quarter` | 3.40, 3.45 | 0.32 + 0.41 | 2.69 | 3.22, 3.29, 3.31, 3.33 | about 0.53 |
+
+The reviewed version reported 2.14 to 2.30 and 3.11 to 3.14, gas 0.19 + 0.25.
+
+**Ten blasts from 90 m** (`--view-pos 30040,1345,30822 --yaw 213 --pitch -33 --dig 12 --dig-row 10 --no-effects --frames 1000`)
+| rate | mine, frame | mine, gas | mine, gas undrawn | main, frame | main, gas in shade |
+|---|---|---|---|---|---|
+| `--sixteenth` | 2.24, 2.29 | 0.15 + 0.27 | 1.82 | 1.94, 1.98 | about 0.10 |
+| `--quarter` | 3.56, 3.64 | 0.15 + 0.27 | 3.13 | 3.51, 3.52 | about 0.35 |
+
+**Other views, mine, sixteenth**
+| view | gas (pass + laid over) | frame |
+|---|---|---|
+| from the ground, 53 m (`--view-pos 29522,1162,30478 --yaw 45 --pitch -4 --dig 12`) | 0.11 + 0.13 | |
+| 60 m, first 700 frames (`--view-pos 30032,1315,30818 --yaw 213 --pitch -25`) | 0.14 + 0.14 | 2.09 |
+| 150 m (`--view-pos 30108,0,30867 --agl 30 --yaw 213 --pitch -8`) | 0.08 + 0.05 | |
+| turning at 24 m (`--yaw 178 --path turn:0.05`) | 0.33 + 0.49 | 2.75 |
+| strafing at 24 m (`--view-pos 29992.8,1300,30821.8 --path strafe:8`) | 0.31 + 0.47 | 2.97 |
+| eye inside a plume (`--view-pos 29990,1288,30790 --yaw 213 --pitch -10`) | 0.23 + 0.39 | 2.46 |
+| walking into a plume (`--view-pos 30011.2,1288,30804.3 --yaw 213 --pitch -5 --path forward:8 --frames 720`) | 0.33 + 0.49 | 2.82, p99 3.75 (gas undrawn: 2.04, p99 3.19) |
+
+**Per plume, and what bounds it.** About 0.04 ms a plume with ten in view at 90 m, 0.24 to 0.28 for one at 53 to 60 m, 0.77 for one filling two fifths of the frame. It follows the screen area in smoke, not the count. The pass has a sixteenth of the pixels as rays, each through at most four grids and at most 64 cube looks. The draw touches a pixel once, with a walk of at most seven places. The worst I measured is 0.82 ms (turning or walking in, close). About two thirds of the pass is the cube search.
+
+**One-frame jumps** (24 m view at rest, frames 672 to 731, crop 800,100 960x540, LV_NO_WIND=1, the reviewer's steps.py)
+| | median px a frame jumping > 24/255 in one frame | mean |
+|---|---|---|
+| reviewed | 199 | 319 |
+| mine | 2 | 26 |
+| mine, gas undrawn (debris shows) | 51 | 555 |
+
+**Tree in front of smoke at rest** (same frames, patch 700,150 180x200 of that crop; pixels changing with gas drawn and not with it undrawn)
+| | > 8/255, median (mean) | > 24/255, median (mean) |
+|---|---|---|
+| reviewed | 42 (121) | 12 (42) |
+| mine | 3 (6) | 0 (2) |
+
+**Strafing rim** (`--path strafe:8`, frames 700 to 709, the reviewer's teal.py on crop 640,100 1280x720): reviewed 14 to 28 px a frame, mine 14 to 28, with the suggested fix 7 to 23 (not kept).
+
+**Flicker at rest** (`--view-pos 30005,1300,30803 --yaw 213 --pitch -25 ... --sixteenth --frames 900 --flicker 32`)
+| | mean /255 | % > 2 | % > 8 |
+|---|---|---|---|
+| gas frozen (LV_SIM_UNTIL=700), mine | 0.023 | 0.05 | 0.029 |
+| gas frozen, LV_NO_GAS_DRAW | 0.041 | 0.14 | 0.070 |
+| gas moving, mine (two runs) | 0.073, 0.073 | 0.09, 0.09 | 0.040, 0.040 |
+| gas moving, LV_NO_GAS_DRAW (two runs) | 0.049, 0.056 | 0.15, 0.23 | 0.063, 0.066 |
+
+**No flash** (60 m view, `LV_SEQ=...:7:7 LV_SEQ_CROP=1000,420,640,480`, 2100 frames): 298 steps, mean change 0.43/255. After the first step (the blast appearing, 5.4), no step stands out over the two beside it by more than 0.081/255. Series in `fix_a_step_apart_first_5s_from_60m_mean_change_series.txt`.
+
+**No ghost** (`--frames 3300`, LV_SIM_EVERY unset; gas gone after 1778 steps, 29.6 s; `voxel --diff`): gas drawn against LV_NO_GAS_DRAW mean 0.217/255, 13.1% of pixels differ. Two LV_NO_GAS_DRAW runs against each other: 0.175/255, 10.3%. The pass and draw read 0.000 ms once the gas is gone.
+
+**Validation** (`LONGVOXEL_VALIDATE=1 ... --sixteenth --frames 300`, smoke, bodies and particles): 7 of 9 runs clean. 2 runs showed `VUID-vkCmdCopyBuffer-pRegions-12482`, overlapping regions in the world upload (gpu_world.rs), not gas code. The reviewed binary showed the same error in 1 of 9 runs, main in 0 of 1.
+
+**Tests** (`cargo test --release --offline -p voxel-sim -p voxel-engine`): voxel-sim 66 passed (four new, one adjusted), voxel-engine 30 passed.
+
+**Simulation thread** (`voxel --blast-test 30 --pitch -33`, CPU only, loaded machine; the "ten seconds on" phase)
+| | ms a step | steps over 1/60 s of 600 | grids to show, ms a step (most) | puffs / cells |
+|---|---|---|---|---|
+| mine, three runs | 5.40, 6.70, 13.63 | 1, 18, 146 | 2.92 (9.5), 3.38 (28.8), 5.20 (50.0) | 26 / 322k, 28 / 363k, 36 / 796k |
+| reviewed, one run | 5.78 | 0 | not measured | 25 / 234k |
+
+All runs kept up (70 s simulated in 14 to 33 s). The runs differ in how many puffs land, so they are not like for like. Gathering by layers took the grids from 2.50 to 1.66 ms a step in one before/after pair at 17 puffs.
+
+## shared_files
+I changed none of the seven files (shade.comp, resolve.comp, frame.glsl, types.rs, renderer.rs, headless.rs, viewer.rs) beyond what the first engineer's commit 332ac7c already did; their notes on those stand.
+
+**What I changed elsewhere, that a merger may meet**
+- **weather.glsl** (gas section only): new constants (GAS_RIM 0.04, GAS_NEAR_PX, GAS_BILLOW, GAS_ROUND, GAS_CUBE_LEAST; GAS_FACE and GAS_CUBE_LO retuned; GAS_NEAR and GAS_CUBE_SIZES gone). `gasCubeIs` has a new signature (takes `far`, returns `lump`). New `gasCubeShade`, `gasCubeEdge`, `gasCubeSize`, `gasCubeNearest`, `gasCubeNearShows`. `gasCubeOf` rewritten. `gasAffine` (the mirror's veil) and the cloud code are untouched.
+- **gas.comp, gas.frag**: rewritten cube search and per-pixel walk. gas.frag now defines `GAS_SET 1` and reads the lumps texture (set 1, binding 7).
+- **gaslayer.glsl**: `gasWhere.a` is now how far off the ray comes to its first cube's place. The `gasCube` sampler (binding 9) and the `gasCubeSays` helpers are gone. particle.frag still reads only `gasWhere`.
+- **crates/voxel-engine/src/gas.rs**: the "gas-cube" image and descriptor bindings 8 and 9 are removed (pool sizes 5 sampled, 3 storage). Module notes and cost figures rewritten. No change to `OverFrame` or any public signature.
+- **crates/voxel-sim/src/gas.rs**:
+  - `GasShot::tints` fourth byte is now 0 (block and its surroundings empty) or 1 to 255 (the most gas within two cells for the 1 m grid, one cell for the others), where it was 0 or 255.
+  - `GasShot::lo/hi` include that many cells of margin.
+  - `GasVolume::add` lets gas out thickest and hottest at the middle.
+  - `follow` rewritten.
+  - New `GasHurry` resource and `GasStats::shown_ms`.
+  - Gather by layers (`Layer`, `gather_some`).
+- **crates/voxel-sim/src/runner.rs**: sets `GasHurry` before each step when more than a step late.
+- **crates/voxel-sim/src/tests.rs**: four new gas tests; `a_grid_goes_after_its_gas_before_the_gas_is_at_its_side` now uses a gas that cools and asks for 14 m, not 30.
+- **crates/voxel-app/src/main.rs**: `--blast-test` prints the grids-to-show time.
+- assets/physics.ron, scene_sim.rs, trace.comp: untouched by me.
+
+## pictures
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_the_ground_53m_0.8_1.7_3.3_5_7.5_10s.png - level from the ground at 53 m, six moments: the view the reviewer called a dark rectangle
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_the_ground_53m_1.7s_plume_2x.png - the same at 1.7 s, 2x: billows of cubes
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_the_ground_53m_7.5s_plume_2x.png - the same at 7.5 s, 2x: clusters breaking up into haze
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_24m_0.8_1.7_3.3_5_10_20s.png - one blast from 24 m at six moments; clear by 20 s (28 MB)
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_24m_1.7s_crop_full_resolution.png - full-resolution crop at 1.7 s, same crop as the lead's c_00700_crop.png
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_24m_5s_crop_full_resolution.png - the same crop at 5 s: thinning, no panes
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_24m_1.7s_tree_before_smoke_3x.png - the tree in front of the cubes at 3x
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_60m_0.8_1.7_3.3_5_10_20s.png - from 60 m at six moments (28 MB)
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_60m_1.7s_plume_2x.png - the plume from 60 m at 1.7 s, 2x
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_60m_5s_plume_2x.png - the same at 5 s
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_60m_10s_plume_2x.png - the same at 10 s: the last clusters, translucent as they go
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_from_150m_0.8_1.7_5_10s_plume_2x.png - from 150 m at four moments, 2x: a small pile of 1 m blocks in haze, the weakest view
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_turning_0.05_at_1.7s.png - camera turning at a sixteenth, full frame
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_turning_crop_2x.png - crop of that at 2x: cubes sharp and in place, tree crisp
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_strafing_8ms_at_1.7s.png - camera strafing at 8 m/s at a sixteenth, full frame
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_strafing_crop_2x.png - crop of that at 2x
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_ten_blasts_from_above_the_trees_2.4s.png - a row of ten blasts, full frame
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_ten_blasts_crop_full_resolution.png - the row at full resolution
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_far_plume_2x_long_walk_against_short.png - a far plume of the row from an intermediate build: long per-pixel walk (left, right) against short (middle, eaten into)
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_eye_inside_the_plume_1.7s.png - eye inside a plume: dark fog, no cubes
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_walking_into_the_plume_0.6_0.9_1.1_1.4s.png - walking into the plume at 8 m/s, four moments
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_walking_into_the_plume_0.9s_crop_full_resolution.png - the cube wall seen along itself while walking in, full resolution
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_walking_up_to_a_frozen_plume_91m_to_63m.png - gas frozen, eye moving from 91 m to 63 m: outline holds, cubes go from 1 m to 0.5 m
+ - /tmp/claude-1000/s/403788284916/scratchpad/c1/fix_a_step_apart_first_5s_from_60m_mean_change_series.txt - the no-flash series: mean change from each simulation step's picture to the next
+
+## unverified
+ - The viewer's path (viewer.rs) is compiled but never run, as before: swapchain blending, resize, and the simulation thread's timing.
+ - Windowed 1% lows with smoke. Headless p99 walking into a plume is 3.75 ms against 3.19 with gas undrawn; with the project's +0.7 ms for a window that is over 4 ms, by inference only.
+ - The strafing rim (finding 6) is not fixed, and I did not reproduce it at the reviewer's size.
+ - Whether the smoke 'looks good' to the user: judged by me from stills at 100% to 400%, never in motion on a screen.
+ - The small blast (R) and the smoke pot (M). My one render of a small blast put the camera inside a tree and I did not redo it.
+ - Thirty blasts or hundreds of plumes in view: only ten were rendered. The simulation side was run with 30 blasts (26 to 41 puffs) on a loaded machine, and the runs are not like for like.
+ - `GasHurry` (no new grids for a late step) is covered by a unit test only; the threaded runner that sets it was not exercised.
+ - The moment the camera stops: carried depths can be wrong for up to about 0.3 s now. Not rendered.
+ - The eighth and checkerboard tracing rates, and the governor changing rate with smoke in view.
+ - The lake's reflection of a plume and the view from under water.
+ - Particles and bodies against the new opaque cubes: particle.frag is unchanged, so a particle behind a cube is dimmed only by the veil's share and may show through a block. Not looked at.
+ - Plumes beyond 180 m (27 m grid). The wide-cell search gate there is not strictly conservative: a cube at the very fringe of a far, thick plume could be missed by a ray. I saw none.
+ - The cube search in the 1 m and 3 m grids can also, in principle, miss a cube at the extreme of its sideways reach; the measured jump count says it is rare, not that it is never.
+ - The intermittent validation error in the world upload (2 of 9 runs mine, 1 of 9 reviewed): outside this change, cause not looked into.
+ - The ghost check cannot be exact: two identical runs differ by about as much as gas drawn against undrawn.
+ - Timings were taken on a machine loaded by other builds; I dropped plainly contended runs, and the headless p99 figures in particular are soft.
+ - Finding 11 (bodies over a very dark frame) was fixed by reading, not seen in a night scene.
+
+## look_changes
+ - Thick smoke is opaque blocks with flat faces, shaded so each billow is bright at its middle and on its sunward side and dark in the creases. From the ground it reads as rounded billows, not a dark rectangle of squares.
+ - A blast's plume rises by its middle first and rounds over, with a slower skirt of dust at the crater, where before it lifted as a flat-topped slab.
+ - Cube faces no longer blink on and off. A cube appears over a few frames, laid over the cube behind it.
+ - Thinning smoke breaks into shrinking clusters of blocks in haze and is gone by about 12 s from the ground, 20 s at most. The last clusters are translucent for about a second as they go.
+ - The long-lived see-through panes, bars and chessboards at the plume's edge are gone.
+ - Within about 3 m of the eye there are no blocks, only fog; blocks 3 to 4.5 m off fade into it. Walking into a plume no longer fills the frame with large see-through squares.
+ - A tree standing in front of smoke no longer sparkles when the camera is at rest.
+ - After the camera stops, a wrongly carried depth can now last about 0.3 s where it was 0.1 s. I did not render that moment.
+ - While strafing, a few lake-coloured pixels (14 to 28 a frame in my run) can still stand unveiled on a tree's trailing edge.
+ - From far off (about 80 m and more) the plume is 1 m blocks with billows 2 to 4 blocks across, lumpier than the old tower of planks. From 150 m it is still a small pale pile of blocks in haze.
+ - Walking up to a plume, its outline holds; its blocks halve in size at 78 m and again at 39 m.
+ - Far plumes in a row keep their blocks; before, patches of them showed only dark haze.
+ - On the sunlit side from close above, the smoke is pale beige blocks and can still be taken for clay or pale stone.
+ - With smoke filling much of the view the frame is about 0.3 ms slower than the reviewed version at a sixteenth (0.77 ms for one close blast against 0.44).

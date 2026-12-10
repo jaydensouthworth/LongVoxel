@@ -31,14 +31,14 @@ layout(std140, binding = 12) uniform Frame {
     vec4 windZone[2]; // where the wind blows harder: xy = centre (world m: x, z), z = radius (m), w = how much harder (in multiples, added)
     vec4 hotLo[4];    // boxes of the world just changed: xyz = corner (voxels), w = 1 if in use
     vec4 hotHi[4];    // ... and the opposite corner
-    vec4 gasN;        // x = how many puffs of gas (see weather.glsl, gasAffine), y = the clock its billows drift by (s)
-    vec4 gasLo[8];    // xyz = a puff's grid's low corner from the eye (m), w = a cell's edge (m)
-    vec4 gasColour[8];// rgb = what colour it is, a = how much a metre of it at density 1 hides
+    vec4 gasN;        // the gases (see weather.glsl): x = how many grids of them (four - cells of a metre, three, nine, twenty-seven - or none), y = how far this frame is from their state of a step ago to their last (0..1)
+    vec4 gasLo[8];    // of grid g (the first four; the rest of each of these are unused): xyz = its low corner from the eye (m), w = a cell's edge (m)
+    vec4 gasColour[8];// unused (a cell's colour is in the image with it)
     vec4 gasFrom[8];  // xyz = the first cell to look at, w = which grid of the image
-    vec4 gasUpto[8];  // xyz = one past the last, w = the density a full byte stands for
-    vec4 gasMore[8];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
-    vec4 gasInnerLo[8];// xyz = the box a grid of finer cells shows, from the eye (m), w = 1 if there is one
-    vec4 gasInnerHi[8];// ... and its opposite corner
+    vec4 gasUpto[8];  // xyz = one past the last (the same as the first: nothing in this grid), w = what a full byte stands for: how much a metre of a cell hides
+    vec4 gasMore[8];  // [0].xyz = where the eye is in the lattice the gases' cubes are of (m, within 64 each way); [1].xyz = how far the lumps they are drawn in have drifted (m, within 64)
+    vec4 gasInnerLo[8];// unused
+    vec4 gasInnerHi[8];// unused
     vec4 sheetN;      // liquid lying in sheets (sheet.glsl): x = 1 if there is any - 2 if within a tile of the eye, y = a cell's edge (m), z = its material, w = a tile's edge (m)
     vec4 sheetMap;    // xy = the low corner of the map of its tiles from the eye (m: x, z), z = how high the eye is (m), w = tiles to the map's edge
 } pc;

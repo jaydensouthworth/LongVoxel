@@ -133,8 +133,11 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
                 }
             }
         }
-        // Clouds stand along the mirrored ray, this side of what it met.
-        if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach, false);
+        // Clouds stand along the mirrored ray, this side of what it met -
+        // and the gases: a mirror's ray is given their veil here, since
+        // the picture of them that is laid over the finished frame
+        // (gas.comp) is of the eye's own rays.
+        if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach, true);
         col = mix(col, sky, fres);
     }
     return col;
@@ -156,22 +159,18 @@ const uint LC_NONE = 0xFFFFFFFFu;
 
 
 // (with its colour a pixel says whether what it shows stands among voxels
-// the wind moves - the G-buffer's GBUF_SWAYS, for the resolve)
+// the wind moves - the G-buffer's GBUF_SWAYS, for the resolve: 1)
+// (2 was "seen through gas", while the gases were laid over the eye's own
+// samples here: they are a picture of their own now - gas.comp - and no
+// sample has any of them in it.)
 float sways = 0.0;
-// (... and whether it is seen through gas: 2 more. A puff is never the
-// same from one frame to the next, and a pixel traced one frame in
-// sixteen that kept its history as a thing at rest does showed what the
-// puff had been - see resolve.comp, `throughGas`.)
-float throughGas = 0.0;
 // (... and whether through liquid lying in a sheet that is changing: 4
-// more - sheet.comp's GBUF_RUNS. A number of its own: said as the gas's
-// 2, a puff of smoke anywhere in the scene made the resolve hold the
-// pixels beside running water as tightly to their neighbours as it holds
-// those beside gas.)
+// more - sheet.comp's GBUF_RUNS. 2 was "seen through gas": no sample is
+// now, the gases are laid over the finished frame - gas.frag.)
 float runs = 0.0;
 void emit(vec3 col, float code) {
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas + runs));
-    else imageStore(rayColor, gAt, vec4(col, sways + throughGas + runs));
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + runs));
+    else imageStore(rayColor, gAt, vec4(col, sways + runs));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
 }
 
@@ -234,7 +233,9 @@ void main() {
             // stood at full strength in a look through forty metres of
             // lake.)
             if (eyeInClear() && veils()) {
-                col = cloudOver(col, dir, far, false);
+                // (the gases with them: from under water nothing of
+                // them is laid over the finished frame - gas.frag)
+                col = cloudOver(col, dir, far, true);
                 // (and the water between is lit as it is where the eye
                 // is: most of what it scatters towards the eye, it
                 // scatters in the first few metres)
@@ -378,7 +379,7 @@ void main() {
                 float through = clearMetres(g.a, VOXEL_M);
                 if (through < 0.95 * t * VOXEL_M - 0.3) {
                     col = aerialPerspective(col, dir, t * VOXEL_M);
-                    if (veils()) col = cloudOver(col, dir, t * VOXEL_M, false);
+                    if (veils()) col = cloudOver(col, dir, t * VOXEL_M, true);
                 }
                 // The water between is lit as it is where the eye is:
                 // most of what it scatters towards the eye, it scatters
@@ -399,21 +400,8 @@ void main() {
         col = aerialPerspective(col, dir, t * VOXEL_M);
         if (veils()) veilLen = t * VOXEL_M;
     }
-    // The clouds and the gases between the eye and what it sees, laid
-    // over it: here and nowhere else with the gases' billows (weather.glsl,
-    // gasAffine).
-    if (veilLen >= 0.0) {
-        col = cloudOver(col, dir, veilLen, true);
-        if (pc.gasN.x > 0.0 && gasTook > 0.015) {
-            throughGas = 2.0;
-            // (and for the pixels beside it, which read its depth and
-            // not its colour: the depth's lowest bit - and the bit above
-            // it clear, which set says the same of a sheet of liquid
-            // that is changing: sheet.comp)
-            if (pp.list == 0u) {
-                imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(imageLoad(tRay, gAt).r) | 1u) & ~2u)));
-            }
-        }
-    }
+    // The clouds between the eye and what it sees, laid over it. (Not
+    // the gases: those are laid over the finished frame - gas.frag.)
+    if (veilLen >= 0.0) col = cloudOver(col, dir, veilLen, false);
     emit(tonemap(col), code);
 }

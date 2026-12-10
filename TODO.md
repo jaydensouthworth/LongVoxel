@@ -102,11 +102,43 @@ Open:
 
 ## Smoke and dust
 
-In flight when paused: smoke as a picture of its own, made every frame
-(`smoke/own-layer`). Its first build removed the smear, the ghost and the
-tracing pattern, and thick smoke read as a wall of grey rock.
+Done and on `main` (merged 2026-12-10; report and review:
+`c1-smoke-final.txt`, `c1-smoke.txt`): smoke and dust are a picture of their
+own, made every frame from the gas as it is (`shaders/gas.comp`, `gas.frag`,
+`OverFrame` in `voxel-engine/src/gas.rs`) and laid over the finished frame.
+Nothing of the gas is in the traced samples or their history: no smear when
+the camera moves, no ghost after the gas has gone, no tracing pattern. Thick
+smoke is world-anchored cubes shaded by where they sit in their billow, over
+a soft veil; a blast's gas is let out by the dig's own change, thickest at
+its middle. The simulation faults behind "freezes" and "flashes" are fixed,
+with tests.
 
-Open (to be made true when that branch lands): see the end of this file.
+Open:
+- **Nobody has seen it move.** Judged from stills at 100-400%. The viewer's
+  path (`viewer.rs`) is compiled and has never been run.
+- **What it costs.** One blast filling two fifths of the frame: 0.77 ms at a
+  sixteenth (0.16 before the rewrite); 0.25 ms for a row of ten from above
+  the trees; 0.62 ms with the eye inside a plume. Nothing with no gas. Most
+  of it is the search for cubes in thin gas beside thick. The ten-blast
+  flight was at 253-262 fps 1% low before this.
+- **The simulation's thread.** Making the grids that are shown costs about as
+  much as stepping the gas (about 3 ms a step with 26-28 puffs). After the
+  merge, `--blast-test 12` on a loaded machine: 80 steps of 2,040 over a
+  sixtieth of a second, the dearest gas step 22 ms and grids 26 ms (3-4 late
+  steps before, on a quiet machine). To be measured on a quiet machine.
+- **The look, where it is weakest.** From 150 m: a small pile of pale 1 m
+  blocks in haze. From 24 m looking down on the sunlit side: could be taken
+  for pale stone. Cubes go from 1 m to 0.5 m at 78 m: a visible change of
+  grain. For about a second as a cluster thins, its cubes are translucent
+  blocks.
+- **A dotted rim on trees in front of smoke while strafing** (a reviewer's
+  finding; 14-28 pixels a frame when re-measured; not fixed).
+- **Not looked at**: the small blast (R) and the smoke pot (M); thirty blasts
+  or hundreds of plumes in view; the lake's reflection of a plume (a veil in
+  the mirror's samples still); bodies and particles against opaque cubes
+  (a particle behind a cube may show through); the moment the camera stops
+  (a carried depth can be wrong for about 0.3 s); the eighth and the
+  checkerboard rates.
 
 ## Debris, trees and bodies
 

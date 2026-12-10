@@ -409,9 +409,11 @@ impl App {
                             KeyCode::KeyR => (9.0, 96),
                             _ => (22.0, 240),
                         };
+                        // (its dust and smoke - gases, in the simulation -
+                        // are let out when its change comes back: into
+                        // the crater, not onto the ground before there
+                        // is one)
                         sim.breaker.dig(hit, radius, speed, most);
-                        // (its dust and smoke: gases, in the simulation)
-                        sim.let_out(hit + Vec3::Y * 0.2, radius);
                         // (what it throws up, if the scene has them)
                         if let Some(swap) = self.swap.as_mut() {
                             let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
@@ -565,20 +567,31 @@ impl App {
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let particles = voxel_engine::particles::ParticleRenderer::new(
-                gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
-                format.format,
-            )?;
             let mut bodies = voxel_engine::bodies::BodyRenderer::new(
                 gpu,
                 self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
                 format.format,
                 extent,
             )?;
-            let gas = voxel_engine::gas::GasRenderer::new(
+            // (the gases are laid over what the bodies leave, and the
+            // particles veiled by the gases: each is told of the one
+            // before - gas.rs, `OverFrame`)
+            let gas = {
+                let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
+                voxel_engine::gas::GasRenderer::new(
+                    gpu,
+                    renderer.gas_image(),
+                    renderer.set_layout(),
+                    (renderer.width, renderer.height),
+                    format.format,
+                    bodies.depth_view(),
+                )?
+            };
+            let particles = voxel_engine::particles::ParticleRenderer::new(
                 gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.gas_image(),
+                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
+                gas.set_layout(),
+                format.format,
             )?;
             let (sheet_top, sheet_map) = self.renderer.as_ref().context("renderer before swapchain")?.sheet_images();
             let sheet = voxel_engine::sheet::SheetRenderer::new(gpu, sheet_top, sheet_map)?;
@@ -1049,8 +1062,7 @@ impl App {
         if std::env::var_os("LV_NO_GAS_DRAW").is_some() {
             self.gas_list.clear();
         }
-        let gases =
-            self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list, renderer.height as f32);
+        let gases = self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list);
         renderer.set_gases(gases);
         let sheets = self.swap.as_mut().unwrap().sheet.prepare(
             gas_parity,
@@ -1135,8 +1147,20 @@ impl App {
             // the passes that read them)
             swap.gas.record_sends(d, cb, gas_parity);
             swap.sheet.record_sends(d, cb, gas_parity);
+            // What is drawn over the frame - its bodies, the gases, the
+            // scene's particles - in the one order the headless renderer
+            // draws them in too (`OverFrame`).
+            let over = voxel_engine::gas::OverFrame {
+                bodies: &swap.bodies,
+                body_count,
+                gas: &swap.gas,
+                particles: &swap.particles,
+                draws: &draws,
+            };
             let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
-                swap.particles.record_sim(d, cb, set, parity, frame_no, &draws)
+                swap.particles.record_sim(d, cb, set, parity, frame_no, &draws);
+                // (the gases' picture needs nothing of the frame's own)
+                over.record_beside(d, cb, set, parity);
             })?;
             self.frames[slot].timings = parity;
 
@@ -1214,17 +1238,19 @@ impl App {
                 }],
                 vk::Filter::LINEAR,
             );
-            // The scene's particles, drawn onto the frame where it is
-            // shown (what the renderer keeps is also its history).
+            // ... drawn onto the frame where it is shown (what the
+            // renderer keeps is also its history).
             let mut shown = (
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::PipelineStageFlags2::BLIT,
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
-            renderer.timed_effects(d, cb, parity, true, || {
-                if draws.is_empty() && body_count == 0 {
+            renderer.timed_effects(d, cb, parity, true, |mark| {
+                if !over.any(parity) {
                     return;
                 }
+                over.record_layer(d, cb, renderer.frame_set(parity), parity);
+                mark(0);
                 let to_draw = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(shown.1)
                     .src_access_mask(shown.2)
@@ -1242,24 +1268,7 @@ impl App {
                     &vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&to_draw)),
                 );
-                swap.bodies.record(
-                    d,
-                    cb,
-                    renderer.frame_set(parity),
-                    parity,
-                    swap.views[img_idx as usize],
-                    shown_at,
-                    body_count,
-                );
-                swap.particles.record(
-                    d,
-                    cb,
-                    renderer.frame_set(parity),
-                    parity,
-                    swap.views[img_idx as usize],
-                    shown_at,
-                    &draws,
-                );
+                over.record(d, cb, renderer.frame_set(parity), parity, swap.views[img_idx as usize], shown_at, mark);
                 shown = (
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,

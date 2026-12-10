@@ -441,6 +441,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
         effects: m(|t| t.effects),
+        effects_parts: [m(|t| t.effects_parts[0]), m(|t| t.effects_parts[1]), m(|t| t.effects_parts[2])],
         trace_parts: [
             m(|t| t.trace_parts[0]),
             m(|t| t.trace_parts[1]),
@@ -1278,15 +1279,33 @@ fn blast_test(
     // all took longer than the sixtieth of a second they stand for)
     let (mut bodies_most, mut wholes_most, mut late_all) = (0u32, 0usize, 0u32);
     let mut waited = 0f32;
+    // (... and for digs' threads: see where)
+    let mut dug_wait = 0f32;
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
+        // (the grids of gas that are shown: what making them took at
+        // the most, and in all)
+        let (mut shown_most, mut shown_all, mut shown_was) = (0f32, 0f32, -1f32);
         let (mut landed, mut loose) = (0usize, 0usize);
         // (of the dearest step: the chunks of the world it asked for,
         // and how long taking in what had come loose took of it)
         let mut dearest = (0u64, 0f32);
-        for _ in 0..steps {
+        for i in 0..steps {
+            // (A dig is a thread's work, some tenths of a second by the
+            // clock, and these steps do not wait for the clock. While a
+            // blast let its smoke out the moment it was asked for, the
+            // steps had that to do and the dig landed some dozens of
+            // them late; with the smoke let out by the dig's own change
+            // there was nothing to step, 840 steps were through in no
+            // time at all, and the test blasted nothing. So a third of a
+            // second of steps after a dig is asked for, it is waited
+            // for - as long by the simulation's time as a large dig
+            // takes by the clock - and the wait is not counted.)
+            let w = std::time::Instant::now();
+            let changes = breaker.fallen(i + 1 == steps.min(20));
+            dug_wait += w.elapsed().as_secs_f32() * 1e3;
             let t = std::time::Instant::now();
-            for change in breaker.fallen(false) {
+            for change in changes {
                 landed += change.models.len();
                 loose += change.wholes;
                 change.apply(&mut sim.world);
@@ -1311,14 +1330,21 @@ fn blast_test(
             bodies_most = bodies_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().bodies);
             wholes_most = wholes_most.max(sim.world.read::<voxel_sim::rubble::Fallen>().len());
             phys_most = phys_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms);
-            gas_most = gas_most.max(sim.world.resource::<voxel_sim::gas::GasStats>().step_ms);
+            let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+            gas_most = gas_most.max(g.step_ms);
+            shown_most = shown_most.max(g.shown_ms);
+            // (made again when it is another figure: every other step)
+            if g.shown_ms != shown_was {
+                shown_all += g.shown_ms;
+                shown_was = g.shown_ms;
+            }
         }
         steps_all += steps;
         let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
         let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
         log::info!(
-            "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
-            total / steps.max(1) as f32, dearest.0, dearest.1, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
+            "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms and their grids to show {shown_most:.1} ms ({:.2} ms a step) | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
+            total / steps.max(1) as f32, dearest.0, dearest.1, shown_all / steps.max(1) as f32, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
         );
     };
     for k in 0..n {
@@ -1329,8 +1355,8 @@ fn blast_test(
             log::warn!("blast {}: nothing within 600 m that way", k + 1);
             continue;
         };
+        // (its dust and smoke are let out with its change: `Change::apply`)
         breaker.dig(hit, 12.0, 22.0, 240);
-        scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, 12.0);
         // (LV_BLAST_STEPS: so many steps from one blast to the next, not
         // two seconds of them - 20 is three blasts a second. A dig is a
         // thread's work, some tenths of a second of the clock's time,
@@ -1373,10 +1399,11 @@ fn blast_test(
         "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_all} steps of {steps_all} took longer than a sixtieth of a second"
     );
     log::info!(
-        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid: {}",
+        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid and {:.1} s for digs' threads: {}",
         steps_all as f32 / 60.0,
         waited / 1e3,
-        if wall - waited / 1e3 > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
+        dug_wait / 1e3,
+        if wall - (waited + dug_wait) / 1e3 > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
     );
     Ok(())
 }
@@ -2861,9 +2888,9 @@ fn main() -> Result<()> {
             match args.dig_at.map(|at| (at, at)).or_else(|| breaker.look(cam_pos, dir, 600.0)) {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
+                    // (its dust and smoke - gases, in the simulation - are
+                    // let out with its change: `Change::apply`)
                     breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });
-                    // (its dust and smoke: gases, in the simulation)
-                    scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, args.dig);
                     // (and throws up what the viewer's dig does - when the
                     // simulation sets off: see LV_SIM_AFTER)
                     for (name, scale) in scene_sim::dig_throws(args.dig) {
@@ -3098,7 +3125,15 @@ fn main() -> Result<()> {
             // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn, to
             // tell what drawing them costs)
             if std::env::var_os("LV_NO_GAS_DRAW").is_none() {
-                renderer.set_gases(scene_sim::puffs(&out.0));
+                // (as far past the last step as this frame is: the gases
+                // are drawn between their last two states, as a viewer
+                // draws them)
+                let on = if frames_made > sim_after && frames_made <= sim_until {
+                    (frames_made % sim_every) as f32 / sim_every as f32
+                } else {
+                    1.0
+                };
+                renderer.set_gases(scene_sim::puffs(&out.0, on));
             }
             renderer.set_sheets(scene_sim::sheet_tiles(&out.0));
         }
@@ -3442,6 +3477,20 @@ fn main() -> Result<()> {
             // (with liquid lying in sheets: what laying it in costs, and
             // the rays up off water - both within `trace`)
             log::info!("of the trace: sheets laid in {:.3} ms, mirrored rays {:.3} ms", s.sheet, s.trace_parts[4]);
+        }
+        if s.effects > 0.0 {
+            // (what is drawn over the frame, part by part - and each
+            // part in the slowest hundredth of the frames by it)
+            let worst = |k: usize| {
+                let mut v: Vec<f64> = times.iter().map(|t| t.effects_parts[k]).collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)]
+            };
+            log::info!(
+                "of effects: the gases' picture {:.3} ms (p99 {:.3}), bodies {:.3}, the gases laid over the frame {:.3} (p99 {:.3}), particles {:.3}",
+                s.effects_parts[0], worst(0), s.effects_parts[1], s.effects_parts[2], worst(2),
+                (s.effects - s.effects_parts.iter().sum::<f64>()).max(0.0)
+            );
         }
         if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
             // diagnostic: per-frame pass times, one line a frame

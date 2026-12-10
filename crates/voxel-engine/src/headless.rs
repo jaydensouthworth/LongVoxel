@@ -3,7 +3,7 @@
 use crate::effects::Effects;
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::bodies::{BodyInstance, BodyRenderer};
-use crate::gas::{GasPuff, GasRenderer, GasView};
+use crate::gas::{GasPuff, GasRenderer, GasView, OverFrame};
 use crate::sheet::{SheetRenderer, SheetTile};
 use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
@@ -61,23 +61,24 @@ fn layout_change(
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
 }
 
-/// Copy the frame to `present` and draw `draws` over it there.
-#[allow(clippy::too_many_arguments)]
+/// Copy the frame to `present` and draw over it there what is drawn over
+/// a frame (`over`: bodies, gases, particles), if there is anything.
 fn overlay(
     d: &ash::Device,
     cb: vk::CommandBuffer,
     frame: vk::Image,
     present: &Image,
-    particles: &ParticleRenderer,
-    bodies: (&BodyRenderer, u32),
+    over: &OverFrame,
     dset: vk::DescriptorSet,
     parity: usize,
-    draws: &ParticleFrame,
+    mark: &dyn Fn(u32),
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-    if draws.is_empty() && bodies.1 == 0 {
+    if !over.any(parity) {
         return;
     }
+    over.record_layer(d, cb, dset, parity);
+    mark(0);
     let layers = vk::ImageSubresourceLayers {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: 0,
@@ -116,8 +117,7 @@ fn overlay(
         offset: vk::Offset2D::default(),
         extent,
     };
-    bodies.0.record(d, cb, dset, parity, present.view, area, bodies.1);
-    particles.record(d, cb, dset, parity, present.view, area, draws);
+    over.record(d, cb, dset, parity, present.view, area, mark);
     layout_change(
         d,
         cb,
@@ -136,9 +136,9 @@ impl HeadlessRenderer {
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )?;
-        let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
         let bodies = BodyRenderer::new(gpu, inner.set_layout(), HDR, vk::Extent2D { width, height })?;
-        let gas = GasRenderer::new(gpu, inner.gas_image())?;
+        let gas = GasRenderer::new(gpu, inner.gas_image(), inner.set_layout(), (width, height), HDR, bodies.depth_view())?;
+        let particles = ParticleRenderer::new(gpu, inner.set_layout(), gas.set_layout(), HDR)?;
         let (sheet_top, sheet_map) = inner.sheet_images();
         let sheet = SheetRenderer::new(gpu, sheet_top, sheet_map)?;
         let present = gpu.create_storage_image(
@@ -198,7 +198,8 @@ impl HeadlessRenderer {
         self.body_list = bodies;
     }
 
-    /// The puffs of gas to draw over the frames from now on.
+    /// The gases to draw over the frames from now on: the grids of them
+    /// there are (see `GasPuff`).
     pub fn set_gases(&mut self, puffs: Vec<GasPuff>) {
         self.gas_list = puffs;
     }
@@ -220,7 +221,6 @@ impl HeadlessRenderer {
             self.inner.wind_speed(),
             setup.clearance_vox * crate::VOXEL_SIZE_M,
         )?;
-        self.overlaid = !draws.is_empty() || !self.body_list.is_empty();
         self.frames += 1;
         Ok(draws)
     }
@@ -237,9 +237,11 @@ impl HeadlessRenderer {
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
-        let gases = self.gas.prepare(gas_parity, &view, &self.gas_list, self.inner.height as f32);
+        let gases = self.gas.prepare(gas_parity, &view, &self.gas_list);
         self.inner.set_gases(gases);
         let gas = &self.gas;
+        let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
+        self.overlaid = over.any(gas_parity);
         let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -249,11 +251,12 @@ impl HeadlessRenderer {
             gas.record_sends(d, cb, gas_parity);
             sheet.record_sends(d, cb, gas_parity);
             recorded = inner.record_beside(d, cb, setup, true, |parity, set| {
-                particles.record_sim(d, cb, set, parity, frame, &draws)
+                particles.record_sim(d, cb, set, parity, frame, &draws);
+                over.record_beside(d, cb, set, parity);
             });
             if let Ok(parity) = recorded {
-                inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
+                inner.timed_effects(d, cb, parity, true, |mark| {
+                    overlay(d, cb, inner.output().raw, present, &over, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -289,9 +292,11 @@ impl HeadlessRenderer {
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
-        let gases = self.gas.prepare(gas_parity, &view, &self.gas_list, self.inner.height as f32);
+        let gases = self.gas.prepare(gas_parity, &view, &self.gas_list);
         self.inner.set_gases(gases);
         let gas = &self.gas;
+        let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
+        self.overlaid = over.any(gas_parity);
         let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -307,12 +312,13 @@ impl HeadlessRenderer {
                 .record_packets(d, cb, 0, packets)
                 .and_then(|()| {
                     inner.record_beside(d, cb, setup, true, |parity, set| {
-                        particles.record_sim(d, cb, set, parity, frame, &draws)
+                        particles.record_sim(d, cb, set, parity, frame, &draws);
+                        over.record_beside(d, cb, set, parity);
                     })
                 });
             if let Ok(parity) = recorded {
-                inner.timed_effects(d, cb, parity, true, || {
-                    overlay(d, cb, inner.output().raw, present, particles, (bodies, body_count), inner.frame_set(parity), parity, &draws)
+                inner.timed_effects(d, cb, parity, true, |mark| {
+                    overlay(d, cb, inner.output().raw, present, &over, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
