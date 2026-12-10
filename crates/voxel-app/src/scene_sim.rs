@@ -2,6 +2,7 @@
 //! one place the two sides meet. (`voxel-sim` steps bodies and publishes
 //! where they are; `voxel-engine` draws bodies it is given.)
 
+use crate::live::Live;
 use anyhow::Result;
 use glam::{DVec3, Quat, Vec3};
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use voxel_engine::edit::Edited;
 use voxel_sim::data::BodyLibrary;
 use voxel_sim::ecs::World;
 use voxel_sim::gas::GasKinds;
-use voxel_sim::physics::{BodyBundle, Matters, PhysStats, RigidBody};
-use voxel_sim::runner::{SimHandle, Snapshot};
+use voxel_sim::physics::{BodyBundle, Matters, RigidBody};
+use voxel_sim::runner::Snapshot;
 use voxel_sim::shape::VoxelShape;
 use voxel_sim::voxels::Phase;
 use voxel_sim::VOXEL_M;
@@ -55,7 +56,8 @@ pub struct Simulated {
     pub library: BodyLibrary,
     /// The boxes of the world's voxels the simulation changes - rubble
     /// come to rest, liquid that has run: take them (`std::mem::take`)
-    /// and tell the streamer of each.
+    /// and tell the streamer of each. (Beside frames that is a [`Live`]'s
+    /// to do: `Live::changed`.)
     pub settled: voxel_scene::Changed,
     pub breaker: Breaker,
 }
@@ -64,7 +66,9 @@ pub struct Simulated {
 /// its own voxels and materials: `Scene::simulation`), with a [`Breaker`]
 /// for it. Everything that simulates a scene - the viewer, a picture
 /// with bodies in it, each of the simulation's tests - begins here, so
-/// that all of them step the same simulation.
+/// that all of them step the same simulation. (The first two hand it to
+/// a [`Live`], which steps it, or has it stepped, beside their frames; a
+/// test keeps it and steps it by hand.)
 ///
 /// (The breaker is made here and not by the scene because it is this
 /// program's still: it becomes the engine's when it moves beside the
@@ -1365,7 +1369,7 @@ fn whole_of(
     })
 }
 
-/// See [`SceneSim::cloth`].
+/// See [`Live::cloth`].
 pub fn hang_cloth(world: &mut World, lib: &BodyLibrary, at: Vec3, toward: Vec3) {
     let toward = Vec3::new(toward.x, 0.0, toward.z).normalize_or(Vec3::X);
     let across = Vec3::new(toward.z, 0.0, -toward.x);
@@ -1375,7 +1379,7 @@ pub fn hang_cloth(world: &mut World, lib: &BodyLibrary, at: Vec3, toward: Vec3) 
     }
 }
 
-/// See [`SceneSim::lump`].
+/// See [`Live::lump`].
 pub fn drop_lump(world: &mut World, lib: &BodyLibrary, at: Vec3) {
     if let Some(lump) = lib.lump("jelly", (at - Vec3::splat(0.5)).as_dvec3(), [4, 4, 4]) {
         world.spawn((lump,));
@@ -1543,90 +1547,35 @@ pub fn drop_heap(world: &mut World, n: u32, at: DVec3) {
     }
 }
 
-/// The simulation running beside the viewer.
-pub struct SceneSim {
-    pub handle: SimHandle,
-    pub library: BodyLibrary,
-    /// Every model bodies are drawn from: the library's, then those of
-    /// what has broken off the world (by slot).
-    models: std::cell::RefCell<Vec<Arc<VoxelShape>>>,
-    pub breaker: Breaker,
-    /// Boxes of the world that settled rubble has changed (see
-    /// [`Simulated::settled`]).
-    settled: voxel_scene::Changed,
-    thrown: std::cell::Cell<usize>,
-    /// Where the eye was when the simulation was last told (see `frame`).
-    eye: std::cell::Cell<Vec3>,
-    /// (diagnostic, asked of the environment once: see [`Undrawn`])
-    undrawn: Undrawn,
-}
-
-impl SceneSim {
-    /// The scene's simulation ([`simulation`]), set going on a thread of
-    /// its own.
-    pub fn start(scene: &Scene) -> Result<Self> {
-        let Simulated { sim, library, settled, breaker } = simulation(scene)?;
-        log::info!(
-            "simulation: {} kinds of body ({}), stepped {:.0} times a second on its own thread",
-            library.models.len(),
-            {
-                let mut n: Vec<&str> = library.by_name.keys().map(|s| s.as_str()).collect();
-                n.sort();
-                n.join(", ")
-            },
-            1.0 / sim.dt()
-        );
-        let models = std::cell::RefCell::new(library.models.clone());
-        Ok(Self {
-            handle: SimHandle::spawn(sim),
-            library,
-            models,
-            breaker,
-            settled,
-            thrown: std::cell::Cell::new(0),
-            eye: std::cell::Cell::new(Vec3::splat(f32::MAX)),
-            undrawn: Undrawn::asked(),
-        })
-    }
-
-    /// This frame's bodies and puffs of gas, and what the last step did.
-    pub fn frame(
-        &self,
-        cam: Vec3,
-        out: &mut Vec<BodyInstance>,
-        gases: &mut Vec<GasPuff>,
-        sheets: &mut Vec<voxel_engine::sheet::SheetTile>,
-    ) -> PhysStats {
-        let snap = self.handle.snapshot();
-        let alpha = snap.alpha(std::time::Instant::now());
-        instances(&snap, alpha, &self.models.borrow(), cam, self.undrawn, out);
-        *gases = puffs(&snap, alpha);
-        *sheets = sheet_tiles(&snap);
-        // (the gases are shown about the eye: said when it has moved)
-        if cam.distance(self.eye.get()) > 1.0 {
-            self.eye.set(cam);
-            let at = [cam.x, cam.y, cam.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
-            self.handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
-        }
-        snap.stats
+/// What the test viewer's keys do to the simulation a [`Live`] holds,
+/// each by way of whoever steps it (`Live::act`); nothing, where it holds
+/// none. (They are the test scene's, and are kept with it. The rest of
+/// what `SceneSim`, the simulation running beside the viewer, did - its
+/// thread, a frame's lists, the boxes that settled, a change handed over
+/// - is `Live`'s, which does it for a run without a window too.)
+impl Live {
+    /// What a look from `from` along `dir` meets within `reach` metres
+    /// ([`Breaker::look`]).
+    pub fn look(&self, from: Vec3, dir: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
+        self.breaker()?.look(from, dir, reach)
     }
 
     /// A spring at `at`: `m3_s` cubic metres of water a second from now on.
-    pub fn spring(&self, at: Vec3, m3_s: f32) {
-        self.handle.send(move |world| spring(world, at, m3_s));
+    pub fn spring(&mut self, at: Vec3, m3_s: f32) {
+        self.act(move |world| spring(world, at, m3_s));
     }
 
     /// A ball of water `radius` metres let go at `at` ([`pour`]).
-    pub fn pour(&self, at: Vec3, radius: f32) {
-        self.handle.send(move |world| {
+    pub fn pour(&mut self, at: Vec3, radius: f32) {
+        self.act(move |world| {
             pour(world, at, radius);
         });
     }
 
     /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
     /// hot as `heat` (see `voxel_sim::gas::emit`).
-    pub fn puff(&self, name: &'static str, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
-        self.handle.send(move |world| {
+    pub fn puff(&mut self, name: &'static str, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
+        self.act(move |world| {
             let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(name)).flatten();
             if let Some(kind) = kind {
                 voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, radius_m, heat);
@@ -1634,54 +1583,18 @@ impl SceneSim {
         });
     }
 
-    /// See [`set_sky`].
-    pub fn set_sky(&self, sun: Vec3, wind: Vec3) {
-        self.handle.send(move |world| set_sky(world, sun, wind));
-    }
-
-    /// The boxes of the world that have changed since this was last
-    /// asked, by rubble coming to rest: the streamer is to be told.
-    pub fn world_changes(&self) -> Vec<([i64; 3], [i64; 3])> {
-        std::mem::take(&mut *self.settled.lock().unwrap())
-    }
-
-    /// The models of what has broken off so far (slot, shape): what a
-    /// body renderer made anew has to be given again.
-    pub fn broken_off(&self) -> Vec<(usize, Arc<VoxelShape>)> {
-        let first = self.library.models.len();
-        self.models.borrow().iter().enumerate().skip(first).map(|(i, m)| (i - first, m.clone())).collect()
-    }
-
-    /// Hand a change to the simulation; what is left is the renderer's:
-    /// the box to tell the streamer of, and the models of the pieces (to
-    /// be set before the next frame is drawn).
-    pub fn change(&self, change: Change) -> ([i64; 3], [i64; 3], Vec<(usize, Arc<VoxelShape>)>) {
-        let (lo, hi, models) = (change.lo, change.hi, change.models.clone());
-        {
-            let mut all = self.models.borrow_mut();
-            for (slot, shape) in &models {
-                let index = self.library.models.len() + slot;
-                if all.len() <= index {
-                    let filler = shape.clone();
-                    all.resize(index + 1, filler);
-                }
-                all[index] = shape.clone();
-            }
-        }
-        self.handle.send(move |world: &mut World| change.apply(world));
-        (lo, hi, models)
-    }
-
-    /// Throw a body - the next kind each time - from `from` along `dir`.
-    pub fn throw(&self, from: Vec3, dir: Vec3) -> String {
-        let mut names: Vec<String> = self.library.by_name.keys().cloned().collect();
+    /// Throw a body from `from` along `dir`: of the `nth` kind there is,
+    /// counted round (the next kind each time, for whoever counts its
+    /// throws). Returns the kind's name.
+    pub fn throw(&mut self, nth: usize, from: Vec3, dir: Vec3) -> String {
+        let Some(library) = self.library() else { return String::new() };
+        let mut names: Vec<String> = library.by_name.keys().cloned().collect();
         names.sort();
-        let Some(name) = names.get(self.thrown.get() % names.len().max(1)).cloned() else { return String::new() };
-        self.thrown.set(self.thrown.get() + 1);
-        let (lib, kind) = (self.library.clone(), name.clone());
+        let Some(name) = names.get(nth % names.len().max(1)).cloned() else { return String::new() };
+        let (lib, kind) = (library.clone(), name.clone());
         let (at, vel) = ((from + dir * 1.5).as_dvec3(), dir * 9.0);
         let spin = Vec3::new(1.1, 0.4, -0.8);
-        self.handle.send(move |world: &mut World| {
+        self.act(move |world: &mut World| {
             if let Some(body) = lib.body(&kind, at, Quat::IDENTITY) {
                 world.spawn(body.with_velocity(vel, spin));
             }
@@ -1689,36 +1602,37 @@ impl SceneSim {
         name
     }
 
-    pub fn heap(&self, n: u32, at: Vec3) {
+    /// `n` bodies of every kind there is, let fall over `at` ([`drop_heap`]).
+    pub fn heap(&mut self, n: u32, at: Vec3) {
         let at = at.as_dvec3();
-        self.handle.send(move |world: &mut World| drop_heap(world, n, at));
+        self.act(move |world: &mut World| drop_heap(world, n, at));
     }
 
     /// A cloth two metres wide and three long, held by one edge on a
     /// rail at `at` (metres) that runs across the way `toward` (level),
     /// and let go lying out level toward it: it swings down and hangs.
-    pub fn cloth(&self, at: Vec3, toward: Vec3) {
-        let lib = self.library.clone();
-        self.handle.send(move |world: &mut World| hang_cloth(world, &lib, at, toward));
+    pub fn cloth(&mut self, at: Vec3, toward: Vec3) {
+        let Some(lib) = self.library().cloned() else { return };
+        self.act(move |world: &mut World| hang_cloth(world, &lib, at, toward));
     }
 
     /// A lump of jelly a metre each way, let fall from `at` (metres).
-    pub fn lump(&self, at: Vec3) {
-        let lib = self.library.clone();
-        self.handle.send(move |world: &mut World| drop_lump(world, &lib, at));
+    pub fn lump(&mut self, at: Vec3) {
+        let Some(lib) = self.library().cloned() else { return };
+        self.act(move |world: &mut World| drop_lump(world, &lib, at));
     }
 
     /// A bridge of planks from `from` to `to` ([`lay_bridge`]).
-    pub fn bridge(&self, from: Vec3, to: Vec3) {
-        let lib = self.library.clone();
-        self.handle.send(move |world: &mut World| {
+    pub fn bridge(&mut self, from: Vec3, to: Vec3) {
+        let Some(lib) = self.library().cloned() else { return };
+        self.act(move |world: &mut World| {
             lay_bridge(world, &lib, from, to);
         });
     }
 
     /// Take every body out of the world.
-    pub fn clear(&self) {
-        self.handle.send(|world: &mut World| {
+    pub fn clear_bodies(&mut self) {
+        self.act(|world: &mut World| {
             let all = world.read::<voxel_sim::physics::RigidBody>().entities().to_vec();
             for e in all {
                 world.despawn(e);

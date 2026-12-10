@@ -1,0 +1,683 @@
+//! One frame, for the window and for a run without one; and the one way
+//! a change to the world's voxels is told to whoever has to hear of it.
+//!
+//! `viewer.rs` and `main.rs` each wrote this for themselves: the camera
+//! said to the streamer and what it has ready taken, the simulation
+//! stepped or its last step asked for, its bodies, gases and sheets of
+//! liquid listed for the renderer, and what it has changed of the world,
+//! and what digs have broken off it, handed on - to the streamer, which
+//! builds that part of the tree again, to the renderer, whose picture of
+//! it is out of date, and to the simulation. A [`Live`] does it for both,
+//! and holds what it is done with: the streamer, and the scene's
+//! simulation if it runs one.
+//!
+//! The two did not write it alike in everything. What each did is kept
+//! as it did it, and every difference is a thing said here and not the
+//! way two files happened to be written: where the simulation is stepped
+//! ([`Run`]), how far a frame takes one that is stepped here ([`Pace`]),
+//! and what each caller says of the streamer and of its picture
+//! ([`Options`]).
+//!
+//! (It is `voxel-runtime`'s, when there is such a crate.)
+
+use crate::scene_sim::{self, Breaker, Change, Simulated, Undrawn};
+use anyhow::Result;
+use glam::Vec3;
+use std::sync::Arc;
+use voxel_engine::bodies::BodyInstance;
+use voxel_engine::gas::GasPuff;
+use voxel_engine::gpu_world::UPLOAD_SEGMENT;
+use voxel_engine::headless::HeadlessRenderer;
+use voxel_engine::renderer::TraceRenderer;
+use voxel_engine::sheet::SheetTile;
+use voxel_engine::stream::{Packet, Streamer};
+use voxel_engine::types::Camera;
+use voxel_sim::app::Sim;
+use voxel_sim::data::BodyLibrary;
+use voxel_sim::ecs::World;
+use voxel_sim::physics::PhysStats;
+use voxel_sim::runner::{SimHandle, SnapshotOut};
+use voxel_sim::shape::VoxelShape;
+
+/// What draws the world, as far as a frame here has to do with it: it is
+/// asked what its rays met too coarse, and told where the content of the
+/// voxels has changed. (The window's renderer; and the one a run without
+/// a window has, which is that one with what is drawn over a frame about
+/// it.)
+pub trait Picture {
+    /// See [`TraceRenderer::take_seen`].
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>);
+    /// See [`TraceRenderer::note_changed_box`].
+    fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]);
+}
+
+impl Picture for TraceRenderer {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+        TraceRenderer::take_seen(self, out)
+    }
+    fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        TraceRenderer::note_changed_box(self, lo, hi)
+    }
+}
+
+impl Picture for HeadlessRenderer {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+        self.inner.take_seen(out)
+    }
+    fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        HeadlessRenderer::note_changed_box(self, lo, hi)
+    }
+}
+
+/// What whoever makes the frames says of the streamer and of its picture.
+pub struct Options {
+    /// Keep the detail centred on the camera. (Off, `--no-stream`: the
+    /// tree stays as it was built, but for what is changed in it - that
+    /// is built again all the same.)
+    pub streaming: bool,
+    /// Tell the streamer what the renderer's rays met that was too
+    /// coarse. (A run without a window leaves it out with LV_NO_SEEN, a
+    /// diagnostic. The viewer has never read that switch.)
+    pub seen: bool,
+    /// Where the simulation has changed the world - rubble come to rest -
+    /// leave the picture's history alone: the streamer is told, and the
+    /// renderer is not. (The viewer's experiment, LV_QUIET_SETTLE. A run
+    /// without a window has never read that switch.)
+    pub quiet_settle: bool,
+}
+
+/// Where a scene's simulation is stepped. The two frames there were did
+/// four things differently, and each goes with this:
+///
+/// - *The order of a frame.* Stepped here, the simulation comes first -
+///   digs, the step, what it changed - and then the streamer is told
+///   where the camera is and its writes are taken. Beside a simulation
+///   on its own thread the streamer comes first. (Neither order is
+///   needed by anything read here: the streamer builds on its own
+///   thread, and what it is asked in a frame is never ready in the same
+///   one. Each is kept so that neither path's frames move.)
+/// - *Digs.* What a dig has done comes back from its thread some frames
+///   on. Stepped here, a frame that steps waits for every dig that is
+///   afoot before it does: a run without a window is to be the same
+///   every time, and what a dig cuts loose comes down some tenths of a
+///   second sooner there than it does for someone playing. Beside a
+///   simulation on its own thread a frame takes what has come, and never
+///   waits.
+/// - *The eye.* The gases are shown about the eye, and the simulation is
+///   told where it is: before every step where it is stepped here, and
+///   where it is on its own thread - each telling a message to that
+///   thread - when the eye has moved more than a metre.
+/// - *What is shown.* Stepped here, the bodies are where the last step
+///   left them, and the gases as far past it as the frame's caller says
+///   ([`Pace::Here`]). On its own thread, both are as far between the
+///   last two steps as the clock says at that moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// By whoever makes the frames, a step a frame at most: a run
+    /// without a window.
+    Here,
+    /// On a thread of its own, by the clock: the viewer.
+    Apart,
+}
+
+/// How far a frame takes the simulation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pace {
+    /// It is not this frame's to say: the simulation goes by the clock,
+    /// on its own thread ([`Run::Apart`]), or there is none. (One that
+    /// is stepped here stands still for such a frame.)
+    Clock,
+    /// Of a simulation stepped here ([`Run::Here`]; one on its own
+    /// thread does not read it). `step`: a step now, before the frame is
+    /// drawn. `on`: how far past its last step the gases are shown, in
+    /// steps - a run that steps every few frames only draws them between
+    /// their last two states, as a viewer does.
+    Here { step: bool, on: f32 },
+}
+
+/// Who changed the voxels: which is who has still to hear of it. The
+/// streamer always has, and so has the renderer, if one is named.
+pub enum Who {
+    /// The simulation itself - rubble come to rest, liquid that has run.
+    /// It is not told what it did.
+    Simulation,
+    /// A dig, or something built (`Breaker::fallen`, `Breaker::fill`).
+    /// The simulation is told all of it at once - the world there to be
+    /// asked about afresh, what lay near woken, the pieces that broke
+    /// off put in: `Change::apply`.
+    Breaker(Change),
+    /// Something written into the edit layer by hand, where no
+    /// simulation runs over it: the tests that dig for themselves
+    /// (`--sheet-truth`). There is no telling a simulation of a box
+    /// alone yet - what it has to hear is said by a `Change` - and one
+    /// that is running is not told, which is said in the log.
+    Hand,
+}
+
+/// A scene's simulation, as a [`Live`] holds it.
+struct Held {
+    run: Stepped,
+    /// The kinds of body there are to spawn, and their models.
+    library: BodyLibrary,
+    breaker: Breaker,
+    /// The boxes of the world the simulation changes, as it changes
+    /// them (see [`Simulated::settled`]).
+    settled: voxel_scene::Changed,
+    /// Every model bodies are drawn from: the library's, then those of
+    /// what has broken off the world (by slot).
+    models: Vec<Arc<VoxelShape>>,
+    /// Where the eye was when a simulation on its own thread was last
+    /// told.
+    eye: Vec3,
+}
+
+enum Stepped {
+    Here(Sim),
+    Apart(SimHandle),
+}
+
+/// What a frame is made with, between its camera and its renderer.
+pub struct Live {
+    // (the streamer first: it is the first to go)
+    streamer: Streamer,
+    options: Options,
+    /// (the cells the renderer's rays met too coarse, on their way to
+    /// the streamer)
+    seen: Vec<[u32; 2]>,
+    seen_turn: u32,
+    sim: Option<Held>,
+    /// (diagnostics, asked of the environment once: see [`Undrawn`], and
+    /// LV_NO_GAS_DRAW, which leaves the gases undrawn - to tell what
+    /// drawing them costs)
+    undrawn: Undrawn,
+    no_gases: bool,
+    /// The simulation's bodies as the last frame shows them (see
+    /// `scene_sim::instances`); none, with no simulation.
+    pub bodies: Vec<BodyInstance>,
+    /// ... its puffs of gas ...
+    pub gases: Vec<GasPuff>,
+    /// ... and the tiles of liquid lying in sheets.
+    pub sheets: Vec<SheetTile>,
+    /// What the step that frame shows cost, and what it stepped.
+    pub stats: PhysStats,
+}
+
+impl Live {
+    pub fn new(streamer: Streamer, options: Options) -> Self {
+        Self {
+            streamer,
+            options,
+            seen: Vec::new(),
+            seen_turn: 0,
+            sim: None,
+            undrawn: Undrawn::asked(),
+            no_gases: std::env::var_os("LV_NO_GAS_DRAW").is_some(),
+            bodies: Vec::new(),
+            gases: Vec::new(),
+            sheets: Vec::new(),
+            stats: PhysStats::default(),
+        }
+    }
+
+    /// The scene's simulation ([`scene_sim::simulation`]), to run beside
+    /// the frames from now on, where `run` says; with the sun and the
+    /// wind its gases are under (`scene_sim::set_sky`: set before
+    /// anything else is done to a simulation stepped here, and the first
+    /// thing sent to one on its own thread - as each caller did it).
+    pub fn simulate(&mut self, of: Simulated, run: Run, sun: Vec3, wind: Vec3) {
+        let Simulated { mut sim, library, settled, breaker } = of;
+        let models = library.models.clone();
+        let run = match run {
+            Run::Here => {
+                scene_sim::set_sky(&mut sim.world, sun, wind);
+                Stepped::Here(sim)
+            }
+            Run::Apart => {
+                log::info!(
+                    "simulation: {} kinds of body ({}), stepped {:.0} times a second on its own thread",
+                    library.models.len(),
+                    {
+                        let mut n: Vec<&str> = library.by_name.keys().map(|s| s.as_str()).collect();
+                        n.sort();
+                        n.join(", ")
+                    },
+                    1.0 / sim.dt()
+                );
+                let handle = SimHandle::spawn(sim);
+                handle.send(move |world| scene_sim::set_sky(world, sun, wind));
+                Stepped::Apart(handle)
+            }
+        };
+        self.sim = Some(Held { run, library, breaker, settled, models, eye: Vec3::splat(f32::MAX) });
+    }
+
+    /// The streamer, to ask (how much room the camera has, whether it
+    /// has caught up, what it has done). What is changed in the world is
+    /// not said to it here but to [`Live::changed`]. (One test makes its
+    /// frames itself, and says the camera to it and takes its writes by
+    /// hand: `--sheet-truth`.)
+    pub fn streamer(&self) -> &Streamer {
+        &self.streamer
+    }
+
+    /// Is there a simulation?
+    pub fn simulated(&self) -> bool {
+        self.sim.is_some()
+    }
+
+    /// What digs, builds and breaks in the simulation's world.
+    pub fn breaker(&self) -> Option<&Breaker> {
+        self.sim.as_ref().map(|held| &held.breaker)
+    }
+
+    /// The kinds of body the simulation has to spawn.
+    pub fn library(&self) -> Option<&BodyLibrary> {
+        self.sim.as_ref().map(|held| &held.library)
+    }
+
+    /// The simulation, if it is stepped here: to be read.
+    pub fn sim(&self) -> Option<&Sim> {
+        match self.sim.as_ref().map(|held| &held.run) {
+            Some(Stepped::Here(sim)) => Some(sim),
+            _ => None,
+        }
+    }
+
+    /// The simulation, if it is stepped here, with its breaker and its
+    /// kinds of body: for whoever sets things up in it by hand before
+    /// the frames begin.
+    pub fn here(&mut self) -> Option<(&mut Sim, &Breaker, &BodyLibrary)> {
+        match &mut self.sim {
+            Some(Held { run: Stepped::Here(sim), breaker, library, .. }) => Some((sim, breaker, library)),
+            _ => None,
+        }
+    }
+
+    /// Have `job` done to the simulation's world: at once, if it is
+    /// stepped here; before its next step, if it is on its own thread.
+    /// (Nothing, with no simulation.)
+    pub fn act(&mut self, job: impl FnOnce(&mut World) + Send + 'static) {
+        match self.sim.as_mut().map(|held| &mut held.run) {
+            Some(Stepped::Here(sim)) => job(&mut sim.world),
+            Some(Stepped::Apart(handle)) => handle.send(job),
+            None => {}
+        }
+    }
+
+    /// The models of what has broken off so far (slot, shape): what a
+    /// body renderer made anew has to be given again.
+    pub fn broken_off(&self) -> Vec<(usize, Arc<VoxelShape>)> {
+        let Some(held) = &self.sim else { return Vec::new() };
+        let first = held.library.models.len();
+        held.models.iter().enumerate().skip(first).map(|(i, m)| (i - first, m.clone())).collect()
+    }
+
+    /// One frame's worth of it, for the camera at `camera`: the
+    /// streamer told and its writes taken (they are returned: to be
+    /// applied, in order, before the frame is traced), the simulation
+    /// stepped if `pace` says so, or its last step asked for, its lists
+    /// made ([`Live::bodies`], `gases`, `sheets`, `stats`) and what has
+    /// changed in the world handed on ([`Live::changed`]). In which
+    /// order, and what else goes with where the simulation is stepped:
+    /// [`Run`].
+    ///
+    /// `landed` is called with each change a dig has made that shows,
+    /// before it is handed on: it is the caller's to give the models of
+    /// the pieces to what draws bodies (`Change::models`), to throw up
+    /// the rubble (`Change::thrown`), and to say what it likes of it.
+    pub fn frame<R: Picture>(
+        &mut self,
+        camera: &Camera,
+        pace: Pace,
+        renderer: &mut R,
+        landed: &mut dyn FnMut(&Change, &mut R) -> Result<()>,
+    ) -> Result<Vec<Packet>> {
+        match self.sim.as_ref().map(|held| &held.run) {
+            None => Ok(self.stream(camera, renderer)),
+            Some(Stepped::Here(_)) => {
+                let (step, on) = match pace {
+                    Pace::Here { step, on } => (step, on),
+                    Pace::Clock => (false, 1.0),
+                };
+                if step {
+                    // What digs have done, and what the simulation says
+                    // has lost the liquid that bore it (waited for: a
+                    // run without a window is to be the same every time
+                    // - what a dig cuts loose comes down some tenths of
+                    // a second sooner here than it does for someone
+                    // playing).
+                    self.land(true, renderer, landed)?;
+                    if let Some(Held { run: Stepped::Here(sim), .. }) = &mut self.sim {
+                        // (the gases are shown about the eye)
+                        let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
+                    }
+                    self.step(renderer);
+                } else {
+                    self.settled(renderer);
+                }
+                self.lists(camera.pos, on);
+                Ok(self.stream(camera, renderer))
+            }
+            Some(Stepped::Apart(_)) => {
+                let writes = self.stream(camera, renderer);
+                // ... and the simulation's bodies, where they are at this
+                // moment
+                self.lists(camera.pos, 0.0);
+                if let Some(Held { run: Stepped::Apart(handle), eye, .. }) = &mut self.sim {
+                    // (the gases are shown about the eye: said when it has moved)
+                    let cam = camera.pos;
+                    if cam.distance(*eye) > 1.0 {
+                        *eye = cam;
+                        let at = [cam.x, cam.y, cam.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
+                    }
+                }
+                self.settled(renderer);
+                // (what a dig has been found to have cut loose - a tree
+                // gone through at the trunk - leaves the world and comes
+                // down)
+                self.land(false, renderer, landed)?;
+                Ok(writes)
+            }
+        }
+    }
+
+    /// The streamer's part of a frame. LOD follows the camera; whatever
+    /// the streamer has ready is copied in at the top of the frame.
+    fn stream<R: Picture>(&mut self, camera: &Camera, renderer: &mut R) -> Vec<Packet> {
+        if self.options.streaming {
+            let p = camera.pos;
+            self.streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
+            let f = camera.basis().z_axis;
+            self.streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
+            // what the rays met that was too coarse (every fourth
+            // frame's: the streamer makes a pass thirty times a second)
+            self.seen_turn = self.seen_turn.wrapping_add(1);
+            if self.options.seen && self.seen_turn % 4 == 0 {
+                renderer.take_seen(&mut self.seen);
+                self.streamer.set_seen(&self.seen);
+            }
+        }
+        self.streamer.drain_some(UPLOAD_SEGMENT as usize / 2)
+    }
+
+    /// What the frame shows of the simulation: its bodies seen from
+    /// `cam`, its gases, its sheets, and what its last step cost. `on`:
+    /// see [`Pace::Here`].
+    fn lists(&mut self, cam: Vec3, on: f32) {
+        let Some(held) = &self.sim else { return };
+        // (the step that is shown, how far between its two poses each
+        // body is, and how far past it the gases are)
+        let taken;
+        let (snap, alpha, on) = match &held.run {
+            Stepped::Here(sim) => (&sim.world.resource::<SnapshotOut>().0, 1.0, on),
+            Stepped::Apart(handle) => {
+                taken = handle.snapshot();
+                let alpha = taken.alpha(std::time::Instant::now());
+                (&*taken, alpha, alpha)
+            }
+        };
+        scene_sim::instances(snap, alpha, &held.models, cam, self.undrawn, &mut self.bodies);
+        if !self.no_gases {
+            self.gases = scene_sim::puffs(snap, on);
+        }
+        self.sheets = scene_sim::sheet_tiles(snap);
+        self.stats = snap.stats;
+    }
+
+    /// One step of a simulation that is stepped here, and what it
+    /// changed of the world handed on: what a frame that steps does,
+    /// and what a run does by itself to let things come to rest before
+    /// its first frame. (A simulation on its own thread steps itself:
+    /// of that one, only what it has changed is handed on.)
+    pub fn step<R: Picture>(&mut self, renderer: &mut R) {
+        if let Some(Held { run: Stepped::Here(sim), .. }) = &mut self.sim {
+            sim.step();
+        }
+        self.settled(renderer);
+    }
+
+    /// The boxes of the world the simulation has changed since this was
+    /// last asked (rubble that came to rest is world again: draw it so).
+    fn settled<R: Picture>(&mut self, renderer: &mut R) {
+        let Some(held) = &self.sim else { return };
+        let boxes = std::mem::take(&mut *held.settled.lock().unwrap());
+        for (lo, hi) in boxes {
+            // (experiment: LV_QUIET_SETTLE leaves the picture's history
+            // alone where rubble has settled - `Options::quiet_settle`)
+            let renderer = if self.options.quiet_settle { None } else { Some(&mut *renderer) };
+            self.changed(lo, hi, Who::Simulation, renderer);
+        }
+    }
+
+    /// What digs have done since this was last asked (`Breaker::fallen`:
+    /// each dig's own change and, after it, what it was found to have
+    /// cut loose), handed on. `wait` for every dig still going, or take
+    /// what has come. `landed`: see [`Live::frame`].
+    pub fn land<R: Picture>(
+        &mut self,
+        wait: bool,
+        renderer: &mut R,
+        landed: &mut dyn FnMut(&Change, &mut R) -> Result<()>,
+    ) -> Result<()> {
+        let Some(held) = &self.sim else { return Ok(()) };
+        for change in held.breaker.fallen(wait) {
+            // (a dig that cut nothing loose: for the simulation alone)
+            if change.nothing() {
+                self.tell(change);
+                continue;
+            }
+            landed(&change, renderer)?;
+            self.changed(change.lo, change.hi, Who::Breaker(change), Some(&mut *renderer));
+        }
+        Ok(())
+    }
+
+    /// The content of the voxels `lo..=hi` (the detailed tree's) is
+    /// other than it was, and `who` made it so. Everyone who has to hear
+    /// of it hears of it here, and nowhere else: the streamer, which
+    /// builds what the tree holds of them again; the renderer, if one is
+    /// named, whose picture of them is of what was there (it is left out
+    /// where the picture is to be left alone); and the simulation, if it
+    /// was not the simulation's own doing.
+    pub fn changed<R: Picture>(&mut self, lo: [i64; 3], hi: [i64; 3], who: Who, renderer: Option<&mut R>) {
+        self.streamer.rebuild(0, lo, hi);
+        if let Some(renderer) = renderer {
+            renderer.note_changed_box(lo, hi);
+        }
+        match who {
+            Who::Simulation => {}
+            Who::Breaker(change) => {
+                // (the models of its pieces: a body the simulation makes
+                // of one names it by its slot, and is drawn once the
+                // model is known here)
+                if let Some(held) = &mut self.sim {
+                    for (slot, shape) in &change.models {
+                        let index = held.library.models.len() + slot;
+                        if held.models.len() <= index {
+                            held.models.resize(index + 1, shape.clone());
+                        }
+                        held.models[index] = shape.clone();
+                    }
+                }
+                self.tell(change);
+            }
+            Who::Hand => {
+                if self.sim.is_some() {
+                    log::warn!("voxels changed by hand beside a simulation, which has not been told of it");
+                }
+            }
+        }
+    }
+
+    /// The simulation's part of a change: applied at once where it is
+    /// stepped here, sent to its thread where it is not.
+    fn tell(&mut self, change: Change) {
+        match self.sim.as_mut().map(|held| &mut held.run) {
+            Some(Stepped::Here(sim)) => change.apply(&mut sim.world),
+            Some(Stepped::Apart(handle)) => handle.send(move |world: &mut World| change.apply(world)),
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use voxel_engine::source::VoxelSource;
+    use voxel_engine::stream::{StreamInit, TreeDesc};
+    use voxel_engine::world::{build_world, BuildParams};
+    use voxel_scene::{Overrides, Project, Registry, Scene};
+
+    /// What a test has for a renderer: it keeps what it is told.
+    #[derive(Default)]
+    struct Told {
+        noted: Vec<([i64; 3], [i64; 3])>,
+        asked: usize,
+    }
+
+    impl Picture for Told {
+        fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+            out.clear();
+            self.asked += 1;
+        }
+        fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+            self.noted.push((lo, hi));
+        }
+    }
+
+    /// The yard, and a `Live` with a streamer over its tree - built here,
+    /// coarsely, with no GPU and nothing of the cache.
+    fn yard(quiet_settle: bool) -> (Scene, Live, Camera) {
+        let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
+        let at = scene.anchor().map(|m| m as f64);
+        let gen_angle = 0.004;
+        let source: Arc<dyn VoxelSource + Send + Sync> = scene.voxels().unwrap();
+        let world = build_world(
+            source.as_ref(),
+            &BuildParams { depth, anchor_vox: at.map(|m| m / voxel_m), gen_angle, prefabs: None },
+            scene.materials(),
+        );
+        let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+        let streamer = Streamer::new(StreamInit {
+            normals,
+            mats_used: world.material_count as u32,
+            node_cap: world.nodes.len() as u32 * 2 + (1 << 20),
+            mat_cap: world.material_count as u32 * 2 + (16 << 20),
+            trees: vec![TreeDesc {
+                root: 0,
+                depth,
+                source,
+                units_per_m: 1.0 / voxel_m,
+                offset: [0.0; 3],
+                prefabs: world.prefabs.clone(),
+            }],
+            nodes: world.nodes,
+            registry: scene.materials().clone(),
+            gen_angle,
+            built_for: at,
+            hysteresis: None,
+        });
+        let camera = Camera { pos: Vec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
+        (scene, Live::new(streamer, Options { streaming: true, seen: true, quiet_settle }), camera)
+    }
+
+    /// Frames that step the simulation themselves, as a run without a
+    /// window makes them, and a dig beside them: its change is waited
+    /// for and comes with the first frame; the models of its pieces are
+    /// known, and the pieces drawn; they come to rest and are ground
+    /// again; and of the dig and of each thing that settled the streamer
+    /// and the renderer are told - the renderer not of what settled,
+    /// where that is to be left alone.
+    #[test]
+    fn a_dig_beside_frames_that_step() {
+        for quiet in [false, true] {
+            let (scene, mut live, camera) = yard(quiet);
+            live.simulate(scene_sim::simulation(&scene).unwrap(), Run::Here, Vec3::Y, Vec3::ZERO);
+            let mut picture = Told::default();
+            // (of each change that landed: on which frame, the slots of
+            // its pieces' models, and whether it was the dig's own)
+            let mut landed: Vec<(u32, Vec<usize>, bool)> = Vec::new();
+            live.breaker().unwrap().dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+            let (mut most, mut settled_by) = (0, None);
+            // ten seconds of them
+            for frame in 0..600u32 {
+                live.frame(&camera, Pace::Here { step: true, on: 0.0 }, &mut picture, &mut |change, _| {
+                    landed.push((frame, change.models.iter().map(|m| m.0).collect(), change.dug.is_some()));
+                    Ok(())
+                })
+                .unwrap();
+                most = most.max(live.bodies.len());
+                if most > 0 && live.bodies.is_empty() && settled_by.is_none() {
+                    settled_by = Some(frame);
+                }
+            }
+            assert!(!landed.is_empty() && landed[0].0 == 0 && landed[0].2, "the dig's own change was not waited for: {landed:?}");
+            let pieces: Vec<usize> = landed.iter().flat_map(|l| l.1.iter().copied()).collect();
+            assert!(!pieces.is_empty(), "nothing broke off");
+            let known: Vec<usize> = live.broken_off().iter().map(|m| m.0).collect();
+            assert!(pieces.iter().all(|slot| known.contains(slot)), "a piece's model is not known: {pieces:?} of {known:?}");
+            assert!(most > 0, "no piece was drawn as a body");
+            assert!(settled_by.is_some() && live.stats.bodies == 0, "the pieces are bodies yet: {:?}", live.stats);
+            // (the renderer hears of each change a dig made; and of each
+            // box that settled, unless that is to be left alone)
+            if quiet {
+                assert_eq!(picture.noted.len(), landed.len());
+            } else {
+                assert!(picture.noted.len() > landed.len(), "nothing that settled was said to the renderer");
+            }
+            // ... and the streamer was told, and has built it again
+            let began = std::time::Instant::now();
+            while live.streamer().stats().rebuilt.load(Relaxed) == 0 && began.elapsed().as_secs() < 20 {
+                live.frame(&camera, Pace::Here { step: false, on: 1.0 }, &mut picture, &mut |_, _| Ok(())).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(live.streamer().stats().rebuilt.load(Relaxed) > 0, "the streamer built nothing again");
+            // (what the rays met is asked for every fourth frame)
+            assert!(picture.asked >= 150);
+        }
+    }
+
+    /// The viewer's frames, with the simulation on a thread of its own,
+    /// and a dig beside them: nothing is waited for; the dig lands some
+    /// frames on, its pieces' models are known by then, and the pieces
+    /// are drawn as bodies once the simulation has been told of them;
+    /// and what a key does to the simulation reaches it.
+    #[test]
+    fn a_dig_beside_a_simulation_on_its_own_thread() {
+        let (scene, mut live, camera) = yard(false);
+        live.simulate(scene_sim::simulation(&scene).unwrap(), Run::Apart, Vec3::Y, Vec3::ZERO);
+        assert!(live.sim().is_none() && live.here().is_none() && live.simulated());
+        let mut picture = Told::default();
+        live.breaker().unwrap().dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+        let (mut landed, mut shown, mut frames) = (0, 0, 0);
+        let began = std::time::Instant::now();
+        while (landed == 0 || shown == 0) && began.elapsed().as_secs() < 30 {
+            live.frame(&camera, Pace::Clock, &mut picture, &mut |change, _| {
+                landed += change.models.len();
+                Ok(())
+            })
+            .unwrap();
+            shown = shown.max(live.bodies.len());
+            frames += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(landed > 0, "the dig never landed");
+        assert!(shown > 0, "none of its {landed} pieces was drawn as a body");
+        assert!(live.broken_off().len() >= shown.min(landed));
+        assert!(!picture.noted.is_empty(), "the renderer was not told of the dig");
+        assert_eq!(picture.asked, frames / 4);
+        // J: every body taken out
+        live.clear_bodies();
+        let began = std::time::Instant::now();
+        while !live.bodies.is_empty() && began.elapsed().as_secs() < 30 {
+            live.frame(&camera, Pace::Clock, &mut picture, &mut |_, _| Ok(())).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(live.bodies.is_empty(), "bodies are drawn after they were cleared");
+    }
+}
