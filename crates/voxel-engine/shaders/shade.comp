@@ -102,6 +102,8 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         vec3 n = waterNormal(p, dir, dist);
         float c = clamp(dot(-dir, n), 0.0, 1.0);
         float fres = m.f0 + (1.0 - m.f0) * pow(1.0 - c, 5.0);
+        // (less, where whoever laid the water in says so: GBUF_DIM)
+        fres *= 1.0 - float((word >> 6) & 63u) * (1.0 / 63.0);
         vec3 r = reflect(dir, n);
         r.y = abs(r.y);
         // (the sun's own image is far brighter than anything a frame of
@@ -161,9 +163,15 @@ float sways = 0.0;
 // sixteen that kept its history as a thing at rest does showed what the
 // puff had been - see resolve.comp, `throughGas`.)
 float throughGas = 0.0;
+// (... and whether through liquid lying in a sheet that is changing: 4
+// more - sheet.comp's GBUF_RUNS. A number of its own: said as the gas's
+// 2, a puff of smoke anywhere in the scene made the resolve hold the
+// pixels beside running water as tightly to their neighbours as it holds
+// those beside gas.)
+float runs = 0.0;
 void emit(vec3 col, float code) {
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas));
-    else imageStore(rayColor, gAt, vec4(col, sways + throughGas));
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas + runs));
+    else imageStore(rayColor, gAt, vec4(col, sways + throughGas + runs));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
 }
 
@@ -190,8 +198,8 @@ void main() {
     uint kind = g.r >> 30;
     sways = float(g.a & GBUF_SWAYS);
     // (liquid lying in a sheet that is changing - sheet.comp - is to the
-    // resolve what gas is: never the same from one frame to the next)
-    if ((g.a & GBUF_RUNS) != 0u) throughGas = 2.0;
+    // resolve as gas is: never the same from one frame to the next)
+    if ((g.a & GBUF_RUNS) != 0u) runs = 4.0;
     vec3 dir = pixelRay(pix);
     vec3 a = vec3(float(g.r & 1023u), float((g.r >> 10) & 1023u),
                   float((g.r >> 20) & 1023u)) * (1.0 / 1023.0);
@@ -281,7 +289,7 @@ void main() {
         // film down a hillside, darker and with a shine to it. (Drawn as
         // the water it is, a few centimetres of it on a slope were
         // stripes of water and of ground along the contours: sheet.glsl,
-        // `sheetThin`.)
+        // `sheetAt`.)
         if (!clear) wet = max(wet, float((g.a & GBUF_WET) >> 1) * (1.0 / 7.0));
         float ndl = dot(n, pc.sun.xyz);
         float diff;
@@ -353,6 +361,15 @@ void main() {
             // the bed's contours, drawn on the lake in stripes - plainest
             // in a cloud's shadow, where the sky's light is most of it.
             float sunOnWater = n.y > 0.7 ? sunVis : open.x;
+            // (Liquid laid in from a sheet is lit by a texel on its own
+            // surface, whatever its bed faces - sheet.comp - and that
+            // texel's sun is the water's. Running down a bank it has a
+            // bed of risers, and looked up at from below nothing else is
+            // met: in a wood's shade the water above the eye's height
+            // was sunlit, every ray to it ending on a face that looks
+            // sideways or down, and the same water just below that
+            // height was in the shade - a line across the picture.)
+            if ((g.a & GBUF_SHEET) != 0u) sunOnWater = sunVis;
             if (eyeInClear()) {
                 // From under the water. What is met is the bed, with
                 // water all the way to it - or something out in the air,
@@ -390,9 +407,11 @@ void main() {
         if (pc.gasN.x > 0.0 && gasTook > 0.015) {
             throughGas = 2.0;
             // (and for the pixels beside it, which read its depth and
-            // not its colour: the depth's lowest bit)
+            // not its colour: the depth's lowest bit - and the bit above
+            // it clear, which set says the same of a sheet of liquid
+            // that is changing: sheet.comp)
             if (pp.list == 0u) {
-                imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(imageLoad(tRay, gAt).r) | 1u)));
+                imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(imageLoad(tRay, gAt).r) | 1u) & ~2u)));
             }
         }
     }

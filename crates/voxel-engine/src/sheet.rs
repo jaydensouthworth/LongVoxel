@@ -46,7 +46,8 @@ const BANK: u16 = 4;
 const FILMS: u16 = 8;
 const QUIET: u16 = 16;
 /// Liquid thinner than this (metres: three quarters of a voxel) has no
-/// side for a ray to go in by and out of again that would show.
+/// side for a ray to go in by and out of again that would show - nor has
+/// a film, whatever its depth: no surface is drawn of one.
 const SHALLOW: f32 = 0.75 * crate::VOXEL_SIZE_M;
 /// ... and a surface that falls further than this from one cell to the
 /// next has one (metres: `sheet.comp`'s STEP_MOST).
@@ -67,7 +68,12 @@ const TAKEN: u32 = 4;
 /// - liquid of the sheet's own lies on it, deep enough to be drawn as a
 ///   surface: `top` is that surface, `deep` how deep it lies;
 /// - a **film** lies on it, too thin to draw as a surface (`film`): `top`
-///   and `deep` as before - the ground there is drawn wet;
+///   and `deep` as before - the ground there is drawn wet. Which cells
+///   are films is whoever simulates the sheet's to say, and the pass
+///   draws by it: no surface over a film, one over everything else that
+///   has a `top` - with the line between a film and its neighbour that
+///   is none laid where the liquid is about a voxel deep, their depths
+///   weighed, and not along the cells' edge (`sheet.glsl`, `sheetAt`);
 /// - the world's own body stands over it, still in the tree (`held`):
 ///   `top` is that body's level and `deep` its depth, so that a sheet
 ///   beside it comes down to it and not to a wall;
@@ -106,6 +112,27 @@ pub struct SheetTile {
     /// (For a later stage: the tree's own liquid over this tile is no
     /// longer there. Always false for now.)
     pub taken: bool,
+}
+
+/// What a tile's heights in the image are counted from, and whether it is
+/// a plane to the pass: one level all over, and no film in it (a level
+/// tile is every cell under liquid that rounds to one voxel - which a
+/// film on a meadow all but flat can be too, and over a film no surface
+/// is drawn).
+///
+/// Of a tile that is not, a whole number of [`UNIT`]s at or under its
+/// lowest surface: a cell that has not moved is then the same number in
+/// the image whatever the lowest cell does. (Counted from the lowest
+/// surface as it came, every cell of the tile was rounded afresh when
+/// that one cell moved - up to two millimetres each way, enough to take
+/// a column whose surface stood at the middle between two voxels a voxel
+/// up or down with nothing near it having changed: what holding a cell's
+/// surface until the liquid has moved clear of it is there to prevent.)
+fn base(t: &SheetTile) -> (f32, bool) {
+    match t.level {
+        Some(level) if t.film.iter().all(|&row| row == 0) => (level, true),
+        _ => ((t.span[0] / UNIT).floor() * UNIT, false),
+    }
 }
 
 struct Slot {
@@ -254,8 +281,9 @@ impl SheetRenderer {
                     // And one level all over is the tile's own to say - it
                     // was found here, every frame, by looking at all 4,096
                     // heights of every tile shown.)
-                    let bits = t.level.is_some() as u32 * LEVEL | t.runs as u32 * RUNS | t.taken as u32 * TAKEN;
-                    state.said = [t.level.unwrap_or(t.span[0]), t.span[1], bits as f32];
+                    let (lo, plane) = base(t);
+                    let bits = plane as u32 * LEVEL | t.runs as u32 * RUNS | t.taken as u32 * TAKEN;
+                    state.said = [lo, t.span[1], bits as f32];
                 }
             }
             // (not shown until its cells have gone at least once: what is
@@ -321,7 +349,9 @@ impl SheetRenderer {
     ///   is none, as deep as the deepest beside it: by this the pass
     ///   tells water with a bank from a film too thin to draw, and a film
     ///   is thin at its edge as in its middle;
-    /// - its bits: the tree holds it; a film; a bank; and two that say
+    /// - its bits: the tree holds it; a film (said of a bank too, if all
+    ///   the liquid beside it is one: the bank of a film is no shore to
+    ///   draw a surface up to); a bank; and two that say
     ///   where the pass need not walk a ray for liquid it went through
     ///   and out of again. A ray comes out of liquid by a side of it: where
     ///   liquid as deep as [`SHALLOW`] ends - the cell beside it has less,
@@ -334,7 +364,7 @@ impl SheetRenderer {
     fn cells(t: &SheetTile, to: &mut [u8]) {
         let n = SHEET_TILE as i64;
         // (what the map says its heights are counted from)
-        let lo = t.level.unwrap_or(t.span[0]);
+        let (lo, _) = base(t);
         let bit = |b: &[u64; 64], x: i64, z: i64| b[z as usize] >> x & 1 == 1;
         // Where liquid lies deep enough to have a side that would show, a
         // row of cells a word; of those, the cells where it has one - not
@@ -346,7 +376,7 @@ impl SheetRenderer {
         let mut deep = [0u64; 64];
         for c in 0..(n * n) as usize {
             let (x, z) = (c as i64 % n, c as i64 / n);
-            if t.top[c].is_finite() && (t.deep[c] >= SHALLOW || bit(&t.held, x, z)) {
+            if t.top[c].is_finite() && !bit(&t.film, x, z) && (t.deep[c] >= SHALLOW || bit(&t.held, x, z)) {
                 deep[z as usize] |= 1 << x;
             }
         }
@@ -373,9 +403,11 @@ impl SheetRenderer {
         for c in 0..(n * n) as usize {
             let h = t.top[c];
             let (x, z) = (c as i64 % n, c as i64 / n);
-            let (held, film) = (bit(&t.held, x, z), bit(&t.film, x, z));
+            let (held, mut film) = (bit(&t.held, x, z), bit(&t.film, x, z));
             let bank = h.is_finite() && !held && t.deep[c] <= 0.0;
             let (mut most, mut beside) = (h, 0f32);
+            // (a bank: is there liquid beside it, and any that is no film?)
+            let (mut wet, mut drawn) = (false, false);
             let from_edge = x.min(z).min(n - 1 - x).min(n - 1 - z);
             let films = from_edge >= 1 && !bit(&beside1, x, z);
             let quiet = from_edge >= QUIET_REACH as i64 && !bit(&beside4, x, z);
@@ -387,12 +419,19 @@ impl SheetRenderer {
                         if t.top[a].is_finite() {
                             most = most.max(t.top[a]);
                             beside = beside.max(t.deep[a]);
+                            if t.deep[a] > 0.0 {
+                                wet = true;
+                                drawn |= !bit(&t.film, ax, az);
+                            }
                         }
                     }
                 }
             }
             if from_edge == 0 {
                 most += 0.5;
+            }
+            if bank {
+                film = wet && !drawn;
             }
             let units = |m: f32| (m / UNIT + 0.5).clamp(0.0, NONE as f32 - 1.0) as u16;
             let word: [u16; 4] = if h.is_finite() {
@@ -560,5 +599,63 @@ mod tests {
         assert_eq!((h[0], h[2], h[3]), (0, 3200, HELD));
         // (a tile's edge cells allow half a metre for what stands beyond)
         assert_eq!(word(&bytes, 0, 7)[1], 512 + 128);
+    }
+
+    #[test]
+    fn the_bank_of_a_film_is_a_films() {
+        // a film along x = 20 with a bank to each side of it, and water a
+        // metre deep at x = 40 with one: the first banks say film (no
+        // surface is drawn up to them), the last does not
+        let (mut top, mut deep) = (vec![f32::NEG_INFINITY; 4096], vec![0.0f32; 4096]);
+        let mut film = [0u64; 64];
+        for z in 0..64 {
+            for x in [19, 20, 21] {
+                top[x + 64 * z] = 50.0 + z as f32 * 0.1;
+            }
+            deep[20 + 64 * z] = 0.02;
+            film[z] |= 1 << 20;
+            top[40 + 64 * z] = 60.0;
+            deep[40 + 64 * z] = 1.0;
+            top[41 + 64 * z] = 60.0;
+        }
+        let t = tile(top, deep, [0; 64], film);
+        let mut bytes = vec![0u8; SLOT_BYTES];
+        SheetRenderer::cells(&t, &mut bytes);
+        assert_eq!(word(&bytes, 19, 30)[3] & (FILM | BANK), FILM | BANK);
+        assert_eq!(word(&bytes, 21, 30)[3] & (FILM | BANK), FILM | BANK);
+        assert_eq!(word(&bytes, 20, 30)[3] & (FILM | BANK), FILM);
+        assert_eq!(word(&bytes, 41, 30)[3] & (FILM | BANK), BANK);
+        // (and a film has no side for a ray to go in by: none of these
+        // cells is one a ray is walked through)
+        assert_eq!(word(&bytes, 20, 30)[3] & FILMS, FILMS);
+    }
+
+    #[test]
+    fn a_cell_that_has_not_moved_is_the_same_number_whatever_the_lowest_does() {
+        // two cells; the lower moves by a millimetre and a bit, the upper
+        // stays where it is - in the middle between two of the image's
+        // units over where the lower one first stood
+        let cells = |low: f32| {
+            let (mut top, mut deep) = (vec![f32::NEG_INFINITY; 4096], vec![0.0f32; 4096]);
+            top[0] = low;
+            deep[0] = 0.5;
+            top[1] = 1200.0 + 7.5 * UNIT;
+            deep[1] = 0.5;
+            let t = tile(top, deep, [0; 64], [0; 64]);
+            let mut bytes = vec![0u8; SLOT_BYTES];
+            SheetRenderer::cells(&t, &mut bytes);
+            (base(&t).0, word(&bytes, 1, 0)[0])
+        };
+        let (lo_a, a) = cells(1200.0 + 0.1 * UNIT);
+        let (lo_b, b) = cells(1200.0 + 0.6 * UNIT);
+        assert_eq!(lo_a + a as f32 * UNIT, lo_b + b as f32 * UNIT);
+        // (a plane is one with no film in it)
+        let mut t = tile(vec![100.0; 4096], vec![1.0; 4096], [0; 64], [0; 64]);
+        t.level = Some(100.0);
+        assert_eq!(base(&t), (100.0, true));
+        let mut film = [0u64; 64];
+        film[3] = 1 << 9;
+        t.film = Arc::new(film);
+        assert_eq!(base(&t), (100.0, false));
     }
 }

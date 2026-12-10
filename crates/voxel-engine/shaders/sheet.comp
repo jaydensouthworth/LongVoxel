@@ -25,12 +25,44 @@
 // between, the voxels of each cell it came near: 0.18 ms of a frame for
 // a stream over a third of the picture with a sixteenth of it traced,
 // 0.57 with a quarter - and no limit to one ray's steps, with the group
-// waiting for its longest.) What that leaves out is a ray that went
-// through liquid and came out of it again - through the corner of a step,
-// the far edge of a pool - or ended in no ground at all. Near the eye
-// only: of one that met ground, two looks back along it; of one that
-// rose into the sky, a walk of its first metres, for so many steps
-// (`nearWalk`). See `main`.
+// waiting for its longest.)
+//
+// A ray that ended under a surface it did not come down through - the
+// surface stands higher than the eye, liquid on a hillside seen from
+// below it or from the side; or the level it backed up to is that of a
+// step further up, and where it crossed that level it was still in the
+// air - came in by a side of the liquid: a riser, a wall. Where, is
+// looked for between a place it is known to have been in the air and one
+// it is known to have been under: back from where it ended by a quarter
+// of a metre, by twice that, by four times, until it is in the air (or
+// back at the eye); and what lies between halved, down to the voxel
+// column. (Such a ray was not drawn at all - the pass asked only how a
+// ray had come down to the level over where it ended: a flood that was
+// teal from twelve metres up was a dry meadow from the foot of its
+// slope, and a stream looked up at from below it was not there.)
+//
+// What all that leaves out is a ray that went through liquid and came
+// out of it again - through the corner of a step, the far edge of a pool
+// - or ended in no ground at all. Near the eye only: of one that met
+// ground, two looks back along it; of one that rose into the sky, a walk
+// of its first metres, for so many steps (`nearWalk`). See `main`.
+//
+// And a tile that is one level all over is a plane, known from the map
+// alone: a ray that ended under it and came down through it in the same
+// tile needs no cell of it read to say where.
+//
+// What it costs, 2026-12-10, in ms of a frame with a sixteenth of the
+// image traced and with a quarter (and what it cost before sides were
+// looked for, when it drew less): a stream of 3 m3/s over a third of the
+// picture 0.084 and 0.26 (0.070, 0.20); one of 30 m3/s seen from below
+// it 0.135 at a sixteenth (0.102); a flood's pond over a tenth of the
+// picture, from 75 m up, 0.065 and 0.17 (0.050, 0.12); a flood metres
+// deep on a slope over all of it, looked down on, 0.13 and 0.42 (0.092,
+// 0.28); level tiles over all of it 0.19 and 0.48. Dearer by a third
+// where the picture is the same water as before, and which lines of it
+// that third is, is not known: with the search for a side switched off,
+// or the plane's question, or the halving made coarser, the flood cost
+// the same 0.13.
 //
 // The sample, as the lake's is:
 // - How far it went through the liquid is what a ray bent at the surface
@@ -51,7 +83,7 @@
 //   and a sheet with nothing behind it but sky is drawn.
 //
 // And where it ends: liquid too thin to draw as a surface makes the
-// ground under it wet (shade.comp) - see `sheetThin`.
+// ground under it wet (shade.comp) - see `sheetAt`.
 
 #extension GL_GOOGLE_include_directive : enable
 
@@ -103,48 +135,6 @@ Wet sheetColumn(ivec2 vc) {
     return sheetAt(pc.sheetMap.xy + (vec2(vc) + 0.5) * VOXEL_M, true);
 }
 
-// A ray that was in the air at `t0` and under a surface at `t1` (metres
-// along it), and not through that surface's top: the column by whose side
-// it came in, looked for a voxel at a time from `t0`. Returns where
-// (`t1` if the steps run out), and sets `top` if the side is no more than
-// a step; `at`: the sheet there.
-float sideBetween(float t0, float t1, inout bool top, inout Wet at) {
-    vec2 v0 = -pc.sheetMap.xy / VOXEL_M, vd = dir.xz / VOXEL_M;
-    bvec2 still = equal(vd, vec2(0.0));
-    vec2 vinv = 1.0 / (vd + vec2(still) * 1e-9);
-    vec2 stepTo = vec2(greaterThan(vd, vec2(0.0)));
-    ivec2 stp = ivec2(sign(vd));
-    ivec2 vc = ivec2(floor(v0 + vd * t0));
-    vec2 vNext = mix((vec2(vc) + stepTo - v0) * vinv, vec2(1e30), still);
-    vec2 vDelta = abs(vinv);
-    float tv = t0;
-    float was = -1e30; // the column before: its surface
-    for (int j = 0; j < 40 && tv < t1; j++) {
-        Wet a = sheetColumn(vc);
-        if (a.top > -1e29 && dir.y * tv + eyeY <= a.top) {
-            if (j > 0) {
-                top = a.top - was <= STEP_MOST;
-                at = a;
-                return tv;
-            }
-            // (already under it where the stretch begins: a hair's
-            // difference between two ways of asking the same thing)
-            at = a;
-            return t0;
-        }
-        was = a.top;
-        tv = min(vNext.x, vNext.y);
-        if (vNext.x < vNext.y) {
-            vc.x += stp.x;
-            vNext.x += vDelta.x;
-        } else {
-            vc.y += stp.y;
-            vNext.y += vDelta.y;
-        }
-    }
-    return t1;
-}
-
 // A stretch of a ray that did not end under a sheet, from `t0` to `tLast`
 // (metres along it), a cell at a time and the voxel columns of the cells
 // whose surfaces it comes down to: did it go through liquid there - the
@@ -157,7 +147,7 @@ bool nearWalk(float t0, float tLast, out float tIn, out float tOut, out bool top
     tOut = -1.0;
     top = false;
     inside = false;
-    at = Wet(-1e30, 0.0, 0.0, 0.0, 0.0, 0u);
+    at = NO_SHEET;
     float cell = pc.sheetN.y;
     vec2 g0 = -pc.sheetMap.xy / cell, gd = dir.xz / cell;
     // First, a look along the stretch every few cells: is there liquid
@@ -218,7 +208,7 @@ bool nearWalk(float t0, float tLast, out float tIn, out float tOut, out bool top
                 if (++turns > NEAR_TURNS) return tIn >= 0.0;
                 float tvOut = min(min(vNext.x, vNext.y), tCell);
                 Wet a = sheetColumn(vc);
-                bool drawn = a.top > -1e29 && a.deep >= sheetThin(a);
+                bool drawn = a.drawn;
                 if (tIn < 0.0 && drawn) {
                     if (dir.y * tv + eyeY <= a.top) {
                         // in at a column's side - if the ray was over
@@ -308,26 +298,75 @@ void main() {
     float tEnd = sky ? 1e30 : tSeen * VOXEL_M;
     float pixAngle = 2.0 * pc.params.x / pc.params.w;
 
+    float hl = length(dir.xz);
+
     float tWater = -1.0; // where the ray came into the liquid (metres along it)
     bool top = false;    // ... through a face that looks up, or a step of one
-    Wet came = Wet(-1e30, 0.0, 0.0, 0.0, 0.0, 0u); // the sheet where it came in
+    Wet came = NO_SHEET; // the sheet where it came in
     float endDeep = 0.0; // ... and how deep it lies where the ray ended
+    float endUnder = 0.0; // ... and how far under its surface there the ray ended
     bool endDrawn = false; // (there is a surface to draw over where it ended)
-    bool endRuns = false;  // (... and the sheet there is changing)
+    bool runs = false;   // the sheet it came into, or ended on, is changing
     bool inside = false; // the eye is in the liquid: not drawn
+    bool plane = false;  // in through the plane of a tile that is one level: no cell of it read yet
+    bool step_ = false;  // in by a side that is no more than a step of the surface
+    float dim = 0.0;     // its surface mirrors that much less: met by a step of it, or on a slope
     float wet = 0.0;     // not under a surface: how wet what it met is
     // (as its voxels stand while a voxel where the ray ended is two thirds
     // of a pixel or more: to a little over a hundred metres)
     bool fine = !sky && tEnd * pixAngle < 1.5 * VOXEL_M;
     if (!sky) {
-        // The sheet over where the ray ended.
         float py = dir.y * tEnd + eyeY;
-        Wet w = sheetAt(dir.xz * tEnd, fine);
+        vec2 end = dir.xz * tEnd;
+        // A tile that is one level all over - a pond at rest, a lake's
+        // worth of them - is a plane, and the map says at what height:
+        // of a ray that ended in such a tile, on or over the plane,
+        // there is nothing more to ask (every cell of the tile has
+        // liquid, none of it a film: what stands out of it is dry); and
+        // one that ended under it, having come down through it in the
+        // same tile, came in where it crossed that height. One read of
+        // the map, and no cell of the tile. (The cells were read for
+        // every ray, four for where it ended and four for where it came
+        // in: the same for a lake at rest as for a stream.)
+        // (What it saves is little, measured - `LV_SHEET_PLANE`, a sheet
+        // of level tiles laid over the lake to fill the picture: 0.19 ms
+        // of a frame for 0.22 with the same tiles' cells read, a
+        // sixteenth of it traced, and 0.48 for 0.51 with a quarter. The
+        // rest is not the cells: it is the sample itself, read and
+        // written again, and the lighting texel found for it.)
+        ivec2 tile = ivec2(floor((end - pc.sheetMap.xy) / pc.sheetN.w));
+        vec4 word = sheetTile(tile);
+        uint said = uint(word.a);
+        bool level = word.r > 0.5 && (said & 1u) != 0u;
+        bool ask = true;
+        if (level) {
+            if (py >= word.g - 0.05 * VOXEL_M) {
+                ask = false;
+                endDrawn = true;
+                runs = (said & 2u) != 0u;
+            } else if (dir.y < -1e-4 && eyeY > word.g) {
+                float t = (word.g - eyeY) / dir.y;
+                if (ivec2(floor((dir.xz * t - pc.sheetMap.xy) / pc.sheetN.w)) == tile) {
+                    ask = false;
+                    endDrawn = true;
+                    runs = (said & 2u) != 0u;
+                    // (not where it would be a skin on what the ray met)
+                    if (t < tEnd - 0.5 * VOXEL_M) {
+                        tWater = t;
+                        top = true;
+                        plane = true;
+                    }
+                }
+            }
+        }
+        // The sheet over where the ray ended.
+        Wet w = NO_SHEET;
+        if (ask) w = sheetAt(end, fine);
         if (w.top > -1e29) {
-            bool drawn = w.deep >= sheetThin(w);
             endDeep = w.lies;
-            endDrawn = drawn;
-            endRuns = (w.bits & SHEET_RUNS) != 0u;
+            endUnder = max(w.top - py, 0.0);
+            endDrawn = w.drawn;
+            runs = (w.bits & SHEET_RUNS) != 0u;
             // (Under it by anything at all: the voxels of the bed begin
             // where the surface's do, and a voxel's top is at the surface
             // or a whole voxel under it. Far off the ground is in cells
@@ -338,42 +377,127 @@ void main() {
             // There, what the ray met counts as lower by most of a cell,
             // where the liquid about is deeper than that.)
             float slack = fine ? 0.0 : 0.75 * tEnd * pixAngle;
-            if (drawn && py - (w.deep > slack ? slack : 0.0) < w.top - 0.05 * VOXEL_M && dir.y < -1e-4) {
-                // Under a sheet. Where the ray came in: back along it to
-                // the level of the surface over where it is - and if the
-                // surface there stands higher, it came in earlier still.
-                float lvl = w.top;
+            if (w.drawn && py - (w.deep > slack ? slack : 0.0) < w.top - 0.05 * VOXEL_M) {
+                // Under a sheet: at `tw` the ray is known to be under a
+                // surface, at `ta` (once there is one) to be in the air.
                 float tw = tEnd;
+                float ta = -1.0;
+                float airTop = -1e30; // the surface it was over at `ta` (none: a wall)
+                bool found = false;
                 came = w;
-                top = true;
-                for (int k = 0; k < 6; k++) {
-                    float t = (lvl - eyeY) / dir.y;
-                    if (t <= 1e-3) {
+                if (dir.y < -1e-4) {
+                    // Where it came in, if it came down through a top:
+                    // back along it to the level of the surface over
+                    // where it is - and if the surface there stands
+                    // higher, it came in earlier still.
+                    float lvl = w.top;
+                    for (int k = 0; k < 6; k++) {
+                        float t = (lvl - eyeY) / dir.y;
                         // (that surface stands over the eye's own height:
-                        // the eye is in the liquid - not drawn - or, a
-                        // step further up a cascade, the ray came in by
-                        // the riser below it: where it is known to be in)
-                        inside = k == 0;
-                        break;
-                    }
-                    t = min(t, tw);
-                    Wet a = sheetAt(dir.xz * t, fine);
-                    if (a.top < lvl - 1e-3) {
-                        // Lower there, or no sheet: at `t` the ray was in
-                        // the air, and it came in by a side between there
-                        // and where it is known to be under.
-                        if (fine) {
-                            tw = sideBetween(t, tw, top, came);
-                        } else {
-                            tw = t;
-                            top = lvl - a.top <= STEP_MOST;
+                        // not down through it, then)
+                        if (t <= 1e-3) break;
+                        t = min(t, tw);
+                        Wet a = sheetAt(dir.xz * t, fine);
+                        if (!a.drawn || a.top < lvl - 1e-3) {
+                            // lower there, or no surface: in the air
+                            ta = t;
+                            airTop = a.drawn ? a.top : -1e30;
+                            break;
                         }
-                        break;
+                        tw = t;
+                        came = a;
+                        if (a.top <= lvl + 1e-3) {
+                            found = true;
+                            top = true;
+                            break;
+                        }
+                        lvl = a.top;
                     }
-                    tw = t;
-                    came = a;
-                    if (a.top <= lvl + 1e-3) break;
-                    lvl = a.top;
+                }
+                if (!found) {
+                    // By a side, somewhere before `tw`: back from there
+                    // by a quarter of a metre, by twice that, by four
+                    // times, until the ray is in the air ...
+                    if (ta < 0.0) {
+                        float back = 4.0 * VOXEL_M / max(hl, 0.25);
+                        for (int k = 0; k < 16; k++) {
+                            float t = tw - back;
+                            if (t <= 1e-3) {
+                                // (all the way back at the eye: in the
+                                // air there, unless the eye itself is in
+                                // the liquid - and that is not drawn)
+                                Wet e = sheetAt(vec2(0.0), true);
+                                inside = e.drawn && eyeY < e.top;
+                                ta = 1e-3;
+                                break;
+                            }
+                            Wet a = sheetAt(dir.xz * t, fine);
+                            if (a.drawn && dir.y * t + eyeY < a.top - 0.05 * VOXEL_M) {
+                                tw = t;
+                                came = a;
+                                back *= 2.0;
+                            } else {
+                                ta = t;
+                                airTop = a.drawn ? a.top : -1e30;
+                                break;
+                            }
+                        }
+                        // (never, with a ray of any length there is: but
+                        // not left unsaid)
+                        if (ta < 0.0) inside = true;
+                    }
+                    // ... and what lies between halved, to half the voxel
+                    // column by whose side it came in - or, too far off
+                    // for its voxels to be seen, to as much of the ground
+                    // as a pixel covers.
+                    // (Tried instead, each a build and a measurement:
+                    // - its voxel columns one after another from where
+                    //   the ray was in the air, forty for a stretch of a
+                    //   metre and a quarter and halving only down to
+                    //   that: laying in a stream seen from below it took
+                    //   0.22 ms of a frame, a sixteenth of it traced,
+                    //   for 0.15 so - the lanes beside a ray wait while
+                    //   it takes its turns. Halving to four columns and
+                    //   walking those: 0.17 for 0.14, the camera at rest.
+                    // - where the ray and the slope of the liquid would
+                    //   cross if both went on as they are, by how far
+                    //   over the surface it stood at the one end and how
+                    //   far under at the other, down to a whole column:
+                    //   a flood looked down on from above 0.122 ms for
+                    //   0.132, a stream seen from below it the same
+                    //   0.13; and the picture of that stream at rest,
+                    //   its simulation stood still, flickering at a
+                    //   fifth more pixels - 0.60% of them by more than
+                    //   2/255 a frame for 0.48 and 0.52. A hundredth of
+                    //   a millisecond in one view, for a rule that is
+                    //   harder to follow: not kept.)
+                    float near = fine ? 0.5 * VOXEL_M : 0.5 * tEnd * pixAngle;
+                    for (int k = 0; k < 14 && !inside && (tw - ta) * max(hl, 0.25) > near; k++) {
+                        float tm = 0.5 * (ta + tw);
+                        Wet a = sheetAt(dir.xz * tm, fine);
+                        if (a.drawn && dir.y * tm + eyeY < a.top - 0.05 * VOXEL_M) {
+                            tw = tm;
+                            came = a;
+                        } else {
+                            ta = tm;
+                            airTop = a.drawn ? a.top : -1e30;
+                        }
+                    }
+                    // (the side: as tall as the surface it came under
+                    // stands over the one it was over a moment before)
+                    top = came.top - airTop <= STEP_MOST;
+                    // (a side no taller than a step is the surface going
+                    // on - and so is the side of liquid no deeper than
+                    // one, which ends there. Met from below, it does not
+                    // mirror - only what is looked down on does, in
+                    // shade.comp - but it is no wall either: see where
+                    // the length through it is worked out.)
+                    step_ = top || came.deep <= STEP_MOST;
+                    top = step_ && dir.y < -1e-4;
+                    dim = 1.0;
+                } else {
+                    step_ = true;
+                    dim = smoothstep(0.25 * VOXEL_M, VOXEL_M, came.slope);
                 }
                 // (far off, under it only by that allowance: its surface
                 // is where the ray ended, to all the eye can tell)
@@ -386,19 +510,26 @@ void main() {
                 // a slope, too thin to draw, or ground that stands up out
                 // of thin liquid running over it. Wet, by how much of the
                 // sheet's own there is (a bank has none, and the wet fades
-                // towards it) - the less the deeper the liquid about, and
-                // not at all beside liquid that lies level: the shore of a
-                // pond is as dry as a lake's (drawn wet, where the pond's
-                // outermost cells are shallow, it was the one thing in a
-                // picture of the two that told them apart). No higher over
-                // the liquid than a tuft stands, either: not the trees
-                // over it.
+                // towards it): all of it where what lies about is a film;
+                // where it is drawn, the less the deeper the liquid about,
+                // and not at all beside liquid that lies level - the shore
+                // of a pond is as dry as a lake's (drawn wet, where the
+                // pond's outermost cells are shallow, it was the one thing
+                // in a picture of the two that told them apart). No higher
+                // over the liquid than a tuft stands, either: not the
+                // trees over it.
                 // (All of it from a centimetre of liquid: what the ground
                 // is twenty seconds drinking - `soak_m_s` - and the track
                 // of a stream that has stopped dries as slowly.)
                 float thin = 1.0 - smoothstep(SHEET_THIN, 3.0 * SHEET_THIN, w.deep);
+                float how = max(w.film, thin * smoothstep(0.25 * VOXEL_M, VOXEL_M, w.slope));
+                // (Far off, liquid thinner than the ground's cells stand
+                // too tall is under them, drawn or not: a stream a hand
+                // deep was a faint smudge from four hundred metres, and
+                // from further nothing. Its track is wet, at the least.)
+                if (!fine && w.drawn && w.deep <= slack) how = 1.0;
                 float over = py - w.top;
-                wet = clamp(w.own / 0.01, 0.0, 1.0) * thin * smoothstep(0.25 * VOXEL_M, VOXEL_M, w.slope)
+                wet = clamp(w.own / 0.01, 0.0, 1.0) * how
                     * (1.0 - smoothstep(2.0 * VOXEL_M, 4.0 * VOXEL_M, over)) * step(-1.0, over);
             }
         }
@@ -419,6 +550,7 @@ void main() {
                 tWater = tIn;
                 top = wTop;
                 came = at;
+                runs = (at.bits & SHEET_RUNS) != 0u;
                 walked = true;
             }
         } else if (tEnd < NEAR && dir.y < -1e-4 && !endDrawn) {
@@ -443,20 +575,49 @@ void main() {
             // - and no less for being spared nine rays in ten by what the
             // cells say of themselves: a group of lanes takes as long as
             // the one ray in it that is walked.)
+            // (No further back than a metre, and under liquid there, not
+            // under the level a bank is given: at a look within a degree
+            // or two of level, a voxel and a half over where the ray
+            // ended is five metres short of it, and a ray that had
+            // skimmed the ground under the rim of a bank that far back
+            // was drawn as water all the way - a mirror laid over the dry
+            // meadow beyond every pool, in a band under the horizon.)
             for (int k = 0; k < 2 && tWater < 0.0; k++) {
                 float t = tEnd + (float(k) + 0.5) * VOXEL_M / dir.y;
-                if (t <= 1e-3) break;
+                if (t <= 1e-3 || tEnd - t > 1.0) break;
                 Wet a = sheetAt(dir.xz * t, true);
-                if (a.top > -1e29 && a.deep >= sheetThin(a) && dir.y * t + eyeY < a.top - 0.05 * VOXEL_M) {
+                if (a.drawn && a.lies > 0.25 * VOXEL_M && dir.y * t + eyeY < a.top - 0.05 * VOXEL_M) {
                     tWater = max((a.top - eyeY) / dir.y, 1e-3);
                     // (out of it between this look and the one before)
                     tLeft = tEnd + (float(k) + 0.25) * VOXEL_M / dir.y;
                     top = true;
                     came = a;
+                    runs = runs || (a.bits & SHEET_RUNS) != 0u;
                     walked = true;
+                    dim = smoothstep(0.25 * VOXEL_M, VOXEL_M, a.slope);
                 }
             }
         }
+    }
+    // Liquid that runs down a slope, looked down on at next to no angle,
+    // mirrors the less the nearer the look is to level, and at a level
+    // look not at all. Its surface is the slope's own, in steps, and what
+    // a ray meets of it at such a look is the steps' risers: drawn as the
+    // tops they are steps of - mirrors - as far as the eye looks down on
+    // them, and from below as sides, which do not mirror (shade.comp), a
+    // hillside under water was the brightest of mirrors up to the eye's
+    // own height and bare water above it: a line straight across the
+    // picture. (Liquid that lies level is never met so, and mirrors at a
+    // flat look as a lake does.)
+    // (From a degree under level to six, and slowly at first: what a
+    // mirror shows at a look that near level is the horizon's own haze,
+    // many times brighter than a meadow, and three parts in a hundred of
+    // it were a bright hair-line across trunks and banks at the eye's
+    // height.)
+    if (top && dim > 0.0) {
+        float keep = smoothstep(0.02, 0.10, -dir.y / max(hl, 1e-3));
+        dim *= 1.0 - keep * keep;
+        if (dim > 0.98) top = false;
     }
     if (tWater < 0.0) {
         if (wet > 0.03) {
@@ -469,8 +630,8 @@ void main() {
         }
         // (ground a sheet that is changing lies on, or has just left: for
         // the pixels beside this one, as below)
-        if (endRuns && !sky && pp.list == 0u) {
-            imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(tSeen) | 1u)));
+        if (runs && !sky && pp.list == 0u) {
+            imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(tSeen) | 3u)));
         }
         return;
     }
@@ -490,17 +651,23 @@ void main() {
     float sq = sqrt(clamp(materials[mat].f0, 0.0, 0.5)), eta = (1.0 - sq) / (1.0 + sq);
     float ci = max(-dir.y, 0.0);
     float ct = sqrt(1.0 - eta * eta * (1.0 - ci * ci));
+    float sunk = straight * ci; // how far under the surface the straight ray ended
     if (walked) {
         // Through a corner of it: as far as the walk found it to go - or,
         // not found to come out, as deep as the sheet is there.
         float most = (came.lies + VOXEL_M) / max(abs(dir.y), 0.05);
         through = min(straight, tLeft >= 0.0 ? tLeft - tWater : most);
-    } else if (!top) {
+    } else if (!top && !step_) {
         // in by a wall of it: straight on, as deep as it is
         through = min(straight, (came.lies + VOXEL_M) / max(abs(dir.y), 0.05));
     } else if (had != 0u) {
         // down to the tree's water, which is level: exactly
-        through = straight * ci / ct;
+        through = sunk / ct;
+    } else if (plane && sunk * hl * (1.0 / max(ci, 1e-4) - eta / ct) < max(0.5 * pc.sheetN.y, 0.25 * sunk)) {
+        // Down through a plane, and the bent ray comes to the bed within
+        // half a cell of where this one did (or a quarter of the depth):
+        // as deep as this one found it there. Nothing of the tile read.
+        through = sunk / ct;
     } else {
         // In by its top: as far as a ray bent there would have gone to
         // the bed. That ray goes down steeply however flat the look, and
@@ -510,6 +677,14 @@ void main() {
         // finds how much deeper or shallower the bed is where it lands,
         // and that is carried to where the two meet (exactly, over a bed
         // that slopes evenly).
+        if (plane) {
+            // (the plane's cells, now: where it came in - and where it
+            // ended, unless the liquid is so deep that the bed's voxels
+            // are nothing to it)
+            came = sheetAt(dir.xz * tWater, fine);
+            endUnder = sunk;
+            endDeep = came.lies > 1.0 ? sunk : sheetAt(dir.xz * tEnd, fine).lies;
+        }
         float d0 = came.lies;
         Wet q = sheetAt(dir.xz * (tWater + eta * d0 / ct), fine);
         float grow = q.top > -1e29 && d0 > 1e-3 ? clamp((q.lies - d0) / d0, -0.9, 0.75) : 0.0;
@@ -520,7 +695,22 @@ void main() {
         // sheet's depth differs from place to place is taken from it: a
         // ground that whoever simulates it has found too high or too low
         // all over changes nothing.)
-        through = max(straight * ci + bent - endDeep, 0.25 * VOXEL_M) / ct;
+        // (Deeper under the surface over where it ended, that is - which
+        // for liquid that lies level is as far as the ray went down from
+        // where it came in, and for liquid on a slope is not: counted
+        // from where it came in, a ray that looked up a flooded hillside
+        // from below went through next to no water however deep it lay,
+        // having sunk under the level it came in at by next to nothing.)
+        through = max(endUnder + bent - endDeep, 0.25 * VOXEL_M) / ct;
+        // (In by a step of it from below - liquid on a hillside, seen
+        // from further down - is the same: its surface is the hillside's
+        // slope, in steps, and a ray that rises to it meets it at a flat
+        // look and, bent there, goes to the bed as steeply as one that
+        // comes down to level water at a flat look. Taken straight on to
+        // what it met, as through a wall, a hand of water running down a
+        // meadow was teal wherever it lay higher than the eye and clear
+        // below: a line across the picture at the eye's own height.)
+        if (!top) through = min(through, straight);
     }
     float len = through / VOXEL_M;
     if (had != 0u) {
@@ -601,11 +791,13 @@ void main() {
     // sample, up to sixteen frames ago, and the edge of a stream that was
     // finding its way stood in the picture as the pattern the pixels are
     // traced in - voxels drawn in a stipple of water and of ground.
-    uint runs = (came.bits & SHEET_RUNS) != 0u || endRuns ? GBUF_RUNS : 0u;
+    // (With the bit above the lowest set too: a sheet's, not gas's - the
+    // resolve gives the two different room.)
+    runs = runs || (came.bits & SHEET_RUNS) != 0u;
     g.b = light;
-    g.a = (g.a & ~(GBUF_LIGHT_INLINE | GBUF_WET | GBUF_RUNS | (1023u << 12) | (0xFFu << 22) | (1u << 30)))
-        | settled | word | runs;
+    g.a = (g.a & ~(GBUF_LIGHT_INLINE | GBUF_WET | GBUF_RUNS | GBUF_DIM | (1023u << 12) | (0xFFu << 22) | (1u << 30)))
+        | settled | word | GBUF_SHEET | (runs ? GBUF_RUNS : 0u) | (top ? uint(dim * 63.0 + 0.5) << 6 : 0u);
     imageStore(gbuf, gAt, g);
     if (pp.list != 0u) imageStore(tImg, ivec2(pix), vec4(tw));
-    else imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(tw) & ~1u) | (runs != 0u ? 1u : 0u))));
+    else imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(tw) & ~3u) | (runs ? 3u : 0u))));
 }

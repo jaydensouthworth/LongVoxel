@@ -245,7 +245,10 @@ bool isTraced(uvec2 pix) {
 //           how wet it is, in sevenths (sheet.comp): GBUF_WET
 //   [4]     the transparent matter in front of it is a sheet of liquid
 //           that is changing (sheet.comp): GBUF_RUNS
-//   [11:5]  not used
+//   [5]     ... is liquid lying in a sheet, changing or not: GBUF_SHEET
+//   [11:6]  ... and its surface mirrors that much less, in sixty-thirds
+//           (sheet.comp, of a surface met by a step of it at a look
+//           nearly level; 0 of all water in the tree): GBUF_DIM
 //   [21:12] transparent matter in front of the surface: 0 for none, else
 //           1 + 64 * log2(1 + how far the ray went through it, voxels)
 //   [29:22] ... and its material
@@ -256,6 +259,8 @@ const uint GBUF_LIGHT_INLINE = 1u << 31;
 const uint GBUF_SWAYS = 1u;
 const uint GBUF_WET = 14u;
 const uint GBUF_RUNS = 16u;
+const uint GBUF_SHEET = 32u;
+const uint GBUF_DIM = 63u << 6;
 
 uint packClear(float clearT, float lenVox, uint mat, bool top) {
     if (clearT < 0.0) return 0u;

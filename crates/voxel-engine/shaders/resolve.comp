@@ -392,10 +392,11 @@ void main() {
             }
         }
         // (what the sample says of itself beside its colour: 1 - it is of
-        // something the wind moves; 2 - it is seen through gas, or
+        // something the wind moves; 2 - it is seen through gas; 4 -
         // through liquid lying in a sheet that is changing)
+        // (the first, whatever else is said: is the number odd)
         bool throughGas = ray.a > 1.5;
-        if (ray.a - (throughGas ? 2.0 : 0.0) > 0.5 && pc.cloudN.z > 0.0) {
+        if (fract(ray.a * 0.5) > 0.25 && pc.cloudN.z > 0.0) {
             motion = max(motion, swayMotion(ro, dir, tEst));
         }
 
@@ -435,9 +436,9 @@ void main() {
             // lake). Its history is of where its surface stood: a flood's
             // front crossing dry ground, or a level falling, was a
             // cross-fade twenty-five samples long - a second and a half
-            // with a sixteenth of the image traced a frame. (Said by the
-            // gas's own sign and not one of its own: it is the same thing
-            // to ask of a pixel's history.)
+            // with a sixteenth of the image traced a frame. (It is the
+            // same thing to ask of a pixel's history: `throughGas` is
+            // true of either.)
             if (throughGas) aMin = max(aMin, GAS_FRESH);
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
@@ -642,13 +643,23 @@ void main() {
                 vec3 lo = min(min(c1, c2), min(c3, c4));
                 vec3 hi = max(max(c1, c2), max(c3, c4));
                 vec3 room = 0.5 * (hi - lo) + 1.5 / 255.0;
-                // (With no gas about it is a sheet's doing, and the room
-                // is wider: what is to be caught there is a pixel that
-                // still shows water where the ground is now, or ground
-                // where the water is - not the fine things water mirrors,
-                // which at the gas's room were smeared, and flickered at
-                // twice as many pixels.)
-                if (pc.gasN.x <= 0.0) room = (hi - lo) + 16.0 / 255.0;
+                // (Where none of the four is seen through gas it is a
+                // sheet's doing, and the room is wider: what is to be
+                // caught there is a pixel that still shows water where
+                // the ground is now, or ground where the water is - not
+                // the fine things water mirrors, which at the gas's room
+                // were smeared, and flickered at twice as many pixels.
+                // Which it is, a sample's depth says in the bit above
+                // its lowest: set for a sheet, clear for gas. Asked of
+                // whether there was gas anywhere in the scene, one puff
+                // of smoke across a valley took the wider room from every
+                // stream in it. And asked of what the four samples say
+                // beside their colours, read here already, this pass
+                // took 0.577 ms of the benchmark flight for 0.568 - which
+                // has neither gas nor sheet, and never comes here.)
+                if (!any(equal(uvec4(floatBitsToUint(t1), floatBitsToUint(t2), floatBitsToUint(t3), floatBitsToUint(t4)) & 3u, uvec4(1u)))) {
+                    room = (hi - lo) + 16.0 / 255.0;
+                }
                 col = clamp(col, lo - room, hi + room);
             }
         } else {
