@@ -39,9 +39,8 @@ layout(std140, binding = 12) uniform Frame {
     vec4 gasMore[8];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
     vec4 gasInnerLo[8];// xyz = the box a grid of finer cells shows, from the eye (m), w = 1 if there is one
     vec4 gasInnerHi[8];// ... and its opposite corner
-    vec4 sheetN;      // liquid lying in sheets (sheet.comp): x = how many tiles, y = a cell's edge (m), z = its material
-    vec4 sheetLo[32]; // xyz = a tile's low corner from the eye (m), at its lowest surface; w = its place in the image
-    vec4 sheetHi[32]; // x = its highest surface from the eye (m); y, z = the places of the tiles beside it along x and along z (sheet.comp, topAt)
+    vec4 sheetN;      // liquid lying in sheets (sheet.comp): x = 1 if there is any, y = a cell's edge (m), z = its material, w = a tile's edge (m)
+    vec4 sheetMap;    // xy = the low corner of the map of its tiles from the eye (m: x, z), z = how high the eye is (m), w = tiles to the map's edge
 } pc;
 
 const float VOXEL_M = 0.0625;

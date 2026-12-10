@@ -4,7 +4,7 @@
 //! poured from a bucket, and for a pit beside a lake. A shore blown out, a
 //! river, a valley filling - those are millions of voxels a second, and no
 //! one voxel of them matters. Here a liquid lying on the ground is a
-//! **sheet**: over each cell of ground (half a metre square, as set) a
+//! **sheet**: over each cell of ground (a metre square, as set) a
 //! column of it, so deep. What is kept of a column is its depth and how
 //! much of it is leaving by each of its four sides; a step lets every
 //! column push on its neighbours by how much higher its surface stands
@@ -74,7 +74,7 @@ pub struct SheetConfig {
 impl Default for SheetConfig {
     fn default() -> Self {
         Self {
-            cell_m: 0.5,
+            cell_m: 1.0,
             gravity: 9.81,
             drag: 0.1,
             rough: 0.06,
@@ -283,7 +283,7 @@ impl Sheets {
 
     /// Let the sheets run for `dt` seconds (no more than a cell's edge
     /// over the speed of a wave on the deepest of them: a sixtieth of a
-    /// second for half-metre cells under twenty metres of liquid).
+    /// second for metre cells under a hundred metres of liquid).
     pub fn step(&mut self, dt: f32) -> StepNote {
         let cfg = self.cfg;
         let (l, area) = (cfg.cell_m, cfg.cell_m * cfg.cell_m);
@@ -544,8 +544,8 @@ pub struct Sheeted {
 #[derive(Clone, Debug)]
 pub struct SheetShot {
     pub key: [i64; 2],
-    /// The tile's low corner (metres: x, z) and a cell's edge.
-    pub origin_m: [f64; 2],
+    /// A cell's edge (metres): the tile's low corner is at `key` times
+    /// [`TILE`] of them.
     pub cell_m: f32,
     /// The surface over each cell, metres up (x within z, [`TILE`] a
     /// side); [`NONE`] where there is no sheet. Where the world gives a
@@ -575,7 +575,7 @@ impl Sheeted {
         Self {
             sheets: Sheets::new(cfg),
             cell_vox,
-            most_tiles: 256,
+            most_tiles: 1024,
             arm_at_once: 2,
             wanted: VecDeque::new(),
             disturbed: Vec::new(),
@@ -671,9 +671,20 @@ impl Sheeted {
             }
         }
         let armed = began.elapsed().as_secs_f32() * 1e3;
+        // (A spring comes out of the ground over as much of it as its
+        // water needs - a square some metres across for a river's worth:
+        // all of it out of one cell stood there as a column twenty metres
+        // high.)
         for i in 0..self.springs.len() {
             let (at, rate) = self.springs[i];
-            self.sheets.pour(at[0], at[2], rate * dt);
+            let cell = self.sheets.cfg.cell_m as f64;
+            let half = ((rate as f64).sqrt() * 0.5 / cell).floor().clamp(0.0, 24.0) as i64;
+            let each = rate * dt / ((2 * half + 1) * (2 * half + 1)) as f32;
+            for dz in -half..=half {
+                for dx in -half..=half {
+                    self.sheets.pour(at[0] + dx as f64 * cell, at[2] + dz as f64 * cell, each);
+                }
+            }
         }
         let note = self.sheets.step(dt);
         for key in note.wants {
@@ -694,7 +705,6 @@ impl Sheeted {
     /// The tiles with a sheet on them, as they are to be shown.
     fn shots(&mut self) -> Vec<SheetShot> {
         let cell_m = self.sheets.cfg.cell_m;
-        let tile_m = self.sheets.tile_m();
         let mut out = Vec::new();
         for t in self.sheets.tiles() {
             if t.wet == 0 {
@@ -718,7 +728,6 @@ impl Sheeted {
                     t.key,
                     SheetShot {
                         key: t.key,
-                        origin_m: [t.key[0] as f64 * tile_m, t.key[1] as f64 * tile_m],
                         cell_m,
                         top: top.into(),
                         span: [lo, hi],

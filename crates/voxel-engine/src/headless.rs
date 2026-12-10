@@ -139,7 +139,8 @@ impl HeadlessRenderer {
         let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
         let bodies = BodyRenderer::new(gpu, inner.set_layout(), HDR, vk::Extent2D { width, height })?;
         let gas = GasRenderer::new(gpu, inner.gas_image())?;
-        let sheet = SheetRenderer::new(gpu, inner.sheet_image())?;
+        let (sheet_top, sheet_map) = inner.sheet_images();
+        let sheet = SheetRenderer::new(gpu, sheet_top, sheet_map)?;
         let present = gpu.create_storage_image(
             "hl-present",
             width,

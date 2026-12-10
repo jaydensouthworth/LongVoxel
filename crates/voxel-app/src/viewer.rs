@@ -580,10 +580,8 @@ impl App {
                 gpu,
                 self.renderer.as_ref().context("renderer before swapchain")?.gas_image(),
             )?;
-            let sheet = voxel_engine::sheet::SheetRenderer::new(
-                gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.sheet_image(),
-            )?;
+            let (sheet_top, sheet_map) = self.renderer.as_ref().context("renderer before swapchain")?.sheet_images();
+            let sheet = voxel_engine::sheet::SheetRenderer::new(gpu, sheet_top, sheet_map)?;
             if let Some(table) = &self.cfg.prefabs {
                 bodies.set_prefabs(gpu, table)?;
             }

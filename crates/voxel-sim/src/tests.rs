@@ -1417,7 +1417,7 @@ mod sheets {
 
     fn quiet() -> SheetConfig {
         // (no ground that drinks: what is poured is all there afterwards)
-        SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() }
+        SheetConfig { soak_m_s: 0.0, cell_m: 0.5, ..SheetConfig::default() }
     }
 
     /// A tile whose ground is `f(x, z)` metres up at each cell (cells
@@ -1637,7 +1637,7 @@ mod sheets {
 
     #[test]
     fn a_film_on_a_hillside_is_drunk_by_the_ground() {
-        let mut s = Sheets::new(SheetConfig::default());
+        let mut s = Sheets::new(SheetConfig { cell_m: 0.5, ..SheetConfig::default() });
         land(&mut s, [0, 0], |x, z| if x == 0 || z == 0 || x == 63 || z == 63 { 70.0 } else { 20.0 });
         // (a bucketful, spread thin: over a square of cells, half a
         // centimetre deep)

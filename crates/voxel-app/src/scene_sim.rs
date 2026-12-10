@@ -134,7 +134,6 @@ pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
         .map(|t| voxel_engine::sheet::SheetTile {
             key: t.key,
             version: t.version,
-            origin_m: t.origin_m,
             cell_m: t.cell_m,
             span: t.span,
             top: t.top.clone(),

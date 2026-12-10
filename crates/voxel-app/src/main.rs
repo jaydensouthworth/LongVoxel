@@ -565,6 +565,7 @@ fn spring_test(
             // lies, and over how many cells it is a voxel deep or more)
             let (mut low, mut far) = (f32::MAX, 0f64);
             let (mut deepest, mut voxel_deep) = (0f32, 0u32);
+            let mut mid = (0f64, 0f64, 0f64);
             let tile_m = s.tile_m();
             for t in s.tiles() {
                 for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth[c] > 0.0) {
@@ -574,8 +575,12 @@ fn spring_test(
                     let x = t.key[0] as f64 * tile_m + (c % voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     let z = t.key[1] as f64 * tile_m + (c / voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     far = far.max(((x - hit.x as f64).powi(2) + (z - hit.z as f64).powi(2)).sqrt());
+                    if t.depth[c] >= voxel_sim::VOXEL_M {
+                        (mid.0, mid.1, mid.2) = (mid.0 + x, mid.1 + z, mid.2 + 1.0);
+                    }
                 }
             }
+            log::info!("      (the middle of what is a voxel deep: {:.0},{:.0})", mid.0 / mid.2.max(1.0), mid.1 / mid.2.max(1.0));
             log::info!(
                 "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms, the dearest arming {:.1} ms",
                 k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, voxel_deep, deepest, s.volume(), s.taken, far, low, hit.y,

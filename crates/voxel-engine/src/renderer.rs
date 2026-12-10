@@ -154,6 +154,7 @@ pub struct TraceRenderer {
     mirror_list_pipeline: vk::Pipeline,
     sheet_pipeline: vk::Pipeline,
     sheet_top: Image,
+    sheet_map: Image,
     sheets: crate::types::SheetParams,
     mirror_pipeline: vk::Pipeline,
     beam_buf: Buffer,
@@ -329,6 +330,14 @@ impl TraceRenderer {
                 vk::Format::R32G32_SFLOAT,
                 t_usage,
             )?;
+            // (... and which tile lies where about the eye)
+            let sheet_map = gpu.create_storage_image(
+                "sheet-map",
+                crate::sheet::SHEET_MAP,
+                crate::sheet::SHEET_MAP,
+                vk::Format::R32G32B32A32_SFLOAT,
+                t_usage,
+            )?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
@@ -441,7 +450,7 @@ impl TraceRenderer {
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
-            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
@@ -588,6 +597,7 @@ impl TraceRenderer {
                     (34, img(gbuf_mirror.view)),
                     (36, img(mirror_far.view)),
                     (37, img(sheet_top.view)),
+                    (38, img(sheet_map.view)),
                     (11, img(ray_color.view)),
                     (27, img(ray_t.view)),
                     (14, img(shaded.view)),
@@ -775,6 +785,7 @@ impl TraceRenderer {
                 mirror_list_pipeline,
                 sheet_pipeline,
                 sheet_top,
+                sheet_map,
                 sheets: Default::default(),
                 mirror_pipeline,
                 beam_buf,
@@ -925,10 +936,10 @@ impl TraceRenderer {
         self.sheets = sheets;
     }
 
-    /// The image the sheets' surfaces are kept in: `sheet::SheetRenderer`
-    /// writes it.
-    pub fn sheet_image(&self) -> vk::Image {
-        self.sheet_top.raw
+    /// The images the sheets' surfaces and the map of their tiles are
+    /// kept in: `sheet::SheetRenderer` writes them.
+    pub fn sheet_images(&self) -> (vk::Image, vk::Image) {
+        (self.sheet_top.raw, self.sheet_map.raw)
     }
 
     /// The image the puffs' cells are kept in: `gas::GasRenderer` writes it.
@@ -1262,8 +1273,7 @@ impl TraceRenderer {
             gas_inner_lo: self.gases.inner_lo,
             gas_inner_hi: self.gases.inner_hi,
             sheet_n: self.sheets.n,
-            sheet_lo: self.sheets.lo,
-            sheet_hi: self.sheets.hi,
+            sheet_map: self.sheets.map,
         }
     }
 
@@ -1863,6 +1873,7 @@ impl TraceRenderer {
             self.gbuf_mirror,
             self.mirror_far,
             self.sheet_top,
+            self.sheet_map,
             self.t_hold,
         ] {
             gpu.destroy_image(img);
