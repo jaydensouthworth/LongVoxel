@@ -153,6 +153,8 @@ struct Args {
     vista: bool,
     stream_test: Option<Vec3>,
     edit_test: bool,
+    /// `--sheet-truth x,z[,r[,dip[,under]]]`: see `sheet_truth`.
+    sheet_truth: Option<Vec<f32>>,
 }
 
 fn parse_args() -> Args {
@@ -229,6 +231,7 @@ fn parse_args() -> Args {
         vista: false,
         stream_test: None,
         edit_test: false,
+        sheet_truth: None,
     };
     let vec3 = |s: String| {
         let v: Vec<f32> = s.split(',').map(|s| s.parse().unwrap()).collect();
@@ -333,6 +336,7 @@ fn parse_args() -> Args {
             "--stream-test" => a.stream_test = Some(vec3(val())),
             // (with --stream-test: then change the world, and compare again)
             "--edit-test" => a.edit_test = true,
+            "--sheet-truth" => a.sheet_truth = Some(val().split(',').map(|s| s.parse().unwrap()).collect()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -447,6 +451,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
             m(|t| t.trace_parts[3]),
             m(|t| t.trace_parts[4]),
         ],
+        sheet: m(|t| t.sheet),
         setup: m(|t| t.setup),
         copy: m(|t| t.copy),
     }
@@ -1810,6 +1815,585 @@ fn stream_test(
     Ok(())
 }
 
+/// `LV_TOPS_CHECK=1 voxel --sheet-truth x,z`: no picture and no GPU - the
+/// ground a tile of a sheet is armed with (`WorldVoxels::tops`) against
+/// the voxels themselves, over the 32 m square at x,z: how much higher
+/// than the top of the highest solid voxel of each column, a mean over
+/// each metre cell, the ground is found. What a sheet is drawn standing
+/// over is this much off.
+fn tops_check(
+    x: f64,
+    z: f64,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    registry: &MaterialRegistry,
+    near_src: &AlpineSource,
+) -> Result<()> {
+    use voxel_sim::voxels::{Phase, WorldVoxels};
+    let (sim, _) = scene_sim::build(world_src, registry)?;
+    let mut voxels = sim.world.resource_mut::<WorldVoxels>();
+    let v = VOXEL_SIZE_M as f64;
+    let (n, cell) = (32usize, 16i64);
+    let (x0, z0) = (((x / v) as i64).div_euclid(cell) * cell - 16 * cell, ((z / v) as i64).div_euclid(cell) * cell - 16 * cell);
+    let about = (near_src.height_m(x, z, 0.1).0 / v) as i64;
+    let (ground, _) = voxels.tops(x0, z0, n, cell, about + 256, about - 768);
+    // (what arming a whole tile costs: the second of two, the first being
+    // the source's own warming up)
+    let mut took = 0.0;
+    for _ in 0..2 {
+        let began = std::time::Instant::now();
+        voxels.tops(x0 - 16 * cell, z0 - 16 * cell, 64, cell, about + 256, about - 768);
+        took = began.elapsed().as_secs_f64() * 1e3;
+    }
+    // each voxel column's own top: the highest solid voxel, looked for
+    // from well above what `tops` found down
+    let (mut sum, mut worst, mut least, mut cells) = (0f64, f64::MIN, f64::MAX, 0u32);
+    let mut hist = [0u32; 10];
+    for cz in 0..n {
+        for cx in 0..n {
+            let found = ground[cx + n * cz] as f64;
+            let from = (found / v) as i64 + 24;
+            let mut exact = 0f64;
+            let mut all = true;
+            for dz in 0..cell {
+                for dx in 0..cell {
+                    let (px, pz) = (x0 + cx as i64 * cell + dx, z0 + cz as i64 * cell + dz);
+                    let top = (0..96).map(|k| from - k).find(|&y| voxels.at([px, y, pz]).0 == Phase::Solid);
+                    match top {
+                        Some(y) => exact += (y + 1) as f64 * v,
+                        None => all = false,
+                    }
+                }
+            }
+            if !all {
+                continue;
+            }
+            let over = found - exact / (cell * cell) as f64;
+            sum += over;
+            worst = worst.max(over);
+            least = least.min(over);
+            cells += 1;
+            hist[((over / v).floor().clamp(-1.0, 8.0) + 1.0) as usize] += 1;
+        }
+    }
+    log::info!(
+        "tops at {x:.0},{z:.0}: over {cells} metre cells the ground is found {:.1} cm high in the mean ({:.2} voxels), between {:.1} and {:.1} cm; cells by voxels too high (under 0, 0-1, ... 8 and more): {:?}; the ground of a whole tile about it is found in {took:.1} ms",
+        sum / cells.max(1) as f64 * 100.0,
+        sum / cells.max(1) as f64 / v,
+        least * 100.0,
+        worst * 100.0,
+        hist
+    );
+    Ok(())
+}
+
+/// `--sheet-truth x,z[,r[,dip[,under]]]`: is a sheet's water the lake's?
+///
+/// The same hollow of water is drawn twice - once as water in the tree (a
+/// bowl dug at x,z and filled from below, as `voxel_sim::fluid` fills a
+/// crater a lake has broken into), once as a sheet at rest over the same
+/// bowl left dry (its tiles made by hand: the level over every cell whose
+/// floor lies under it) - from nine cameras, 3, 30 and 300 m off and 60,
+/// 30 and 8 degrees down, and how far apart the two pictures are over the
+/// water is said for each. What a sheet's water is to look like is not a
+/// matter of taste: it is to be this difference, small.
+///
+/// The bowl is the lowest part of a ball of `r` metres (20) that reaches
+/// `dip` metres (4) under the ground; the water stands `under` metres
+/// under the ground there (not said, or 0: a hand under the lowest ground
+/// at the bowl's rim) - which has to be level thereabouts to hold it. A
+/// sixth number is how wide a ride is felled for the cameras to look
+/// along (see there). The cameras look along `--yaw`; each picture is
+/// `--frames` frames (240 at the least) after the streamer has settled,
+/// at whatever share of the image the run traces. The pictures are kept
+/// beside `--out`.
+/// (LV_TRUTH_FIND: no pictures - level ground near x,z is looked for and
+/// said. LV_TRUTH_CAMS=0,4,8: those cameras only, counted near to far and
+/// steep to flat. LV_TRUTH_SAME: the water in the tree both times - the
+/// pictures' own noise. The place the figures in this repository are of:
+/// `--sheet-truth 29660,30670 --yaw 0`.)
+///
+/// What a sheet is, when it is not made by hand and at rest:
+/// - LV_TRUTH_RUNS: the tiles say their liquid is changing (`runs`), as
+///   every tile of a stream does - what the resolve makes of that, on
+///   water that is in fact still.
+/// - LV_TRUTH_SIM: the tiles are the simulation's own. The dry bowl is
+///   filled from a spring at its bottom until about as much has come out
+///   as the bowl holds under the level, the spring is stopped, and the
+///   water left ten seconds to come to rest; what `Sheeted::shots` then
+///   hands over is drawn - its banks, its films, what it holds and what
+///   it says is level - against the tree's water at the level the
+///   simulated water came to stand at.
+/// - `--path turn:0.05` (or any path): each picture ends with 64 frames
+///   of the camera on that path - the same bowl turning, as a sheet and
+///   in the tree, which tells what of a moving picture's look is the
+///   sheet's and what is any water's.
+#[allow(clippy::too_many_arguments)]
+fn sheet_truth(
+    spec: &[f32],
+    args: &Args,
+    gpu: &Gpu,
+    gpu_world: &mut GpuWorld,
+    renderer: &mut HeadlessRenderer,
+    streamer: &Streamer,
+    edits: &Arc<voxel_engine::edit::Edited>,
+    near_src: &AlpineSource,
+    fov_y: f32,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    registry: &MaterialRegistry,
+) -> Result<()> {
+    use voxel_engine::edit::{Edited, Shape};
+    use voxel_engine::sheet::{SheetTile, SHEET_TILE};
+    let v = VOXEL_SIZE_M as f64;
+    if std::env::var_os("LV_TRUTH_FIND").is_some() {
+        // level ground, and little forest on it: by how far the ground
+        // departs from level out to the bowl's rim, and how thick the
+        // trees stand
+        let (x0, z0) = (spec[0] as f64, spec[1] as f64);
+        let mut found: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        for dz in -60..=60i64 {
+            for dx in -60..=60i64 {
+                let (x, z) = (x0 + dx as f64 * 10.0, z0 + dz as f64 * 10.0);
+                let h = near_src.height_m(x, z, 0.1).0;
+                if h < near_src.water_level() + 2.0 {
+                    continue;
+                }
+                let (mut off, mut trees) = (0f64, 0f64);
+                for k in 0..16 {
+                    let a = k as f64 * std::f64::consts::TAU / 16.0;
+                    for rr in [5.0, 10.0, 14.0] {
+                        let (px, pz) = (x + rr * a.cos(), z + rr * a.sin());
+                        let g = near_src.height_m(px, pz, 0.1).0;
+                        off = off.max((g - h).abs());
+                        trees = trees.max(near_src.forest_density(px, pz, g));
+                    }
+                }
+                found.push((off + 0.5 * trees, x, z, h, trees));
+            }
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (score, x, z, h, trees) in found.iter().take(12) {
+            log::info!(
+                "level ground at {x:.0},{z:.0} ({h:.1} m up): within {:.2} m of level over 28 m, forest {trees:.2}",
+                score - 0.5 * trees
+            );
+        }
+        return Ok(());
+    }
+    let (x, z) = (spec[0] as f64, spec[1] as f64);
+    let r = spec.get(2).copied().unwrap_or(20.0) as f64;
+    let dip = spec.get(3).copied().unwrap_or(4.0) as f64;
+    let ground = near_src.height_m(x, z, 0.1).0;
+    // (not said: a hand under the lowest ground at the bowl's rim, so that
+    // the water has a bank all the way round)
+    let under = spec.get(4).map(|&u| u as f64).filter(|&u| u > 0.0).unwrap_or_else(|| {
+        let rim = (r * r - (r - dip) * (r - dip)).max(0.0).sqrt();
+        let lowest = (0..64)
+            .map(|k| {
+                let a = k as f64 * std::f64::consts::TAU / 64.0;
+                near_src.height_m(x + rim * a.cos(), z + rim * a.sin(), 0.1).0
+            })
+            .fold(ground, f64::min);
+        ground - lowest + 0.2
+    });
+    // (in voxels: the ball's middle, its radius, and the first voxel that
+    // is not water - the level is that voxel's foot)
+    let ground_vox = (ground / v).round();
+    let (rv, c) = (r / v, [x / v, ground_vox + (r - dip) / v, z / v]);
+    let level_vox = ground_vox as i64 - (under / v).round() as i64;
+    let level = level_vox as f64 * v;
+    // (how far from the middle the water reaches, metres)
+    let reach = ((rv * rv - (c[1] - level_vox as f64).powi(2)).max(0.0)).sqrt() * v;
+    log::info!(
+        "sheet truth: a bowl at {x:.1},{z:.1} (ground {ground:.2} m), {:.2} m deep in the middle under water standing at {level:.3} m, {:.1} m across",
+        dip - under,
+        2.0 * reach
+    );
+
+    // The bowl, dry.
+    let ball = Shape::Ball { c, r: rv };
+    let dug = edits.edit(|l| l.fill(ball, 0));
+    let (lo, hi) = Edited::reach(dug.0, dug.1);
+    streamer.rebuild(0, lo, hi);
+    renderer.note_changed_box(lo, hi);
+    // ... and a ride felled through the forest for the cameras to look
+    // along, `ride` metres to each side (12; 0: none): everything from
+    // knee height over the ground up, in squares along the way from the
+    // furthest camera to a little past the bowl. (Level ground in this
+    // scene has trees on it, and at eight degrees down a look from thirty
+    // metres off met them and not the water. Cut a man's height over the
+    // highest ground of squares the ride's width, the trees stood on as
+    // crowns on stumps: the ground is not level along three hundred
+    // metres of it. No wider than the water: the trees beside it are to
+    // go on throwing their shadows across it - where a shadow lies on
+    // the water is one of the things the two pictures are to agree on.)
+    let ride = spec.get(5).copied().unwrap_or(12.0) as f64;
+    if ride > 0.0 {
+        let (sy, cy) = (args.yaw_deg as f64).to_radians().sin_cos();
+        let (mut all_lo, mut all_hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+        let (step, half) = (6.0, 4.5);
+        let mut along = -310.0;
+        while along <= reach + 30.0 {
+            let mut across = -ride;
+            while across <= ride {
+                let (px, pz) = (x + cy * along - sy * across, z + sy * along + cy * across);
+                let mut high = near_src.height_m(px, pz, 0.1).0;
+                for i in 0..4 {
+                    let (qx, qz) = (px + ((i % 2) as f64 - 0.5) * 2.0 * half, pz + ((i / 2) as f64 - 0.5) * 2.0 * half);
+                    high = high.max(near_src.height_m(qx, qz, 0.1).0);
+                }
+                let lo = [(px - half) / v, (high + 0.5) / v, (pz - half) / v].map(|a| a.floor() as i64);
+                let hi = [(px + half) / v, (high + 80.0) / v, (pz + half) / v].map(|a| a.floor() as i64);
+                let cut = edits.edit(|l| l.fill(Shape::Box { lo, hi }, 0));
+                for a in 0..3 {
+                    all_lo[a] = all_lo[a].min(cut.0[a]);
+                    all_hi[a] = all_hi[a].max(cut.1[a]);
+                }
+                across += step;
+            }
+            along += step;
+        }
+        let (lo, hi) = Edited::reach(all_lo, all_hi);
+        streamer.rebuild(0, lo, hi);
+    }
+
+    // (LV_TRUTH_SIM) The bowl filled by the simulation, and its tiles as
+    // the simulation shows them.
+    let mut sim_tiles: Option<Vec<SheetTile>> = None;
+    let (mut level_vox, mut level, mut reach) = (level_vox, level, reach);
+    if std::env::var_os("LV_TRUTH_SIM").is_some() {
+        let (mut sim, _) = scene_sim::build(world_src, registry)?;
+        let _settled = scene_sim::settling(&mut sim, edits.clone());
+        // (a ball's cap: as much as lies under the level)
+        let h = (level - (ground - dip)).max(0.1);
+        let volume = std::f64::consts::PI * h * h * (3.0 * r - h) / 3.0;
+        let m3_s = 5.0f32;
+        let steps = (volume / m3_s as f64 * 60.0) as u32;
+        scene_sim::spring(&mut sim.world, Vec3::new(x as f32, (ground - dip + 0.3) as f32, z as f32), m3_s);
+        let began = std::time::Instant::now();
+        for _ in 0..steps {
+            sim.step();
+        }
+        sim.world.resource_mut::<voxel_sim::sheet::Sheeted>().springs.clear();
+        for _ in 0..600 {
+            sim.step();
+        }
+        let tiles = scene_sim::sheet_tiles(&sim.world.resource::<voxel_sim::runner::SnapshotOut>().0);
+        // where it came to stand: the middle one of the surfaces over
+        // its deeper cells, to the voxel
+        let mut tops: Vec<f32> = tiles
+            .iter()
+            .flat_map(|t| t.top.iter().zip(t.deep.iter()).filter(|(_, &d)| d > 0.25).map(|(&h, _)| h))
+            .collect();
+        anyhow::ensure!(!tops.is_empty(), "the simulated bowl holds no water");
+        tops.sort_by(|a, b| a.total_cmp(b));
+        let stands = tops[tops.len() / 2] as f64;
+        level_vox = (stands / v).round() as i64;
+        level = level_vox as f64 * v;
+        reach = ((rv * rv - (c[1] - level_vox as f64).powi(2)).max(0.0)).sqrt() * v;
+        let (cells, films, banks, runs, levels) = tiles.iter().fold((0u32, 0u32, 0u32, 0u32, 0u32), |a, t| {
+            let wet = t.deep.iter().filter(|&&d| d > 0.0).count() as u32;
+            let film: u32 = t.film.iter().map(|r| r.count_ones()).sum();
+            let bank = t.top.iter().zip(t.deep.iter()).filter(|(h, &d)| h.is_finite() && d <= 0.0).count() as u32;
+            (a.0 + wet, a.1 + film, a.2 + bank, a.3 + t.runs as u32, a.4 + t.level.is_some() as u32)
+        });
+        log::info!(
+            "sheet truth, simulated: {volume:.0} m3 from a spring of {m3_s} m3/s over {steps} steps and ten seconds' rest ({:.1} s): {} tiles, {cells} cells under liquid ({films} of them films) and {banks} banks, {runs} tiles that run, {levels} that are one level; its surface stands at {stands:.3} m, between {:.3} and {:.3} over the deeper cells - drawn against the tree's water at {level:.3} m",
+            began.elapsed().as_secs_f32(),
+            tiles.len(),
+            tops[0],
+            tops[tops.len() - 1]
+        );
+        sim_tiles = Some(tiles);
+    }
+
+    // The sheet's tiles, by hand: over each metre cell the mean of the
+    // bowl's floor under it (as a tile's ground is the mean of the
+    // ground's), and the level wherever that is lower.
+    let cell_m = 1.0f64;
+    let n = SHEET_TILE as i64;
+    let tile_m = cell_m * n as f64;
+    let floor_at = |px: f64, pz: f64| -> f64 {
+        let d2 = (px / v - c[0]).powi(2) + (pz / v - c[2]).powi(2);
+        if d2 < rv * rv {
+            ((c[1] - (rv * rv - d2).sqrt()) * v).min(ground)
+        } else {
+            ground
+        }
+    };
+    // (how deep the water lies over the cell `gx`, `gz` - cells from the
+    // world's corner; 0: its floor is not under the level)
+    let depth_at = |gx: i64, gz: i64| -> f64 {
+        let (ox, oz) = (gx as f64 * cell_m, gz as f64 * cell_m);
+        let mut sum = 0.0;
+        for i in 0..16 {
+            sum += floor_at(ox + ((i % 4) as f64 + 0.5) * 0.25 * cell_m, oz + ((i / 4) as f64 + 0.5) * 0.25 * cell_m);
+        }
+        let d = level - sum / 16.0;
+        if d > 1e-3 { d } else { 0.0 }
+    };
+    let mut tiles: Vec<SheetTile> = Vec::new();
+    for kz in ((z - reach - 2.0) / tile_m).floor() as i64..=((z + reach + 2.0) / tile_m).floor() as i64 {
+        for kx in ((x - reach - 2.0) / tile_m).floor() as i64..=((x + reach + 2.0) / tile_m).floor() as i64 {
+            let mut top = vec![f32::NEG_INFINITY; (n * n) as usize];
+            let mut deep = vec![0f32; (n * n) as usize];
+            let mut wet = 0;
+            for cz in 0..n {
+                for cx in 0..n {
+                    let (gx, gz) = (kx * n + cx, kz * n + cz);
+                    let d = depth_at(gx, gz);
+                    // (a dry cell beside the water is its bank: the level
+                    // runs on into it - see `SheetTile`)
+                    let bank = d == 0.0 && (0..9).any(|i| depth_at(gx + i % 3 - 1, gz + i / 3 - 1) > 0.0);
+                    if d > 0.0 || bank {
+                        top[(cx + n * cz) as usize] = level as f32;
+                        deep[(cx + n * cz) as usize] = d as f32;
+                        wet += (d > 0.0) as u32;
+                    }
+                }
+            }
+            if wet > 0 {
+                tiles.push(SheetTile {
+                    key: [kx, kz],
+                    version: 1,
+                    cell_m: cell_m as f32,
+                    span: [level as f32, level as f32],
+                    top: top.into(),
+                    deep: deep.into(),
+                    held: Arc::new([0; 64]),
+                    film: Arc::new([0; 64]),
+                    level: None,
+                    runs: std::env::var_os("LV_TRUTH_RUNS").is_some(),
+                    taken: false,
+                });
+            }
+        }
+    }
+    if let Some(theirs) = sim_tiles {
+        tiles = theirs;
+    }
+
+    // The cameras: `dist` from the middle of the water's surface, looking
+    // at it from `down` degrees over the horizon - and no lower than a
+    // man's height over the ground they stand over.
+    let aim = Vec3::new(x as f32, level as f32, z as f32);
+    let mut cams: Vec<(f32, f32, Camera)> = Vec::new();
+    for dist in [3.0f32, 30.0, 300.0] {
+        for down in [60.0f32, 30.0, 8.0] {
+            let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+            let (sp, cp) = (-down).to_radians().sin_cos();
+            let mut pos = aim - Vec3::new(cy * cp, sp, sy * cp) * dist;
+            let stands = near_src.height_m(pos.x as f64, pos.z as f64, 0.1).0 as f32;
+            // (over the bowl itself the ground is the bowl's floor)
+            let over_bowl = ((pos.x as f64 - x).powi(2) + (pos.z as f64 - z).powi(2)).sqrt() < reach;
+            if !over_bowl {
+                pos.y = pos.y.max(stands + 1.7);
+            }
+            let to = aim - pos;
+            let pitch = to.y.atan2((to.x * to.x + to.z * to.z).sqrt());
+            cams.push((dist, down, Camera { pos, yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
+        }
+    }
+    let only: Option<Vec<usize>> =
+        std::env::var("LV_TRUTH_CAMS").ok().map(|s| s.split(',').filter_map(|k| k.parse().ok()).collect());
+    let chosen: Vec<usize> = (0..cams.len()).filter(|i| only.as_ref().is_none_or(|o| o.contains(i))).collect();
+
+    let frames = args.frames.max(240);
+    let mut made = 0u64;
+    let mut seen = Vec::new();
+    let mut shoot = |renderer: &mut HeadlessRenderer, gpu_world: &mut GpuWorld, camera: Camera| -> Result<Vec<u8>> {
+        // (Until the tree has stood still for so many frames - however
+        // many that takes. A limit of eight thousand frames in all was
+        // met once, on a machine busy with other work: the picture was of
+        // the bowl before it was dug, 68/255 from the other. Two minutes
+        // by the clock, and said if they run out.)
+        let mut at_rest = 0u32;
+        let began = std::time::Instant::now();
+        while at_rest < frames {
+            if began.elapsed().as_secs() > 120 {
+                log::warn!("a picture taken with the tree still changing after two minutes: its figures are not to be trusted");
+                break;
+            }
+            streamer.set_camera(vec_f64(camera.pos));
+            streamer.set_view(vec_f64(camera.basis().z_axis));
+            made += 1;
+            if made % 4 == 0 {
+                renderer.inner.take_seen(&mut seen);
+                streamer.set_seen(&seen);
+            }
+            let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
+            let setup = FrameSetup {
+                camera,
+                lod_bias: args.lod_bias,
+                debug: args.debug,
+                beam: args.beam,
+                checkerboard: !args.no_cb,
+                quarter: !args.half,
+                eighth: args.eighth,
+                sixteenth: args.sixteenth,
+                temporal_start: !args.no_ts,
+                eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                time_s: made as f64 / 250.0,
+            };
+            let still = writes.is_empty() && streamer.settled();
+            renderer.render_streamed(gpu, gpu_world, &writes, &setup)?;
+            at_rest = if still { at_rest + 1 } else { 0 };
+        }
+        // (`--path`: then 64 frames of the camera moving so)
+        if let Some(path) = &args.path {
+            for i in 1..=64 {
+                let camera = path_camera(camera, path, i);
+                made += 1;
+                let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
+                let setup = FrameSetup {
+                    camera,
+                    lod_bias: args.lod_bias,
+                    debug: args.debug,
+                    beam: args.beam,
+                    checkerboard: !args.no_cb,
+                    quarter: !args.half,
+                    eighth: args.eighth,
+                    sixteenth: args.sixteenth,
+                    temporal_start: !args.no_ts,
+                    eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                    clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                    time_s: made as f64 / 250.0,
+                };
+                renderer.render_streamed(gpu, gpu_world, &writes, &setup)?;
+            }
+        }
+        renderer.read_pixels(gpu)
+    };
+
+    // As a sheet over the dry bowl, from each camera; then the bowl filled
+    // in the tree, and the same again.
+    // (LV_TRUTH_SAME: in the tree both times - how far apart two pictures
+    // of the same water are, taken one after the other as these are: what
+    // of the difference is the pictures' own noise.)
+    let same = std::env::var_os("LV_TRUTH_SAME").is_some();
+    let began = std::time::Instant::now();
+    let fill_tree = |renderer: &mut HeadlessRenderer| {
+        let fill = edits.edit(|l| l.fill_from_below(ball, voxel_engine::alpine::mat::WATER));
+        if let Some((flo, fhi)) = edits.edit(|l| l.raise(fill, level_vox - 1)) {
+            let (lo, hi) = Edited::reach(flo, fhi);
+            streamer.rebuild(0, lo, hi);
+            renderer.note_changed_box(lo, hi);
+        }
+    };
+    if same {
+        fill_tree(renderer);
+    } else {
+        renderer.set_sheets(tiles);
+    }
+    let mut as_sheet = Vec::new();
+    for &i in &chosen {
+        as_sheet.push(shoot(renderer, gpu_world, cams[i].2)?);
+    }
+    renderer.set_sheets(Vec::new());
+    if !same {
+        fill_tree(renderer);
+    }
+    let mut as_tree = Vec::new();
+    for &i in &chosen {
+        as_tree.push(shoot(renderer, gpu_world, cams[i].2)?);
+    }
+    log::info!("{} pictures in {:.1} s", 2 * chosen.len(), began.elapsed().as_secs_f32());
+
+    // How far apart, over the water: the pixels whose rays come down to
+    // its level inside its edge (whatever stands in front of it is the
+    // same in both, and counts as no difference).
+    let (w, h) = (args.width as usize, args.height as usize);
+    let stem = args.out.with_extension("");
+    let stem = stem.to_string_lossy();
+    let mut worst = [0f64; 4];
+    for (k, &i) in chosen.iter().enumerate() {
+        let (dist, down, cam) = cams[i];
+        // (where a path left the camera)
+        let cam = args.path.as_ref().map_or(cam, |p| path_camera(cam, p, 64));
+        let (a, b) = (&as_tree[k], &as_sheet[k]);
+        let name = format!("{stem}_{dist:.0}m_{down:.0}deg");
+        save_png(std::path::Path::new(&format!("{name}_tree.png")), args.width, args.height, a)?;
+        save_png(std::path::Path::new(&format!("{name}_sheet.png")), args.width, args.height, b)?;
+        let basis = cam.basis();
+        let (tan, aspect) = ((fov_y * 0.5).tan(), w as f32 / h as f32);
+        let mut diff = vec![-1f32; w * h];
+        let (mut count, mut sum, mut most, mut over8, mut whole) = (0u64, 0f64, 0u8, 0u64, 0f64);
+        for py in 0..h {
+            for px in 0..w {
+                let at = px + w * py;
+                let d = (0..3).map(|ch| a[at * 4 + ch].abs_diff(b[at * 4 + ch])).max().unwrap();
+                whole += d as f64;
+                let (ux, uy) = ((px as f32 + 0.5) / w as f32 * 2.0 - 1.0, 1.0 - (py as f32 + 0.5) / h as f32 * 2.0);
+                let dir = (basis.z_axis + basis.x_axis * (ux * tan * aspect) + basis.y_axis * (uy * tan)).normalize();
+                if dir.y >= -1e-4 {
+                    continue;
+                }
+                let t = (level as f32 - cam.pos.y) / dir.y;
+                let p = cam.pos + dir * t;
+                if ((p.x as f64 - x).powi(2) + (p.z as f64 - z).powi(2)).sqrt() > reach {
+                    continue;
+                }
+                diff[at] = d as f32;
+                count += 1;
+                sum += d as f64;
+                most = most.max(d);
+                over8 += (d > 8) as u64;
+            }
+        }
+        // Patch by patch, eight pixels square and at least a quarter
+        // water: how far apart the pixels of the worst are in the mean -
+        // and how far apart the patches' own colours are, theirs and the
+        // worst's. (The second is the water's look. A bed seen through
+        // water is seen where a ray bent at the surface comes to it, in
+        // the tree; under a sheet, where the straight ray did: the same
+        // voxels a little to one side, which pixel for pixel is a
+        // difference and patch for patch is none.)
+        let (mut patch, mut tint, mut tints, mut patches) = (0f64, 0f64, 0f64, 0u32);
+        for by in (0..h).step_by(8) {
+            for bx in (0..w).step_by(8) {
+                let (mut s, mut c) = (0f64, 0u32);
+                let (mut ca, mut cb) = ([0f64; 3], [0f64; 3]);
+                for py in by..(by + 8).min(h) {
+                    for px in bx..(bx + 8).min(w) {
+                        let at = px + w * py;
+                        if diff[at] >= 0.0 {
+                            s += diff[at] as f64;
+                            c += 1;
+                            for ch in 0..3 {
+                                ca[ch] += a[at * 4 + ch] as f64;
+                                cb[ch] += b[at * 4 + ch] as f64;
+                            }
+                        }
+                    }
+                }
+                if c >= 16 {
+                    patch = patch.max(s / c as f64);
+                    let t = (0..3).map(|ch| (ca[ch] - cb[ch]).abs() / c as f64).fold(0.0, f64::max);
+                    tint = tint.max(t);
+                    tints += t;
+                    patches += 1;
+                }
+            }
+        }
+        let mean = sum / count.max(1) as f64;
+        let look = tints / patches.max(1) as f64;
+        worst[0] = worst[0].max(mean);
+        worst[1] = worst[1].max(patch);
+        worst[2] = worst[2].max(look);
+        worst[3] = worst[3].max(tint);
+        log::info!(
+            "{dist:>3.0} m, {down:>2.0} deg down: the water's {count} px, pixel for pixel: mean {mean:.2}/255, worst patch {patch:.1}, worst pixel {most}, {:.1}% over 8 | patch for patch: mean {look:.2}, worst {tint:.1} | the whole picture {:.2}  [{name}_tree.png, _sheet.png]",
+            over8 as f64 * 100.0 / count.max(1) as f64,
+            whole / (w * h) as f64
+        );
+    }
+    log::info!(
+        "sheet truth, the worst camera's of each: pixel for pixel mean {:.2}/255 and worst patch {:.1}; patch for patch mean {:.2} and worst {:.1} (the aim: a mean under 2, no patch over 8)",
+        worst[0], worst[1], worst[2], worst[3]
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     {
@@ -2156,6 +2740,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let (Some(spec), true) = (&args.sheet_truth, std::env::var_os("LV_TOPS_CHECK").is_some()) {
+        return tops_check(spec[0] as f64, spec[1] as f64, world_src, &registry, &near_src);
+    }
     if let Some(delta) = args.stream_test {
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
     }
@@ -2329,6 +2916,70 @@ fn main() -> Result<()> {
     let effects_too = effects.clone();
     renderer.set_effects(&mut gpu, effects)?;
     renderer.inner.light_budget = args.light_budget;
+
+    // (diagnostic, LV_SHEET_PLANE=<metres>: a sheet lying on the scene's
+    // own lake, that deep, in tiles made by hand - every tile within a
+    // kilometre and a half of the camera whose ground is all under the
+    // lake, each of them one level all over: what the pass makes of a
+    // tile that is a plane, and of the tree's own water under a sheet's
+    // surface, and what a picture full of such tiles costs it. With no
+    // simulation in the run.)
+    if let Some(over) = std::env::var("LV_SHEET_PLANE").ok().and_then(|v| v.parse::<f64>().ok()) {
+        use voxel_engine::sheet::{SheetTile, SHEET_TILE};
+        let lake = near_src.water_level();
+        let v = VOXEL_SIZE_M as f64;
+        let level = (((lake + over) / v).round() * v) as f32;
+        let (n, tile_m) = (SHEET_TILE as i64, SHEET_TILE as f64);
+        let eye = [(cam_pos.x as f64 / tile_m).floor() as i64, (cam_pos.z as f64 / tile_m).floor() as i64];
+        let mut tiles = Vec::new();
+        for kz in eye[1] - 24..=eye[1] + 24 {
+            for kx in eye[0] - 24..=eye[0] + 24 {
+                // (all of it under the lake: asked at nine places first)
+                let under = |fx: f64, fz: f64| near_src.height_m((kx as f64 + fx) * tile_m, (kz as f64 + fz) * tile_m, 0.1).0 < lake - 0.3;
+                if !(0..9).all(|i| under((i % 3) as f64 * 0.5, (i / 3) as f64 * 0.5)) {
+                    continue;
+                }
+                let deep: Vec<f32> = (0..n * n)
+                    .map(|c| {
+                        let (px, pz) = ((kx * n + c % n) as f64 + 0.5, (kz * n + c / n) as f64 + 0.5);
+                        level - near_src.height_m(px, pz, 0.1).0 as f32
+                    })
+                    .collect();
+                if deep.iter().any(|&d| d <= over as f32) {
+                    continue;
+                }
+                tiles.push(SheetTile {
+                    key: [kx, kz],
+                    version: 1,
+                    cell_m: 1.0,
+                    span: [level, level],
+                    top: vec![level; (n * n) as usize].into(),
+                    deep: deep.into(),
+                    held: Arc::new([0; 64]),
+                    film: Arc::new([0; 64]),
+                    level: std::env::var_os("LV_SHEET_PLANE_CELLS").is_none().then_some(level),
+                    runs: false,
+                    taken: false,
+                });
+            }
+        }
+        let nearest = tiles.iter().min_by_key(|t| (t.key[0] - eye[0]).abs().max((t.key[1] - eye[1]).abs())).map(|t| t.key);
+        log::info!(
+            "a sheet {over} m deep over the lake (level {lake:.2} m, the sheet's {level:.3}): {} tiles, the nearest {:?} (tiles of {tile_m} m; the camera's {:?})",
+            tiles.len(),
+            nearest,
+            eye
+        );
+        renderer.set_sheets(tiles);
+    }
+
+    if let Some(spec) = &args.sheet_truth {
+        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, &near_src, fov_y, world_src.clone(), &registry)?;
+        drop(streamer);
+        renderer.destroy(&mut gpu);
+        gpu_world.destroy(&mut gpu);
+        return Ok(());
+    }
 
     // `--bodies <n>`: that many bodies let fall seven metres ahead of
     // the camera and simulated for `--sim-steps` steps (six seconds,
@@ -2949,6 +3600,11 @@ fn main() -> Result<()> {
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
             s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve, s.effects
         );
+        if s.sheet > 0.004 {
+            // (with liquid lying in sheets: what laying it in costs, and
+            // the rays up off water - both within `trace`)
+            log::info!("of the trace: sheets laid in {:.3} ms, mirrored rays {:.3} ms", s.sheet, s.trace_parts[4]);
+        }
         if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
             // diagnostic: per-frame pass times, one line a frame
             let text: String = times
@@ -2956,10 +3612,11 @@ fn main() -> Result<()> {
                 .map(|t| {
                     // (after the total: the trace's parts, as the viewer
                     // writes them)
+                    // (... and last, the pass that lays sheets of liquid in)
                     format!(
-                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
                         t.schedule, t.trace, t.light, t.shade, t.resolve, t.total(),
-                        t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4]
+                        t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4], t.sheet
                     )
                 })
                 .collect();

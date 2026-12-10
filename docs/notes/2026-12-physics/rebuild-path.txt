@@ -1,0 +1,400 @@
+## summary
+Read-only review; nothing was built or run, so every rate below is derived from constants and comments in the code, not measured.
+
+1. How edits reach the tree today. The sim thread edits `Edited` and pushes `Edited::reach` boxes to a shared list (scene_sim.rs:298-320, fluid.rs:525). The render thread relays each box to `streamer.rebuild(0, lo, hi)` and `renderer.note_changed_box` (viewer.rs:991-1000, main.rs:1726-1729). Only tree 0 is ever told; the far tree's source is a bare `AlpineSource`, not `Edited` (main.rs:1178-1181).
+2. What `rebuild` does. `touched_by` lists every block, solid region and empty slot meeting the box; subtrees up to `whole` (largest power of four with whole*8 <= extent) go as one region (stream.rs:1204-1251). A 1024-voxel tile gives 16 m regions: 16 per 16 m of depth, so 16-48 for 5-40 m. Each becomes a `Kind::Rebuild` task with prio `f32::MAX` and unlimited levels (stream.rs:2100-2103), built by `build_node` at the full LOD rule in one go (stream.rs:2062-2074). Rebuilds are unordered among themselves, and the worker blocks on the whole batch (stream.rs:1922), so one heavy region delays everything.
+3. No existing edit can drain a lake. `Shape::Box` filled with 0 takes the bed too (edit.rs:393-406). A new material-selective drain is needed.
+4. Cost of one tile is its bed at the camera's LOD (gen angle 8.0e-4 rad, main.rs:985-1027). Estimated `sample_block` calls: about 164k inside 312 m (voxels), 10k to 1.25 km, 640 to 5 km, 40 beyond. Roughly 5-8 MB of upload for a voxel-detail tile.
+5. Deep water turned to air is cheap if the drain is known to `Edited::classify`: the source's `Solid(WATER)` (alpine.rs:2444-2453) becomes `Empty`, one call per block, no sampling. The exception is 25 cm blocks, which skip classify (world.rs:285-286).
+6. Release rate at the 40,000 blocks/s the liquid sim already allows itself (fluid.rs:110): about 0.25 tiles/s inside 312 m, 4/s to 1.25 km, 62/s beyond. A 2 km front at 7-20 m/s needs 3.5-10 tiles/s. Plain `rebuild` cannot keep up near the camera.
+7. Overlap is safe, a gap is not. While the tree's water is still there, sheet.comp returns early (sheet.comp:254, 258) and the old flat lake is drawn. If the tree's water goes before the sheet tile is in the atlas (48 tiles a frame, engine sheet.rs:32, 189-193), the bed shows dry.
+8. Hot boxes should not be told. They last 96 frames, merge with anything within 16 voxels, and a fifth box merges into the first (renderer.rs:1057-1071). A release front would grow one box over the whole lake and re-arm it continuously.
+9. The user's "it looks different" is real, not perspective. Tree water bends the ray (trace.comp:297-313), is lit at its surface (trace.comp:524-541) and stops at depth (trace.comp:322-327). Sheet water does none of these (sheet.comp:26-27). Every hand-over will pop until they match.
+
+## recommendation
+**Recommended design: a renderer-acknowledged, metered, coarse-first drain.**
+
+Call sequence (viewer; headless is the same without the thread hop):
+1. Sim thread: the sheet sim lets tile T go while its surface still stands at the lake's level, and publishes T as state in `Snapshot::let_go` (not as an event; snapshots get skipped). T's shot now carries the formerly fixed cells.
+2. Render thread, frame N: `sim.frame()` (viewer.rs:987), then `swap.sheet.prepare()` (viewer.rs:1050) gives T a slot and stages its cells.
+3. Render thread, same frame, after `renderer.set_sheets` (viewer.rs:1056): `sim.let_go(eye, dt, pix_angle, |k| swap.sheet.shows(k))`. This picks tiles that are let go, shown, and not yet asked, in order and within a block budget, and sends one job to the sim.
+4. Sim thread, before its next step: `scene_sim::drain` does `edits.edit(|l| l.drain(key, WATER, i64::MIN))`, then `physics::world_changed`, `soft::wake_near`, `gas::world_changed`. It does not call `fluid::world_changed` or `sheet::disturbed`. It pushes the exact box (tile footprint by floor..level-1, no `Edited::reach`) to a `drained` list.
+5. Render thread, a later frame: `for (lo, hi) in sim.drained() { streamer.rebuild_coarse(0, lo, hi, 4.0) }`. No `note_changed_box`.
+6. Streamer: 16 m regions come back one level coarse, are taken in, and are queued for recheck so ordinary refinement finishes them, on-screen first. `note_world_changed` already fires when packets land (viewer.rs:1125-1127, headless.rs:299-301).
+
+**Why each choice**
+- **Ack before edit.** The tree can only lose water where a sheet is already drawn, so the failure mode is stale flat water, never a dry bed. Tiles out of the renderer's reach (128-tile map, 1024 slots) simply keep their tree water.
+- **Edit on the sim thread.** Gen threads are `SCHED_IDLE` (stream.rs:1743-1761) and hold the layer's read lock across the inner sample (edit.rs:918-928). A write lock on the frame thread could stall a frame; on the sim thread it costs sim time only.
+- **One box per tile.** Extent 1024 keeps regions at 16 m. A merged box of 8 tiles makes `whole` 1024, so whole tiles become single jobs, and a bounding box rebuilds tiles that were not let go.
+- **Coarse-first (bias 4).** Full detail shrinks from a 312 m radius (about 75 tiles) to 78 m (about 5-9 tiles). Per-tile cost becomes roughly 164k inside 78 m, 10k to 312 m, 640 to 1.25 km, 40 beyond. At 40k blocks/s that is 4 tiles/s at 78-312 m and 62/s beyond, which covers a 2 km front. Total work is unchanged; the lateness shows as a slightly coarse bed under water instead of wrong water. This follows the streamer's own rule that coarse detail lands first (stream.rs:11-13).
+- **Order.** Tiles whose sheet has already moved go first, nearest the eye first. The rest go in the order the sim let them go, which is along the wave. Nothing is wrong on screen until the surface moves, and that happens in wave order. Camera distance only sets cost (x16 per ring). The streamer cannot order rebuilds itself, so the app meters what it hands over.
+- **No hot boxes.** At hand-over the surface depth is the same in both drawings (trace.comp:449, sheet.comp:263-264), so history stays valid. Any remaining look difference then cross-fades rather than pops.
+
+**What must hold during the overlap**
+- The sheet's surface over T stays within half a voxel of the tree's level until the rebuild lands. One tile of lead gives at least 64 steps (1.07 s) at the pipe model's fastest and 3-9 s physically, against an estimated 0.1-0.3 s unqueued latency.
+- Re-arming a let-go tile must not fix its cells again while the world still has its water (sim sheet.rs:196-199 would zero the depth).
+- Voxel fluid must not treat a drained column as room to pour into (fluid.rs:284-315).
+- `most_tiles` must not exceed `SHEET_SLOTS`.
+
+**Alternatives rejected**
+- Reuse the existing path as is (edit at release, `rebuild` plus `note_changed_box`): races the atlas upload, hot boxes cover the lake, full-detail rebuild stalls the streamer.
+- `EditLayer::fill(Shape::Box, 0)`: takes the lake bed with the water.
+- A per-tile level inside `AlpineSource`: cheapest to generate, since `child_mask` would prune water blocks (alpine.rs:2923-2927). But it is scene-specific and the source is buried in `Composed` (alpine_place.rs:130-140). Worth doing later if step 2's shortcut is not enough.
+- A "released" bit in the sheet map that makes trace.comp ignore tree water: zero streamer cost and atomic. But it adds a fetch to the tracer for every ray that meets water and leaves tree, source, `submerged()` and physics disagreeing. Keep it as the fallback if the near ring is measured late.
+- Edit on the render thread: simpler, but risks the frame for the lock reason above.
+
+### Critical Files for Implementation
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/edit.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/stream.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/sheet.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+
+## steps
+--- steps 1
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/edit.rs
+  [where] EditLayer (struct at 226-238, is_empty at 263-265), new methods beside fill/raise (578-738)
+  [change] Add drains: columns of 64 m out of which the source's own liquid is let. Keyed by tile; `from` is the voxel height at and above which the liquid is gone (`i64::MIN` for all of it), so a tile can later be given back at a lower level.
+
+```rust
+/// Edge of the columns a source's own liquid is let out of, voxels (64 m: a sheet's tile of metre cells).
+pub const DRAIN: i64 = 1024;
+
+// in EditLayer
+drains: HashMap<[i64; 2], (u8, i64), Keyed>,
+
+pub fn is_empty(&self) -> bool {
+    self.chunks.is_empty() && self.op_bounds.is_none() && self.drains.is_empty()
+}
+pub fn drain(&mut self, column: [i64; 2], mat: u8, from: i64) -> bool {
+    self.drains.insert(column, (mat, from)) != Some((mat, from))
+}
+pub fn undrain(&mut self, column: [i64; 2]) -> bool { self.drains.remove(&column).is_some() }
+pub fn drain_of(&self, x: i64, z: i64) -> Option<(u8, i64)> {
+    self.drains.get(&[x.div_euclid(DRAIN), z.div_euclid(DRAIN)]).copied()
+}
+/// Of a cube the source gives as all `mat`: how much of it the drains have taken.
+fn drained(&self, o: [i64; 3], s: i64, mat: u8) -> Cover {
+    if self.drains.is_empty() { return Cover::None; }
+    let (x0, x1) = (o[0].div_euclid(DRAIN), (o[0] + s - 1).div_euclid(DRAIN));
+    let (z0, z1) = (o[2].div_euclid(DRAIN), (o[2] + s - 1).div_euclid(DRAIN));
+    if (x1 - x0 + 1) * (z1 - z0 + 1) > 256 { return Cover::Some; }
+    let (mut all, mut any) = (true, false);
+    for z in z0..=z1 { for x in x0..=x1 {
+        match self.drains.get(&[x, z]) {
+            Some(&(m, from)) if m == mat && from < o[1] + s => { any = true; all &= from <= o[1]; }
+            _ => all = false,
+        }
+    }}
+    if !any { Cover::None } else if all { Cover::All } else { Cover::Some }
+}
+```
+
+`is_empty` must count drains, or `Edited::any` stays false (edit.rs:783) and `sample_block` and `touch` skip the layer (edit.rs:808, 915-917). Do not use `Edited::reach` for these boxes: no solid changes, so nothing buried is exposed.
+--- steps 2
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/edit.rs
+  [where] impl VoxelSource for Edited: classify (848-863), sample_block (914-980)
+  [change] Three shortcuts so that drained water costs what air costs.
+
+(1) classify. After the inner answer:
+```rust
+let class = match self.inner.classify(origin_vox, size_vox) {
+    RegionClass::Empty if self.near(origin_vox, size_vox) => RegionClass::Mixed,
+    class => class,
+};
+if let RegionClass::Solid(m) = class {
+    if self.any.load(Ordering::Acquire) {
+        match self.layer.read().unwrap().drained(origin_vox, size_vox, m) {
+            Cover::All => return RegionClass::Empty,
+            Cover::Some => return RegionClass::Mixed,
+            Cover::None => {}
+        }
+    }
+}
+class
+```
+Every 16 m, 4 m and 1 m block of pure water is then gone for one classify and one hash lookup, with no sampling. `build_node` returns None (world.rs:289) and `apply_with` unlinks it (stream.rs:3185-3247).
+
+(2) sample_block, leaf size only (`cell_vox == 1`, block inside one column). Before the inner sample:
+```rust
+if let Some((m, from)) = layer.drain_of(origin_vox[0], origin_vox[2]) {
+    if cell_vox == 1 && origin_vox[1] >= from
+        && self.inner.classify(origin_vox, 4) == RegionClass::Solid(m) { return 0; }
+}
+```
+Reason: `build_node` skips classify at size 4 (world.rs:285-286) and alpine's `child_mask(16)` flags every 25 cm block up to the water level (alpine.rs:2923-2927). Without this, about 40 of 64 children of each bed-holding 1 m node are sampled only to come back empty. Keep it behind a measurement (`SAMPLE_CALLS`/`CLASSIFY_CALLS`, world.rs:287, 347).
+
+(3) sample_block, every size. Right after the inner sample and the `buried` merge (edit.rs:928-939) and before the ops and single voxels, so water poured through the edit layer survives:
+```rust
+if let Some((m, from)) = drain_here { // block lies within one column: 4 * cell_vox <= DRAIN
+    let mut left = mask;
+    while left != 0 {
+        let bit = left.trailing_zeros() as i64; left &= left - 1;
+        if mats[bit as usize] == m && origin_vox[1] + ((bit >> 2) & 3) * cell_vox >= from { mask &= !(1u64 << bit); }
+    }
+}
+```
+This is safe against the "empty block is never asked again" rule: alpine labels a coarse cell water only when its bottom is above the column's highest ground (alpine.rs:2730, 2805). Blocks wider than a column (cells of 64 m and up) are left alone; they are not drawn within sheet reach.
+
+Unit test in the style of `same_voxels` (edit.rs:1100): a drained column equals the source with its liquid removed at cells 1, 4, 16, 64. Deep-water cube classifies Empty, ground is unchanged, a `layer.set(p, WATER)` voxel inside the column stays.
+--- steps 3
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/stream.rs
+  [where] Shared.edits (828), Streamer::rebuild (1065-1070), Worker::changed (2088-2109), send_off (2062-2074), land (2238-2240), Task.cell doc (778-780)
+  [change] Let a rebuild come back coarser than the rule and be refined afterwards.
+
+```rust
+// Shared
+edits: Mutex<Vec<(u8, [i64; 3], [i64; 3], f32)>>,
+
+pub fn rebuild(&self, tree: usize, lo: [i64; 3], hi: [i64; 3]) { self.rebuild_coarse(tree, lo, hi, 1.0) }
+
+/// As `rebuild`, but what is built again may come back `coarser` times coarser than its distance
+/// asks (a power of four), and is then refined like anything else too coarse - what is on screen
+/// first. For a change that is wide and shows little: a lake's water let go to a sheet.
+pub fn rebuild_coarse(&self, tree: usize, lo: [i64; 3], hi: [i64; 3], coarser: f32) {
+    self.shared.edits.lock().unwrap().push((tree as u8, lo, hi, coarser));
+    self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+    self.shared.idle.store(false, Ordering::Relaxed);
+}
+```
+- `changed()`: `Task { key, kind: Kind::Rebuild, prio: f32::MAX, levels: u32::MAX, cell: coarser, kids: 0 }`. `cell` is unused for Rebuild today: `rescore` returns early for non-Refine kinds (stream.rs:2656-2658).
+- `send_off`, Rebuild arm: `gen_angle: if t.kind == Kind::Rebuild && t.cell > 1.0 { ga * t.cell as f64 } else { ga }`. `lod_cut` (world.rs:113-115) then cuts one level earlier everywhere in the region.
+- `land`: note `let had = node.is_some();` before `apply`, then
+```rust
+Kind::Rebuild => {
+    // (built coarser than asked, on purpose: looked at again, as a block whose levels ran out is)
+    if t.cell > 1.0 && had { self.recheck.push(t.key); }
+    shared.stats.rebuilt.fetch_add(1, Ordering::Relaxed);
+}
+```
+`recheck` already feeds `look(key, f64::INFINITY)` in `plan` (stream.rs:2419-2421), which yields ordinary Refine tasks with pixel priorities, `SEEN_FIRST` and view weighting.
+
+Unchanged and relied on: rebuild results are always taken in (stream.rs:2150); other in-flight results touching the box are dropped (2151-2158); each region is applied atomically.
+--- steps 4
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/sheet.rs
+  [where] SheetRenderer: new fn after prepare; send order inside prepare (148-193); consts (22-32)
+  [change] (a) The acknowledgement the drain waits for:
+```rust
+/// Is the tile `key` drawn - has it a place, and have its cells gone? (True from the `prepare`
+/// that made them ready: `record_sends` of the same frame sends them.)
+pub fn shows(&self, key: [i64; 2]) -> bool {
+    self.by_key.get(&key).is_some_and(|&s| self.slots[s].as_ref().is_some_and(|s| s.sent != u64::MAX))
+}
+/// Tiles from the eye's a tile may lie and still be drawn.
+pub const SHEET_REACH: i64 = (SHEET_MAP / 2) as i64;
+```
+(b) Tiles never sent go first. Today sends are nearest-first and capped at `SENDS` = 48 a frame (lines 156, 181). If 48 nearer tiles change version every step, a newly let-go far tile is never sent, never shown (189-193), and with this plan never drained. After `order.truncate(SHEET_SLOTS)`, stage in two passes over `order`: first tiles with no slot yet or `sent == u64::MAX`, then the rest nearest-first. The map-building loop is unchanged.
+--- steps 5
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/headless.rs
+  [where] impl HeadlessRenderer, beside set_sheets (206-209)
+  [change] Pass the acknowledgement through. `prepare` runs inside `render`/`render_streamed` (243, 295), so headless sees the state as of the last frame drawn, which is one frame later than the viewer and still on the safe side of the ordering.
+```rust
+/// See `SheetRenderer::shows` (as of the last frame drawn).
+pub fn sheet_shows(&self, key: [i64; 2]) -> bool { self.sheet.shows(key) }
+```
+--- steps 6
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+  [where] Sheeted (522-540), arm_from (594-599), shots/on_extract (706-760), new pub fn drain beside disturbed (765-769); Snapshot in /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/runner.rs (50-61)
+  [change] This is the contract this path needs from whoever writes the release itself.
+```rust
+/// A tile the world's own body has let go to the sheets.
+#[derive(Clone, Copy, Debug)]
+pub struct LetGo {
+    pub key: [i64; 2],
+    /// Voxel height its surface stood at, and the lowest ground under it.
+    pub level: i64,
+    pub floor: i64,
+    /// The order tiles were let go in (along the wave).
+    pub seq: u64,
+    /// The world has given up its liquid there (`drain`).
+    pub drained: bool,
+}
+// Sheeted: pub let_go: Vec<LetGo>
+// Snapshot: pub let_go: Arc<Vec<LetGo>>  (state, every step: a skipped snapshot loses nothing)
+```
+- On release, set depth = fixed - ground exactly, so the surface is unchanged (1152.0 is exact in f32). Let go a fixed tile when a tile beside it first moves: one tile of lead.
+- `arm_from`: for a key in `let_go`, replace `lake` with `NONE` before `sheets.arm`. Otherwise a re-arm while the world still has its water fixes the cells again and `arm` zeroes their depth (196-199).
+- Keep `most_tiles` (578) no larger than `voxel_engine::sheet::SHEET_SLOTS`.
+```rust
+/// The world gives up its own liquid over the tiles `keys`, which are drawn as sheets.
+/// Returns the boxes of voxels changed, exactly: footprint by floor..level.
+pub fn drain(world: &World, edits: &Edited, liquid: u8, keys: &[[i64; 2]]) -> Vec<([i64; 3], [i64; 3])> {
+    let mut sheeted = world.resource_mut::<Sheeted>();
+    let t = sheeted.tile_vox();
+    if t != voxel_engine::edit::DRAIN { return Vec::new(); }
+    let picked: Vec<LetGo> = sheeted.let_go.iter().filter(|g| !g.drained && keys.contains(&g.key)).copied().collect();
+    edits.edit(|layer| for g in &picked { layer.drain(g.key, liquid, i64::MIN); }); // one write lock
+    for g in sheeted.let_go.iter_mut().filter(|g| keys.contains(&g.key)) { g.drained = true; }
+    picked.iter().map(|g| ([g.key[0] * t, g.floor - 8, g.key[1] * t],
+                           [g.key[0] * t + t - 1, g.level - 1, g.key[1] * t + t - 1])).collect()
+}
+```
+Sim-thread ceiling to measure: arming is capped at 2 tiles a step (579, 664), which is 120/s, and each is a `WorldVoxels::tops` (voxels.rs:267). `SheetStats::arm_ms` (566) already records it and `--spring-test` prints the dearest (main.rs:585).
+--- steps 7
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/fluid.rs
+  [where] Flow::step, the body branch (276-323), inside the existing `edits.read(|layer| ...)` (256)
+  [change] A lake voxel that is awake beside a drained column must not see the void as room. Today "the world's own liquid ... wherever there is room" moves down or sideways (285-309) and would pour the undrained neighbour's wall into the drained tile, up to `most_made` voxels. Guard the candidates:
+```rust
+let dry = |p: Cell| layer.drain_of(p[0], p[2]).is_some();
+// under == Nothing        => to = Some(below)  only if !dry(below)
+// n = c + side, Nothing   => skip if dry(n)
+```
+Skip `c` itself when `dry(c)`. `layer` is already in scope, so this adds one hash lookup per candidate.
+--- steps 8
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+  [where] new items after settling() (298-320); SceneSim fields (1091-1103), start (1106-1122), new methods beside world_changes (1173-1175)
+  [change] The gate, the meter and the order live here, shared by viewer and headless.
+```rust
+pub const DRAIN_COARSER: f32 = 4.0;        // LV_DRAIN_COARSER
+const DRAIN_BLOCKS_S: f32 = 40_000.0;      // LV_DRAIN_BLOCKS_S: what Flow::flood_blocks_s allows itself
+
+/// What the simulation's thread needs to drain a tile, and where it leaves the boxes.
+pub struct Draining { edits: Arc<Edited>, liquid: u8, done: Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> }
+
+pub fn draining(sim: &mut Sim, edits: Arc<Edited>, liquid: u8) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
+    let done = Arc::new(std::sync::Mutex::new(Vec::new()));
+    sim.world.insert_resource(Draining { edits, liquid, done: done.clone() });
+    done
+}
+
+/// On the simulation's thread (a job), or directly where there is none.
+pub fn drain(world: &mut World, keys: &[[i64; 2]]) {
+    if keys.is_empty() || !world.has_resource::<Draining>() { return; }
+    let (edits, liquid, done) = { let d = world.resource::<Draining>(); (d.edits.clone(), d.liquid, d.done.clone()) };
+    let boxes = voxel_sim::sheet::drain(world, &edits, liquid, keys);
+    for &(lo, hi) in &boxes {
+        // (not `fluid::world_changed`: the lake beside it is not to run in as voxels, and the
+        // sheet's own ground has not changed)
+        voxel_sim::physics::world_changed(world, lo, hi);
+        voxel_sim::soft::wake_near(world, lo, hi);
+        voxel_sim::gas::world_changed(world, lo, hi);
+    }
+    done.lock().unwrap().extend(boxes);
+}
+
+#[derive(Default)]
+pub struct Drains { asked: std::collections::HashSet<[i64; 2]>, credit: f32, pub late: u64 }
+
+/// Blocks the streamer builds again for a tile `d_m` off (`world::lod_cut`): its bed, two or three deep.
+fn blocks(d_m: f32, pix_angle: f32) -> f32 {
+    let px = (d_m / VOXEL_M * pix_angle * DRAIN_COARSER).max(1.0);
+    let cell = 4f32.powi(px.log(4.0).floor() as i32);   // 1, 4, 16, 64 voxels
+    (2.5 * (256.0 / cell).powi(2)).max(48.0)
+}
+
+impl Drains {
+    pub fn pick(&mut self, snap: &Snapshot, eye: Vec3, dt: f32, pix_angle: f32,
+                shows: impl Fn([i64; 2]) -> bool) -> Vec<[i64; 2]> {
+        self.credit = (self.credit + DRAIN_BLOCKS_S * dt).min(DRAIN_BLOCKS_S * 0.5);
+        if snap.let_go.iter().all(|g| g.drained || self.asked.contains(&g.key)) { return Vec::new(); }
+        let mut waiting = Vec::new();   // (not moved yet, distance if moved, seq, key, cost)
+        for g in snap.let_go.iter().filter(|g| !g.drained && !self.asked.contains(&g.key)) {
+            let shot = snap.sheets.iter().find(|s| s.key == g.key);
+            // only where a sheet is drawn in its place (or there is nothing left to draw, in reach)
+            if !(shows(g.key) || (shot.is_none() && in_reach(g.key, eye))) { continue; }
+            let level = g.level as f32 * VOXEL_M;
+            let moved = shot.is_some_and(|s| (s.span[0] - level).abs().max((s.span[1] - level).abs()) > 0.5 * VOXEL_M);
+            let d = dist_to_tile(eye, g);
+            waiting.push((!moved, if moved { d } else { 0.0 }, g.seq, g.key, blocks(d, pix_angle)));
+        }
+        waiting.sort_by(|a, b| (a.0, a.1, a.2).partial_cmp(&(b.0, b.1, b.2)).unwrap());
+        let mut out = Vec::new();
+        for (still, _, _, key, cost) in waiting {
+            if self.credit <= 0.0 { break; }          // (one tile may overdraw: a near one is never shut out)
+            self.credit -= cost;
+            self.late += !still as u64;
+            self.asked.insert(key);
+            out.push(key);
+        }
+        out
+    }
+}
+```
+SceneSim: add fields `drains: RefCell<Drains>` and `drained: Arc<Mutex<Vec<..>>>`. In `start`, call `let drained = draining(&mut sim, edits.clone(), voxel_engine::alpine::mat::WATER);` after `settling`.
+```rust
+pub fn let_go(&self, eye: Vec3, dt: f32, pix_angle: f32, shows: impl Fn([i64; 2]) -> bool) {
+    let keys = self.drains.borrow_mut().pick(&self.handle.snapshot(), eye, dt, pix_angle, shows);
+    if !keys.is_empty() { self.handle.send(move |world| drain(world, &keys)); }
+}
+pub fn drained(&self) -> Vec<([i64; 3], [i64; 3])> { std::mem::take(&mut *self.drained.lock().unwrap()) }
+```
+Render-thread cost when nothing waits: one pass over at most 1024 entries. No edit lock is taken there, unlike `Breaker::fill` (507).
+
+Second commit, same function: tiles asked for that go beyond `SHEET_REACH - 8` tiles from the eye are un-drained (`layer.undrain`, rebuild; far tiles cost 40-640 blocks) before they leave the map, and re-drained when they come back and are shown.
+--- steps 9
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/viewer.rs
+  [where] draw(): directly after `renderer.set_sheets(sheets);` (1056)
+  [change] ```rust
+// The lake's own water gives way to the sheet that has taken it over: where the sheet is
+// drawn already, and only there. (No `note_changed_box`: what is seen through it is the
+// same water, and the four boxes are for what is dug.)
+if let Some(sim) = &self.cfg.sim {
+    let sheet = &self.swap.as_ref().unwrap().sheet;
+    let pix_angle = 2.0 * (self.cam.fov_y * 0.5).tan() / renderer.height as f32;
+    if std::env::var_os("LV_NO_DRAIN").is_none() {
+        sim.let_go(self.cam.pos, dt, pix_angle, |key| sheet.shows(key));
+    }
+    for (lo, hi) in sim.drained() {
+        if let Some(streamer) = &self.streamer {
+            streamer.rebuild_coarse(0, lo, hi, crate::scene_sim::DRAIN_COARSER);
+        }
+    }
+}
+```
+This sits after `drain_some` (966), so nothing asked for here reaches the GPU before the next frame, and before `swap.sheet.record_sends` (1132), which sends the acknowledged tile in this same frame. `note_world_changed` at 1125-1127 already covers the frames in which the packets land. Add tiles let go, drained, waiting and late to the five-second log line (1027-1033).
+--- steps 10
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+  [where] headless sim set-up (1476), frame closure after the settled loop (1726-1729) and before set_sheets (1738); stream_test edit cases (810-869); a CPU-only test beside spring_test (526)
+  [change] (a) After `let settled = scene_sim::settling(...)` (1476): `let drained = scene_sim::draining(&mut sim, edits.clone(), voxel_engine::alpine::mat::WATER); let mut drains = scene_sim::Drains::default();`. Carry both in the `bodies_sim` tuple (1619).
+
+(b) Frame closure, after the `settled` loop:
+```rust
+// (as the viewer: by the sheets the last frame drew. The share is by the simulation's own
+// time - a run without a window is the same every time)
+let snap = sim.world.resource::<voxel_sim::runner::SnapshotOut>().0.clone();
+let keys = drains.pick(&snap, camera.pos, sim.dt(), gen_angle as f32, |k| renderer.sheet_shows(k));
+scene_sim::drain(&mut sim.world, &keys);
+for (lo, hi) in std::mem::take(&mut *drained.lock().unwrap()) {
+    streamer.rebuild_coarse(0, lo, hi, scene_sim::DRAIN_COARSER);
+}
+```
+No thread hop here: the edit, `world_changed` and the relay happen in order in one frame. The pre-roll loop (1569-1578) needs nothing: tiles let go there stay waiting until a frame has shown them.
+
+(c) `--edit-test` (after 869): drain three lake tiles (under the camera, about 600 m off, about 3 km off) with `edits.edit(|l| l.drain(..))`, then `streamer.rebuild_coarse(0, box, 4.0)`, and reuse `settle("a lake tile let go at ..", t1, before)` (794-809), which logs ms, regions and MB. The closing `compare_trees` against a fresh build (917-947) must still pass.
+
+(d) `--release-test <s>`: no GPU, modelled on `spring_test`. Run a release with `shows = |_| true`; log tiles let go, drained, the dearest step and the dearest arming.
+
+## risks
+ - The hand-over will be visible until sheet water is drawn like tree water. Tree water bends the ray (trace.comp:297-313), is lit by a texel at its surface (trace.comp:524-541) and stops looking at depth (trace.comp:322-327). Sheet water does none of these (sheet.comp:26-27). Each of a tile's 16-48 regions swaps on its own frame, so the seam also wanders across the tile for a few frames.
+ - A tile drained late shows flat water at the old level, with the glass side of a 16 m water cube where its neighbours have dropped. It never shows a hole. This happens whenever queue wait plus latency exceeds the lead. Tiles within 78 m of the eye still cost about 164k blocks each, which is about 4 s apiece at 40k blocks/s.
+ - Reach. The sheet map is 128 tiles wide (4 km each way) with 1024 slots (engine sheet.rs:27-30). A drained tile that leaves it shows a dry bed until the far tree takes over at about 18 km (trace.comp:213). The un-drain-on-leave commit is what prevents this.
+ - Renderer or swapchain re-creation empties the atlas (viewer.rs:583-602). 1024 tiles at 48 a frame is about 22 frames of no sheets over a drained tree: a dry flash on resize.
+ - Physics reads liquid from `WorldVoxels` (physics.rs:669-690, 808-822). After `world_changed`, bodies in a drained tile lose buoyancy and their `wet` flag unless physics is taught to ask the sheets. That is outside this path.
+ - `Streamer::submerged` reads the tree (stream.rs:1104-1110), and sheet.comp does not draw a sheet the eye is inside (sheet.comp:202-209). A camera diving into a drained tile sees a dry bed and no underwater treatment.
+ - Coarse-first shows the bed up to one level coarse (25 cm cells at 78-312 m, 1 m at 312 m-1.25 km) until refinement catches up. Coarse cells are filled if anything in them may be, so in shallows they can stand above the sheet's surface for a moment.
+ - Draining on the sim thread waits for readers of the layer's lock, and the gen threads are `SCHED_IDLE` (stream.rs:1743-1761). A descheduled reader can hold a sim step, not a frame. Batch all of a step's tiles under one write lock.
+ - The far tree is never drained (main.rs:1178-1181, 1231-1238). An emptied lake still looks full from beyond about 18 km.
+ - Tiles are 1024 voxels only at `cell_m` = 1.0 (sim sheet.rs:573); the sim's tests use 0.5 m cells (tests.rs:1420). `sheet::drain` refuses other sizes rather than draining the wrong columns.
+ - All rates here are estimates from constants and commit notes (stream.rs:1917-1918, fluid.rs:110, commit 0f1706f). Nothing was built or run for this plan.
+
+## tests
+ - edit.rs unit, `a_drained_column_is_the_source_without_its_liquid`: ground with a lake over it. `Edited` plus `drain` equals a reference dry source voxel for voxel and at cells 4, 16, 64. A deep-water cube classifies Empty, ground is unchanged, a cube straddling `from` is Mixed, and a `layer.set(p, WATER)` voxel inside the column survives.
+ - edit.rs or world.rs unit: `build_world` of the drained `Edited` is node-identical (`compare_trees`) to `build_world` of the dry reference, so the shortcuts drop nothing and keep nothing extra.
+ - `voxel --stream-test x,y,z --edit-test` by the lake, extended as in the main.rs step: three tiles drained at about 0 m, 600 m and 3 km with `rebuild_coarse(.., 4.0)`. Record the logged ms, regions and MB per tile; these replace the estimates in this plan. The closing `compare_trees` must pass, proving coarse rebuild plus recheck converges to the fresh tree. Repeat with bias 1 and 16.
+ - voxel-sim test, `a_lake_tile_let_go_is_drained_and_stays_let_go`: on the `Shore` world (tests.rs:1554-1592), let a tile go and call `sheet::drain`. `WorldVoxels::tops` finds no liquid over it; sheet volume equals the sum of (level - ground) x area; `sheet::disturbed` then a step leaves `fixed` at NONE with depths intact; `Flow::awake()` stays 0 and `made()` stays 0.
+ - voxel-sim test for the fluid guard: wake a lake voxel on the border of a drained column (`Flow::disturbed` on a box across it), run 120 steps, and assert no liquid voxel appears in the drained column.
+ - `voxel --release-test 60` (CPU only): tiles let go and drained per second, dearest step, dearest arming (`SheetStats::arm_ms`). Fail if a step exceeds the 16.7 ms tick.
+ - Headless picture, hand-over invisible: still camera over the lake with the sim frozen after release (`LV_SIM_UNTIL`). Compare the frame before with the frame after all packets landed using `voxel --diff a.png b.png tol`. Expected to fail today for the refraction and lighting reasons above; it is the acceptance test for making the two waters the same.
+ - Headless, never dry: a debug counter of frames in which a tile is drained and neither shown nor without a shot. Must be 0 across a release, a 300 m/s fly-away and return, and a resize.
+ - Viewer perf with the GPU owner: camera at lake level in the middle of a 1024-tile release. 1% low frame time against the same flight with `LV_NO_DRAIN` (tools/measure/long_flight.sh, busy_frames.py), plus `Drains::late`, peak `queued_bytes` and `worst_px_milli`. Sweep `LV_DRAIN_BLOCKS_S` over 40k, 100k, 200k and `LV_DRAIN_COARSER` over 1, 4, 16.
+ - A/B for the hot-box decision: the same release with an `LV_DRAIN_HOT` experiment that calls `note_changed_box` per tile. Compare frame-to-frame flicker over the lake with tools/measure/quiet_frames.py.
+
+## open_questions
+ - Default budget and bias. 40k blocks/s and x4 are taken from fluid.rs:110 and from arithmetic. The extended `--edit-test` (ms and MB per tile at three distances) and the 1% low sweep decide them.
+ - Is the trace-side mask needed after all? Decide by measuring the near-ring worst case (camera at lake level, front passing under it). If `late` is above 0 at an acceptable budget, add a "released" bit to the sheet map and have trace.comp skip tree water there, with the rebuild as background convergence.
+ - How many tiles of lead should the sim take, and should it grow when the app reports a backlog? One tile gives at least 1.07 s by the pipe model's fastest signal; two doubles the tiles simulated.
+ - Giving a tile back. `EditLayer::drain(.., from)` can express a lake lowered to a level but not one raised above the source's. The reverse hand-over needs the tree's water back before the sheet stops being drawn, and the streamer has no per-rebuild acknowledgement (`settled()` is global, stream.rs:1073-1079). A grace period, or a rebuild ticket?
+ - Should out-of-reach tiles stand in for the sheet at its mean level (`from` = span) rather than at the source's level, so a half-emptied lake looks half-empty from 5 km?
+ - Should the sheet sim know the eye (as gases do through `GasEye`, scene_sim.rs:1137-1141) and refuse to let go beyond reach, or is the app-side gate enough?
+ - Is the 25 cm pre-classify shortcut a net win on real lake bed? It adds a classify to every bed leaf to save the sample of every water-only leaf. `SAMPLE_CALLS` and `CLASSIFY_CALLS` for one near tile decide it; if not, a per-tile level inside `AlpineSource` is the alternative.
+ - Should arming of lake tiles ahead of the front move off the sim step? Two `tops()` calls a step may not fit a 16.7 ms tick; `arm_ms` from `--spring-test` on a 40 m deep tile decides.

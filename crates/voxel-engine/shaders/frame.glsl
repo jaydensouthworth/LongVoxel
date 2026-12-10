@@ -39,7 +39,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 gasMore[8];  // x = cubes to a cell's edge, yzw = where the grid's corner is in the world, in cubes
     vec4 gasInnerLo[8];// xyz = the box a grid of finer cells shows, from the eye (m), w = 1 if there is one
     vec4 gasInnerHi[8];// ... and its opposite corner
-    vec4 sheetN;      // liquid lying in sheets (sheet.comp): x = 1 if there is any, y = a cell's edge (m), z = its material, w = a tile's edge (m)
+    vec4 sheetN;      // liquid lying in sheets (sheet.glsl): x = 1 if there is any - 2 if within a tile of the eye, y = a cell's edge (m), z = its material, w = a tile's edge (m)
     vec4 sheetMap;    // xy = the low corner of the map of its tiles from the eye (m: x, z), z = how high the eye is (m), w = tiles to the map's edge
 } pc;
 
@@ -241,7 +241,14 @@ bool isTraced(uvec2 pix) {
 // G-buffer, fourth word:
 //   [0]     what the pixel shows stands among voxels the wind moves, near
 //           the eye (only the sway pass says): GBUF_SWAYS
-//   [11:1]  not used
+//   [3:1]   liquid lies on it in a sheet too thin to draw as a surface:
+//           how wet it is, in sevenths (sheet.comp): GBUF_WET
+//   [4]     the transparent matter in front of it is a sheet of liquid
+//           that is changing (sheet.comp): GBUF_RUNS
+//   [5]     ... is liquid lying in a sheet, changing or not: GBUF_SHEET
+//   [11:6]  ... and its surface mirrors that much less, in sixty-thirds
+//           (sheet.comp, of a surface met by a step of it at a look
+//           nearly level; 0 of all water in the tree): GBUF_DIM
 //   [21:12] transparent matter in front of the surface: 0 for none, else
 //           1 + 64 * log2(1 + how far the ray went through it, voxels)
 //   [29:22] ... and its material
@@ -250,6 +257,10 @@ bool isTraced(uvec2 pix) {
 //           | sky visibility << 16) rather than its lighting-cache slot
 const uint GBUF_LIGHT_INLINE = 1u << 31;
 const uint GBUF_SWAYS = 1u;
+const uint GBUF_WET = 14u;
+const uint GBUF_RUNS = 16u;
+const uint GBUF_SHEET = 32u;
+const uint GBUF_DIM = 63u << 6;
 
 uint packClear(float clearT, float lenVox, uint mat, bool top) {
     if (clearT < 0.0) return 0u;

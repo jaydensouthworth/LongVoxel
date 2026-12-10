@@ -151,54 +151,27 @@ pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
 /// surface over a held cell. That is a copy of the tile's surfaces,
 /// made once for each version of a tile that has held cells and kept.)
 pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
-    use std::collections::{HashMap, HashSet};
-    thread_local! {
-        static BARE: std::cell::RefCell<HashMap<[i64; 2], (u64, Arc<[f32]>, [f32; 2])>> = std::cell::RefCell::new(HashMap::new());
-    }
-    BARE.with(|bare| {
-        let mut bare = bare.borrow_mut();
-        let mut tiles = Vec::with_capacity(snap.sheets.len());
-        let mut held_now = 0;
-        for t in &snap.sheets {
-            let (top, span) = if t.held.iter().all(|&row| row == 0) {
-                (t.top.clone(), t.span)
-            } else {
-                held_now += 1;
-                let kept = bare.entry(t.key).or_insert_with(|| (u64::MAX, t.top.clone(), t.span));
-                if kept.0 != t.version {
-                    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-                    let top: Vec<f32> = (0..t.top.len())
-                        .map(|c| {
-                            if (t.held[c / 64] >> (c % 64)) & 1 != 0 {
-                                return f32::NEG_INFINITY;
-                            }
-                            if t.top[c].is_finite() {
-                                (lo, hi) = (lo.min(t.top[c]), hi.max(t.top[c]));
-                            }
-                            t.top[c]
-                        })
-                        .collect();
-                    *kept = (t.version, top.into(), [lo, hi]);
-                }
-                (kept.1.clone(), kept.2)
-            };
-            // (A tile with no surface of the simulation's own - one
-            // that says only that the world's water is gone from it,
-            // `taken` and dry - is nothing to this renderer, which has
-            // no way yet to leave the world's water out.)
-            if span[0].is_finite() && span[0] <= span[1] {
-                tiles.push(voxel_engine::sheet::SheetTile { key: t.key, version: t.version, cell_m: t.cell_m, span, top });
-            }
-        }
-        // (the copies of tiles that are gone: looked for only when
-        // there are more kept than tiles that want one - every kept one
-        // used to be looked for among all the tiles at every frame)
-        if bare.len() > held_now {
-            let live: HashSet<[i64; 2]> = snap.sheets.iter().map(|t| t.key).collect();
-            bare.retain(|key, _| live.contains(key));
-        }
-        tiles
-    })
+    // (A tile with no surface at all - one that says only that the
+    // world's water is gone from it, `taken` and run dry - is left out
+    // until the pass that lays sheets in can leave the world's water
+    // out: it has no cells to send.)
+    snap.sheets
+        .iter()
+        .filter(|t| t.span[0].is_finite() && t.span[0] <= t.span[1])
+        .map(|t| voxel_engine::sheet::SheetTile {
+            key: t.key,
+            version: t.version,
+            cell_m: t.cell_m,
+            span: t.span,
+            top: t.top.clone(),
+            deep: t.deep.clone(),
+            held: t.held.clone(),
+            film: t.film.clone(),
+            level: t.level,
+            runs: t.runs,
+            taken: t.taken,
+        })
+        .collect()
 }
 
 /// Liquid comes out of the ground at `at` from now on, `m3_s` cubic

@@ -1,0 +1,1178 @@
+## summary
+Read crates/voxel-sim/src/sheet.rs end to end, WorldVoxels::tops, mod sheets, and the wiring. Because cargo was off limits, I copied sheet.rs 34-508 into a scratch file (rayon removed, nothing else changed), measured it, then wrote the proposed step and release beside it and ran both with plain rustc. Nothing in the repository was touched.
+
+What the present code does, measured on that copy:
+- **No waves.** A 0.4 m step in a 62 m pond 2 m deep is still a ramp after 20 s (a wave crosses in 6 s) and never crosses the mean in 60 s. A lake let go with this step would level over minutes and never slosh.
+- **Unstable past about 92 m of depth.** A 1 cm chequer decays at 90 m and reaches 118 m of error within 10 s at 95 m. How deep the alpine lake is cannot be read from the code.
+- **Loses water.** 3.1 m3 vanished in 100 s across the border of a tile that is stepped but asleep.
+- **Never rests at lake altitude.** A 60 m deep pond with its bed at 1092 m is still awake after 300 s; the same pond at altitude 0 sleeps at 96 s.
+- **Lake edge overshoots.** With a 24 m head the cell beside the lake stood 2.77 m over the lake and crossed its level 423 times in a minute.
+- **Cost.** 44 ns a cell on one thread, with about 80 KB allocated per stepped tile per step.
+
+Two wiring bugs matter before any of this: `Change::apply` never calls `sheet::disturbed`, so a dig cannot re-arm a tile and a cut shore starts nothing; and `--spring-test` adds SheetPlugin twice, so its figures are for double speed.
+
+The proposed step (one signed flow per face, written in place; the lake's edge as a memoryless open-water face; per-tile height base; a cap on pipe depth) passes the five existing sheet tests re-run in the scratch copy against the new API. It sloshes at a 28.8 s period against 28.0 s analytic, is stable to 400 m, and sleeps in 61-88 s at any altitude. Its per-cell form costs 23.5 ns a cell on one thread; a branch-free row version of the all-sheet case measured 3.8 ns (SSE2) and 1.7 ns (AVX2), which is 1 M cells in 1.7-4 ms on one thread.
+
+Release is designed and runs in the scratch copy. A tile is let go when its edge is strained (a sheet 5 cm off its level for 0.25 s through a way at least 0.25 m deep), or the whole body when it has lent 3 cm of its own area. What it lent is taken off its columns, so the letting go itself changes the total by 0.00000 m3. The three tests asked for pass, plus one for holding again and one showing a wave does not come back from a standing edge: 14 tests in all.
+
+Not verified:
+- The keeper (`Sheeted`) and the `Edited` change are sketches; they were never compiled.
+- What a streamer rebuild of a let-go tile costs is unmeasured, and it decides how many tiles can be let go per step.
+- Whether the spawn lake fits in the tile budget is unknown; if it does not, it is treated as a sea and never drains.
+- Stepping drifts by f32 depth rounding, up to 3e-5 of the volume over five minutes; the present code has the same class of error.
+- Timings were taken on a busy machine (load 6-9, GPU at 87%).
+
+Files are in /tmp/claude-1000/s/403788284916/scratchpad/sheetlab (a scratch directory that may be cleared):
+- new.rs
+- exp_new.rs
+- exp_orig.rs
+- orig.rs
+- lab_tests.rs
+- fast.rs
+
+## findings
+--- findings 1
+  [title] No momentum: a flow is dropped whenever the slope under it reverses, so nothing sloshes and a lake levels by diffusion
+  [severity] bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 343-370 (364)
+  [detail] `f` starts at zero each step (343) and line 364 `if dh <= 0.0 || deep <= 0.0 { continue; }` leaves it zero, so the stored flux `was` (367) survives only while dh keeps its sign. Grid-scale ripple flips dh every few steps and all momentum is lost.
+
+Measured on the scratch copy:
+- 62 m closed basin, 2 m deep, left half 0.4 m higher: after 20 s the surface is still a ramp from 2.194 to 1.805 m. A real wave (4.4 m/s) crosses in 6 s. The probe never crosses the mean in 60 s.
+- A two-tile pond fed 3 m3/s at one end: the far end is 13 cm up after 10 minutes where level would be 23 cm.
+
+The comment on `drag` (53-55, 'what stops a pond sloshing for ever') describes behaviour the step cannot produce. For a released lake this means no slosh, no travelling waves, and minutes to level.
+  [fix] Keep one signed flow per face (a cell owns its +x and +z sides) and let an adverse head slow it instead of cutting it:
+
+    let (ha, hb) = (a.ground + a.depth, b.ground + b.depth);
+    let deep = ha.max(hb) - a.ground.max(b.ground);
+    if deep <= 0.0 { return (0.0, 0.0); }
+    let d = deep.max(cfg.film_m);
+    let takes = cfg.drag + g * cfg.rough * cfg.rough * (was.abs() / (l * d)) / (d * cube_root(d));
+    let kept = (was + dt * g * deep.min(deep_most) * (ha - hb)) / (1.0 + dt * takes);
+
+The full `face` is in proposal 1. Measured with it: fronts at 4.5 m/s; mean crossings at 7.7, 22.3, 36.1 and 50.8 s, a period of 28.8 s against 2L/sqrt(gH) = 28.0 s; volume 7688.000 to 7688.001.
+--- findings 2
+  [title] Deeper than about 92 m the step blows up
+  [severity] bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 363-370; doc at 284-286
+  [detail] Because a flux restarts from zero after each reversal, a chequerboard of amplitude a becomes a(1 - 8 dt^2 g deep / l^2) in one step. It grows when deep > l^2 / (4 g dt^2), which is 91.7 m for metre cells at 1/60 s. The doc says 'under a hundred metres'.
+
+Measured, two closed tiles with a 1 cm chequer:
+- 90 m: decays (largest departure 0.0096 m).
+- 95 m: 118 m of departure within 10 s.
+- 200 m: 276 m.
+
+Fixed lake cells hide this today because they are never stepped. Released columns of depth = level - ground would be exposed to it. LAKE_LEVEL_M is 1152 (alpine.rs:996), but how far below it the bed lies cannot be read from the code. The deciding measurement is the minimum of `AlpineSource::height_m` over the lake's cells within 2 km of the spawn.
+  [fix] Never take a pipe to be deeper than the step can bear. Clamp in the acceleration term only, so depth and friction stay true:
+
+    let deep_most = 0.2 * l * l / (cfg.gravity * dt * dt); // 73 m for 1 m cells at 1/60 s
+    ... dt * g * deep.min(deep_most) * (ha - hb) ...
+
+A wave in deeper water then runs as if it were 73 m deep (27 m/s). Measured: stable at 40, 60, 73, 90, 120, 200 and 400 m.
+--- findings 3
+  [title] Water vanishes at the far edge of a tile that is stepped but asleep
+  [severity] bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 299-303, 304-320, 389-415, 429
+  [detail] A tile is stepped if it or a neighbour is awake (299-303). `see` (304-320) hands back the cells of any tile that exists, so a stepped tile computes flux into a neighbour that is not stepped. That neighbour gets no `Moved` (429), so the water is taken from one side and never added to the other. Neither `given` nor `taken` records it.
+
+Measured: tile 0 awake (a pond sloshing), tiles 1 and 2 an 8 mm film creeping down a 1 % slope (0.5 l/s per cell, below the 'moving' thresholds at 468). Volume fell 3.14 m3 in 100 s at a steady 0.031 m3/s, with awake = [true, false, false] throughout.
+  [fix] A face is live only if the tiles on both sides of it are stepped. In the present code, in `see`:
+
+    if t != this && !stepped[t] { return None; } // and do not set wants for it
+
+In the proposed passes (proposal 1):
+
+    let live = |s: usize| { let b = beside[ti][s]; (b != NO_TILE && stepped[b as usize]).then(|| &tiles[b as usize]) };
+
+Measured after: 0.0007 m3 after 100 s, which is rounding.
+--- findings 4
+  [title] A lake cell gives without limit and with memory: overshoot and a 7 Hz saw at its edge
+  [severity] bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 338, 353-355, 367-380 (372)
+  [detail] A fixed cell keeps and grows its flux like any other (367-370), but the 'no more than it has' scaling skips it (372 `if !lake`). The flux climbs by dt*g*deep*dh every step until the receiving cell stands over the lake; then line 364 zeroes it and it starts again.
+
+Measured, lake fixed at 100 m beside a dry pit 31 m by 62 m:
+
+| Head | Largest rise of the edge cell in one step | Highest it stood over the lake | Level crossings in 60 s |
+|---|---|---|---|
+| 5 m | 0.48 m | 0.27 m | 201 |
+| 10 m | 1.38 m | 0.42 m | 257 |
+| 24 m | 5.15 m | 2.77 m | 423 |
+
+In no case was the pit's far side within 2 cm of level after 60 s. This is exactly the border a released tile would have with tiles that still stand.
+  [fix] Make the face between the world's body and a sheet memoryless: the flow of a wave that high in water that deep, capped at weir flow.
+
+    let (level, r, out) = if lake_a { (a.fixed, b, 1.0) } else { (b.fixed, a, -1.0) };
+    let hr = r.ground + r.depth;
+    let dh = level - hr;
+    let deep = level.max(hr) - sill;
+    if deep <= 0.0 || (dh < 0.0 && r.depth <= cfg.film_m) { return (0.0, 0.0); }
+    let mut q = l * (g * deep.min(deep_most)).sqrt() * dh.abs().min(0.544 * deep);
+    if dh < 0.0 { q = q.min(r.depth * area / (4.0 * dt)); }
+    return (0.0, out * q * dh.signum()); // nothing kept from step to step
+
+Measured with it:
+- The edge cell stood 0.000 m over the lake at 1, 2, 5 and 10 m of head, and 0.087 m at 24 m.
+- The pit was level after 55, 36, 21, 12 and 6 s.
+- It absorbs waves: a 0.6 m hump (595 m3) in a let-go tile between standing tiles sent 549 m3 into them by 3 s; what came back was 2.7 cm at most (9 %) and 1 mm by 8 s.
+--- findings 5
+  [title] Heights kept as f32 at 1,152 m: a deep pond never comes to rest
+  [severity] bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 94-99, 321, 356, 464-468
+  [detail] Ground and surface are absolute metres in f32. At 1152 m one ulp is 1.2e-4 m. One ulp of head across a 60 m pipe is a flux of dt*g*deep*ulp = 1.2e-3 m3/s in a single step, which is above the `out > 1e-3` that counts as moving (468).
+
+Measured, one tile with a bumpy bed and a 10 cm step:
+
+| Bed, depth | Asleep after |
+|---|---|
+| 0 m, 2 m deep | 137 s |
+| 1090 m, 2 m deep | 187 s |
+| 0 m, 60 m deep | 96 s |
+| 1092 m, 60 m deep | never in 300 s |
+
+A released lake at 1152 m would be stepped for ever.
+  [fix] Give each tile a base and judge motion by speed.
+
+1. Add `pub base: f32` to Tile: the whole metre under its lowest ground, fixed when first armed. Keep `ground` and `fixed` over it. A neighbour's cell is read with `off = n.base - t.base`, which is exact:
+
+    Seen { ground: n.ground[c] + off, depth: n.depth[c], fixed: n.fixed[c] + off }
+
+2. Replace the flux threshold:
+
+    let runs = e.abs() + n.abs();
+    mark.moving |= moved > 2e-5 || (runs > 1e-3 && runs > 0.01 * l * d);
+
+Measured with both (plus the smoothing of proposal 1): asleep after 61 s (2 m) and 88 s (60 m) at bases 0, 1090, 1092 and 2400 m alike.
+
+Readers of `t.ground[c]` must add `t.base`: band_about (610-611), shots (721), main.rs:572-573, and tests.rs:1463.
+--- findings 6
+  [title] A dig never reaches the sheets: sheet::disturbed has no caller in the app
+  [severity] bug
+  [file] crates/voxel-app/src/scene_sim.rs
+  [line] 216-225
+  [detail] `Change::apply` tells physics, soft bodies, gas and `fluid::disturbed` / `disturbed_ball`, but not `voxel_sim::sheet::disturbed`. The only caller is `fluid::world_changed` (fluid.rs:531-535), and that is used only by tests (tests.rs:677, 693). Rubble settling back into the world (rubble.rs:381-388) skips it too.
+
+So the re-arming loop at sheet.rs:645-662, including 'a pit dug at a lake's shore: one is armed', never runs in the viewer or the headless runs. A stream keeps running over ground that has been dug away, and a lake whose shore is cut gives nothing. Release has no trigger until this is fixed.
+  [fix] In `Change::apply`, after the gas line:
+
+    voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+
+In rubble.rs after `flow.disturbed(&mut voxels, blo, bhi)`:
+
+    crate::sheet::disturbed(world, blo, bhi);
+
+Decide at the same time who fills a hole (see the finding on fluid.rs); otherwise both systems fill it.
+--- findings 7
+  [title] --spring-test steps the sheets twice a step
+  [severity] bug
+  [file] crates/voxel-app/src/main.rs
+  [line] 538-539
+  [detail] `scene_sim::settling` already adds SheetPlugin (scene_sim.rs:318). Line 539 adds it again. `insert_resource` replaces the Sheeted (ecs.rs:291-293), but `on_step` and `on_extract` push a second system each (app.rs:72-82). So `Sheeted::step` runs twice per simulation step.
+
+The test's water runs at twice the stated time, and `stats.step_ms` holds only the second call. Reach, volume and milliseconds per step reported by `--spring-test` are all off by that factor.
+  [fix] Delete main.rs:539 (`sim.add_plugin(SheetPlugin(SheetConfig::default()));`) and re-take any figures quoted from the test.
+--- findings 8
+  [title] tops makes an endless reservoir of any liquid it sees from above
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 301-307, 358-362, 406-408
+  [detail] The simulation's source is the `Edited` layer (main.rs:1123-1124, scene_sim.rs:1106-1107). So the 'world's own liquid' `tops` reports includes everything `fluid.rs` has written: a poured bucket, what ran out of the lake into a pit, a crater flood partway up. Every such cell becomes `fixed` in an armed tile (sheet.rs:596-597) and gives for ever at that height. A puddle on a hillside becomes a spring.
+
+The reported height is also only good to a quarter metre (cells of 4 voxels, 336-362). That is exact for the lake at 1152.0 but wrong by up to 12.5 cm for any other level, including a lake held again at a new level.
+  [fix] Use `tops` only for the mask of where a body stands, restricted to liquid nobody put there, and take the level from the keeper. In `Sheeted::arm_from`, with the `Bodies` handle of proposal 3:
+
+    let (ground, mut lake) = voxels.tops(...);
+    for c in 0..TILE * TILE {
+        if lake[c] > NONE {
+            let p = [x_of(c), (lake[c] / VOXEL_M) as i64 - 1, z_of(c)];
+            if bodies.put(p) { lake[c] = NONE; }        // edits.read(|l| l.get(p).is_some())
+            else if let Some(l) = known_level { lake[c] = l; } // a tile held again: its own level
+        }
+    }
+--- findings 9
+  [title] Ground outside the band looked through becomes a false plateau or a false floor
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 275, 288-316, 398; band at sheet.rs:604-616 and 624
+  [detail] `band_about` looks from 8 m over the highest surface or ground of the neighbours down to 48 m under their lowest ground. `spring` uses +16 m / -48 m.
+
+- A column whose ground is above y_hi starts inside rock. The first block classifies Solid and `fill(..., o[1] + BIG)` (313-315) sets the ground at the top of that 4 m block: a flat shelf near y_hi where the hillside really climbs on. A valley filling past it would spread across a mountainside.
+- A column with no ground by y_lo gets y_lo (398). On a slope steeper than 48 m in 64 m the tile gets a floor hanging in the air. The sheet pools on it and sheet.comp draws that surface above the real ground.
+
+Neither is corrected later; tiles are re-armed only when disturbed.
+  [fix] Treat the band as a hint. Per 4 m column, climb first, then go down until found:
+
+    let mut by = top_y;
+    for _ in 0..64 { // up to 256 m
+        if matches!(self.source.classify([bx * BIG, (by + 1) * BIG, bz * BIG], BIG), RegionClass::Empty) { break; }
+        by += 1;
+    }
+    let hard_low = low_y - 128; // 512 m more, only for columns still unfound
+    while left > 0 && (by >= low_y || by >= hard_low) { ... }
+
+Empty 4 m blocks cost one classify each.
+--- findings 10
+  [title] A cell's ground is the mean of its quarter-metre columns, trunks included
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 394-405
+  [detail] Bark is solid to the simulation (data.rs:187-190 turns only swaying and transparent materials into Nothing or Liquid). `tops` takes the first solid from above as the column's ground, and line 405 averages the 16 columns of a metre cell.
+
+A trunk half a metre across and 20 m tall occupies 4 of 16 columns and lifts the whole cell by 5 m. Every tree becomes a pillar a metre square; a wood dams a stream that would run between the trunks.
+  [fix] Take the median of the columns, or the mean of the lower half, so a cell is trunk only if most of it is:
+
+    let mut tops16: Vec<i64> = ...; // the per * per column tops of the cell
+    tops16.sort_unstable();
+    let half = &tops16[..tops16.len() / 2];
+    ground.push((half.iter().sum::<i64>() as f64 / half.len() as f64) as f32 * v);
+--- findings 11
+  [title] The step allocates and copies per tile, and walks every cell of every stepped tile twice
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 291-303, 325-332, 431, 479-480, 706-741
+  [detail] Per step:
+- `beside` (291-295): four SipHash lookups per tile, with `stepped` rebuilt beside it.
+- 64 KB of new flux per stepped tile (332), handed to the tile while the old box is freed on another thread (479).
+- A 16 KB clone of depth (431).
+- In `shots`, a 16 KB Vec plus an Arc copy for every tile whose version moved (716-732), single-threaded on the simulation thread.
+
+With 1,024 tiles moving that is about 115 MB allocated and freed per step.
+
+Measured on one thread: 44 ns per cell with all cells wet (11.5 ms per 262,144 cells), and 14.7 ns per cell when 1 in 16 is wet, because dry cells are walked in both loops (334-336, 434-441). That puts one million wet cells at about 46 ms on one thread and, as an estimate, 6-7 ms across 16; four million at 25-30 ms, over the 16.7 ms a step stands for.
+  [fix] Use the layout of proposal 1:
+- `flows: Vec<Box<[[f32; 4]]>>` beside `tiles`, written in place (the flux pass reads only depths; the depth pass reads only flows).
+- `beside: Vec<[u32; 4]>` rebuilt only in arm and drop_tile.
+- `stepped` and `marks` kept between steps.
+
+Then:
+
+    self.flows.par_iter_mut().zip(self.marks.par_iter_mut()).enumerate().for_each(|(ti, (flow, mark))| { if stepped[ti] { flow_pass(...) } });
+    self.tiles.par_iter_mut().zip(self.marks.par_iter_mut()).enumerate().for_each(|(ti, (t, mark))| { if stepped[ti] { depth_pass(...) } });
+
+This allocates nothing per step. Measurements are in proposal 5.
+--- findings 12
+  [title] A tile is shown again at every step in which any cell moved 0.2 mm, and never if all move slower
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 464, 484-487
+  [detail] `changed |= (d - was).abs() > 2e-4` is a per-step test with no memory.
+
+Measured: a tile 60 m from a 3 m3/s inflow, rising 0.3 mm/s, had its version bumped at every step (3,600 a minute) once the first ripple arrived. Each bump means 16 KB rebuilt in `shots` and 32 KB sent to the GPU.
+
+By reading, the opposite also holds: a surface that changes by less than 0.2 mm per step with no ripple (a lake draining at 1 cm/s is 0.17 mm per step) never bumps, and the drawn level goes stale without bound.
+  [fix] Accumulate how far the shown picture may be out:
+
+    t.drift += m.most; // the largest depth change of this step
+    if t.drift > cfg.show_m || (!t.awake && t.drift > 0.0) { t.version += 1; t.drift = 0.0; note.changed.push(t.key); }
+
+Use `show_m` = 4 mm (a sixteenth of a voxel). Measured: the same tile rising 14 mm in a minute was shown 16 times instead of 3,600.
+--- findings 13
+  [title] At lake scale the uploader starves far tiles, and a calm full tile is scanned every frame
+  [severity] scaling
+  [file] crates/voxel-engine/src/sheet.rs
+  [line] 149-157, 181-193, 199, 242-266
+  [detail] 1. Tiles are sorted nearest first (156). The first 48 whose version moved are sent (181) and the rest wait. With versions moving every step, a few hundred of the nearest take every slot. Farther tiles are never refreshed, and one never sent is not shown at all (191-193). For a released lake whose tree water has been removed, that is a hole.
+
+2. Line 199 runs `t.top.iter().all(|h| h.is_finite())` for every tile with a flat span on every frame. A stream's tile exits at its first dry cell. A released lake at rest is 1,024 tiles of 4,096 finite cells: 4.2 million tests per frame on the render thread, in exactly the state that should cost nothing.
+
+3. `cells()` (242-266) does nine reads per cell per sent tile on the render thread: about 1.8 million per frame at 48 sends.
+  [fix] 1. Send oldest first. Keep `sent_frame` per slot, pick the 48 stale tiles with the smallest, and break ties by distance.
+
+2. Have the simulation say it. `SheetShot` gets `full: bool`, set where the shot is built (sheet.rs:716-726), and:
+
+    let flat = t.full && t.span[1] - t.span[0] < 0.5 * crate::VOXEL_SIZE_M;
+
+3. Build the (surface, highest-around) pair in the simulation's extract too, so the render thread only copies 32 KB per tile.
+
+The drift-based versions of the previous finding cut the send rate itself.
+--- findings 14
+  [title] Tiles are never retired: after 1,024 have been armed nothing more is
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 224-232, 528, 651, 666
+  [detail] `drop_tile` has no caller. `most_tiles` is tested against `tiles().len()` at 651 and 666. Every tile a stream ever crossed, dry for an hour or not, counts for ever. Once the count is reached, `wants` are popped and discarded two per step and a new spring gets no ground.
+
+Release needs room for the lake's tiles plus a ring of standing ones.
+  [fix] In `Sheeted::step`, once a second, drop tiles that are asleep with wet == 0, not loose, with no wet or loose tile among their eight neighbours, and that are either dry land or a standing body with |lent| under a cubic metre. The proposed `drop_tile` moves `lent` into `Sheets::owed`, so the books stay whole.
+
+At the limit, retire farthest from the eye first; `gas::GasEye` already carries the eye into the simulation.
+--- findings 15
+  [title] Two liquids fill the same hole once digs reach the sheets
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/fluid.rs
+  [line] 155-201, 210-231, 276-323
+  [detail] A dig at a lake's shore already starts `Flow`: the lake's own voxels let liquid out a voxel per step (276-323), and a ball of 48 voxels or more fills from below as a shape (`disturbed_ball`, `flood`). Once `sheet::disturbed` is wired, the same hole is also fed by the sheet's fixed cells. The water is counted twice, and `tops` then sees the voxel water as a body (see the tops finding).
+
+When a tile is let go, the world gives no liquid there, so `Flow::head` finds none and its `fed` voxels are stranded as tree water inside a sheet.
+  [fix] Give bodies to the sheets and leave `Flow` the loose liquid.
+- Where the simulation has a Sheeted, `disturbed_ball` should not start a Flood, and the `Some(h)` arm of `Flow::step` should not make new voxels (`most_made = 0`).
+- When a tile is let go, take `Flow`'s voxels in its columns out of the edit layer and pour their volume into the sheet (`sheets.pour(x, z, n as f32 * VOXEL_M.powi(3))`).
+--- findings 16
+  [title] What a released lake does not yet have: floating, the eye under it, a wave over standing water
+  [severity] visual
+  [file] crates/voxel-sim/src/physics.rs
+  [line] 675-685; sheet.comp:202-209, 257-258
+  [detail] - Buoyancy reads `win.liquid(cell)` from WorldVoxels only. A sheet is not there, so nothing floats on a stream today, and a boat on a lake that is let go drops to the bed.
+- sheet.comp does not draw a sheet the eye is inside (202-209). A camera under a released lake sees no water.
+- A sample that met the tree's own water first is left alone (257-258). A sheet standing over an unreleased lake, such as a flood wave running out onto it, is not drawn there.
+- The drawn level is rounded to a voxel per tile from `span[0]` (sheet.comp:142). Two calm tiles either side of a rounding boundary show a one-voxel step along their border while a lake drains through it.
+  [fix] - Floating: give `WorldVoxels` the sheets' tops (`pub sheets: HashMap<[i64; 2], Arc<[f32]>>`, set by SheetPlugin for changed tiles). In `window()`, keep one surface height per chunk column; a chunk is exactly one metre cell. Then `Window::liquid(c)` becomes `bits || (!self.solid(c) && c.y < self.sheet[col])`.
+- The eye under water and a wave over standing water are the renderer's to take: the first needs the under-water path fed from the sheet map; the second goes away once a strained tile is let go.
+- The step along tile borders: round the level once per body, not per tile, or accept it as the voxel look.
+--- findings 17
+  [title] Depths drift by rounding
+  [severity] nit
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 454
+  [detail] `d = was + dt * (came - out) / area` rounds each cell's net change separately. The proposed step does the same.
+
+Measured on the proposed step, closed basins in motion for four to five minutes:
+
+| Run | Gain |
+|---|---|
+| 394,320 m3, 20 m deep | +2.6 m3 (7e-6) |
+| 6,400 m3 draining | +0.17 m3 (3e-5) |
+
+The gain jumps at power-of-two depths (15.9 m: 0.1 m3; 16.1 m: 2.8 m3), which marks it as the f32 step of depth and not a hole. The clamp at zero made 0.000000 m3.
+  [fix] Only if exact books are wanted: keep depth as i32 in units of 2^-20 m and move a whole number through each face, computed once (`let n = (q * dt / area * 1048576.0).round() as i32;`), which both cells apply. That is exact at any depth and at rest bit for bit. Otherwise allow 1e-4 of the volume in tests, as the proposed tests do.
+--- findings 18
+  [title] A spring near a tile's edge loses part of its water, and wants are dropped at the limit without a word
+  [severity] nit
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 248-253, 664-672, 678-687
+  [detail] A spring of more than 4 m3/s is poured over a square of cells (681-686). `Sheets::pour` returns false for cells in a tile that is not armed (250), and the result is ignored, so the spring runs at less than its rate with no account of it.
+
+At `most_tiles` the wanted keys are popped and discarded each step (666) with nothing in SheetStats to show the sheet has been walled in.
+  [fix] Sum what `pour` refused and pour it on the cells that took (or on the middle cell). Add `walled: u32` to SheetStats, counting wants refused for lack of room, and log it once.
+
+## proposals
+--- proposals 1
+  [title] 1. The step: one signed flow per face, written in place, with the lake's edge as open water
+  [detail] This is the proposed core of `Sheets`. It runs single-threaded in the scratch copy and passes the five existing sheet tests re-run there against the new API.
+
+**Layout**
+- `Tile` keeps `ground`, `depth` and `fixed`, and gains `base: f32` (the whole metre under its lowest ground; ground and fixed are kept over it).
+- Flux moves out of the tile into `Sheets::flows: Vec<Box<[[f32; 4]]>>`. Per cell: kept +x, kept +z, evened +x, evened +z. Same 16 bytes as today.
+- `beside: Vec<[u32; 4]>` is rebuilt in arm and drop_tile only. `stepped: Vec<bool>` and `marks: Vec<Mark>` persist. Nothing is allocated in a step.
+
+**The face**
+
+    #[inline(always)]
+    fn face(cfg: &SheetConfig, dt: f32, deep_most: f32, was: f32, a: Seen, b: Seen, strained: &mut bool) -> (f32, f32) {
+        let (l, area, g) = (cfg.cell_m, cfg.cell_m * cfg.cell_m, cfg.gravity);
+        let (lake_a, lake_b) = (a.fixed > NONE, b.fixed > NONE);
+        if lake_a && lake_b { return (0.0, 0.0); }
+        let sill = a.ground.max(b.ground);
+        if lake_a || lake_b {
+            // The world's body on one side: what passes is by how far the
+            // other stands off its level, as a wave leaves through open
+            // water, and no more than runs over a weir; none of it is kept.
+            let (level, r, out) = if lake_a { (a.fixed, b, 1.0) } else { (b.fixed, a, -1.0) };
+            let hr = r.ground + r.depth;
+            let dh = level - hr;
+            let deep = level.max(hr) - sill;
+            if deep <= 0.0 || (dh < 0.0 && r.depth <= cfg.film_m) { return (0.0, 0.0); }
+            *strained = deep > cfg.release_deep_m && dh.abs() > cfg.release_dh_m;
+            let mut q = l * (g * deep.min(deep_most)).sqrt() * dh.abs().min(0.544 * deep);
+            if dh < 0.0 { q = q.min(r.depth * area / (4.0 * dt)); }
+            return (0.0, out * q * dh.signum());
+        }
+        let (ha, hb) = (a.ground + a.depth, b.ground + b.depth);
+        let deep = ha.max(hb) - sill;
+        if deep <= 0.0 { return (0.0, 0.0); }
+        let d = deep.max(cfg.film_m);
+        let pipe = deep.min(deep_most);
+        let takes = cfg.drag + g * cfg.rough * cfg.rough * (was.abs() / (l * d)) / (d * cube_root(d));
+        let kept = (was + dt * g * pipe * (ha - hb)) / (1.0 + dt * takes);
+        // what evens out a surface rough from cell to cell: not kept
+        let even = cfg.smooth * l * (g * pipe).sqrt() * (ha - hb);
+        let q = kept + even;
+        // no more than a quarter of what the giver has by any one side
+        let q = if q > 0.0 {
+            if a.depth > cfg.film_m { q.min(a.depth * area / (4.0 * dt)) } else { 0.0 }
+        } else if b.depth > cfg.film_m { q.max(-b.depth * area / (4.0 * dt)) } else { 0.0 };
+        if q == 0.0 { (0.0, 0.0) } else { (q - even, even) }
+    }
+
+    fn cube_root(x: f32) -> f32 { // to a part in a thousand; no libm call
+        let y = f32::from_bits(x.to_bits() / 3 + 709_921_077);
+        (2.0 * y + x / (y * y)) * (1.0 / 3.0)
+    }
+
+**Flux pass**, per stepped tile, writing `flow` in place and reading only depths:
+
+    let live = |s: usize| { let b = beside[ti][s]; (b != NO_TILE && stepped[b as usize]).then(|| &tiles[b as usize]) };
+    let (east, north) = (live(0), live(2));
+    let (east_off, north_off) = (east.map_or(0.0, |e| e.base - t.base), north.map_or(0.0, |n| n.base - t.base));
+    for z in 0..TILE { for x in 0..TILE {
+        let c = x + TILE * z;
+        let a = seen(t, c);
+        let lake = a.fixed > NONE;
+        if !lake && a.depth > cfg.film_m { // a sheet at an edge with no tile beyond asks for it
+            mark.wants[0] |= x == TILE - 1 && !there(0); mark.wants[1] |= x == 0 && !there(1);
+            mark.wants[2] |= z == TILE - 1 && !there(2); mark.wants[3] |= z == 0 && !there(3);
+        }
+        let b = if x + 1 < TILE { Some(seen(t, c + 1)) } else { east.map(|e| over(e, TILE * z, east_off)) };
+        let mut strained = false;
+        (flow[c][0], flow[c][2]) = match b { Some(b) => face(cfg, dt, deep_most, flow[c][0], a, b, &mut strained), None => (0.0, 0.0) };
+        mark.strained[if lake || x + 1 < TILE { 0 } else { 1 }] |= strained; // the body's tile says it
+        // ... the same for +z with north, flow[c][1], flow[c][3], and mark.strained[2]
+    } }
+
+**Depth pass**, per stepped tile, writing `depth` in place and reading only flows:
+
+    let through = |f: &[f32; 4], side: usize| f[side] + f[side + 2];
+    let (e, n) = (through(&mine[c], 0), through(&mine[c], 1));
+    let w = if x > 0 { through(&mine[c - 1], 0) } else { west.map_or(0.0, |f| through(&f[TILE - 1 + TILE * z], 0)) };
+    let s = if z > 0 { through(&mine[c - TILE], 1) } else { south.map_or(0.0, |f| through(&f[x + TILE * (TILE - 1)], 1)) };
+    let out = e + n - w - s;
+    if t.fixed[c] > NONE { // the world's body: its books
+        if out != 0.0 || e != 0.0 || w != 0.0 {
+            for q in [e, n, -w, -s] { if q > 0.0 { mark.given += (q * dt) as f64 } else { mark.taken += (-q * dt) as f64 } }
+            mark.lent += (out * dt) as f64;
+        }
+        continue;
+    }
+    let was = t.depth[c];
+    if was <= 0.0 && out == 0.0 { continue; }
+    let mut d = (was - dt * out / area).max(0.0);
+    // soak as now; then wet, most = max |d - was|, moving (by speed), span, and the sum for the mean
+
+(`west` and `south` are the flows of the tiles to -x and -z, if those are stepped.)
+
+**End of the step** (serial): see proposal 2.
+
+**What changes in behaviour**
+- Momentum is kept, so waves run and ponds slosh.
+- `smooth` = 0.05 removes two-cell ripple in a second or two and leaves a 60 m wave alone.
+- A cell gives at most a quarter of its depth by each side. This replaces the four-way scaling at 372-379 and needs nothing shared between sides.
+- The lake's edge has no memory.
+- `deep_most` makes any depth safe.
+- The moving test is by speed.
+
+**Measured**
+- Existing tests: bowl surface spans 4.2 mm with 40.000 m3; ridge 0.266 m at its foot and 0 beyond; 21.4 of 30 m3 reached the second tile; lake and pit: pit at 29.998 m, 147.85 m3 lying = given, asleep; film: 0.5000 m3 taken.
+- Slosh period 28.8 s against 28.0 s analytic.
+- Stable to 400 m.
+- Asleep in 61-88 s at any altitude.
+
+**Cost and risk**
+- `Tile::ground` and `fixed` become relative to `base`; four readers need `t.base +` (see the precision finding).
+- `drag` 0.1 now means a pond really does slosh for a minute. Raise it to 0.2-0.3 if lakes should calm faster.
+- A released lake with this step looks different from the present diffusive one. Have a look before tuning.
+- The whole file is new.rs in the scratch directory (903 lines, with flow_pass and depth_pass as free functions).
+--- proposals 2
+  [title] 2. Release in the liquid alone: when a tile is let go, the books, and what the step reports
+  [detail] **Rules**
+
+A standing tile (cells `fixed`) keeps `lent: f64`, the net volume its fixed cells have passed to sheets, summed in the depth pass.
+
+- **Strained.** A face between a fixed cell and a sheet cell has at least `release_deep_m` (0.25 m) of way through and stands more than `release_dh_m` (0.05 m) off the level, for `release_after_s` (0.25 s). The tile asks `Why::Strained`. This is the wave case and the breach lip.
+- **Lent.** |lent| exceeds `release_m` (0.03 m) times its own standing area. The tile asks `Why::Lent`, and asks again only after lending half as much again.
+
+The keeper answers:
+- A strained tile is let go with its own lending taken off it.
+- A lent tile makes the keeper look at the body. If the body as a whole has lent `release_m` of its area, all of it is let go, with the lending taken off all of it alike.
+- A sea never is (see proposal 3).
+
+Once a tile is loose, its wet cells at an edge with no tile ask for that tile through the existing `wants`, so the ring of standing tiles arms itself.
+
+**Held again.** A loose tile asleep for `rest_s + hold_after_s` (1.5 + 4 s), level within `hold_dh_m` (1 cm), with no awake neighbour, is reported in `note.rests` with its mean level. The keeper holds it at the level it lies at if that is within `hold_within_m` (2 cm) of where the world gave it.
+
+**Reported by the step**
+
+    pub enum Why { Strained, Lent }
+    pub struct LetGo { pub key: [i64; 2], pub level: f32, pub floor: f32 } // the world gives no liquid over this tile from floor to level
+    pub struct Held { pub key: [i64; 2], pub level: f32 }
+    pub struct StepNote { pub wants, pub changed, pub asks: Vec<([i64; 2], Why)>, pub rests: Vec<([i64; 2], f32)> }
+
+**Tile additions**: `loose: bool, given: f32, level: f32, standing: u32, lent: f64, strain_s: f32, span: [f32; 2], mean: f32, drift: f32, asked: f64`.
+
+**Sheets additions**: `let_go: f64, held: f64, owed: f64`.
+
+**The books**
+- volume() = poured + given - taken + let_go - held.
+- volume() + standing_volume() is all the liquid there is, where standing_volume = sum over fixed cells of (fixed - ground) * area, less the sum of lent, less owed.
+
+**Letting go**
+
+    pub fn let_go(&mut self, key: [i64; 2], drop_m: Option<f32>) -> Option<LetGo> {
+        let &i = self.index.get(&key)?;
+        let area = (self.cfg.cell_m * self.cfg.cell_m) as f64;
+        let t = &mut self.tiles[i];
+        if t.loose || t.standing == 0 { return None; }
+        let want = drop_m.map_or(t.lent, |d| d as f64 * t.standing as f64 * area);
+        let mut drop = (want / (t.standing as f64 * area)) as f32;
+        // the shallows cannot pay a whole share: the deeper cells pay it for them
+        for _ in 0..4 {
+            let (mut paid, mut deeper) = (0.0f64, 0u32);
+            for c in 0..CELLS { if t.fixed[c] > NONE {
+                let full = (t.fixed[c] - t.ground[c]).max(0.0);
+                paid += full.min(drop) as f64 * area; deeper += (full > drop) as u32;
+            } }
+            if deeper == 0 || (want - paid).abs() < 1e-4 || drop <= 0.0 { break; }
+            drop += ((want - paid) / (deeper as f64 * area)) as f32;
+        }
+        let (mut became, mut stood, mut level, mut floor) = (0.0f64, 0.0f64, f32::MIN, f32::MAX);
+        for c in 0..CELLS { if t.fixed[c] > NONE {
+            level = level.max(t.fixed[c]); floor = floor.min(t.ground[c]);
+            let full = (t.fixed[c] - t.ground[c]).max(0.0);
+            let d = (full - drop).max(0.0);
+            t.depth[c] = d; stood += full as f64; became += d as f64; t.fixed[c] = NONE;
+        } }
+        self.let_go += became * area;
+        self.owed += t.lent - (stood - became) * area; // lent and not paid: owed still
+        t.lent = 0.0; t.asked = 0.0; t.loose = true; t.standing = 0; t.strain_s = 0.0; t.version += 1; t.drift = 0.0;
+        let base = t.base;
+        self.wake_about(key);
+        Some(LetGo { key, level: base + level, floor: base + floor })
+    }
+
+**Holding again**
+
+    pub fn hold(&mut self, key: [i64; 2], level: f32) -> Option<Held> {
+        let &i = self.index.get(&key)?;
+        let (cfg, area) = (self.cfg, (self.cfg.cell_m * self.cfg.cell_m) as f64);
+        let t = &mut self.tiles[i];
+        if !t.loose { return None; }
+        let (at, level) = (level, level - t.base);
+        let (mut n, mut was, mut stands) = (0u32, 0.0f64, 0.0f64);
+        for c in 0..CELLS { if t.depth[c] > cfg.film_m && level > t.ground[c] {
+            was += t.depth[c] as f64; stands += (level - t.ground[c]) as f64;
+            t.fixed[c] = level; t.depth[c] = 0.0; n += 1;
+        } }
+        if n == 0 { return None; }
+        self.held += was * area;
+        t.lent = (stands - was) * area; // what it holds more or less than it stands for
+        t.asked = 0.0; t.loose = false; t.level = at; t.standing = n; t.strain_s = 0.0; t.version += 1; t.drift = 0.0;
+        self.flows[i].iter_mut().for_each(|f| *f = [0.0; 4]); // and nothing is woken: it stands where it lay
+        Some(Held { key, level: at })
+    }
+
+`body_of(key) -> (Vec<[i64; 2]>, f64, u64)` walks edge to edge over tiles that are not loose, have standing cells, and whose `level` is within 2 cm, summing lent and standing.
+
+**The keeper's part where there is no world** (used by the tests):
+
+    pub fn settle(&mut self, note: &StepNote) -> (Vec<LetGo>, Vec<Held>) {
+        let area = (self.cfg.cell_m * self.cfg.cell_m) as f64;
+        let (mut gone, mut held) = (Vec::new(), Vec::new());
+        for &(key, why) in &note.asks { match why {
+            Why::Strained => gone.extend(self.let_go(key, None)),
+            Why::Lent => {
+                let (tiles, lent, cells) = self.body_of(key);
+                if cells > 0 && lent.abs() > self.cfg.release_m as f64 * cells as f64 * area {
+                    let drop = (lent / (cells as f64 * area)) as f32;
+                    for k in tiles { gone.extend(self.let_go(k, Some(drop))); }
+                }
+            }
+        } }
+        for &(key, level) in &note.rests {
+            let Some(t) = self.tile(key) else { continue };
+            if t.given > NONE && (level - t.given).abs() < self.cfg.hold_within_m { held.extend(self.hold(key, level)); }
+        }
+        (gone, held)
+    }
+
+**End of the step**, after the two passes. First carry `marks[ti].strained[1]` and `[2]` to the tiles at +x and +z. Then per tile:
+
+    t.strain_s = if m.strained[0] { t.strain_s + dt } else { (t.strain_s - dt).max(0.0) };
+    if !t.loose && t.standing > 0 {
+        let share = cfg.release_m as f64 * t.standing as f64 * area as f64;
+        if t.strain_s > cfg.release_after_s { note.asks.push((t.key, Why::Strained)); }
+        else if t.lent.abs() > share.max(1.5 * t.asked) { t.asked = t.lent.abs(); note.asks.push((t.key, Why::Lent)); }
+    }
+    if t.loose && !t.awake && t.wet > 0 && t.still_s > cfg.rest_s + cfg.hold_after_s && t.span[1] - t.span[0] < cfg.hold_dh_m { rests.push(ti); }
+
+Only rests with no awake neighbour go into the note. `still_s` also counts for tiles that are not stepped.
+
+**Details that matter**
+- `arm` on a loose tile ignores the `fixed` it is handed: the world gives none there.
+- `drop_tile` moves `lent` into `owed`.
+
+**Why these rules**
+- Per-tile lending alone would let the released region creep outward for ever in a sea, since the ring passes the through-flow. Judging the body removes that.
+- Holding at the world's level instead of where the sheet lies pumps water. In the first attempt a tile held at 100.000 beside tiles at 99.9905 gave until it was let go again, twice a minute. Holding at its own mean, and only when the neighbours are asleep, ended that: in the pit test no tile is let go twice.
+
+**The border between let-go and standing tiles** is the open-water face of proposal 1. It is an endless reservoir, which is acceptable: it is exact for steady supply at a head loss of q / sqrt(g * deep) (2.5 cm for 0.25 m2/s in 10 m). It does not reflect (9 % came back at most; measured in the finding on the lake's edge). It does not leak: every litre is in `lent`.
+--- proposals 3
+  [title] 3. The keeper and the world: who is told, what bounds the released region, and how a lake at rest costs nothing
+  [detail] None of this section has been compiled; it is a sketch against the existing names.
+
+**Telling the world**
+
+`Sheeted` gets a handle on whoever gives the world its standing liquid:
+
+    pub trait Bodies: Send + Sync {
+        /// The world's own liquid over this tile (1,024 voxels a side) is the sheet's: give none there.
+        fn let_go(&self, tile: [i64; 2]);
+        /// ... and gives it again as it did.
+        fn hold(&self, tile: [i64; 2]);
+        /// Was the liquid at `p` put there (not the world's own)?
+        fn put(&self, p: [i64; 3]) -> bool;
+    }
+
+**In `Edited`**
+
+A sheet tile is 64 cells of 16 voxels = 1,024 voxels = 4^5, so no block the tree is built from straddles one. Keep `drained: RwLock<HashSet<[i64; 2], Keyed>>`, an AtomicBool guard, and `liquid: [bool; 256]`.
+
+    fn drained(&self, o: [i64; 3], size: i64) -> Cover // one hash lookup for size <= 1024; n*n for larger
+
+    // classify, in the Touch::None path:
+    if let RegionClass::Solid(m) = class { if self.liquid[m as usize] { match self.drained(origin_vox, size_vox) {
+        Cover::All => return RegionClass::Empty, Cover::Some => return RegionClass::Mixed, Cover::None => {} } } }
+
+    // sample_block, right after inner.sample_block (both paths), before edits are laid over:
+    if mask != 0 && self.drained(origin_vox, 4 * cell_vox) != Cover::None {
+        for bit in 0..64 { if (mask >> bit) & 1 == 1 && self.liquid[mats[bit] as usize] { mask &= !(1u64 << bit); } }
+    }
+
+Also treat a drained tile as 'near a change' so that `buried` ground is drawn; the source may leave out bed it took to be unseen.
+
+**In `Sheeted`**
+
+New fields: `bodies: Option<Arc<dyn Bodies>>`, `told: Vec<([i64; 3], [i64; 3])>`, `to_go: VecDeque<([i64; 2], Option<f32>)>`, `surveyed: HashMap<[i64; 2], Option<Arc<Vec<[i64; 2]>>>>`, `release_at_once: usize` (2), `most_whole: usize` (768).
+
+After `let note = self.sheets.step(dt)`:
+
+    for (key, why) in note.asks { self.asked(voxels, key, why); }
+    for _ in 0..self.release_at_once {
+        let Some((key, drop)) = self.to_go.pop_front() else { break };
+        if drop.is_none() && self.sheets.tiles().len() + 3 > self.most_tiles { continue; } // no room for its ring: it stands
+        let Some(gone) = self.sheets.let_go(key, drop) else { continue };
+        self.bodies.as_ref().unwrap().let_go(key);
+        let (lo, hi) = self.tile_box(key, gone.floor, gone.level);
+        voxels.forget(lo, hi); // step now takes &mut WorldVoxels
+        self.told.push((lo, hi));
+    }
+    for (key, level) in note.rests { /* hold if within hold_within_m of given; bodies.hold(key); forget; told */ }
+
+The plugin's system then pushes `Edited::reach(lo, hi)` of each `told` box onto the same `changed` list `settling()` returns, and calls `physics::wake_near`.
+
+**Answering an ask**
+
+    fn asked(&mut self, voxels: &WorldVoxels, key: [i64; 2], why: Why) {
+        if self.bodies.is_none() { return; }
+        let Some(t) = self.sheets.tile(key) else { return };
+        let level = t.level;
+        match why {
+            Why::Strained => self.to_go.push_back((key, None)),
+            Why::Lent => {
+                let Some(body) = self.survey(voxels, key, level) else { return }; // a sea: it stands
+                let unarmed: Vec<_> = body.iter().copied().filter(|&k| !self.sheets.has(k)).collect();
+                if !unarmed.is_empty() { self.wanted_first.extend(unarmed); self.pending.push(key); return; }
+                // the sum of lent and of standing over the body; if it passes release_m of its area: to_go for each, Some(drop)
+            }
+        }
+    }
+
+**The survey**
+
+A flood fill over tile keys from `key`, capped at `most_whole`. A tile belongs if it is armed and loose or standing, or, if unarmed, if
+
+    voxels.liquid_about([kx * T, top - 64, kz * T], [kx * T + T - 1, top - 1, kz * T + T - 1])
+
+is true: 16 questions of the source per tile, about 16 thousand for a full fill, done once per body and cached. Clear `surveyed` when the world is disturbed.
+
+**What bounds the released region**
+- **A body of at most `most_whole` tiles (3.1 km2)** is let go whole once it has lent 3 cm of its area, and from then on is a real closed body: it drains, fills and sloshes.
+- **A larger body is a sea.** Only strain lets its tiles go, so the region follows the disturbance and stops where waves fall under 5 cm at its border. A breach of Q m3/s through water H deep stops growing at a perimeter of about Q / (0.05 * sqrt(g H)): 290 m for 48 m3/s in 10 m.
+- At `most_tiles`, nothing more is let go and the border absorbs.
+
+**How a lake at rest costs nothing**
+1. Asleep, it is not stepped (the altitude and moving fixes make this happen at 1152 m).
+2. With drift-based versions, it is not re-extracted or re-sent.
+3. Held again where it lies within 2 cm of the given level: the world gives its water back and the ring can be retired.
+4. A lake that has fallen or risen stays a sleeping sheet in this version. The sim cost is zero. The render cost is the flat-tile path of sheet.comp, provided the per-frame scan at engine sheet.rs:199 is fixed.
+
+Holding at a new level would need the world to cut or add its liquid at an arbitrary height, which the comment at alpine.rs:990-995 says costs rays. Leave that for later.
+
+**On being held, the picture**
+
+Keep showing the tile's standing cells from the sheet for about 2 s, or until the streamer says the box is built: in `shots`, show `fixed` instead of NONE while `fading[key] > 0`. Otherwise there are frames with neither tree water nor sheet. On being let go the overlap is automatic: the tree's water is met first until the rebuild lands (sheet.comp:257-258).
+
+**Open measurements**
+- What `streamer.rebuild` of one 64 m by 64 m by lake-depth box costs. This sets `release_at_once`. If it hitches, the alternative is to leave the tree alone and have trace.comp's water branch pass through tree water where the sheet map marks the tile loose: one imageLoad per ray that meets water. `Edited::drained` then serves the simulation only.
+- How many tiles the spawn lake's survey returns. Over 768 and it is a sea at metre cells.
+- A headless `--lake-test`, on the pattern of `spring_test`: dig the shore, log tiles let go and held, the level, the sum of lent, and step ms.
+--- proposals 4
+  [title] 4. The new tests (mod sheets), as they run in the scratch copy
+  [detail] All 14 tests pass under `rustc -O --test lab_tests.rs` (3.6 s wall on four test threads). The dev profile is opt-level 1, so expect a few times that in cargo.
+
+**Helpers**
+
+    fn metre() -> SheetConfig { SheetConfig { soak_m_s: 0.0, cell_m: 1.0, ..SheetConfig::default() } }
+    fn all_liquid(s: &Sheets) -> f64 { s.volume() + s.standing_volume() }
+    fn run_free(s: &mut Sheets, seconds: f32) { for _ in 0..(seconds * 60.0) as usize { let note = s.step(1.0 / 60.0); s.settle(&note); } }
+
+    /// A lake across two tiles, 4 m deep, hills round it; east of it a valley
+    /// that falls away. `cut`: its east shore taken down to a sill a metre under its surface.
+    fn pond(x: i64, z: i64, cut: bool) -> f32 {
+        if z <= 0 || z >= 63 || x <= 0 || x >= 191 { return 140.0; }
+        if (44..84).contains(&x) && (12..52).contains(&z) { 96.0 }
+        else if x >= 84 {
+            let shore = if cut && (12..52).contains(&z) { 99.0 } else { 103.0 };
+            if x < 90 { shore } else { (99.0 - (x - 90) as f32 * 0.3).min(shore) }
+        } else { 103.0 }
+    }
+    fn arm_pond(s: &mut Sheets, key: [i64; 2], cut: bool) {
+        let n = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..n { for x in 0..n {
+            let (wx, wz) = (key[0] * n + x, key[1] * n + z);
+            ground.push(pond(wx, wz, cut));
+            fixed.push(if (44..84).contains(&wx) && (12..52).contains(&wz) { 100.0 } else { NONE });
+        } }
+        s.arm(key, ground, fixed);
+    }
+
+**A lake with its shore cut away drains to the sill**
+
+    #[test]
+    fn a_lake_with_its_shore_cut_away_drains_to_the_cuts_sill() {
+        let mut s = Sheets::new(metre());
+        for kx in 0..3 { arm_pond(&mut s, [kx, 0], false); }
+        run_free(&mut s, 5.0);
+        assert_eq!(s.tiles().iter().filter(|t| t.loose).count(), 0); // nothing has touched it
+        assert_eq!(s.awake(), 0);
+        arm_pond(&mut s, [1, 0], true); // the shore is cut: that tile's ground found again
+        let before = all_liquid(&s);
+        let mut gone = 0;
+        for _ in 0..300 * 60 { let note = s.step(1.0 / 60.0); gone += s.settle(&note).0.len(); }
+        let (west, east) = (s.surface_at(50.0, 32.0).unwrap(), s.surface_at(80.0, 32.0).unwrap());
+        assert_eq!(gone, 2); // both tiles of the lake are the sheet's
+        assert!(west < 99.10 && west > 98.99 && (west - east).abs() < 0.03); // the sill is at 99
+        let valley: f64 = (0..2 * TILE * TILE).map(|i| {
+            let (t, c) = (s.tile([1 + (i / (TILE * TILE)) as i64, 0]).unwrap(), i % (TILE * TILE));
+            if t.key[0] * 64 + (c % TILE) as i64 >= 90 { t.depth[c] as f64 } else { 0.0 }
+        }).sum();
+        assert!((valley - 1600.0 * (100.0 - west as f64)).abs() < 60.0); // what left the lake lies in the valley
+        assert!((all_liquid(&s) - before).abs() < 1e-4 * before);
+    }
+
+Measured: the cut's tile is let go after 0.25 s (strained), the other after 3.65 s (the body had lent 3 cm). The level reads 99.382, 99.236, 99.173, 99.138 ... 99.065 m at 30 s intervals, with 1,485 m3 in the valley.
+
+**A wave crossing into standing tiles lets them go**
+
+    #[test]
+    fn a_wave_crossing_into_tiles_that_stand_lets_them_go() {
+        let mut s = Sheets::new(metre());
+        let bed = |x: i64, z: i64| if z <= 0 || z >= 63 || x <= 0 || x >= 319 { 140.0 } else { 80.0 };
+        for kx in 0..5 { shore(&mut s, [kx, 0], 100.0, bed); } // fixed at 100 wherever ground < 100
+        let before = all_liquid(&s);
+        assert!(s.let_go([2, 0], None).is_some());
+        let mut put = 0.0f64;
+        for z in 1..63 { for x in 152..168 { s.pour(x as f64 + 0.5, z as f64 + 0.5, 0.6); put += 0.6; } }
+        let mut when = Vec::new();
+        for k in 0..240 * 60 {
+            let note = s.step(1.0 / 60.0);
+            for g in s.settle(&note).0 { when.push((k as f32 / 60.0, g.key)); }
+        }
+        assert!(when.iter().any(|w| w.1 == [1, 0]) && when.iter().any(|w| w.1 == [3, 0]));
+        assert!((all_liquid(&s) - before - put).abs() < 1e-4 * before);
+    }
+
+Measured: tiles [1,0] and [3,0] at 1.85 s, [0,0] and [4,0] at 6.55 s. The wave runs at 14 m/s in 20 m of water. All asleep at the end.
+
+**All the liquid is there across a letting go**
+
+    #[test]
+    fn all_the_liquid_is_there_across_a_letting_go() {
+        // a tarn over 2 x 2 tiles (bed 88 + 12 (r / 48)^2, level 100), a pit of 1,080 m3 dug in its east shore
+        ... arm the four tiles, then the two eastern again with the pit ...
+        let before = all_liquid(&s);
+        let mut worst = 0.0f64;
+        for _ in 0..180 * 60 {
+            let note = s.step(1.0 / 60.0);
+            let a = all_liquid(&s);
+            s.settle(&note);
+            worst = worst.max((all_liquid(&s) - a).abs()); // across the letting go itself
+        }
+        assert!(worst < 0.05);
+        assert!((all_liquid(&s) - before).abs() < 1e-4 * before);
+        assert!((s.volume() - (s.given - s.taken + s.let_go - s.held)).abs() < 1.0); // the sheet's own books
+    }
+
+Measured: worst = 0.00000 m3; 43,582.77 before and 43,582.74 after 180 s; two tiles let go at 0.25 s and two at 6.2 s; owed 0.000.
+
+**Also in the scratch tests**
+- `a_tile_let_go_for_a_pit_is_held_again_once_it_lies_still`: six tiles of lake and a 180 m3 pit. All six are let go by the wave within 6 s and held again at 87-115 s; none is let go twice. The lake ends at 99.9905 m everywhere, which is 180 m3 off 18,810 m2. Nothing loose, nothing awake.
+- `a_wave_does_not_come_back_from_the_edge_of_a_body_that_stands`.
+- `a_pond_sloshes_at_the_pace_of_a_wave_across_it`.
+- `deep_water_does_not_blow_up`.
+- `nothing_is_lost_between_a_tile_stepped_and_one_that_is_not`.
+- `a_pond_filling_slowly_is_shown_as_it_fills`.
+
+**The existing test** `a_lake_feeds_what_is_dug_beside_it_and_no_more_than_fills_it` keeps its assertions if its config sets `release_m: f32::INFINITY, release_dh_m: f32::INFINITY` (a lake that is not let go).
+--- proposals 5
+  [title] 5. What a step costs at one to four million cells, and the row form that makes it cheap
+  [detail] All figures are from the scratch build (rustc -O, Ryzen 7 9800X3D, 8 cores / 16 threads) on a busy machine: load average 6-9, GPU at 87 %.
+
+| Version | One thread | 1 M cells | 4 M cells |
+|---|---|---|---|
+| As it stands, all cells wet | 44 ns/cell (11.5 ms per 262,144) | about 46 ms on one thread; est. 6-7 ms on 16, plus about 115 MB allocated per step | est. 25-30 ms on 16 |
+| Proposed, per-cell form (proposal 1) | 23.5 ns/cell (28.7 before the inline cube root) | 3.7-5.8 ms measured on 8-16 threads | 19-21 ms measured on 8-16 threads |
+| Branch-free rows, SSE2 (default target) | 3.8-4.1 ns/cell | 4.0 ms on one thread | 17.3 ms on one thread |
+| Branch-free rows, AVX2 (`-C target-cpu=x86-64-v3`) | 1.7-2.8 ns/cell | 1.7 ms on one thread | 11.8 ms on one thread |
+
+Notes on the table:
+- The per-cell multi-thread figures used std threads spawned in each pass, which adds about 1 ms. At 4 M cells it is bound by memory (117 MB of arrays against 96 MB of L3).
+- The row figures cover the flux and depth passes of the all-sheet case. At 4 M cells one thread is memory-bound.
+
+**The row kernel**
+
+For a tile with no standing cell, which is every loose tile and every land tile, the face is written without a branch over two rows so the compiler does four or eight at a time:
+
+    #[inline(always)]
+    fn faces(c: &Cfg, ag: &[f32], ad: &[f32], bg: &[f32], bd: &[f32], kept: &mut [f32], even: &mut [f32]) {
+        let quarter = c.area / (4.0 * c.dt);
+        for i in 0..n {
+            let (ha, hb) = (ag[i] + ad[i], bg[i] + bd[i]);
+            let deep = ha.max(hb) - ag[i].max(bg[i]);
+            let d = deep.max(c.film);
+            let pipe = deep.max(0.0).min(c.deep_most);
+            let was = kept[i];
+            let takes = c.drag + c.rough2g * (was.abs() / (c.l * d)) / (d * cube_root(d));
+            let k = (was + c.dt * c.g * pipe * (ha - hb)) / (1.0 + c.dt * takes);
+            let e = c.smooth * c.l * (c.g * pipe).sqrt() * (ha - hb);
+            let cap_a = if ad[i] > c.film { ad[i] * quarter } else { 0.0 };
+            let cap_b = if bd[i] > c.film { bd[i] * quarter } else { 0.0 };
+            let q = (k + e).min(cap_a).max(-cap_b);
+            let q = if deep > 0.0 { q } else { 0.0 };
+            let e = if q != 0.0 { e } else { 0.0 };
+            kept[i] = q - e; even[i] = e;
+        }
+    }
+
+Call it for east (row against itself shifted by one) and north (row against the next), with the four flow components as separate slices. The tile's last column and row, and tiles with any standing cell, take the per-cell path.
+
+Enable AVX2 with `#[target_feature(enable = "avx2,fma")]` on a copy chosen by `is_x86_feature_detected!`, or with `rustflags = ["-C", "target-cpu=x86-64-v3"]` in .cargo/config.toml for this one machine.
+
+**Estimate, not measured**
+
+With rows on rayon's 16 threads: one million moving cells in 0.3-0.6 ms; four million in 2-4 ms. The latter is bound by memory traffic, about 70 bytes per cell per step; doing the depth pass of a strip of tiles right after its flux pass, while the flows are still in L2, takes about a third off.
+
+**Beyond 4 km2**
+- **Coarser cells.** `cell_m` is already a setting (`Sheeted::new` rounds to 4 voxels and sheet.comp takes any cell size). At 2 m, 1,024 tiles are 16 km2 for the same four million cells and waves under 4 m are not resolved. Open water does not need metre cells; a stream does. A per-tile cell size (1 m near shore and eye, 4 m in open lake, with coarse faces the sum of four fine ones) would give 67 km2. That is a larger piece of work with its own seams.
+- **Whole millionths of a metre for depth.** See the rounding finding: exact books, and a lake at rest is at rest bit for bit.
+
+**Extract and upload**
+
+With drift-based versions, the `full` flag and oldest-first sends (see the scaling findings), the per-step extract of a moving lake becomes one 32 KB write per tile every few steps. It can be done inside the depth pass, into a buffer the snapshot swaps.
+
+
+################################################################
+# A SKEPTIC'S CROSS-CHECK OF THE RELEASE RULE PROPOSED ABOVE
+# (verdict: needs-change - eleven faults, nine measured on a copy
+#  of the proposed step; two fixes measured). Read it before
+#  building release: each fault names its scenario and its fix.
+################################################################
+
+## verdict
+needs-change
+
+## problems
+--- problems 1
+  [title] A slow drain freezes the far lake: a tile that is asleep becomes a wall, and the step at it grows without bound
+  [scenario] Measured on an unchanged copy of the proposed step (scratch new.rs). Lake 299 x 62 m, 4 m deep, over five tiles in a row; a notch 2 m wide and 0.5 m deep cut in the east shore; run with `settle`.
+
+- Tile 4 is let go at 0.25 s (strained) and the other four at 537 s (the body had lent its 3 cm).
+- From then on tiles 0 and 1 are never stepped again. At 1200 s they stand at 99.9674 and 99.9646 m while tiles 2-4 stand at 99.9141, 99.9133 and 99.9114 m.
+- The step at x = 128 is 5.04 cm and grows about half a centimetre a minute. The sill is at 99.5 m, so it ends as a 46 cm cliff across the lake.
+
+Why: `stepped` is 'awake, or a 4-neighbour awake' (new.rs:780; the same rule as sheet.rs:299-303). The proposed fix for the leak makes a face live only if both tiles are stepped (new.rs:294-297, 344-347). `moving` needs 1.2 mm/s of depth change or 1 cm/s of flow (new.rs:396; sheet.rs:468), and a lake falling 0.15 mm/s has neither. So the tile beside the awake one is stepped but asleep, the next is not stepped, and the face between them is dead. Nothing ever wakes the far side.
+
+The present code has the same wall in this direction: `given_by` returns 0 for a tile not stepped (sheet.rs:389-415). It is hidden today because deep water at 1152 m never sleeps.
+
+The same thing happens at the edge of a body that stands. With the pit's notch on its west wall (sill 99.7), loose tile 4 fell asleep, standing tile 5 was not stepped for 900 s, lent 0.0 m3, and reported no strain while the sheet beside it stood 5.6 mm low. That step was bounded only because the other border stayed live.
+
+With a 40 m wide cut every tile takes part and there is no step. It is the slow case that fails.
+  [fix] A tile may sleep only while it is level with its neighbours. In `flow_pass`, for each side whose tile is there but not stepped, compare the two edge rows and wake the neighbour if liquid stands off across the edge with a way through:
+
+    const WAKE_DH: f32 = 0.002;
+    for s in 0..4 {
+        let b = beside[ti][s];
+        if b == NO_TILE || stepped[b as usize] { continue; }
+        let n = &tiles[b as usize];
+        let off = n.base - t.base;
+        for k in 0..TILE {
+            let (mine, theirs) = match s { 0 => (TILE - 1 + TILE * k, TILE * k), 1 => (TILE * k, TILE - 1 + TILE * k), 2 => (k + TILE * (TILE - 1), k), _ => (k, k + TILE * (TILE - 1)) };
+            let (a, bb) = (seen(t, mine), over(n, theirs, off));
+            if a.fixed > NONE && bb.fixed > NONE { continue; }
+            let ha = if a.fixed > NONE { a.fixed } else { a.ground + a.depth };
+            let hb = if bb.fixed > NONE { bb.fixed } else { bb.ground + bb.depth };
+            let (wet_a, wet_b) = (a.fixed > NONE || a.depth > cfg.film_m, bb.fixed > NONE || bb.depth > cfg.film_m);
+            let sill = a.ground.max(bb.ground);
+            if (wet_a && ha - hb > WAKE_DH && ha - sill > cfg.film_m) || (wet_b && hb - ha > WAKE_DH && hb - sill > cfg.film_m) { mark.wakes[s] = true; break; }
+        }
+    }
+
+At the end of the step, for a stepped tile with `wakes[s]`: `tiles[beside[s]].awake = true; still_s = 0.0`.
+
+Measured with this in a copy (fix.rs):
+- The same lake falls as one: 99.9358 to 99.9304 m along its length at 1200 s, with 0.0000 m of step at all four borders.
+- In the sea case tile 5 lends 738 m3 by 900 s and the sheet stands 1.9 mm under it.
+- The proposal's 14 scratch tests still pass.
+
+Cost is 64 comparisons per dead edge per step.
+
+Not measured: zeroing a tile's `flows` when it stops being stepped, so stale momentum does not start up again when it wakes.
+--- problems 2
+  [title] The border may stand 3.2 to 5 cm off for ever without asking, which is drawn as a whole voxel; in a narrow lake a steady breach lets go tile after tile
+  [scenario] `release_dh_m` is 0.05 (new.rs:61). sheet.comp rounds a surface to the nearest voxel (`floor(h / VOXEL_M + 0.5)`, sheet.comp:142 and :200), so anything more than 3.125 cm off is drawn one voxel off. The lake stands exactly on a voxel boundary (alpine.rs:990-996).
+
+Measured, a fjord 62 m wide and 10 m deep that is part of a sea (strain only):
+
+- **Cut 12 m wide, 1 m deep (23.9 m3/s).** Two tiles are let go, then a steady state: 100.0000 | 99.9610 at the edge of what stands, from 60 s to 180 s. No ask is ever made. That is a 3.9 cm step, drawn as a one-voxel step straight across the lake on a tile border, for as long as the breach runs.
+- **Cut 40 m wide (64 falling to 39 m3/s).** The perimeter of a narrow lake cannot grow, so the strain never falls under the threshold. Tiles 28, 27, 26 ... 16 were let go at 0.3, 5.2, 12.1 ... 143.5 s and the release was still going at 180 s. It runs to `most_tiles`.
+
+At `most_tiles` the keeper's `continue` leaves a strained tile standing, so the last border stands more than 5 cm off for ever.
+  [fix] Set `release_dh_m` under half a voxel, about `0.4 * VOXEL_M` (2.5 cm), so that no border that does not ask can be drawn as a step. Under the decoupling in the next problem this costs no rebuilds.
+
+For the march in narrow water: when one surveyed body of at most `most_whole` tiles has had several tiles let go for strain within a minute, let the whole body go at once (it is going anyway) with the body's lending taken off all of it. Only a body over `most_whole` should be left to march tile by tile.
+
+Add a `walled` count to SheetStats for strained tiles refused for lack of room, so the step at the budget's edge is seen in the logs.
+--- problems 3
+  [title] Letting go and holding are tied to rebuilding the tree and change the picture when nothing has moved a voxel; one crater is about 90 of them
+  [scenario] Proposal 3 answers every `let_go` and `hold` with `Bodies::let_go` / `hold`, `voxels.forget`, and a streamer rebuild of a 64 m x 64 m x lake-depth box. Its cost is listed as unmeasured.
+
+How often that happens, measured on the proposed rule in a sea (strain lets go, rest holds):
+
+| Case | Lettings go | Holdings | Still loose |
+|---|---|---|---|
+| 2,000 m3 pit, 11 x 11 tiles, 10 m deep | 48 (to 345 m, last at 30 s) | 39 (82-134 s) | 9 at 240 s |
+| Same, 40 m deep | 49 | 26 | 23 at 240 s |
+| 180 m3 pit, 9 x 9 tiles, 10 m deep | 4 | 4 | 0 |
+| 1,000 m3 pit, fjord 62 m wide, 40 m deep | 19 of 31 tiles (576 m each way) | 1 | 18 at 300 s |
+
+My boxes have walls that reflect, which inflates the first two rows somewhat. The proposal's own pit test lets six tiles go and holds six for a lake that ends 1 cm lower.
+
+Each of those also changes what is drawn although the level is within a voxel:
+- A ray into a sheet is not bent as a ray into the tree's water is (sheet.comp:26-27). The bed of a let-go tile shifts against its standing neighbours along the tile's border.
+- `tops` makes a cell the body's only if half its columns are wet (voxels.rs:406-408), so the shoreline moves to cell resolution.
+- Sheets are drawn only within 64 tiles of the eye (SHEET_MAP = 128, engine sheet.rs:30, 141-153). A drained tile farther than 4 km has no water at all.
+
+The repository has already recorded the opposite choice for the tracer: trace.comp:290-296 took the map lookup out and says what the simulation has taken is to be put right in sheet.comp.
+  [fix] Make being let go a matter of the simulation's books only, and tell the world or renderer only when a tile's surface has left the world's level by half a voxel.
+
+- Keep the mask the world gave when a tile is let go: `was_body: Box<[u64; 64]>` on Tile (a bit a cell).
+- In `depth_pass`, for a loose tile: `if was_body(c) { mark.off = mark.off.max((t.ground[c] + d - given_rel).abs()) }`, with a dry body cell counted as off by its whole depth.
+- `StepNote` gets `departed: Vec<[i64; 2]>` (off above `0.5 * VOXEL_M`) and `returned` (off below a quarter voxel for `hold_after_s`).
+- In `Sheeted::shots` (sheet.rs:716-726), a loose tile that has not departed shows NONE over its `was_body` cells, exactly as a fixed cell does today (sheet.rs:718). The tree's own water is drawn there, bent rays and all. Cells the world does not give (a pit, a flood) are shown as now.
+- Only `departed` tiles need the renderer's care: a flag bit in the map's fourth number, which sheet.comp:139 already reads as bits, acted on at sheet.comp:256-258, or `Edited::drained` if a rebuild proves cheap.
+
+Then a splash that never moves a voxel costs nothing outside the simulation, letting go is invisible at the moment it happens, a calm released lake looks exactly like the lake, and water beyond the 4 km map is still there. `release_at_once` is no longer needed.
+--- problems 4
+  [title] A tile let go for strain has all it ever lent taken off it at once; `owed` is read by nothing; the conservation test cannot fail
+  [scenario] **The test.** `all_liquid()` subtracts `owed`, and `let_go` adds to `owed` exactly what it failed to take (new.rs:685-686), so the sum is unchanged for any drop. Measured: `let_go([0,0], Some(5.0))` on a tile that had lent nothing left 'all the liquid' at 78120.000 -> 78120.000 with the tile standing at 95.000 m and owed = -19,530 m3. `all_the_liquid_is_there_across_a_letting_go` passes for any `let_go` whatever. `owed` is never read by the release rule (only by `standing_volume`), so whatever lands there is water made or lost for good.
+
+**The drop.** `let_go(key, None)` takes the tile's whole `lent` off its own columns (new.rs:641). A tile that lends without being strained builds up a debt, and in a sea its Lent asks are not answered.
+
+Measured, a sea 7 x 3 tiles and 10 m deep, a notch 10 m wide:
+- 0.2 m deep for 600 s: 0 strained asks, 386.0 m3 lent by tile [4,1], which is 13.7 cm of its own 2,816 cells.
+- Then the notch is dug to 1 m: the tile is let go at 0.25 s with 13.9 cm taken off it in one step. That is two voxels at once over a whole tile.
+- The step this makes lets [4,0], [3,1] and [4,2] go 0.27 s later. They were let go by the drop, not by the breach.
+
+After an hour of the same trickle the drop would be 0.8 m.
+  [fix] A tile let go for strain pays no more than would have let it go for lending; the rest stays lent by the tiles of the body that still stand beside it.
+
+    let most = self.cfg.release_m as f64 * t.standing as f64 * area;
+    let want = drop_m.map_or(t.lent.clamp(-most, most), |d| d as f64 * t.standing as f64 * area);
+    ...
+    let unpaid = t.lent - (stood - became) * area;
+    ...
+    let heirs: Vec<usize> = SIDES.iter().filter_map(|s| self.index.get(&[key[0] + s[0], key[1] + s[1]]).copied())
+        .filter(|&j| !self.tiles[j].loose && self.tiles[j].standing > 0).collect();
+    if heirs.is_empty() { self.owed += unpaid } else { for &j in &heirs { self.tiles[j].lent += unpaid / heirs.len() as f64; } }
+
+Measured with it (fix.rs): in the same run only [4,1] is let go, no neighbour follows, and the proposal's 14 tests pass.
+
+In a finite body the debt then stays where `body_of` sums it. In a sea it sits on the ring and is in effect written off.
+
+In the tests, assert `s.owed.abs() < 1.0` and compare the lake's fall with what lies in the valley, as `drains()` already does. Do not assert on `all_liquid` across the letting go alone.
+--- problems 5
+  [title] `hold` makes the world's body of water the world does not give: a filled pit vanishes from the picture and becomes an endless reservoir
+  [scenario] `hold` fixes every wet cell under the level (new.rs:713-721), not only the cells the world gave.
+
+Measured on the proposal's own pit test (`a_tile_let_go_for_a_pit_is_held_again_once_it_lies_still`): after tile [1,1] is held again, all 120 cells of the dug pit are `fixed` at 99.9905 m with depth 0.000. The world gives no liquid there; the pit is air in the edit layer.
+
+Consequences in the repository's code:
+- `Sheeted::shots` shows NONE for a fixed cell (sheet.rs:718; the doc at 551-553 says 'that is in the world as it is'), so the pit's water is no longer drawn by anything.
+- Those 120 cells now give without limit.
+- The test's assertion `(pit - 99.9904).abs() < 0.004` passes either way, because `surface_at` returns `fixed`.
+  [fix] Hold only what the world gave. With the `was_body` mask of the decoupling fix:
+
+    for c in 0..CELLS { if t.was_body(c) && t.depth[c] > cfg.film_m && level > t.ground[c] { ... t.fixed[c] = level; t.depth[c] = 0.0; n += 1; } }
+
+The other wet cells stay sheet, asleep, level with the body beside them. Add to the pit test:
+
+    assert!(s.depth_at(94.5, 105.5) > 1.4); // the pit's water is still a sheet
+
+and that no cell is fixed where the test's `bed(x, z, false) >= 100.0`.
+--- problems 6
+  [title] Water put on a lake that stands is refused, so the lake never knows: a spring over the lake releases nothing
+  [scenario] `Sheets::pour` returns false for a fixed cell (sheet.rs:251-253; unchanged in the proposal, new.rs:559-561). `Sheeted::step` ignores the result (sheet.rs:678-687), and both triggers of release need a sheet cell beside the body.
+
+Measured on the proposed code: a 400 m3/s spring over the middle of a standing lake for 10 s gives 0 pours taken, 0 asks, and the lake at 100.0000 m.
+
+This is the first thing the viewer does. Key U calls `breaker.look`, which stops at the first voxel whose phase is not Nothing, liquid included (scene_sim.rs:411-427), and sets the spring half a metre over that point (viewer.rs:350-358). Aimed at the lake, the spring is over fixed cells and does nothing.
+
+The other 'never' case I checked is not a fault in a sea: a cut shallower than `release_deep_m` (0.25 m) never strains and trickles for ever (386 m3 in 600 s through 10 m x 0.2 m), but a finite body is caught by its lending.
+  [fix] Take the pour as lent to the body and have the tile ask:
+
+    if self.tiles[i].fixed[c] > NONE {
+        // (onto the world's body: the body's, lent to it - and the tile is to be let go)
+        self.tiles[i].lent -= volume_m3 as f64;
+        self.tiles[i].strain_s = f32::INFINITY; // asks Why::Strained at the end of the next step
+        self.wake_about(key);
+        return true;
+    }
+
+`let_go(key, None)` then puts it on the tile's columns (a negative drop is a rise, capped as in the debt fix), and the next pours land on a sheet. `standing_volume` already counts it, since it subtracts `lent`.
+
+Not compiled. Test: the 400 m3/s spring above must let its tile go within two steps, and the tiles beside it by the wave.
+--- problems 7
+  [title] A body is found by tiles that touch, not by water that touches: an unconnected pond pays, and a pond beside a sea never drains
+  [scenario] `body_of` (new.rs:604-628) and the keeper's survey join tiles edge to edge at one level. Every lake of the alpine scene stands at the same level ('every hollow below it holds a lake', alpine.rs:981-983, 996), so two lakes parted by a ridge narrower than a tile are one body.
+
+Measured: pond A (400 m2, tile 0) and pond B (3,600 m2, tile 1) with a ridge between, a pit joined to A by a channel 0.2 m deep.
+- `body_of(A)` = [[0,0],[1,0]], 4,000 cells.
+- A stood at 100.0000 for 544 s while lending 136.8 m3, which is 34 cm of its own area.
+- Then both were let go at 99.9658 m. B fell 3.4 cm for a dig it has no connection with, and A fell 3.4 cm where it should have fallen 34 cm.
+
+If B were over `most_whole` tiles, A would be part of a 'sea' and would give for ever.
+  [fix] Join by cells. When a tile is armed, label the connected groups of its fixed cells (`comp: Box<[u8]>`, a handful to a tile) and keep, for each group and each side, a 64-bit mask of the edge cells it reaches. Keep `lent` per group; in the depth pass, `mark.lent[comp[c] as usize] += ...`.
+
+`body_of` and the survey then walk (tile, group) pairs, joined where the masks of facing edges overlap (`a.edge[s][g] & b.edge[BACK[s]][h] != 0`). For a tile not yet armed, the survey can ask `tops` for that one edge row.
+
+Test: the two ponds above. Only A's tile is let go, at about 12 m3 lent, and B never is.
+--- problems 8
+  [title] A steep or cut shore lets itself go: a cell under half wet is not the body's, yet its mean ground can lie well under the level
+  [scenario] `tops` makes a cell's ground the mean of its 16 quarter-metre columns and makes it the body's only if at least half are wet (voxels.rs:394-408). A cell with 7 wet columns over a 3 m drop and 9 dry ones 0.3 m over the water is not fixed, yet its ground is about 1.1 m under the level. To `face` that is a dug pit: deep > 0.25, dh > 0.05, strained.
+
+Measured at the liquid's level only, with that rule copied onto synthetic quarter-metre columns (a wandering shoreline with a 3 m drop-off):
+
+| Rule | Cells not the body's, ground > 0.25 m under level | Let go | Lake water given into them |
+|---|---|---|---|
+| As `tops` is | 27 | at 0.25 s, untouched | 40.5 m3 |
+| The proposal's cure for trunks (mean of the lower half) | 33 | at 0.25 s | 104.7 m3 |
+
+The proposal's own test (`drains`) asserts 'a lake nothing has touched was let go' never happens, but its shore is aligned to cells.
+
+Limit of this finding: I could not run the real `tops`. On the smooth generated shore I estimate, from the finest detail octave (alpine.rs:1022), a few centimetres of this at most. It bites at shores with edges: dug, blasted or built ones, which is where tiles get armed again. By reading, a tile held again and then re-armed by a dig would get its phantom cells back and be let go once more.
+  [fix] A cell with any of the body over it is the body's, as deep as holds what the body has there. Replacing voxels.rs:394-408:
+
+    let (mut sum, mut wet, mut top, mut under) = (0f64, 0usize, i64::MIN, 0f64);
+    for ... { let gi = if g[i] == i64::MIN { y_lo } else { g[i] }; sum += gi as f64;
+        if l[i] != i64::MIN { wet += 1; top = top.max(l[i]); under += (l[i] - gi) as f64; } }
+    if wet > 0 {
+        liquid.push(top as f32 * v);
+        ground.push((top as f64 - under / (per * per) as f64) as f32 * v); // volume-true
+    } else {
+        ground.push((sum / (per * per) as f64) as f32 * v);
+        liquid.push(f32::NEG_INFINITY);
+    }
+
+Measured with this rule on the same columns: 0 such cells, never let go, 0.00 m3 given.
+
+It also makes the sheet's wet cells the tree's water footprint to a quarter metre, so the shoreline does not move when a tile is let go. Apply the median or lower-half cure for trunks only to cells with no wet column.
+--- problems 9
+  [title] The keeper's queue: asks pile up every step, a stale `Some(drop)` makes water, and a refusal uses up the step's turn
+  [scenario] By reading proposal 3; it was never compiled, and I did not run it.
+
+1. `step` pushes `Why::Strained` for a tile at every step while it stands strained (new.rs:883-884). `asked` pushes each onto `to_go` with no check, and two are popped per step. With 16 tiles strained at a wave's front the queue holds about 56 stale entries by the time all 16 are let go, and tiles strained later wait behind them, standing and soaking up the wave meanwhile.
+
+2. For a body, `to_go` gets `(key, Some(drop))` for up to 768 tiles and lets two go per step, so 6.4 s. Meanwhile the tiles already let go stand 3 cm under the ones still standing and are refilled through the open-water faces. When the late tiles go, `owed += t.lent - paid` books that extra lending where nothing reads it. My estimate is some thousands of m3 for a 3 km2 lake, plus a 3 cm step along every border between early and late tiles.
+
+3. `if drop.is_none() && tiles.len() + 3 > most_tiles { continue; }` and `let Some(gone) = ... else { continue }` each use up one of the two turns. A queue of refusals or of tiles already loose stalls real ones.
+
+4. A stale entry for a tile that has since been let go and held again (5.5 s later) lets it go once more.
+  [fix] - Ask once: a `queued: bool` on Tile (or a HashSet in Sheeted), set when the ask is noted and cleared in `let_go` and when `strain_s` falls back to 0.
+- Let a whole body go in one step. `let_go` is a pass over 4,096 cells, so 768 tiles is about 3 M cell visits once, a few milliseconds, or spread over rayon. With rebuilds no longer tied to it (the decoupling fix) there is nothing to ration.
+- Do not count a refusal against the step's turns: `while done < at_once { pop; if refused { continue } ... done += 1 }`.
+- If letting go must be spread over steps, work out the drop when each tile goes, from what is still lent and still standing, not when it was queued.
+--- problems 10
+  [title] A body is let go at up to 4.5 cm, not 3: a tile asks again only at half as much again, so the whole lake steps down a voxel at once
+  [scenario] A tile asks Lent when `t.lent.abs() > share.max(1.5 * t.asked)` (new.rs:885-888), and the body is judged only when one of its tiles asks. With all the lending on the breach's tile, the asks come at 119, 179, 268, 402 and 603 m3 while the body's 3 cm is 474 m3.
+
+Measured in the five-tile drain: let go at 537 s with 603 m3 lent. Every tile dropped to 99.9619 m (3.81 cm) while the breach's tile stood at 99.9950 m.
+
+3.81 cm is past the 3.125 cm at which sheet.comp rounds down (sheet.comp:142, :200), so the lake is drawn a whole voxel lower in one frame, with a step at the border of the tile that was already loose.
+  [fix] Judge the body on the body's own books. Either have the keeper sum `lent` over each surveyed body that has any once a second (a few hundred additions), or make the tile's ask linear: `share.max(t.asked + share)`.
+
+Set `release_m` to half a voxel (`0.5 * VOXEL_M`), so that the moment the body is let go is the moment its drawn level was due to step anyway.
+--- problems 11
+  [title] Over a fall the flow is whatever the quarter-cap allows: a breach passes about 3.5 times a weir's flow, and how much depends on the step
+  [scenario] In `face` the only limit on a pipe's flow where the far side is far lower is 'a quarter of what the giver has' (new.rs:265-271). The present code has the whole cell as its limit (sheet.rs:372-379).
+
+Measured on the proposed step: at a notch that falls into a deep pit the fastest run was 15.0000 m/s, which is exactly `cell_m / (4 dt)`.
+
+| Notch | Passed | A weir (1.7 b h^1.5) |
+|---|---|---|
+| 2 m wide, 0.3 m deep | 1.94 m3/s | 0.56 m3/s |
+| 2 m wide, 0.6 m deep | 7.2 m3/s | 1.6 m3/s |
+
+A lake let go would drain through a breach with a drop behind it several times too fast, and at another step length at another rate.
+  [fix] No pipe carries more than critical flow over its sill. In `face`, before the quarter-cap:
+
+    let most = l * deep * (g * deep).sqrt();
+    let q = q.clamp(-most, most);
+
+The open-water face already has its `0.544 * deep`. Not measured: re-run `drains()` and the two notches above and compare with the weir figure.
+
+## notes
+Verdict: needs-change. The core of the rule (strain, lending, holding) survives several attacks, but eleven concrete faults remain, nine of them measured. Two of the fixes are measured.
+
+**Method.** Cargo and the repository were not touched. I copied the proposal's scratch step (sheetlab/new.rs, exp_new.rs) into my own scratch folder, left it unchanged, and wrote experiments beside it with plain `rustc -O`. I first reproduced the proposal's 14 scratch tests: all pass. Everything "measured" is on that copy of the proposed step, not on the repository's sheet.rs. Claims about the repository's code are by reading, with file:line.
+
+**What I could not fault:**
+- **Depth.** A loose tile among standing ones with a 1 cm chequer decays at 10, 73, 200 and 400 m (under 0.1 mm after 60 steps). One sheet cell with the body on all four sides rings at -0.8 a step but dies out.
+- **Flicker.** No tile was let go twice in the five pit runs (seas and fjords, 180 to 2,000 m3) that count repeats.
+- **Reach of one splash in open water.** Bounded: 4 tiles for a 180 m3 pit, about 48 for 2,000 m3. In a fjord it is 13-19 tiles, 0.8-1.2 km.
+- **Steady supply across the border of a sea.** It works while the loose tile at the border is awake (1.1 m3/s through, 0.3-1.1 cm of head).
+- **Reflection at the border.** I did not re-test the 9 % figure.
+
+**Not verified:**
+- The keeper (`Sheeted`, `Edited`, `Bodies`) is a sketch; that finding is by reading.
+- The real `WorldVoxels::tops` could not be run. The shore finding copies its rule onto synthetic columns, and my estimate that the smooth generated shore is safe is arithmetic, not a measurement.
+- Whether the spawn lake is over `most_whole` tiles is still open. With every hollow under 1152 m flooded and bodies joined by tile, I would expect a sea. The deciding measurement is a flood fill of `AlpineSource::height_m < 1152` on a 64 m grid from the spawn lake.
+- The renderer side of the decoupling fix (what sheet.comp does for a tile that has departed) is not designed here.
+- The pour fix and the critical-flow cap are not compiled.
+
+**Two fixes are measured** in a changed copy (fix.rs): waking across dead faces, and the debt cap with heirs. With both, the proposal's 14 tests still pass.
+
+Files are in /tmp/claude-1000/s/403788284916/scratchpad/release-skeptic-601771-1796865586 (a scratch directory that may be cleared):
+- mine.rs
+- main.rs
+- fix.rs
+- e1.out
+- e1_fix.out
+- e2.out
+- e2d_fix.out
+- e6.out
+- e11b.out
+- e11c.out
+- e12a.out
+- e14b.out
+
+To re-run: `rustc -O --edition 2021 main.rs -o brk && ./brk e1 e3a e3b e5 e6 e7 e9 e11b e12a e13 e14 e14b`. Use main_fix.rs for the fixed copy.
+
+
+################################################################
+# MEASURED SINCE (the question both reviews left open):
+# the body of water by the spawn in the test world (seed 1337) is a
+# LAKE, not a sea. Flood-filled by 64 m tiles whose ground is under
+# LAKE_LEVEL_M (1152 m) at any of a 4 x 4 of places, joined side to
+# side, from where the benchmark flood view's line of sight meets it
+# (29530, 30492 - 544 m from the spring at 29986,1279.5,30788 along
+# yaw 213): 218 tiles (0.89 km2 with its shore tiles), in a box of
+# 1.0 x 1.3 km (tiles x 452..467, z 458..477), the deepest ground
+# 29.6 m under the level. It fits the budget of 1,024 tiles four
+# times over: the whole lake can be the simulation's, and can truly
+# run out or rise.
+################################################################

@@ -87,8 +87,8 @@ pub struct FrameParams {
 /// worth, from `sheet::SheetRenderer::prepare`.
 #[derive(Clone, Copy, Default)]
 pub struct SheetParams {
-    /// x = 1 if there is any, y = a cell's edge (m), z = the liquid's
-    /// material, w = a tile's edge (m)
+    /// x = 1 if there is any - 2 if within a tile of the eye, y = a cell's
+    /// edge (m), z = the liquid's material, w = a tile's edge (m)
     pub n: [f32; 4],
     /// xy = the low corner of the map of tiles from the eye (m: x, z),
     /// z = how high the eye is (m: the surfaces are kept as heights),

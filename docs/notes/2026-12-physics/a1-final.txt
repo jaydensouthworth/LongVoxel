@@ -1,0 +1,206 @@
+worktree: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_1584a5f8-adf-1
+branch: water/sim-scale
+commit: 073dde2fadb4db12e1ad872777bcb775a536c281
+
+## summary
+Eleven of the reviewer's twelve findings were real and are fixed, each with a test. Finding 2 does not happen as he described it, though the code path he pointed at was real and is hardened. Six commits sit on top of b83e405 on water/sim-scale; nothing was rendered, pushed, or written to main.
+
+**The reviewer's findings**
+
+1. **Held remnant feeds the lake for ever: real.** Reproduced with the old binary (`--lake-test 420 --dig 30`: 213 of 237 tiles stepped, given still rising). Two causes:
+   - Small held groups enclosed by taken water were never looked at. After a tile is taken or armed, such a group (up to a quarter tile's worth, a tile beyond every edge) is now taken with it.
+   - The one-cell remnant he measured was something else: a tile whose only lake cells are a shallow shelf always counted as "lying as the world gave it", so it was given back beside a lake 7 cm low. A tile is now given back only if no taken neighbour across a shared body edge is off the level.
+2. **Dry taken tile let go and unpublished: not as described.** A drained pond's bed keeps a 2 mm film (body cells are never drunk), so its tiles stay and are published as taken. His test (tarn cut to its floor) passed before any change: 3.0 m3 left, four tiles taken. The path is real for a tile with exactly nothing on it, so `idle` now refuses a taken tile, and a departed tile with no surface is published as `taken`.
+3. **Body level read off what the edit layer left: real.** Reproduced (+2.75 m and +0.25 m cells at `--dig 12`). `Grounds::tops_left` now returns the world's level and what is left apart. A cell dug into becomes a column of what is left and is never held again. A blast in open water now makes a wave.
+4. **`ponds()` takes a second piece of a lake: real.** The test took 3,338 cells and 16,690 m3 of a sea as a "pond" on the old code. Groups now mark with their own number.
+5. **Reach grows as the square of the volume: adopted the body rule.** See release_rule.
+6. **Eviction at the cap may take the held rim: real, but his filter was too wide.** "None beside a wet tile" stopped the stream of the existing tile-dropping test at its third tile. The guard is now: not a tile that holds the body beside a tile it is taken in. `SheetStats::walled` counts steps with no room.
+7. **Neighbour table rebuilt per tile: real.** Now kept incrementally.
+8. **Parts taken in out of order by the clock: real.** A later ask now waits for an earlier one of the same tile that is still out.
+9. **`deep` and film bit change with no new version: `deep` real, film changed differently.** Depth is compared where the ground has been found again. The film bit has an eighth of a voxel of play instead of a strict threshold, so a cell at the half does not flicker.
+10. **`runs`:** now means the liquid moved within a quarter second, and changes without a new version.
+11. **Shots cloned every step: real.** Nothing is looked at or copied when nothing is awake and nothing changed.
+12. **Probe stops at the tile edge: real.** It now looks three cells over the border.
+
+The doc slip (5 m at 10 steps a second) is corrected to 2.5 m.
+
+**Found on the way**
+- A pond reaching its tile's last column, with dry land beyond, was never looked at again and stayed held.
+- Taking a pond charged it its tile's whole lending, even where the tile also holds lake (521 m3 written off at `--dig 30`). It is now shared by cells, and a remnant's unpaid rest stays the body's.
+- Dry tiles that close a body along a tile border must be kept, or the lake is re-measured in a loop (172 tiles let go in half an hour before this).
+- A step no longer wakes the thread pool when nothing, or at most 16 tiles, has liquid.
+
+**Decision for you:** the body rule asks for the whole lake (235 tiles, about 12 s of the ground-finding threads) at the first crater that draws more than 328 m3, and keeps those tiles armed from then on (about 26 MB, not stepped). The alternative the reviewer allowed was to keep the tile-by-tile rule and only fix the remnants; that avoids the asking but leaves the 16 m crater with over a hundred tiles stepped for a quarter of an hour.
+
+## numbers
+The machine was shared throughout (load 7–31). Means are usable; "dearest step" figures are scheduler noise. "Before" is the binary built at b83e405. Logs are in /tmp/claude-1000/s/403788284916/scratchpad/a1fix/acc and /tmp/claude-1000/s/403788284916/scratchpad/a1fix/fin.
+
+**`cargo test --release --offline -p voxel-sim`**: 90 passed, 0 failed, 1 ignored (74 before). 12–43 s depending on load.
+
+**`voxel --sheet-bench`** (turn about, load about 10):
+| | before | after |
+|---|---|---|
+| 1 M columns, 16 threads | 0.306, 0.311 ms a step | 0.315, 0.309 ms |
+| 4 M columns, 16 threads | 1.384, 1.443 ms | 1.415, 1.415 ms |
+| 1 M, one thread | 2.34, 2.32 ns a cell | 2.33, 2.35 ns a cell |
+| looking at 4 M cells all moving, 16 threads | 1.83–1.94 ms | 1.25–1.33 ms |
+| the same with `RAYON_NUM_THREADS=1` | 13.4–15.3 ms | 7.9–10.4 ms |
+| 1,024 tiles asleep: stepping them | 0.14 ms | 0.003 ms |
+| 1,024 tiles asleep: handing over | 0.17 ms | 0.0007 ms |
+| a tile armed by hand, 1,024 there | 59–68 us | 17–26 us |
+| a tile let go | 59–62 us | 3.6–4.9 us |
+
+The last four rows are new bench lines; their "before" was measured on my build before each fix, at load about 30. The look briefly regressed to 2.8 ms (22 ms on one thread) after the film/depth comparison in 5f724aa and was recovered in 43b4fc7.
+
+**`voxel --spring-test 120 --spring 400 --pitch -28`** (four runs each, turn about): identical before and after.
+- 47,944 m3 lying plus 56 m3 into the lake, 38 tiles (one lake tile taken), 522 m reach, deepest 5.11 m.
+- A step 0.05–0.47 ms before, 0.07–0.45 ms after.
+- Kept up: 1.4–7.5 s before, 1.8–7.0 s after, for 120 s.
+
+**`voxel --lake-test <s> --dig <r>`** (crater at 29704,1152,30324; lake of 231 tiles; old columns from the before binary):
+| crater | old: taken at most, outcome | new: taken at most, outcome | new: mean sheets step |
+|---|---|---|---|
+| 3 m, 47 m3 | 2, level by 120 s | 2, nothing stepped or taken at 240 s, lake not asked for | 0.02 ms |
+| 8 m, 1,292 m3 | 39, at rest by 190 s | 35, at rest by 190 s, none taken by 400 s | 0.05–0.07 ms |
+| 12 m, 4,080 m3 | 113, at rest by 420 s, 2 taken for good | 64, at rest by 240–270 s, none taken | 0.11–0.24 ms |
+| 16 m, 10,008 m3 | 161, 133 stepped at 900 s | 94, at rest and none taken by 400 s | 0.09–0.22 ms |
+| 30 m | all 231, 213 stepped at 420 s, given rising 0.31 m3/s | all 233 at once near 18,800 m3 given; 94 stepped at 900 s; none from 1,280 s; stands 7.4 cm low | 0.34–0.50 ms |
+
+- All runs kept up (6–119 s of wall time for 400–2,400 s).
+- 30 m: given stands still at 18,833 m3 after the taking; 22.5 m3 written off (543 before the last commit).
+- The step that took the whole lake cost no more than 6.7 ms.
+- Ground asked for: 462 times (1.0 M cells) at 8 m, against 279 times (258 k cells) before. That is the lake being measured.
+- Taking in 16 tiles in one step cost up to 3.5 ms.
+
+**`LV_BY_CLOCK=1 voxel --lake-test 60 --dig 12`** (four runs each, load 9–18):
+| | before | after |
+|---|---|---|
+| mean sheets step | 0.68, 1.18, 2.12, 2.32 ms | 1.54, 1.71, 2.39, 2.39 ms |
+| whole-simulation steps over 1/60 s, of 3,600 | 89, 316, 458, 487 | 208, 243, 341, 385 |
+
+I cannot separate these.
+
+**`voxel --blast-test 12 --pitch -33`**: keeps up in every run. Before 13.5, 15.0, 15.9, 18.5 s; after 10.5, 17.0, 17.1 s, for 34 s.
+
+**`voxel --stream-test 60,10,-45 --edit-test --no-sim`**: near tree matches a fresh build (63,163,361 nodes), far tree matches (43,451,772). Run at 83e9f8c (the only commit touching voxels.rs) and again at 073dde2. One earlier attempt was stopped by the memory guard while another job held RAM.
+
+## release_rule
+Constants are in `SheetConfig`; the rule is in `Sheets::step`, `ponds`, `take`, `take_whole`, `remnants_about`, `regroup`, `keeps` and `give_back` in crates/voxel-sim/src/sheet.rs.
+
+**Per cell.** Over an armed tile the world's body is held (stands at its level, a reservoir, open water to columns beside it), taken (a column), or dug into. A dug-into cell is one where the edit layer removed some of the world's own water: it is a column of what is left, never held again, and its tile is never let go.
+
+**Four ways held cells are taken**
+1. **A pond**: a body of at most `pond_cells` = 16,384 cells wholly within armed tiles, whole, when armed. Unchanged, except that pieces of one body are no longer mistaken for ponds.
+2. **By strain**, a tile: a column has stood more than `release_m` = 2 cm off a held cell's level, through a way at least `strain_way_m` = 0.25 m deep, for `strain_s` = 0.5 s. Unchanged. This is what takes tiles round a crater: 35, 64 and 94 tiles for 8, 12 and 16 m.
+3. **As one body** (new): a body wholly within `body_tiles` = 512 armed tiles.
+   - What all its held tiles have given is added up and never forgotten.
+   - Under 2 cm over all its cells it is a reservoir. At 2 cm all of it is taken in one step, each held cell lowered by its share, so nothing is made.
+   - To know it whole, the rest of it is asked for once what is here has given 2 cm of `pond_cells` (328 m3). No body that is not a pond can be due for less.
+   - Its tiles, and the dry ones that close it, are kept while that much is outstanding.
+4. **Tile by tile** (the old rule), only for a sea: a body beyond 512 tiles, or one for which no tile has come in `measure_s` = 10 s. A tile is taken when its own lending, forgotten at `trickle_s` = 60 s, passes 2 cm of its cells (a quarter tile at least).
+
+**Ring.** A tile is taken only once tiles exist beyond every edge its body reaches.
+
+**Remnants.** After a take or an arm, held cells beside it that span at most four tiles, with a tile beyond every edge, are followed. A group of up to 1,024 cells lying against the body's columns is taken, paying at most 2 cm; the unpaid rest stays lent by the body.
+
+**Give-back.** A taken tile asleep `hold_after_s` = 4 s, with every body cell deeper than 5 cm within `hold_dh_m` = 3 mm of the level and no neighbour awake, is held again. New: not if a taken neighbour across a shared body edge is itself off the level. Dug-into cells are passed over and stay columns.
+
+**Books.** volume = poured + given + released − taken − returned − lost, held to millimetres of a cubic metre in every test.
+- A strain-taken tile pays its own lending up to 2 cm; the rest passes to a held tile of its body (in a sea it is written off).
+- A dropped held tile's lending is written off.
+
+**At the cap (1,024 tiles).**
+- A body that cannot be had whole becomes a sea after 10 s and goes tile by tile.
+- A tile that cannot get its ring stays held and is an endless reservoir.
+- Eviction takes the furthest idle tile that is not the rim of taken water, then one kept only for its lending.
+
+**Why 2 cm and 512.** 2 cm is under half a voxel (3.1 cm), so neither a held/taken border nor the moment of whole-taking is drawn as a step. 512 tiles is half the cap; the test lake is 231.
+
+## api
+**`SheetShot`** (in `Snapshot::sheets`, still a `Vec<SheetShot>`): same eleven fields. Meaning changed in four places the drawing side should know:
+- `runs`: the liquid moved within the last quarter second (`Tile::runs`). A steady river is `true`. It changes without a new `version`.
+- `version` also rises when the depth under a cell changes by half a voxel after its ground was found again, and when a `film` bit changes.
+- `film` has an eighth of a voxel of play: a film until 5/8 voxel deep, a surface until 3/8.
+- A tile can now arrive with `taken == true` and no surface at all: every `top` is NEG_INFINITY and `span` is `[NEG_INFINITY, NEG_INFINITY]`.
+- Cells dug out of the lake are never marked `held`; they are always the simulation's surface.
+
+**Engine side**: `SheetTile` untouched, no field added. `scene_sim::sheet_tiles` now leaves out tiles with no drawable surface and prunes its cache only when it holds more than it needs.
+
+**`Sheeted`**
+- `show() -> bool` makes the list ready and says whether it changed; `shown() -> &[SheetShot]`; `shots()` is both, as a copy. The extract hook assigns `Snapshot::sheets` only when `show()` is true.
+- `stats` gains `in_ms`, `run_ms`, `walled`.
+
+**`Sheets`**
+- `arm_cut(key, lo, hi, ground, fixed, left)`; `arm` and `arm_part` are unchanged wrappers.
+- `keeps(key)`, `dug_tiles()`, `beside_is_right()`.
+- `taken_tiles()` now counts tiles with something that may be given back (not dug-into cells).
+- `written_off` also receives the lending of dropped held tiles.
+
+**`Tile`**
+- `is_cut(c)`, `loose()`, `dug()`, `body_cells()`, `runs()`.
+- `taken()` is now also true for a tile with dug-into cells.
+
+**`SheetConfig`**: gains `body_tiles` (512) and `measure_s` (10.0). The docs of `release_m` and `trickle_s` are rewritten for the new rule.
+
+**voxels.rs**: `Grounds::tops_left(x0, z0, n, cell, y_hi, y_lo) -> (ground, level, left)`. `tops` keeps its signature, but its second vector is now the world's own level even where water was dug out.
+
+**main.rs**
+- `--sheet-bench` adds an at-rest line and a tiles-come-and-go line.
+- `--lake-test` reports tiles dug into.
+- `LV_SHEET_SAY=1` lists what is still stepped once that is few and splits a dear step into taking in ground and the step itself; `=2` lists the taken tiles.
+
+## left_for_later
+- fluid.rs standing down where sheets are, and bodies floating on or displacing sheets (the later stage). Until then craters fill twice and settling rubble splashes.
+- Writing the water of dug-into cells back to the world, so their tiles can be let go.
+- Finding a body's extent more cheaply than arming all of it (54 ms of one thread a tile); a coarse look at the source would do.
+- A cap on how many tiles are taken in per step when stepping by the clock (16 at once cost up to 3.5 ms).
+- A `--lake-test` variant that blasts in open water and one that reaches the 1,024-tile cap.
+- Re-measuring the by-the-clock runs on an idle machine.
+
+## tests
+ - a_lake_dug_into_keeps_its_level_and_what_is_left_of_it_is_said (finding 3; the old level fault was measured with the old binary on the real scene)
+ - a_blast_in_open_water_makes_a_wave_and_the_hole_fills (finding 3; not run on old code)
+ - a_piece_of_a_lake_cut_off_within_its_tile_is_no_pond (finding 4; failed before: 3,338 cells, 16,690 m3 taken)
+ - a_pond_that_comes_to_its_tiles_edge_and_no_further_is_taken_when_the_tile_beyond_has_come (found on the way; failed before)
+ - what_is_left_held_of_a_lake_that_has_been_taken_is_taken_too (finding 1; failed while the remnant look was ineffective: 3 cells held, 12 m3 given)
+ - a_shelf_of_a_lake_that_stands_low_is_not_held_again (finding 1's one-cell remnant; failed before)
+ - a_crater_at_its_shore_takes_none_of_a_lake_but_what_the_wave_reaches (finding 5; 6 tiles of 49 as one body, 24 tile by tile)
+ - a_lake_that_has_lost_two_centimetres_of_itself_is_taken_whole_however_slowly_it_went (finding 5; taken whole at 808 s; as a sea never, 940 m3 given)
+ - a_body_that_cannot_be_had_whole_is_judged_tile_by_tile (the fallback at the cap)
+ - a_pond_that_has_run_out_is_not_made_again_and_is_said_to_be_gone (finding 2 as the reviewer gave it; passed before any change)
+ - a_pond_baled_dry_is_kept_and_said_to_be_gone (finding 2's code path; failed with either fix switched off)
+ - where_no_more_tiles_may_be_kept_the_rim_of_what_is_taken_is_not_given_up (finding 6; failed with the fix off)
+ - who_is_beside_whom_is_kept_as_tiles_come_and_go (finding 7)
+ - ground_asked_for_later_is_not_overlaid_by_ground_asked_for_before_it (finding 8; failed with the fix off: floor at 3 m, not 2)
+ - ground_dug_from_under_the_worlds_water_is_shown_as_deeper (finding 9; failed with the fix off)
+ - a_pit_dug_at_a_tiles_edge_finds_the_lake_that_begins_in_the_next (finding 12; failed with the fix off: 0 tiles armed)
+ - a_tile_at_rest_is_shown_as_it_was_and_one_that_moves_only_when_a_cell_has_moved_an_eighth_of_a_voxel: extended for findings 10 and 11 (a millimetre of rain is `runs` with no new shot; at rest `show()` makes no list)
+ - Changed expectation: water_that_was_poured_is_not_taken_for_a_lake asked for no lake where its water had been taken out. That was the old rule; it now asks for the lake's level with nothing left.
+ - Changed config only: the four sea tests (ripple, great wave, spring over a lake, cut shore) and the open-water blast test set `body_tiles: 0`, because they were written of the tile-by-tile rule.
+
+## unverified
+ - Nothing was rendered. How a wave from a blast in open water, a crater filling, or a lake one voxel lower looks is unseen.
+ - Real-time cost on a quiet machine. By the clock, both the old and the new binary had hundreds of late steps at load 9–18 and I could not separate them.
+ - The 10 s measuring timeout was only exercised in a unit test. By the clock, if the ground-finding threads were busy elsewhere for 10 s, the lake could be misjudged as a sea and fall back to the old tile-by-tile rule.
+ - The sea rule and the cap of 1,024 tiles were never reached on the real scene (the lake is 231 tiles). What happens there is from unit tests and the code.
+ - A blast in the real lake's open water was not run; `--lake-test` only digs at a shore. The open-water case is a unit test on a synthetic 10 m sea.
+ - Three tests were not run against the old code: the open-water wave test (it uses new API; the level fault it rests on was measured with the old binary), the `runs` assertion, and the film-bit play.
+ - Rubble settling into a flooded crater lifts the water over it and can take a tile again for a minute or two. Seen once at 12 m (one tile retaken around 250–400 s). Bodies do not yet displace sheets.
+ - fluid.rs still fills craters with voxels where its own look sees the lake (2,097,152 voxels at 12 m and 30 m in the old-binary runs). Two waters in one hole remain.
+ - Tiles with dug-into cells are pinned for good: never let go, not evictable at the cap. Each crater in the lake costs a few tiles permanently.
+ - After the first crater drawing more than 328 m3, the lake's 235 tiles stay armed (about 26 MB) and count toward the cap.
+ - Far ponds or cut-off bays are briefly taken as ponds when the measuring arms their tiles (two tiles 781 m away in every run). They lie as given and are given back.
+ - Which step took the whole lake, and its exact cost, was not isolated; the bound is 6.7 ms on a loaded machine.
+ - scripts/lod_truth.sh was not run. I changed voxels.rs's ground-finding, not source, placement or streamer; the stream test with edits passes.
+ - The present renderer still draws a sheet over the tree's water where a taken lake has moved a voxel, as before. It also now gets sheet cells at the lake's level inside craters dug out of the lake. By reading, not seen.
+ - `body_tiles`, `measure_s` and the quarter-tile remnant bound were chosen by reasoning and tests, not tuned.
+
+## look_changes
+ - A blast in the lake's open water now makes a hole that the lake runs into, with a wave going out; before, nothing moved there.
+ - Under a crater's rim at the shore the water no longer keeps a step in it (cells stood 0.25 m and 2.75 m off the lake for good).
+ - One X at the shore still disturbs the lake for a few minutes, but over about 64 tiles instead of 113, and it is at rest in about 4 minutes instead of 7.
+ - The lake only falls or rises as a whole once it has really lost or gained 2 cm of itself. A 30 m crater does that: the whole lake drops about 7 cm (drawn one voxel lower once the new drawing reads `taken`) and comes to rest. A slow leak now lowers it too.
+ - A lowered lake no longer has small endless springs at its shore corners.
+ - A pit dug right at a tile's edge beside the lake now fills.
+ - With the present renderer, water in a crater dug out of the lake is drawn as a sheet at the lake's level for good, alongside any voxel water fluid.rs makes there.
+ - A piece of rubble settling into a flooded crater makes a splash that can ripple a tile of the lake again for a minute.

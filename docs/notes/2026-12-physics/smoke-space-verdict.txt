@@ -1,0 +1,140 @@
+CHECKED
+ * [confirmed] The last twentieth: the walk stops at 5% and lets a cell-shaped remainder of the background through
+   WHY: crates/voxel-engine/shaders/weather.glsl:252 ends the walk at `through > 0.05` and :351-354 pass what is left on (`keep *= through`). After GAS_DEEP cubes a piece is the rest of the cell plus 0.9 of a cell (:282), so one piece of thick smoke (thick 1.2, physics.ron:88) takes 83-96% and the remainder lands anywhere from about 1% to 5%. The user's 18:28 screenshot supports a floor of a few percent: under smoke that looks opaque, the ground's pixel-scale texture is still there at about 1.0-1.2/255 rms (mean 25/255), against 14/255 on sand in the clear 18:30 shot (different views, so a rough figure). Two limits on the claim. (1) It is a multiplicative leak, so it cannot be the screenshot's straight line: that step is the same +1/+2/+5 (R/G/B) over sand, water and dirt along 440 px, which is additive (the gas's own light). (2) It does not draw the hard-edged dark panes at a puff's rim; those are cause 2's run-on pieces. So I rank it second for 'large squares', not first.
+   BETTER FIX: Take the fix as written: it is continuous at 0.05, costs nothing, and only makes all gas 1/0.95 more opaque. Land it together with the one-line change under cause 2; on its own it leaves the rim panes. The clouds' loop (:408, :434) can wait.
+ * [confirmed] One reading of gas and light per ray per cell, and whole-cell pieces after twelve cubes
+   WHY: This is the main cause of the large squares, and the damaging part is narrower than stated. weather.glsl:283-295 read once at the middle of [t, tGo]; :282 makes tGo the cell's exit plus `0.9 * cell` whenever `thinAbout || cubes >= GAS_DEEP`; :322 counts a cube from tau > GAS_SHOWS (smoke density 0.013, just over the 0.012 cut-off), so the twelve cubes are 3 m of fringe. Beyond 24 m the cells are 4 m (gas.rs:46), so a thick puff there is drawn almost wholly in pieces 3.6-10.5 m long with one sample each. Whether that sample falls in thick gas (takes ~100%) or thin (~0) changes at cell outlines, which gives flat panes with hard straight edges. The 13:47 screenshot shows exactly that: dark flat polygons with crisp straight edges on pale sand, camera tens of metres up (crop: /tmp/claude-1000/s/403788284916/scratchpad/skeptic/crop_1347_ll.png). Correction to the diagnosis: one read per cell at the chord's middle (:312-313) is continuous from ray to ray, because a chord shrinks to nothing at a cell's outline; it gives soft facets. The hard edges come from the run-on with one sample. A `thinAbout` run-on is harmless: by its own test such a piece hides under 1.6% a metre.
+   BETTER FIX: One line now, before any redesign, at weather.glsl:282:
+```glsl
+// (deep in a puff a piece is one cell and no more: run on with one reading
+// for it, thick smoke stood in panes a cell and more wide)
+float tGo = min(max(tc[outC], t) + (thinAbout ? 0.9 * cell : 0.0), t1);
+```
+Cost by the commit record: b7e77d0 took deep gas a cell at a time at 0.25 ms for ten blasts, e1c83b4 with the longer steps 0.24 ms, so about 0.01 ms. Then the design's entry/exit reads as a second, measured step; they are sound (continuous along and across rays, same read count).
+ * [confirmed] The kinds' drawing order follows which has more mass: smoke and dust swap about two seconds after a blast
+   WHY: crates/voxel-sim/src/gas.rs:1043-1051 sorts kinds by total mass, :1056-1062 builds the list kind by kind; scene_sim.rs:155-172 and crates/voxel-engine/src/gas.rs:122-171 keep that order; weather.glsl:200 walks last to first and :349-354 lays each over the ones before, so the heavier kind's grids are in front of everything. X is a 12 m blast (viewer.rs:403): dust 1.2 r^3 against smoke 1.0 r^3 (scene_sim.rs:109), fading at 0.16 and 0.07 a second (physics.ron:88-89), cross at ln(1.2)/0.09 = 2.0 s. R (2.2 m, 1.5 against 2.0 r^3, scene_sim.rs:107) crosses at 3.2 s. The mass is summed over every puff anywhere, so a new blast within about 6 s of the last flips the order back, and it flips again 2 s later: two flashes a blast when blasts come quickly, as in the 13:47 screenshot. One more wrong order the diagnosis does not name: the front kind's 4 m and 16 m grids are laid over the other kind's 1 m grid, so far smoke covers near dust.
+   BETTER FIX: `sort_by_key` stops the flash, but the kinds are a BTreeMap by name (crates/voxel-sim/src/data.rs:31): dust 0, smoke 1, steam 2. The fix therefore puts dust in front of smoke for ever, by alphabet. Choose it on purpose (a `front` rank in physics.ron, or a comment). Also take the design's level-major order now; it works with today's shader unchanged, since the loop already walks last to first:
+```rust
+let mut kinds_here: Vec<u32> = of_kind.iter().map(|&(k, _)| k).collect();
+kinds_here.sort_unstable();
+for level in 0..SHOWN_CELLS.len() {
+    if (levels >> level) & 1 == 1 {
+        for &k in &kinds_here { wanted.push((k, level)); }
+    }
+}
+```
+That gives every kind's near grid over every kind's far grid. Cost none.
+ * [plausible] Seams between the three grids: a different cut-off, light and cell size each side of a box that jumps with the eye
+   WHY: The code facts hold: gas.rs:921 (0.012 / 0.003 / 0.00075), :958-960, :1022-1025, :940; weather.glsl:210-222, :298. The symptom is narrower than claimed. Every finer box is centred on the eye (corner(), gas.rs:1022-1025), so the eye never sees a box face edge-on, and the length of haze beyond a face varies continuously from ray to ray. A visible straight line needs a thin layer lying on the ground (pooled dust), and even then it ramps over tens of pixels. The screenshot's line is sharp (1-2 px) and additive, so I do not accept it as this seam; a cube or cell face near the eye fits better (cause 5). The 4 m jump when the eye crosses a line is real but small: 4 m of gas under 0.012 is at most 4-6%. One thing the diagnosis missed here: gas.rs:1072-1076 gives a coarser grid its inner box whether or not the finer grid exists (gather returned None), so haze under 0.012 within 24 m is then drawn by nobody.
+   BETTER FIX: Do items 1 and 2 only after causes 1, 2 and 3 are in, and measure: a least of 0.0033 at 1 m enlarges lo..hi and the flagged cells (their own count with no least was 35 cells a ray against 19). Leave items 3 and 4 (rim blend, light from the coarser grid) until a render shows the seam still matters; neither was run.
+ * [confirmed] Lumps fixed in the world, thin and translucent, beginning at the limit of visibility; none faded near the eye
+   WHY: weather.glsl:158 `float rise = 0.0;` (the comment at :155-157 says the gas moves through the lumps); :128, :320-323, :335 as quoted; nothing in `share` depends on distance. With the eye in gas the twelve cubes are those within 3 m: a 0.25 m cube 1 m off is about 155 px at 720p and 310 px at 1440p (60 degree view, viewer.rs:188). The sharp, additive, 440 px straight step in the 18:28 screenshot fits the face of such a near cube or cell. Static lumps are a fair reading of 'freezes' for dust that lies in a crater for tens of seconds.
+   BETTER FIX: Two point fixes that do not need the redesign:
+```glsl
+// :280  no cubes at arm's length
+bool byCubes = billows && !thinAbout && cubes < GAS_DEEP && max(tc[outC], t) > 6.0 * vox;
+// :320-322
+float share = (1.0 - GAS_HAZE) * smoothstep(GAS_SHOWS, GAS_FULL, tau)
+    * clamp((GAS_DEEP - cubes) / GAS_DEEP_FADE, 0.0, 1.0)
+    * smoothstep(6.0, 16.0, t / vox);
+if (share > 0.0) cubes += 1.0;
+// :158  the clock is already sent (renderer.rs:1267)
+float rise = 0.5 * pc.gasN.y;
+```
+0.5 m/s wraps cleanly at the clock's 2048 s (1024 m and 1638.4 m are whole numbers of the 4 m and 1.28 m waves). Be careful with drift along the wind: the scene's wind is 3.2 m/s (crates/voxel-engine/src/alpine_effects.rs:521) and the stand-in tested 1 m/s. At 3.2 m/s a 0.25 m cube changes hands every 78 ms, about the 57 ms between a pixel's samples at a sixteenth. Test at the real wind, or drift upward only.
+ * [confirmed] Resolve: what was seen through gas is not refreshed once the gas has gone, and crisp cubes fight a flat GAS_FRESH
+   WHY: crates/voxel-engine/shaders/resolve.comp:393 takes `throughGas` from this frame's sample only; :416 leaves aMin at 0.04 at rest; :426-427 raise it only for a sample through gas; :577-578 clamp an untraced pixel only where samples beside it are through gas now. At a sixteenth that is 4% of one sample every 16 frames: 1/e after 400 frames, 1.4 s at 280 fps. It bites on the trailing side of anything crisp and fast: smoke rising at 4.5 m/s seen from 30 m moves about 10 px between a pixel's samples, so a rim goes from thick to none in one sample and the dark stays for seconds. Commit e1c83b4 fixed those streaks for the arriving side only. This is the best match for 'freezes'. The diagnosis's own flicker figures also matter: the redesign leaves shimmer where it is (0.30 to 0.34% at 60 m) and makes it worse close up (0.25 to 0.69%).
+   BETTER FIX: Concrete, no extra reads. Send how much the gas took with the sample (see the missed item on the fresh share), and carry 64 more in a history pixel's count while it was last seen through at least a tenth of gas:
+```glsl
+float histGas = 0.0;
+float countOf(float a) { float g = step(63.5, a); histGas = max(histGas, g); return a - 64.0 * g; }
+// fetchHistory :166-167, :180, :257-259 and fetchMirror :293, :303: countOf() on the alpha, before `* trust`
+// traced, :426-429
+bool thickGas = throughGas && took > 0.1;
+if (histGas > 0.5 && !thickGas) { col = cur; count = 1.0; }   // the gas has gone: start over, as a disocclusion does
+else { /* as now */ count = min(h.a + 1.0, MAX_SAMPLES) + (thickGas ? 64.0 : 0.0); }
+// untraced, :577: clamp where the samples beside it are through gas now OR histGas > 0.5; store the flag only in the first case
+```
+The tenth is there so thin haze hovering at the 1.5% line does not restart pixels over and over. The alpha is read from one nearest pixel in every path, so the flag survives filtering.
+ * [confirmed] Far grids: cube size chosen per grid by its nearest gas, a 4 m wave under 2 to 4 m cubes, mirrors losing gas
+   WHY: I rate this higher than 'possible'. crates/voxel-engine/src/gas.rs:145-155 picks `sub` from `near_m`, the distance to the box of cells with gas. A coarser grid gathers the gas inside the finer box too (gas.rs:837-841), so with any gas near the eye near_m is 0 and the 4 m grid keeps 0.25 m cubes out to 96 m. The 13:47 screenshot is 1280x720: such a cube is 3.9 px at 40 m and 1.6 px at 96 m, under the 4 px spacing of a sixteenth's samples. That screenshot shows the result, a pale stipple all through the dark smoke over sand. weather.glsl:161 and :219-220 with shade.comp:135 are as described.
+   BETTER FIX: Fixed sizes are right in kind, but 4/8/8 ignores resolution: 0.5 m at 96 m is 3.2 px at 720p. Judge the size at the middle of what the grid shows instead of at its nearest gas:
+```rust
+// engine gas.rs:145-155
+let reach_m = 24.0 * p.cell_m; // half the grid's width
+let judged_m = near_m.max(if p.inner.is_some() { 0.5 * reach_m } else { 0.25 * reach_m });
+let cell_px = p.cell_m * 0.5 / view.tan * height_px / judged_m;
+// ... while sub > 1.0 && (cell_px / sub < 6.0 || ...)
+```
+That gives 0.25 / 0.5 / 2 m at 720p and 0.25 / 0.25 / 1 m at 1440p, and it no longer flips for the whole grid as the gas box breathes. It also halves the cube steps in the outer grids at 720p.
+ * [plausible] The gas itself is no finer than a metre
+   WHY: The facts hold: gas.rs:66 `CELLS = [16, 64]`, :46, :1089-1092; the smoke pot (viewer.rs:365) puts 40 m^3 into the cells within 1.2 cells (gas.rs:315-323), about 7, so density near 5.7 over SHOWN_FULL 4.0 and the byte clamps (gas.rs:960). But this is a limit on shape, not a cause of squares, dither, flashes or freezes. One interaction to watch: the design's interpolation between a cell's entry and exit reads misses a peak inside the cell (value v at the middle, v/2 at the faces: a central chord gets 0.5v where the field's mean is 0.75v), so it thins exactly these small puffs by up to a third.
+   BETTER FIX: Nothing now. If small puffs look too thin after the redesign, give a cell walked as veil a third read at the chord's middle.
+
+MISSED
+ * Particles and bodies are drawn over the smoke without it: bright specks and debris all through thick smoke
+   EVIDENCE: The gases are laid over traced rays only (shade.comp:378-389). Particles are drawn afterwards and tested against the scene's depth alone (crates/voxel-engine/shaders/particle.frag:32, :77); particle.vert includes weather.glsl (:15) but uses it only for cloud shade (:46, :141, :210-223). Bodies get `aerialPerspective` and nothing else (body.frag:399, :417). A grep for gas in the particle and body shaders finds nothing. Both screenshots show it: white and orange squares at full brightness scattered over smoke that hides the ground behind them. It reads as noise in the smoke, and a piece of debris dims at once when it lands and becomes world.
+   FIX: Particles, in particle.vert once the particle's place P (from the eye) is known:
+```glsl
+if (pc.gasN.x > 0.0) {
+    float keep = 1.0; vec3 add = vec3(0.0);
+    float d = length(P);
+    gasAffine(pc.pos.xyz, P / d, d, false, keep, add);
+    alpha *= keep; // what smoke stands before it hides it; the smoke is in the picture already
+}
+```
+Bodies: the same walk once per instance at the body's middle in body.vert, passed flat, then `col = col * keep + add` before the tonemap at body.frag:417. Veil only (`billows` false), and only while there is gas. Cost not measured; by step counts some thousands of short walks against about 230,000 rays a frame at a sixteenth, so I would expect 0.01-0.03 ms.
+ * Shimmer: anything seen through more than 1.5% of gas takes 30% of every jittered sample, ground included
+   EVIDENCE: shade.comp:380 sets the flag at `gasTook > 0.015`; resolve.comp:426 then raises the fresh share to GAS_FRESH = 0.3 (:63) whatever the gas hides. Samples are jittered by up to 0.35 px and at a sixteenth all pixels change offset together every 16 frames (frame.glsl:120-129). So behind thin haze the ground's own sub-pixel detail (sand texture, crater steps, far trees) is averaged over about 3 samples in place of 25, and every gas cube edge wobbles. Commit e1c83b4 records the cost: 0.54% of the picture changing by more than 2/255 a frame at rest, against 0.15% before. The diagnosis notes the flat 0.3 only in passing, and its redesign does not reduce this by its own figures.
+   FIX: Send how much the gas took, and scale the share by it. shade.comp:381: `throughGas = 2.0 + 0.9 * min(gasTook, 1.0);`. resolve.comp:393-394 (the only reader of that alpha):
+```glsl
+float said = floor(ray.a + 0.01);
+bool throughGas = said > 1.5;
+float took = fract(ray.a) / 0.9;
+if (said - (throughGas ? 2.0 : 0.0) > 0.5 && pc.cloudN.z > 0.0) { /* sway, as now */ }
+// :426
+if (throughGas) aMin = max(aMin, GAS_FRESH * smoothstep(0.0, 0.35, took));
+```
+No extra reads. To try and measure with `--flicker --sixteenth` and LV_SIM_EVERY=7 on dust 10 s old: walk the gas along the middle of the pixel, not the jittered ray, so a still puff gives the same sample every time (a global `gasEyeDir` set before shade.comp:379 and used at weather.glsl:472 when `billows`). Cube edges then step by whole pixels, which suits the look.
+ * With the eye inside a lump cube, the whole picture steps each time the camera crosses a cube face
+   EVIDENCE: weather.glsl:309-345 treats the cube the eye is in like any other: if it is a lump (:333) every ray takes its `body` of 4-25% (:335) with that cube's own shade (:336). Cubes are 0.25 m when the eye is in the gas box (engine gas.rs:145-155), so walking through smoke changes every pixel at once every quarter metre. This is a flash the diagnosis does not list; its GAS_NEAR term would cure it but sits inside the redesign.
+   FIX: The near fade given under cause 5 (`byCubes` only past 6 cube edges, `share` times `smoothstep(6.0, 16.0, t / vox)`, count a cube only where share > 0). Confirm with `--view-pos` inside the dust 2 s after `--dig-at ... --dig 12`, two stills 0.25 m apart.
+ * Smoke in the lake's mirror never says 'through gas', so its reflection lags and streaks
+   EVIDENCE: shade.comp:135 walks the gas along the mirrored ray, which sets the global `gasTook` (weather.glsl:182-184, :352). The eye's own walk at shade.comp:379 then resets it, and :380 tests only that second value. A water pixel whose reflection is mostly smoke is therefore resolved as a thing at rest: 4% a sample (resolve.comp:416).
+   FIX: In throughClear after shade.comp:135: `mirrorGas = fres * gasTook;` (a global beside `sways`), and at :380 test `max(gasTook, mirrorGas) > 0.015`, sending the larger as the amount. Free.
+
+NOTES
+I ran nothing: no cargo, no ./target binary, no file in the repository touched. Everything is from reading /home/jayden/Documents/LongVoxel and from pixel measurements of the user's screenshots with a script in /tmp/claude-1000/s/403788284916/scratchpad/skeptic. Every ranking below needs the engine renders named to confirm it.
+
+**Verdicts:** six confirmed (1, 2, 3, 5, 6, 7), two plausible (4, 8), none refuted. The code citations in the diagnosis are accurate throughout. What I disagree with is ranking, two attributions and the cost baseline.
+
+**My ranking by what the user sees**
+- Large squares: cause 2's run-on pieces first (hard-edged panes, 4 m beyond 24 m), then cause 1 (leak, inside thick smoke), then near cubes when the eye is in the gas (cause 5).
+- Flashes: cause 3 (order flip, twice a blast when blasts come within about 6 s), then the eye crossing cube faces, then cause 1's last step moving, then cause 7's cube size flipping.
+- Freezes: cause 6 (old smoke left in the history for seconds) and cause 5 (lumps do not move).
+- Dither and shimmer: cause 7 (cubes under 4 px far off), the flat 30% fresh share on jittered samples, and particles shining through the smoke.
+
+**Where the diagnosis is wrong or thin**
+- The straight line in the 18:28 screenshot is credited to the grid seam (cause 4). Measured, it is a sharp, additive step of the same colour over 440 px of varied ground. A seam 24 m off cannot make that from inside the box; a cube or cell face near the eye can.
+- "Taking the twentieth off removes most of the tiles" holds inside thick smoke in the stand-in. The hard dark panes at a puff's rim in the 13:47 screenshot are not the leak.
+- Cost baseline. The diagnosis says today's smoke costs 0.08 ms for ten blasts. The commit record says the shade pass is 0.24 ms with ten blasts' smoke filling the view (e1c83b4) and 0.06 ms with none (8dbaaa2), so about 0.18 ms. At 1.0 to 1.7 times that the redesign is 0.18 to 0.31 ms, up to 0.13 ms more. The same commit records the ten-blast flight's 1% lows at 237 and 251 fps, so that scene is already at the 250 line.
+
+**Risks in the redesign**
+- It was not compiled, and the rim blend, coarser-grid light and fixed cube sizes were not run.
+- Lump cubes that hide 40% each (GAS_SOLID 0.6 at share 0.85) against 4-25% today: its own figure is 0.69% against 0.25% flicker close up. It should not land before the resolve changes.
+- `if (first < 0.0) first = t` is no longer nearest-first across kinds; use the least.
+- Cubes are counted only where share > 0, so cube steps in cells where the cell's bound passes but the cube's own gas does not are unbounded; count every cube step.
+- Wind drift was tested at 1 m/s; the scene's wind is 3.2 m/s.
+
+**Order I would do it in**
+1. One-liners: no run-on in deep gas (weather.glsl:282), the leak remap, fixed level-major order (gas.rs:1051-1062), near fade, `rise` from the clock.
+2. Resolve: amount of gas in the sample's alpha, scaled fresh share, restart when the gas has gone.
+3. Cube size judged at mid-reach; veil on particles and bodies.
+4. The entry/exit walk only if panes remain, measured against 0.18 ms with the ten-blast flight.
+
+**Confirming the additions**
+- Run-on: `--view-pos` 40-60 m from `--dig-at x,y,z --dig 12`, `--quarter`, 3-5 s in. The flat dark polygons with straight edges at the rim should go with the one-line change.
+- Specks: the same still; bright squares over the dark ball before, dimmed after.
+- Stipple: the same view at 1280x720 with `LV_GAS_LEVELS=2`, before and after the cube size rule.
+
+Not followed up: the simulation side of "freezes" (runner.rs:111-118 lets simulated time slip when a step runs more than four steps late, and gases step only every second step). That belongs to another lens.

@@ -1,0 +1,301 @@
+CHECKED
+ * [confirmed] 1. A cold puff's edge cannot advance: the remnant hangs with a cell-shaped outline for 10-25 s
+   WHY: The mechanism and the numbers hold; the claim that it is the screenshot and the fix's numbers do not.
+
+- Gates: crates/voxel-sim/src/gas.rs:516-518 (drift) and 542-544 (spreading) skip a flow under THIN = 1e-3 (line 54) into a cell that holds none.
+- Spreading: with dt = 1/30 (gas.rs:746) and 1 m cells, k0 = 0.01167 and k1 = 0.0533 for smoke, 0.01667 and 0.04 for dust (gas.rs:445, assets/physics.ron:88-89). So k*r < 1e-3 below r = 0.066 (smoke) and 0.053 (dust).
+- Drift: f is at most part*r (gas.rs:512), and part is at most 0.025 for a 0.75 m/s wind (crates/voxel-app/src/main.rs:1317). Blocked below r = 0.04-0.075; at a steep front the limiter (505-511) makes it part^2*r.
+- SHOWN_LEAST is 0.012 (gas.rs:50), so the outermost cell can hold five times what shows, next to exactly 0.
+
+Not supported: 'almost certainly the screenshot'. I measured /home/jayden/Pictures/Screenshots/Screenshot from 2026-12-09 18-28-47.png. Nothing in it has 1 m steps. The pale dust is tiles 7-10 px across with soft edges. The one long seam (y = 203-209 px across x = 100-500, then bending down at the right) follows a level line of the crater wall, as a waterline does.
+
+Fix as written leaves a cliff. `gone*dt` (1.33e-4 smoke, 2e-4 dust) is taken the same step from what arrives in an empty cell. That cell survives only if f >= THIN + gone*dt = 2.6e-4 / 3.25e-4, which puts the edge at r = 0.020 / 0.019, still 1.6 times SHOWN_LEAST. Smaller sends are destroyed every step, the leak the comment at gas.rs:513-515 exists to prevent.
+   BETTER FIX: Gate on what would survive the step, with numbers that put the edge under what shows:
+```rust
+const THIN: f32 = 5e-5;
+// GasKind: pub gone: f32 (density lost a second whatever there is; default 0.002)
+let gone = kind.gone * dt;
+// gas.rs:516
+if rj <= 0.0 && f < THIN + gone { continue; }
+// gas.rs:542
+if (r <= 0.0 || rj <= 0.0) && f.abs() < THIN + gone { continue; }
+// 565-569 as proposed: r = (was - gone).max(0.0), heat scaled by r / was
+```
+Edge cell then holds at most 0.0096 (smoke) or 0.0069 (dust), under 0.012. A cell at 0.066 is out of sight in about 12 s and gone in 17 s. A cell under about 1e-4 that is not fed dies in two steps, so the box of cells stepped does not grow. Simulation only, no GPU cost. Do cause 8's STALE fix first: any lower THIN lengthens the re-asking after a change.
+ * [confirmed] 2. Nothing in the drawing moves unless the density does; beyond 20-28 m a plume is only 4 m cells
+   WHY: - crates/voxel-engine/shaders/weather.glsl:158 has `float rise = 0.0`; the clock in gasN.y (crates/voxel-engine/src/renderer.rs:1267) is read nowhere in the shaders.
+- A cube is there by `smoothstep(0.1,0.9,gasBillow(..)) < many` (weather.glsl:333), so it changes only with rho.
+- corner() at gas.rs:1022-1025 with GAS_DIMS 48x40x48 gives the 1 m grid 20-28 m each way and 16-24 m up and down. From a camera hovering 25 m or more over a crater (the vantage of all three screenshots) the whole plume is the 4 m grid.
+
+It reads as 'frozen' rather than as a glitch, and it compounds cause 1. The fix is sound: cubes stay on the world's grid (`vi` is unchanged), only the pattern slides, so cubes come and go rather than slide. The wrap arithmetic checks (64 m over periods of 4, 8 and 1.28 m).
+   BETTER FIX: As proposed, with two cautions.
+- The at-rest flicker figure will rise (resolve.comp:420-425 records 0.15% against 1.2% for more of each sample), because nothing in a plume is still any more. Judge it at --sixteenth, LV_SIM_EVERY=7, turning, zoomed in, before keeping it.
+- Drive the drift from the frame's clock, not the snapshot's, so the billows keep moving while the simulation is late (cause 10).
+The hot rise of 4.5 m/s is not matched by a drift of 0.4 m/s; that is fine. Cost: no reads, under 0.01 ms.
+ * [confirmed] 3. Smoke and dust swap which is laid over which when their total masses cross
+   WHY: - gas.rs:1043-1051 sorts kinds by total mass, most first; 1056-1062 emit grids kind by kind in that order.
+- weather.glsl:200 walks g from last to 0, and each grid is laid over what is there (349-355). So g = 0, the kind with most mass, is on top everywhere, whatever is really nearer.
+- Dust starts with 1.2 r^3 against smoke's 1.0 r^3 and fades at 0.16 against 0.07 a second (crates/voxel-app/src/scene_sim.rs:107-109, assets/physics.ron:88-89). The crossing is at about 2 s (3.2 s for R).
+- The order is global: every plume on screen flips at once, and each new blast adds more dust than smoke and can flip it back.
+
+For someone blasting repeatedly this is the best match for 'flashes'.
+   BETTER FIX: Do the level-major order with the half-and-half lay, not the one-line stopgap alone. Kinds come from a BTreeMap (crates/voxel-sim/src/data.rs:31), so dust is index 0 and `sort_by_key(k)` puts pale dust over smoke for ever. From above, where smoke has risen over the dust, that is the wrong way about.
+
+In the GLSL, do the level's flush at the top of the loop for the level just finished, so the `continue` at weather.glsl:223 cannot skip it. Cost: none.
+ * [plausible] 4. The gas is shown in whole-field jumps 30 times a second, with cubes that are there or not
+   WHY: The facts are right.
+- Gases step every second step of 60 (gas.rs:714, 732; tick_hz 60 at assets/physics.ron:7).
+- A GasShot is one state; bodies have prev/cur (crates/voxel-sim/src/runner.rs:38-46).
+- The b channel is spare: it is 255 exactly where a > 0 (gas.rs:970-972) and is read only at weather.glsl:262.
+
+The gain is smaller than claimed. At a sixteenth a pixel is sampled every 16 frames whatever the gas does. What interpolation changes is that the hold-to-neighbours range (resolve.comp:596-603) moves a ninth as far each frame.
+
+Gaps in the fix:
+- The light (g channel) is not interpolated and still steps.
+- A re-gather caused by the eye's corner moving must not restart `since`.
+- 'Allows gas_steps_hz of 15-20' is wrong as it stands: k_most (gas.rs:444) and THIN are per step, not per second, so halving the rate halves how fast a blast billows and moves the edge threshold.
+   BETTER FIX: Do cause 2's drifting billows and soft cube first; they give a per-frame change at no cost and may make this unnecessary. If interpolating, leave gas_steps_hz at 30 unless k_most and the THIN gates are rescaled by dt.
+ * [confirmed] 5. Rubble coming to rest keeps the blast area a 'moving picture' for seconds
+   WHY: - crates/voxel-app/src/viewer.rs:991-1000 feeds every changed box to note_changed_box.
+- renderer.rs:1057-1071 holds a box for 96 frames and merges a fifth box into the first.
+- resolve.comp:401 sets motion = 1 for a traced pixel whose ray passes a hot box, so aMin = min(1 - 0.8^16, 0.65) = 0.65 at a sixteenth (415-416). That overrides GAS_FRESH = 0.3.
+
+Under-ranked: the same list carries liquid. scene_sim.rs:311 has `flow.changed = changed.clone()` and crates/voxel-sim/src/fluid.rs:525 pushes a box every flow step. Where water is running into a crater, as in the user's screenshots, the box never cools, and smoke and the water itself stay in raw-sample mode.
+
+Citation slip: the 1.2% against 0.15% figure is in the comment at resolve.comp:420-425; commit e1c83b4's message gives 0.54% for a third of each sample.
+   BETTER FIX: `!throughGas &&` at resolve.comp:401 is safe: untraced pixels beside flagged samples are pulled to this frame's samples anyway (577-604), so a pit dug under smoke still arrives within a frame or two.
+
+Do not make LV_QUIET_SETTLE the default as it stands. It would silence liquid too and bring back 'a ball of water hung in the air' (renderer.rs:1053-1056). Split the list:
+```rust
+// scene_sim.rs settling(): two lists
+let (rubble, liquid) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+// Settling { changed: rubble.clone(), .. };  flow.changed = liquid.clone();
+// viewer.rs:991
+for (lo, hi) in sim.settled() { streamer.rebuild(0, lo, hi); }  // the piece is in the picture already
+for (lo, hi) in sim.flowed() { streamer.rebuild(0, lo, hi); renderer.note_changed_box(lo, hi); }
+```
+Keep the 'replace the stalest' change to the fifth box. Cost: none.
+ * [confirmed] 6. The handover box between cell sizes snaps 4, 16 or 64 m at a time, and the levels do not show the same gas
+   WHY: - gas.rs:1022-1025: corners are whole fours of cells.
+- gas.rs:921: least is 0.012, 0.003 and 0.00075 by level.
+- gas.rs:958-960 with weather.glsl:210-222: gas between 0.003 and 0.012 inside the fine box is drawn by nobody, and by the 4 m grid outside it.
+- gas.rs:913-915, 937-939 against 1072-1075: a fine grid that was not made still leaves its hole in the coarser one.
+
+At thick 1.2 that undrawn haze is 7-25% over 20 m, so the wall at 20-28 m is plainly visible and jumps 4 m as the eye moves.
+
+One limit on the claim: the eye is always inside the fine box, and a convex hole seen from inside has no silhouette. This gives walls and slabs that jump, not hairlines on the screen.
+
+The proposed fix does not cover the light, though the evidence mentions it (see 'missed').
+   BETTER FIX: The eye-centred `reach` clip and 'inner only if the finer grid was made' are right. Three additions.
+- Hand over across a band, not a plane: weight the fine grid's exponent by `smoothstep(reach, reach - 4.0 * cell, max3(abs(p - eye)))` and the coarse one's by the rest. Only that band is walked twice.
+- Tie each level's least to the shader's own cut (`takes > 0.002`, weather.glsl:298): `let least = 0.002 / (of.thick * cell as f32 * VOXEL_M)`. That is 1e-4 for 16 m cells, as proposed, but 4e-4 for 4 m, so thin cells that add nothing are not marked and walked.
+- Seed each grid's light from the coarser one (see 'missed').
+Cost: a few vector operations a grid a ray.
+ * [confirmed] 7. The size of a grid's cubes is chosen each frame from how near the nearest gas is
+   WHY: - crates/voxel-engine/src/gas.rs:142-155: near_m is the distance to the box p.lo..p.hi, which includes gas the finer grid draws. `sub` halves while cell_px/sub < 5.
+- With fov 60 degrees at 1440 lines, the 4 m grid flips between 0.25 m and 0.5 m cubes at 62.4 m and again at 124.7 m. That is the distance from which one watches a 24 m crater.
+- The box edge moves a cell at a time as fringe cells cross `least` (gas.rs:923-936), so near_m jitters by 4 m between gathers.
+- `vox` also feeds tau, `many`, `share` and thinAbout (weather.glsl:279, 319-323), so the amount of billow changes with it, not only the cube size.
+
+Every plume in that grid flips together, including when a nearer plume fades out.
+
+The per-cell fix has two faults. `floor(log2(dist/far5))` lets cubes shrink to 2.5 px before stepping, where the present rule keeps 5 px or more: more cubes walked, and specks at a sixteenth. And because `many` and `share` depend on vox, each shell about the eye is a visible step in how dense the billows are.
+   BETTER FIX: Take the stopgap as the fix: a fixed size per level, no state and nothing to flip.
+```rust
+// crates/voxel-engine/src/gas.rs:152-155
+let sub = if p.cell_m < 2.0 { 4.0 } else { 8.0 };  // cubes of 0.25, 0.5 and 2 m
+```
+That is 11 px or more for the 1 m grid, 31 down to 5.7 px over the 4 m grid's 20-110 m, and 31 down to 5.5 px over the 16 m grid's 80-450 m. Cheaper than now for far plumes. If per-cell is wanted later, use `ceil` and make tau independent of vox first.
+ * [confirmed] 8. A change to the world makes the gas there forget what it knew; it stands still until asked again, 800 cells a step
+   WHY: This is the literal freeze, and it is under-ranked.
+
+- scene_sim.rs:220 calls gas::world_changed for every Change; gas.rs:368-378 zeroes `open` over the box.
+- A cell with open != 1 neither sends nor receives (gas.rs:456, 487, 533).
+- At most 800 are re-asked a step, in z-major order (397-423).
+
+It hits the new blast's own gas.
+- Gas is let out at the key press (viewer.rs:414).
+- The dig's change arrives when its thread is done: carve at scene_sim.rs:650, send at 703; the comment at 442-443 gives a third of a second for an 8 m crater.
+- A second change follows for what was cut loose (`looking + 2` at scene_sim.rs:456). Each one forgets the box in every puff.
+
+It is longer than 0.1-0.6 s for clustered blasts. A blast inside an older puff's grid joins it (gas.rs:1112-1120), so the puff holds every cell over THIN from all of them. The reach box of a 24 m ball (crates/voxel-engine/src/edit.rs:825-827, CHUNK = 16) is about 26 m a side, 17,500 cells: 22 gas steps, 0.7 s, twice a blast. The worst case is the whole grid: 92,160 / 800 = 115 steps, 3.8 s.
+   BETTER FIX: The STALE bit is right and costs nothing. Also change the other tests of `open`:
+- add(): `filter(|&i| self.open[i] == 0 || self.open[i] & STALE != 0)` at gas.rs:337 and `(self.open[i] & 3) == 1` at 343.
+- the 'closed in' test at 433: `(self.open[i] & 3) == 2`.
+
+And let the gases out when the dig's own change is applied, after the forget, so the new gas is put into the open crater and never frozen (see 'missed').
+ * [confirmed] 9. The resolve's switch for 'seen through gas' is all or nothing at 1.5%; a puff that has left a pixel leaves its picture
+   WHY: The first half is in the user's screenshot.
+
+- shade.comp:380-386 flags a sample at gasTook > 0.015.
+- resolve.comp:426 then takes at least 0.3 of every sample.
+- resolve.comp:577-604 clamps every untraced pixel beside a flagged sample to the four samples' range.
+
+In Screenshot from 2026-12-09 18-28-47.png at about (460,128) there is a faint puff. It is tiles 7-8 px across that differ from the ground by about 5/255, and inside them the ground's 1-2 px stipple is gone; it is intact just outside. A cube that takes a few percent should let the stipple through. The clamp wipes it, with a hard edge at the flag. This is the 'smeared dither'.
+
+The 16 m and 4 m grids draw haze down to 0.00075 and 0.003 (gas.rs:921). So long looks stay flagged for most of a minute after a blast, over ground, trees and water alike.
+
+The second half (a ghost fading 4% a sample from a count of up to 48, resolve.comp:427-429) is plausible, but mostly masked: the veil usually keeps the pixel flagged.
+
+The proposed fix defeats itself. `count = throughGas ? min(h.a+1, 2.0)` makes `1/(h.a+1)` at least 1/3, so every pixel behind any gas takes a third of each sample, more than the 0.3 it replaces. The smoothstep on GAS_FRESH then does nothing.
+   BETTER FIX: ```glsl
+// shade.comp:380
+if (pc.gasN.x > 0.0 && gasTook > 0.015) {
+    throughGas = 2.0 + 0.9 * min(gasTook, 1.0);
+    // the hold is for gas that is a good part of the pixel
+    if (pp.list == 0u && gasTook > 0.25) imageStore(tRay, gAt, ...| 1u);
+}
+// resolve.comp:393
+bool throughGas = ray.a > 1.5;
+float took = throughGas ? fract(ray.a) / 0.9 : 0.0;
+bool swaysHere = mod(floor(ray.a), 2.0) > 0.5;  // in place of the test at 394
+...
+if (throughGas) aMin = max(aMin, GAS_FRESH * smoothstep(0.0, 0.3, took));
+...
+// thick gas does not keep a long history of itself; thin haze does not shorten the ground's
+count = min(h.a + 1.0, mix(MAX_SAMPLES, 4.0, smoothstep(0.1, 0.5, took)));
+```
+Faint haze then accumulates like anything else. Thick, fast-changing gas keeps the hold, which is what the comb at resolve.comp:584-588 needed. Cost: none. Measure both ways with --flicker at rest and a --path turn at --sixteenth.
+ * [plausible] 10. A long step of the simulation holds the gas, then the catch-up runs it forward at once
+   WHY: - runner.rs:99-119: one thread runs jobs, the whole step and the publish; up to four late steps run back to back (114-118).
+- Gases are in StepSet::After and their snapshot goes out with the step.
+- Jobs such as Change::apply and emit (up to 1200 asks a kind, gas.rs:61, 337-342) run on that thread.
+
+Whether steps are in fact late in the user's scene is unmeasured. A 20-40 ms hold is 6-11 frames against the usual 9 between gas steps, a mild judder rather than a freeze, unless liquid and rubble keep the step over 16.7 ms.
+
+The proposed `else if now - due > dt { due = now; }` is not safe. It makes simulated time slip on any step more than one tick late, so every body runs slow under load. The four-step catch-up is what keeps bodies on the wall clock.
+   BETTER FIX: Measure first. The viewer already logs 'simulation: .. ms a step' every 5 s (viewer.rs:1027-1032), and `--blast-test` prints 'gases at most .. ms'.
+
+Leave the catch-up alone. Cause 2's billows on the frame's clock hide a late gas step. In a catch-up burst, skip the gather in `extract` (gas.rs:996) for all but the last step of the burst; it is most of what a late step still has to do for the gases.
+ * [refuted] 11. Puffs that go at once: the 129th puff, a plume at the far grid's edge
+   WHY: The code is as described: gas.rs:1124-1132 despawns the least massive puff past MAX_GAS = 128. It does not explain what is reported.
+
+- It needs 128 live puffs. A blast inside an existing puff's grid joins it (gas.rs:1112-1120), so clustered blasting, as in the screenshots, adds few.
+- The one removed is the least massive, so the least visible.
+
+The far-edge part (gas.rs:862-864, a 64 m step at 320-384 m) is real but applies only to blasts seen from beyond 320 m.
+   BETTER FIX: Not worth doing now. If the far edge matters later, the `reach` clip of cause 6 covers it for the coarsest grid as well.
+ * [plausible] 12. Every grid that changed is copied whole in one frame, 30 times a second
+   WHY: The code is as claimed.
+- crates/voxel-engine/src/gas.rs:134-139 copies 368,640 bytes a changed grid into staging on the render thread, all grids in the same frame.
+- 212-234 copies the whole 48x40x48 region to the image.
+
+It is not a flash or a freeze, as the diagnosis itself says. It is a cost on about one frame in nine, which is the 1% low, and it pushes the governor toward a sixteenth. The 0.2-0.4 ms is an estimate; nothing was timed.
+   BETTER FIX: The partial copy is valid Vulkan: the offset is a multiple of four bytes, and row length and image height are given. Keep the one-cell margin.
+
+The simulation side has the same waste: gather() allocates and fills three whole-grid arrays a grid (gas.rs:867, 945, and `lit` at 791) every gas step. Sizing them to lo..hi would shorten the step by more than the upload saves.
+
+Confirm with the phase timings at viewer.rs:1427-1438, with and without LV_NO_GAS_DRAW.
+
+MISSED
+ * Gas is let out at the key press, the crater arrives when the dig's thread is done
+   EVIDENCE: crates/voxel-app/src/viewer.rs:412-414 spawns the dig and calls sim.let_out in the same breath. The carve is at crates/voxel-app/src/scene_sim.rs:650 and the change is sent at 703, after the thread has read every piece; the comment at 442-443 gives a third of a second for an 8 m crater, and a 24 m one is 27 times the volume.
+
+Until then the ground is whole. add() (crates/voxel-sim/src/gas.rs:337-343) asks the 1200 cells nearest the middle, half of them underground, and puts all of the gas into the open half, about 600 cells at density 3 or so. A dense half-ball sits on intact ground, then the hole appears under it and the forget of cause 8 holds it still.
+
+Confirm: the viewer logs 'dug: N pieces broke off (X ms of a thread's time)' (viewer.rs:1023). X is the gap.
+   FIX: Carry the gases on the dig's own change and let them out in Change::apply after the world has been asked about afresh:
+```rust
+// scene_sim.rs, Change: pub gases: Option<(Vec3, f32)>   // set by DigJob::run for the dig's own change
+// Change::apply, after gas::world_changed at 220:
+if let Some((at, radius)) = self.gases { let_out(world, at + Vec3::Y * 0.2, radius); }
+```
+Drop the call at viewer.rs:414 (and main.rs:1509). Smoke, crater and debris then start together, and the gas goes into the open pit. Cost: none.
+ * Hot boxes are fed by running liquid as well as rubble
+   EVIDENCE: scene_sim.rs:311 gives the flow the same list as settling rubble (`flow.changed = changed.clone()`). crates/voxel-sim/src/fluid.rs:525 pushes a box every flow step while anything runs. viewer.rs:991-1000 turns each into a 96-frame hot box. resolve.comp:401 then gives every traced pixel through it 0.65 of its sample at a sixteenth.
+
+Over a crater a lake is running into, the box never cools. Smoke there flickers at the rate the comment at resolve.comp:420-425 measured, and the water takes two thirds of every sample too. That may be part of the water 'dither' the user reports.
+
+Confirm in the viewer: U for a spring, M for a smoke pot over the stream, then the same with LV_QUIET_SETTLE=1. That flag silences both lists today.
+   FIX: Split the lists (code under cause 5). Rubble that settles needs no hot box. For liquid keep it, but pass through gas: `if (!throughGas && pc.hotLo[0].w > 0.5 && throughChange(...))` at resolve.comp:401. Whether water itself should take less than 0.65 belongs with the water fix. Cost: none.
+ * A blast that joins an older puff is cut off by that puff's grid
+   EVIDENCE: gas.rs:1112-1116 joins a new emit to any puff of its kind whose grid holds the place at least 4 cells from a side. add() clips the ball to the grid (316-317: `.max(0.0)`, `.min(GAS_DIMS[a])`) and puts the whole amount into what is left. gather shows the outer 4 cells of a puff's own grid fainter (885-891), and what crosses the side is lost (479-485).
+
+A second X blast 15-20 m from the first sits at cell 39-44 of 48. Its 7 m smoke ball is shown faint or not at all on the far side, with a flat face. The craters in the screenshots are that far apart.
+
+Confirm: `--dig-row 2` from about 160 m (the digs are 6 degrees apart, about 17 m) and look at the outer side of the second plume.
+   FIX: Join only if the ball fits clear of the faded margin; otherwise it is a puff of its own (gather sums overlapping puffs anyway):
+```rust
+// gas.rs:1112
+let need = ((radius_m / (cell as f32 * VOXEL_M)).ceil() as usize + 4).min(GAS_DIMS[1] / 3);
+let near = volumes.iter_mut().find(|(_, v)| v.kind == kind && v.cell == cell
+    && v.cell_of(p).is_some_and(|c| (0..3).all(|a| c[a] >= need && c[a] + need < GAS_DIMS[a])));
+```
+Cost: more puffs for clustered blasts (each its own 800 asks a step), but smaller ones to re-ask after a change.
+ * The fine grid's light ignores the plume outside its box
+   EVIDENCE: lit_of (gas.rs:790-833) takes full light wherever the sample falls outside lo..hi (818-823) and for the first layer (807-809). Each level is lit from its own cells only (gas.rs:940). The 1 m grid reaches 16-20 m above the eye.
+
+Smoke at density 0.3 for 10 m above that passes exp(-1.2*0.3*10/0.84), about 1% of the sun. So the foot of a tall plume is sunlit in the 1 m grid and dark in the 4 m grid beside it. When the eye crosses a 4 m step (gas.rs:1022-1025) the box moves and all the near smoke changes brightness in one frame.
+
+The diagnosis notes the fact under cause 6 but its fix leaves it.
+
+Confirm: two renders with the eye 0.1 m either side of a multiple of 4 m in y, standing under a fresh X plume; `voxel --diff` shows the near smoke changed.
+   FIX: Gather a kind's levels coarsest first and hand each the coarser one's light for whatever lies outside it:
+```rust
+fn lit_of(rho: &[f32], lo: [usize; 3], hi: [usize; 3], takes: f32, sun: [f32; 3], outside: &dyn Fn([usize; 3]) -> f32) -> Vec<f32>
+// 807-809: the layer with none before it: lit[index(la, pb, pc)] = outside(cell)
+// 821:     light += w * outside(cell_of(before, qb, qc));
+// extract: for level in (0..3).rev() { ... outside = |c| coarser.lit[coarser.cell_at(world_of(c))] }
+```
+A kind's three gathers then run in series (kinds still side by side): about 0.5 ms more on the simulation thread a gas step, nothing on the GPU.
+ * A grid that follows its gas un-fades its leading side and drops its tail in one step
+   EVIDENCE: follow() (gas.rs:595-667) shifts the grid by 2-10 cells once gas is within 4 cells of a side (615), dropping every layer at the other end that together hold up to 1.5% of the mass (600, 606-614).
+
+gather's fade is by distance from the puff's own sides (885-891). The cells that were 0-3 from the side, shown at 0-75%, are shown in full the step after the shift.
+
+A rising plume's top pulses each time it catches up with its grid, and a strip of tail up to 10 m long goes at once. Small beside the others.
+   FIX: Shift before the gas enters the faded margin, and let go of less at once:
+```rust
+// gas.rs:615
+let (near_high, near_low) = (n - self.hi[a] < 8, self.lo[a] < 8);
+// gas.rs:600
+let spare = 0.004 * self.mass;
+```
+Cost: none.
+
+NOTES
+Nothing was run. Every verdict is from reading the code under /home/jayden/Documents/LongVoxel and measuring pixels in the user's screenshots with a script kept outside the repository.
+
+**Re-ranking against what the user sees**
+
+Freezes:
+1. Cause 8. It hits each new blast's own gas, twice a blast, and lasts 0.7 s or more where blasts cluster.
+2. The key-press-to-crater gap (missed).
+3. Cause 1.
+4. Cause 2.
+5. Cause 10, unmeasured.
+
+Flashes:
+1. Cause 3. Every plume on screen, about 2 s after each X blast and again at each new one.
+2. Cause 7. At 62 m, the natural distance for watching a crater.
+3. Cause 5, together with running liquid.
+4. Cause 6, together with the light.
+5. Cause 4.
+
+The smeared look in the screenshot is cause 9's hold, not cause 1.
+
+**What the smoke screenshot shows (Screenshot from 2026-12-09 18-28-47.png, 621x648)**
+- Pale dust as soft tiles 7-10 px across.
+- A faint puff near (460,128) whose tiles wipe out the ground's stipple behind them. This is the evidence for cause 9.
+- A seam with a step of about 5/255 in blue, at y = 206, 204, 203, 203, 203, 205, 205, 205, 208, 208, 209 for x = 100 to 500, then 218 and 231. That is a shallow arc bending down at the right, the shape of a level line on the crater wall. I take it for the waterline, not gas. It is not evidence for causes 1 or 6.
+- A render from that pose with and without LV_NO_GAS_DRAW settles it.
+
+**Outside the smoke**
+- In Screenshot from 2026-12-09 13-47-45.png the lower left has sharp dark quadrilaterals on the ground beside fallen trees. In 18-30-05.png there is a box-shaped shadow with nothing casting it, beside the tree hanging in the air.
+- They look like bodies' box shadows and belong with the debris bug.
+
+**Order of work**
+1. STALE bit (cause 8) and gases let out with the dig's change.
+2. Level-major order with the half-and-half lay (cause 3).
+3. Fixed `sub` per level (cause 7).
+4. `!throughGas` at the hot box, and the rubble and liquid lists split (cause 5).
+5. The proportional gas flag (cause 9).
+6. THIN and `gone` with the corrected gate (cause 1).
+7. Drifting billows (cause 2).
+8. Eye-centred handover with seeded light (cause 6).
+
+Items 1-4 are a few lines each and cost nothing on the GPU.
+
+**Two smaller points**
+- viewer.rs:1047 writes the gas staging buffer before the fence wait at 1062. That is safe only because snapshots change at most every 4-5 frames at 250 fps and more. Under about 120 fps two sends to the same buffer can be two frames apart, and the older frame could copy the newer cells. Moving lines 1041-1056 below the wait removes the doubt at no cost.
+- The governor retries a larger share every 4 s and up (crates/voxel-app/src/governor.rs:31-33). With smoke filling the view, each retry changes the pattern the hold works in. I did not verify that this is visible; pin the rate with --sixteenth when judging.

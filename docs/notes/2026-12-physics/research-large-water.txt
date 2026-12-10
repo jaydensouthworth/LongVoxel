@@ -1,0 +1,457 @@
+## summary
+Read-only review; nothing in the repository was touched, no cargo, no GPU. One small numeric check was run outside the repo: a 1D Python copy of the flux rule at /tmp/claude-1000/s/403788284916/scratchpad/exp/pipe1d.py.
+
+ANSWER TO "IS IT THE SAME WATER?" From sheet.comp onward it is the same material and the same passes: mat::WATER (viewer.rs:1054), the same throughClear() tint and Fresnel (shade.comp:86-139), and the same mirrored rays (mirrorlist.comp:81 accepts any clear word with the top bit). It reads differently for reasons that are all in the code:
+1. Tint. A sheet's path through the water is measured along the unbent eye ray (sheet.comp:260). The lake's is measured along the refracted ray (trace.comp:296-315), and the material was tuned for that (alpine.rs:60-67). At a 5-10 degree look the same depth is tinted 4-8 times more strongly.
+2. Outline. A sheet ends at metre-cell edges with vertical faces (sim sheet.rs:716-725, sheet.comp:171-173). The lake meets its shore voxel by voxel.
+3. Staircase. On a slope the surface is voxel treads and risers, and risers carry no mirror (top = false; shade.comp:97).
+4. Depth and angle. A sheet is centimetres deep and usually seen steeply from close by, where no mirror ray is sent (mirrorlist.comp:86). The lake is deep and seen flat. This part is perspective, and physically right.
+5. Dressing. Foam, whitecaps, rain rings and floating leaves are particles that look for water in the tree only (psim.comp:70-78, 154-161), so a sheet has none.
+6. Time. A sheet arriving, leaving or rising keeps the history of what was there (resolve.comp:138, 416) and fades over roughly 0.4-1.6 s.
+The voxel-at-a-time liquid (fluid.rs) is in the tree and takes exactly the lake's path.
+
+WHAT IS WRONG OR RISKY (details in findings)
+- Digs, fills and blasts never reach the sheets in the app, so the "shore blown out" case cannot happen in the viewer.
+- The flux rule zeroes a flow the moment the slope turns. In the 1D copy a hump on 2 m of water sags in place; with the published rule its crest is 27 m out after 6 s (sqrt(g h) predicts 26.6 m). Sheets cannot carry waves today.
+- Columns outside the arming band become phantom ground; poured voxel liquid is read as an endless lake; a little volume leaks into unstepped tiles; tiles are never dropped.
+- Scale: arming blocks the simulation thread (15-19 ms a tile, two a step); the step allocates per tile and calls powf four times a wet cell; the render thread rescans, re-encodes and re-sends tiles every frame, and far tiles of a large flood starve.
+
+RANKING (proposals, best value first)
+1. One water: refracted length, voxel shoreline, wet margin, responsive history.
+2. A step for millions of cells: signed face fluxes, aprons, no allocation, no powf.
+3. Upload and draw at scale: resend only when a voxel's worth changed, encode on the sim thread, box and coarse-map early-outs, far LOD.
+4. The lake set in motion: finite ponds, a simulated margin with an absorbing ring, the lake's surface moved in sheet.comp.
+5. Flow cues that survive temporal accumulation: white-water material by Froude number and drop, foam and spray particles carried by the flow, static ripples roughened by speed.
+6. Coarse levels (4 m, 16 m cells) once more than about 4 km2 is awake.
+7. Resting ponds handed to the tree.
+8. GPU simulation: not now; the GPU has about 0.4 ms of headroom and the CPU has idle cores.
+
+RESEARCH, AND HOW FAR EACH CLAIM WAS CHECKED TODAY
+- Virtual pipes: flux += dt*g*dh, outflow scaled so a cell cannot go negative, CFL-bound dt, and the known weakness that a fast stream entering a lake spreads in all directions. Read in full at https://lisyarus.github.io/blog/posts/simulating-water-over-terrain.html. Mei, Decaudin and Hu's own PDF returned 403; the clamp-at-zero rule max(0, f + dt*A*g*dh/l) is from memory.
+- Chentanez and Mueller 2010: velocity clamp 0.5*dx/dt; depth limiting (constant 2, formula garbled in the source); overshoot damping; reflective wet/dry faces; waterfall faces (terrain drop over a threshold) and breaking waves (three conditions) turned into splash and spray particles; foam born where splash lands and carried by the velocity field; open borders as a damping band about 10 cells wide; FFT detail advected and faded with stretch. Read from the text of the corresponding patent, https://patents.google.com/patent/US8878856 (the paper PDF, https://matthias-research.github.io/pages/publications/hfFluid.pdf, could not be text-extracted here).
+- Vlachos, Water Flow in Portal 2: flow map in two channels, two layers half a cycle apart blended by |0.5 - phase|/0.5, per-pixel noise offset to hide the pulse, which stays visible. Read at https://graphicsrunner.blogspot.com/2010/08/water-using-flow-maps.html; slides at https://www.advances.realtimerendering.com/s2010/ not extractable.
+- Teardown: one map-wide water surface, the last N ripples evaluated in the shader, no simulation. Read at https://acko.net/blog/teardown-frame-teardown/.
+- From search summaries only, not read at the source: Cities: Skylines II runs water on the GPU with height, velocity and flow maps, sea and river sources, CPU readback and active-tile culling (unofficial modding guide); From Dust is 128-bit SIMD and fully multithreaded (GDC Vault overview); Timberborn went from 2.5D to layered 3D water in Update 6 and steps it at half speed (wiki); Kellomaki's thesis (https://trepo.tuni.fi/handle/10024/115052) compares heightfield methods for games and calls pipes extremely fast. I could not confirm any level-of-detail scheme in Kellomaki's work, and found nothing technical on Mueller-Fischer's talks or other voxel sandboxes.
+
+Machine facts used for estimates: Ryzen 7 9800X3D (8 cores, 16 threads), simulation tick 60 Hz (assets/physics.ron:7).
+
+## findings
+--- findings 1
+  [title] Digs, fills and blasts never reach the sheets in the app
+  [severity] bug
+  [file] crates/voxel-app/src/scene_sim.rs
+  [line] 216-225
+  [detail] Change::apply tells physics, soft bodies, gas and the voxel liquid (fluid::disturbed / disturbed_ball) of a change, but never voxel_sim::sheet::disturbed. The only caller of sheet::disturbed is fluid::world_changed (crates/voxel-sim/src/fluid.rs:531-535), which only the tests call (crates/voxel-sim/src/tests.rs:677, 693). Rubble coming to rest tells Flow alone (crates/voxel-sim/src/rubble.rs:383-387). So in the viewer and headless runs Sheeted::disturbed stays empty, and the re-arming at crates/voxel-sim/src/sheet.rs:645-662 never runs. A channel dug from the lake's shore lets nothing out as a sheet; a dam built across a stream does not stop it; a crater under a stream leaves the sheet drawn at the old ground's height, hanging over the hole.
+  [fix] In Change::apply, after gas::world_changed:
+
+    // (and the ground under a sheet there is found again)
+    voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+
+and in rubble.rs after flow.disturbed(&mut voxels, blo, bhi):
+
+    crate::sheet::disturbed(world, blo, bhi);
+
+Then a headless check: --spring-at with a dig across the stream's path, and a dig through the lake's shore.
+--- findings 2
+  [title] A flow is dropped at once when the slope turns: sheets cannot carry a wave
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 363-370
+  [detail] `if dh <= 0.0 || deep <= 0.0 { continue; }` leaves f[s] at 0 the moment the neighbour's surface is not lower. In the pipe model the module cites, an adverse slope slows the flux and only a negative flux is clamped to nothing. SheetConfig::drag's own comment (lines 53-55, "what stops a pond sloshing for ever") expects sloshing. I ran a 1D copy of lines 334-380 and 434-469: a 20 cm hump on 2 m of water at dt = 1/60 sags in place under the code's rule (crest still at the middle after 6 s, 6.3 cm high). With only that early-out changed, the crest is 5, 15 and 27 m out at 1, 3 and 6 s, where sqrt(g*2) = 4.43 m/s predicts 4.4, 13.3 and 26.6. Volume is conserved either way. Streams running downhill are unaffected; a splash, a surge into a lake or a seiche diffuses instead of travelling.
+  [fix] Keep the flow and let the slope slow it:
+
+    let was = t.flux[c][s];
+    // (a slope the other way slows what runs; it does not stop it dead)
+    if deep <= 0.0 || (dh <= 0.0 && was <= 0.0) {
+        continue;
+    }
+
+The rest of the expression already clamps at 0. Expect ponds to take longer to sleep; judge rest by flux rather than by depth change, and retune drag. Better still, the signed face fluxes of proposal 2, which make this the default.
+--- findings 3
+  [title] Columns whose ground lies outside the arming band become phantom ground at the band's bottom
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 253-257, 398
+  [detail] tops() gives y_lo for a quarter-metre column in which it met no ground (`sum += if g[i] == i64::MIN { y_lo }`). That happens for ground below the band, and also for ground more than about 5-9 m above it: under the surface the source is a shell and classify() returns Empty for a 4 m block lying more than 5 m below the lowest surface in its footprint (crates/voxel-engine/src/alpine.rs:2486), so a walk begun inside the hill falls through to y_lo. The bands are narrow: +8 m / -48 m about the neighbours (sheet.rs:615), +16 / -48 m about a spring (sheet.rs:624). A spring low in a 64 m tile on a 30 degree slope has uphill cells up to 37 m above it; those are armed as pits 48 m below. A tile downhill on a slope steeper than about 37 degrees gets a false floor in mid-air. Harmless for a stream running away downhill. Once a flood rises more than about 13 m (the valley-filling case the module names) it reaches the pits and drains under the mountain.
+  [fix] Never store y_lo as ground. In tops(), ask the source whether the band's top block is under the ground before walking down, and make such a column a wall:
+
+    let mut under = [0u8; 64];
+    let top = [bx * BIG, top_y * BIG, bz * BIG];
+    let inside = self.source.buried(top, BIG / 4, &mut under);   // one bit per 1 m cell of the 4 m block
+    // a column whose top cell is buried: ground = y_hi (a wall at least as high as the band)
+
+and return a third Vec<bool> for columns not found below, so that Sheeted::arm_from can ask again 64 m lower until all are found.
+--- findings 4
+  [title] Poured voxel liquid is read as a body of the world's: an endless spring
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 301-306, 358-362, 408
+  [detail] tops() makes a cell `fixed` wherever half its quarter-metre columns show Phase::Liquid. WorldVoxels reads the edited source (crates/voxel-app/src/scene_sim.rs:1107), and Edited::sample_block marks a 4-voxel cell with a material as soon as one voxel in it is set (crates/voxel-engine/src/edit.rs:965-972). A puddle of loose liquid one voxel deep (fluid.rs's finite kind; viewer.rs:428 pours it) inside a tile that is then armed becomes a fixed cell standing up to 0.25 m high. Sheets::step lets fixed cells give without limit (sheet.rs:372-379 skips the limiter for `lake`), so a finite puddle on a slope feeds a sheet for ever. Not run; it follows from the three places cited.
+  [fix] Take bodies from what the source itself gives and from what fluid.rs knows is fed by one. Ask liquid of Edited::inner() (edit.rs:773) and add the columns under Flow's floods. Other edit-layer liquid in an armed tile is loose: turn it into sheet depth (Sheets::pour of its volume, and clear those voxels) so the two liquids become one.
+--- findings 5
+  [title] Liquid leaks into tiles that are not stepped
+  [severity] likely-bug
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 299-303, 389-415, 429
+  [detail] A tile is stepped if it or a side neighbour is awake. A sleeping tile T2 stepped only because T1 is awake computes outflow across its far edge into T3, which is not stepped. T2's depth falls by that amount (line 454), but T3 has no entry in `moved` (line 429 returns None), so the liquid is gone and is counted in neither `given` nor `taken`. The size is bounded by the rest thresholds (line 468: up to a litre a second per cell, so up to 64 l/s per tile edge) for as long as T1 stays awake. It contradicts "Nothing is lost or made by it" (line 13).
+  [fix] Have see() return the tile index, and in the flux pass:
+
+    if !stepped[nt] {
+        // (nothing is sent into a tile that will not take it this step: it is woken instead)
+        wakes[s] = true;
+        continue;
+    }
+
+then set awake on those neighbours in the serial tail, as `wants` is handled.
+--- findings 6
+  [title] Tiles are armed on the simulation's thread: 15-19 ms each, two a step
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 531, 579, 594-599, 664-672
+  [detail] Commit 5375ac4 measured 15-19 ms to arm one tile. arm_at_once = 2 puts 30-38 ms into a 16.7 ms step, and every dig would add more through the loop at 645-662 once that is wired. The runner then lets simulated time slip (crates/voxel-sim/src/runner.rs:110-118): bodies, gas and liquid all run at under half speed while a flood front is opening tiles. A lake-scale event wanting 500 tiles is 8 s of arming. Until a tile is armed, liquid stops at its edge as at a wall (see() gives None, line 345) and then releases as a surge, so a wide front advances in 64 m jumps.
+  [fix] tops() only reads self.source and self.phase (voxels.rs:267-412), so it can run off-thread. Make it a free function over (Arc<dyn VoxelSource + Send + Sync>, [Phase; 256]); in Sheeted::step send wanted keys with their bands to rayon::spawn and take finished (key, ground, fixed) from an mpsc receiver at the start of each step. Ask one ring ahead: when a tile first gets a wet cell, want its four neighbours.
+--- findings 7
+  [title] The step is not yet a step for millions of columns
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 287-507 (15-16 for the claim)
+  [detail] Per stepped tile and step it allocates and zeroes 64 KB of fluxes (line 332) and clones 16 KB of depths (line 431). Each wet cell runs four closure calls through Option (`see`), four powf(4/3) (line 369) and four divisions; the second pass asks see() and given_by() four more times each (lines 441-443). The only timing is 0.34 ms for 26 mostly-dry tiles (commit e90f235), 3.2 ns a cell averaged over the thread pool. All 1,024 tiles at that rate is about 13 ms of a 16.7 ms step, and a fully wet tile costs more because dry cells leave at line 339. "Four million columns, a few milliseconds a step" is unmeasured, and at metre cells a square kilometre is one million columns, not four.
+  [fix] Proposal 2. To decide before rewriting: --spring-test with a pour that fills 256 tiles and then 1,024, and read step_ms from SheetStats.
+--- findings 8
+  [title] Render thread: every shown tile rescanned and every changed tile re-encoded each frame; far tiles of a large flood starve
+  [severity] scaling
+  [file] crates/voxel-engine/src/sheet.rs
+  [line] 156-157, 167, 181-193, 199, 206, 242-266
+  [detail] All in SheetRenderer::prepare, called every frame from viewer.rs:1050.
+(a) Line 199 scans all 4,096 heights of every near-level tile every frame, uncached: about 4 M checks a frame for a level pond of 1,024 tiles.
+(b) cells() does a 9-tap maximum per cell for each tile sent, up to 48 a frame: roughly 60 microseconds a tile, about 3 ms worst case inside a 4 ms frame (estimate, not measured).
+(c) A 262 KB map is built and compared every frame (lines 167, 206).
+(d) The simulation bumps a tile's version for any depth change over 0.2 mm (crates/voxel-sim/src/sheet.rs:464, 484-487), so every flowing tile is re-sent about 60 times a second even when no voxel of its drawn surface moved.
+(e) Sends go nearest first with a cap of 48 (lines 156, 181). With more than about 190 tiles changing each step, the near ones use every slot of every frame; a tile that has never been sent is not shown at all (189-193).
+  [fix] Do the work once, on the simulation's thread, and only when what is drawn changes. In Sheeted::shots() publish what the image holds, with the 3x3 maximum taken across tile borders (which also removes the +0.5 m guess at line 259-261) and the level flag:
+
+    pub struct SheetShot { pub key: [i64; 2], pub cell_m: f32, pub cells: Arc<[[f32; 2]]>, pub span: [f32; 2], pub level: bool, pub version: u64 }
+
+Bump version only when some cell moved a quarter voxel from what was last published:
+
+    changed |= (d - t.shown[c]).abs() > 0.25 * crate::VOXEL_M;   // t.shown: the depths as last published
+
+prepare() then copies 32 KB per send with bytemuck. Order sends by frames waited divided by (1 + tiles from the eye), and rewrite only changed map entries.
+--- findings 9
+  [title] Armed tiles are never let go; at 1,024 the water stops at a wall
+  [severity] scaling
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 224-232, 526-528, 578, 666
+  [detail] Sheets::drop_tile has no caller anywhere in the workspace. Every tile a stream has ever touched stays armed, about 112 KB each, and counts against most_tiles. Once 1,024 have been armed over a session nothing more is armed (line 666), and liquid piles up at the last tile's edge.
+  [fix] In Sheeted::step, every second or so:
+
+    let dry: Vec<[i64; 2]> = self.sheets.tiles().iter()
+        .filter(|t| t.wet == 0 && !t.is_awake() && !self.wet_beside(t.key))
+        .map(|t| t.key).collect();
+    for key in dry { self.sheets.drop_tile(key); self.shown.remove(&key); }
+
+(is_awake and wet_beside are small new helpers.) When the cap is still reached, drop the dry tile furthest from the eye first.
+--- findings 10
+  [title] sheet.comp runs over every traced ray whenever any tile is shown, and walks the map tile by tile
+  [severity] scaling
+  [file] crates/voxel-engine/shaders/sheet.comp
+  [line] 95-135 (renderer.rs:1616-1623)
+  [detail] The pass is dispatched over the whole traced grid and the holes when sheets.n[0] > 0. Each ray that met anything walks the 128 x 128 map from where it enters to where it ends, one rgba32f load a tile (line 135), up to 2*size steps, whether or not a tile lies on its way. The one figure (0.18 ms, a stream over a third of the picture, a sixteenth traced; commit 6284853) is from before the map replaced the list of 32 tiles. A view with a sheet out of sight has not been measured. Budget context: 2.93 ms for the benchmark flight headless (frame.glsl:83), and the memory note puts windowed at +0.7 ms at the 1% low, so about 0.4 ms is free at 250 fps.
+  [fix] Three early-outs, cheapest first (proposal 3 has the code): a box in the frame's uniforms that all shown tiles lie in, tested before any load; a 32 x 32 coarse map (one texel per 4 x 4 tiles: any tile, highest surface) stepped first; and beyond where a cell is under about three pixels, the cell as one block. Decide with a headless A/B, interleaved, two runs or more: benchmark flight with one spring out of view, pass on and off.
+--- findings 11
+  [title] A sheet is tinted by an unbent path: 4-8 times the lake's at a flat look
+  [severity] visual
+  [file] crates/voxel-engine/shaders/sheet.comp
+  [line] 260 (and 26-27)
+  [detail] packClear(tw, tSeen - tw, ...) writes the distance along the straight eye ray from surface to bed. The tree's water bends the ray at the surface first (trace.comp:296-315), so its clearLen is along a ray at 40 degrees or steeper, and the material's absorption was set for that (alpine.rs:60-67). For 10 cm of water at a 10 degree look, the sheet records 0.58 m and the lake 0.15 m; at 5 degrees, 1.15 m against 0.15 m. A shallow sheet goes dark teal where the lake's shallows of the same depth are clear. This is the largest single reason the two read as different water.
+  [fix] Before packClear (sheet.comp needs the Materials buffer, binding 9, as mirrorlist.comp declares it):
+
+    // (as far through it as a ray bent at the surface would have gone: what
+    // the tree's water is coloured by - trace.comp)
+    float through = tSeen - tw;
+    if (top) {
+        float sq = sqrt(clamp(materials[uint(pc.sheetN.z)].f0, 0.0, 0.5));
+        float eta = (1.0 - sq) / (1.0 + sq);
+        float down = sqrt(max(1.0 - eta * eta * (1.0 - dir.y * dir.y), 0.0));
+        through *= -dir.y / max(down, 0.05);
+    }
+    uint word = packClear(tw, through, uint(pc.sheetN.z), top);
+
+Exact over a level bed, closer than now over any other. The bed itself is still seen unbent; at these depths that is a displacement of decimetres.
+--- findings 12
+  [title] A sheet's edge is drawn in metre blocks; the lake's shore is in voxels
+  [severity] visual
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 716-725 (sheet.comp:171-180)
+  [detail] shots() gives no surface for a dry cell, and the shader skips dry cells, treating a dry neighbour as "this one's height". So the liquid ends at the cell's edge as a vertical face one cell long: a stream's outline is a staircase of 1 m squares, sixteen times the world's voxel. The lake ends where its level meets the ground's own voxels.
+  [fix] Let the ground clip it. In shots(), give a dry cell beside a wet one that neighbour's surface when its own ground stands no lower (a bank, not a place the sheet is about to run into):
+
+    // (bank: the sheet is drawn on into it at its neighbour's level, and ends where the ground's own voxels rise through it)
+    if t.depth[c] <= 0.0 && t.fixed[c] == NONE {
+        let mut s = NONE;
+        for n in beside(c) { if n.depth > film && n.ground + n.depth <= t.ground[c] + 0.03 { s = s.max(n.ground + n.depth); } }
+        return s;
+    }
+
+sheet.comp:254 already drops whatever lies at or under the ground the ray met. Costs nothing on the GPU. Risk: a hollow within a bank cell not joined to the water shows a puddle up to a metre from the shore.
+--- findings 13
+  [title] A sheet that comes, goes or rises keeps the picture of what was there
+  [severity] visual
+  [file] crates/voxel-engine/shaders/resolve.comp
+  [line] 138, 398-401, 416
+  [detail] History is kept when the depth moved less than 6% + 4 voxels, which a thin sheet over its bed always satisfies. With the camera at rest the fresh sample then takes 4% (aMin 0.04). Only edits are told as boxes just changed (renderer.rs:1057-1071); sheets are not. A flood front fades in, and drained ground stays wet-looking, over about 25 visits of a pixel: roughly 0.4 s with a quarter traced and 1.6 s with a sixteenth at 250 fps. Not run; derived from the constants. Separately, fetchMirror's level test (line 291: 0.5 voxel + 0.0006 of the distance) fails for every mirror pixel within about 26-50 m each time a pond's level crosses a voxel, so their histories restart together and mirrorlist.comp:133-134 restarts their walks from the water.
+  [fix] Say that the water is moving, as sway and gas already do. The sim publishes per tile "some drawn voxel changed in the last quarter second"; prepare() puts it in the map's alpha (1 = level, 2 = changing); sheet.comp sets a spare G-buffer bit ([11:1] are unused, frame.glsl:244); shade.comp adds 4.0 to the sample's alpha beside `sways + throughGas`; resolve.comp:
+
+    bool wet = mod(floor(ray.a / 4.0), 2.0) > 0.5;
+    if (wet) aMin = max(aMin, GAS_FRESH);
+
+For the mirror, allow one voxel of level change at such pixels (1.5 in place of 0.5 on line 291 and mirrorlist.comp:134).
+--- findings 14
+  [title] What the lake has that a sheet has not
+  [severity] visual
+  [file] crates/voxel-engine/shaders/psim.comp
+  [line] 66-78, 154-161 (sheet.comp:201-209; shade.comp:97, 261-268)
+  [detail] (a) Foam, whitecaps, shore foam, rain rings and floating leaves begin on water found by a ray through the tree (waterDepth, traceSVO); on a sheet rain lands as on ground and nothing floats.
+(b) With the eye under a sheet's surface nothing of it is drawn (sheet.comp:201-209 and the flat branch's rel < 0); the tree's water has pc.light2.w.
+(c) Side faces carry no mirror (shade.comp:97 needs bit 30). The lake never shows a side; a sheet on a slope is half risers at a flat look uphill.
+(d) The bed keeps its own lighting texel (sheet.comp leaves g.b alone), where trace.comp:524-541 lights a lake's bed by a texel on the surface; shade.comp:334-345 describes the stripes this gives.
+(e) Grass blades stand through a thin sheet (they are not ground, voxels.rs:264-266; the lake grows none, alpine.rs:2690-2692).
+(f) Ground beside a sheet is not wet; `wet` comes only from clouds (shade.comp:261-268).
+  [fix] (a) and (f) are in proposals 5 and 1. (b) Raise light2.w on the CPU when the eye is under a sheet (the snapshot has the surface at the eye) and let sheet.comp treat a ray begun under a surface as the tree does. (c) and (e) are the voxel look and can stay. (d) Only matters once sheets are deep; then have sheet.comp ask for a surface texel, as trace.comp does.
+--- findings 15
+  [title] Tile borders: the cell bound guesses, and the tile bound ignores the neighbour
+  [severity] visual
+  [file] crates/voxel-engine/src/sheet.rs
+  [line] 259-261 (sheet.comp:138, 173)
+  [detail] cells() cannot see the next tile, so it adds 0.5 m to the 3x3 maximum at a tile's edge. The voxels of an edge cell rise halfway to the neighbour's cell (sheet.comp:193-200), so a step of more than about 1.1 m across a border (a slope over about 48 degrees, a fall) puts columns above the bound and the cell is skipped. The tile test at sheet.comp:138 uses the tile's own highest surface; where the next tile's edge cell stands more than two voxels higher, the top voxel of the ramp is missed and the ray enters the next tile by its side (top = false, no mirror): a thin unmirrored line every 64 m on streams steeper than about 10 degrees. Derived from the code, not seen.
+  [fix] Compute both bounds where the neighbours are known: in Sheeted::shots(), the 3x3 maximum across tile borders and a span that includes the neighbours' edge cells (the change in the render-thread finding above). Then drop the `most += 0.5`.
+--- findings 16
+  [title] A trunk or bough in a cell is ground, averaged in
+  [severity] visual
+  [file] crates/voxel-sim/src/voxels.rs
+  [line] 293-300, 394-405
+  [detail] tops() takes the first Solid met from the top of the band as a column's ground and gives the cell the mean of its 16 columns. Bark is Solid (assets/physics.ron:35 gives it only a density). A trunk filling four columns of a cell from the band's top down raises that cell's ground by a quarter of the band above the true ground: metres, and a different height for a different band. The cell stays dry and the stream shows a metre-square hole around a half-metre trunk. A bough over open ground does the same from above. Not run.
+  [fix] Use what the liquid can stand on. Take the lower quartile of the 16 columns as the cell's ground (a trunk no longer lifts it), and count columns standing more than 0.5 m above that as blocked: a cell more than half blocked is a wall. Stop a column's search at the first Solid that has a quarter metre of Solid under it, so that a bough is passed.
+--- findings 17
+  [title] No guard on the step's length
+  [severity] nit
+  [file] crates/voxel-sim/src/sheet.rs
+  [line] 284-287, 751-754
+  [detail] step(dt) is given the simulation's tick as it is. For this scheme in two dimensions the limit is dt <= cell / sqrt(2 g h): 183 m of liquid at 1 m cells and 60 Hz, which is safe as shipped. tick_hz may be set from 10 to 480 (crates/voxel-sim/src/data.rs:252); at 30 Hz the limit is 46 m of depth, at 10 Hz 5 m, and the result is a checkerboard that blows up. The same holds if cell_m is ever lowered (0.25 m cells: 11 m).
+  [fix] Cap the pipe's depth as Chentanez and Mueller cap theirs, one min per pipe:
+
+    let cap = 0.25 * l * l / (cfg.gravity * dt * dt);   // half the depth at which a wave outruns the cells
+    let deep = (h - me.ground.max(n.ground)).max(0.0).min(cap);
+
+It only slows waves on water deeper than the cap (92 m at the defaults).
+
+## proposals
+--- proposals 1
+  [title] 1. One water: make a sheet read as the lake does (shader and snapshot only)
+  [detail] WHAT IT BUYS: the user's "it should be the same". Four small changes, none of which adds a pass.
+
+(a) Colour by the bent path (finding "tinted by an unbent path"): six lines before packClear in sheet.comp:260.
+
+(b) A voxel shoreline (finding "edge drawn in metre blocks"): bank cells take their wet neighbour's level in Sheeted::shots() and the ground clips them through the existing test at sheet.comp:254.
+
+(c) Wet banks. shade.comp already has a wet look (lines 313-321: darker, with a sky sheen) driven only by clouds. Keep the image's second channel (highest surface of the 3x3) for dry cells beside wet ones (crates/voxel-engine/src/sheet.rs:262 writes NONE for both today), and in shade.comp after line 275, where `wet` and `t` are in scope:
+
+    if (pc.sheetN.x > 0.5 && !clear) {
+        // (ground at a sheet's edge, or just out of it, is wet)
+        vec2 rel = dir.xz * (t * VOXEL_M) - pc.sheetMap.xy;
+        ivec2 tile = ivec2(floor(rel / pc.sheetN.w));
+        if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(int(pc.sheetMap.w))))) {
+            int slot = int(imageLoad(sheetMap, tile).r) - 1;
+            if (slot >= 0) {
+                float most = imageLoad(sheetTop, ivec2(slot % 32, slot / 32) * 64 + (ivec2(floor(rel / pc.sheetN.y)) & 63)).g;
+                float over = dir.y * t * VOXEL_M + pc.sheetMap.z - most;   // how far above that water
+                if (most > -1e29 && over > -1.0) wet = max(wet, 1.0 - smoothstep(0.06, 0.4, over));
+            }
+        }
+    }
+
+Two loads for rays that land in a tile with a sheet, one for the rest, none with no sheets. A film too thin to draw (under half a voxel) then shows as wet ground and not as patches of one-voxel water.
+
+(d) Responsive history where a tile is changing (finding "keeps the picture of what was there"): one map bit, one G-buffer bit, one line in resolve.comp.
+
+COST: under 0.01 ms a frame by the pass's own accounting (resolve.comp:215-216 puts a read at 0.01-0.02 ms over every pixel; shade has a quarter to a sixteenth as many rays). Nothing in the simulation.
+
+FILES: crates/voxel-engine/shaders/sheet.comp, shade.comp, resolve.comp; crates/voxel-engine/src/sheet.rs (cells, map alpha); crates/voxel-sim/src/sheet.rs (shots).
+
+WHAT COULD GO WRONG: (d) trades stillness for response, and the memory note on reflections asks for a still image at rest, so the bit must clear a quarter second after the last drawn change. (b) can show puddles in hollows of a bank cell. (a) is approximate over a sloping bed.
+
+VOXEL LOOK: unchanged. Surfaces stay whole voxels, and the shoreline becomes the ground's own voxels, as the lake's is.
+--- proposals 2
+  [title] 2. A step for millions of cells: signed fluxes on faces, a ring of neighbours, no allocation, no powf
+  [detail] WHAT IT BUYS: the scale asked for. Whole lakes at metre cells, 1-4 M columns awake, inside a 60 Hz step on the idle cores, plus the inertia the flux-rule finding shows is missing.
+
+DESIGN (crates/voxel-sim/src/sheet.rs, Sheets::step and Tile):
+
+    const W: usize = TILE + 2;                 // a tile's cells and a ring of its neighbours'
+    pub struct Tile {
+        pub key: [i64; 2],
+        ground: Box<[f32]>,   // W*W; the ring copied in when a neighbour is armed
+        level: Box<[f32]>,    // W*W: the surface (ground + depth, or the body's); ring refreshed each step
+        pub depth: Box<[f32]>,// TILE*TILE
+        qx: Box<[f32]>,       // through each cell's +x face, m3/s, signed
+        qz: Box<[f32]>,
+        keep: Box<[f32]>,     // W*W: the share of what leaves a cell that it has
+        live: [u8; 4],        // the rows and columns liquid is in or beside
+        ..
+    }
+
+Four passes, each over tiles in parallel, each a plain loop over rows inside `live`:
+
+    // 1. the faces (reads level and ground with their rings; writes its own qx, qz)
+    let (ha, hb, ga, gb) = (h[x], h[x + 1], g[x], g[x + 1]);
+    let deep = (ha.max(hb) - ga.max(gb)).max(0.0).min(cap);      // over the sill, from the higher side
+    let q0 = q[x] + dt * G * deep * (ha - hb);                   // an adverse slope slows it, through nothing, to the other way
+    let d = deep.max(film);
+    let r = d.sqrt().sqrt();
+    let takes = drag + gn2 * q0.abs() / (l * d * d * r * r.sqrt().sqrt());   // d^(4/3) as d^1.3125: within 5% from 1 cm to 10 m
+    q[x] = if deep > 0.0 { q0 / (1.0 + dt * takes) } else { 0.0 };
+    // 2. keep[c] = min(1, depth * area / (dt * what leaves by its four faces)); 1 for a body's cell
+    // 3. q[x] *= if q[x] > 0.0 { keep[c] } else { keep[c + 1] };   (the ring of keep from the neighbours)
+    // 4. depth[c] += dt * (qx[c - 1] - qx[c] + qz[c - TILE] - qz[c]) / area; soak; wet, moving, live
+
+The ring replaces see() and given_by(); buffers live in the tile; there is no branch in pass 1, so the compiler takes eight cells at a time. `live` makes a stream crossing a tile cost its own cells, not 4,096.
+
+COST (estimate, to be measured): about 50 bytes of memory traffic and a few dozen instructions a wet cell, so 1-2 ns per cell per thread. 4 M wet cells is then about 6-8 ms on one thread and 1-2 ms across eight. Today's 3.2 ns a cell is averaged over tiles that are nine-tenths dry. Memory about 105 KB a tile, as now.
+
+MEASUREMENT THAT DECIDES: a --sheet-bench in crates/voxel-app/src/main.rs beside --spring-test, with 256 and 1,024 fully wet tiles for 600 steps, reporting ns per cell. Over about 4 ns per cell per thread, stop and look at the kernel before building on it.
+
+WHAT COULD GO WRONG: ponds slosh and take longer to sleep, so rest must be judged by flux, and drag (0.1 /s) may need raising. Opposing flows now cancel on a face where two outflows passed each other, so the hillside and pit tests in crates/voxel-sim/src/tests.rs need their expected numbers looked at again. The Manning exponent is approximated. Pipes still carry no momentum across cells; the pipes write-up names this (a fast stream entering a lake spreads all ways). The cure is velocity advection (Chentanez and Mueller's solver), a larger step not needed for the look.
+
+ALSO HERE: arming off-thread, the unstepped-tile leak, the depth cap and tile dropping, from the findings.
+--- proposals 3
+  [title] 3. Upload and draw at a lake's scale: send what changed by a voxel, skip what no ray can meet
+  [detail] WHAT IT BUYS: keeps the 250 fps 1% low while hundreds of tiles are wet. A steady river stops costing uploads at all.
+
+SIMULATION SIDE (crates/voxel-sim/src/sheet.rs, shots): a tile's version rises only when a cell moved a quarter voxel from what was last published; the published cells are the image's bytes (surface, 3x3 maximum across tile borders) plus span and the level flag. This runs on the simulation's thread, of the tiles that changed. See the render-thread finding.
+
+RENDER THREAD (crates/voxel-engine/src/sheet.rs, prepare): a memcpy per send; sends by frames waited over distance, so nothing starves; the map patched, not rebuilt. Publish too the box that all shown tiles lie in.
+
+SHADER (sheet.comp, frame.glsl, types.rs SheetParams):
+
+    // frame.glsl:  vec4 sheetLo, sheetHi;   // the box all that is shown of the sheets lies in, from the eye (m)
+    vec3 a = pc.sheetLo.xyz * inv, b = pc.sheetHi.xyz * inv;
+    vec3 lo3 = min(a, b), hi3 = max(a, b);
+    if (max(max(lo3.x, lo3.y), max(lo3.z, 0.0)) > min(min(min(hi3.x, hi3.y), hi3.z), tEnd)) return;
+
+before any load. A stream in one corner then costs the rays through its box. For a lake that fills the view, a 32 x 32 coarse map (one rg32f texel per 4 x 4 tiles: any tile there, highest surface) is stepped first, so an empty or overflown quarter-kilometre is one load. Far off:
+
+    // (a cell under three pixels across is one block: its voxels cannot be told apart)
+    bool far = t * (2.0 * pc.params.x / pc.params.w) * 3.0 > cell;
+
+and such a cell is met as the level branch meets a tile (plane and side), without the nine reads and up to 32 column steps.
+
+COST: saves, at worst case, roughly 3 ms of render-thread time on frames that carry a new snapshot (estimate). GPU: the box test is free, and the coarse map removes most of up to 128 loads for long rays. The mirrored rays remain the larger cost of any water in view (0.37 ms for a third of the picture, commit 6284853), sheet or lake alike.
+
+FILES: the two sheet.rs, sheet.comp, frame.glsl, types.rs, renderer.rs (one more small image beside sheet_map at renderer.rs:334).
+
+WHAT COULD GO WRONG: a quarter-voxel threshold delays a slow rise by up to a quarter voxel; that is under what is drawn. The far block must switch where a cell is already under a few pixels or the switch shows as a line; dither it by a hash of the cell.
+
+MEASUREMENT: time prepare() under --spring-at at 400 m3/s (26 tiles changing) before and after; GPU A/B headless, interleaved, two runs or more, as the memory note asks before any "it needs X" claim.
+--- proposals 4
+  [title] 4. The lake set in motion: finite ponds, and a simulated margin joined to a reservoir
+  [detail] WHAT IS KNOWN: per the unofficial modding guide (search summary only), Cities: Skylines II treats the sea as a fixed-level source and sink at the border and simulates the rest, which is what `fixed` is here. Chentanez and Mueller end open water with a damping band about ten cells wide so waves leave without reflecting. Teardown does not simulate: one map-wide surface with ripples drawn in the shader.
+
+DESIGN, in three parts, each usable alone.
+
+(a) A pond is finite. When arming (Sheets::arm), flood-fill the `fixed` cells. A body closed within armed tiles and under about 64,000 cells becomes columns (depth = level - ground, fixed = NONE) for good, so it can drain through a breach. A body that runs off the armed set stays a reservoir. That is physically fair: 400 m3/s out of 1 km2 is 0.4 mm/s.
+
+(b) A margin in motion. Where a disturbance touches a large body (a dig, once the first finding is fixed; a sheet running in faster than some rate; a blast), release the body's cells in the tiles within about 5 x 5 of it to columns, and keep the tiles beyond as the reservoir. In the last ten cells toward the reservoir, relax:
+
+    // (a wave leaves by the reservoir; it does not come back off it)
+    let s = sigma * (1.0 - away as f32 / 10.0).powi(2);          // away: cells from the fixed edge
+    q *= 1.0 - s * dt;
+    depth[c] += (level - (ground[c] + depth[c])) * s * dt;        // counted into given / taken
+
+When such a tile sleeps with its surface within a centimetre of the level, give it back (fixed again).
+
+(c) Drawing it without two waters. The tree still holds the lake at rest. For a released tile (a third map bit), sheet.comp moves the tree's water where today it returns (lines 257-258): the entry becomes where the ray meets the simulated surface, and the length through is scaled by the change in depth. Within about half a metre of the rest level the bed's refraction error is decimetres. trace.comp is not touched; mirrorlist.comp:7-10 records that even unused lines in that shader cost 0.03 ms.
+
+A pond that has truly drained needs the tree's water gone. Either an edit-layer shape ("none of the source's water above L in this prism", the reverse of EditLayer::fill_from_below, crates/voxel-engine/src/edit.rs:681) with one streamer rebuild per pond, or a test in trace.comp at line 290 that walks taken water as air. Choose by A/B of the benchmark flight with the trace.comp lines present and no sheet shown: if it costs more than 0.01 ms, take the edit route. For the edit route the memory rule applies: --stream-test with --edit-test and lod_truth.sh before committing.
+
+COST: a 5 x 5 margin is 102,000 cells, about 0.2-0.4 ms a step with proposal 2's kernel. GPU: one branch in sheet.comp.
+
+FILES: crates/voxel-sim/src/sheet.rs (release, give back, sponge, flood-fill), crates/voxel-engine/src/sheet.rs (bit), sheet.comp; later edit.rs or trace.comp.
+
+WHAT COULD GO WRONG: a visible step where a released tile meets the reservoir if the sponge is too weak (waves reflect) or too strong (a dead band). Mirror histories restart when a level crosses a voxel (see the history finding). Bodies still float on the tree's level (physics reads WorldVoxels), so a float bobs out of step with drawn waves until buoyancy reads the sheet. Needs proposal 2's inertia, or the margin only oozes.
+--- proposals 5
+  [title] 5. Flow that reads as flow: white-water voxels by Froude number and drop, foam and spray carried by the current, ripples roughened by speed
+  [detail] WHAT IS KNOWN: Vlachos scrolls normal maps along a flow map in two layers half a cycle apart, with a noise offset against the pulse. Chentanez and Mueller turn waterfall faces and breaking fronts into splash and spray particles, make foam where splash lands, and carry it with the velocity field.
+
+WHY NOT VLACHOS AS IS: this renderer builds the picture over frames from a quarter to a sixteenth of its rays, and water.glsl:20-25 keeps the lake's ripples fixed for that reason ("what changes every frame cannot be"). Normals scrolled every frame would never settle. What moves at full frame rate here is particles: drawn after the resolve against its depths (particle.frag:32) and already whole voxels at whole voxels (particle.vert:170-180), with lace (particle.frag:48-53).
+
+DESIGN
+(a) The simulation says where water is white. In shots(), per cell, from the face fluxes:
+
+    let u = [(qx[c - 1] + qx[c]) * 0.5 / (l * d), (qz[c - TILE] + qz[c]) * 0.5 / (l * d)];
+    let fr = (u[0] * u[0] + u[1] * u[1]).sqrt() / (G * d).sqrt();          // over 1: shooting, a rapid
+    let fall = top[c] - lowest_beside(c);                                     // metres down to the next cell
+    let foam = ((fr - 0.8) * 1.5).max((fall - 0.25) * 2.0).max(into_body(c)).clamp(0.0, 1.0);
+
+published as a second image (rgba8: flow x and z in sixteenths of a metre a second, foam, spare; 16 KB a tile).
+
+(b) White water in the surface itself, quantised to voxels and still. In sheet.comp at the hit, a voxel column is white if a hash of its place is under the cell's foam:
+
+    bool white = float(pcgHash(uint(vc.x) * 374761393u + uint(vc.y) * 668265263u) & 0xFFFFu) < foam * 65535.0;
+    uint mat = white ? uint(pc.sheetMap2.x) : uint(pc.sheetN.z);   // the scene's "white-water": a clear material that scatters at once
+
+with, in the scene's table (content, not engine), something like M::clear([0.80, 0.86, 0.88], [9.0, 8.0, 7.5], 0.02). The stipple is fixed in place and its density follows the flow, so it accumulates cleanly. A fall becomes a wall of white voxels in place of the teal glass ramp it is now.
+
+(c) Foam and spray that move: particles. A new snap in psim.comp (beside 3 = water, 4 = shallows at line 154): begin on a sheet where rnd < foam, as gusts gate whitecaps at line 144; and in the floating branch (lines 220-226):
+
+    if (p.misc.z > 2.5) {                       // afloat on a sheet: it goes with the current
+        vec3 f = sheetFlow(world.xz);           // xy = metres a second, z = the surface (below -1e29: none)
+        if (f.z < -1e29) { pool[slot].velLife.w = 0.0; return; }
+        at.xz += f.xy * dt;
+        at.y = f.z + 0.035 - simFrames[pp.parity].origin.y;
+    }
+
+plus an emitter that follows the eye, as WHITECAPS does (alpine_effects.rs:467-471), and a streak effect thrown at falls (drop over about 1.5 m, which is Chentanez and Mueller's waterfall test in their units).
+
+(d) Ripples by speed, still in place: waterNormal() scales its amplitude by (1 + k * speed) and stretches its lookup along the flow, read from the same image in shade.comp and mirror.comp. Fast water breaks the mirror into glitter; a pool stays glass. To facet the glitter per voxel, quantise p.xz to the voxel's middle first; that is a look to choose.
+
+COST: psim runs beside the trace (psim.comp:19-25), two loads a particle; the scene already carries about half a million foam flecks (whitecaps 110,000/s, swash 60,000/s over 5-9 s). sheet.comp one more load at the hit. Upload +16 KB per changed tile. Estimated under 0.02 ms of GPU.
+
+FILES: crates/voxel-sim/src/sheet.rs (shots), crates/voxel-engine/src/sheet.rs and renderer.rs (second image, binding), sheet.comp, psim.comp, particle_common.glsl, effects.rs (Snap::Sheet), alpine.rs and alpine_effects.rs (material, effects), water.glsl, shade.comp, mirror.comp.
+
+WHAT COULD GO WRONG: foam thresholds need tuning against the hillside spring. A stipple that flickers where foam hovers at a threshold needs hysteresis in the sim. Speed-scaled ripples change the mirror when the flow changes, which is noise while a flood arrives; that fits the memory note that some noise on reflected trees is acceptable.
+--- proposals 6
+  [title] 6. Coarser cells far off and for the bulk: levels of 4 m and 16 m
+  [detail] WHEN: only once proposals 2 and 3 are measured and more than about 4 km2 must be awake, or water must be drawn past the map's 4 km. At metre cells with the fast kernel a 2 km x 1 km lake is 2 M cells, inside budget without this.
+
+DESIGN: tiles keep 64 x 64 cells; a level-k tile has cells of 4^k m (1, 4, 16: the tree's own factor, and 16 m is the far tree's cell). Fine tiles exist within a few hundred metres of the eye (the simulation is already told the eye, scene_sim.rs:1137-1141) and of anything changing fast; elsewhere the same water lives in coarse tiles. Two-way nesting:
+- fine to coarse each step: a coarse cell's depth is the mean of its 16 fine cells where fine exists, and the flux on a shared face is the sum of the fine fluxes, so volume is kept;
+- coarse to fine at the fine set's edge: ring cells take the coarse surface;
+- on refining: fine depth = coarse surface - fine ground, clamped and rescaled to the coarse volume.
+Coarse ground must be the lower quartile of the fine ground, not the mean, or a 2 m channel vanishes and the river spreads. The step's limit eases with cell size (4 m cells at 60 Hz are stable to 2,900 m of depth).
+
+COST: one sixteenth of the cells per level for the same ground: 100 km2 at 16 m is 390,000 cells. Drawing: a map per level in sheet.comp, the coarse one walked where no fine tile is.
+
+FILES: crates/voxel-sim/src/sheet.rs (levels, transfer), voxels.rs (tops at coarser cells: it already takes `cell`), crates/voxel-engine/src/sheet.rs, sheet.comp.
+
+WHAT COULD GO WRONG: this is the largest piece here. Volume drift at level edges, a pop when a tile refines under the eye, and water held or released wrongly where coarse ground hides a sill.
+
+I could not confirm from Kellomaki's work, or any other source read today, a published scheme to copy; this is the standard nested-grid construction.
+--- proposals 7
+  [title] 7. A pond at rest becomes water in the tree
+  [detail] WHAT IT BUYS: at rest it is the lake's water, with refraction, the under-water camera, particles, buoyancy, and no sheet pass. This is what the code already does for rubble (rubble.rs: a piece is ground again a second after it rests) and fallen trees.
+
+DESIGN: a tile, or a connected set, that has slept for some seconds with a level surface is written to the edit layer as one shape: liquid up to height L wherever the source is empty within the prism. That is EditLayer::fill_from_below with raise(top) (crates/voxel-engine/src/edit.rs:681-691) if its keep() fills only what is empty, which I did not verify; otherwise a new op of the same kind. The streamer is told through the same `changed` list settling() returns (scene_sim.rs:298-320), and the tile's depth goes to nothing. tops() then finds it as a body; to keep it finite it must be marked as proposal 4(a) marks ponds. Disturbed, it is released back to columns.
+
+COST: one streamer rebuild of the pond's blocks at each hand-over; zero per frame after.
+
+FILES: crates/voxel-sim/src/sheet.rs, crates/voxel-engine/src/edit.rs, crates/voxel-app/src/scene_sim.rs.
+
+WHAT COULD GO WRONG: a visible swap unless proposal 1 has made the two look alike, and the level must be a whole voxel. A pond that never quite sleeps never hands over. The memory rule for edit and streamer changes applies. Lower priority: it removes a cost (the sheet pass over still ponds) that proposal 3 already makes small.
+--- proposals 8
+  [title] 8. The simulation on the GPU: not now
+  [detail] Cities: Skylines II is reported to run its water on the GPU with active-tile culling (unofficial modding guide, search summary only), and Mei, Decaudin and Hu's pipes were a GPU method from the start. It does not fit here yet.
+
+- The frame is GPU-bound with about 0.4 ms free at the 1% low (2.93 ms headless, frame.glsl:83, plus the windowed overhead in the memory note). A step of 4 M cells in compute would be an estimated 0.15-0.3 ms, landing on one frame in four at 60 Hz: exactly the frames that set the 1% low.
+- The CPU has eight cores with the simulation on one thread. Buoyancy, arming, springs and the world's edits all need the columns on the CPU; a GPU simulation means readback, a frame or more late.
+
+WHAT WOULD CHANGE THE ANSWER: if proposal 2's kernel measures over about 8 ms a step at 4 M wet cells across the pool, move only pass 1 (the faces) to a compute shader, stepped a quarter of the tiles a frame so no frame carries a whole step.
