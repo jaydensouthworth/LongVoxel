@@ -775,6 +775,13 @@ fn lake_test(
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
     let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    // (LV_BY_CLOCK: stepped sixty times a second of the clock's time, as
+    // the viewer's simulation is, and as there taking ground when it has
+    // come and never waiting for it. The run takes as long as it says.)
+    let by_clock = std::env::var_os("LV_BY_CLOCK").is_some();
+    if by_clock {
+        sim.world.insert_resource(voxel_sim::runner::RealTime);
+    }
     // (a second of nothing first: the simulation as it stands by a lake)
     for _ in 0..60 {
         sim.step();
@@ -808,6 +815,12 @@ fn lake_test(
         sim.step();
         let st = sim.world.resource::<Sheeted>().stats;
         let ms = t.elapsed().as_secs_f32() * 1e3 - st.wait_ms;
+        if by_clock {
+            let due = std::time::Duration::from_secs_f64(k as f64 / 60.0);
+            if let Some(left) = due.checked_sub(began.elapsed()) {
+                std::thread::sleep(left);
+            }
+        }
         sum_sheet += st.step_ms;
         worst_sheet = worst_sheet.max(st.step_ms);
         sum_all += ms;
@@ -867,6 +880,12 @@ fn lake_test(
         "of the lake, at the most {most_taken} tiles were the simulation's at once, the furthest {far_taken:.0} m from the crater; the dearest step of the sheets while any were: {peak_ms:.2} ms; at the end {} are",
         sim.world.resource::<Sheeted>().sheets.taken_tiles(),
     );
+    if by_clock {
+        log::info!(
+            "{steps} steps by the clock ({seconds:.0} s), never waiting for ground: {late} of them took longer than the sixtieth of a second they stand for"
+        );
+        return Ok(());
+    }
     log::info!(
         "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",
         waited / 1e3,
@@ -889,6 +908,7 @@ fn blast_test(
     let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
     let began = std::time::Instant::now();
     let mut steps_all = 0u32;
+    let mut waited = 0f32;
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
         let (mut landed, mut loose) = (0usize, 0usize);
@@ -905,7 +925,13 @@ fn blast_test(
             let took_in = t.elapsed().as_secs_f32() * 1e3;
             let built = sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built;
             sim.step();
-            let ms = t.elapsed().as_secs_f32() * 1e3;
+            // (What a step of a run with no clock waits for the ground
+            // under liquid is not the simulation's work - by the clock
+            // it does not wait: `Sheeted::waits`. A blast asks whether a
+            // lake lies by its crater, on other threads.)
+            let waits = if sim.world.has_resource::<voxel_sim::sheet::Sheeted>() { sim.world.resource::<voxel_sim::sheet::Sheeted>().stats.wait_ms } else { 0.0 };
+            waited += waits;
+            let ms = t.elapsed().as_secs_f32() * 1e3 - waits;
             if ms > worst {
                 dearest = (sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built - built, took_in);
             }
@@ -949,9 +975,10 @@ fn blast_test(
         log::info!("{wet} of {} bodies have liquid by them; liquid is on the move: {loose}", sleeps.len());
     }
     log::info!(
-        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
+        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid: {}",
         steps_all as f32 / 60.0,
-        if wall > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
+        waited / 1e3,
+        if wall - waited / 1e3 > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
     );
     Ok(())
 }

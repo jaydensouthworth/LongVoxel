@@ -1635,6 +1635,12 @@ pub struct Sheeted {
     /// What has come and is not yet due, or waits on a whole tile asked
     /// before it.
     come: Vec<Armed>,
+    /// Where the world was asked whether it has liquid and had none (a
+    /// tile, and of it the eight-cell square a change lay about), and
+    /// until what step that is taken for the answer: rubble comes to
+    /// rest eight pieces a step, on the same few squares of a hillside
+    /// - asked of each piece, the blast test was a tenth slower.
+    dry: HashMap<([i64; 2], [usize; 2]), u64>,
     /// Tiles to be asked for, and between what heights (voxels) if no
     /// tile beside them says.
     wanted: VecDeque<([i64; 2], Option<(i64, i64)>)>,
@@ -1771,6 +1777,7 @@ impl Sheeted {
             asking: BTreeMap::new(),
             out: Vec::new(),
             come: Vec::new(),
+            dry: HashMap::new(),
             wanted: VecDeque::new(),
             disturbed: Vec::new(),
             springs: Vec::new(),
@@ -1841,8 +1848,15 @@ impl Sheeted {
             self.stats.arm_ms_all += a.ms;
             if a.probe {
                 // (a body of the world's beside what changed: the tile is
-                // wanted, for what may run out of it)
-                if a.body.iter().any(|&b| b > NONE) {
+                // wanted, for what may run out of it; none: none for the
+                // next ten seconds either - the world's own liquid comes
+                // from nowhere)
+                if !a.body.iter().any(|&b| b > NONE) {
+                    if self.dry.len() > 4096 {
+                        self.dry.clear();
+                    }
+                    self.dry.insert((a.key, [(a.lo[0] + a.hi[0]) / 16, (a.lo[1] + a.hi[1]) / 16]), self.steps + 600);
+                } else {
                     let (low, high) = a.ground.iter().filter(|g| **g < 0.5 * WALL).fold((f32::MAX, f32::MIN), |(l, h), &g| (l.min(g), h.max(g)));
                     let v = crate::VOXEL_M;
                     self.want(a.key, Some((((high + 16.0) / v) as i64, ((low - 48.0) / v) as i64)));
@@ -1979,7 +1993,12 @@ impl Sheeted {
             } else if !self.wanted.iter().any(|w| w.0 == key) {
                 // (three cells more all round: a body that near may run in)
                 let (lo, hi) = ([lo[0].saturating_sub(3), lo[1].saturating_sub(3)], [(hi[0] + 3).min(TILE), (hi[1] + 3).min(TILE)]);
-                self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512, true);
+                let square = (key, [(lo[0] + hi[0]) / 16, (lo[1] + hi[1]) / 16]);
+                if self.dry.get(&square).is_none_or(|&until| until <= self.steps) {
+                    // (and not asked again while this is out)
+                    self.dry.insert(square, self.steps + 30);
+                    self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512, true);
+                }
             }
         }
     }
