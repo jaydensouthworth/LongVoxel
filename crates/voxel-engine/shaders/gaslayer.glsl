@@ -10,11 +10,17 @@
 //   gasWhere: where along the ray the gas lies - r, g = the sums over it
 //     of how far off each part is, and of that squared, each by how much
 //     the part hides of what the eye sees (so: b times their mean); b =
-//     how much it hides in all; a = how far along the ray it comes to
-//     the place of the first cube of gas it meets (0: none; not to be
-//     read smoothly).
-// Everything but that last is a sum over the gas along the ray, so that
-// between four of its pixels the picture is what a ray between them
+//     how much it hides in all; a = the first cube of gas the ray
+//     meets: how far along the ray the middle of its way through the
+//     cube is - a place that is in the cube for certain, by which
+//     whoever reads this finds the cube (0: none; not to be read
+//     smoothly);
+//   gasCube: of that cube, rgb = the colour of the gas at its middle,
+//     shaded as its place in its billow has it; a = how much of the
+//     sun's light reaches there and how much of the cube there is
+//     (`gasCubeSays`).
+// Everything but those last two is a sum over the gas along the ray, so
+// that between four of its pixels the picture is what a ray between them
 // would have found.
 // The set it is bound in is to be given as GAS_LAYER_SET (by whoever
 // reads it; gas.comp, which writes it, gives none).
@@ -23,7 +29,27 @@
 layout(set = GAS_LAYER_SET, binding = 0) uniform sampler2D gasWhole;
 layout(set = GAS_LAYER_SET, binding = 1) uniform sampler2D gasBefore;
 layout(set = GAS_LAYER_SET, binding = 2) uniform sampler2D gasWhere;
+layout(set = GAS_LAYER_SET, binding = 9) uniform sampler2D gasCube;
 #endif
+
+// What a ray says of the first cube it meets beside its colour, as one
+// number a float of sixteen bits holds exactly: `lit` - how much of the
+// sun's light reaches its middle, in 127ths; and `there` - how much of
+// the cube there is (weather.glsl, gasCubeIs), in fifteenths. And back.
+// (The place along the ray was in one number with `there`, at first, to
+// a 64th of a metre: a ray that goes through no more than a corner of
+// its cube - one in ten does - then named a place just short of it, and
+// the cube before it, which is not there, was drawn about that ray as a
+// square eight pixels wide.)
+float gasCubeSays(float lit, float there) {
+    return floor(clamp(lit, 0.0, 1.0) * 127.0 + 0.5) * 16.0 + clamp(floor(there * 15.0 + 0.5), 1.0, 15.0);
+}
+float gasCubeLit(float said) {
+    return floor(said * (1.0 / 16.0)) * (1.0 / 127.0);
+}
+float gasCubeIsThere(float said) {
+    return mod(said, 16.0) * (1.0 / 15.0);
+}
 
 // Of the gas along a ray, the share that is nearer than `d` metres:
 // taken as lying evenly about its middle, as far either way as its

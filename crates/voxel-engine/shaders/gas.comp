@@ -18,19 +18,18 @@
 // squares the size of the cells: a metre, four, sixteen, as the grids
 // then were.)
 //
-// And where each ray comes to its first cube of gas is found here (see
-// weather.glsl for what a cube is): gas.frag, which draws the cubes pixel
-// by pixel, walks each pixel's own ray through them from where the rays
-// about it say - a step or two, most of them.
+// And each ray's first cube of gas is found here (see weather.glsl for
+// what a cube is): gas.frag, which draws the cubes pixel by pixel, takes
+// for each pixel the nearest that its own ray meets of the cubes the
+// four rays about it found.
 //   (Every pixel walked its own ray through the cubes, at first, from
 // where the gas thickened: most of them cubes that are not there, in
 // smoke that is lumps and gaps - 0.33 to 0.48 ms of a frame for one
-// blast's smoke from 24 m. Then each of these rays found its first cube
-// and said which it was, and a pixel was given the nearest that its own
-// ray met of the four the rays about it had found: a cube with a ray
-// through no more than its corner had notches four pixels wide, and a
-// face came and went whole in a frame as a ray's first cube became
-// another.)
+// blast's smoke from 24 m. And again from where the rays about the
+// pixel had come to their first cubes, a place or two for most pixels:
+// nothing drawn amiss, and 0.22 ms for the same smoke, 0.4 with smoke
+// over the whole frame - a pixel that looks at one place is drawn with
+// others that look at five, and waits for them.)
 //
 // Run only while there is gas; see gas.rs.
 
@@ -48,6 +47,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D lightOut;
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D frontOut;
 layout(set = 1, binding = 5, rgba32f) uniform writeonly image2D depthOut;
+layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D cubeOut;
 
 // A cube can be where the most the gas hides within a cell or two is
 // more than the least that is asked for one anywhere (it is looked for
@@ -63,6 +63,12 @@ layout(set = 1, binding = 5, rgba32f) uniform writeonly image2D depthOut;
 // one frame and not in the next - whole faces, and slabs thirty pixels by
 // a hundred, there and gone in a frame with the gas standing still.)
 const int LOOKS = 64;
+//   (Most of what finding the cubes costs - 0.21 ms of the 0.31 this
+// pass takes for one blast's smoke seen from 24 m - is rays that look at
+// forty places and more in thin gas beside thick, where a cube can be
+// and one place in four has one. Giving up after 40 lost a third of the
+// cubes in sight; giving up on a ray that had looked at 24 places
+// running with no gas at all in them saved nothing: those are few.)
 
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -77,9 +83,11 @@ void main() {
     float through = 1.0;    // how much still shows through
     vec3 light = vec3(0.0); // the gas's light gathered so far
     float m1 = 0.0, m2 = 0.0;
-    float tHit = 0.0;    // the first cube: how far off the ray comes to its place (0: none yet)
+    float met = 0.0;     // the first cube: how far off the middle of the ray's way through it is (0: none yet)
+    float tHit = 0.0;    // ... and how far off the ray comes to it
     float tLooked = 0.0; // how far cubes have been looked for
     int looks = 0;
+    vec4 cube = vec4(0.0);
     vec4 front = vec4(0.0);
     float far = gasCubeFar();
     // (towards the sun its thin parts are bright)
@@ -149,9 +157,12 @@ void main() {
                     vec3 mid;
                     vec2 ec;
                     float lump;
-                    if (gasCubeIs(c0, s, anchor, far, ec, mid, gc, lump) > 0.0) {
+                    float there = gasCubeIs(c0, s, anchor, far, ec, mid, gc, lump);
+                    if (there > 0.0) {
                         vec3 cn = (lo + (1.0 - pos) * s) * inv;
                         tHit = max(max(cn.x, max(cn.y, cn.z)), 1e-3);
+                        met = max(0.5 * (tHit + min(cf.x, min(cf.y, cf.z))), 1e-3);
+                        cube = vec4(textureLod(gasSmooth, gasUvw(gc, mid) + GAS_TINTS, 0.0).rgb * gasCubeShade(c0, s, lump), gasCubeSays(ec.y, there));
                         // What stands before it: what was gathered up
                         // to this stretch, and of this stretch as much
                         // as lies before the cube. (Without that last,
@@ -213,7 +224,8 @@ void main() {
     // those that did, each says whether it did).
     if (tHit <= 0.0) front = vec4(0.0);
     else if (front.a > 1e-4) front = vec4(aerialPerspective(front.rgb / front.a, rd, min(mean, tHit)) * front.a, front.a) * k;
-    imageStore(lightOut, at, vec4(light, float(tHit > 0.0)));
+    imageStore(lightOut, at, vec4(light, float(met > 0.0)));
     imageStore(frontOut, at, front);
-    imageStore(depthOut, at, vec4(m1, m2, all, tHit));
+    imageStore(depthOut, at, vec4(m1, m2, all, met));
+    if (met > 0.0) imageStore(cubeOut, at, cube);
 }
