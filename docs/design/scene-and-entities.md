@@ -2,9 +2,11 @@
 
 **Status: proposed (2026-12-10). Nothing of it is built.** Steps 0-2 do not depend on the questions at the end; they are asked before step 3.
 
+**Revised the same day, after the user's answer to question 1: a scene has no size.** "I don't want 65km world limits at first ... something like minecraft type world terrain for a massive, massive map, but specific human-authored settlements/parts of the game." What that changes is in one place, [The world has no edge](#the-world-has-no-edge), with a new step 4b and additions to steps 6, 11, 12 and 13. The rest of the design stood on absolute positions already and is as it was.
+
 How it was arrived at: six readings of the code as it stands (`docs/notes/2026-12-scene/*.md`), then three designs from three angles - the scene as a stack of layers, everything authored as an entity, the smallest steps that get there - each judged from three seats (whoever writes the editor in two years; the engine as it runs; a game that is nothing like the test scene), then joined into this one with the faults the judges found answered. The three designs and the judgements are kept in `docs/notes/2026-12-scene/designs/`. The author of the joined design ran nothing: every claim that something stays bit for bit the same is a plan, proved or not by its step's check.
 
-## The design in ten lines
+## The design in eleven lines
 
 1. A scene IS a folder of text layer files, weakest first, over binary side files for bulk voxels. A layer says only what it defines and what it changes in the layers under it. A hybrid area, a variant, a mod, a play session and a save game are each one more layer of the same types.
 2. Every layer has one grammar with two kinds of row. A definition is keyed by (kind, name): the world frame, a voxel layer, a material, a model, an effect, a body kind, a simulation subsystem. An entity is keyed by an id that is never reused, and carries a name, an optional parent and parts by registered kind name. One registry describes every kind, and one call (apply a Change, get its inverse) edits any of them.
@@ -15,7 +17,8 @@ How it was arrived at: six readings of the code as it stands (`docs/notes/2026-1
 7. Two worlds of the engine's own ECS, never sharing memory: the scene's on the main thread and the simulation's on its thread. They are joined by the id: commands go in as data, snapshots come out carrying ids.
 8. Authored and run-time are two strengths of the same types. Play pushes a session layer over an empty session edit layer; stop drops both; a save game is that layer written out; undo is the inverse of a Change.
 9. The cached tree holds the procedural part only, keyed by a hash of resolved values. Hand placements, masks and edits are laid in after load, so saving never rebuilds the world.
-10. The route is part of the design. The alpine scene first opens through the format with every part made by today's code, with the cache key and world hash unmoved. Then one part at a time becomes data, each move proved by a hash, a count or a picture that must not change.
+10. A scene has no size. Everything stored is at an absolute place (f64 metres, i64 voxels), and the detailed tree and the far tree are windows the engine moves with the camera. An authored place - a settlement's layer, its edits, its entities - says where it is and is resident only while the camera is near it; the generator answers everywhere else. A map thousands of kilometres across with hand-made places in it is the ordinary case, not an extension.
+11. The route is part of the design. The alpine scene first opens through the format with every part made by today's code, with the cache key and world hash unmoved. Then one part at a time becomes data, each move proved by a hash, a count or a picture that must not change.
 
 ## The alpine scene in this format
 
@@ -42,8 +45,9 @@ Conventions for every file:
         File("setting.layer.ron"),
     ],
     defs: {
-        // 4^10 voxels of 6.25 cm = 65,536 m a side, corner at the origin; the far tree is the
-        // same generator at 16 m, 4^9 units = 4,194,304 m, the near world in its middle
+        // The windows, not the world: the detailed one is 4^10 voxels of 6.25 cm = 65,536 m a
+        // side, the far one the same generator at 16 m, 4^9 units = 4,194,304 m. The engine moves
+        // both with the camera. The world has no size; a scene that wants an edge says `bounds`.
         "world": {
             "main": (voxel_m: 0.0625, depth: 10, block: 16, place_seed: 20902 /*0x51A6*/,
                      far: Some((voxel_m: 16.0, depth: 9))),
@@ -287,7 +291,8 @@ assets/scenes/yard/: a 1,024 m world of flat turf, hand-built, using no content 
     name: "yard",
     role: Scene,
     defs: {
-        "world": { "main": (voxel_m: 0.0625, depth: 7, block: 16, place_seed: 1) },      // 4^7 voxels = 1,024 m; far left out: no far tree
+        "world": { "main": (voxel_m: 0.0625, depth: 7, block: 16, place_seed: 1,           // a 1,024 m window; far left out: no far tree
+                            bounds: Some(((0.0, 0.0, 0.0), (1024.0, 1024.0, 1024.0))) ) },   // a scene with an edge: nothing is, beyond it
         "material": {
             "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05), vary: 0.30, drift: 0.30), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
             "stone": (id: 2, look: Hard(albedo: (0.30, 0.29, 0.27), vary: 0.20, drift: 0.20), matter: Solid(density: 2600.0, friction: 0.80, restitution: 0.08)),
@@ -703,11 +708,53 @@ voxel_runtime::run(scene, settings, my_game)     // or headless: loop { runtime.
 
 **Kinds.** A short name chosen at registration. Renames go through `Registry::alias`. A file's header lists the versions of the kinds it uses where not 1; `migrate` steps one version at a time and only the newest is written.
 
-**Positions.** f64 metres and i64 voxels in the world's own space (the generator's). The near cube is a window whose corner is `world.origin_m`, which is (0, 0, 0) today because the tree refuses anything below zero (stream.rs:1261). Nothing stored is f32, and nothing is "from the spawn".
+**Positions.** f64 metres and i64 voxels, absolute, in the world's own space (the generator's), which has no edge. Where the near and far windows stand at a given moment is the engine's and is never stored: no row, no edit, no id and no save holds a number that is relative to a window, to the spawn or to a tree. Nothing stored is f32. (Today the near tree stands at the origin and refuses anything below zero, stream.rs:1261; step 4b ends that.)
 
 **In memory, after load only.** Material u8, prefab index (layer order, then set order), body model number (name order, as data.rs has it), effect and particle-kind index (table order), Entity. All are assigned in one function of voxel-scene from the stage, and none is ever written.
 
 **The project.** The folder holding `project.ron` (name, format, cache folder, the scenes and shared libraries it contains). Paths in a layer are relative to that layer's file. The cache folder and the rename pass are the project's.
+
+## The world has no edge
+
+Added 2026-12-10, on the user's answer to question 1. The first version of this document made one 65.5 km cube the unit of a scene and left anything larger to later engine work. That is withdrawn: a game on this engine may be a generated map thousands of kilometres across, a hand-built yard, or the first with hand-built places standing in it, and the scene format, the entity model and the engine's trees serve all three from the first version.
+
+**What was already unbounded, and what was not.** Read from the code at 6e01763, nothing run:
+- Content is asked in i64 voxels (`VoxelSource::classify(origin_vox: [i64; 3], size_vox: i64)`, source.rs), the edit layer is keyed by `[i64; 3]` (edit.rs:227-234), the simulation's poses are `DVec3` (physics.rs:141), and this design's rows were f64 metres and i64 voxels throughout.
+- A tree already has a place: `TreeDesc.offset`, "tree coordinates of the world origin" (stream.rs:55), which the far tree uses to stand around the near one (main.rs:2553).
+- Bounded: the near tree's root is at the origin and `locate_slot` refuses a block outside it (stream.rs:1261). `Camera.pos` is f32 metres (types.rs:138), exact to 4 mm at 32 km and to 6 cm at 1,000 km. The renderer's frame-to-frame state (history, the temporal start, the light cache's keys, world-anchored patterns in the shaders) is in the near tree's coordinates. The far tree's offset is fixed at start. Each source carries its own offset (`AlpineSource::with_origin_offset`), which is content doing the engine's work.
+
+**The world row.** `voxel_m`, the detailed window's `depth`, the far window, `block`, `place_seed` - and `bounds: Option<(lo, hi)>` in metres. With `bounds`, nothing is outside it: the stack is not asked there and the answer is empty. Without, the generator is asked wherever the camera goes. `depth` sizes a window and is no longer the world's size; a scene's reader that finds no `bounds` assumes none.
+
+**The windows follow the camera (step 4b).**
+- A tree's corner is an absolute voxel position, a whole number of *shift cells*. The shift cell is a sixteenth of the root a side: 4,096 m for the detailed tree, 262 km for the far one. When the camera is more than half a shift cell from the middle of its window on an axis, the window moves one shift cell on that axis - any of the three, y included.
+- Why a sixteenth and not a quarter: the detailed tree hands over to the far one at about 18 km at 1440p (the notes' formula). Moved by quarters, the camera could stand 16.4 km from the window's edge and the far tree's 16 m cells would show a pixel wide in that direction. Moved by sixteenths it is never nearer the edge than 30.7 km.
+- What a shift does to the tree: a node is a 64-bit child mask and the index of its first child, children in a row (`GpuNode`, world.rs:39). The top two levels - the root and its 64 children, 4,096 slots - are written again from the third-level subtrees that are staying, in their new places; the slab that leaves is freed, and the slab that enters is asked of the stack coarse-first, exactly as the streamer refines any coarse region today. Nothing below the third level is touched or re-uploaded.
+- What a shift does to everything else: every number relative to the window changes by a whole shift cell *in the same frame* - the camera's place and last frame's, the history's reprojection, the depth pyramid and the temporal start, the hot boxes, the lists of bodies, gas grids, sheet tiles and particles. The light cache's keys and every pattern a shader anchors to the world (voxel shading, ripples, wind, smoke's cubes) are made of window coordinates plus the corner, modulo their own period, so they do not move at all. The check is a picture: the frame before a forced shift against the frame after, camera at rest, must differ by no more than two frames at rest do.
+- The engine asks the stack in absolute voxels: it adds the corner where it calls `classify` and `sample_block`, once. `with_origin_offset` goes, and a generator never knows there is a window.
+- `Camera.pos` becomes f64 at the engine's API; f32 is the renderer's, relative to the window. The simulation is already f64 and asks the stack in absolute voxels; its lists handed to the renderer are converted in the one place they are handed over (Live::frame, step 4).
+- The far tree is the same mechanism at 16 m, shifting every 262 km. A scene with `bounds` smaller than a window never shifts.
+- The cached trees are of one corner. The key gains the corner; two are kept per kind as now. Starting somewhere new is a build, and the quick start shows the coarse world at once as it does today.
+
+**Authored places come and go with the camera.**
+- A layer may say where it is: `region: Some((lo, hi))`, metres. Such a layer is a *place*: a settlement, a dungeon's surface works, one building site. A scene lists places as it lists any layer, or by folder (`Places("areas/")`), and keeps for each only its header - name, box, file hash, and the ids and names it defines - in `places.index.ron`, which the writer keeps and open verifies against the files' hashes (a stale index is rebuilt and said so, never trusted).
+- A place is made resident when the camera comes within its `reach` (default: the hand-over distance and a margin, so it is in the tree before it could be seen) and let go beyond that and half as much again. Becoming resident is what opening a layer is: its rows join the stage, its models load, its list placements and edit regions are laid in by `Streamer::rebuild` over their boxes. Letting go is the inverse, by the same `Live::changed`.
+- Ids stay unique across the whole scene whether resident or not: the index holds every place's ids, so a duplicate is an error at open naming both files, as for any two layers. An `over` whose target is in a place that is not resident waits with that place and is applied when it comes; it is reported as dangling only if the index has no such target.
+- Edit layers: region packs are read as the camera comes within reach and dropped behind it. `shapes.ron` is one file per 1,024 m cell a shape's bounds touch, so a crater field 400 km away is not read at open. A layer's `seq` is still its own, scene-wide.
+- The session layer is no exception: a session region that is far from the camera and at rest (nothing afoot in it, `Edited::afoot`) is written to the session's folder and dropped, and read back on return. A journey of any length does not grow memory, and a save is then the flush of what is still dirty and the manifest.
+- Simulation entities: a body asleep beyond the simulated distance is parked with its region - a row in the session's region file - and woken when the camera returns. The first version keeps them resident, counts them against `memory_budget` and reports; parking is its own measured step (after step 13), because it is the simulation's and not the format's.
+- Rule placements are nothing on disk anywhere, as before, and their instances are (layer, corner voxel) in i64.
+
+**What a massive hybrid map is, in files.** `world` with no `bounds`; one generator row; its rule layers; `Places("settlements/")` holding one layer file a settlement, each with its `region`, its Exclude over the forest, its models, its placed entities and its edit layer. Open reads the scene's own rows and the index. Flying 300 km makes two window shifts of the far tree's reckoning and seventy of the near one's, and whatever settlements lie along the way are resident each for as long as they are near.
+
+**What this does not give.** A planet (a world that curves, or wraps), several worlds in a scene, or authored places seen from past the hand-over - that last is the limit of question 6, unchanged. The format's reach is i64 voxels: at 6.25 cm, 5.8e14 km each way.
+
+**What it adds to the steps.**
+- **Step 2**: the `world` row is read with `bounds`; alpine has none. The alpine stack is still built as today (one corner, at the origin); nothing moves yet.
+- **Step 4b (new)**: the windows follow the camera. Below.
+- **Step 6**: `region` on a layer, `Places(..)`, the index and its verification; a place resident or not; a waiting `over`.
+- **Step 11**: an edit layer's regions and shape cells read within reach and dropped behind; the session's dirty regions written out and dropped when far and at rest.
+- **Step 12**: the fixture gains a second hamlet 300 km from the first on the same generator.
+- **Step 13**: a save is the flush and the manifest; loading a save reads only the regions near where the player stands.
 
 ## The voxel world: layers, edits, regions, saves
 
@@ -765,12 +812,12 @@ Nothing of the valley is copied. Built things are meant to end as models: the ed
 
 **Make it mine.** Picking a rule's tree gives (layer, corner). One Group change adds the corner to `removed` and adds a Placed entity. A list layer bakes any model that is not a plain grid (VoxelModel::bake), because a tree model answers only for block-aligned cubes and a promoted tree must be free to move off the grid. Beyond the distance a rule lists its instances one by one, a single removal is not seen. That is a stated limit.
 
-**Huge worlds.**
+**Huge worlds.** (How the windows move and how authored places come and go is [The world has no edge](#the-world-has-no-edge).)
 - The generator and rules cost nothing on disk at any size.
-- Changed voxels are by region file with 16 m sub-blocks, each readable alone. The first version reads an edit layer whole at open. Reading ahead of the camera can come later without a new format.
-- Open refuses with an error, not a report afterwards, when the edit layers, models and height stores would pass `memory_budget`. A report per layer and region gives bytes on disk and in memory.
-- Entities are by layer file and all resident.
-- One scene is one near cube of 65.5 km with the far tree around it.
+- Changed voxels are by region file with 16 m sub-blocks, each readable alone. A layer's regions are read as the camera comes within reach of them and dropped behind it; nothing of an edit layer is read whole at open but its index.
+- Entities are by layer file. A layer that says where it is (`region`) is resident only while the camera is near; a layer that does not is resident always.
+- `memory_budget` is of what is resident. Open refuses with an error, not a report afterwards, when what must be resident at the start would pass it; a region that would pass it while playing is refused the same way, by name. A report per layer and region gives bytes on disk and in memory.
+- A scene has no size. `world.bounds` gives one an edge when its author wants one.
 
 **The far tree.** It is built from the generator alone.
 - Hand-built content shows to the hand-over (about 18 km at 1440p and about 13.5 km at 1080p, by the notes' formula) and is absent beyond.
@@ -1043,6 +1090,25 @@ The pacing and present code is not touched. The env lookup per body per frame is
 - Headless flight times are inside the noise band, interleaved, two runs each.
 - The one step that needs the window: the windowed benchmark, old and new binary interleaved, two or more runs each side, with average and 1% low inside the noise. The user is told first, since these windows appear on their desktop.
 
+### Step 4b: The windows follow the camera
+
+In stream.rs, world.rs, gpu_world.rs, renderer.rs and the shaders' frame block; `Camera.pos` to f64 across the app. world.rs is one of the fingerprinted files: this step costs one rebuild of the cached worlds, and is taken together with nothing else that does.
+
+- A tree's corner in absolute voxels, in shift cells of a sixteenth of the root; `TreeDesc.offset` is that corner and moves.
+- The shift: the top two levels written again from the third-level subtrees that stay; the leaving slab freed; the entering slab asked of the stack coarse-first. The streamer's own books (what is refined, what is pending, what is linked) are moved by path.
+- The stack asked in absolute voxels, the corner added by the engine at its one call site; `with_origin_offset` removed from the alpine source and the far tree's offset made of the same corner.
+- Every window-relative number moved in the frame of the shift; the light cache's keys and the shaders' world-anchored patterns made of window coordinates plus the corner.
+- `--shift-test`: headless, forces a shift on each axis in turn with the camera at rest, and flies a straight 200 km.
+- The cache key gains the corner.
+
+**Check.** - Golden block identical where no shift has happened (hashes, stills, counts, the flight's last frame): the standard flight never leaves its shift cell.
+- A forced shift with the camera at rest: the frame after differs from the frame before by no more than two frames at rest differ (`--flicker`'s own measure), on each axis, in the forest, over the lake and from the 6 km-up vantage.
+- After a 200 km flight (about fifty shifts) and a wait until idle, the near tree's hash equals a fresh build at that corner; the same for the far tree after a forced far shift.
+- `--stream-test 60,10,-45 --edit-test --no-sim` passes at the origin corner and at a corner 1,000 km out; a dig, a pour and a blast at 1,000 km behave as at the spawn (`--blast-test`, `--lake-test` counts within their usual spread).
+- A still at 1,000 km from the origin beside one at the spawn: whatever the alpine generator shows of its own precision out there is written down, with the distance at which it begins.
+- Frame times on the standard flight inside the noise band, interleaved, two runs each; the frame of a shift itself, and the ten after it, no slower than the 1% low of the flight around it.
+- Memory: nodes and materials in use after fifty shifts within 2% of a fresh build's.
+
 ### Step 5: voxel-ecs and identity
 
 ecs.rs and app.rs move to crates/voxel-ecs with re-exports.
@@ -1077,6 +1143,7 @@ The yard gains its effect, lantern (an unknown Light kind) and second view.
 - apply(c) then apply(inverse) leaves the stage and the files' bytes as they were, for each Change variant.
 - A version-1 file with a renamed field reads through migrate.
 - Removing the first of three emitters leaves the other two's particle state with them (headless still of the yard before and after, at tolerance).
+- Places: a fixture scene with two `region` layers. Open parses their headers and none of their rows (a count); a stale `places.index.ron` is rebuilt and said so; the same id in both is an error naming both files; an `over` on an entity of a place that is not resident waits, and holds when the place is made resident.
 
 ### Step 7: Alpine's setting, materials, effects and kinds become its files
 
@@ -1161,6 +1228,7 @@ The yard gains its pit and pond.
 - A/B of the yard's build and stream times with one and with two non-empty edit layers, written down before any scene relies on it.
 - A pack made over another probe opens with the 'other ground' note.
 - Alpine's golden block is identical.
+- Regions come and go: with edits at two sites 50 km apart, resident edit memory near either is that site's alone, and the tree hash over a site after leaving and returning equals the hash before.
 
 ### Step 12: The hybrid: masks, keep-outs, make it mine
 
@@ -1175,6 +1243,7 @@ The yard gains its pit and pond.
 - Promote a tree, move it 10 cm off the grid, compare with a fresh build.
 - Removing an instance on one thread is seen by the streamer and the simulation (the generation): a stream test after the change.
 - Plain alpine is not wrapped: its golden block and flight times are unchanged.
+- A second hamlet 300 km from the first, a place with its `region` on the same generator: open reads neither; each is resident while the camera is within reach and not after; fly from one to the other and back, and the first is as it was (tree hash over its box, entity count) with resident memory back to what it was before the journey.
 
 ### Step 13: A save game
 
@@ -1186,6 +1255,7 @@ Saving is at rest, with the manifest written last and two generations kept.
 - The cached tree is not rebuilt, and no file under .cache changes (checked by modification time).
 - A save whose manifest is missing or whose hash fails loads the previous generation and says so.
 - The same on alpine with one blast: the session pack is kilobytes.
+- A blast, then 100 km away and at rest: the session region is on disk and out of memory. Save there, quit, load: only the regions near the player are read (a count), and going back shows the crater.
 
 ### Step 14: The runtime crate and the dig service; the far keep-out
 
@@ -1201,7 +1271,7 @@ Then, separately: the far generator is handed the Exclude boxes and tree 1 is re
 
 ## Not doing
 
-- More than one voxel world in a scene (planets, a ship's interior, a dungeon instance), origin rebasing, or an endless world. The tree's root is at the origin and refuses negatives (stream.rs:1261), and the far tree is offset in x and z only. The format reserves `world` rows by name and `parent`; nothing is built.
+- More than one voxel world in a scene (planets, a ship's interior, a dungeon instance), or a world that curves or wraps. One flat world without an edge is in (step 4b). The format reserves `world` rows by name and `parent`; nothing is built for a second.
 - Templates, nested overrides and variant sets in the first deliverable. The grammar for an instance (`from`, ids `instance/child`, the same `over`) is fixed now and built with free placement.
 - Rotation of placed models, .vox import, the mesh voxeliser, mesh characters, local lights, UI and audio. Each has its kind or row named above and is its own piece of work after this.
 - A stored rule for standing on the ground (`on: Ground`). Heights are stored absolute, written by the code that finds them, because the terrain answers differently for each step it is asked at (alpine.rs:1112-1118) and a tool without the generator could not place the entity.
@@ -1212,8 +1282,9 @@ Then, separately: the far generator is handed the Exclude boxes and tree 1 is re
 - Rule-placed instances as entities, or authored structures stored as edits when they could be models.
 - Changing the body render slot or the 12-bit contact keys. The simulation's indices stay small because scene entities live in the other world.
 - A felled tree saved as a removed corner and a posed body. Digs keep writing its voxels (about 80 kB a tree on disk by the notes' model) until that is its own measured step.
-- Saving in flight, saving without a pause, autosave, unloading the session edit layer, and a save that spans several scenes. The first save is at rest, in generations, with a commit record.
-- Reading edit regions ahead of the camera, a height layer for kilometre-scale sculpting, coarse levels of stored voxels, and placed models in the far tree.
+- Saving in flight, saving without a pause, autosave, and a save that spans several scenes. The first save is at rest, in generations, with a commit record.
+- A height layer for kilometre-scale sculpting, coarse levels of stored voxels, and placed models in the far tree.
+- Authored places scattered by a rule (a village template stood at sites a generator picks). The grammar is reserved - a rule layer whose instances are layer templates, each addressable as (layer, site) like any rule instance - and it is built with templates, after free placement.
 - Reopening the voxel world under a living window. reload answers NeedsReopen with the reason.
 - A one-pixel id readback for hover picking. Hover uses the CPU march on a worker thread when the editor needs it.
 - Trace share, governor, resolution, light budget, quick start, cache policy, viewer keys, dig rules or test flags in a scene.
@@ -1236,13 +1307,15 @@ Then, separately: the far generator is handed the Exclude boxes and tree 1 is re
 - Definitions are named, so renaming one is a project-wide pass; a scene outside the project root is not reached by it and will report a dangling name at its next open.
 - Step 9 costs one rebuild of the cached worlds (about 40 s and about 0.9 GB rewritten), and the measure scripts' first run after it is slow.
 - Two alpines exist from step 7: the checked-in setting layer and author() run in memory for --pos and --seed. The byte-equality test is what keeps them one; if it is ever skipped the file can rot unseen.
+- Step 4b is the largest change to the engine in this plan. The streamer finds its nodes by their path from a root that has never moved (stream.rs), and every number the renderer keeps from frame to frame is relative to that root: a shift that moves all but one of them is a flash or a pop on that frame, and one that is wrong in the streamer is a hole 30 km wide. Its check is therefore a picture across a forced shift and a tree hash after a 200 km flight, and it is not merged on anything less. It also meets the round-trip fault above head on.
+- A world without an edge is as good as its generator far from the origin. The engine hands over i64 voxels and f64 metres; noise written in f32, or hashed from i32 cells, repeats or goes coarse on its own schedule. Alpine's is checked at 1,000 km in step 4b and whatever it shows is written down.
 - The windowed 1% lows can only be proved in the window (steps 4 and 14). Those runs appear on the user's desktop and must be announced and interleaved.
 
 ## Questions for the user
 
 Each with the recommendation the work will follow unless told otherwise.
 
-1. Is one 65.5 km world (with the far tree around it) the unit of a scene for now, with planets, ship interiors and endless worlds left as later engine work? I recommend yes. The file reserves a name on the world and a parent on every entity so a second world is a new row and not a new format, and nothing is built for it. If you want a space game's many frames sooner, the entity and layer work is the same; the engine work on the tree comes before free placement instead of after.
+1. **Answered 2026-12-10: no.** The question was whether one 65.5 km world could be the unit of a scene for now. The user: "I don't want 65km world limits at first. Remember a core part of this voxel engine is having both procedural and handcrafted worlds, as well as a mixture of the two ... minecraft type world terrain for a massive, massive map, but specific human-authored settlements/parts of the game." The design is revised for it: [The world has no edge](#the-world-has-no-edge). Still left as later engine work, and not asked for: several worlds in one scene (planets, interiors) and a world that curves or wraps.
 2. Should the alpine scene's storm, tour and spawn be fixed rows in its file that an editor can drag, with the test viewer's --seed and --pos re-running the alpine authoring code in memory so the measurement scripts keep their pictures? I recommend yes. The alternative is to compute them at every open: the file then adapts to any seed, but they cannot be moved in an editor without first being baked.
 3. What must the first save game keep? I recommend a save taken at rest: digs, settled rubble, water where it lies, bodies where they came to rest, the camera and the clock, with a short pause while things land. Saving a blast in mid-air or saving without any pause is more work in the simulation and can follow.
 4. Are named assets acceptable, meaning a model or effect is "alpine:tree/larch/07/c" or "yard:crate" in every file, and renaming one is a tool pass over the project? I recommend names: files stay readable and a mod overrides by name. The alternative is opaque ids with a name hint: renames are free, and every reference in every file is a number.

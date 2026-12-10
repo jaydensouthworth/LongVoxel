@@ -14,8 +14,12 @@ Reviews and designs referred to below are in `docs/notes/2026-12-physics/`.
 ## Now: scene format and entity model
 
 In the user's order. The design for the first item is
-`docs/design/scene-and-entities.md` (proposed 2026-12-10; fifteen steps, each
-with its check; nothing built). The readings of the code it stands on, the
+`docs/design/scene-and-entities.md` (proposed 2026-12-10; sixteen steps, each
+with its check; nothing built). **A scene has no size** (the user, the same
+day: no 65 km limit; a massive generated map with hand-made places in it is
+the ordinary case): the design's section "The world has no edge" and its
+step 4b, which makes the detailed and far trees windows that follow the
+camera. The readings of the code it stands on, the
 three designs it was joined from and their judgements are under
 `docs/notes/2026-12-scene/`. Its step 0 waits for the physics work in flight
 to land, since every step after it touches `main.rs`, `viewer.rs` or
