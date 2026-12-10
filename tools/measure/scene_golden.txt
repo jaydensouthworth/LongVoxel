@@ -38,6 +38,7 @@ test result: ok. 36 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
 test result: ok. 144 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-== 8. the streamer's round trip, as it stands (TODO.md: not known which is wrong)
-near tree: streamed differs from fresh build: meta differs at [610304, 41984, 786432] size 1024: 007c8083 vs 807c8083; masks 0000000100010013 vs 0001000100130113; streamed [807c8083/137f37ff37ff7fff 8
-far tree: streamed differs from fresh build: meta differs at [127232, 0, 210688] size 256: 005d716e vs 80637272; masks 00ff00ff00ff00ff vs 01ff01ff03ff03ff; streamed [493a6e5b/ffffffffffffffff 493a6e5
+== 8. the streamer six kilometres on, as it stands (TODO.md: a block made coarse to nothing is not brought back)
+near tree: streamed differs from fresh build: streamed tree lacks real content at [361472, 64512, 723968] size 1024
+far tree: streamed differs from fresh build: streamed tree lacks real content at [131792, 208, 135904] size 16
+the wall six kilometres off is a cell of the streamed tree

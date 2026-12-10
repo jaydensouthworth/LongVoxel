@@ -1775,14 +1775,6 @@ fn stream_test(
             }
         });
         let (lo, hi) = voxel_engine::edit::Edited::reach(wall, [wall[0] + 2, wall[1] + 2, wall[2]]);
-        // (Told, and not waited for: the streamer has no camera yet and
-        // settles for none, and what it is told of it builds again
-        // before anything else. Nor is it given the camera the tree was
-        // built for first, to settle there: settled at one place and
-        // then sent six kilometres, its tree is not a fresh build's - a
-        // block twenty kilometres off, and one of the far tree's -
-        // which is the round trip's fault (LV_TEST_ROUND_TRIP, below)
-        // found a shorter way, and none of this case's.)
         streamer.rebuild(0, lo, hi);
         log::info!(
             "a piece of wall put in the air at {:.0},{:.0},{:.0}, {:.0} m from the camera, before it goes there",
@@ -1792,14 +1784,13 @@ fn stream_test(
             delta.length()
         );
     }
-    // (LV_TEST_TWO_STEP: the streamer is first given the camera its tree
-    // was built for, and let settle there. NOT PART OF THE TEST AS RUN:
-    // with it, after `--stream-test 6000,0,0`, the streamed trees are not
-    // the fresh build's - the round trip's fault, below, by a shorter
-    // way.)
-    if std::env::var_os("LV_TEST_TWO_STEP").is_some() {
-        streamer.set_camera(vec_f64(from));
+    // The streamer is first given the camera its tree was built for, and
+    // let settle there - with the wall, if there is one - before it is
+    // sent anywhere: a streamer at work in one place that is then moved,
+    // which is every streamer but a test's.
+    {
         loop {
+            streamer.set_camera(vec_f64(from));
             streamer.drain(usize::MAX);
             if streamer.settled() {
                 break;
@@ -1822,6 +1813,15 @@ fn stream_test(
     let mut bytes = 0usize;
     let mut last = std::time::Instant::now();
     loop {
+        // (The camera is said again every time round, as a viewer says it
+        // every frame: the streamer takes a velocity from one report to
+        // the next and prepares for where the camera is about to be, and
+        // it learns that the camera has stopped only by being told the
+        // same place twice. Told once, after another place a moment
+        // before, it went on preparing for a camera tens of metres ahead
+        // for good - and its tree, settled, was that camera's and not a
+        // fresh build's. This was "the streamer's round trip".)
+        streamer.set_camera(vec_f64(to));
         bytes += streamer
             .drain(usize::MAX)
             .iter()
@@ -1891,6 +1891,7 @@ fn stream_test(
         let settle = |what: &str, t1: std::time::Instant, before: u64| {
             let mut bytes = 0usize;
             loop {
+                streamer.set_camera(eye);
                 bytes += streamer.drain(usize::MAX).iter().map(|p| p.blob.len()).sum::<usize>();
                 if streamer.settled() {
                     break;
@@ -1990,25 +1991,31 @@ fn stream_test(
         settle("a piece of wall put in the air six kilometres off", t1, before);
         let clear = streamer.clearance_vox([wall[0] as f64 + 1.5, wall[1] as f64 + 1.5, wall[2] as f64 + 0.5]);
         far_wall = Some(clear);
-        // (LV_TEST_ROUND_TRIP) And a place changed many times over while
-        // its detail is still coming in - liquid rising in a pit as the
-        // camera arrives: the camera goes off 300 m and comes back, and
-        // while the tree is made fine again around it a pit near it is
-        // filled, a row of voxels at a time, the streamer told of each.
-        // NOT PART OF THE TEST AS RUN: it fails, and fails the same with
-        // no row laid at all (LV_TEST_NO_ROWS) - after the round trip
-        // alone the streamed tree is not the fresh build's (2026-12-09:
-        // "meta differs at [594944, 38912, 790528] size 1024", a block
-        // 20 km off with fewer children than the fresh one, and one of
-        // the far tree's). Whether that is a fault of the streamer's or
-        // something this comparison does not allow for (padding it has
-        // resolved to empty on the way) is not yet known.
-        if std::env::var_os("LV_TEST_ROUND_TRIP").is_some() {
+        // And a place changed many times over while its detail is still
+        // coming in - liquid rising in a pit as the camera arrives: the
+        // camera goes off 300 m and comes back, and while the tree is made
+        // fine again around it a pit near it is filled, a row of voxels at
+        // a time, the streamer told of each (LV_TEST_NO_ROWS: of none).
+        // (For a day this was not part of the test as run: after the
+        // round trip alone the streamed tree was not the fresh build's,
+        // by a block some 20 km off that it had finer. That was this
+        // test's doing - see where the camera is said again every time
+        // round, above. What is left is the streamer's own, and is seen
+        // with `--stream-test 6000,0,0 --edit-test`: there the streamed
+        // tree comes back from this without a block of a peak twenty
+        // kilometres off. Out by the camera's 300 m the block was made
+        // coarse, and in cells of sixteen metres the source has nothing
+        // in it; a slot that has come back empty is not looked into
+        // again when the camera returns, though in cells of four metres
+        // there is rock. TODO.md.)
+        {
         let before = streamer.stats().rebuilt.load(Relaxed);
         let t1 = std::time::Instant::now();
-        streamer.set_camera([eye[0] + 300.0, eye[1] + 40.0, eye[2] - 200.0]);
+        let away = [eye[0] + 300.0, eye[1] + 40.0, eye[2] - 200.0];
+        streamer.set_camera(away);
         let mut waited = 0;
         while !streamer.settled() && waited < 400 {
+            streamer.set_camera(away);
             streamer.drain(usize::MAX);
             std::thread::sleep(std::time::Duration::from_millis(1));
             waited += 1;
@@ -2027,6 +2034,7 @@ fn stream_test(
             });
             let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
             streamer.rebuild(0, lo, hi);
+            streamer.set_camera(eye);
             streamer.drain(usize::MAX);
             std::thread::sleep(std::time::Duration::from_millis(3));
         }

@@ -1337,6 +1337,15 @@ fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// (diagnostic) The block LV_WATCH names, if it names one.
+fn watched() -> Option<(u8, [i64; 3])> {
+    static W: std::sync::OnceLock<Option<(u8, [i64; 3])>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let v: Vec<i64> = std::env::var("LV_WATCH").ok()?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        (v.len() == 4).then(|| (v[0] as u8, [v[1], v[2], v[3]]))
+    })
+}
+
 /// Subtrees this size (tree units) or smaller are walked by one thread
 /// each. (Smaller ones - 1024, 256 - make the plan a tenth quicker and
 /// the flight no different.)
@@ -1985,6 +1994,25 @@ impl Worker {
     ) -> (std::sync::mpsc::Receiver<Vec<(Task, Option<BNode>)>>, [f64; 3], Vec<Key>, u64) {
         let id = self.sends;
         self.sends += 1;
+        // (diagnostic, LV_WATCH="tree,x,y,z" in the tree's units: every
+        // task sent off for a block that point is in, or that is in the
+        // block of 4096 about it - who made a place what it is)
+        if let Some((wt, wp)) = watched() {
+            for t in &batch {
+                let about = wp.map(|v| v.div_euclid(4096) * 4096);
+                let holds = (0..3).all(|a| wp[a] >= t.key.origin[a] && wp[a] < t.key.origin[a] + t.key.size);
+                let within = t.key.size <= 4096 && (0..3).all(|a| t.key.origin[a] >= about[a] && t.key.origin[a] < about[a] + 4096);
+                if t.key.tree == wt && (holds || within) {
+                    let anchor = self.trees[wt as usize].anchor(cam);
+                    log::info!(
+                        "watched: batch {id}, the camera at {:.1?}: {t:?}, {:.1} units off ({})",
+                        cam,
+                        aabb_dist(&anchor, t.key.origin, t.key.size),
+                        if holds { "holds the point" } else { "beside it" },
+                    );
+                }
+            }
+        }
         let keys: Vec<Key> = batch.iter().map(|t| t.key).collect();
         self.flying.extend(batch.iter().map(|t| (t.key, *t)));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);

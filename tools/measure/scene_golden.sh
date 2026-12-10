@@ -101,7 +101,7 @@ LV_SCRATCH=$D sh $T/ab_time.sh $B $L >> "$V"
 say "== 7. cargo test --workspace"
 cargo test --release --offline --workspace 2>&1 | grep -E '^test result|FAILED|panicked' | sed -E 's/; finished in [0-9.]+s//' | tee -a "$G"
 
-say "== 8. the streamer's round trip, as it stands (TODO.md: not known which is wrong)"
-LV_TEST_ROUND_TRIP=1 $B --stream-test 300,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|round trip|FAILED|differ' | bare \
-  | sed -E 's/ \(.*$//' | cut -c1-200 | tee -a "$G"
+say "== 8. the streamer six kilometres on, as it stands (TODO.md: a block made coarse to nothing is not brought back)"
+$B --stream-test 6000,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|wall six|FAILED|panic' | bare \
+  | sed -E 's/ \([0-9]+ nodes.*$//; s/(size [0-9]+).*/\1/' | cut -c1-200 | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"
