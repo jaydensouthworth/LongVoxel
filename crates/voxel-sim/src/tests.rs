@@ -2330,6 +2330,16 @@ mod sheets {
         assert_eq!(s.awake(), 0);
     }
 
+    /// The world's bodies as a sea has them: none is a pond, and none is
+    /// judged as one body - each held tile by itself, by what it has
+    /// given less a trickle (`SheetConfig::body_tiles`). What these
+    /// tests were written of, before a body within reach was judged as
+    /// one; and what a body is still that goes on beyond the tiles
+    /// there may be.
+    fn sea_cfg() -> SheetConfig {
+        SheetConfig { soak_m_s: 0.0, pond_cells: 0, body_tiles: 0, ..SheetConfig::default() }
+    }
+
     /// A tile of a sea: a level bed at 0 and the world's body 5 m deep
     /// over all of it.
     fn sea(s: &mut Sheets, key: [i64; 2]) {
@@ -2380,7 +2390,7 @@ mod sheets {
         // the held cells, and is gone - they are open water to it, not a
         // wall: a second on from when a wall would have sent it back to
         // the middle, a tenth of it is not to be found.
-        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() });
+        let mut s = Sheets::new(sea_cfg());
         for kz in -1..=1 {
             for kx in -1..=1 {
                 sea(&mut s, [kx, kz]);
@@ -2410,7 +2420,7 @@ mod sheets {
         // for; it goes on as far as it is more than a held tile leaves
         // be, and no further - not the sea. When it has gone and the
         // tiles lie still at the world's level, they are held again.
-        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() });
+        let mut s = Sheets::new(sea_cfg());
         for kz in -1..=1 {
             for kx in -1..=1 {
                 sea(&mut s, [kx, kz]);
@@ -2441,7 +2451,7 @@ mod sheets {
         // Now what is poured is the body's, counted as lent to its tile:
         // the tile is taken, the water stands on it, and runs out to the
         // tiles about it, which are taken in their turn.
-        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() });
+        let mut s = Sheets::new(sea_cfg());
         sea(&mut s, [0, 0]);
         let (mut worst, mut took) = (0f64, Vec::new());
         for second in 1..=60 {
@@ -2472,7 +2482,7 @@ mod sheets {
         // taken - water is running out of it faster than a trickle -
         // then the next, then the last: the whole lake is the
         // simulation's, and falls to the cut's sill.
-        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() });
+        let mut s = Sheets::new(sea_cfg());
         let land = |key: [i64; 2], cut: bool| {
             let (mut ground, mut fixed) = (Vec::new(), Vec::new());
             for z in 0..TILE as i64 {
@@ -2862,7 +2872,7 @@ mod sheets {
         // was a column, so nothing ran, no tile was taken, and the tile
         // was let go half a second later - the sea made no wave.)
         let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 160 })));
-        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, body_tiles: 0, ..SheetConfig::default() });
         sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
         for _ in 0..60 {
             sim.step();
@@ -2956,5 +2966,501 @@ mod sheets {
         land(&mut s, [1, 0], |_, _| 9.0);
         assert!(s.taken_tiles() == 1 && s.tile([0, 0]).unwrap().held_cells() == 0, "the land beyond has come, and the pond is held still over {} cells", s.tile([0, 0]).unwrap().held_cells());
         assert!((s.volume() - 24.0 * 20.0 * 5.0).abs() < 1e-3 && (s.volume() - s.books()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn what_is_left_held_of_a_lake_that_has_been_taken_is_taken_too() {
+        // A lake in one tile, shut in by its shores but for a gap in the
+        // east one three cells wide, where it goes on into the next tile
+        // as a shelf of three cells 20 cm deep. The lake's tile is taken
+        // (a sea's rule: tile by tile), and stands 5 cm low. The shelf
+        // was left held: under what a tile is taken for, too shallow to
+        // strain, it gave 0.1 m3/s to the lake for ever - a spring, and
+        // the lake's tiles stepped for as long as anyone looked (`voxel
+        // --lake-test 420 --dig 30`: 213 of 237 tiles at 420 s).
+        let mut s = Sheets::new(sea_cfg());
+        let n = TILE;
+        let gap = |z: usize| (30..33).contains(&z);
+        let lake: Vec<f32> = (0..n * n)
+            .map(|c| {
+                let (x, z) = (c % n, c / n);
+                if x == 0 || z == 0 || z == n - 1 || (x == n - 1 && !gap(z)) { 9.0 } else { 0.0 }
+            })
+            .collect();
+        let shelf: Vec<f32> = (0..n * n).map(|c| if c % n == 0 && gap(c / n) { 4.8 } else { 9.0 }).collect();
+        let over = |g: &[f32]| g.iter().map(|&g| if g > 5.0 { NONE } else { 5.0 }).collect::<Vec<f32>>();
+        s.arm([0, 0], lake.clone(), over(&lake));
+        s.arm([1, 0], shelf.clone(), over(&shelf));
+        assert!(s.tile([1, 0]).unwrap().held_cells() == 3 && s.taken_tiles() == 0);
+        assert!(s.take_tile([0, 0]));
+        // (five centimetres off all of it, as if it had run out somewhere)
+        for c in (0..n * n).filter(|&c| lake[c] < 5.0) {
+            s.pour((c % n) as f64 + 0.5, (c / n) as f64 + 0.5, -0.05);
+        }
+        let (mut worst, mut slept) = (0f64, None);
+        for k in 0..180 * 60 {
+            s.step(1.0 / 60.0);
+            worst = worst.max((s.volume() - s.books()).abs());
+            if s.awake() == 0 {
+                slept = Some(k / 60);
+                break;
+            }
+        }
+        let held: u32 = s.tiles().iter().map(|t| t.held_cells()).sum();
+        println!("what was left held of a lake taken: {held} cells held, asleep after {slept:?} s, {:.3} m3 given", s.given);
+        assert!(held == 0 && slept.is_some(), "three minutes on {held} cells are held still, and {} tiles stepped; {:.2} m3 given", s.awake(), s.given);
+        assert!(s.given < 0.05 && worst < 1e-3, "{} m3 given by what was left held; {worst} m3 off the books", s.given);
+        let level = s.surface_at(32.5, 32.5).unwrap();
+        assert!((level - 4.95).abs() < 0.002, "the lake stands at {level} m");
+    }
+
+    /// A tile of a lake `n` tiles square - its bed at 96 m, its level
+    /// 100, land at 104 round it - or of the tile of land east of its
+    /// first row, which has a pit in it `wide` cells square, down to
+    /// `floor`. `cut`: a way through the shore from the lake to the
+    /// pit, (how high its sill, how many cells wide).
+    fn lake_tile(n: i64, key: [i64; 2], wide: i64, floor: f32, cut: Option<(f32, i64)>) -> (Vec<f32>, Vec<f32>) {
+        let t = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..t {
+            for x in 0..t {
+                let (gx, gz) = (key[0] * t + x, key[1] * t + z);
+                let lake = gx > 0 && gz > 0 && gx < n * t - 1 && gz < n * t - 1;
+                let pit = gx >= n * t + 4 && gx < n * t + 4 + wide && gz >= 32 - wide / 2 && gz < 32 + (wide + 1) / 2;
+                let way = cut.is_some_and(|(_, gap)| gx >= n * t - 1 && gx < n * t + 4 && gz >= 30 && gz < 30 + gap);
+                ground.push(if lake { 96.0 } else if pit { floor } else if way { cut.unwrap().0 } else { 104.0 });
+                fixed.push(if lake { 100.0 } else { NONE });
+            }
+        }
+        (ground, fixed)
+    }
+
+    /// The lake and its pit ([`lake_tile`]) armed, lying still; then the
+    /// shore cut. Stepped for `seconds`. Returns the most tiles of it
+    /// that were taken at once, and the furthest the volume was off the
+    /// books.
+    fn cut_lake(s: &mut Sheets, n: i64, wide: i64, floor: f32, cut: (f32, i64), seconds: u32) -> (usize, f64) {
+        for kz in 0..n {
+            for kx in 0..n {
+                let (g, f) = lake_tile(n, [kx, kz], wide, floor, None);
+                s.arm([kx, kz], g, f);
+            }
+        }
+        let (g, f) = lake_tile(n, [n, 0], wide, floor, None);
+        s.arm([n, 0], g, f);
+        run(s, 3.0);
+        assert!(s.taken_tiles() == 0 && s.awake() == 0 && s.volume() == 0.0, "a lake nothing has touched: {} tiles taken, {} stepped", s.taken_tiles(), s.awake());
+        for kx in [n - 1, n] {
+            let (g, f) = lake_tile(n, [kx, 0], wide, floor, Some(cut));
+            s.arm([kx, 0], g, f);
+        }
+        let (mut most, mut worst) = (0, 0f64);
+        for _ in 0..seconds * 60 {
+            s.step(1.0 / 60.0);
+            most = most.max(s.taken_tiles());
+            worst = worst.max((s.volume() - s.books()).abs());
+        }
+        (most, worst)
+    }
+
+    #[test]
+    fn a_crater_at_its_shore_takes_none_of_a_lake_but_what_the_wave_reaches() {
+        // A lake seven tiles square, four metres deep: 198,916 cells.
+        // Its shore is cut six metres wide into a pit that holds 1,500
+        // m3 - three quarters of a centimetre of the lake. The lake is
+        // one body, all of it here: it is a reservoir to the pit until
+        // it has given two centimetres of itself, which it never does.
+        // Only the tiles the inrush strains are taken, and they are
+        // given back when it is over.
+        let whole = SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() };
+        let mut s = Sheets::new(whole);
+        let (most, worst) = cut_lake(&mut s, 7, 20, 96.25, (98.5, 6), 300);
+        let pit = s.surface_at(7.0 * 64.0 + 14.5, 32.5).unwrap();
+        println!("a 1,500 m3 pit at the shore of a lake of 49 tiles, judged as one body: {most} tiles taken at the most, {} at the end, {} stepped; {:.0} m3 given by the lake, the pit at {pit:.3} m; {worst:.4} m3 off the books at the worst", s.taken_tiles(), s.awake(), s.given - s.taken);
+        assert!(most >= 1 && most <= 8, "{most} tiles of the lake taken at the most");
+        assert!(s.taken_tiles() == 0 && s.awake() == 0, "five minutes on, {} tiles are taken still and {} stepped", s.taken_tiles(), s.awake());
+        assert!((pit - 100.0).abs() < 0.01 && worst < 0.05, "the pit stands at {pit} m; {worst} m3 off the books");
+        // (what lies in the pit and the way to it is what the lake gave,
+        // less the little its tiles stood off the level by when they
+        // were given back)
+        // (the pit's 1,500 m3 and the 45 of the way to it. The lake gave
+        // a little more: what the tiles that were taken had paid of it
+        // themselves, made up to them before they were given back)
+        assert!((s.volume() - 1545.0).abs() < 2.0 && s.given - s.taken >= s.volume() && s.given - s.taken < 1600.0, "{} m3 lying, {} given net, {} written off", s.volume(), s.given - s.taken, s.written_off);
+        // Judged tile by tile, as a sea is, each tile that has passed a
+        // tile's two centimetres on to the pit is taken in its turn: the
+        // same pit has many times the tiles taken, and they are refilled
+        // by what is still held at a trickle a tile (the review's
+        // measurement on the real lake: 113 tiles for the viewer's X,
+        // seven minutes to rest).
+        let mut sea = Sheets::new(SheetConfig { body_tiles: 0, ..whole });
+        let (as_sea, _) = cut_lake(&mut sea, 7, 20, 96.25, (98.5, 6), 300);
+        println!("... and judged tile by tile: {as_sea} tiles taken at the most, {} at the end, {} stepped", sea.taken_tiles(), sea.awake());
+        assert!(as_sea > 2 * most, "{as_sea} tiles taken tile by tile, {most} as one body");
+    }
+
+    #[test]
+    fn a_lake_that_has_lost_two_centimetres_of_itself_is_taken_whole_however_slowly_it_went() {
+        // A lake two tiles square (15,876 cells), and a notch in its
+        // shore six cells wide and 20 cm deep, into a pit that never
+        // fills: some tenths of a cubic metre a second - under the
+        // trickle a held tile forgets in a sea, and too shallow to
+        // strain. Judged
+        // tile by tile such a lake gave for ever and never fell. Judged
+        // as one body nothing is forgotten: when it has given two
+        // centimetres of all its cells (317.5 m3) all of it is taken at
+        // once, two centimetres lower, and falls from there as water does.
+        let whole = SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() };
+        let mut s = Sheets::new(whole);
+        let (most, _) = cut_lake(&mut s, 2, 50, 40.0, (99.8, 6), 120);
+        let rate = (s.given - s.taken) / 120.0;
+        assert!(most == 0 && s.surface_at(64.5, 64.5) == Some(100.0) && rate > 0.1 && rate < 1.0, "two minutes on, {most} tiles have been taken; it gives {rate} m3/s");
+        let (mut worst, mut took, mut at_once) = (0f64, None, 0);
+        for k in 0..2280 * 60 {
+            s.step(1.0 / 60.0);
+            worst = worst.max((s.volume() - s.books()).abs());
+            if took.is_none() && s.taken_tiles() > 0 {
+                (took, at_once) = (Some(120 + k / 60), s.taken_tiles());
+                let held: u32 = s.tiles().iter().map(|t| t.held_cells()).sum();
+                // (what it had given came off it, to the litre: nothing
+                // was made by the taking)
+                let level = s.surface_at(64.5, 64.5).unwrap();
+                assert!(held == 0 && (level - 99.98).abs() < 1e-3, "taken with {held} cells held still, standing at {level} m");
+                assert!(s.written_off.abs() < 0.5 && (s.given - s.taken - 317.5).abs() < 2.0, "{} m3 given by then, {} written off", s.given - s.taken, s.written_off);
+            }
+        }
+        let level = s.surface_at(64.5, 64.5).unwrap();
+        println!("a lake of four tiles losing {rate:.2} m3/s: taken whole ({at_once} tiles at once) after {took:?} s; at 40 minutes it stands at {level:.3} m; {worst:.4} m3 off the books at the worst");
+        assert!(at_once == 4 && took.is_some_and(|t| t > 300 && t < 2300), "taken after {took:?} s, {at_once} tiles at once");
+        assert!(level < 99.98 && level > 99.8 && worst < 0.05, "it stands at {level} m; {worst} m3 off the books");
+        // ... and as a sea: never, and it stands where it stood
+        let mut sea = Sheets::new(SheetConfig { body_tiles: 0, ..whole });
+        let (most, _) = cut_lake(&mut sea, 2, 50, 40.0, (99.8, 6), 2400);
+        println!("... and judged tile by tile: {most} tiles taken in 40 minutes, {:.0} m3 given, the lake at {:?} m", sea.given - sea.taken, sea.surface_at(64.5, 64.5));
+        assert!(most == 0 && sea.surface_at(64.5, 64.5) == Some(100.0) && sea.given - sea.taken > 400.0, "as a sea: {most} tiles taken, {} m3 given", sea.given - sea.taken);
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_had_whole_is_judged_tile_by_tile() {
+        // The spring over a sea again, with no more than seven tiles by
+        // seven to be had (the most there may be, say). The body is
+        // asked for, tile after tile, while it has not been found
+        // whole; when no tile has come for it for ten seconds it is a
+        // sea, and its tiles are taken one by one as they are filled.
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, pond_cells: 0, ..SheetConfig::default() });
+        sea(&mut s, [0, 0]);
+        let mut took = Vec::new();
+        for second in 1..=30 {
+            for _ in 0..60 {
+                for z in 28..36 {
+                    for x in 28..36 {
+                        assert!(s.pour(x as f64 + 0.5, z as f64 + 0.5, 300.0 / 64.0 / 60.0));
+                    }
+                }
+                run_sea(&mut s, 1.0 / 60.0, 3);
+            }
+            took.push((second, s.tiles().len(), s.taken_tiles()));
+        }
+        assert!(took[2] == (3, 49, 0) && took[8].2 == 0, "three seconds on, and nine (tiles, taken): {took:?}");
+        assert!(took[14].2 >= 1 && took[29].2 > took[14].2, "(seconds, tiles, taken): {took:?}");
+    }
+
+    #[test]
+    fn a_pond_that_has_run_out_is_not_made_again_and_is_said_to_be_gone() {
+        use voxel_engine::edit::Edited;
+        // The tarn, and a trench cut from its middle out to the moat,
+        // down under its floor: all of it runs out. What is left of it
+        // is its bed, wet at the most - and its tiles are the only word
+        // there is that the world's water is gone from there. Let go
+        // (a tile nothing lies on used to be), they would be armed again
+        // from the world at the next touch, the tarn full as the world
+        // has it: made again. And not handed over, whoever draws the
+        // world draws the world's water over the dry bed.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Tarn)));
+        let mut sim = world(edits.clone(), SheetConfig { rough: 0.015, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        let dig = |sim: &mut crate::app::Sim, lo: [i64; 3], hi: [i64; 3]| {
+            edits.edit(|l| {
+                l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        };
+        dig(&mut sim, [Tarn::MID - 32, 144, Tarn::MID - 64], [Tarn::MID + 352, 330, Tarn::MID + 63]);
+        let mut stood = 0f64;
+        for _ in 0..600 * 60 {
+            sim.step();
+            stood = stood.max(sim.world.resource::<Sheeted>().sheets.released);
+        }
+        let v = crate::VOXEL_M;
+        let mid = Tarn::MID as f64 * v as f64;
+        {
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            let moat: f64 = s.tiles().iter().map(|t| (0..TILE * TILE).filter(|&c| t.ground(c) < 0.0).map(|c| t.depth(c) as f64).sum::<f64>()).sum();
+            let left = s.volume() - moat;
+            println!("the tarn ({stood:.0} m3) cut to its floor: ten minutes on {moat:.0} m3 in the moat, {left:.1} m3 left on its bed, {} tiles ({} taken, {} stepped)", s.tiles().len(), s.tiles().iter().filter(|t| t.taken()).count(), s.awake());
+            assert!(stood > 1500.0 && left < 0.02 * stood, "{left} m3 of {stood} left in the tarn");
+            // its four tiles are there still, and taken
+            for key in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+                assert!(s.tile(key).is_some_and(|t| t.taken()), "the tarn's tile {key:?} is {}", if s.has(key) { "held" } else { "gone" });
+            }
+        }
+        // they are handed over as taken: the world's water there is to
+        // be treated as gone - and where the bed is bare, no surface
+        let now = shots(&sim);
+        for key in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+            let t = now.iter().find(|t| t.key == key).unwrap_or_else(|| panic!("the tarn's tile {key:?} is not handed over"));
+            assert!(t.taken && t.held.iter().all(|&r| r == 0), "tile {key:?}: taken {}", t.taken);
+        }
+        // (a cell up the bowl's side, four metres from its middle: its
+        // bed is 71 cm over the floor, and under 7.3 m of the world's water)
+        let t = now.iter().find(|t| t.key == [1, 1]).unwrap();
+        let c = 4 + TILE * 2;
+        assert!(t.top[c] == NONE || (t.film[2] >> 4) & 1 != 0, "the bed is shown under {} m of water to {} m", t.deep[c], t.top[c]);
+        // A spadeful dug on the table beside it: nothing of the tarn is
+        // made again.
+        let before = sim.world.resource::<Sheeted>().sheets.released;
+        dig(&mut sim, [Tarn::MID - 265, 312, Tarn::MID - 8], [Tarn::MID - 250, 319, Tarn::MID + 7]);
+        for _ in 0..600 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let s = &sheeted.sheets;
+        assert!(s.released - before < 0.5, "{} m3 of the tarn made again by a dig beside it", s.released - before);
+        assert!(s.surface_at(mid + 4.5, mid + 2.5).is_none_or(|h| h < 12.0), "the tarn stands again, at {:?} m", s.surface_at(mid + 4.5, mid + 2.5));
+    }
+
+    #[test]
+    fn who_is_beside_whom_is_kept_as_tiles_come_and_go() {
+        // (It was found again over all the tiles for each that came or
+        // went; now only the tile, those beside it, and the tile moved
+        // into the place of one that went are touched.)
+        let mut s = Sheets::new(quiet());
+        let mut seed = 12345u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as i64
+        };
+        let (mut came, mut went) = (0, 0);
+        for _ in 0..3000 {
+            let key = [next() % 7, next() % 7];
+            if !s.has(key) {
+                land(&mut s, key, |_, _| 0.0);
+                came += 1;
+            } else if next() % 2 == 0 {
+                s.drop_tile(key);
+                went += 1;
+            }
+            assert!(s.beside_is_right(), "after {came} tiles came and {went} went");
+        }
+        assert!(came > 100 && went > 100);
+        // ... and liquid still goes from a tile to the one beside it
+        for key in [[20, 0], [21, 0]] {
+            land(&mut s, key, |x, _| 30.0 - x as f32 * 0.02);
+        }
+        s.pour(20.0 * 32.0 + 30.0, 16.0, 5.0);
+        run(&mut s, 30.0);
+        assert!(s.tile([21, 0]).unwrap().wet > 0 && (s.volume() - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn where_no_more_tiles_may_be_kept_the_rim_of_what_is_taken_is_not_given_up() {
+        // One tile of a sea taken, the four about it held and asleep,
+        // and no more than five tiles to be kept. Then liquid is poured
+        // far off, where no tile is. The furthest idle tile used to be
+        // given up for it - a tile of the rim: dry, asleep, and the only
+        // thing between the taken water and nothing.
+        let cfg = SheetConfig { hold_after_s: f32::INFINITY, ..sea_cfg() };
+        let mut sim = world(std::sync::Arc::new(super::Layers { ground: 0, water: 160 }), cfg);
+        let ring = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        {
+            let mut sheeted = sim.world.resource_mut::<Sheeted>();
+            for key in ring.iter().chain(&[[0, 0]]) {
+                sheeted.sheets.arm(*key, vec![0.0; TILE * TILE], vec![10.0; TILE * TILE]);
+            }
+            assert!(sheeted.sheets.take_tile([0, 0]));
+            sheeted.most_tiles = 5;
+        }
+        for _ in 0..300 {
+            sim.step();
+        }
+        {
+            let sheeted = sim.world.resource::<Sheeted>();
+            assert!(sheeted.sheets.tiles().len() == 5 && sheeted.sheets.awake() == 0 && sheeted.sheets.taken_tiles() == 1);
+        }
+        sim.world.resource_mut::<Sheeted>().pour([700.0, 10.0, 32.0], 1.0);
+        for _ in 0..120 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let gone: Vec<_> = ring.iter().filter(|k| !sheeted.sheets.has(**k)).collect();
+        assert!(gone.is_empty(), "given up for a tile far off: {gone:?} of the rim");
+        // (and it is said that there was no room)
+        assert!(sheeted.stats.walled > 0 && !sheeted.sheets.has([10, 0]) && sheeted.stats.dropped == 0, "{:?}", sheeted.stats);
+    }
+
+    /// Land eleven metres up west of x = 64 m, and east of it a sea ten
+    /// metres deep on a bed at 0: the shore runs along a tile's edge.
+    struct Cliff;
+    impl Cliff {
+        fn at(p: [i64; 3]) -> u8 {
+            let top = if p[0] < 1024 { 176 } else { 0 };
+            if p[1] < top {
+                super::STONE
+            } else if p[1] < 160 && top < 160 {
+                super::WATER
+            } else {
+                0
+            }
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Cliff {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            use voxel_engine::source::RegionClass::*;
+            let (lo, hi) = (o[1], o[1] + s);
+            if o[0] + s <= 1024 {
+                if hi <= 176 { Solid(super::STONE) } else if lo >= 176 { Empty } else { Mixed }
+            } else if o[0] >= 1024 {
+                if hi <= 0 { Solid(super::STONE) } else if lo >= 160 { Empty } else if lo >= 0 && hi <= 160 { Solid(super::WATER) } else { Mixed }
+            } else {
+                Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64i64 {
+                let m = Self::at([o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell]);
+                if m != 0 {
+                    mask |= 1 << i;
+                    mats[i as usize] = m;
+                }
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn a_pit_dug_at_a_tiles_edge_finds_the_lake_that_begins_in_the_next() {
+        use voxel_engine::edit::Edited;
+        // A pit dug in the land up to its tile's last column, five
+        // metres under the sea that begins in the next tile's first.
+        // Whether the world has liquid beside a change is asked of the
+        // cells about it - and they stopped at the tile's edge: no
+        // liquid was found, the pit's tile was not armed, and the sea's
+        // tile, all held and nothing beside it to run into, was let go.
+        // The pit stayed dry against the sea.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Cliff)));
+        let mut sim = world(edits.clone(), sea_cfg());
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        for _ in 0..60 {
+            sim.step();
+        }
+        let (lo, hi) = ([992, 80, 480], [1023, 200, 527]);
+        edits.edit(|l| {
+            l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+        });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+        crate::sheet::disturbed(&sim.world, lo, hi);
+        for _ in 0..20 * 60 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let s = &sheeted.sheets;
+        let pit = s.surface_at(63.5, 31.5);
+        assert!(pit.is_some_and(|h| (h - 10.0).abs() < 0.05), "twenty seconds on the pit's water stands at {pit:?} m, the sea beside it at 10 ({} tiles armed)", s.tiles().len());
+        assert!((s.volume() - s.books()).abs() < 1e-3);
+    }
+
+    /// Level stone four metres up - and whoever asks about the column
+    /// of it between 40 and 44 m along x and 28 and 32 m along z waits
+    /// while the gate is shut.
+    struct Stall {
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl Stall {
+        fn wait(&self, o: [i64; 3]) {
+            if (640..704).contains(&o[0]) && (448..512).contains(&o[2]) {
+                let mut open = self.gate.0.lock().unwrap();
+                while !*open {
+                    open = self.gate.1.wait(open).unwrap();
+                }
+            }
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Stall {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            self.wait(o);
+            super::Layers { ground: 64, water: 0 }.classify(o, s)
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+            self.wait(o);
+            super::Layers { ground: 64, water: 0 }.sample_block(o, cell, mats, n)
+        }
+    }
+
+    #[test]
+    fn ground_asked_for_later_is_not_overlaid_by_ground_asked_for_before_it() {
+        use voxel_engine::edit::Edited;
+        // Stepped by the clock, ground is taken in as it comes. Two
+        // pits are dug in one step, one of them where the world is slow
+        // to answer; a step later the other is dug deeper. The second
+        // asking, a few cells, is back at once; the first, which read
+        // the first pit before it was deepened, comes back when the
+        // world lets it - and used to be laid over the second: the pit
+        // a metre shallower than it had been dug, until something else
+        // disturbed it.
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Stall { gate: gate.clone() })));
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.insert_resource(crate::runner::RealTime);
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        sim.world.resource_mut::<Sheeted>().pour([20.5, 4.0, 20.5], 5.0);
+        let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        for _ in 0..2000 {
+            sim.step();
+            if sim.world.resource::<Sheeted>().sheets.volume() > 4.9 {
+                break;
+            }
+            pause(1);
+        }
+        assert!(sim.world.resource::<Sheeted>().sheets.has([0, 0]));
+        let dig = |sim: &mut crate::app::Sim, lo: [i64; 3], hi: [i64; 3]| {
+            edits.edit(|l| {
+                l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        };
+        // the gate is shut; two pits a metre deep, the second in the slow column
+        *gate.0.lock().unwrap() = false;
+        dig(&mut sim, [480, 48, 480], [495, 63, 495]);
+        dig(&mut sim, [672, 48, 480], [687, 63, 495]);
+        sim.step();
+        pause(200);
+        // the first pit, a metre deeper
+        dig(&mut sim, [480, 32, 480], [495, 47, 495]);
+        for _ in 0..40 {
+            sim.step();
+            pause(5);
+        }
+        // (were anything to wait for ever, the test would: the gate opens)
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for _ in 0..2000 {
+            sim.step();
+            pause(1);
+            if sim.world.resource::<Sheeted>().sheets.tile([0, 0]).unwrap().ground(42 + TILE * 30) < 3.5 {
+                break;
+            }
+        }
+        for _ in 0..10 {
+            sim.step();
+            pause(1);
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let t = sheeted.sheets.tile([0, 0]).unwrap();
+        assert!((t.ground(42 + TILE * 30) - 3.0).abs() < 0.01, "the pit where the world was slow: its floor at {} m", t.ground(42 + TILE * 30));
+        assert!((t.ground(30 + TILE * 30) - 2.0).abs() < 0.01, "the pit dug two metres deep has its floor at {} m", t.ground(30 + TILE * 30));
     }
 }

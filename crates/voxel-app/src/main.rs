@@ -715,6 +715,68 @@ fn sheet_bench() -> Result<()> {
             anew as f64 / 300.0
         );
     }
+    // ... and of as many at rest: a metre of still water on level
+    // ground, asleep - a lake that has been taken and lies at another
+    // level is this, for as long as it lies
+    {
+        use voxel_sim::sheet::Sheeted;
+        let mut sheeted = Sheeted::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        for kz in 0..32 {
+            for kx in 0..32 {
+                sheeted.sheets.arm([kx, kz], vec![10.0; TILE * TILE], vec![NONE; TILE * TILE]);
+            }
+        }
+        for z in 0..32 * TILE {
+            for x in 0..32 * TILE {
+                sheeted.sheets.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        let mut steps = 0;
+        while sheeted.sheets.awake() > 0 && steps < 600 {
+            sheeted.sheets.step(1.0 / 60.0);
+            sheeted.shots();
+            steps += 1;
+        }
+        let (t, mut step_ms) = (std::time::Instant::now(), 0f64);
+        for _ in 0..1000 {
+            let began = std::time::Instant::now();
+            sheeted.sheets.step(1.0 / 60.0);
+            step_ms += began.elapsed().as_secs_f64();
+            sheeted.shots();
+        }
+        log::info!(
+            "four million columns at rest ({} of 1,024 tiles stepped, {} tiles to be drawn): {:.4} ms a step to step them, {:.4} ms to hand over what was",
+            sheeted.sheets.awake(),
+            sheeted.shots().len(),
+            step_ms,
+            t.elapsed().as_secs_f64() - step_ms,
+        );
+    }
+    // What it costs to have tiles come and go: 1,024 armed, dry, and
+    // every other one of them let go again.
+    {
+        let mut s = Sheets::new(SheetConfig::default());
+        let t = std::time::Instant::now();
+        for kz in 0..32 {
+            for kx in 0..32 {
+                s.arm([kx, kz], vec![10.0; TILE * TILE], vec![NONE; TILE * TILE]);
+            }
+        }
+        let armed = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        for kz in 0..32 {
+            for kx in (kz % 2..32).step_by(2) {
+                s.drop_tile([kx, kz]);
+            }
+        }
+        log::info!(
+            "1,024 tiles armed by hand in {armed:.2} ms ({:.1} us each), 512 of them let go in {:.2} ms ({:.1} us each); {} left",
+            armed * 1e3 / 1024.0,
+            t.elapsed().as_secs_f64() * 1e3,
+            t.elapsed().as_secs_f64() * 1e6 / 512.0,
+            s.tiles().len()
+        );
+    }
     Ok(())
 }
 
@@ -849,7 +911,7 @@ fn lake_test(
             peak_ms = peak_ms.max(st.step_ms);
         }
         if std::env::var_os("LV_SHEET_SAY").is_some() && st.step_ms > 3.0 {
-            log::info!("      (step {k}: the sheets took {:.1} ms, {} tiles, {} stepped, {taken} taken)", st.step_ms, st.tiles, st.awake);
+            log::info!("      (step {k}: the sheets took {:.1} ms - {:.1} taking in ground, {:.1} the step itself - {} tiles, {} stepped, {taken} taken)", st.step_ms, st.in_ms, st.run_ms, st.tiles, st.awake);
         }
         let say = k == steps || if k <= 600 { k % 60 == 0 } else { k % 600 == 0 };
         if say {
@@ -864,6 +926,15 @@ fn lake_test(
                 st.asked, st.asked_cells, st.arm_ms_all / st.asked.max(1) as f32, st.arm_ms,
                 flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling", f.made(), f.floods())),
             );
+            // (what is still stepped, once it is few: why is it not at rest?)
+            if std::env::var_os("LV_SHEET_SAY").is_some() && st.awake > 0 && st.awake <= 4 {
+                log::info!("      awake:{}", s.say_awake());
+            }
+            // (LV_SHEET_SAY=2: which tiles of the lake are the simulation's now)
+            if std::env::var("LV_SHEET_SAY").is_ok_and(|v| v == "2") && taken > 0 {
+                let keys: Vec<String> = s.tiles().iter().filter(|t| t.loose()).map(|t| format!("{},{}:{}/{}", t.key[0], t.key[1], t.held_cells(), t.body_cells())).collect();
+                log::info!("      taken (tile: cells held / of the body): {}", keys.join(" "));
+            }
         }
     }
     let wall = began.elapsed().as_secs_f32();

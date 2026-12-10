@@ -127,6 +127,22 @@ pub struct SheetConfig {
     /// own from the start, and can be drained. (Four tiles' worth: a
     /// pond 140 m across at metre cells.)
     pub pond_cells: usize,
+    /// A larger body that lies wholly within no more armed tiles than
+    /// this is **judged as one**: it is taken - all of it at once - when
+    /// all its held tiles together have given (or been given)
+    /// `release_m` over all its cells, with nothing forgotten; until
+    /// then it is a reservoir to whatever runs out of it, and only
+    /// strain takes tiles of it. A body that goes on beyond so many
+    /// tiles is a **sea**: there each held tile is judged by itself, as
+    /// said under `release_m` and `trickle_s`. (512 tiles are 2 km2 at
+    /// metre cells; the test scene's lake lies in 231.) See
+    /// [`Sheets::step`] for why, and what each does.
+    pub body_tiles: usize,
+    /// ... or one that is being measured - the rest of it asked for,
+    /// since a tile of it gave a tile's worth - and for which no tile
+    /// has come in this long (seconds): there are no more tiles to be
+    /// had, and what cannot be known whole is judged tile by tile.
+    pub measure_s: f32,
 }
 
 impl Default for SheetConfig {
@@ -149,6 +165,8 @@ impl Default for SheetConfig {
             hold_after_s: 4.0,
             hold_dh_m: 0.003,
             pond_cells: 16384,
+            body_tiles: 512,
+            measure_s: 10.0,
         }
     }
 }
@@ -214,9 +232,15 @@ pub struct Tile {
     held_n: u32,
     cut_n: u32,
     edge_body: [bool; 4],
+    /// ... and whether any held cell lies on each of its edges.
+    edge_held: [bool; 4],
+    /// The body over it is known for a sea: more tiles than are judged
+    /// as one ([`SheetConfig::body_tiles`]).
+    sea: bool,
     /// What its held cells have given to columns, less what they have
-    /// taken, less what a trickle would have (cubic metres); and for how
-    /// long a column beside one of them has stood off its level.
+    /// taken (cubic metres) - in a sea, less what a trickle would have;
+    /// and for how long a column beside one of them has stood off its
+    /// level.
     lent: f64,
     strain_s: f32,
     /// The step it fell asleep in.
@@ -337,6 +361,12 @@ impl Tile {
         }
         self.held_n = self.held.iter().map(|m| m.count_ones()).sum();
         self.cut_n = self.cut.iter().map(|m| m.count_ones()).sum();
+        self.edge_held = [
+            self.held.iter().any(|m| (m >> (TILE - 1)) & 1 != 0),
+            self.held.iter().any(|m| m & 1 != 0),
+            self.held[TILE - 1] != 0,
+            self.held[0] != 0,
+        ];
     }
 
     /// Does every cell of the body that has been taken stand within
@@ -426,6 +456,35 @@ pub struct Sheets {
     strained: Vec<bool>,
     /// Tiles a small body goes on into, to be asked for ([`Sheets::ponds`]).
     pond_wants: Vec<[i64; 2]>,
+    /// The bodies of the world's there are tiles of, each as far as its
+    /// tiles are armed, and which of them each tile is of ([`NO`]: the
+    /// world gives no body over it). Found again ([`Sheets::regroup`])
+    /// when `dirty`: a tile has come or gone, or its cells have changed.
+    groups: Vec<Group>,
+    group: Vec<u32>,
+    dirty: bool,
+    /// Bodies being measured: the lowest tile of each, how many tiles of
+    /// it were here when one last came, and for how long none has.
+    measured: Vec<([i64; 2], u32, f32)>,
+}
+
+/// One body of the world's, by tiles: those joined edge to edge by
+/// cells the world gives it over on both sides. (By tiles and not by
+/// cells: two waters that share a tile and never meet in it are counted
+/// as one. All this is for is how much a body may give before it is
+/// taken, and a pond is looked for cell by cell: [`Sheets::ponds`].)
+#[derive(Clone, Copy, Default, Debug)]
+struct Group {
+    tiles: u32,
+    /// Cells the world gives it over, and those of them still held.
+    cells: u64,
+    held: u64,
+    /// No tile of it has the body at an edge with no tile beyond: all of
+    /// it is here.
+    closed: bool,
+    sea: bool,
+    /// What its held tiles have given, less what they have taken.
+    lent: f64,
 }
 
 /// What a step goes by, worked out once.
@@ -567,6 +626,10 @@ impl Sheets {
             dt_last: 1.0 / 60.0,
             strained: Vec::new(),
             pond_wants: Vec::new(),
+            groups: Vec::new(),
+            group: Vec::new(),
+            dirty: true,
+            measured: Vec::new(),
         }
     }
 
@@ -588,8 +651,8 @@ impl Sheets {
                 }
             }
             out += &format!(
-                "\n        {:?}: {} wet, body {} held {}, moved {} stir {}, still {:.1} s, lent {:.2}, strain {:.2} s, most through a face {:.5} m3/s at cell {},{} (ground {:.3} depth {:.4} held {} body {:?})",
-                t.key, t.wet, t.body_n, t.held_n, t.moved, self.flux[i].stir, t.still_s, t.lent, t.strain_s, q, at % TILE, at / TILE, t.ground(at), t.d[at], t.is_held(at), t.body(at)
+                "\n        {:?}: {} wet, body {} held {}{}, moved {} stir {}, still {:.1} s, lent {:.2}, strain {:.2} s, most through a face {:.5} m3/s at cell {},{} (ground {:.3} depth {:.4} held {} body {:?})",
+                t.key, t.wet, t.body_n, t.held_n, if t.sea { " (a sea)" } else { "" }, t.moved, self.flux[i].stir, t.still_s, t.lent, t.strain_s, q, at % TILE, at / TILE, t.ground(at), t.d[at], t.is_held(at), t.body(at)
             );
         }
         out
@@ -712,6 +775,8 @@ impl Sheets {
                     held_n: 0,
                     cut_n: 0,
                     edge_body: [false; 4],
+                    edge_held: [false; 4],
+                    sea: false,
                     lent: 0.0,
                     strain_s: 0.0,
                     slept: 0,
@@ -727,7 +792,8 @@ impl Sheets {
                     stir: false,
                     strain: [false; 3],
                 });
-                self.neighbours();
+                self.beside.push([NO; 4]);
+                self.link(self.tiles.len() - 1);
                 self.tiles.len() - 1
             }
         };
@@ -783,6 +849,7 @@ impl Sheets {
         t.version += 1;
         t.mark_wet();
         t.count();
+        self.dirty = true;
         // (It is stepped again - and with it, as beside any tile awake,
         // those about it: if liquid stands against it there, they wake.
         // Woken outright, each tile that came woke those about it, which
@@ -796,7 +863,7 @@ impl Sheets {
         // only when cells are held that were not: a pond that lay still
         // was given back, and a dig at its rim is this)
         if held {
-            self.ponds(key);
+            self.ponds(key, false);
         }
         // ... and from the tiles beside it whose held cells come to the
         // edge they share where this one has no body: a pond that
@@ -819,9 +886,11 @@ impl Sheets {
             };
             if edge {
                 let beside = n.key;
-                self.ponds(beside);
+                self.ponds(beside, false);
             }
         }
+        // (and what this tile has shut in of a body taken beside it)
+        self.remnants_about(i);
     }
 
     /// The small bodies with a cell in the tile `key` are taken whole: a
@@ -846,7 +915,13 @@ impl Sheets {
     /// whatever the first had not come to, and was taken for a pond
     /// (3,338 cells and 16,690 m3 of a sea, in the test of it). A group
     /// that meets another's mark is of that other's body: no pond.
-    fn ponds(&mut self, key: [i64; 2]) {
+    ///
+    /// `held_only`: the look for what is **left held** of a body that
+    /// has been taken round it ([`Sheets::remnants_about`]) - groups of
+    /// held cells followed through held cells alone, taken if they are
+    /// small, have a tile beyond every edge they come to, and lie
+    /// against cells of the body that are columns. Nothing is asked for.
+    fn ponds(&mut self, key: [i64; 2], held_only: bool) {
         let Some(&first) = self.index.get(&key) else { return };
         let mut seen: Vec<Option<Box<[u8; CELLS]>>> = (0..self.tiles.len()).map(|_| None).collect();
         // (the number a cell is marked with; 0: none - and it is marked)
@@ -879,6 +954,8 @@ impl Sheets {
             let mut group: Vec<(usize, usize)> = Vec::new();
             let mut front = vec![(first, start)];
             let (mut open, mut big, mut cells) = (false, false, 0usize);
+            // (does it lie against a column of the body: a cell taken, or dug into?)
+            let mut against = false;
             let mut beyond: Vec<[i64; 2]> = Vec::new();
             while let Some((i, c)) = front.pop() {
                 if !big {
@@ -886,7 +963,10 @@ impl Sheets {
                         group.push((i, c));
                     }
                     cells += 1;
-                    big = cells > self.cfg.pond_cells;
+                    // (what is left held: a quarter of a tile's worth
+                    // at the most - more than that gives enough to be
+                    // taken by what it gives)
+                    big = cells > if held_only { CELLS / 4 } else { self.cfg.pond_cells };
                 }
                 let (x, z) = ((c % TILE) as i64, (c / TILE) as i64);
                 for s in 0..4 {
@@ -906,7 +986,9 @@ impl Sheets {
                     // (once it is known for more than a pond, only the
                     // rest of it in this tile is gone over, so as not to
                     // be begun again)
-                    if (!big || j == first) && self.tiles[j].body[nc] > NONE {
+                    let of_it = if held_only { self.tiles[j].is_held(nc) } else { self.tiles[j].body[nc] > NONE };
+                    against |= self.tiles[j].body[nc] > NONE && !self.tiles[j].is_held(nc);
+                    if (!big || j == first) && of_it {
                         match mark(&mut seen, j, nc, id) {
                             0 => front.push((j, nc)),
                             other => joined |= other != id,
@@ -921,14 +1003,21 @@ impl Sheets {
                 // (small so far, and it goes on where no tile is: those
                 // tiles are asked for, and it is looked at again when
                 // they come - a pond is taken whole, not a tile of it)
-                self.pond_wants.extend(beyond);
+                if !held_only {
+                    self.pond_wants.extend(beyond);
+                }
+                continue;
+            }
+            if held_only && !against {
                 continue;
             }
             let area = self.area();
-            let mut tiles: Vec<usize> = Vec::new();
+            // (its tiles, and how many of its cells are in each)
+            let mut tiles: Vec<(usize, u32)> = Vec::new();
             for &(i, _) in &group {
-                if !tiles.contains(&i) {
-                    tiles.push(i);
+                match tiles.iter_mut().find(|t| t.0 == i) {
+                    Some(t) => t.1 += 1,
+                    None => tiles.push((i, 1)),
                 }
             }
             if group.is_empty() {
@@ -936,8 +1025,22 @@ impl Sheets {
             }
             // (what its tiles gave while it was held - the steps it took
             // to find it whole - comes off it: it had no more to give)
-            let lent: f64 = tiles.iter().map(|&i| std::mem::take(&mut self.tiles[i].lent)).sum();
-            let drop = (lent / (group.len() as f64 * area)) as f32;
+            // (... but of what is left of a larger body, no more than
+            // would have had it taken: the rest the body gave, not it)
+            // Of what a tile gave, its share by the held cells it has in
+            // this group: a tile may hold a lake too. (A bay a 30 m
+            // crater had cut off from the test scene's lake was charged
+            // all its tile had given of the lake's: 521 m3 written off
+            // that the lake then never paid.)
+            let mut lent = 0f64;
+            for &(i, n) in &tiles {
+                let t = &mut self.tiles[i];
+                let share = t.lent * n as f64 / t.held_n.max(1) as f64;
+                t.lent -= share;
+                lent += share;
+            }
+            let most = if held_only { self.cfg.release_m as f64 * group.len() as f64 * area } else { f64::MAX };
+            let drop = (lent.clamp(-most, most) / (group.len() as f64 * area)) as f32;
             let mut paid = 0f64;
             for &(i, c) in &group {
                 let t = &mut self.tiles[i];
@@ -949,15 +1052,164 @@ impl Sheets {
                 self.released += d as f64 * area;
             }
             self.written_off += lent - paid;
-            for i in tiles {
+            for (i, _) in tiles {
                 let t = &mut self.tiles[i];
                 t.version += 1;
                 t.mark_wet();
                 t.count();
+                (t.awake, t.still_s) = (true, 0.0);
                 let key = t.key;
                 self.rims_about(key);
             }
+            self.dirty = true;
         }
+    }
+
+    /// What is **left held** of a body beside the tile `i`, whose cells
+    /// have just become columns (or which has just come): held cells
+    /// with the simulation's own water on one side of them and no more
+    /// of the world's beyond are no rim - they are a spring, or a sink.
+    /// The whole of the test scene's lake, taken for a 30 m crater and
+    /// come to stand 8 cm low, kept three held cells 0.2 m deep in one
+    /// tile's corner and one in another's: under what a tile is taken
+    /// for, too shallow to strain, they gave 0.1 m3/s and 7 l/s without
+    /// end, and 213 of 237 tiles were stepped for good (`voxel
+    /// --lake-test 420 --dig 30`). So the tile and those beside it are
+    /// looked at: where the held cells of one go on into no more than
+    /// four tiles, each with a tile beyond every edge they come to
+    /// (asked of the tiles, at no cost: the rim of a lake is none such),
+    /// they are followed cell by cell, and a group of no more than a
+    /// quarter of a tile's worth is taken ([`Sheets::ponds`]). More than
+    /// that is no remnant: it gives enough to be taken for what it
+    /// gives, or is the reservoir a body judged as one still has.
+    fn remnants_about(&mut self, i: usize) {
+        let mut look: Vec<[i64; 2]> = Vec::new();
+        for j in std::iter::once(i as u32).chain(self.beside[i]) {
+            if j != NO && self.tiles[j as usize].held_n > 0 && self.few_held(j as usize) {
+                look.push(self.tiles[j as usize].key);
+            }
+        }
+        for key in look {
+            self.ponds(key, true);
+        }
+    }
+
+    /// (do the held cells of the tile `j` and of the tiles they go on
+    /// into lie in four tiles at the most, with a tile beyond every edge
+    /// they come to?)
+    fn few_held(&self, j: usize) -> bool {
+        let mut of = [j; 4];
+        let (mut n, mut at) = (1, 0);
+        while at < n {
+            let i = of[at];
+            at += 1;
+            for s in 0..4 {
+                if !self.tiles[i].edge_held[s] {
+                    continue;
+                }
+                let k = self.beside[i][s];
+                if k == NO {
+                    return false;
+                }
+                if self.tiles[k as usize].edge_held[s ^ 1] && !of[..n].contains(&(k as usize)) {
+                    if n == of.len() {
+                        return false;
+                    }
+                    of[n] = k as usize;
+                    n += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// The bodies of the world's are found again, by tiles ([`Group`]).
+    fn regroup(&mut self) {
+        self.dirty = false;
+        let n = self.tiles.len();
+        self.group.clear();
+        self.group.resize(n, NO);
+        self.groups.clear();
+        let mut front: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if self.group[start] != NO || self.tiles[start].body_n == 0 {
+                continue;
+            }
+            let id = self.groups.len() as u32;
+            let mut g = Group { closed: true, ..Group::default() };
+            self.group[start] = id;
+            front.push(start);
+            while let Some(i) = front.pop() {
+                let t = &self.tiles[i];
+                g.tiles += 1;
+                g.cells += t.body_n as u64;
+                g.held += t.held_n as u64;
+                g.sea |= t.sea;
+                g.lent += t.lent;
+                for s in 0..4 {
+                    if !t.edge_body[s] {
+                        continue;
+                    }
+                    let j = self.beside[i][s];
+                    if j == NO {
+                        g.closed = false;
+                    } else if self.group[j as usize] == NO && self.tiles[j as usize].edge_body[s ^ 1] {
+                        self.group[j as usize] = id;
+                        front.push(j as usize);
+                    }
+                }
+            }
+            // (once a sea, a sea: its tiles are let go again, and it is
+            // not to be measured anew for each that comes back)
+            g.sea |= g.tiles as usize > self.cfg.body_tiles;
+            self.groups.push(g);
+        }
+        for i in 0..n {
+            if self.group[i] != NO {
+                self.tiles[i].sea = self.groups[self.group[i] as usize].sea;
+            }
+        }
+    }
+
+    /// Is the tile `key` to be kept though nothing lies on it or moves
+    /// in it? It is while the body over it is being measured, or has
+    /// given what it may yet be taken for: a body judged as one
+    /// ([`SheetConfig::body_tiles`]) is known for what it is only while
+    /// its tiles are all here, and what its tiles have given is kept
+    /// with them. (Let go and asked for again, the 231 tiles of the
+    /// test scene's lake are 12 s of the threads that find ground.)
+    ///
+    /// And so is a tile beside one of those where that one's body comes
+    /// to their shared edge, body or no body of its own: it is what
+    /// says the body ends there. (Let go as dry land, the tile beyond a
+    /// shore that runs along a tile's edge left the lake no longer known
+    /// whole: it was asked for again, came, was let go again - and a
+    /// pond that lay against it was taken afresh each time it came: 172
+    /// tiles let go in half an hour of a lake at rest.)
+    pub fn keeps(&self, key: [i64; 2]) -> bool {
+        let Some(&i) = self.index.get(&key) else { return false };
+        let kept = |i: usize| {
+            let t = &self.tiles[i];
+            if t.body_n == 0 || t.sea {
+                return false;
+            }
+            // (not yet looked at since something changed: kept until it is)
+            if self.dirty || self.group.len() != self.tiles.len() || self.group[i] == NO {
+                return true;
+            }
+            self.groups[self.group[i] as usize].lent.abs() > self.measure_at()
+        };
+        kept(i) || (0..4).any(|s| self.beside[i][s] != NO && self.tiles[self.beside[i][s] as usize].edge_body[s ^ 1] && kept(self.beside[i][s] as usize))
+    }
+
+    /// What the tiles of a body that are here have given, all told,
+    /// when the rest of it is asked for (cubic metres): `release_m` over
+    /// the most cells a pond has - a body with fewer was taken whole
+    /// when it was armed, so none can be due to be taken for less. (A
+    /// spadeful dug at a lake's shore, 47 m3 into a 3 m crater, has
+    /// nothing asked for and nothing kept.)
+    fn measure_at(&self) -> f64 {
+        self.cfg.release_m as f64 * self.cfg.pond_cells.max(CELLS / 4) as f64 * self.area()
     }
 
     /// Take the world's body over the tile `key` now, whatever it has
@@ -977,16 +1229,44 @@ impl Sheets {
     /// tile has lent (or more by what it was lent), as far as would have
     /// had it taken for lending: so the taking makes no liquid that the
     /// body had already given.
+    ///
+    /// What it has lent beyond that stays lent: by the tiles of the body
+    /// still held beside it, where the body is judged as one (so that
+    /// the body, when it is taken, has given what it gave); in a sea it
+    /// is the sea's gain, written off.
     fn take(&mut self, i: usize) {
         let area = self.area();
         // (no more comes off it than would move it as far as has it taken)
         let share = self.cfg.release_m as f64 * self.tiles[i].held_n as f64 * area;
-        let t = &mut self.tiles[i];
-        if t.held_n == 0 {
+        if self.tiles[i].held_n == 0 {
             return;
         }
-        let want = t.lent.clamp(-share, share);
-        let drop = (want / (t.held_n as f64 * area)) as f32;
+        if self.dirty {
+            self.regroup();
+        }
+        let lent = self.tiles[i].lent;
+        let want = lent.clamp(-share, share);
+        let paid = self.columns(i, (want / (self.tiles[i].held_n as f64 * area)) as f32);
+        let rest = lent - paid;
+        // (a tile beside it, or failing that any of its body)
+        let heir = (0..4)
+            .filter(|&s| self.beside[i][s] != NO && self.tiles[i].edge_body[s] && self.tiles[self.beside[i][s] as usize].edge_body[s ^ 1])
+            .map(|s| self.beside[i][s] as usize)
+            .chain((0..self.tiles.len()).filter(|&j| self.group[j] == self.group[i]))
+            .find(|&j| j != i && self.tiles[j].held_n > 0);
+        match heir {
+            Some(j) if !self.tiles[i].sea => self.tiles[j].lent += rest,
+            _ => self.written_off += rest,
+        }
+        self.remnants_about(i);
+    }
+
+    /// Every held cell of the tile `i` becomes a column, `drop` lower
+    /// than the body stood (higher, if negative) or dry. Returns what
+    /// came off it so, cubic metres.
+    fn columns(&mut self, i: usize, drop: f32) -> f64 {
+        let area = self.area();
+        let t = &mut self.tiles[i];
         let (mut became, mut stood) = (0f64, 0f64);
         for c in 0..CELLS {
             if t.is_held(c) {
@@ -1000,7 +1280,6 @@ impl Sheets {
         }
         t.held = [0; TILE];
         self.released += became * area;
-        self.written_off += t.lent - (stood - became) * area;
         (t.lent, t.strain_s) = (0.0, 0.0);
         t.version += 1;
         t.mark_wet();
@@ -1008,6 +1287,28 @@ impl Sheets {
         (t.awake, t.still_s) = (true, 0.0);
         let key = t.key;
         self.rims_about(key);
+        self.dirty = true;
+        (stood - became) * area
+    }
+
+    /// The body `g` is taken whole: every held cell of every tile of it
+    /// becomes a column, each lower by what the body has lent over all
+    /// that is still held of it. (What its shallows cannot pay is the
+    /// body's gain, written off.)
+    fn take_whole(&mut self, g: u32) {
+        let area = self.area();
+        let body = self.groups[g as usize];
+        if body.held == 0 {
+            return;
+        }
+        let drop = (body.lent / (body.held as f64 * area)) as f32;
+        let mut paid = 0f64;
+        for i in 0..self.tiles.len() {
+            if self.group[i] == g && self.tiles[i].held_n > 0 {
+                paid += self.columns(i, drop);
+            }
+        }
+        self.written_off += body.lent - paid;
     }
 
     /// The tile `i` is given back: what was taken of the world's body in
@@ -1036,6 +1337,7 @@ impl Sheets {
         self.flux[i].qz.fill(0.0);
         let key = t.key;
         self.rims_about(key);
+        self.dirty = true;
     }
 
     /// The films of a tile that is falling asleep are drunk by the
@@ -1080,14 +1382,33 @@ impl Sheets {
         !t.awake && (self.steps.saturating_sub(t.slept)) as f32 * self.dt_last >= self.cfg.hold_after_s
     }
 
-    /// (who is beside whom: found again whenever a tile comes or goes)
-    fn neighbours(&mut self) {
-        self.beside.clear();
-        for t in &self.tiles {
-            self.beside.push(
-                [0, 1, 2, 3].map(|s| self.index.get(&[t.key[0] + SIDES[s][0], t.key[1] + SIDES[s][1]]).map_or(NO, |&j| j as u32)),
-            );
+    /// The tile at `i` has come, or been moved there: who is beside it
+    /// is found, and those beside it are told. (Who is beside whom used
+    /// to be found again over all the tiles for each one that came or
+    /// went - four lookups a tile there is, 59 us for each of 1,024
+    /// armed by hand and as much for each let go: a lake's tiles given
+    /// back and let go a hundred at once were some milliseconds of one
+    /// step. `voxel --sheet-bench` says what it is now.)
+    fn link(&mut self, i: usize) {
+        let key = self.tiles[i].key;
+        let mut beside = [NO; 4];
+        for s in 0..4 {
+            if let Some(&j) = self.index.get(&[key[0] + SIDES[s][0], key[1] + SIDES[s][1]]) {
+                beside[s] = j as u32;
+                self.beside[j][s ^ 1] = i as u32;
+            }
         }
+        self.beside[i] = beside;
+        self.dirty = true;
+    }
+
+    /// (is who is beside whom as the tiles' places say? For a test.)
+    pub fn beside_is_right(&self) -> bool {
+        self.beside.len() == self.tiles.len()
+            && self.tiles.iter().enumerate().all(|(i, t)| {
+                self.index.get(&t.key) == Some(&i)
+                    && (0..4).all(|s| self.beside[i][s] == self.index.get(&[t.key[0] + SIDES[s][0], t.key[1] + SIDES[s][1]]).map_or(NO, |&j| j as u32))
+            })
     }
 
     /// The held cells of a tile and of those beside it that have a
@@ -1136,12 +1457,23 @@ impl Sheets {
         let of_body = (0..CELLS).filter(|&c| t.body[c] > NONE && !t.is_cut(c)).map(|c| t.depth(c) as f64).sum::<f64>() * self.area();
         self.returned += of_body;
         self.lost += (0..CELLS).map(|c| t.depth(c) as f64).sum::<f64>() * self.area() - of_body;
+        // (what its held cells had given goes with it: the body's gain)
+        self.written_off += t.lent;
+        for s in 0..4 {
+            let j = self.beside[i][s];
+            if j != NO {
+                self.beside[j as usize][s ^ 1] = NO;
+            }
+        }
         self.tiles.swap_remove(i);
         self.flux.swap_remove(i);
+        self.beside.swap_remove(i);
         if i < self.tiles.len() {
+            // (the last tile has been moved into its place)
             self.index.insert(self.tiles[i].key, i);
+            self.link(i);
         }
-        self.neighbours();
+        self.dirty = true;
         self.rims_about(key);
     }
 
@@ -1300,18 +1632,23 @@ impl Sheets {
             let near = self.beside[i].iter().any(|&j| j != NO && self.tiles[j as usize].awake);
             self.stepped.push(t.awake || near);
         }
-        let (tiles, beside, stepped) = (&self.tiles, &self.beside, &self.stepped);
-        self.flux.par_iter_mut().enumerate().for_each(|(i, f)| {
-            if stepped[i] {
-                faces(i, f, tiles, beside, stepped, &k);
-            }
-        });
-        let flux = &self.flux;
-        self.tiles.par_iter_mut().enumerate().for_each(|(i, t)| {
-            if stepped[i] {
-                depths(i, t, flux, beside, stepped, &k);
-            }
-        });
+        // (with nothing to step, the tiles are not gone over at all:
+        // handing a thousand sleeping tiles to the threads and back was
+        // a tenth of a millisecond of a busy machine's step)
+        if self.stepped.iter().any(|&s| s) {
+            let (tiles, beside, stepped) = (&self.tiles, &self.beside, &self.stepped);
+            self.flux.par_iter_mut().enumerate().for_each(|(i, f)| {
+                if stepped[i] {
+                    faces(i, f, tiles, beside, stepped, &k);
+                }
+            });
+            let flux = &self.flux;
+            self.tiles.par_iter_mut().enumerate().for_each(|(i, t)| {
+                if stepped[i] {
+                    depths(i, t, flux, beside, stepped, &k);
+                }
+            });
+        }
 
         let mut note = StepNote::default();
         self.steps += 1;
@@ -1332,6 +1669,9 @@ impl Sheets {
             }
         }
         let forgets = 1.0 - (dt / cfg.trickle_s.max(dt)) as f64;
+        if self.dirty {
+            self.regroup();
+        }
         let mut asks: Vec<usize> = Vec::new();
         for i in 0..self.tiles.len() {
             if !self.stepped[i] {
@@ -1339,13 +1679,15 @@ impl Sheets {
             }
             let t = &mut self.tiles[i];
             if t.held_n > 0 {
-                t.lent = t.lent * forgets + (t.gave - t.took) * area as f64;
+                // (a trickle is forgotten only in a sea: of a body judged
+                // as one, all it has given counts)
+                t.lent = t.lent * if t.sea { forgets } else { 1.0 } + (t.gave - t.took) * area as f64;
                 t.strain_s = if self.strained[i] { t.strain_s + dt } else { fmax(t.strain_s - dt, 0.0) };
                 // (as over no less than a quarter of a tile: a tile with a
                 // corner of the lake in it passes what the lake beyond
                 // gives, and would be taken for a bucketful)
                 let over = t.held_n.max((CELLS / 4) as u32) as f64 * area as f64;
-                if t.lent.abs() > cfg.release_m as f64 * over || t.strain_s > cfg.strain_s {
+                if t.strain_s > cfg.strain_s || (t.sea && t.lent.abs() > cfg.release_m as f64 * over) {
                     asks.push(i);
                 }
             }
@@ -1405,6 +1747,55 @@ impl Sheets {
                 self.take(i);
             }
         }
+        // Bodies judged as one. (The tiles are as they were when the
+        // bodies were last found: none comes or goes within a step.)
+        self.sums();
+        let measure_at = self.measure_at();
+        let mut measured = Vec::new();
+        for g in 0..self.groups.len() as u32 {
+            let body = self.groups[g as usize];
+            if body.sea || body.held == 0 {
+                continue;
+            }
+            if body.closed {
+                // all of it is here: taken when it has given, all told,
+                // what would move all of it by `release_m`
+                if body.lent.abs() > cfg.release_m as f64 * body.cells as f64 * area as f64 {
+                    self.take_whole(g);
+                }
+            } else if body.lent.abs() > measure_at {
+                // not all here, and what is here of it has given what
+                // the least body that is no pond would be taken for: the
+                // rest of it is asked for, until it is known whole - or
+                // for a sea, if it goes on too far, or no tile comes for
+                // it any more
+                let of = |i: usize| self.group[i] == g;
+                let first = (0..self.tiles.len()).filter(|&i| of(i)).map(|i| self.tiles[i].key).min().unwrap();
+                let waited = match self.measured.iter().find(|m| m.0 == first) {
+                    Some(m) if m.1 == body.tiles => m.2 + dt,
+                    _ => 0.0,
+                };
+                if waited > cfg.measure_s {
+                    for i in 0..self.tiles.len() {
+                        if self.group[i] == g {
+                            self.tiles[i].sea = true;
+                        }
+                    }
+                    self.dirty = true;
+                    continue;
+                }
+                measured.push((first, body.tiles, waited));
+                for i in 0..self.tiles.len() {
+                    let t = &self.tiles[i];
+                    for s in 0..4 {
+                        if self.group[i] == g && t.edge_body[s] && self.beside[i][s] == NO {
+                            note.wants.push([t.key[0] + SIDES[s][0], t.key[1] + SIDES[s][1]]);
+                        }
+                    }
+                }
+            }
+        }
+        self.measured = measured;
         // Taken tiles that lie as the world gave them: held again.
         if self.steps % 32 == 0 {
             for i in 0..self.tiles.len() {
@@ -1421,7 +1812,31 @@ impl Sheets {
         note.wants.retain(|k| !self.index.contains_key(k));
         note.wants.sort_unstable();
         note.wants.dedup();
+        // (for whoever asks, before the next step, what is to be kept)
+        if self.dirty {
+            self.regroup();
+        }
         note
+    }
+
+    /// What each body's tiles have given, and how much of it is held,
+    /// added up again (the bodies themselves as they were last found).
+    fn sums(&mut self) {
+        if self.dirty || self.group.len() != self.tiles.len() {
+            self.regroup();
+            return;
+        }
+        for g in &mut self.groups {
+            (g.lent, g.held, g.cells) = (0.0, 0, 0);
+        }
+        for (i, t) in self.tiles.iter().enumerate() {
+            if self.group[i] != NO {
+                let g = &mut self.groups[self.group[i] as usize];
+                g.lent += t.lent;
+                g.held += t.held_n as u64;
+                g.cells += t.body_n as u64;
+            }
+        }
     }
 }
 
@@ -1762,7 +2177,9 @@ pub struct Sheeted {
     /// Whole tiles asked for and not in yet, and the step each ask of
     /// any kind was made in.
     asking: BTreeMap<[i64; 2], u64>,
-    out: Vec<u64>,
+    /// (every ask that is out: of which tile, made in what step, and
+    /// whether only to learn if the world has liquid there)
+    out: Vec<([i64; 2], u64, bool)>,
     /// What has come and is not yet due, or waits on a whole tile asked
     /// before it.
     come: Vec<Armed>,
@@ -1864,6 +2281,11 @@ pub struct SheetStats {
     /// long it waited.
     pub step_ms: f32,
     pub wait_ms: f32,
+    /// ... and of `step_ms`, what taking in the ground that had come
+    /// took (with the look for ponds each tile has), and the step of
+    /// the liquid itself.
+    pub in_ms: f32,
+    pub run_ms: f32,
     /// The longest any asking for ground has taken, on its own threads
     /// (milliseconds), and all of them together.
     pub arm_ms: f32,
@@ -1874,6 +2296,10 @@ pub struct SheetStats {
     pub asked_cells: u64,
     pub armed: u64,
     pub dropped: u64,
+    /// Steps in which a tile was wanted, no more might be kept, and
+    /// there was none to give up for it: liquid is standing at the
+    /// edge of what there are tiles for.
+    pub walled: u64,
 }
 
 impl Sheeted {
@@ -1926,15 +2352,24 @@ impl Sheeted {
 
     /// Ask the world, on another thread, for the ground under the cells
     /// `lo..hi` of the tile `key`, looking between two heights (voxels).
+    ///
+    /// `probe`: only to learn whether the world has liquid there - and
+    /// then three cells more all round are looked at, over the tile's
+    /// edge if they lie so (a body that near may run in). They used to
+    /// stop at the edge: a pit dug up to a tile's last column, with the
+    /// lake beginning in the next tile's first, was found to have no
+    /// liquid beside it, and stayed dry against the lake.
     fn ask(&mut self, grounds: &Grounds, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], y_hi: i64, y_lo: i64, probe: bool) {
         let (tx, grounds, cell, t, asked) = (self.tx.clone(), grounds.clone(), self.cell_vox, self.tile_vox(), self.steps);
-        self.out.push(asked);
+        self.out.push((key, asked, probe));
+        let more = if probe { 3 } else { 0 };
+        let n = [hi[0] - lo[0] + 2 * more, hi[1] - lo[1] + 2 * more];
         self.stats.asked += 1;
-        self.stats.asked_cells += ((hi[0] - lo[0]) * (hi[1] - lo[1])) as u64;
+        self.stats.asked_cells += (n[0] * n[1]) as u64;
         self.armers.spawn(move || {
             let began = std::time::Instant::now();
-            let (x0, z0) = (key[0] * t + lo[0] as i64 * cell, key[1] * t + lo[1] as i64 * cell);
-            let (ground, body, left) = grounds.tops_left(x0, z0, [hi[0] - lo[0], hi[1] - lo[1]], cell, y_hi, y_lo);
+            let (x0, z0) = (key[0] * t + (lo[0] as i64 - more as i64) * cell, key[1] * t + (lo[1] as i64 - more as i64) * cell);
+            let (ground, body, left) = grounds.tops_left(x0, z0, n, cell, y_hi, y_lo);
             let _ = tx.send(Armed { key, lo, hi, ground, body, left, asked, ms: began.elapsed().as_secs_f32() * 1e3, probe });
         });
     }
@@ -1944,7 +2379,7 @@ impl Sheeted {
     fn take_in(&mut self) -> f32 {
         let mut waited = 0.0;
         let got = |this: &mut Self, a: Armed| {
-            if let Some(i) = this.out.iter().position(|&s| s == a.asked) {
+            if let Some(i) = this.out.iter().position(|&o| o == (a.key, a.asked, a.probe)) {
                 this.out.swap_remove(i);
             }
             this.come.push(a);
@@ -1953,9 +2388,9 @@ impl Sheeted {
             got(self, a);
         }
         let due = |this: &Self, asked: u64| !this.waits || asked + this.arm_after <= this.steps;
-        if self.waits && self.out.iter().any(|&s| due(self, s)) {
+        if self.waits && self.out.iter().any(|o| due(self, o.1)) {
             let began = std::time::Instant::now();
-            while self.out.iter().any(|&s| due(self, s)) {
+            while self.out.iter().any(|o| due(self, o.1)) {
                 let Ok(a) = self.rx.recv() else { break };
                 got(self, a);
             }
@@ -1970,6 +2405,13 @@ impl Sheeted {
             // (a part of a tile whose whole has been asked for and has
             // not come waits for it)
             let early = !a.whole() && !a.probe && self.asking.get(&a.key).is_some_and(|&s| s <= a.asked);
+            // (... and so does whatever was asked of a tile after
+            // something that is still out. Stepping by the clock, what
+            // has come is taken in as it comes: a small part asked for
+            // later came back before a larger one asked earlier, which
+            // then laid its older ground over it - and that stayed
+            // until something else was dug there.)
+            let early = early || (!a.probe && self.out.iter().any(|&(key, asked, probe)| !probe && key == a.key && asked < a.asked));
             if !due(self, a.asked) || early {
                 i += 1;
                 continue;
@@ -2061,8 +2503,23 @@ impl Sheeted {
     /// world's body, lying as the world gave it (the world has its water
     /// as it stands: a pond armed because something was dug beside it,
     /// and never touched).
+    ///
+    /// Not a tile of a body that is being measured, or has given what
+    /// it may yet be taken for ([`Sheets::keeps`]).
     fn idle(&self, t: &Tile) -> bool {
-        !t.is_awake() && !self.fed(t.key) && (t.wet == 0 || self.sheets.rests_as_given(t.key))
+        self.spare(t) && !self.sheets.keeps(t.key)
+    }
+
+    /// (... idle but for that: what may be given up where no more tiles
+    /// may be had - the body's count of what it has given goes with it)
+    ///
+    /// Not a tile some of the world's body has been taken in and is not
+    /// there as the world gave it, though nothing lie on it at all: it
+    /// is the only word there is that the world's water is gone from
+    /// there. (Let go, the next touch arms it again from the world, the
+    /// body full as the world has it - made again.)
+    fn spare(&self, t: &Tile) -> bool {
+        !t.is_awake() && !self.fed(t.key) && ((t.wet == 0 && !t.taken()) || self.sheets.rests_as_given(t.key))
     }
 
     /// The world has changed under or beside tiles: the ground of the
@@ -2122,8 +2579,6 @@ impl Sheeted {
             } else if SIDES.iter().any(|d| self.sheets.tile([key[0] + d[0], key[1] + d[1]]).is_some_and(|t| t.wet > 0)) {
                 self.want(key, Some((y1 + 256, y0 - 512)));
             } else if !self.wanted.iter().any(|w| w.0 == key) {
-                // (three cells more all round: a body that near may run in)
-                let (lo, hi) = ([lo[0].saturating_sub(3), lo[1].saturating_sub(3)], [(hi[0] + 3).min(TILE), (hi[1] + 3).min(TILE)]);
                 let square = (key, [(lo[0] + hi[0]) / 16, (lo[1] + hi[1]) / 16]);
                 if self.dry.get(&square).is_none_or(|&until| until <= self.steps) {
                     // (and not asked again while this is out)
@@ -2145,15 +2600,34 @@ impl Sheeted {
                 continue;
             }
             if self.sheets.tiles().len() + self.asking.len() >= self.most_tiles {
-                let far = self
-                    .sheets
-                    .tiles()
-                    .iter()
-                    .filter(|t| self.idle(t))
-                    .max_by_key(|t| ((t.key[0] - key[0]).pow(2) + (t.key[1] - key[1]).pow(2), t.key))
-                    .map(|t| t.key);
+                // Not one that holds the world's body beside a tile it
+                // has been taken in: that is the rim of what is taken.
+                // (Any idle tile used to go, the furthest first: a held
+                // tile asleep at the far side of a taken lake is idle,
+                // and with it gone the lake had an edge with nothing
+                // beyond - which it asked for again at its next step,
+                // and another far tile went for that. Not "none that a
+                // wet tile lies beside", which a review proposed: the
+                // dry tiles a stream has left behind are just that, and
+                // with three tiles to its name the stream of the test
+                // stopped at the third.)
+                let lone = |t: &Tile| {
+                    t.held_cells() == 0 || !SIDES.iter().any(|d| self.sheets.tile([t.key[0] + d[0], t.key[1] + d[1]]).is_some_and(|n| n.taken()))
+                };
+                let furthest = |of: &dyn Fn(&Tile) -> bool| {
+                    self.sheets
+                        .tiles()
+                        .iter()
+                        .filter(|t| of(t) && lone(t))
+                        .max_by_key(|t| ((t.key[0] - key[0]).pow(2) + (t.key[1] - key[1]).pow(2), t.key))
+                        .map(|t| t.key)
+                };
+                // (an idle one; failing that, one kept only for what its
+                // body has given)
+                let far = furthest(&|t| self.idle(t)).or_else(|| furthest(&|t| self.spare(t)));
                 let Some(far) = far else {
                     // (none to give up: asked again when there is)
+                    self.stats.walled += 1;
                     self.wanted.push_front((key, band));
                     break;
                 };
@@ -2204,6 +2678,7 @@ impl Sheeted {
         let began = std::time::Instant::now();
         self.steps += 1;
         let waited = self.take_in();
+        let in_ms = began.elapsed().as_secs_f32() * 1e3 - waited;
         if !self.disturbed.is_empty() || !self.wanted.is_empty() {
             let grounds = voxels.grounds();
             self.changed(&grounds);
@@ -2246,7 +2721,9 @@ impl Sheeted {
                 i += 1;
             }
         }
+        let run = std::time::Instant::now();
         let note = self.sheets.step(dt);
+        let run_ms = run.elapsed().as_secs_f32() * 1e3;
         for key in note.wants {
             self.want(key, None);
         }
@@ -2259,6 +2736,8 @@ impl Sheeted {
             wet_cells: self.sheets.tiles().iter().map(|t| t.wet).sum(),
             step_ms: began.elapsed().as_secs_f32() * 1e3 - waited,
             wait_ms: waited,
+            in_ms,
+            run_ms,
             ..self.stats
         };
     }
