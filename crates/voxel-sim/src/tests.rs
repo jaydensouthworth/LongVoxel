@@ -3594,4 +3594,49 @@ mod sheets {
         let s = &sheeted.sheets;
         assert!(s.released - before < 0.5 && s.volume() < 0.5, "{} m3 of the tarn's {stood:.0} made again by a dig beside it; {} lying", s.released - before, s.volume());
     }
+
+    #[test]
+    fn a_shelf_of_a_lake_that_stands_low_is_not_held_again() {
+        // The lake of `what_is_left_held_of_a_lake...` again, taken and
+        // standing 5 cm low, but its shelf in the next tile only a
+        // centimetre and a half deep. Whether a taken tile lies as the
+        // world gave it is not asked of its shallows (a film creeps on a
+        // shelf long after everything is asleep) - so a tile that has
+        // nothing but shallows always did, and was held again, whatever
+        // the lake beside it: the shelf stood at the world's level over
+        // a lake 5 cm down and ran into it without end. (On the test
+        // scene: one such cell, 3 l/s through each of two faces, and
+        // four tiles of the lake stepped for as long as anyone looked:
+        // `voxel --lake-test 2400 --dig 30`.)
+        let mut s = Sheets::new(sea_cfg());
+        let n = TILE;
+        let gap = |z: usize| (30..33).contains(&z);
+        let lake: Vec<f32> = (0..n * n)
+            .map(|c| {
+                let (x, z) = (c % n, c / n);
+                if x == 0 || z == 0 || z == n - 1 || (x == n - 1 && !gap(z)) { 9.0 } else { 0.0 }
+            })
+            .collect();
+        let shelf: Vec<f32> = (0..n * n).map(|c| if c % n == 0 && gap(c / n) { 4.985 } else { 9.0 }).collect();
+        let over = |g: &[f32]| g.iter().map(|&g| if g > 5.0 { NONE } else { 5.0 }).collect::<Vec<f32>>();
+        s.arm([0, 0], lake.clone(), over(&lake));
+        s.arm([1, 0], shelf.clone(), over(&shelf));
+        assert!(s.take_tile([0, 0]));
+        for c in (0..n * n).filter(|&c| lake[c] < 5.0) {
+            s.pour((c % n) as f64 + 0.5, (c / n) as f64 + 0.5, -0.05);
+        }
+        let (mut most_held, mut slept) = (0, None);
+        for k in 0..300 * 60 {
+            s.step(1.0 / 60.0);
+            // (once it has been taken with the lake)
+            if k > 60 {
+                most_held = most_held.max(s.tile([1, 0]).unwrap().held_cells());
+            }
+            if s.awake() == 0 && slept.is_none() {
+                slept = Some(k / 60);
+            }
+        }
+        assert!(most_held == 0, "the shelf was held again over {most_held} cells, beside a lake standing at {:?} m; {:.2} m3 given", s.surface_at(32.5, 32.5), s.given);
+        assert!(slept.is_some() && s.awake() == 0 && s.given < 0.01, "asleep after {slept:?} s, {} tiles stepped at the end, {} m3 given", s.awake(), s.given);
+    }
 }

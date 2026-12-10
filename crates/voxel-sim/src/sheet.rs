@@ -34,12 +34,18 @@
 //! passed either way is kept count of ([`Sheets::given`],
 //! [`Sheets::taken`]). Taken, it is a column like any other, as deep as
 //! the body stood over its bed: the lake there can fall, rise and rock.
-//! A small body is taken whole when it is armed; a large one where
-//! liquid runs into it or out of it faster than a trickle, and as far as
-//! that goes - there is always a rim of held cells round what is taken,
-//! which waves leave by and do not come back from. What is taken and
-//! lies still again at the world's level is given back. See
-//! [`Sheets::step`] for the rule and its numbers.
+//! A small body is taken whole when it is armed. A larger one that
+//! lies within reach is one body: a reservoir to whatever runs out of
+//! it, taken only where a wave strains it, until it has given two
+//! centimetres of all of itself - and then taken whole, at once. One
+//! that goes on beyond reach is a sea, taken tile by tile where liquid
+//! runs into it or out of it faster than a trickle. There is always a
+//! rim of held cells or a shore round what is taken, which waves leave
+//! by and do not come back from. What is taken and lies still again at
+//! the world's level is given back; where the world's own water has
+//! been dug out of a body (a blast's ball of air), what is left of it
+//! is the simulation's for good. See [`Sheets::step`] for the rule and
+//! its numbers.
 //!
 //! This module is the liquid alone - cells, heights, a step. Where the
 //! ground's heights come from, and who draws the sheet and floats on it,
@@ -103,14 +109,24 @@ pub struct SheetConfig {
     /// and the lake let into a crater stood 2.7 m over its own level on
     /// the far wall.
     pub froude: f32,
-    /// A held tile of the world's body is taken when what it has given
-    /// (or been given), less what a trickle would have given in the
-    /// time, comes to this depth over its own cells (metres): it would
-    /// have moved so far had it been its own. Under half a voxel, so
-    /// that no border between held and taken shows as a step.
+    /// What is held of the world's body is taken when what it has given
+    /// (or been given) comes to this depth (metres) - it would have
+    /// moved so far had it been its own. Over what, depends: a body
+    /// that lies within reach is judged as one, by all that its tiles
+    /// have given over all its cells (`body_tiles`); in a sea each held
+    /// tile is judged alone, by what it has given over its own cells,
+    /// less what a trickle would have given in the time. Under half a
+    /// voxel, so that no border between held and taken shows as a step.
+    ///
+    /// (Tile by tile, how far a crater's taking reaches goes as the
+    /// square of its volume: each tile round it passes on what the next
+    /// gives and is taken for it in its turn, and they are refilled at a
+    /// trickle a tile. That was the only rule once; see `body_tiles`.)
     pub release_m: f32,
-    /// ... a trickle being what would move it by `release_m` in this
-    /// long (seconds): what it gives is forgotten at that rate.
+    /// ... a trickle being what would move a tile of a sea by
+    /// `release_m` in this long (seconds): what it gives is forgotten
+    /// at that rate. (Of a body judged as one nothing is forgotten: a
+    /// lake leaking under a trickle falls all the same.)
     pub trickle_s: f32,
     /// ... or when a column beside one of its cells has stood more than
     /// `release_m` off its level, through a way at least `strain_way_m`
@@ -221,6 +237,8 @@ pub struct Tile {
     rim8: [u8; TILE],
     /// Counts up every time a depth in it changes by anything to speak of.
     pub version: u64,
+    /// ... and every time any of its ground is found again.
+    arms: u64,
     /// Seconds since anything in it moved.
     still_s: f32,
     awake: bool,
@@ -774,6 +792,7 @@ impl Sheets {
                     wet8: [0; TILE],
                     rim8: [0; TILE],
                     version: 0,
+                    arms: 0,
                     still_s: 0.0,
                     awake: true,
                     wet: 0,
@@ -853,6 +872,7 @@ impl Sheets {
         self.taken += drowned * area;
         self.released += freed * area;
         t.version += 1;
+        t.arms += 1;
         t.mark_wet();
         t.count();
         self.dirty = true;
@@ -1587,22 +1607,71 @@ impl Sheets {
     ///
     /// No step is too long for it: a pipe counts for no deeper than a
     /// wave on it can cross half a cell in a step (92 m for metre cells
-    /// at 60 steps a second, 5 m at 10), and no face carries more than a
-    /// quarter of what its cell has.
+    /// at 60 steps a second, 2.5 m at 10), and no face carries more than
+    /// a quarter of what its cell has.
     ///
     /// **The world's bodies.** The face between a held cell and a column
-    /// is open water ([`open_face`]). A held tile keeps count of what its
-    /// cells have given less what they have taken, forgetting it at the
-    /// rate of a trickle; when that comes to [`SheetConfig::release_m`]
-    /// over its own cells - or a column has stood that far off its level
-    /// for half a second - it is taken ([`Sheets::take`]): its cells are
-    /// columns from then on. Not before the tiles beyond those of its
-    /// edges the body reaches are armed (they are asked for:
-    /// [`StepNote::wants`]), so that what is taken always has held cells
-    /// or a shore round it; where no more tiles may be had, it stays
-    /// held, and gives and takes without end as it did. A taken tile
-    /// asleep at the world's level is held again
-    /// ([`SheetConfig::hold_after_s`]).
+    /// is open water ([`open_face`]), and a held tile keeps count of what
+    /// its cells have given less what they have taken. Held cells become
+    /// columns - are taken - in four ways:
+    ///
+    /// - *A pond*, a body of no more than [`SheetConfig::pond_cells`]
+    ///   that lies wholly within armed tiles, whole when it is armed
+    ///   ([`Sheets::ponds`]).
+    /// - *By strain*, a tile: a column has stood
+    ///   [`SheetConfig::release_m`] off the level of one of its held
+    ///   cells for half a second, through a way a quarter of a metre
+    ///   deep - a wave too large to leave by it, the lip of a breach.
+    ///   So the taking goes as far as an inrush draws the surface down
+    ///   by two centimetres, and no further.
+    /// - *As one body*, all of it at once ([`Sheets::take_whole`]): a
+    ///   body that lies wholly within [`SheetConfig::body_tiles`] armed
+    ///   tiles, when what all its held tiles have given, with nothing
+    ///   forgotten, comes to `release_m` over all its cells. Each held
+    ///   cell is lowered by its share: nothing is made by the taking.
+    ///   Until then it is a reservoir. To know it whole the rest of it
+    ///   is asked for ([`StepNote::wants`]) once what is here of it has
+    ///   given what the least such body would be taken for, and its
+    ///   tiles are kept while it has that outstanding
+    ///   ([`Sheets::keeps`]).
+    /// - *Tile by tile*, in a sea - a body that goes on beyond
+    ///   `body_tiles`, or for which no tile has come in
+    ///   [`SheetConfig::measure_s`] (there are no more to be had): a
+    ///   held tile when what it alone has given, forgetting it at the
+    ///   rate of a trickle, comes to `release_m` over its own cells.
+    ///
+    /// A tile is taken only once the tiles beyond those of its edges the
+    /// body reaches are armed (they are asked for), so that what is
+    /// taken always has held cells or a shore round it; where no more
+    /// tiles may be had it stays held, and gives and takes without end.
+    /// What is left held of a body beside a tile just taken - a few
+    /// cells with nothing of the world's beyond them - is taken with it
+    /// ([`Sheets::remnants_about`]). A taken tile asleep at the world's
+    /// level is held again ([`SheetConfig::hold_after_s`]); one at rest
+    /// at another level stays taken, asleep.
+    ///
+    /// Why a body is judged as one. Tile by tile was the only rule, and
+    /// what a crater draws passes through the tiles round it: each was
+    /// taken for it in its turn, and refilled at a trickle a tile. On
+    /// the test scene's lake (231 tiles; `voxel --lake-test <s> --dig
+    /// <r>` at one shore), tiles of it taken at the most, and when
+    /// nothing was stepped any more:
+    ///
+    /// | crater | tile by tile | as one body |
+    /// |---|---|---|
+    /// | 8 m, 1,300 m3 | 39, 190 s | 35, 240 s |
+    /// | 12 m (the viewer's X), 4,100 m3 | 113, 420 s | 64, 240 s |
+    /// | 16 m, 10,100 m3 | 161, 133 stepped still at 900 s | 96, 400 s |
+    /// | 30 m, a twentieth of a metre of the lake | all 231; 196 stepped at 600 s and the last held cells giving for ever | all, at once when it had given 18,900 m3; 98 stepped at 900 s, 4 at 1,800 |
+    ///
+    /// (The tiles a crater's own inrush strains are most of what is
+    /// still taken: a 12 m hole at a shore draws the lake down by 2 cm
+    /// over some sixty tiles for a minute. And a lake leaking under a
+    /// trickle, which tile by tile never fell, falls: the test of it has
+    /// one of four tiles taken whole after 808 s at 0.4 m3/s.) The price
+    /// is the asking: the lake's 235 tiles, 12 s of the threads that
+    /// find ground, at the first crater over a few metres - and kept
+    /// from then on, 112 KB each, not stepped.
     ///
     /// Measured (`voxel --sheet-bench`: every cell wet and running, a
     /// Ryzen 7 9800X3D with other work on it): four million columns in
@@ -1641,8 +1710,14 @@ impl Sheets {
         // (with nothing to step, the tiles are not gone over at all:
         // handing a thousand sleeping tiles to the threads and back was
         // a tenth of a millisecond of a busy machine's step)
-        if self.stepped.iter().any(|&s| s) {
-            let (tiles, beside, stepped) = (&self.tiles, &self.beside, &self.stepped);
+        // (And with liquid in a few tiles only, they are gone over here
+        // and not handed to the threads: a tile is ten microseconds of
+        // one thread, and waking sixteen to share out a pond is more
+        // than that on a quiet machine and milliseconds on a busy one -
+        // the dearest steps of a run by the clock were those.)
+        let busy = (0..self.tiles.len()).filter(|&i| self.stepped[i] && (self.tiles[i].wet > 0 || self.tiles[i].rim8.iter().any(|&m| m != 0))).count();
+        let (tiles, beside, stepped) = (&self.tiles, &self.beside, &self.stepped);
+        if busy > 16 {
             self.flux.par_iter_mut().enumerate().for_each(|(i, f)| {
                 if stepped[i] {
                     faces(i, f, tiles, beside, stepped, &k);
@@ -1654,6 +1729,18 @@ impl Sheets {
                     depths(i, t, flux, beside, stepped, &k);
                 }
             });
+        } else if stepped.iter().any(|&s| s) {
+            for (i, f) in self.flux.iter_mut().enumerate() {
+                if stepped[i] {
+                    faces(i, f, tiles, beside, stepped, &k);
+                }
+            }
+            let flux = &self.flux;
+            for (i, t) in self.tiles.iter_mut().enumerate() {
+                if stepped[i] {
+                    depths(i, t, flux, beside, stepped, &k);
+                }
+            }
         }
 
         let mut note = StepNote::default();
@@ -1807,7 +1894,23 @@ impl Sheets {
             for i in 0..self.tiles.len() {
                 let t = &self.tiles[i];
                 if t.loose() && self.calm(t) && t.as_given(cfg.hold_dh_m, false) {
-                    let quiet = self.beside[i].iter().all(|&j| j == NO || !self.tiles[j as usize].awake);
+                    // None beside it awake - and none beside it, where
+                    // the body goes on over their shared edge, taken and
+                    // not itself lying as the world gave it. (Whether a
+                    // tile lies so is not asked of its shallows, so one
+                    // with nothing but a shelf always does: it was held
+                    // again beside a lake standing 7 cm low, and one
+                    // cell of shelf a centimetre and a half deep ran
+                    // into the lake at 3 l/s through each of two faces
+                    // for as long as anyone looked, four tiles stepped:
+                    // `voxel --lake-test 2400 --dig 30`.)
+                    let quiet = (0..4).all(|s| {
+                        let j = self.beside[i][s];
+                        j == NO || {
+                            let n = &self.tiles[j as usize];
+                            !n.awake && !(t.edge_body[s] && n.edge_body[s ^ 1] && n.loose() && !n.as_given(cfg.hold_dh_m, false))
+                        }
+                    });
                     if quiet {
                         self.give_back(i);
                     }
@@ -2296,8 +2399,10 @@ struct Shown {
     /// something in it has changed: a lake's worth of tiles taken and
     /// lying at the world's level were looked at at every step.)
     shot: Option<SheetShot>,
-    /// The tile's own count of changes when it was last looked at.
+    /// The tile's own count of changes when it was last looked at, and
+    /// of the times its ground had been found when the shot was made.
     seen: u64,
+    arms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2818,7 +2923,10 @@ impl Sheeted {
         let looked: Vec<(usize, Option<Option<SheetShot>>)> = (0..tiles.len())
             .into_par_iter()
             .filter(|&i| (tiles[i].wet > 0 || tiles[i].taken()) && shown.get(&tiles[i].key).is_none_or(|s| s.seen != tiles[i].version))
-            .map(|i| (i, picture(&tiles[i], shown.get(&tiles[i].key).and_then(|s| s.shot.as_ref()), cell_m)))
+            .map(|i| {
+                let was = shown.get(&tiles[i].key);
+                (i, picture(&tiles[i], was.and_then(|s| s.shot.as_ref()), was.is_some_and(|s| s.arms == tiles[i].arms), cell_m))
+            })
             .collect();
         for (i, new) in looked {
             let t = &tiles[i];
@@ -2827,13 +2935,13 @@ impl Sheeted {
                 None => self.shown.get_mut(&t.key).unwrap().seen = t.version,
                 // (nothing of it for anyone but the world to draw)
                 Some(None) => {
-                    let was = self.shown.insert(t.key, Shown { shot: None, seen: t.version });
+                    let was = self.shown.insert(t.key, Shown { shot: None, seen: t.version, arms: t.arms });
                     changed |= was.is_some_and(|w| w.shot.is_some());
                 }
                 Some(Some(mut shot)) => {
                     self.shots_made += 1;
                     shot.version = self.shots_made;
-                    self.shown.insert(t.key, Shown { shot: Some(shot), seen: t.version });
+                    self.shown.insert(t.key, Shown { shot: Some(shot), seen: t.version, arms: t.arms });
                     changed = true;
                 }
             }
@@ -2877,7 +2985,8 @@ impl Sheeted {
 /// (`was`). `None`: as it was shown - nothing would be drawn otherwise.
 /// `Some(None)`: there is nothing of it to draw (all its liquid is the
 /// world's, where the world has it). `Some(Some(..))`: this, anew.
-fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<SheetShot>> {
+/// `grounded`: its ground is as it was when `was` was made.
+fn picture(t: &Tile, was: Option<&SheetShot>, grounded: bool, cell_m: f32) -> Option<Option<SheetShot>> {
     let v = crate::VOXEL_M;
     let voxel = |h: f32| (h / v + 0.5).floor();
     // Has what was taken of the world's body left the world's level -
@@ -2919,19 +3028,58 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     // Is there anything of it for the simulation to draw - and is it as
     // it was shown? (Looked at before anything is made: most tiles that
     // are looked at have moved, and not by an eighth of a voxel.)
+    //
+    // Most of those have no body of the world's over them, and were
+    // shown before on the ground they have now: for them a look that
+    // asks nothing of bodies and depths. (Looking at the film bits and
+    // the depths the long way round, as below, was 5.2 ns a cell where
+    // the look had been 3.4 before it looked at them: 22 ms of one
+    // thread for four million cells all moving, from 14. With this, 8
+    // to 10 - and 1.3 ms on sixteen threads, from 1.9: `voxel
+    // --sheet-bench`, with RAYON_NUM_THREADS=1 for the first.)
+    if let (true, true, Some(w)) = (t.body_n == 0, grounded, was) {
+        if !w.taken && w.held.iter().all(|&m| m == 0) {
+            let (near, mut same) = (0.125 * v, true);
+            for z in 0..TILE {
+                let film = w.film[z];
+                for x in 0..TILE {
+                    let c = z * TILE + x;
+                    let (d, shown) = (t.d[c], w.top[c]);
+                    if d > 0.0 {
+                        let was_film = (film >> x) & 1 != 0;
+                        let thin = d < if was_film { 0.625 * v } else { 0.375 * v };
+                        same &= shown > NONE && (t.ground(c) + d - shown).abs() <= near && thin == was_film;
+                    } else {
+                        same &= !(shown > NONE);
+                    }
+                }
+                if !same {
+                    break;
+                }
+            }
+            if same {
+                return None;
+            }
+        }
+    }
     let (mut any, mut same) = (false, was.is_some_and(|w| w.taken == departed));
     for c in 0..CELLS {
         let (top, deep, held, thin) = show(c);
         any |= top > NONE && !held;
         if let (true, Some(w)) = (same, was) {
-            // (the surface, and the depth under it - which a dig under
-            // a held cell changes by metres while its surface is the
-            // body's level still - and both bits)
+            // (the surface and both bits - and, where the ground has
+            // been found again since, the depth under the surface: a
+            // dig under a held cell changes that by metres while the
+            // surface is the body's level still)
             let bit = |m: &[u64; TILE]| (m[c / TILE] >> (c % TILE)) & 1 != 0;
             same = bit(&w.held) == held
                 && bit(&w.film) == thin
                 && (top == w.top[c] || (top - w.top[c]).abs() <= 0.125 * v)
-                && (deep - w.deep[c]).abs() <= 0.5 * v;
+                && (grounded || (deep - w.deep[c]).abs() <= 0.5 * v);
+        } else if any {
+            // (another shot is to be made, and there is something to
+            // make it of: nothing more to learn here)
+            break;
         }
     }
     // (Nothing of it to draw - unless what was taken of the world's

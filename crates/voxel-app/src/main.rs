@@ -698,8 +698,10 @@ fn sheet_bench() -> Result<()> {
         let mut last: std::collections::HashMap<[i64; 2], u64> = Default::default();
         for _ in 0..300 {
             sheeted.sheets.step(1.0 / 60.0);
+            // (as after a step of the simulation: looked at, and the
+            // list copied for the snapshot if it is another)
             let t = std::time::Instant::now();
-            let shots = sheeted.shots();
+            let shots = if sheeted.show() { sheeted.shown().to_vec() } else { Vec::new() };
             let ms = t.elapsed().as_secs_f64() * 1e3;
             sum += ms;
             worst = worst.max(ms);
@@ -950,8 +952,9 @@ fn lake_test(
         st.tiles, st.awake, st.dropped,
     );
     log::info!(
-        "of the lake, at the most {most_taken} tiles were the simulation's at once, the furthest {far_taken:.0} m from the crater; the dearest step of the sheets while any were: {peak_ms:.2} ms; at the end {} are",
+        "of the lake, at the most {most_taken} tiles were the simulation's at once, the furthest {far_taken:.0} m from the crater; the dearest step of the sheets while any were: {peak_ms:.2} ms; at the end {} are, and {} have cells the crater was dug out of (the simulation's for good)",
         sim.world.resource::<Sheeted>().sheets.taken_tiles(),
+        sim.world.resource::<Sheeted>().sheets.dug_tiles(),
     );
     if by_clock {
         log::info!(
