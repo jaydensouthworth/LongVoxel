@@ -130,6 +130,11 @@ struct Args {
     /// `--dig-at x,y,z`: the dig is there (metres), not where the camera
     /// looks - to be looked at from wherever the camera is put.
     dig_at: Option<Vec3>,
+    /// `--dig-then x,y,z,r@s` (as often as wanted): a dig of r metres
+    /// there, s seconds of the simulation's time into a run without a
+    /// window - a second blast on the rim of the first, a crater under
+    /// what the first left lying.
+    dig_then: Vec<(Vec3, f32, f32)>,
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless).
     pour: f32,
@@ -216,6 +221,7 @@ fn parse_args() -> Args {
         dig_row: 1,
         dig: 0.0,
         dig_at: None,
+        dig_then: Vec::new(),
         pour: 0.0,
         bridge: 0.0,
         cloth: false,
@@ -311,6 +317,12 @@ fn parse_args() -> Args {
             "--dig-at" => {
                 let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
                 a.dig_at = Some(Vec3::new(v[0], v[1], v[2]));
+            }
+            "--dig-then" => {
+                let text = val();
+                let (dig, at) = text.split_once('@').expect("--dig-then x,y,z,r@seconds");
+                let v: Vec<f32> = dig.split(',').map(|x| x.parse().unwrap()).collect();
+                a.dig_then.push((Vec3::new(v[0], v[1], v[2]), v[3], at.parse().unwrap()));
             }
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
@@ -568,7 +580,7 @@ fn spring_test(
     // poured twice: the figures of e90f235 - 96,000 m3 in two minutes of
     // a 400 m3/s spring - were of water running at twice its speed.)
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
     let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 800.0) else {
@@ -856,7 +868,7 @@ fn lake_test(
     );
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
     // (LV_BY_CLOCK: stepped sixty times a second of the clock's time, as
     // the viewer's simulation is, and as there taking ground when it has
     // come and never waiting for it. The run takes as long as it says.)
@@ -1005,8 +1017,7 @@ fn hang_test(
     use voxel_engine::alpine::mat;
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
-    sim.world.resource_mut::<voxel_sim::rubble::Census>().keep = true;
+    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
     let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
     let v = VOXEL_SIZE_M;
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
@@ -1248,7 +1259,7 @@ fn hang_test(
         sim.step();
     }
     let census = sim.world.resource::<voxel_sim::rubble::Census>();
-    let hang = census.hanging(&*edits, &phase);
+    let hang = breaker.settled().map_or([0, 0], |s| s.hanging(&edits, &phase));
     let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
     say(
         census.moving == [0, 0] && census.unheld == [0, 0] && hang == [0, 0],
@@ -1274,8 +1285,7 @@ fn blast_test(
 ) -> Result<()> {
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
-    sim.world.resource_mut::<voxel_sim::rubble::Census>().keep = true;
+    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
     let began = std::time::Instant::now();
     let mut steps_all = 0u32;
     // (the most bodies there were at once - what is drawn - and of them
@@ -1285,6 +1295,9 @@ fn blast_test(
     let mut waited = 0f32;
     // (... and for digs' threads: see where)
     let mut dug_wait = 0f32;
+    // (every piece that broke off and was made a body, and every whole
+    // thing: each is to be written into the world in the end)
+    let (mut pieces_all, mut wholes_all) = (0usize, 0usize);
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
         // (the grids of gas that are shown: what making them took at
@@ -1344,6 +1357,8 @@ fn blast_test(
             }
         }
         steps_all += steps;
+        pieces_all += landed;
+        wholes_all += loose;
         let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
         let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
         log::info!(
@@ -1351,6 +1366,8 @@ fn blast_test(
             total / steps.max(1) as f32, dearest.0, dearest.1, shown_all / steps.max(1) as f32, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
         );
     };
+    // (each blast: its middle and its radius, voxels)
+    let mut blasts: Vec<([f64; 3], f64)> = Vec::new();
     for k in 0..n {
         let yaw = (yaw_deg + (k as f32 - (n as f32 - 1.0) * 0.5) * 7.0).to_radians();
         let (sp, cp) = pitch_deg.to_radians().sin_cos();
@@ -1361,6 +1378,7 @@ fn blast_test(
         };
         // (its dust and smoke are let out with its change: `Change::apply`)
         breaker.dig(hit, 12.0, 22.0, 240);
+        blasts.push(([hit.x, hit.y, hit.z].map(|v| (v / VOXEL_SIZE_M) as f64), (12.0 / VOXEL_SIZE_M) as f64));
         // (LV_BLAST_STEPS: so many steps from one blast to the next, not
         // two seconds of them - 20 is three blasts a second. A dig is a
         // thread's work, some tenths of a second of the clock's time,
@@ -1371,17 +1389,73 @@ fn blast_test(
     }
     run(&mut sim, &breaker, 600, "ten seconds on");
     let wall = began.elapsed().as_secs_f32();
-    log::info!(
-        "{} things that came down whole still lie as bodies; the edit layer holds {:?} (chunks, of mixed materials, shapes)",
-        sim.world.read::<voxel_sim::rubble::Fallen>().len(),
-        edits.read(|l| l.size()),
-    );
+    let (late_timed, steps_timed) = (late_all, steps_all);
+    // ... and, not timed: every dig heard out, and every body let come
+    // to rest (a minute at the most), for the count of what became of
+    // them.
+    let mut more = 0;
+    loop {
+        for change in breaker.fallen(more == 0) {
+            pieces_all += change.models.len();
+            wholes_all += change.wholes;
+            change.apply(&mut sim.world);
+        }
+        if more >= 3600 || (more >= 60 && sim.world.read::<voxel_sim::physics::RigidBody>().is_empty()) {
+            break;
+        }
+        sim.step();
+        more += 1;
+        // (the working out of where a fallen tree lies is a thread's)
+        if sim.world.read::<voxel_sim::rubble::Fallen>().iter().any(|(_, f)| f.stage == 1) {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+    }
+    let mut failed: Vec<String> = Vec::new();
+    {
+        let (poses, sleeps, bodies) = (
+            sim.world.read::<voxel_sim::physics::Pose>(),
+            sim.world.read::<voxel_sim::physics::Sleep>(),
+            sim.world.read::<voxel_sim::physics::RigidBody>(),
+        );
+        let fallen = sim.world.read::<voxel_sim::rubble::Fallen>();
+        log::info!(
+            "{:.1} s more, not timed, and {} bodies are left ({} of them things that came down whole); the edit layer holds {:?} (chunks, of mixed materials, shapes)",
+            more as f32 / 60.0,
+            bodies.len(),
+            fallen.len(),
+            edits.read(|l| l.size()),
+        );
+        for (e, b) in bodies.iter().take(12) {
+            let (Some(p), Some(s)) = (poses.get(e), sleeps.get(e)) else { continue };
+            let v = sim.world.get::<voxel_sim::physics::Velocity>(e).map_or((0.0, 0.0), |v| (v.lin.length(), v.ang.length()));
+            // (how it lies, and whether a dig is still afoot about it)
+            let lies = voxel_sim::physics::lies(&mut sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>(), p, &b.shape);
+            let at = [p.pos.x, p.pos.y, p.pos.z].map(|c| (c / VOXEL_SIZE_M as f64) as i64);
+            let afoot = edits.afoot(at.map(|c| c - 16), at.map(|c| c + 16));
+            let rubble = sim.world.get::<voxel_sim::rubble::Rubble>(e).map(|r| (r.asleep_s, r.age_s));
+            log::info!("    it lies {lies:?}; a dig afoot there: {afoot}; as rubble (seconds still, seconds old): {rubble:?}");
+            log::info!(
+                "  left: {} at {:.1},{:.1},{:.1}, {}, going {:.2} m/s and turning {:.2} rad/s{}",
+                if b.model >= voxel_engine::bodies::PREFAB_BASE { "a tree" } else { "a piece" },
+                p.pos.x,
+                p.pos.y,
+                p.pos.z,
+                if s.asleep { "asleep" } else { "awake" },
+                v.0,
+                v.1,
+                fallen.get(e).map_or(String::new(), |f| format!(", {:.0} s down, still {:.1} s", f.age_s, f.still_s)),
+            );
+        }
+        if !bodies.is_empty() {
+            failed.push(format!("{} bodies never came to rest", bodies.len()));
+        }
+    }
     {
         // what was written into the world: was any of it in the air, or
         // on the move - and does any of it hang now, over a later crater?
         let census = sim.world.resource::<voxel_sim::rubble::Census>();
         let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
-        let hang = census.hanging(&*edits, &phase);
+        let hang = breaker.settled().map_or([0, 0], |s| s.hanging(&edits, &phase));
         log::info!(
             "written into the world: {} pieces ({} moving, {} with nothing under them within two voxels, {} of those with nothing within half a metre; {} hang now) and {} things come down whole ({} moving, {} with nothing under them within two voxels, {} of those with nothing within half a metre; {} hang now); {} pieces and {} whole things more were taken away unwritten, for want of room",
             census.written[0], census.moving[0], census.unheld[0], census.adrift[0], hang[0],
@@ -1389,9 +1463,66 @@ fn blast_test(
             census.dropped[0], census.dropped[1],
         );
         log::info!(
-            "{} pieces and {} whole things were found still with nothing of the world under them, and woken instead of written",
-            census.refused[0], census.refused[1],
+            "{} pieces and {} whole things were found still with nothing of the world under them, and woken instead of written; {} whole things were written only after {} s down, lying less still than is asked at first; {} were written where nothing bore them under their middle, to come down again in pieces",
+            census.refused[0], census.refused[1], census.late, 20, census.broke,
         );
+        // (how the trees lie: how far from level, and how long each was
+        // a body)
+        let steep = census.lain.iter().filter(|l| l.1 > 0.75).count();
+        let longest = census.lain.iter().map(|l| l.2).fold(0f32, f32::max);
+        let mut ages: Vec<f32> = census.lain.iter().map(|l| l.2).collect();
+        ages.sort_by(|a, b| a.total_cmp(b));
+        log::info!(
+            "of the {} whole things written, {} lie steeper than 49 degrees (the hillside is of 33); they were bodies for {:.1} s at the middle, {:.1} s at the longest",
+            census.lain.len(),
+            steep,
+            ages.get(ages.len() / 2).copied().unwrap_or(0.0),
+            longest,
+        );
+        log::info!(
+            "{} pieces and {} whole things were made bodies: {} and {} of them are written, {} slots for pieces' models are free of {}",
+            pieces_all,
+            wholes_all,
+            census.written[0],
+            census.written[1],
+            breaker.slots().free(),
+            breaker.slots().len(),
+        );
+        // What the searches left: asked again of every blast's rim, with
+        // nothing taken to stand for being large - a thing that is not
+        // the ground and reaches none, a lump of the ground that is
+        // joined to nothing deep.
+        let left = voxel_sim::fracture::left_hanging(&edits, &phase, breaker.settled().map(|s| &**s), &blasts, &breaker.limits());
+        log::info!(
+            "left by the searches: {} things that are not the ground and reach none, {} lumps that are joined to nothing that stands{}",
+            left.0.len(),
+            left.1.len(),
+            left.0.iter().chain(&left.1).take(8).map(|t| format!("; {t}")).collect::<String>(),
+        );
+        if census.moving != [0, 0] || census.unheld != [0, 0] {
+            failed.push(format!("{:?} things were written moving, {:?} with nothing under them", census.moving, census.unheld));
+        }
+        if hang != [0, 0] {
+            failed.push(format!("{hang:?} things that were written hang now"));
+            for what in breaker.settled().map(|s| s.hangers(&edits, &phase)).unwrap_or_default().iter().take(6) {
+                log::info!("  hangs: {what}");
+            }
+            for (at, up, age) in &census.lain {
+                log::info!("  a tree was written at {:.1},{:.1},{:.1}: {:.0} degrees from level, {age:.1} s after it was cut", at[0], at[1], at[2], up.asin().to_degrees());
+            }
+        }
+        if census.dropped != [0, 0] {
+            failed.push(format!("{:?} bodies were taken away unwritten", census.dropped));
+        }
+        if !left.0.is_empty() || !left.1.is_empty() {
+            failed.push(format!("the searches left {} things and {} lumps of the ground hanging", left.0.len(), left.1.len()));
+        }
+        if census.written[0] as usize != pieces_all || census.written[1] as usize != wholes_all {
+            failed.push(format!(
+                "of {pieces_all} pieces and {wholes_all} whole things made bodies, {} and {} were written",
+                census.written[0], census.written[1]
+            ));
+        }
     }
     {
         let sleeps = sim.world.read::<voxel_sim::physics::Sleep>();
@@ -1400,15 +1531,16 @@ fn blast_test(
         log::info!("{wet} of {} bodies have liquid by them; liquid is on the move: {loose}", sleeps.len());
     }
     log::info!(
-        "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_all} steps of {steps_all} took longer than a sixtieth of a second"
+        "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_timed} steps of {steps_timed} took longer than a sixtieth of a second"
     );
     log::info!(
-        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid and {:.1} s for digs' threads: {}",
-        steps_all as f32 / 60.0,
+        "{steps_timed} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid and {:.1} s for digs' threads: {}",
+        steps_timed as f32 / 60.0,
         waited / 1e3,
         dug_wait / 1e3,
-        if wall - (waited + dug_wait) / 1e3 > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
+        if wall - (waited + dug_wait) / 1e3 > steps_timed as f32 / 60.0 { "it fell behind" } else { "it kept up" }
     );
+    anyhow::ensure!(failed.is_empty(), "FAILED: {}", failed.join("; "));
     Ok(())
 }
 
@@ -2857,7 +2989,7 @@ fn main() -> Result<()> {
     // breaks into pieces.
     let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
-    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
+    if args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         scene_sim::set_sky(&mut sim.world, env.sun_dir, scene_wind);
         renderer.set_body_models(&scene_sim::models(&library))?;
@@ -2867,10 +2999,12 @@ fn main() -> Result<()> {
         let settled = scene_sim::settling(&mut sim, edits.clone());
         let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+        // (one for every dig of the run: it keeps count of the slots
+        // its pieces' models are in)
+        let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), &registry, library.models.len())?;
         if args.pour > 0.0 {
             // (`--pour <r>`: a ball of water r metres in radius let go a
             // little over where the camera looks)
-            let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             match breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 200.0) {
                 Some((_, before)) => {
@@ -2885,7 +3019,6 @@ fn main() -> Result<()> {
         }
         // (`--dig-row <n>`: n of them side by side, a few degrees apart)
         for k in 0..if args.dig > 0.0 { args.dig_row.max(1) } else { 0 } {
-            let breaker = scene_sim::Breaker::new(edits.clone(), &registry, library.models.len())?;
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             let (sy, cy) = (args.yaw_deg + (k as f32 - (args.dig_row.max(1) as f32 - 1.0) * 0.5) * 6.0).to_radians().sin_cos();
             let dir = Vec3::new(cy * cp, sp, sy * cp);
@@ -3012,7 +3145,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        bodies_sim = Some((sim, library, settled));
+        bodies_sim = Some((sim, library, settled, breaker));
     }
     let mut body_list = Vec::new();
 
@@ -3097,6 +3230,7 @@ fn main() -> Result<()> {
     // how much of a pixel's wait between its samples the simulation
     // moves on is what shows of it in a picture traced sparsely)
     let sim_every: u32 = std::env::var("LV_SIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let dig_then = args.dig_then.clone();
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
         if frames_made > sim_after {
@@ -3104,8 +3238,45 @@ fn main() -> Result<()> {
                 renderer.burst(effect, at, scale);
             }
         }
-        if let Some((sim, library, settled)) = &mut bodies_sim {
+        if let Some((sim, library, settled, breaker)) = &mut bodies_sim {
             if frames_made > sim_after && frames_made <= sim_until && frames_made % sim_every == 0 {
+                // (`--dig-then`: the digs whose time has come)
+                let (now, half) = (sim.world.resource::<voxel_sim::app::Time>().step as f32 * sim.dt(), 0.5 * sim.dt());
+                for (at, radius, _) in dig_then.iter().filter(|d| d.2 >= now - half && d.2 < now + half) {
+                    breaker.dig(*at, *radius, (2.0 + 3.0 * radius).min(24.0), if *radius > 4.0 { 240 } else { 96 });
+                    scene_sim::let_out(&mut sim.world, *at + Vec3::Y * 0.2, *radius);
+                    for (name, scale) in scene_sim::dig_throws(*radius) {
+                        if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
+                            renderer.burst(*effect, [at.x as f64, at.y as f64 + 0.2, at.z as f64], scale);
+                        }
+                    }
+                    log::info!("at {now:.1} s: dug {radius:.1} m at {:.1},{:.1},{:.1}", at.x, at.y, at.z);
+                }
+                // What digs have done, and what the simulation says has
+                // lost the liquid that bore it (waited for: a run
+                // without a window is to be the same every time - what
+                // a dig cuts loose comes down some tenths of a second
+                // sooner here than it does for someone playing).
+                for change in breaker.fallen(true) {
+                    if change.nothing() {
+                        change.apply(&mut sim.world);
+                        continue;
+                    }
+                    for (slot, shape) in &change.models {
+                        let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
+                        if library.len() <= index {
+                            library.resize(index + 1, shape.clone());
+                        }
+                        library[index] = shape.clone();
+                    }
+                    streamer.rebuild(0, change.lo, change.hi);
+                    renderer.note_changed_box(change.lo, change.hi);
+                    scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| renderer.burst(e, at, scale));
+                    if change.dug.is_none() {
+                        log::info!("at {now:.1} s: cut loose: {} whole, and {} pieces", change.wholes, change.models.len());
+                    }
+                    change.apply(&mut sim.world);
+                }
                 // (the gases are shown about the eye)
                 let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
                 sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
@@ -3613,7 +3784,61 @@ fn main() -> Result<()> {
                 args.flicker, mean, vals[(n as f64 * 0.99) as usize], over2, over8
             );
         }
-        if let Some((sim, _, _)) = &bodies_sim {
+        if let Some((sim, _, _, breaker)) = &bodies_sim {
+            // (LV_SAY_LAIN: where each thing that came down whole was
+            // written, how far from level it lies and how long it was
+            // a body - to put a camera by one)
+            if std::env::var_os("LV_SAY_LAIN").is_some() && sim.world.has_resource::<voxel_sim::rubble::Census>() {
+                let census = sim.world.resource::<voxel_sim::rubble::Census>();
+                let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
+                for (at, up, age) in &census.lain {
+                    log::info!("a tree lies at {:.1},{:.1},{:.1}: {:.0} degrees from level, {age:.1} s after it was cut", at[0], at[1], at[2], up.asin().to_degrees());
+                }
+                let st = *sim.world.resource::<voxel_sim::physics::PhysStats>();
+                log::info!(
+                    "written: {:?} pieces and whole things ({:?} moving, {:?} with nothing under them; {:?} hang now); {} bodies are left ({} awake, {} of them whole things); {} slots free",
+                    census.written,
+                    census.moving,
+                    census.unheld,
+                    breaker.settled().map_or([0, 0], |s| s.hanging(&edits, &phase)),
+                    st.bodies,
+                    st.awake,
+                    sim.world.read::<voxel_sim::rubble::Fallen>().len(),
+                    breaker.slots().free(),
+                );
+            }
+            // (LV_PROBE=x,y,z,r: what stands within r metres of there
+            // that is not the ground - each column of it: where, from
+            // how high to how high, of what material, and whether it
+            // was put there since the world was made)
+            if let Some(v) = std::env::var("LV_PROBE").ok().map(|v| v.split(',').filter_map(|c| c.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 4) {
+                let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
+                let mut r = voxel_sim::fracture::Reader::over(&edits, &phase);
+                let c = [v[0], v[1], v[2]].map(|m| (m / VOXEL_SIZE_M as f64) as i64);
+                let n = (v[3] / VOXEL_SIZE_M as f64) as i64;
+                let mut said = 0;
+                for dz in (-n..=n).step_by(2) {
+                    for dx in (-n..=n).step_by(2) {
+                        let mut runs: Vec<(i64, i64, u8, bool)> = Vec::new();
+                        for dy in -n..=n {
+                            let p = [c[0] + dx, c[1] + dy, c[2] + dz];
+                            let (m, ground) = r.at(p);
+                            if m == 0 || ground || phase[m as usize] != voxel_sim::voxels::Phase::Solid {
+                                continue;
+                            }
+                            let edited = r.edited(p);
+                            match runs.last_mut() {
+                                Some(run) if run.1 == dy - 1 && run.2 == m && run.3 == edited => run.1 = dy,
+                                _ => runs.push((dy, dy, m, edited)),
+                            }
+                        }
+                        if !runs.is_empty() && said < 60 {
+                            said += 1;
+                            log::info!("probe: at {dx},{dz} voxels from there: {:?} (from, to, material, put there since)", runs);
+                        }
+                    }
+                }
+            }
             if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
                 let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
                 if flow.steps > 0 {

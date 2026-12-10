@@ -32,6 +32,10 @@ pub struct VoxelShape {
     /// flats and corners of the one and the boughs of the other (see
     /// `physics`, where a body is turned).
     pub roll: Vec3,
+    /// A long thing, its length along its own y - a felled tree: what
+    /// keeps it from turning about its other two axes (`roll`) keeps it
+    /// only as far as it lies. On end, nothing does: it goes over.
+    pub long: bool,
     /// How much harder it rubs on the world than what it is made of
     /// does (1: no harder): a felled tree's boughs dig in.
     pub grip: f32,
@@ -53,6 +57,12 @@ pub struct VoxelShape {
     /// Nothing of the body is further than this from its centre of mass.
     pub radius: f32,
 }
+
+/// How much harder a felled tree rubs on what it lies on than bark
+/// does, and how far (metres) from under its middle it is held against
+/// pivoting on a hump: see [`VoxelShape::as_felled`].
+const FELLED_GRIP: f32 = 2.0;
+const FELLED_PIVOT: f32 = 0.25;
 
 impl VoxelShape {
     /// A shape from a material per cell (0: none) and what a cubic metre
@@ -104,6 +114,7 @@ impl VoxelShape {
             inv_inertia: Mat3::IDENTITY,
             rubble: false,
             roll: Vec3::ZERO,
+            long: false,
             grip: 1.0,
             shell: Vec::new(),
             ball: 0.5 * size,
@@ -211,9 +222,16 @@ impl VoxelShape {
     /// asks) - of twenty-seven trees twelve blasts felled there, eight
     /// were still creeping down it ten seconds after the last, bodies
     /// all the while. A tree has boughs: they keep it from rolling
-    /// (`keel`), from pivoting on a hump (a quarter of a metre, about
-    /// its other axes: not so much that it could stand on its cut end),
-    /// and they dig in (it rubs twice as hard as bark).
+    /// (`keel`), from pivoting on a hump as it lies (a quarter of a
+    /// metre, about its other axes - as far as it lies: `long`), and
+    /// they dig in (it rubs twice as hard as bark).
+    ///
+    /// (Kept so from turning about those axes however it stood, a top
+    /// that came down on its cut end - the ground blown from under its
+    /// tree, or its trunk taken from under it - stayed standing there,
+    /// on the wall of the crater, and was written so: a quarter of a
+    /// metre is more than a trunk is through. Seen in the first
+    /// pictures of a second blast on the rim of a first, 2026-12-10.)
     ///
     /// (Felt with a ball for every cell of its surface, each looking at
     /// the 343 voxels round it, seventy-four felled trees were most of
@@ -230,8 +248,9 @@ impl VoxelShape {
             }
         }
         self.rubble = true;
-        self.roll = Vec3::new(0.25, keel, 0.25);
-        self.grip = 2.0;
+        self.roll = Vec3::new(FELLED_PIVOT, keel, FELLED_PIVOT);
+        self.long = true;
+        self.grip = FELLED_GRIP;
         self
     }
 
@@ -242,6 +261,25 @@ impl VoxelShape {
         let mut s = self.clone();
         s.grip = 1.0;
         s.roll = Vec3::new(0.0, s.roll.y, 0.0);
+        s
+    }
+
+    /// The same thing rubbing on nothing at all, wherever it touches:
+    /// what a felled tree is made when it has come to rest on end,
+    /// leaning on something - its foot slides out from under it.
+    pub fn slick(&self) -> Self {
+        let mut s = self.clone();
+        s.grip = 0.0;
+        s.roll = Vec3::new(0.0, s.roll.y, 0.0);
+        s
+    }
+
+    /// ... and with its hold again, as [`VoxelShape::as_felled`] gives
+    /// it.
+    pub fn hold(&self) -> Self {
+        let mut s = self.clone();
+        s.grip = FELLED_GRIP;
+        s.roll = Vec3::new(FELLED_PIVOT, s.roll.y, FELLED_PIVOT);
         s
     }
 
@@ -286,6 +324,27 @@ impl VoxelShape {
                 ((Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) + 0.5) * VOXEL_M, m)
             })
             .collect()
+    }
+
+    /// Of the voxels `own` of a tree (as [`VoxelShape::points_along`]
+    /// takes them; its length along y), those of its trunk: the ones
+    /// with its own over them and under them. A bough is a line of bark
+    /// one voxel through, a metre or two out from the trunk, and has
+    /// neither. If that leaves next to nothing - a thing that is all
+    /// boughs - all of them.
+    ///
+    /// For what a felled tree touches the world with. Of all its solid
+    /// voxels the furthest out are the tips of its boughs: it came to
+    /// rest on a few of those, its trunk a metre or two off the ground,
+    /// and was written so - a trunk in the air.
+    pub fn trunk_of(own: &[([i32; 3], u8)]) -> Vec<([i32; 3], u8)> {
+        let all: std::collections::HashSet<[i32; 3]> = own.iter().map(|v| v.0).collect();
+        let trunk: Vec<([i32; 3], u8)> = own
+            .iter()
+            .copied()
+            .filter(|(p, _)| all.contains(&[p[0], p[1] + 1, p[2]]) && all.contains(&[p[0], p[1] - 1, p[2]]))
+            .collect();
+        if trunk.len() >= 32 { trunk } else { own.to_vec() }
     }
 
     pub fn cuboid(size: [u32; 3], mat: u8, density: f32) -> Self {
