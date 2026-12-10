@@ -93,6 +93,7 @@ struct SwapCtx {
     /// What draws the simulation's bodies onto the frame.
     bodies: voxel_engine::bodies::BodyRenderer,
     gas: voxel_engine::gas::GasRenderer,
+    sheet: voxel_engine::sheet::SheetRenderer,
     extent: vk::Extent2D,
     render_done: Vec<vk::Semaphore>, // per swapchain image
     /// Can two images be held at once - one being drawn to while the one
@@ -205,6 +206,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         body_list: Vec::new(),
         bodies_most: (0, 0),
         gas_list: Vec::new(),
+        sheet_list: Vec::new(),
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
@@ -280,6 +282,7 @@ struct App {
     bodies_most: (usize, usize),
     /// The simulation's puffs of gas, as of this frame.
     gas_list: Vec<voxel_engine::gas::GasPuff>,
+    sheet_list: Vec<voxel_engine::sheet::SheetTile>,
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
@@ -342,6 +345,19 @@ impl App {
 
     /// M: a smoke pot where the camera looks (within 150 m) - a puff of
     /// hot smoke and nothing else, to watch a gas by itself.
+    /// A spring where the camera looks: water out of the ground there
+    /// from now on, three cubic metres a second (see `voxel_sim::sheet`).
+    fn spring(&mut self) {
+        let Some(sim) = &self.cfg.sim else { return };
+        match sim.breaker.look(self.cam.pos, self.cam.basis().z_axis, 300.0) {
+            Some((_, before)) => {
+                sim.spring(before + glam::Vec3::Y * 0.5, 3.0);
+                log::info!("a spring at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
+            }
+            None => log::info!("nothing within 300 m to set a spring on"),
+        }
+    }
+
     fn smoke_pot(&mut self) {
         let Some(sim) = &self.cfg.sim else { return };
         match sim.breaker.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
@@ -564,6 +580,10 @@ impl App {
                 gpu,
                 self.renderer.as_ref().context("renderer before swapchain")?.gas_image(),
             )?;
+            let sheet = voxel_engine::sheet::SheetRenderer::new(
+                gpu,
+                self.renderer.as_ref().context("renderer before swapchain")?.sheet_image(),
+            )?;
             if let Some(table) = &self.cfg.prefabs {
                 bodies.set_prefabs(gpu, table)?;
             }
@@ -581,6 +601,7 @@ impl App {
                 particles,
                 bodies,
                 gas,
+                sheet,
                 extent,
                 render_done,
                 two_held,
@@ -602,6 +623,7 @@ impl App {
                 swap.particles.destroy(gpu);
                 swap.bodies.destroy(gpu);
                 swap.gas.destroy(gpu);
+                swap.sheet.destroy(gpu);
                 swap.loader.destroy_swapchain(swap.swapchain, None);
             }
         }
@@ -775,6 +797,7 @@ impl App {
                         "L" => KeyCode::KeyL,
                         "O" => KeyCode::KeyO,
                         "M" => KeyCode::KeyM,
+                        "U" => KeyCode::KeyU,
                         "H" => KeyCode::KeyH,
                         "T" => KeyCode::KeyT,
                         "Y" => KeyCode::KeyY,
@@ -795,6 +818,7 @@ impl App {
                 KeyCode::KeyK => self.build_bridge(),
                 KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
                 KeyCode::KeyM => self.smoke_pot(),
+                KeyCode::KeyU => self.spring(),
                 KeyCode::KeyH => {
                     if let Some(sim) = &self.cfg.sim {
                         let ahead = self.cam.basis().z_axis;
@@ -962,7 +986,7 @@ impl App {
         // ... and the simulation's bodies, where they are at this moment
         self.body_list.clear();
         if let Some(sim) = &self.cfg.sim {
-            let st = sim.frame(self.cam.pos, &mut self.body_list, &mut self.gas_list);
+            let st = sim.frame(self.cam.pos, &mut self.body_list, &mut self.gas_list, &mut self.sheet_list);
             let by_liquid = self.body_list.iter().filter(|b| b.spare[1] > 0.5).count();
             self.bodies_most = (self.bodies_most.0.max(self.body_list.len()), self.bodies_most.1.max(by_liquid));
             // (rubble that came to rest is world again: draw it so)
@@ -1025,6 +1049,13 @@ impl App {
         let gases =
             self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list, renderer.height as f32);
         renderer.set_gases(gases);
+        let sheets = self.swap.as_mut().unwrap().sheet.prepare(
+            gas_parity,
+            [eye.x as f64, eye.y as f64, eye.z as f64],
+            &self.sheet_list,
+            voxel_engine::alpine::mat::WATER,
+        );
+        renderer.set_sheets(sheets);
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 
@@ -1100,6 +1131,7 @@ impl App {
             // (the cells of the puffs of gas that have changed, before
             // the passes that read them)
             swap.gas.record_sends(d, cb, gas_parity);
+            swap.sheet.record_sends(d, cb, gas_parity);
             let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws)
             })?;
@@ -1664,6 +1696,7 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyK => self.build_bridge(),
                                 KeyCode::KeyL | KeyCode::KeyO => self.soft_thing(code),
                                 KeyCode::KeyM => self.smoke_pot(),
+                                KeyCode::KeyU => self.spring(),
                                 KeyCode::KeyJ => {
                                     if let Some(sim) = &self.cfg.sim {
                                         sim.clear();

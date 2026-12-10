@@ -79,6 +79,22 @@ pub struct FrameParams {
     pub gas_more: [[f32; 4]; 8],
     pub gas_inner_lo: [[f32; 4]; 8],
     pub gas_inner_hi: [[f32; 4]; 8],
+    pub sheet_n: [f32; 4],
+    pub sheet_lo: [[f32; 4]; 32],
+    pub sheet_hi: [[f32; 4]; 32],
+}
+
+/// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's
+/// worth, from `sheet::SheetRenderer::prepare`.
+#[derive(Clone, Copy, Default)]
+pub struct SheetParams {
+    /// x = how many tiles, y = a cell's edge (m), z = the liquid's material
+    pub n: [f32; 4],
+    /// xyz = a tile's low corner from the eye (m), at its lowest surface;
+    /// w = its place in the image
+    pub lo: [[f32; 4]; 32],
+    /// x = its highest surface from the eye (m)
+    pub hi: [[f32; 4]; 32],
 }
 
 /// Puffs of gas as the shaders take them (weather.glsl, `gasAffine`): a

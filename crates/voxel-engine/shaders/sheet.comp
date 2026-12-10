@@ -1,0 +1,139 @@
+#version 460
+// Liquid that lies on the ground in sheets (voxel-sim's sheet.rs: a
+// column of it to each cell of ground), laid into the frame.
+//
+// It is not in the tree the rays walk: a flood is level with one thing
+// this step and another the next, over thousands of cells, and a tree
+// built again for each would be seconds behind it. What is kept of it is
+// the height of its surface over each cell of the tiles it lies on, in
+// an image; and this pass, after the rays, asks of each ray whether it
+// came down through such a surface before it met what it met. If it did,
+// its sample is made what the trace pass would have made of a ray that
+// met water in the tree: the surface is what the eye meets first (its
+// depth, for the history and for the rays of the next frame), and how
+// far it went through the liquid to the bed is written beside it. From
+// there on nothing knows the difference - the shading pass tints the bed
+// by the water over it, the mirrored rays are sent off its top, a body
+// seen through it is seen through water.
+//
+// A column is a block: flat on top, as high as its cell's surface, with
+// sides where the next stands lower. (Not bent at the surface as a ray
+// into the tree's water is: the ray had gone on by then.)
+
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+#include "frame.glsl"
+
+layout(binding = 5, r32f) uniform image2D tImg;
+layout(binding = 27, r32f) uniform image2D tRay;
+layout(binding = 8, rgba32ui) uniform uimage2D gbuf;
+layout(binding = 37, r32f) uniform readonly image2D sheetTop;
+
+struct RayEntry {
+    uint pix;
+    float tStart;
+    float tGap0;
+    float tGap1;
+};
+layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
+layout(push_constant) uniform PassParams {
+    uint rayBase; // list mode: first entry
+    uint list;    // 0: the traced grid; 1: a ray list (the holes)
+} pp;
+
+const float TILE = 64.0;
+const int ACROSS = 8;
+
+void main() {
+    uvec2 pix;
+    ivec2 gAt;
+    if (pp.list != 0u) {
+        uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
+        uint e = rays[pp.rayBase + i].pix;
+        if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
+        if (e == 0xFFFFFFFFu) return;
+        pix = uvec2(e & 0xFFFu, e >> 16);
+        gAt = gbufHole(i);
+    } else {
+        pix = tracedPixel(gl_GlobalInvocationID.xy);
+        gAt = ivec2(gl_GlobalInvocationID.xy);
+    }
+    uvec2 res = uvec2(pc.params.zw);
+    if (pix.x >= res.x || pix.y >= res.y) return;
+
+    // how far the ray went (voxels): to what it met, or to the surface of
+    // the tree's own water if it came to that first
+    float tSeen = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
+    if (tSeen > 1e29) return;
+    vec3 dir = pixelRay(pix);
+    float tEnd = tSeen * VOXEL_M;
+    float cell = pc.sheetN.y, side = cell * TILE;
+    vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
+
+    float tWater = 1e30;
+    bool top = false;
+    int n = int(pc.sheetN.x);
+    for (int k = 0; k < n; k++) {
+        // the tile's box: its square, from its lowest surface to its highest
+        vec3 lo = pc.sheetLo[k].xyz;
+        vec3 hi = vec3(lo.x + side, pc.sheetHi[k].x, lo.z + side);
+        vec3 ta = lo * inv, tb = hi * inv;
+        vec3 tn = min(ta, tb), tf = max(ta, tb);
+        // (down to the box's floor or not: a ray that comes in under the
+        // highest surface may be in a column already - the box is open
+        // below, to as far as the ray went)
+        float t0 = max(max(tn.x, tn.z), 0.0);
+        float t1 = min(min(tf.x, tf.z), min(tEnd, tWater));
+        if (dir.y > 0.0) t1 = min(t1, tf.y); else t0 = max(t0, tn.y);
+        if (t1 <= t0) continue;
+        int slot = int(pc.sheetLo[k].w);
+        ivec2 at = ivec2((slot % ACROSS) * 64, (slot / ACROSS) * 64);
+        // the cells along it
+        vec2 g0 = -lo.xz / cell, gd = dir.xz / cell;
+        vec2 ginv = 1.0 / (gd + vec2(equal(gd, vec2(0.0))) * 1e-9);
+        vec2 stepTo = vec2(greaterThan(gd, vec2(0.0)));
+        float t = t0 + 1e-4;
+        bool above = true; // the ray has been over the liquid so far
+        for (int i = 0; i < 200 && t < t1; i++) {
+            ivec2 c = clamp(ivec2(floor(g0 + gd * t)), ivec2(0), ivec2(63));
+            vec2 tx = (vec2(c) + stepTo - g0) * ginv;
+            float tOut = min(min(tx.x, tx.y), t1);
+            float s = imageLoad(sheetTop, at + c).r;
+            if (s > -1e29) {
+                // (its surface, from the eye)
+                float rel = s - pc.pos.y;
+                float yIn = dir.y * t, yOut = dir.y * tOut;
+                if (yIn <= rel) {
+                    // in at its side - if the ray was over liquid until
+                    // here. (Begun inside it: the eye is in the sheet,
+                    // and that is not drawn.)
+                    if (i > 0 || t0 > 1e-3) {
+                        tWater = t;
+                        top = false;
+                    }
+                    break;
+                }
+                if (yOut < rel) {
+                    tWater = rel * inv.y;
+                    top = true;
+                    break;
+                }
+            }
+            t = tOut + 1e-4;
+        }
+    }
+    // (not where it would be a skin on what the ray met)
+    if (tWater >= tEnd - 0.5 * VOXEL_M) return;
+
+    uvec4 g = imageLoad(gbuf, gAt);
+    // (the tree's own water, met first, stays what it is)
+    if (((g.a >> 12) & 1023u) != 0u) return;
+    float tw = tWater / VOXEL_M;
+    uint word = packClear(tw, tSeen - tw, uint(pc.sheetN.z), top);
+    g.a = (g.a & ~((1023u << 12) | (0xFFu << 22) | (1u << 30))) | word;
+    imageStore(gbuf, gAt, g);
+    if (pp.list != 0u) imageStore(tImg, ivec2(pix), vec4(tw));
+    else imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(tw) & ~1u)));
+}

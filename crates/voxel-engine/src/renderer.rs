@@ -32,7 +32,7 @@ const REQ_STRIDE: u64 = 48;
 const REQ_HEADER: u64 = 16;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
-const UBO_SLOT: u64 = 2048;
+const UBO_SLOT: u64 = 4096;
 // (the frame's parameters fit in it: they outgrew 1024 once, and that was
 // a write past the buffer's end)
 const _: () = assert!(std::mem::size_of::<FrameParams>() as u64 <= UBO_SLOT);
@@ -152,6 +152,9 @@ pub struct TraceRenderer {
     /// pass that sends a ray up off it for each (mirror.glsl).
     mirror_buf: Buffer,
     mirror_list_pipeline: vk::Pipeline,
+    sheet_pipeline: vk::Pipeline,
+    sheet_top: Image,
+    sheets: crate::types::SheetParams,
     mirror_pipeline: vk::Pipeline,
     beam_buf: Buffer,
     frame_ubo: Buffer,
@@ -317,6 +320,15 @@ impl TraceRenderer {
             )?;
             let mirror_far =
                 gpu.create_storage_image("mirror-search", width, height, vk::Format::R32_SFLOAT, t_usage)?;
+            // (liquid lying in sheets: the surface over each cell of the
+            // tiles shown - sheet.rs)
+            let sheet_top = gpu.create_storage_image(
+                "sheet-top",
+                crate::sheet::SHEET_TILE * crate::sheet::SHEET_ACROSS,
+                crate::sheet::SHEET_TILE * crate::sheet::SHEET_DOWN,
+                vk::Format::R32_SFLOAT,
+                t_usage,
+            )?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
@@ -429,7 +441,7 @@ impl TraceRenderer {
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
-            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36];
+            let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
@@ -575,6 +587,7 @@ impl TraceRenderer {
                     (8, img(gbuf.view)),
                     (34, img(gbuf_mirror.view)),
                     (36, img(mirror_far.view)),
+                    (37, img(sheet_top.view)),
                     (11, img(ray_color.view)),
                     (27, img(ray_t.view)),
                     (14, img(shaded.view)),
@@ -729,6 +742,7 @@ impl TraceRenderer {
             let trace_sway_pipeline = make_pipeline(gpu, shaders::TRACE_SWAY, (64, 1))?;
             let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
             let mirror_list_pipeline = make_pipeline(gpu, shaders::MIRROR_LIST, (16, 8))?;
+            let sheet_pipeline = make_pipeline(gpu, shaders::SHEET, (16, 8))?;
             let mirror_pipeline = make_pipeline(gpu, shaders::MIRROR, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
             let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
@@ -759,6 +773,9 @@ impl TraceRenderer {
                 mirror_far,
                 mirror_buf,
                 mirror_list_pipeline,
+                sheet_pipeline,
+                sheet_top,
+                sheets: Default::default(),
                 mirror_pipeline,
                 beam_buf,
                 frame_ubo,
@@ -900,6 +917,18 @@ impl TraceRenderer {
     /// The puffs of gas the next frame draws (see `gas::GasRenderer`).
     pub fn set_gases(&mut self, gases: crate::types::GasParams) {
         self.gases = gases;
+    }
+
+    /// The liquid lying in sheets that the next frame draws (see
+    /// `sheet::SheetRenderer`).
+    pub fn set_sheets(&mut self, sheets: crate::types::SheetParams) {
+        self.sheets = sheets;
+    }
+
+    /// The image the sheets' surfaces are kept in: `sheet::SheetRenderer`
+    /// writes it.
+    pub fn sheet_image(&self) -> vk::Image {
+        self.sheet_top.raw
     }
 
     /// The image the puffs' cells are kept in: `gas::GasRenderer` writes it.
@@ -1232,6 +1261,9 @@ impl TraceRenderer {
             gas_more: self.gases.more,
             gas_inner_lo: self.gases.inner_lo,
             gas_inner_hi: self.gases.inner_hi,
+            sheet_n: self.sheets.n,
+            sheet_lo: self.sheets.lo,
+            sheet_hi: self.sheets.hi,
         }
     }
 
@@ -1568,6 +1600,17 @@ impl TraceRenderer {
             list_params(hole_base, 1);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
             compute_to_compute();
+            // Liquid lying in sheets is laid into what the rays found
+            // (sheet.comp): over the traced grid and the holes, and only
+            // when there is any.
+            if self.sheets.n[0] > 0.0 {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sheet_pipeline);
+                list_params(0, 0);
+                d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
+                list_params(hole_base, 1);
+                d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
+                compute_to_compute();
+            }
             // What water mirrors: the rays that met such a surface are
             // listed (over the traced grid and the holes, as the shade
             // pass goes), and a ray is sent up off it for each - none,
@@ -1782,6 +1825,7 @@ impl TraceRenderer {
                 self.trace_sway_pipeline,
                 self.light_pipeline,
                 self.mirror_list_pipeline,
+                self.sheet_pipeline,
                 self.mirror_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
@@ -1818,6 +1862,7 @@ impl TraceRenderer {
             self.gbuf,
             self.gbuf_mirror,
             self.mirror_far,
+            self.sheet_top,
             self.t_hold,
         ] {
             gpu.destroy_image(img);

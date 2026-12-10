@@ -4,6 +4,7 @@ use crate::effects::Effects;
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::bodies::{BodyInstance, BodyRenderer};
 use crate::gas::{GasPuff, GasRenderer, GasView};
+use crate::sheet::{SheetRenderer, SheetTile};
 use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
@@ -20,6 +21,10 @@ pub struct HeadlessRenderer {
     bodies: BodyRenderer,
     gas: GasRenderer,
     gas_list: Vec<GasPuff>,
+    sheet: SheetRenderer,
+    sheet_list: Vec<SheetTile>,
+    /// What the liquid lying in sheets is (the scene's table).
+    pub sheet_material: u8,
     /// The bodies to draw over the next frame (see `set_bodies`).
     body_list: Vec<BodyInstance>,
     /// The frame with its effects drawn over it, when it had any (the
@@ -134,6 +139,7 @@ impl HeadlessRenderer {
         let particles = ParticleRenderer::new(gpu, inner.set_layout(), HDR)?;
         let bodies = BodyRenderer::new(gpu, inner.set_layout(), HDR, vk::Extent2D { width, height })?;
         let gas = GasRenderer::new(gpu, inner.gas_image())?;
+        let sheet = SheetRenderer::new(gpu, inner.sheet_image())?;
         let present = gpu.create_storage_image(
             "hl-present",
             width,
@@ -151,6 +157,9 @@ impl HeadlessRenderer {
             bodies,
             gas,
             gas_list: Vec::new(),
+            sheet,
+            sheet_list: Vec::new(),
+            sheet_material: 0,
             body_list: Vec::new(),
             present,
             overlaid: false,
@@ -193,6 +202,11 @@ impl HeadlessRenderer {
         self.gas_list = puffs;
     }
 
+    /// The tiles of liquid lying in sheets to draw from now on.
+    pub fn set_sheets(&mut self, tiles: Vec<SheetTile>) {
+        self.sheet_list = tiles;
+    }
+
     fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
         let p = setup.camera.pos;
         let draws = self.particles.prepare(
@@ -225,10 +239,14 @@ impl HeadlessRenderer {
         let gases = self.gas.prepare(gas_parity, &view, &self.gas_list, self.inner.height as f32);
         self.inner.set_gases(gases);
         let gas = &self.gas;
+        let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
+        self.inner.set_sheets(sheets);
+        let sheet = &self.sheet;
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             gas.record_sends(d, cb, gas_parity);
+            sheet.record_sends(d, cb, gas_parity);
             recorded = inner.record_beside(d, cb, setup, true, |parity, set| {
                 particles.record_sim(d, cb, set, parity, frame, &draws)
             });
@@ -273,6 +291,9 @@ impl HeadlessRenderer {
         let gases = self.gas.prepare(gas_parity, &view, &self.gas_list, self.inner.height as f32);
         self.inner.set_gases(gases);
         let gas = &self.gas;
+        let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
+        self.inner.set_sheets(sheets);
+        let sheet = &self.sheet;
         let inner = &mut self.inner;
         if !packets.is_empty() {
             inner.note_world_changed();
@@ -280,6 +301,7 @@ impl HeadlessRenderer {
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             gas.record_sends(d, cb, gas_parity);
+            sheet.record_sends(d, cb, gas_parity);
             recorded = world
                 .record_packets(d, cb, 0, packets)
                 .and_then(|()| {
@@ -353,6 +375,7 @@ impl HeadlessRenderer {
         self.particles.destroy(gpu);
         self.bodies.destroy(gpu);
         self.gas.destroy(gpu);
+        self.sheet.destroy(gpu);
         self.inner.destroy(gpu);
         gpu.destroy_buffer(self.readback);
         gpu.destroy_image(self.present);

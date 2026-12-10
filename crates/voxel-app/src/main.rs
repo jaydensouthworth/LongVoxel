@@ -109,6 +109,9 @@ struct Args {
     spring_test: f32,
     /// ... so many cubic metres a second (`--spring <m3/s>`).
     spring: f32,
+    /// `--spring-at x,y,z`: a spring there (metres) from the first step of
+    /// a run without a window, of `--spring` cubic metres a second.
+    spring_at: Option<Vec3>,
     /// `--dig-row <n>`: `--dig` n times over, side by side.
     dig_row: u32,
     dig: f32,
@@ -192,6 +195,7 @@ fn parse_args() -> Args {
         blast_test: 0,
         spring_test: 0.0,
         spring: 3.0,
+        spring_at: None,
         dig_row: 1,
         dig: 0.0,
         dig_at: None,
@@ -277,6 +281,10 @@ fn parse_args() -> Args {
             "--blast-test" => a.blast_test = val().parse().unwrap(),
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
+            "--spring-at" => {
+                let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
+                a.spring_at = Some(Vec3::new(v[0], v[1], v[2]));
+            }
             "--dig-row" => a.dig_row = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--dig-at" => {
@@ -1428,6 +1436,7 @@ fn main() -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
+    renderer.sheet_material = voxel_engine::alpine::mat::WATER;
     renderer.inner.bind_world(
         &gpu,
         &gpu_world.nodes,
@@ -1452,7 +1461,7 @@ fn main() -> Result<()> {
     // breaks into pieces.
     let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
-    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump {
+    if args.bodies > 0 || args.dig > 0.0 || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
         let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
         scene_sim::set_sky(&mut sim.world, env.sun_dir, scene_wind);
         renderer.set_body_models(&scene_sim::models(&library))?;
@@ -1543,6 +1552,10 @@ fn main() -> Result<()> {
         }
         if args.lump {
             scene_sim::drop_lump(&mut sim.world, &library, cam_pos + ahead * 6.0 + Vec3::new(-sy, 0.0, cy) * 2.5 + Vec3::Y * 1.0);
+        }
+        if let Some(at) = args.spring_at {
+            scene_sim::spring(&mut sim.world, at, args.spring);
+            log::info!("a spring of {} m3/s at {:.0},{:.0},{:.0}", args.spring, at.x, at.y, at.z);
         }
         let library = models;
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
@@ -1717,6 +1730,7 @@ fn main() -> Result<()> {
             if std::env::var_os("LV_NO_GAS_DRAW").is_none() {
                 renderer.set_gases(scene_sim::puffs(&out.0));
             }
+            renderer.set_sheets(scene_sim::sheet_tiles(&out.0));
         }
         if streaming {
             streamer.set_camera(vec_f64(camera.pos));

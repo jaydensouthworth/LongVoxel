@@ -7,6 +7,7 @@ pub mod cache;
 pub mod edit;
 pub mod effects;
 pub mod gas;
+pub mod sheet;
 pub mod gpu;
 pub mod gpu_world;
 pub mod headless;
@@ -35,6 +36,7 @@ pub mod shaders {
     pub const TRACE_SWAY: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/trace_sway.comp.spv"));
     pub const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror.comp.spv"));
+    pub const SHEET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sheet.comp.spv"));
     pub const MIRROR_LIST: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/mirrorlist.comp.spv"));
     pub const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/light.comp.spv"));

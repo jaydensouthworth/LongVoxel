@@ -127,6 +127,32 @@ pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
 }
 
 /// The simulation's puffs of gas as the renderer takes them.
+/// The tiles of liquid lying in sheets, as the renderer takes them.
+pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
+    snap.sheets
+        .iter()
+        .map(|t| voxel_engine::sheet::SheetTile {
+            key: t.key,
+            version: t.version,
+            origin_m: t.origin_m,
+            cell_m: t.cell_m,
+            span: t.span,
+            top: t.top.clone(),
+        })
+        .collect()
+}
+
+/// Liquid comes out of the ground at `at` from now on, `m3_s` cubic
+/// metres a second (see `voxel_sim::sheet`).
+pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
+    if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
+        return;
+    }
+    let voxels = world.resource::<voxel_sim::voxels::WorldVoxels>();
+    let mut sheeted = world.resource_mut::<voxel_sim::sheet::Sheeted>();
+    sheeted.spring(&voxels, [at.x as f64, at.y as f64, at.z as f64], m3_s);
+}
+
 pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
     let v = voxel_sim::VOXEL_M as f64;
     snap.gases
@@ -289,6 +315,8 @@ pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<(
         // (LV_NO_FLOW: liquids stand still, as they did before they ran)
         sim.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
     }
+    // ... and liquid that runs as a body: a spring's stream, a flood
+    sim.add_plugin(voxel_sim::sheet::SheetPlugin(voxel_sim::sheet::SheetConfig::default()));
     changed
 }
 
@@ -1095,10 +1123,17 @@ impl SceneSim {
     }
 
     /// This frame's bodies and puffs of gas, and what the last step did.
-    pub fn frame(&self, cam: Vec3, out: &mut Vec<BodyInstance>, gases: &mut Vec<GasPuff>) -> PhysStats {
+    pub fn frame(
+        &self,
+        cam: Vec3,
+        out: &mut Vec<BodyInstance>,
+        gases: &mut Vec<GasPuff>,
+        sheets: &mut Vec<voxel_engine::sheet::SheetTile>,
+    ) -> PhysStats {
         let snap = self.handle.snapshot();
         instances(&snap, snap.alpha(std::time::Instant::now()), &self.models.borrow(), cam, out);
         *gases = puffs(&snap);
+        *sheets = sheet_tiles(&snap);
         // (the gases are shown about the eye: said when it has moved)
         if cam.distance(self.eye.get()) > 1.0 {
             self.eye.set(cam);
@@ -1111,6 +1146,11 @@ impl SceneSim {
     /// A dig of `radius` metres at `at` lets its dust and smoke out.
     pub fn let_out(&self, at: Vec3, radius: f32) {
         self.handle.send(move |world| let_out(world, at, radius));
+    }
+
+    /// A spring at `at`: `m3_s` cubic metres of water a second from now on.
+    pub fn spring(&self, at: Vec3, m3_s: f32) {
+        self.handle.send(move |world| spring(world, at, m3_s));
     }
 
     /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
