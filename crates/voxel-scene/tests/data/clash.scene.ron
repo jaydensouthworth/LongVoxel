@@ -1,0 +1,6 @@
+// For the tests of voxel-scene: a scene that defines what a layer under it has defined.
+(
+    format: 1, name: "clash", role: Scene,
+    layers: [File("lib/base.defs.ron")],
+    defs: { "material": { "stone": (id: 3, look: Solid(albedo: (0.5, 0.5, 0.5))) } },
+)

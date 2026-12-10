@@ -1,0 +1,13 @@
+// For the tests of voxel-scene: a layer that changes what the one under it defined, and adds to it.
+(
+    format: 1, name: "data/evening", role: Layer,
+    entities: [
+        (id: "air", name: "air", parts: { "Air": (haze: 0.00004) }),
+    ],
+    over: (
+        entities: {
+            "sun": (name: Some("evening sun"), parts: { "Sun": (elevation_deg: 8.0) }),
+            "start": (parts: { "View": (exposure: 1.5) }),
+        },
+    ),
+)

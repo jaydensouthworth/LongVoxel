@@ -1,0 +1,3 @@
+// The project: this folder. Scenes are found by name under `scenes` (each in a folder of its name, as
+// <name>/<name>.scene.ron), and built worlds are kept in `cache`; both relative to this file.
+(format: 1, name: "longvoxel", cache: ".cache", scenes: "assets/scenes")

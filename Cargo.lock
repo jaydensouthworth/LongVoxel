@@ -1803,6 +1803,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "voxel-scene"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "log",
+ "ron",
+ "serde",
+ "voxel-engine",
+]
+
+[[package]]
 name = "voxel-sim"
 version = "0.1.0"
 dependencies = [

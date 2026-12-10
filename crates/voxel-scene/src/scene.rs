@@ -1,0 +1,899 @@
+//! An opened scene: its files read and composed, and from that the things
+//! the engine takes - a material table, an environment, a place to start,
+//! the source of its voxels and the trees built of them.
+//!
+//! Everything here is on the CPU. [`Scene::read`] touches no voxel;
+//! [`Scene::build_voxels`] loads the world from the cache or builds it.
+
+use crate::file::Record;
+use crate::key::KeyHasher;
+use crate::kinds::{environment, material_id, Air, Spawn, Sun, Transform, View, WorldDef};
+use crate::registry::{content_of, pack_of, Build, Generator, Ground, Registry, TagAsk, Terrain, Tree};
+use crate::stack::{Note, Overrides, Stack, Stage};
+use anyhow::{anyhow, ensure, Context as _, Result};
+use ron::value::RawValue;
+use std::any::Any;
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use voxel_engine::atmosphere::Environment;
+use voxel_engine::cache::Deferred;
+use voxel_engine::edit::Edited;
+use voxel_engine::effects::Effects;
+use voxel_engine::material::MaterialRegistry;
+use voxel_engine::renderer::WorldInfo;
+use voxel_engine::source::VoxelSource;
+use voxel_engine::stream::TreeDesc;
+use voxel_engine::world::{BuildParams, World};
+
+/// How the voxels are to be built.
+pub struct OpenOptions {
+    /// The project's folder for built worlds.
+    pub cache_dir: PathBuf,
+    /// The generation cut: the angle, radians, a cell of the world is
+    /// built down to as seen from the anchor.
+    pub gen_angle: f64,
+    /// With no world at full detail in the cache: begin from one built
+    /// this many times coarser, and say what is still to be built
+    /// ([`Built::deferred`]). None: build at full detail, and wait.
+    pub quick: Option<f64>,
+}
+
+/// Where a session starts, as the scene's start view has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Start {
+    /// Metres, the world's own.
+    pub at: [f64; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub fov_deg: f32,
+}
+
+/// The world built: what a renderer and a streamer are handed.
+pub struct Built {
+    /// The detailed tree, and after it in the same arrays the far one.
+    pub world: World,
+    /// The detailed tree first.
+    pub trees: Vec<TreeDesc>,
+    pub far_root: Option<u32>,
+    pub info: WorldInfo,
+    /// Nodes and material bytes the trees will come to once whatever was
+    /// begun coarser has been made up.
+    pub room: [f64; 2],
+    /// The worlds a quick start has still to build at full detail.
+    pub deferred: Vec<Deferred>,
+}
+
+/// The detailed tree's source: the generator's, and over it the voxels
+/// changed since.
+struct Near {
+    ground: Ground,
+    edits: Arc<Edited>,
+}
+
+pub struct Scene {
+    stage: Stage,
+    world: WorldDef,
+    materials: MaterialRegistry,
+    effects: Effects,
+    content: Vec<Arc<dyn Any + Send + Sync>>,
+    sun: Sun,
+    air: Air,
+    view: View,
+    start: Start,
+    anchor: Option<[f32; 3]>,
+    no_far: bool,
+    generator: Arc<Generator>,
+    generator_with: Box<RawValue>,
+    legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
+    near: OnceCell<Near>,
+}
+
+/// Where a built world is kept, and the number that says it is the one
+/// asked for.
+enum Slot {
+    /// As before scenes were files: by the text of what was asked, the
+    /// engine's own way.
+    Tag(String),
+    Key { file: PathBuf, key: u64 },
+}
+
+impl Slot {
+    fn file(&self, what: &str) -> PathBuf {
+        match self {
+            Slot::Tag(asked) => voxel_engine::cache::slot_path(what, asked),
+            Slot::Key { file, .. } => file.clone(),
+        }
+    }
+
+    fn key(&self) -> u64 {
+        match self {
+            Slot::Tag(asked) => voxel_engine::cache::content_key(asked),
+            Slot::Key { key, .. } => *key,
+        }
+    }
+}
+
+/// A world from the disk cache, if it is there.
+fn load_cached(slot: &Slot, what: &str) -> Option<World> {
+    if std::env::var_os("LV_WORLD_HASH").is_some() {
+        return None; // (diagnostic: build afresh, and say what was built)
+    }
+    let t = std::time::Instant::now();
+    let w = voxel_engine::cache::load(&slot.file(what), slot.key()).ok()?;
+    log::info!(
+        "loaded cached {what} world ({} nodes) in {:.1} s",
+        w.nodes.len(),
+        t.elapsed().as_secs_f32()
+    );
+    Some(w)
+}
+
+/// Load a world from the disk cache, or build and cache it.
+fn cached_world(
+    slot: &Slot,
+    what: &str,
+    source: &dyn VoxelSource,
+    params: &BuildParams,
+    registry: &MaterialRegistry,
+) -> Result<World> {
+    let file = slot.file(what);
+    let key = slot.key();
+    let t = std::time::Instant::now();
+    match load_cached(slot, what) {
+        Some(w) => Ok(w),
+        None => {
+            log::info!("generating {what} world...");
+            // (an error is: given up before the machine ran out of memory)
+            let w = voxel_engine::world::try_build_world(source, params, registry)
+                .map_err(|e| anyhow!("{what} world not built: {e}"))?;
+            let built = t.elapsed().as_secs_f32();
+            if std::env::var_os("LV_WORLD_HASH").is_some() {
+                // (diagnostic: a number that is the same for the same
+                // world, whatever built it - for a change to a generator
+                // that is meant to change nothing)
+                let fnv = |bytes: &[u8]| {
+                    bytes.chunks(8).fold(0xcbf29ce484222325u64, |h, c| {
+                        let mut b = [0u8; 8];
+                        b[..c.len()].copy_from_slice(c);
+                        (h ^ u64::from_le_bytes(b)).wrapping_mul(0x100000001b3)
+                    })
+                };
+                log::info!(
+                    "{what} world: nodes {:016x}, materials {:016x}, normals {:016x}",
+                    fnv(bytemuck::cast_slice(&w.nodes)),
+                    fnv(bytemuck::cast_slice(&w.materials_packed)),
+                    fnv(bytemuck::cast_slice(&w.normals_packed))
+                );
+            }
+            match voxel_engine::cache::save(&w, &file, key) {
+                Ok(bytes) => log::info!(
+                    "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",
+                    file.display(),
+                    bytes as f64 / 1e6,
+                    t.elapsed().as_secs_f32() - built
+                ),
+                Err(e) => log::warn!("{what} world cache save failed: {e}"),
+            }
+            let (old, bytes) = voxel_engine::cache::legacy_files();
+            if old > 0 {
+                log::info!(
+                    "{old} cache files of the old layout ({:.0} GB) are no longer read: `rm .cache/world_*.bin` frees them",
+                    bytes as f64 / 1e9
+                );
+            }
+            Ok(w)
+        }
+    }
+}
+
+/// Where the detailed tree's corner stands in the far one, in the far
+/// tree's voxels (x and z): the detailed tree is in its middle. None: the
+/// world has no far tree.
+fn far_offset(world: &WorldDef) -> Option<f64> {
+    let far = world.far.as_ref()?;
+    let world_m = 4f64.powi(world.depth as i32) * world.voxel_m;
+    Some((far.voxel_m * 4f64.powi(far.depth as i32) - world_m) / 2.0 / far.voxel_m)
+}
+
+impl Scene {
+    /// Read the scene whose own file is `root`: every layer under it,
+    /// composed and checked. No voxels, no GPU.
+    pub fn read(root: &Path, reg: &Registry, over: &Overrides) -> Result<Scene> {
+        Self::of(Stack::open(root, reg, over)?, reg, over).with_context(|| format!("the scene {}", root.display()))
+    }
+
+    /// As [`Scene::read`], of layers that are already open.
+    pub fn of(stack: Stack, reg: &Registry, over: &Overrides) -> Result<Scene> {
+        let stage = stack.compose(reg)?;
+        let world = stage.world()?;
+        ensure!(
+            world.voxel_m == voxel_engine::VOXEL_SIZE_M as f64,
+            "the world's voxels are {} m; this engine's are {} m",
+            world.voxel_m,
+            voxel_engine::VOXEL_SIZE_M
+        );
+        ensure!((1..=12).contains(&world.depth), "a detailed tree {} levels deep", world.depth);
+        if let Some(far) = &world.far {
+            ensure!(far.voxel_m > world.voxel_m && (1..=12).contains(&far.depth), "a far tree of {} m voxels, {} levels deep", far.voxel_m, far.depth);
+        }
+        let materials = stage.materials(stack.built.materials.as_ref())?;
+        let (_, kind, generator_with) = stage.generator()?;
+        // (both are there: the stage was hashed with them)
+        let generator = reg.generators.get(kind.as_str()).context("an unregistered generator")?.clone();
+        let legacy_cache_tag = reg.packs.get(pack_of(&kind)).and_then(|pack| pack.legacy_cache_tag);
+
+        // (a scene that says nothing of its sun or its air has the engine's)
+        let sun = stage.carrying::<Sun>()?.into_iter().next().map(|(_, sun)| sun).unwrap_or_default();
+        let air = stage.carrying::<Air>()?.into_iter().next().map(|(_, air)| air).unwrap_or_default();
+        let spawns = stage.carrying::<Spawn>()?;
+        ensure!(spawns.len() == 1, "a scene starts at the one entity that carries Spawn; {} do", spawns.len());
+        let spawn: &Record = spawns[0].0;
+        // (a start that rides something is to come with everything else that does)
+        ensure!(spawn.parent.is_none(), "the entity \"{}\" carries Spawn and has a parent: where it then is, is not reckoned yet", spawn.id);
+        let place: Transform = stage.part(spawn)?.unwrap_or_default();
+        let view: View = stage.part(spawn)?.unwrap_or_default();
+        let (yaw_deg, pitch_deg) = place.rot.yaw_pitch();
+        let start = Start { at: place.at, yaw_deg, pitch_deg, fov_deg: view.fov_deg };
+
+        Ok(Scene {
+            world,
+            materials,
+            effects: stack.built.effects.unwrap_or_default(),
+            content: stack.built.content,
+            sun,
+            air,
+            view,
+            start,
+            anchor: over.anchor,
+            no_far: over.no_far,
+            generator,
+            generator_with,
+            legacy_cache_tag,
+            near: OnceCell::new(),
+            stage,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.stage.name
+    }
+
+    /// What the scene's layers came to.
+    pub fn stage(&self) -> &Stage {
+        &self.stage
+    }
+
+    /// What its files said that came to nothing or could not be read.
+    pub fn notes(&self) -> &[Note] {
+        &self.stage.notes
+    }
+
+    /// The world's frame: its `world` row.
+    pub fn frame(&self) -> &WorldDef {
+        &self.world
+    }
+
+    pub fn materials(&self) -> &MaterialRegistry {
+        &self.materials
+    }
+
+    /// The byte of the material of this name.
+    pub fn material(&self, name: &str) -> Option<u8> {
+        material_id(&self.materials, name)
+    }
+
+    /// Sun and air, with the start view's exposure.
+    pub fn env(&self) -> Environment {
+        environment(&self.sun, &self.air, &self.view)
+    }
+
+    /// What the scene has besides voxels.
+    pub fn effects(&self) -> &Effects {
+        &self.effects
+    }
+
+    pub fn start(&self) -> &Start {
+        &self.start
+    }
+
+    /// Where the world is built around, metres: where whoever opened the
+    /// scene said, or where it starts.
+    pub fn anchor(&self) -> [f32; 3] {
+        self.anchor.unwrap_or(self.start.at.map(|m| m as f32))
+    }
+
+    /// What a maker of the scene handed over whole, by its type: the
+    /// door for a pack's own code to what only it knows the type of.
+    pub fn content<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        content_of(&self.content)
+    }
+
+    fn build(&self) -> Build<'_> {
+        Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.content }
+    }
+
+    /// The detailed tree's source, made when first asked for.
+    fn near(&self) -> Result<&Near> {
+        if self.near.get().is_none() {
+            let tree = Tree { voxel_m: self.world.voxel_m, origin_m: [0.0; 3], far: false };
+            let ground = (self.generator.make)(&self.generator_with, &tree, &self.build())?;
+            let edits = Arc::new(Edited::new(ground.source.clone()));
+            let _ = self.near.set(Near { ground, edits });
+        }
+        Ok(self.near.get().expect("just set"))
+    }
+
+    /// What the generator can say of its ground, if anything.
+    pub fn terrain(&self) -> Result<Option<Arc<dyn Terrain>>> {
+        Ok(self.near()?.ground.terrain.clone())
+    }
+
+    /// The top of the voxel stack: the world with the voxels that have
+    /// been changed since laid over it. What a streamer, a simulation
+    /// and whoever digs reads the world through.
+    pub fn voxels(&self) -> Result<Arc<Edited>> {
+        Ok(self.near()?.edits.clone())
+    }
+
+    /// Where the detailed tree's corner stands in the far one, in the
+    /// far tree's voxels.
+    fn far_offset(&self) -> Option<f64> {
+        far_offset(&self.world)
+    }
+
+    /// Where the tree `what` ("near", "far") built to `angle` is kept.
+    fn slot(&self, opt: &OpenOptions, what: &str, angle: f64) -> Slot {
+        let ask = TagAsk { far: what == "far", gen_angle: angle, anchor: self.anchor(), far_offset: self.far_offset().unwrap_or(0.0) };
+        if let Some(asked) = self.legacy_cache_tag.and_then(|tag| tag(&self.stage, &ask)) {
+            return Slot::Tag(asked);
+        }
+        let key = self.cache_key(what, angle);
+        // (a folder to a scene, so that one scene's worlds do not push
+        // another's out: the cache keeps the last two of a kind in a folder)
+        let folder: String = self.name().chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+        Slot::Key { file: opt.cache_dir.join(folder).join(format!("{what}_{key:016x}.lvw")), key }
+    }
+
+    /// Where the tree `what` ("near", "far") of this scene built to
+    /// `gen_angle` is kept, and the number its file must carry.
+    pub fn cache_file(&self, opt: &OpenOptions, what: &str, gen_angle: f64) -> (PathBuf, u64) {
+        let slot = self.slot(opt, what, gen_angle);
+        (slot.file(what), slot.key())
+    }
+
+    /// What a built tree of this scene is keyed by: what decides its
+    /// voxels ([`Stage::procedural_hash`]) and what the build is asked -
+    /// which tree, around where, how finely.
+    pub fn cache_key(&self, what: &str, gen_angle: f64) -> u64 {
+        let mut h = KeyHasher::new();
+        h.u64(self.stage.procedural_hash);
+        h.str(what);
+        h.value(&self.anchor());
+        h.value(&gen_angle);
+        h.finish()
+    }
+
+    /// The scene's trees, loaded from the cache or built: the detailed
+    /// one around [`Scene::anchor`], and the far one if the world has one.
+    pub fn build_voxels(&self, opt: &OpenOptions) -> Result<Built> {
+        let near = self.near()?;
+        let (world_def, registry) = (&self.world, &self.materials);
+        let pos = self.anchor();
+        let gen_angle = opt.gen_angle;
+        // (what a quick start has yet to build, and how much room each tree
+        // will want once it is all there)
+        let mut deferred: Vec<Deferred> = Vec::new();
+        // The same scene four times coarser has 1/12.5 of the nodes and
+        // materials, twice coarser 1/3.5 (2026-12-08): about the square of
+        // it, as for anything that is mostly a surface. A little over, here:
+        // too little room and the streamer goes without detail (it says so).
+        let quick_growth = opt.quick.map_or(1.0, |bias| bias.powf(1.85) * 1.05);
+        // (a world kept under a tag can be begun coarser and made up in
+        // the background, by the engine's own means; one kept under a key
+        // is built whole: the engine's background build names its file by
+        // the tag)
+        let quick = |what: &str| {
+            let bias = opt.quick?;
+            match (self.slot(opt, what, gen_angle), self.slot(opt, what, gen_angle * bias)) {
+                (Slot::Tag(full), Slot::Tag(coarse)) => Some((full, coarse, gen_angle * bias)),
+                _ => None,
+            }
+        };
+        let near_params = |angle: f64| BuildParams {
+            depth: world_def.depth,
+            anchor_vox: [
+                pos[0] as f64 / world_def.voxel_m,
+                pos[1] as f64 / world_def.voxel_m,
+                pos[2] as f64 / world_def.voxel_m,
+            ],
+            gen_angle: angle,
+            prefabs: None,
+        };
+        // The tree, the simulation and everything else that reads the
+        // world read it through the voxels that have been changed since.
+        let world_src: Arc<dyn VoxelSource + Send + Sync> = near.edits.clone();
+        let mut world = match load_cached(&self.slot(opt, "near", gen_angle), "near") {
+            Some(w) => w,
+            None => match quick("near") {
+                Some((full, coarse, quick_angle)) => {
+                    deferred.push(Deferred {
+                        kind: "near",
+                        asked: full,
+                        instead_of: Some(coarse.clone()),
+                        source: world_src.clone(),
+                        params: near_params(gen_angle),
+                    });
+                    cached_world(&Slot::Tag(coarse), "near", world_src.as_ref(), &near_params(quick_angle), registry)?
+                }
+                None => cached_world(
+                    &self.slot(opt, "near", gen_angle),
+                    "near",
+                    world_src.as_ref(),
+                    &near_params(gen_angle),
+                    registry,
+                )?,
+            },
+        };
+        // (nodes and material bytes each tree will come to)
+        let grown = |quick: bool| if quick { quick_growth } else { 1.0 };
+        let mut room = [
+            world.nodes.len() as f64 * grown(!deferred.is_empty()),
+            world.material_count as f64 * grown(!deferred.is_empty()),
+        ];
+        let mut trees = vec![TreeDesc {
+            root: 0,
+            depth: world_def.depth,
+            source: world_src.clone(),
+            units_per_m: 1.0 / world_def.voxel_m,
+            offset: [0.0; 3],
+            prefabs: world.prefabs.clone(),
+        }];
+
+        // Content never rises above these: coarser cells stand taller than the
+        // fine ones they summarise, so leave room for the streamer coarsening.
+        let near_top_vox = world.top_vox() as f32 + 2048.0;
+        let mut far_top = 0.0;
+        let mut far_root = None;
+        // Far field: the same generator at the far tree's voxels, the
+        // detailed tree centred inside it; rays continue there once the
+        // detailed tree has nothing finer to offer.
+        let far = match (&world_def.far, self.far_offset()) {
+            (Some(far_def), Some(far_offset)) if !self.no_far => {
+                let far_m = far_def.voxel_m;
+                let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
+                let far_src = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
+                let far_params = |angle: f64| BuildParams {
+                    depth: far_def.depth,
+                    anchor_vox: [
+                        pos[0] as f64 / far_m + far_offset,
+                        pos[1] as f64 / far_m,
+                        pos[2] as f64 / far_m + far_offset,
+                    ],
+                    gen_angle: angle,
+                    prefabs: None,
+                };
+                let mut far_quick = false;
+                let far_world = match load_cached(&self.slot(opt, "far", gen_angle), "far") {
+                    Some(w) => w,
+                    None => match quick("far") {
+                        Some((full, coarse, quick_angle)) => {
+                            far_quick = true;
+                            deferred.push(Deferred {
+                                kind: "far",
+                                asked: full,
+                                instead_of: Some(coarse.clone()),
+                                source: far_src.clone(),
+                                params: far_params(gen_angle),
+                            });
+                            cached_world(&Slot::Tag(coarse), "far", far_src.as_ref(), &far_params(quick_angle), registry)?
+                        }
+                        None => cached_world(
+                            &self.slot(opt, "far", gen_angle),
+                            "far",
+                            far_src.as_ref(),
+                            &far_params(gen_angle),
+                            registry,
+                        )?,
+                    },
+                };
+                room[0] += far_world.nodes.len() as f64 * grown(far_quick);
+                room[1] += far_world.material_count as f64 * grown(far_quick);
+                far_top = far_world.top_vox() as f32 + 64.0;
+                let idx = voxel_engine::world::append_world(&mut world, &far_world);
+                far_root = Some(idx);
+                trees.push(TreeDesc {
+                    root: idx,
+                    depth: far_def.depth,
+                    source: far_src,
+                    units_per_m: 1.0 / far_m,
+                    offset: [far_offset, 0.0, far_offset],
+                    prefabs: None,
+                });
+                [
+                    f32::from_bits(idx),
+                    far_offset as f32,
+                    (far_m / world_def.voxel_m) as f32,
+                    1.0,
+                ]
+            }
+            _ => [0.0; 4],
+        };
+        let info = WorldInfo {
+            root_size_vox: world.root_size_vox as f32,
+            far,
+            near_top_vox,
+            far_top,
+        };
+        Ok(Built { world, trees, far_root, info, room, deferred })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::{raw, Layer, LayerRef, Role};
+    use crate::kinds::WorldDef;
+    use crate::registry::{MadeLayer, Prebuilt};
+    use crate::Project;
+    use voxel_engine::material::Material;
+
+    fn data(file: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file)
+    }
+
+    fn yard_file() -> PathBuf {
+        Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap().scene("yard")
+    }
+
+    /// The yard with `change` made to its file's text.
+    fn yard_with(change: impl Fn(&str) -> String, over: &Overrides) -> Result<Scene> {
+        let file = yard_file();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let changed = change(&text);
+        let reg = Registry::core();
+        Scene::of(Stack::open_layer(Layer::parse(&file, &changed)?, &reg, over)?, &reg, over)
+    }
+
+    fn as_it_is(text: &str) -> String {
+        text.to_string()
+    }
+
+    /// (a change that changes nothing is a test that tests nothing)
+    fn swap<'a>(from: &'a str, to: &'a str) -> impl Fn(&str) -> String + 'a {
+        move |text| {
+            assert!(text.contains(from), "the yard's file has no \"{from}\"");
+            text.replacen(from, to, 1)
+        }
+    }
+
+    fn said(scene: Result<Scene>) -> String {
+        format!("{:#}", scene.err().expect("an error"))
+    }
+
+    fn bits(e: &Environment) -> [u32; 8] {
+        [e.sun_dir.x, e.sun_dir.y, e.sun_dir.z, e.sun_radius, e.sun_intensity, e.haze, e.haze_height, e.exposure].map(f32::to_bits)
+    }
+
+    /// The second scene: nothing in it but the engine's own, and all of
+    /// it from its file.
+    #[test]
+    fn the_yard_opens() {
+        let reg = Registry::core();
+        let scene = Scene::read(&yard_file(), &reg, &Overrides::default()).unwrap();
+        assert_eq!(scene.name(), "yard");
+        assert!(scene.notes().is_empty(), "{:?}", scene.notes());
+        assert!(scene.stage().needs.is_empty());
+        let frame = scene.frame();
+        assert_eq!((frame.depth, frame.block, frame.place_seed, &frame.far), (7, 16, 1, &None));
+        assert_eq!(frame.bounds, Some(([0.0; 3], [1024.0; 3])));
+
+        let mut direct = MaterialRegistry::new();
+        direct.set(1, "turf", Material::foliage([0.11, 0.18, 0.05], 0.30, 0.30));
+        direct.set(2, "stone", Material::hard([0.30, 0.29, 0.27], 0.20, 0.20));
+        direct.set(3, "oak", Material::hard([0.20, 0.13, 0.07], 0.30, 0.10));
+        direct.set(4, "water", Material::clear([0.03, 0.12, 0.13], [1.0, 0.2, 0.15], 0.02));
+        assert_eq!(scene.materials().gpu_bytes(), direct.gpu_bytes());
+        assert_eq!((scene.material("water"), scene.material("snow")), (Some(4), None));
+
+        // its own sun in the engine's air
+        assert_eq!(bits(&scene.env()), bits(&Environment::with_sun_angles(220.0, 28.0)));
+        assert_eq!(*scene.start(), Start { at: [505.0, 33.7, 503.0], yaw_deg: 30.0, pitch_deg: -4.0, fov_deg: 60.0 });
+        assert_eq!(scene.anchor(), [505.0, 33.7, 503.0]);
+        assert!(scene.effects().emitters.is_empty() && scene.effects().wind.is_none());
+
+        // the ground: level at 32 m; a shell of turf drawn, and under it
+        // what is there - half a metre of turf in all, on stone
+        assert_eq!(scene.terrain().unwrap().unwrap().height_m(505.0, 503.0, 1.0), 32.0);
+        let voxels = scene.voxels().unwrap();
+        let drawn = |y: i64| voxels.voxel([8080, y, 8048]);
+        assert_eq!([drawn(512), drawn(511), drawn(508), drawn(507)], [0, 1, 1, 0]);
+        let there = |y: i64| {
+            let mut mats = [0u8; 64];
+            let mask = voxels.inner().buried([8080, y, 8048], 1, &mut mats);
+            if mask & 1 != 0 { mats[0] } else { 0 }
+        };
+        assert_eq!([there(512), there(511), there(504), there(503), there(0)], [0, 1, 1, 2, 2]);
+    }
+
+    /// The key audit: everything that decides the yard's voxels, or how
+    /// a tree of them is built, moves the key; nothing else does.
+    #[test]
+    fn the_yards_key_moves_with_what_decides_its_voxels_and_nothing_else() {
+        let angle = 0.0008;
+        // (built around a place that is said, so that where the scene
+        // starts is not what is being measured)
+        let fixed = Overrides { anchor: Some([500.0, 40.0, 500.0]), ..Default::default() };
+        let key = |scene: &Scene| scene.cache_key("near", angle);
+        let base = yard_with(as_it_is, &fixed).unwrap();
+        assert_eq!(key(&base), key(&yard_with(as_it_is, &fixed).unwrap()));
+
+        let moves = [
+            // each of core:flat's parameters
+            ("top_m: 32.0", "top_m: 33.0"),
+            ("surface: \"turf\"", "surface: \"stone\""),
+            ("depth_m: 0.5", "depth_m: 0.25"),
+            ("under: \"stone\"", "under: \"oak\""),
+            // the world's row
+            ("depth: 7", "depth: 6"),
+            ("block: 16", "block: 64"),
+            ("place_seed: 1", "place_seed: 2"),
+            ("(1024.0, 1024.0, 1024.0)", "(512.0, 1024.0, 512.0)"),
+            // what of a material is in a tree: its byte, its albedo, what kind of thing it is
+            ("\"oak\":   (id: 3", "\"oak\":   (id: 7"),
+            ("albedo: (0.11, 0.18, 0.05)", "albedo: (0.11, 0.19, 0.05)"),
+            ("\"stone\": (id: 2, look: Hard(", "\"stone\": (id: 2, look: Solid("),
+            ("f0: 0.02))", "f0: 0.02), sways: true)"),
+        ];
+        let mut keys = vec![key(&base)];
+        for (from, to) in moves {
+            let moved = yard_with(swap(from, to), &fixed).unwrap();
+            assert_ne!(key(&moved), key(&base), "{from} -> {to}");
+            assert_ne!(moved.stage().procedural_hash, base.stage().procedural_hash, "{from} -> {to}");
+            keys.push(key(&moved));
+        }
+        // ... and what the build is asked: which tree, around where, how finely
+        keys.push(base.cache_key("far", angle));
+        keys.push(base.cache_key("near", angle * 4.0));
+        keys.push(key(&yard_with(as_it_is, &Overrides { anchor: Some([500.0, 40.0, 501.0]), ..Default::default() }).unwrap()));
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "two of them made the same key");
+
+        // The key is of values as read, with what the file left out filled
+        // in: a default written out is the same world ...
+        let reg = Registry::core();
+        let flat = &reg.generators["core:flat"];
+        let defaults = crate::builtin::FlatAsk::default();
+        assert_eq!((flat.key)(&raw("()").unwrap()).unwrap(), crate::key::of(&defaults));
+        assert_eq!((defaults.top_m, defaults.depth_m), (32.0, 0.5));
+        for (from, to) in [("top_m: 32.0, ", ""), ("depth_m: 0.5, ", ""), ("depth_m: 0.5", "depth_m: 0.50"), ("voxel_m: 0.0625, ", ""), ("block: 16, ", "")] {
+            assert_eq!(key(&yard_with(swap(from, to), &fixed).unwrap()), key(&base), "{from} -> {to}");
+        }
+        // ... and a default that changes is another: each field of the
+        // parameters, said or not, is in the key
+        for changed in [
+            crate::builtin::FlatAsk { top_m: 31.0, ..defaults.clone() },
+            crate::builtin::FlatAsk { depth_m: 0.75, ..defaults.clone() },
+            crate::builtin::FlatAsk { surface: "turf".into(), ..defaults.clone() },
+            crate::builtin::FlatAsk { under: "stone".into(), ..defaults.clone() },
+        ] {
+            assert_ne!(crate::key::of(&changed), crate::key::of(&defaults), "{changed:?}");
+        }
+        assert_ne!(crate::key::of(&WorldDef { depth: 9, ..WorldDef::default() }), crate::key::of(&WorldDef::default()));
+
+        // What is no voxel: a name, an entity, how a material is shaded
+        // from voxel to voxel.
+        let still = [
+            ("name: \"yard\"", "name: \"garden\""),
+            ("name: \"sun\"", "name: \"the sun\""),
+            ("azimuth_deg: 220.0", "azimuth_deg: 10.0"),
+            ("rot: YawPitch(30.0, -4.0)", "rot: Yaw(75.0)"),
+            ("at: (505.0, 33.7, 503.0)", "at: (300.0, 33.7, 310.0)"),
+            ("vary: 0.30, drift: 0.30", "vary: 0.10, drift: 0.0"),
+            ("    entities: [", "    entities: [\n        (id: \"air\", name: \"air\", parts: { \"Air\": (haze: 0.0001) }),"),
+            ("    entities: [", "    extra: { \"viewer\": (build: \"stone\") },\n    entities: ["),
+        ];
+        for (from, to) in still {
+            let same = yard_with(swap(from, to), &fixed).unwrap();
+            assert_eq!(key(&same), key(&base), "{from} -> {to}");
+            assert_eq!(same.stage().procedural_hash, base.stage().procedural_hash, "{from} -> {to}");
+        }
+        // (with no place said, the world is built around where the scene
+        // starts: moving that is another tree of the same world)
+        let none = Overrides::default();
+        let (here, there) = (yard_with(as_it_is, &none).unwrap(), yard_with(swap("at: (505.0, 33.7, 503.0)", "at: (300.0, 33.7, 310.0)"), &none).unwrap());
+        assert_ne!(key(&here), key(&there));
+        assert_eq!(here.stage().procedural_hash, there.stage().procedural_hash);
+    }
+
+    /// Layers in files: what the weaker define, what the stronger change,
+    /// and what is said of a change that found nothing.
+    #[test]
+    fn layers_compose() {
+        let reg = Registry::core();
+        let stack = Stack::open(&data("layered.scene.ron"), &reg, &Overrides::default()).unwrap();
+        let names: Vec<&str> = stack.layers().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["data/base", "data/evening", "layered"]);
+        let scene = Scene::of(stack, &reg, &Overrides::default()).unwrap();
+        // a field laid over leaves the row's others as they were
+        assert_eq!((scene.frame().depth, scene.frame().place_seed), (6, 9));
+        let (env, direct) = (scene.env(), Environment::with_sun_angles(90.0, 8.0));
+        assert_eq!(env.sun_dir.to_array().map(f32::to_bits), direct.sun_dir.to_array().map(f32::to_bits));
+        assert_eq!((env.haze, env.exposure), (0.00004, 1.5));
+        let stage = scene.stage();
+        let by_id = |id: &str| stage.entities.iter().find(|r| r.id.0 == id).unwrap();
+        assert_eq!(by_id("sun").name, "evening sun");
+        assert_eq!((by_id("lamp").off, &by_id("lamp").parent), (true, &None));
+        // tables in the order of the weakest layer that mentions a key
+        let kinds: Vec<&str> = stage.defs.iter().map(|(k, _)| k).collect();
+        assert_eq!(kinds, ["world", "material", "layer", "recipe"]);
+        let ids: Vec<&str> = stage.entities.iter().map(|r| r.id.0.as_str()).collect();
+        assert_eq!(ids, ["sun", "start", "lamp", "air"]);
+        // said, not hidden; and not an error
+        let notes: Vec<&str> = scene.notes().iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(notes[0].ends_with("layered.scene.ron: changes material \"sand\", which nothing under it defines: dropped"), "{notes:?}");
+        assert!(notes[1].ends_with("layered.scene.ron: changes the entity \"ghost\", which nothing under it defines: dropped"), "{notes:?}");
+        assert_eq!(
+            &notes[2..],
+            ["definitions of kind \"recipe\": not read by this build; kept as written", "parts of kind \"Light\": not read by this build; kept as written"]
+        );
+        // ... and kept: the row nobody reads is still there, as written
+        assert_eq!(stage.defs.get("recipe").unwrap().get("bread").unwrap().text(), "(flour: 3)");
+
+        // a key defined twice is an error that names both files
+        let clash = said(Scene::read(&data("clash.scene.ron"), &reg, &Overrides::default()));
+        assert!(clash.contains("material \"stone\" is defined twice"), "{clash}");
+        assert!(clash.contains("base.defs.ron and in") && clash.ends_with("clash.scene.ron"), "{clash}");
+    }
+
+    /// What whoever opens a scene may say over its files.
+    #[test]
+    fn overrides_lie_over_every_layer() {
+        let set = |target: &str, kind: &str, field: &str, value: &str| (target.to_string(), kind.to_string(), field.to_string(), value.to_string());
+        let over = Overrides {
+            set: vec![
+                set("?Sun", "Sun", "azimuth_deg", "100.0"),
+                set("?Spawn", "View", "exposure", "2.5"),
+                set("start", "Transform", "rot", "Yaw(90.0)"),
+                // (the yard says nothing of its air: there is nothing to set this on)
+                set("?Air", "Air", "haze", "1e-5"),
+                set("moon", "Sun", "azimuth_deg", "1.0"),
+            ],
+            hide: vec![("material".into(), "oak".into()), ("layer".into(), "forest".into())],
+            ..Default::default()
+        };
+        let scene = yard_with(as_it_is, &over).unwrap();
+        let direct = Environment::with_sun_angles(100.0, 28.0);
+        assert_eq!(scene.env().sun_dir.to_array().map(f32::to_bits), direct.sun_dir.to_array().map(f32::to_bits));
+        assert_eq!((scene.env().exposure, scene.env().haze), (2.5, Environment::default().haze));
+        assert_eq!((scene.start().yaw_deg, scene.start().pitch_deg), (90.0, 0.0));
+        assert_eq!((scene.material("oak"), scene.material("water")), (None, Some(4)));
+        let notes: Vec<&str> = scene.notes().iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(
+            notes,
+            [
+                "the command line: hides layer \"forest\", which nothing defines: dropped",
+                "Air.haze = 1e-5: no entity of this scene carries Air; nothing is changed",
+                "Sun.azimuth_deg = 1.0: this scene has no entity \"moon\"; nothing is changed",
+            ]
+        );
+        // a float as a command line writes it, whatever its size, is the float
+        for v in [1.1e-5f32, 0.00004, 125.0, -6.0, 3.0e9, f32::MIN_POSITIVE] {
+            let over = Overrides { set: vec![set("?Sun", "Sun", "intensity", &format!("{v:?}"))], ..Default::default() };
+            assert_eq!(yard_with(as_it_is, &over).unwrap().env().sun_intensity.to_bits(), v.to_bits(), "{v:?}");
+        }
+        // a value that is not one is an error, and so is a field the kind has not
+        let bad = |field: &str, value: &str| Overrides { set: vec![set("?Sun", "Sun", field, value)], ..Default::default() };
+        assert!(said(yard_with(as_it_is, &bad("azimuth_deg", "(1.0"))).contains("Sun.azimuth_deg"));
+        assert!(said(yard_with(as_it_is, &bad("azimuth", "1.0"))).contains("the entity \"sun\", its Sun"));
+        // the ground hidden: a scene with no voxels is none
+        let bare = Overrides { hide: vec![("layer".into(), "ground".into())], ..Default::default() };
+        assert!(said(yard_with(as_it_is, &bare)).contains("this scene has 0"));
+        // where the world is built around, when it is said
+        let moved = Overrides { anchor: Some([10.0, 40.0, 20.0]), ..Default::default() };
+        assert_eq!(yard_with(as_it_is, &moved).unwrap().anchor(), [10.0, 40.0, 20.0]);
+    }
+
+    /// What a scene's file may say that is refused, and how it is said.
+    #[test]
+    fn what_a_scene_may_not_say() {
+        let none = Overrides::default();
+        let refused = |from: &str, to: &str| said(yard_with(swap(from, to), &none));
+        assert!(refused("role: Scene,", "role: Scene, needs: [\"harrow\"],").contains("needs the pack \"harrow\""));
+        assert!(refused("kind: \"core:flat\"", "kind: \"core:hills\"").contains("the generator \"core:hills\", which is not registered"));
+        assert!(refused("kind: \"core:flat\"", "kind: \"harrow:moor\"").contains("\"harrow:moor\", which is not registered"));
+        assert!(refused("voxel_m: 0.0625", "voxel_m: 0.25").contains("this engine's are 0.0625 m"));
+        assert!(refused("\"Spawn\": ()", "").contains("carries Spawn; 0 do"));
+        assert!(refused("elevation_deg: 28.0", "elevation: 28.0").contains("the entity \"sun\", its Sun"));
+        assert!(refused("(id: \"start\"", "(id: \"sun\"").contains("the entity \"sun\" is defined twice"));
+        assert!(refused("\"View\": (fov_deg: 60.0)", "\"Sun\": ()").contains("more than one entity carries a Sun"));
+        assert!(refused("\"material\": {", "\"nothing\": {").contains("no materials"));
+        assert!(refused("top_m: 32.0", "top: 32.0").contains("layer \"ground\""));
+        // (a material the ground names and the scene has not is found
+        // when the ground is first asked for, not before)
+        let sand = yard_with(swap("surface: \"turf\"", "surface: \"sand\""), &none).unwrap();
+        assert!(format!("{:#}", sand.voxels().err().unwrap()).contains("no material \"sand\""));
+    }
+
+    /// The detailed tree stands in the middle of the far one: where,
+    /// reckoned as main() reckoned it, to the bit.
+    #[test]
+    fn the_far_trees_offset_is_as_it_was_reckoned() {
+        use crate::kinds::FarDef;
+        for depth in 6..=11u32 {
+            let world = WorldDef { depth, far: Some(FarDef { voxel_m: 16.0, depth: 9 }), ..WorldDef::default() };
+            let world_m = 4i64.pow(depth) as f32 * voxel_engine::VOXEL_SIZE_M;
+            let was: f64 = (4_194_304.0 - world_m as f64) / 2.0 / 16.0;
+            assert_eq!(far_offset(&world).unwrap().to_bits(), was.to_bits(), "depth {depth}");
+        }
+        assert_eq!(far_offset(&WorldDef::default()), None);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MadeAsk {
+        depth: u32,
+    }
+
+    /// A layer made by code: a world row of the depth asked, and what it
+    /// was handed, handed back.
+    fn made(with: &RawValue, build: &Build) -> Result<MadeLayer> {
+        let ask: MadeAsk = with.into_rust().map_err(|e| anyhow!("{e}"))?;
+        let mut layer = Layer::new("made/world", Role::Layer);
+        layer.define("world", "main", &WorldDef { depth: ask.depth, ..WorldDef::default() })?;
+        let mut table = MaterialRegistry::new();
+        table.set(5, "chalk", Material::solid([0.9, 0.9, 0.85], 0.1, 0.1));
+        Ok(MadeLayer { layer, built: Prebuilt { materials: Some(table), effects: None, content: vec![Arc::new(ask.depth), Arc::new(build.anchor)] } })
+    }
+
+    /// A layer made by registered code when the scene is opened, what it
+    /// hands over whole, and another put in its place by whoever opens.
+    #[test]
+    fn a_layer_made_by_code() {
+        let mut reg = Registry::core();
+        reg.maker("test:world", made);
+        let root = |extra: &str| {
+            Layer::parse(
+                &data("made.scene.ron"),
+                &format!(
+                    r#"(format: 1, name: "made", role: Scene, layers: [Made(by: "test:world", with: (depth: 5))],
+                        defs: {{ "layer": {{ "ground": (is: Generator(kind: "core:flat", with: (surface: "chalk"))) }} {extra} }},
+                        entities: [(id: "start", parts: {{ "Spawn": () }})])"#
+                ),
+            )
+            .unwrap()
+        };
+        let open = |extra: &str, over: &Overrides| Scene::of(Stack::open_layer(root(extra), &reg, over)?, &reg, over);
+        let scene = open("", &Overrides::default()).unwrap();
+        assert_eq!(scene.frame().depth, 5);
+        assert_eq!((scene.material("chalk"), scene.materials().len()), (Some(5), 6));
+        assert_eq!(scene.content::<u32>().as_deref(), Some(&5));
+        assert_eq!(scene.content::<Option<[f32; 3]>>().as_deref(), Some(&None));
+        assert!(scene.content::<String>().is_none());
+        // where a scene starts whose start says nothing more: the origin, looking along x
+        assert_eq!(*scene.start(), Start { at: [0.0; 3], yaw_deg: 0.0, pitch_deg: 0.0, fov_deg: 60.0 });
+
+        // the same maker asked for another world, and told where the caller will build
+        let over = Overrides {
+            replace: vec![
+                ("test:world".into(), LayerRef::Made { by: "test:world".into(), with: raw("(depth: 4)").unwrap() }),
+                ("data/base".into(), LayerRef::File("lib/base.defs.ron".into())),
+            ],
+            anchor: Some([1.0, 2.0, 3.0]),
+            ..Default::default()
+        };
+        let scene = open("", &over).unwrap();
+        assert_eq!(scene.frame().depth, 4);
+        assert_eq!(scene.content::<Option<[f32; 3]>>().as_deref(), Some(&Some([1.0, 2.0, 3.0])));
+        assert_eq!(scene.notes(), &[Note("no layer \"data/base\" to put another in the place of".into())]);
+
+        // a table handed over whole, and rows of materials beside it: one or the other
+        let both = open(r#", "material": { "turf": (id: 1, look: Solid(albedo: (0.1, 0.2, 0.1))) }"#, &Overrides::default());
+        assert!(said(both).contains("one or the other"));
+        let unknown = Layer::parse(&data("made.scene.ron"), r#"(format: 1, name: "made", role: Scene, layers: [Made(by: "test:moon", with: ())])"#).unwrap();
+        let e = Stack::open_layer(unknown, &reg, &Overrides::default()).err().unwrap();
+        assert!(e.to_string().contains("made by \"test:moon\", which is not registered"), "{e}");
+    }
+}

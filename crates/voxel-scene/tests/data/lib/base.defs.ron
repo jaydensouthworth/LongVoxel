@@ -1,0 +1,18 @@
+// For the tests of voxel-scene (scene.rs): a layer of definitions that the scenes beside it stand on.
+(
+    format: 1, name: "data/base", role: Defs,
+    defs: {
+        "world": { "main": (depth: 6) },
+        "material": {
+            "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05))),
+            "stone": (id: 2, look: Hard(albedo: (0.30, 0.29, 0.27))),
+        },
+        "layer": { "ground": (is: Generator(kind: "core:flat", with: (surface: "turf", under: "stone"))) },
+    },
+    entities: [
+        (id: "sun", name: "sun", parts: { "Sun": (azimuth_deg: 90.0) }),
+        (id: "start", name: "start", parts: { "Transform": (at: (100.0, 40.0, 100.0)), "Spawn": () }),
+        // (a kind no build reads yet)
+        (id: "lamp", name: "a lamp", parent: Some("start"), parts: { "Transform": (at: (1.0, 2.0, 3.0)), "Light": (radius_m: 12.0) }),
+    ],
+)
