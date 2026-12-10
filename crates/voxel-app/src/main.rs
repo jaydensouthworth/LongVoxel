@@ -112,6 +112,11 @@ struct Args {
     /// `--sheet-bench`: no world, no GPU - what a step of the sheets
     /// costs with a lake's worth of tiles wet and moving.
     sheet_bench: bool,
+    /// `--lake-test <seconds>`: no window and no GPU - a crater is blown
+    /// through the lake's shore (`--dig <metres>`: its radius, 8 if not
+    /// said) and the simulation run so long: what ran in, over how many
+    /// tiles, what it cost.
+    lake_test: f32,
     /// `--spring-at x,y,z`: a spring there (metres) from the first step of
     /// a run without a window, of `--spring` cubic metres a second.
     spring_at: Option<Vec3>,
@@ -199,6 +204,7 @@ fn parse_args() -> Args {
         spring_test: 0.0,
         spring: 3.0,
         sheet_bench: false,
+        lake_test: 0.0,
         spring_at: None,
         dig_row: 1,
         dig: 0.0,
@@ -286,6 +292,7 @@ fn parse_args() -> Args {
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
             "--sheet-bench" => a.sheet_bench = true,
+            "--lake-test" => a.lake_test = val().parse().unwrap(),
             "--spring-at" => {
                 let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
                 a.spring_at = Some(Vec3::new(v[0], v[1], v[2]));
@@ -664,6 +671,130 @@ fn sheet_bench() -> Result<()> {
     run(32, "four million columns");
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     one.install(|| run(16, "a million columns, one thread"));
+    Ok(())
+}
+
+/// `--lake-test <seconds>`: the lake let into a crater, with no window
+/// and no GPU. The nearest shore to the camera is found by the source's
+/// own heights - ground a little over the lake's level with deep water
+/// ten metres one way and land the other - and a crater of `radius`
+/// metres blown in it, half in the lake and half in the land, as the
+/// viewer's X does it. Then the simulation is stepped for `seconds`, and
+/// what the lake did is said: how much ran in as a sheet, over how many
+/// tiles, where its surface stands in the crater, and what the steps cost.
+fn lake_test(
+    seconds: f32,
+    radius: f32,
+    heights: &AlpineSource,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    edits: Arc<voxel_engine::edit::Edited>,
+    registry: &MaterialRegistry,
+    cam_pos: Vec3,
+) -> Result<()> {
+    use voxel_sim::sheet::Sheeted;
+    let level = heights.water_level();
+    // the shore: rings of places about the camera, eight metres apart
+    let h = |x: f64, z: f64| heights.height_m(x, z, 1.0).0;
+    let mut shore = None;
+    'look: for ring in 1..600i64 {
+        for k in 0..8 * ring {
+            let (side, along) = (k / (2 * ring), (k % (2 * ring)) - ring);
+            let (dx, dz) = match side {
+                0 => (along, -ring),
+                1 => (ring, along),
+                2 => (-along, ring),
+                _ => (-ring, -along),
+            };
+            let (x, z) = (cam_pos.x as f64 + dx as f64 * 8.0, cam_pos.z as f64 + dz as f64 * 8.0);
+            let here = h(x, z);
+            if (here - level - 0.5).abs() > 0.4 {
+                continue;
+            }
+            for (ax, az) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let (wet, dry) = (h(x + 10.0 * ax, z + 10.0 * az), h(x - 10.0 * ax, z - 10.0 * az));
+                if wet < level - 1.5 && dry > level + 0.5 && dry < level + 4.0 {
+                    shore = Some((x, z, here, wet, dry));
+                    break 'look;
+                }
+            }
+        }
+    }
+    let Some((x, z, here, wet, dry)) = shore else {
+        anyhow::bail!("no shore of the lake within 4.8 km of the camera");
+    };
+    let centre = Vec3::new(x as f32, level as f32, z as f32);
+    log::info!(
+        "the lake stands at {level:.2} m; a shore at {x:.0},{z:.0} ({:.0} m from the camera): ground {here:.2} m there, {wet:.2} m ten metres out in the lake, {dry:.2} m ten metres inland. A crater of {radius} m is blown at {:.0},{:.0},{:.0}",
+        ((x - cam_pos.x as f64).powi(2) + (z - cam_pos.z as f64).powi(2)).sqrt(),
+        centre.x, centre.y, centre.z,
+    );
+    let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    let _settled = scene_sim::settling(&mut sim, edits.clone());
+    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    // (a second of nothing first: the simulation as it stands by a lake)
+    for _ in 0..60 {
+        sim.step();
+    }
+    breaker.dig(centre, radius, 22.0, 240);
+    for change in breaker.fallen(true) {
+        change.apply(&mut sim.world);
+    }
+    let began = std::time::Instant::now();
+    let steps = (seconds * 60.0) as u32;
+    let (mut sum_sheet, mut worst_sheet, mut sum_all, mut worst_all, mut late, mut waited) = (0f32, 0f32, 0f32, 0f32, 0u32, 0f32);
+    let (mut most_tiles, mut most_awake, mut most_wet) = (0u32, 0u32, 0u32);
+    // (how the crater's water stands: over its middle, and over a place
+    // well inside its landward half)
+    let inland = {
+        let (ax, az) = [(1.0f64, 0.0f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+            .into_iter()
+            .max_by(|a, b| h(x + 10.0 * a.0, z + 10.0 * a.1).total_cmp(&h(x + 10.0 * b.0, z + 10.0 * b.1)))
+            .unwrap();
+        (x + 0.5 * radius as f64 * ax, z + 0.5 * radius as f64 * az)
+    };
+    for k in 1..=steps {
+        let t = std::time::Instant::now();
+        for change in breaker.fallen(false) {
+            change.apply(&mut sim.world);
+        }
+        sim.step();
+        let st = sim.world.resource::<Sheeted>().stats;
+        let ms = t.elapsed().as_secs_f32() * 1e3 - st.wait_ms;
+        sum_sheet += st.step_ms;
+        worst_sheet = worst_sheet.max(st.step_ms);
+        sum_all += ms;
+        worst_all = worst_all.max(ms);
+        late += (ms > 1000.0 / 60.0) as u32;
+        waited += st.wait_ms;
+        most_tiles = most_tiles.max(st.tiles);
+        most_awake = most_awake.max(st.awake);
+        most_wet = most_wet.max(st.wet_cells);
+        let say = k == steps || if k <= 600 { k % 60 == 0 } else { k % 600 == 0 };
+        if say {
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            let at = |p: (f64, f64)| s.surface_at(p.0, p.1).map_or("none".to_string(), |v| format!("{:+.2} m", v as f64 - level));
+            let flow = sim.world.has_resource::<voxel_sim::fluid::Flow>().then(|| sim.world.resource::<voxel_sim::fluid::Flow>());
+            log::info!(
+                "{:>4.0} s: {} tiles ({} stepped), {} cells wet, {:.0} m3 lying as a sheet ({:.0} the lake has given, {:.0} gone back into it or the ground); over the crater's middle the surface is at {} of the lake's level, inland in it {} | a step of the sheets {:.2} ms (the dearest {:.1}), of all the simulation {:.2} ms (the dearest {:.1}, {late} over a sixtieth of a second) | ground asked for {} times off the thread ({} cells), {:.1} ms each, the dearest {:.1}{}",
+                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, s.volume(), s.given, s.taken, at((x, z)), at(inland),
+                sum_sheet / k as f32, worst_sheet, sum_all / k as f32, worst_all,
+                st.asked, st.asked_cells, st.arm_ms_all / st.asked.max(1) as f32, st.arm_ms,
+                flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling", f.made(), f.floods())),
+            );
+        }
+    }
+    let wall = began.elapsed().as_secs_f32();
+    let st = sim.world.resource::<Sheeted>().stats;
+    log::info!(
+        "at the most {most_tiles} tiles, {most_awake} stepped, {most_wet} cells wet; at the end {} tiles, {} stepped, {} let go",
+        st.tiles, st.awake, st.dropped,
+    );
+    log::info!(
+        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",
+        waited / 1e3,
+        if wall - waited / 1e3 > seconds { "it fell behind" } else { "it kept up" }
+    );
     Ok(())
 }
 
@@ -1373,6 +1504,10 @@ fn main() -> Result<()> {
     }
     if args.blast_test > 0 {
         return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+    }
+    if args.lake_test > 0.0 {
+        let radius = if args.dig > 0.0 { args.dig } else { 8.0 };
+        return lake_test(args.lake_test, radius, &near_src, world_src, edits, &registry, cam_pos);
     }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);

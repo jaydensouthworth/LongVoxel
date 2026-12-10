@@ -947,6 +947,9 @@ struct Armed {
     /// The step it was asked in, and how long the asking took.
     asked: u64,
     ms: f32,
+    /// Asked only to learn whether the world has liquid there: of a tile
+    /// that is not armed, where the world has changed.
+    probe: bool,
 }
 
 impl Armed {
@@ -1094,7 +1097,7 @@ impl Sheeted {
 
     /// Ask the world, on another thread, for the ground under the cells
     /// `lo..hi` of the tile `key`, looking between two heights (voxels).
-    fn ask(&mut self, grounds: &Grounds, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], y_hi: i64, y_lo: i64) {
+    fn ask(&mut self, grounds: &Grounds, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], y_hi: i64, y_lo: i64, probe: bool) {
         let (tx, grounds, cell, t, asked) = (self.tx.clone(), grounds.clone(), self.cell_vox, self.tile_vox(), self.steps);
         self.out.push(asked);
         self.stats.asked += 1;
@@ -1103,7 +1106,7 @@ impl Sheeted {
             let began = std::time::Instant::now();
             let (x0, z0) = (key[0] * t + lo[0] as i64 * cell, key[1] * t + lo[1] as i64 * cell);
             let (ground, body) = grounds.tops(x0, z0, [hi[0] - lo[0], hi[1] - lo[1]], cell, y_hi, y_lo);
-            let _ = tx.send(Armed { key, lo, hi, ground, body, asked, ms: began.elapsed().as_secs_f32() * 1e3 });
+            let _ = tx.send(Armed { key, lo, hi, ground, body, asked, ms: began.elapsed().as_secs_f32() * 1e3, probe });
         });
     }
 
@@ -1131,13 +1134,13 @@ impl Sheeted {
         }
         // in the order they were asked: a whole tile before what was
         // asked of a part of it since
-        self.come.sort_by_key(|a| (a.asked, !a.whole(), a.key, a.lo));
+        self.come.sort_by_key(|a| (a.asked, !a.whole() || a.probe, a.key, a.lo));
         let mut i = 0;
         while i < self.come.len() {
             let a = &self.come[i];
             // (a part of a tile whose whole has been asked for and has
             // not come waits for it)
-            let early = !a.whole() && self.asking.get(&a.key).is_some_and(|&s| s <= a.asked);
+            let early = !a.whole() && !a.probe && self.asking.get(&a.key).is_some_and(|&s| s <= a.asked);
             if !due(self, a.asked) || early {
                 i += 1;
                 continue;
@@ -1145,6 +1148,16 @@ impl Sheeted {
             let a = self.come.remove(i);
             self.stats.arm_ms = self.stats.arm_ms.max(a.ms);
             self.stats.arm_ms_all += a.ms;
+            if a.probe {
+                // (a body of the world's beside what changed: the tile is
+                // wanted, for what may run out of it)
+                if a.body.iter().any(|&b| b > NONE) {
+                    let (low, high) = a.ground.iter().filter(|g| **g < 0.5 * WALL).fold((f32::MAX, f32::MIN), |(l, h), &g| (l.min(g), h.max(g)));
+                    let v = crate::VOXEL_M;
+                    self.want(a.key, Some((((high + 16.0) / v) as i64, ((low - 48.0) / v) as i64)));
+                }
+                continue;
+            }
             if a.whole() {
                 self.asking.remove(&a.key);
                 self.stats.armed += 1;
@@ -1217,9 +1230,15 @@ impl Sheeted {
     /// cells that changed is asked for again, once a tile however many
     /// boxes of it changed (a blast's rubble settling is eight boxes a
     /// step, and each used to be a whole tile's ground found again).
-    /// Beside liquid where no tile is yet - a pit dug at a lake's shore -
-    /// one is asked for.
-    fn changed(&mut self, voxels: &WorldVoxels, grounds: &Grounds) {
+    ///
+    /// Where no tile is, one is wanted if liquid lies beside the change:
+    /// a sheet in a tile beside it - or a body of the world's, a pit dug
+    /// at a lake's shore. Whether the world has liquid there is asked on
+    /// the other threads too, as the ground of the cells about the
+    /// change ([`Armed::probe`]): a look at the world in blocks of 16 m
+    /// (`WorldVoxels::liquid_about`) did not see a lake's shallows, and
+    /// was 10 to 90 ms of the step it was made in.
+    fn changed(&mut self, grounds: &Grounds) {
         if self.disturbed.is_empty() {
             return;
         }
@@ -1256,18 +1275,17 @@ impl Sheeted {
                 (top + 64, low - 64)
             });
             if let Some((top, low)) = band {
-                self.ask(grounds, key, lo, hi, top, low);
+                self.ask(grounds, key, lo, hi, top, low, false);
             } else if self.asking.contains_key(&key) {
                 // (its ground is on its way, and may have been read
                 // before the change: these cells again, after it)
-                self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512);
-            } else {
-                let t = self.tile_vox();
-                let (wlo, whi) = ([key[0] * t + a[0] * m - 64, y0 - 64, key[1] * t + a[1] * m - 64], [key[0] * t + (b[0] + 1) * m + 64, y1 + 64, key[1] * t + (b[1] + 1) * m + 64]);
-                let beside = SIDES.iter().any(|d| self.sheets.tile([key[0] + d[0], key[1] + d[1]]).is_some_and(|t| t.wet > 0));
-                if beside || voxels.liquid_about(wlo, whi) {
-                    self.want(key, Some((y1 + 256, y0 - 512)));
-                }
+                self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512, false);
+            } else if SIDES.iter().any(|d| self.sheets.tile([key[0] + d[0], key[1] + d[1]]).is_some_and(|t| t.wet > 0)) {
+                self.want(key, Some((y1 + 256, y0 - 512)));
+            } else if !self.wanted.iter().any(|w| w.0 == key) {
+                // (three cells more all round: a body that near may run in)
+                let (lo, hi) = ([lo[0].saturating_sub(3), lo[1].saturating_sub(3)], [(hi[0] + 3).min(TILE), (hi[1] + 3).min(TILE)]);
+                self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512, true);
             }
         }
     }
@@ -1299,7 +1317,7 @@ impl Sheeted {
             }
             let Some((y_hi, y_lo)) = self.band_about(key).or(band) else { continue };
             self.asking.insert(key, self.steps);
-            self.ask(grounds, key, [0, 0], [TILE, TILE], y_hi, y_lo);
+            self.ask(grounds, key, [0, 0], [TILE, TILE], y_hi, y_lo, false);
         }
     }
 
@@ -1333,7 +1351,7 @@ impl Sheeted {
         let waited = self.take_in();
         if !self.disturbed.is_empty() || !self.wanted.is_empty() {
             let grounds = voxels.grounds();
-            self.changed(voxels, &grounds);
+            self.changed(&grounds);
             self.arm_wanted(&grounds);
         }
         // (A spring comes out of the ground over as much of it as its

@@ -216,6 +216,12 @@ impl Change {
         voxel_sim::soft::wake_near(world, self.lo, self.hi);
         // (what was in a gas's way there may be gone, or new)
         voxel_sim::gas::world_changed(world, self.lo, self.hi);
+        // (and the ground under liquid lying in sheets there is another:
+        // a shore dug through lets the lake out, a bank thrown up stops
+        // a stream. Never said before this, nothing a dig or a blast did
+        // reached a sheet: it lay over the crater as over the ground
+        // that had been there.)
+        voxel_sim::sheet::disturbed(world, self.lo, self.hi);
         match self.wet {
             Wet::Nowhere => {}
             Wet::Box(lo, hi) => voxel_sim::fluid::disturbed(world, lo, hi),
