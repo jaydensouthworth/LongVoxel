@@ -1,0 +1,9 @@
+[package]
+name = "voxel-ecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# (none: the store is the engine's own and leans on the standard library
+# alone, so that anything of the engine's may lean on it)
+[dependencies]
