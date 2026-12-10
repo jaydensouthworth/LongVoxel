@@ -142,17 +142,63 @@ pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
 
 /// The simulation's puffs of gas as the renderer takes them.
 /// The tiles of liquid lying in sheets, as the renderer takes them.
+///
+/// (The simulation now says more of a tile than the renderer's
+/// `SheetTile` holds - `deep`, `held`, `film`, `level`, `runs`, `taken`:
+/// see `voxel_sim::sheet::SheetShot` - and gives a surface over the
+/// cells the world's own liquid is held over, where it gave none. Until
+/// what draws sheets takes those, it is handed what it always was: no
+/// surface over a held cell. That is a copy of the tile's surfaces,
+/// made once for each version of a tile that has held cells and kept.)
 pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
-    snap.sheets
-        .iter()
-        .map(|t| voxel_engine::sheet::SheetTile {
-            key: t.key,
-            version: t.version,
-            cell_m: t.cell_m,
-            span: t.span,
-            top: t.top.clone(),
-        })
-        .collect()
+    use std::collections::{HashMap, HashSet};
+    thread_local! {
+        static BARE: std::cell::RefCell<HashMap<[i64; 2], (u64, Arc<[f32]>, [f32; 2])>> = std::cell::RefCell::new(HashMap::new());
+    }
+    BARE.with(|bare| {
+        let mut bare = bare.borrow_mut();
+        let mut tiles = Vec::with_capacity(snap.sheets.len());
+        let mut held_now = 0;
+        for t in &snap.sheets {
+            let (top, span) = if t.held.iter().all(|&row| row == 0) {
+                (t.top.clone(), t.span)
+            } else {
+                held_now += 1;
+                let kept = bare.entry(t.key).or_insert_with(|| (u64::MAX, t.top.clone(), t.span));
+                if kept.0 != t.version {
+                    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                    let top: Vec<f32> = (0..t.top.len())
+                        .map(|c| {
+                            if (t.held[c / 64] >> (c % 64)) & 1 != 0 {
+                                return f32::NEG_INFINITY;
+                            }
+                            if t.top[c].is_finite() {
+                                (lo, hi) = (lo.min(t.top[c]), hi.max(t.top[c]));
+                            }
+                            t.top[c]
+                        })
+                        .collect();
+                    *kept = (t.version, top.into(), [lo, hi]);
+                }
+                (kept.1.clone(), kept.2)
+            };
+            // (A tile with no surface of the simulation's own - one
+            // that says only that the world's water is gone from it,
+            // `taken` and dry - is nothing to this renderer, which has
+            // no way yet to leave the world's water out.)
+            if span[0].is_finite() && span[0] <= span[1] {
+                tiles.push(voxel_engine::sheet::SheetTile { key: t.key, version: t.version, cell_m: t.cell_m, span, top });
+            }
+        }
+        // (the copies of tiles that are gone: looked for only when
+        // there are more kept than tiles that want one - every kept one
+        // used to be looked for among all the tiles at every frame)
+        if bare.len() > held_now {
+            let live: HashSet<[i64; 2]> = snap.sheets.iter().map(|t| t.key).collect();
+            bare.retain(|key, _| live.contains(key));
+        }
+        tiles
+    })
 }
 
 /// Liquid comes out of the ground at `at` from now on, `m3_s` cubic
@@ -161,9 +207,7 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
     if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
         return;
     }
-    let voxels = world.resource::<voxel_sim::voxels::WorldVoxels>();
-    let mut sheeted = world.resource_mut::<voxel_sim::sheet::Sheeted>();
-    sheeted.spring(&voxels, [at.x as f64, at.y as f64, at.z as f64], m3_s);
+    world.resource_mut::<voxel_sim::sheet::Sheeted>().spring([at.x as f64, at.y as f64, at.z as f64], m3_s);
 }
 
 pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
@@ -249,6 +293,12 @@ impl Change {
         voxel_sim::soft::wake_near(world, self.lo, self.hi);
         // (what was in a gas's way there may be gone, or new)
         voxel_sim::gas::world_changed(world, self.lo, self.hi);
+        // (and the ground under liquid lying in sheets there is another:
+        // a shore dug through lets the lake out, a bank thrown up stops
+        // a stream. Never said before this, nothing a dig or a blast did
+        // reached a sheet: it lay over the crater as over the ground
+        // that had been there.)
+        voxel_sim::sheet::disturbed(world, self.lo, self.hi);
         match self.wet {
             Wet::Nowhere => {}
             Wet::Box(lo, hi) => voxel_sim::fluid::disturbed(world, lo, hi),
@@ -329,6 +379,9 @@ impl Change {
 /// of each.
 pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
     let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // (liquid put into the world is not liquid the world gives: what
+    // looks for lakes under a sheet is told which layer to ask)
+    sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>().edits = Some(edits.clone());
     sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
         edits: edits.clone(),
         // (a piece is ground again a second after it comes to rest, and

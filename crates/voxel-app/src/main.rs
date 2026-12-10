@@ -113,6 +113,14 @@ struct Args {
     spring_test: f32,
     /// ... so many cubic metres a second (`--spring <m3/s>`).
     spring: f32,
+    /// `--sheet-bench`: no world, no GPU - what a step of the sheets
+    /// costs with a lake's worth of tiles wet and moving.
+    sheet_bench: bool,
+    /// `--lake-test <seconds>`: no window and no GPU - a crater is blown
+    /// through the lake's shore (`--dig <metres>`: its radius, 8 if not
+    /// said) and the simulation run so long: what ran in, over how many
+    /// tiles, what it cost.
+    lake_test: f32,
     /// `--spring-at x,y,z`: a spring there (metres) from the first step of
     /// a run without a window, of `--spring` cubic metres a second.
     spring_at: Option<Vec3>,
@@ -200,6 +208,8 @@ fn parse_args() -> Args {
         hang_test: false,
         spring_test: 0.0,
         spring: 3.0,
+        sheet_bench: false,
+        lake_test: 0.0,
         spring_at: None,
         dig_row: 1,
         dig: 0.0,
@@ -287,6 +297,8 @@ fn parse_args() -> Args {
             "--hang-test" => a.hang_test = true,
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
+            "--sheet-bench" => a.sheet_bench = true,
+            "--lake-test" => a.lake_test = val().parse().unwrap(),
             "--spring-at" => {
                 let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
                 a.spring_at = Some(Vec3::new(v[0], v[1], v[2]));
@@ -553,20 +565,17 @@ fn spring_test(
         anyhow::bail!("nothing within 800 m of where the camera looks");
     };
     log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
-    {
-        let voxels = sim.world.resource::<voxel_sim::voxels::WorldVoxels>();
-        let mut sheeted = sim.world.resource_mut::<Sheeted>();
-        sheeted.spring(&voxels, [hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
-    }
+    sim.world.resource_mut::<Sheeted>().spring([hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
     let began = std::time::Instant::now();
     let steps = (seconds * 60.0) as u32;
-    let (mut worst_step, mut worst_arm, mut sum_step) = (0f32, 0f32, 0f32);
+    let (mut worst_step, mut worst_arm, mut sum_step, mut waited) = (0f32, 0f32, 0f32, 0f32);
     for k in 1..=steps {
         sim.step();
         let st = sim.world.resource::<Sheeted>().stats;
         worst_step = worst_step.max(st.step_ms);
         worst_arm = worst_arm.max(st.arm_ms);
         sum_step += st.step_ms;
+        waited += st.wait_ms;
         if k % 600 == 0 || k == steps {
             let sheeted = sim.world.resource::<Sheeted>();
             let s = &sheeted.sheets;
@@ -577,30 +586,392 @@ fn spring_test(
             let mut mid = (0f64, 0f64, 0f64);
             let tile_m = s.tile_m();
             for t in s.tiles() {
-                for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth[c] > 0.0) {
-                    low = low.min(t.ground[c] + t.depth[c]);
-                    deepest = deepest.max(t.depth[c]);
-                    voxel_deep += (t.depth[c] >= voxel_sim::VOXEL_M) as u32;
+                for c in (0..voxel_sim::sheet::TILE * voxel_sim::sheet::TILE).filter(|&c| t.depth(c) > 0.0) {
+                    low = low.min(t.ground(c) + t.depth(c));
+                    deepest = deepest.max(t.depth(c));
+                    voxel_deep += (t.depth(c) >= voxel_sim::VOXEL_M) as u32;
                     let x = t.key[0] as f64 * tile_m + (c % voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     let z = t.key[1] as f64 * tile_m + (c / voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     far = far.max(((x - hit.x as f64).powi(2) + (z - hit.z as f64).powi(2)).sqrt());
-                    if t.depth[c] >= voxel_sim::VOXEL_M {
+                    if t.depth(c) >= voxel_sim::VOXEL_M {
                         (mid.0, mid.1, mid.2) = (mid.0 + x, mid.1 + z, mid.2 + 1.0);
                     }
                 }
             }
             log::info!("      (the middle of what is a voxel deep: {:.0},{:.0})", mid.0 / mid.2.max(1.0), mid.1 / mid.2.max(1.0));
             log::info!(
-                "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms, the dearest arming {:.1} ms",
-                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, voxel_deep, deepest, s.volume(), s.taken, far, low, hit.y,
-                sum_step / k as f32, worst_step, worst_arm,
+                "{:>4.0} s: {} tiles ({} stepped, {} of a lake taken), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying over what any lake had, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms | ground asked for {} times off the thread: {:.1} ms each, the dearest {:.1} ms; {} tiles let go",
+                k as f32 / 60.0, st.tiles, st.awake, s.taken_tiles(), st.wet_cells, voxel_deep, deepest, s.volume() - s.released + s.returned, s.taken - s.given, far, low, hit.y,
+                sum_step / k as f32, worst_step, st.asked, st.arm_ms_all / st.asked.max(1) as f32, worst_arm, st.dropped,
             );
         }
     }
+    // (A run with no clock takes a tile's ground three steps after it
+    // asked, waiting for it if it must - `Sheeted::waits`: the waiting
+    // is no work of the simulation's thread, and is said apart.)
     let wall = began.elapsed().as_secs_f32();
     log::info!(
-        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s: {}",
-        if wall > seconds { "it fell behind" } else { "it kept up" }
+        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",
+        waited / 1e3,
+        if wall - waited / 1e3 > seconds { "it fell behind" } else { "it kept up" }
+    );
+    Ok(())
+}
+
+/// `--sheet-bench`: what a step of the sheets costs at a lake's scale. No
+/// world, no window, no GPU: a square of tiles made by hand - rolling
+/// ground, a metre of liquid over every cell of it, so that all of it is
+/// wet and all of it is running - stepped 600 times. 256 tiles (a
+/// million columns) and 1,024 (four million) on the machine's threads,
+/// and 256 on one thread alone: that last is what the kernel itself
+/// costs a cell. (What it said of the step before signed faces, and of
+/// that step: `Sheets::step`.)
+fn sheet_bench() -> Result<()> {
+    use voxel_sim::sheet::{SheetConfig, Sheets, NONE, TILE};
+    const STEPS: usize = 600;
+    let run = |side: i64, label: &str| {
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let n = TILE as i64;
+        // (rolling ground under it, some 0.6 m up and down: the liquid,
+        // a metre deep over every cell at first, runs off the rises into
+        // the hollows and stays over all of it)
+        let ground = |x: i64, z: i64| {
+            let (x, z) = (x as f32, z as f32);
+            10.0 + 0.4 * (x / 37.0).sin() * (z / 53.0).cos() + 0.15 * (x / 7.3 + z / 11.1).sin()
+        };
+        for kz in 0..side {
+            for kx in 0..side {
+                let g: Vec<f32> = (0..n * n).map(|c| ground(kx * n + c % n, kz * n + c / n)).collect();
+                s.arm([kx, kz], g, vec![NONE; TILE * TILE]);
+            }
+        }
+        let cell = s.cfg.cell_m as f64;
+        for z in 0..side * n {
+            for x in 0..side * n {
+                s.pour((x as f64 + 0.5) * cell, (z as f64 + 0.5) * cell, (cell * cell) as f32);
+            }
+        }
+        let before = s.volume();
+        let (mut sum, mut worst) = (0f64, 0f64);
+        for _ in 0..STEPS {
+            let t = std::time::Instant::now();
+            s.step(1.0 / 60.0);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            sum += ms;
+            worst = worst.max(ms);
+        }
+        let wet: u64 = s.tiles().iter().map(|t| t.wet as u64).sum();
+        let cells = (side * side * n * n) as f64;
+        let threads = rayon::current_num_threads();
+        let mean = sum / STEPS as f64;
+        log::info!(
+            "{label}: {} tiles, {wet} of {cells:.0} cells wet, {} tiles stepped at the end | a step {mean:.3} ms (the dearest {worst:.2}), {:.2} ns a cell, {:.2} ns a cell a thread on {threads} | {before:.0} m3 before, {:+.4} m3 after {STEPS} steps",
+            side * side,
+            s.awake(),
+            mean * 1e6 / cells,
+            mean * 1e6 / cells * threads as f64,
+            s.volume() - before,
+        );
+    };
+    run(16, "a million columns");
+    run(32, "four million columns");
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    one.install(|| run(16, "a million columns, one thread"));
+    // ... and what it costs to say what is to be drawn of four million
+    // columns all moving: looked at after every step, shown anew when a
+    // cell has moved an eighth of a voxel
+    {
+        use voxel_sim::sheet::Sheeted;
+        let mut sheeted = Sheeted::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let n = TILE as i64;
+        for kz in 0..32 {
+            for kx in 0..32 {
+                let g: Vec<f32> = (0..n * n)
+                    .map(|c| {
+                        let (x, z) = ((kx * n + c % n) as f32, (kz * n + c / n) as f32);
+                        10.0 + 0.4 * (x / 37.0).sin() * (z / 53.0).cos() + 0.15 * (x / 7.3 + z / 11.1).sin()
+                    })
+                    .collect();
+                sheeted.sheets.arm([kx, kz], g, vec![NONE; TILE * TILE]);
+            }
+        }
+        for z in 0..32 * n {
+            for x in 0..32 * n {
+                sheeted.sheets.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        let (mut sum, mut worst, mut anew) = (0f64, 0f64, 0u64);
+        let mut last: std::collections::HashMap<[i64; 2], u64> = Default::default();
+        for _ in 0..300 {
+            sheeted.sheets.step(1.0 / 60.0);
+            // (as after a step of the simulation: looked at, and the
+            // list copied for the snapshot if it is another)
+            let t = std::time::Instant::now();
+            let shots = if sheeted.show() { sheeted.shown().to_vec() } else { Vec::new() };
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            sum += ms;
+            worst = worst.max(ms);
+            for s in &shots {
+                if last.insert(s.key, s.version) != Some(s.version) {
+                    anew += 1;
+                }
+            }
+        }
+        log::info!(
+            "what is to be drawn of four million columns, all moving: {:.3} ms a step to look (the dearest {worst:.2}), {:.0} of 1,024 tiles shown anew a step",
+            sum / 300.0,
+            anew as f64 / 300.0
+        );
+    }
+    // ... and of as many at rest: a metre of still water on level
+    // ground, asleep - a lake that has been taken and lies at another
+    // level is this, for as long as it lies
+    {
+        use voxel_sim::sheet::Sheeted;
+        let mut sheeted = Sheeted::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        for kz in 0..32 {
+            for kx in 0..32 {
+                sheeted.sheets.arm([kx, kz], vec![10.0; TILE * TILE], vec![NONE; TILE * TILE]);
+            }
+        }
+        for z in 0..32 * TILE {
+            for x in 0..32 * TILE {
+                sheeted.sheets.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        let mut steps = 0;
+        while sheeted.sheets.awake() > 0 && steps < 600 {
+            sheeted.sheets.step(1.0 / 60.0);
+            sheeted.shots();
+            steps += 1;
+        }
+        let (t, mut step_ms, mut anew) = (std::time::Instant::now(), 0f64, 0);
+        for _ in 0..1000 {
+            let began = std::time::Instant::now();
+            sheeted.sheets.step(1.0 / 60.0);
+            step_ms += began.elapsed().as_secs_f64();
+            // (as after a step of the simulation: the list is made anew
+            // only if `show` says it is another)
+            anew += sheeted.show() as u32;
+        }
+        log::info!(
+            "four million columns at rest ({} of 1,024 tiles stepped, {} tiles to be drawn): {:.4} ms a step to step them, {:.4} ms to see that what is handed over is as it was ({anew} lists made anew in 1,000 steps)",
+            sheeted.sheets.awake(),
+            sheeted.shown().len(),
+            step_ms,
+            t.elapsed().as_secs_f64() - step_ms,
+        );
+    }
+    // What it costs to have tiles come and go: 1,024 armed, dry, and
+    // every other one of them let go again.
+    {
+        let mut s = Sheets::new(SheetConfig::default());
+        let t = std::time::Instant::now();
+        for kz in 0..32 {
+            for kx in 0..32 {
+                s.arm([kx, kz], vec![10.0; TILE * TILE], vec![NONE; TILE * TILE]);
+            }
+        }
+        let armed = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        for kz in 0..32 {
+            for kx in (kz % 2..32).step_by(2) {
+                s.drop_tile([kx, kz]);
+            }
+        }
+        log::info!(
+            "1,024 tiles armed by hand in {armed:.2} ms ({:.1} us each), 512 of them let go in {:.2} ms ({:.1} us each); {} left",
+            armed * 1e3 / 1024.0,
+            t.elapsed().as_secs_f64() * 1e3,
+            t.elapsed().as_secs_f64() * 1e6 / 512.0,
+            s.tiles().len()
+        );
+    }
+    Ok(())
+}
+
+/// `--lake-test <seconds>`: the lake let into a crater, with no window
+/// and no GPU. The nearest shore to the camera is found by the source's
+/// own heights - ground a little over the lake's level with deep water
+/// ten metres one way and land the other - and a crater of `radius`
+/// metres blown in it, half in the lake and half in the land, as the
+/// viewer's X does it. Then the simulation is stepped for `seconds`, and
+/// what the lake did is said: how much ran in as a sheet, over how many
+/// tiles, where its surface stands in the crater, and what the steps cost.
+fn lake_test(
+    seconds: f32,
+    radius: f32,
+    heights: &AlpineSource,
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    edits: Arc<voxel_engine::edit::Edited>,
+    registry: &MaterialRegistry,
+    cam_pos: Vec3,
+) -> Result<()> {
+    use voxel_sim::sheet::Sheeted;
+    let level = heights.water_level();
+    // the shore: rings of places about the camera, eight metres apart
+    let h = |x: f64, z: f64| heights.height_m(x, z, 1.0).0;
+    let mut shore = None;
+    'look: for ring in 1..600i64 {
+        for k in 0..8 * ring {
+            let (side, along) = (k / (2 * ring), (k % (2 * ring)) - ring);
+            let (dx, dz) = match side {
+                0 => (along, -ring),
+                1 => (ring, along),
+                2 => (-along, ring),
+                _ => (-ring, -along),
+            };
+            let (x, z) = (cam_pos.x as f64 + dx as f64 * 8.0, cam_pos.z as f64 + dz as f64 * 8.0);
+            let here = h(x, z);
+            if (here - level - 0.5).abs() > 0.4 {
+                continue;
+            }
+            for (ax, az) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let (wet, dry) = (h(x + 10.0 * ax, z + 10.0 * az), h(x - 10.0 * ax, z - 10.0 * az));
+                if wet < level - 1.5 && dry > level + 0.5 && dry < level + 4.0 {
+                    shore = Some((x, z, here, wet, dry));
+                    break 'look;
+                }
+            }
+        }
+    }
+    let Some((x, z, here, wet, dry)) = shore else {
+        anyhow::bail!("no shore of the lake within 4.8 km of the camera");
+    };
+    let centre = Vec3::new(x as f32, level as f32, z as f32);
+    log::info!(
+        "the lake stands at {level:.2} m; a shore at {x:.0},{z:.0} ({:.0} m from the camera): ground {here:.2} m there, {wet:.2} m ten metres out in the lake, {dry:.2} m ten metres inland. A crater of {radius} m is blown at {:.0},{:.0},{:.0}",
+        ((x - cam_pos.x as f64).powi(2) + (z - cam_pos.z as f64).powi(2)).sqrt(),
+        centre.x, centre.y, centre.z,
+    );
+    let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    let _settled = scene_sim::settling(&mut sim, edits.clone());
+    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    // (LV_BY_CLOCK: stepped sixty times a second of the clock's time, as
+    // the viewer's simulation is, and as there taking ground when it has
+    // come and never waiting for it. The run takes as long as it says.)
+    let by_clock = std::env::var_os("LV_BY_CLOCK").is_some();
+    if by_clock {
+        sim.world.insert_resource(voxel_sim::runner::RealTime);
+    }
+    // (a second of nothing first: the simulation as it stands by a lake)
+    for _ in 0..60 {
+        sim.step();
+    }
+    breaker.dig(centre, radius, 22.0, 240);
+    for change in breaker.fallen(true) {
+        change.apply(&mut sim.world);
+    }
+    let began = std::time::Instant::now();
+    let steps = (seconds * 60.0) as u32;
+    let (mut sum_sheet, mut worst_sheet, mut sum_all, mut worst_all, mut late, mut waited) = (0f32, 0f32, 0f32, 0f32, 0u32, 0f32);
+    let (mut most_tiles, mut most_awake, mut most_wet) = (0u32, 0u32, 0u32);
+    // (the most tiles of the lake that were the simulation's at once, how
+    // far from the crater the furthest of them was, and the dearest step
+    // of the sheets while any were)
+    let (mut most_taken, mut far_taken, mut peak_ms) = (0usize, 0f64, 0f32);
+    // (how the crater's water stands: over its middle, and over a place
+    // well inside its landward half)
+    let inland = {
+        let (ax, az) = [(1.0f64, 0.0f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+            .into_iter()
+            .max_by(|a, b| h(x + 10.0 * a.0, z + 10.0 * a.1).total_cmp(&h(x + 10.0 * b.0, z + 10.0 * b.1)))
+            .unwrap();
+        (x + 0.5 * radius as f64 * ax, z + 0.5 * radius as f64 * az)
+    };
+    for k in 1..=steps {
+        let t = std::time::Instant::now();
+        for change in breaker.fallen(false) {
+            change.apply(&mut sim.world);
+        }
+        sim.step();
+        let st = sim.world.resource::<Sheeted>().stats;
+        let ms = t.elapsed().as_secs_f32() * 1e3 - st.wait_ms;
+        if by_clock {
+            let due = std::time::Duration::from_secs_f64(k as f64 / 60.0);
+            if let Some(left) = due.checked_sub(began.elapsed()) {
+                std::thread::sleep(left);
+            }
+        }
+        sum_sheet += st.step_ms;
+        worst_sheet = worst_sheet.max(st.step_ms);
+        sum_all += ms;
+        worst_all = worst_all.max(ms);
+        late += (ms > 1000.0 / 60.0) as u32;
+        waited += st.wait_ms;
+        most_tiles = most_tiles.max(st.tiles);
+        most_awake = most_awake.max(st.awake);
+        most_wet = most_wet.max(st.wet_cells);
+        let (taken, far) = {
+            let s = &sim.world.resource::<Sheeted>().sheets;
+            let tile_m = s.tile_m();
+            let far = s.tiles().iter().filter(|t| t.loose()).map(|t| {
+                // (to the nearest point of the tile)
+                let (dx, dz) = (
+                    (t.key[0] as f64 * tile_m - x).max(x - (t.key[0] + 1) as f64 * tile_m).max(0.0),
+                    (t.key[1] as f64 * tile_m - z).max(z - (t.key[1] + 1) as f64 * tile_m).max(0.0),
+                );
+                (dx * dx + dz * dz).sqrt()
+            });
+            (s.taken_tiles(), far.fold(0.0, f64::max))
+        };
+        most_taken = most_taken.max(taken);
+        far_taken = far_taken.max(far);
+        if taken > 0 {
+            peak_ms = peak_ms.max(st.step_ms);
+        }
+        if std::env::var_os("LV_SHEET_SAY").is_some() && st.step_ms > 3.0 {
+            log::info!("      (step {k}: the sheets took {:.1} ms - {:.1} taking in ground, {:.1} the step itself - {} tiles, {} stepped, {taken} taken)", st.step_ms, st.in_ms, st.run_ms, st.tiles, st.awake);
+        }
+        let say = k == steps || if k <= 600 { k % 60 == 0 } else { k % 600 == 0 };
+        if say {
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            let at = |p: (f64, f64)| s.surface_at(p.0, p.1).map_or("none".to_string(), |v| format!("{:+.2} m", v as f64 - level));
+            let flow = sim.world.has_resource::<voxel_sim::fluid::Flow>().then(|| sim.world.resource::<voxel_sim::fluid::Flow>());
+            log::info!(
+                "{:>4.0} s: {} tiles ({} stepped, {taken} of the lake taken, to {far:.0} m off), {} cells wet, {:.0} m3 over what the lake had there ({:.0} given by what of it is held, {:.0} gone back into that or the ground; {:.0} taken with its tiles, {:.0} given back with them, {:.1} written off); over the crater's middle the surface is at {} of the lake's level, inland in it {} | a step of the sheets {:.2} ms (the dearest {:.1}), of all the simulation {:.2} ms (the dearest {:.1}, {late} over a sixtieth of a second) | ground asked for {} times off the thread ({} cells), {:.1} ms each, the dearest {:.1}{}",
+                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, s.volume() - s.released + s.returned, s.given, s.taken, s.released, s.returned, s.written_off, at((x, z)), at(inland),
+                sum_sheet / k as f32, worst_sheet, sum_all / k as f32, worst_all,
+                st.asked, st.asked_cells, st.arm_ms_all / st.asked.max(1) as f32, st.arm_ms,
+                flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling", f.made(), f.floods())),
+            );
+            // (what is still stepped, once it is few: why is it not at rest?)
+            if std::env::var_os("LV_SHEET_SAY").is_some() && st.awake > 0 && st.awake <= 4 {
+                log::info!("      awake:{}", s.say_awake());
+            }
+            // (LV_SHEET_SAY=2: which tiles of the lake are the simulation's now)
+            if std::env::var("LV_SHEET_SAY").is_ok_and(|v| v == "2") && taken > 0 {
+                let keys: Vec<String> = s.tiles().iter().filter(|t| t.loose()).map(|t| format!("{},{}:{}/{}", t.key[0], t.key[1], t.held_cells(), t.body_cells())).collect();
+                log::info!("      taken (tile: cells held / of the body): {}", keys.join(" "));
+            }
+        }
+    }
+    let wall = began.elapsed().as_secs_f32();
+    let st = sim.world.resource::<Sheeted>().stats;
+    if std::env::var_os("LV_SHEET_SAY").is_some() {
+        log::info!("awake at the end:{}", sim.world.resource::<Sheeted>().sheets.say_awake());
+        log::info!("taken at the end:{}", sim.world.resource::<Sheeted>().sheets.say_taken());
+    }
+    log::info!(
+        "at the most {most_tiles} tiles, {most_awake} stepped, {most_wet} cells wet; at the end {} tiles, {} stepped, {} let go",
+        st.tiles, st.awake, st.dropped,
+    );
+    log::info!(
+        "of the lake, at the most {most_taken} tiles were the simulation's at once, the furthest {far_taken:.0} m from the crater; the dearest step of the sheets while any were: {peak_ms:.2} ms; at the end {} are, and {} have cells the crater was dug out of (the simulation's for good)",
+        sim.world.resource::<Sheeted>().sheets.taken_tiles(),
+        sim.world.resource::<Sheeted>().sheets.dug_tiles(),
+    );
+    if by_clock {
+        log::info!(
+            "{steps} steps by the clock ({seconds:.0} s), never waiting for ground: {late} of them took longer than the sixtieth of a second they stand for"
+        );
+        return Ok(());
+    }
+    log::info!(
+        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",
+        waited / 1e3,
+        if wall - waited / 1e3 > seconds { "it fell behind" } else { "it kept up" }
     );
     Ok(())
 }
@@ -901,6 +1272,7 @@ fn blast_test(
     // the most that were things come down whole; and how many steps in
     // all took longer than the sixtieth of a second they stand for)
     let (mut bodies_most, mut wholes_most, mut late_all) = (0u32, 0usize, 0u32);
+    let mut waited = 0f32;
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
         let (mut landed, mut loose) = (0usize, 0usize);
@@ -917,7 +1289,13 @@ fn blast_test(
             let took_in = t.elapsed().as_secs_f32() * 1e3;
             let built = sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built;
             sim.step();
-            let ms = t.elapsed().as_secs_f32() * 1e3;
+            // (What a step of a run with no clock waits for the ground
+            // under liquid is not the simulation's work - by the clock
+            // it does not wait: `Sheeted::waits`. A blast asks whether a
+            // lake lies by its crater, on other threads.)
+            let waits = if sim.world.has_resource::<voxel_sim::sheet::Sheeted>() { sim.world.resource::<voxel_sim::sheet::Sheeted>().stats.wait_ms } else { 0.0 };
+            waited += waits;
+            let ms = t.elapsed().as_secs_f32() * 1e3 - waits;
             if ms > worst {
                 dearest = (sim.world.resource::<voxel_sim::voxels::WorldVoxels>().built - built, took_in);
             }
@@ -990,9 +1368,10 @@ fn blast_test(
         "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_all} steps of {steps_all} took longer than a sixtieth of a second"
     );
     log::info!(
-        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
+        "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid: {}",
         steps_all as f32 / 60.0,
-        if wall > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
+        waited / 1e3,
+        if wall - waited / 1e3 > steps_all as f32 / 60.0 { "it fell behind" } else { "it kept up" }
     );
     Ok(())
 }
@@ -1279,6 +1658,9 @@ fn main() -> Result<()> {
         }
     }
     let args = parse_args();
+    if args.sheet_bench {
+        return sheet_bench();
+    }
 
     let near_src = Arc::new(AlpineSource::new(args.seed as u64));
     let registry = voxel_engine::alpine::materials();
@@ -1622,6 +2004,10 @@ fn main() -> Result<()> {
     }
     if args.hang_test {
         return hang_test(world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+    }
+    if args.lake_test > 0.0 {
+        let radius = if args.dig > 0.0 { args.dig } else { 8.0 };
+        return lake_test(args.lake_test, radius, &near_src, world_src, edits, &registry, cam_pos);
     }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);

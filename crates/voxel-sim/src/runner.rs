@@ -70,6 +70,14 @@ impl Snapshot {
     }
 }
 
+/// A simulation's world has this (as a resource) when it is stepped by
+/// the clock, on its own thread ([`SimHandle::spawn`]): what must not
+/// keep a step waiting there - the ground of a tile of liquid being
+/// asked of the world - goes by it. (Stepped by hand - a test, a run
+/// with no window - it has none, and such things wait: the run is then
+/// the same every time.)
+pub struct RealTime;
+
 /// What the systems run after a step write for the thread to publish.
 #[derive(Default)]
 pub struct SnapshotOut(pub Snapshot);
@@ -92,6 +100,7 @@ impl SimHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let (out2, stop2, paused2) = (out.clone(), stop.clone(), paused.clone());
+        sim.world.insert_resource(RealTime);
         let thread = std::thread::Builder::new()
             .name("simulation".into())
             .spawn(move || {

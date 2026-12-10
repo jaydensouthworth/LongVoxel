@@ -485,6 +485,9 @@ fn settle_fallen(world: &mut World) {
             }
         });
         world.resource_mut::<WorldVoxels>().forget(blo, bhi);
+        // (it is ground now to liquid lying in sheets: a trunk across a
+        // stream turns it)
+        crate::sheet::disturbed(world, blo, bhi);
         world.resource::<Settling>().changed.lock().unwrap().push(Edited::reach(blo, bhi));
     }
     // those that lie, and those written a moment ago
@@ -692,7 +695,10 @@ fn settle(world: &mut World) {
         // (Woken, a heap of forty pieces settled four at a time, each
         // four rousing the rest for another two seconds.)
         world.resource_mut::<WorldVoxels>().forget(blo, bhi);
-        // (liquid it has come to lie in or beside has it to run round)
+        // (liquid it has come to lie in or beside has it to run round:
+        // that lying in sheets finds the ground again under the cells it
+        // lies over - `Sheeted`, once a tile a step however many pieces)
+        crate::sheet::disturbed(world, blo, bhi);
         if world.has_resource::<crate::fluid::Flow>() {
             let mut flow = world.resource_mut::<crate::fluid::Flow>();
             let mut voxels = world.resource_mut::<WorldVoxels>();

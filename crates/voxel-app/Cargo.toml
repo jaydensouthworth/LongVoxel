@@ -17,6 +17,7 @@ bytemuck.workspace = true
 glam.workspace = true
 anyhow.workspace = true
 log.workspace = true
+rayon.workspace = true
 env_logger.workspace = true
 winit = "0.30"
 ash-window = "0.13"
