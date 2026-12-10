@@ -13,7 +13,13 @@ Reviews and designs referred to below are in `docs/notes/2026-12-physics/`.
 
 ## Now: scene format and entity model
 
-In the user's order. Nothing here is designed yet.
+In the user's order. The design for the first item is
+`docs/design/scene-and-entities.md` (proposed 2026-12-10; fifteen steps, each
+with its check; nothing built). The readings of the code it stands on, the
+three designs it was joined from and their judgements are under
+`docs/notes/2026-12-scene/`. Its step 0 waits for the physics work in flight
+to land, since every step after it touches `main.rs`, `viewer.rs` or
+`scene_sim.rs`.
 
 1. **Scene format and entity model.** A scene saved and loaded: edits, placed
    things, simulation entities. One entity model for the engine (the ECS is
