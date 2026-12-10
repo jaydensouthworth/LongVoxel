@@ -2980,3 +2980,55 @@ fn rubble_slides_down_ground_too_steep_to_lie_on() {
         }
     }
 }
+
+/// The roof a ball leaves over its hollow comes down where it leans
+/// out further than it rises; and a slab of the ground over a wide
+/// gallery, joined to firm ground at both its ends, is no island - and
+/// falls, but for what the gallery's walls prop. (Such an arch of turf
+/// between two craters stood, a metre thick and fifteen long.)
+#[test]
+fn a_roof_with_nothing_under_it_comes_down() {
+    use crate::fracture::{islands, unpropped, Reader};
+    let phase = phases();
+    // a ball of 40 voxels, its middle 24 under the ground: the sides of
+    // the pit it leaves lean in no more than a bank stands at (37
+    // degrees at the lip), and all of it stands
+    let edits = Edited::new(Arc::new(Layers { ground: 0, water: 0 }));
+    let ball = ([0.5, -24.0, 0.5], 40.0);
+    edits.edit(|l| l.fill_sphere(ball.0, ball.1, 0));
+    assert!(unpropped(&mut Reader::over(&edits, &phase), ball.0, ball.1, 16_384, 0).is_none());
+    assert!(cut_loose(&edits, &phase, None, Some(ball), None, &LIMITS).things.is_empty());
+    // ... its middle a little more than its radius under: the roof it
+    // leaves is a plate thin at its middle, where it leans in further
+    // than that - and the middle of it comes down
+    let edits = Edited::new(Arc::new(Layers { ground: 0, water: 0 }));
+    let ball = ([0.5, -40.5, 0.5], 40.0);
+    edits.edit(|l| l.fill_sphere(ball.0, ball.1, 0));
+    assert_eq!((edits.voxel([8, -1, 0]), edits.voxel([0, -3, 0])), (STONE, 0), "(the roof, and the hollow under it)");
+    let cut = cut_loose(&edits, &phase, None, Some(ball), None, &LIMITS);
+    assert_eq!(cut.things.len(), 1);
+    let roof = &cut.things[0];
+    assert!(roof.hung && roof.ground == roof.solid.len() && roof.solid.len() > 800, "{} voxels of it came down", roof.solid.len());
+    let far = roof.solid.iter().map(|(p, _)| p[0].abs().max(p[2].abs())).max().unwrap();
+    assert!((10..36).contains(&far) && roof.solid.iter().all(|(p, _)| (-16..0).contains(&p[1])), "the middle of the roof, as far out as {far}");
+    assert_eq!(edits.voxel([8, -1, 0]), 0);
+    assert_eq!(edits.voxel([44, -1, 0]), STONE, "the ground beyond the hollow stands");
+    assert!(unpropped(&mut Reader::over(&edits, &phase), ball.0, ball.1, 16_384, 0).is_none(), "what is left stands");
+
+    // a gallery 29 voxels wide and 8 high under a slab 4 thick, and a
+    // spadeful of air taken in the gallery: the slab is joined to the
+    // ground at both ends, and is no island
+    let edits = Edited::new(Arc::new(Layers { ground: 0, water: 0 }));
+    set(&edits, [-40, -12, -14], [40, -5, 14], 0);
+    let ball = ([0.5, -8.5, 0.5], 3.0);
+    edits.edit(|l| l.fill_sphere(ball.0, ball.1, 0));
+    let about = cells_of([-16, -16, -16], [15, 3, 15]);
+    assert!(islands(&mut Reader::over(&edits, &phase), &mut about.into_iter(), None, DEEP, 16_384, 0).is_empty());
+    let cut = cut_loose(&edits, &phase, None, Some(ball), None, &LIMITS);
+    assert_eq!(cut.things.len(), 1);
+    let slab = &cut.things[0];
+    assert!(slab.hung && slab.solid.len() >= 12 * 64, "{} voxels of the slab came down", slab.solid.len());
+    assert!(slab.solid.iter().all(|(p, _)| (-4..0).contains(&p[1]) && p[2].abs() <= 14), "of the slab over the gallery, and nothing else");
+    assert_eq!(edits.voxel([0, -2, 0]), 0, "the middle of the span is gone");
+    assert_eq!((edits.voxel([0, -2, 20]), edits.voxel([0, -14, 0])), (STONE, STONE), "the ground beside the gallery and under it stands");
+}

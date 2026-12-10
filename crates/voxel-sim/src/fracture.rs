@@ -1018,6 +1018,134 @@ pub fn islands(
     out
 }
 
+/// What a ball taken out of the world (middle `c`, radius `radius`,
+/// voxels) has left with nothing under it, of the ground and of what was
+/// put on it: the roof of the hollow. In cells of four voxels, from the
+/// ball's middle up: a cell stands if the cell under it does, or one of
+/// the eight round that - what leans out no further than it rises, as a
+/// bank of earth stands - and what does not stand comes down. (A cell
+/// with fewer than eight voxels to it props nothing: the hollow's own
+/// round wall is a voxel or two of every cell it passes through, and
+/// propped a roof all the way in from each.) So the lip a blast in a
+/// hillside undercuts breaks back to a bank, and the arch of turf left
+/// between two craters, joined to firm ground at both its ends, falls.
+///
+/// ([`islands`] asks only whether a thing is joined to ground that
+/// stands, and such a roof is. Twelve blasts along the benchmark's
+/// hillside left a strip of it a metre thick and fifteen long spanning
+/// the craters, grass, trees and all - seen 2026-12-10, and in the
+/// picture this work began from. What this does not ask: how strong
+/// anything is. A roof of rock comes down like one of turf.)
+///
+/// One thing, its voxels the ground's own first; none if nothing is
+/// unpropped, or more than `most_cells` cells are (it is taken to
+/// stand: too much to break up).
+pub fn unpropped(r: &mut Reader, c: [f64; 3], radius: f64, most_cells: usize, most_slight: usize) -> Option<Loose> {
+    // (the cells about the ball, two further out than it reaches: those
+    // at the edge of that stand if there is anything to them - they are
+    // the ground beyond the blast)
+    let reach = (radius / 4.0).ceil() as i64 + 2;
+    let mid = [c[0], c[1], c[2]].map(|v| (v / 4.0).floor() as i64);
+    let wide = (2 * reach + 1) as usize;
+    let at = |x: i64, z: i64| (x + reach) as usize + wide * (z + reach) as usize;
+    // (is there anything to a cell: asked of the source a cube of
+    // sixteen voxels at a time first - most of what is asked about is
+    // the hollow itself, and the air over the ground - and of the
+    // voxels only where such a cube is neither all nor nothing)
+    let mut cubes: HashMap<Cell, Option<u32>, Keyed> = HashMap::default();
+    // (how many voxels there are to it: 64 stands for all)
+    let mut solid = |r: &mut Reader, x: i64, y: i64, z: i64| -> u32 {
+        let cell = [mid[0] + x, mid[1] + y, mid[2] + z];
+        let cube = cell.map(|v| v >> 2);
+        let all = *cubes.entry(cube).or_insert_with(|| match r.src.classify(cube.map(|v| v * 16), 16) {
+            voxel_engine::source::RegionClass::Empty => Some(0),
+            voxel_engine::source::RegionClass::Solid(m) => (r.phase[m as usize] == Phase::Solid).then_some(64),
+            voxel_engine::source::RegionClass::Mixed => None,
+        });
+        all.unwrap_or_else(|| r.block(cell).free().count_ones())
+    };
+    const PROPS: u32 = 8;
+    // the layer under the ball's middle stands, where there is any of it
+    let mut under = vec![false; wide * wide];
+    for z in -reach..=reach {
+        for x in -reach..=reach {
+            under[at(x, z)] = solid(r, x, -1, z) >= PROPS;
+        }
+    }
+    let mut fell: Vec<Cell> = Vec::new();
+    let top = reach + 6;
+    // (a column is asked about no further up than its first cell with
+    // nothing to it where nothing has been taken away either - not this
+    // hollow, nor an older one: over that is the air as the world was
+    // made, and the crowns of trees - most of what there is to read
+    // over a forest floor, and none of it a roof. With all of it asked
+    // about, this was 130 ms of a great blast's search, and 150,000
+    // blocks read.)
+    let mut open = vec![false; wide * wide];
+    for y in 0..=top {
+        let mut here = vec![false; wide * wide];
+        let mut any = false;
+        for z in -reach..=reach {
+            for x in -reach..=reach {
+                if open[at(x, z)] {
+                    continue;
+                }
+                // (all of the cell in the ball: the hollow; none of it
+                // in the ball, and nothing to it: the air over the
+                // ground)
+                let (mut near, mut far) = (0f64, 0f64);
+                for (d, (m, c)) in [x, y, z].iter().zip(mid.iter().zip(&c)) {
+                    let lo = (m + d) as f64 * 4.0 - c;
+                    far += lo.abs().max((lo + 4.0).abs()).powi(2);
+                    near += if lo > 0.0 { lo * lo } else if lo + 4.0 < 0.0 { (lo + 4.0).powi(2) } else { 0.0 };
+                }
+                if far <= radius * radius {
+                    continue;
+                }
+                let voxels = solid(r, x, y, z);
+                if voxels == 0 {
+                    let o = [mid[0] + x, mid[1] + y, mid[2] + z].map(|v| v * 4);
+                    open[at(x, z)] = near > radius * radius && !r.edits.is_some_and(|e| e.read(|l| l.any_in(o, 4)));
+                    continue;
+                }
+                any = true;
+                let edge = x.abs() == reach || z.abs() == reach;
+                let propped = edge
+                    || (-1..=1i64).any(|dz| (-1..=1i64).any(|dx| (x + dx).abs() <= reach && (z + dz).abs() <= reach && under[at(x + dx, z + dz)]));
+                if propped {
+                    here[at(x, z)] = voxels >= PROPS;
+                } else {
+                    fell.push([mid[0] + x, mid[1] + y, mid[2] + z]);
+                }
+            }
+        }
+        // (over the ball and over the ground: nothing more)
+        if !any && y > reach {
+            break;
+        }
+        under = here;
+    }
+    if fell.is_empty() || fell.len() > most_cells {
+        return None;
+    }
+    let (mut ground, mut others) = (Vec::new(), Vec::new());
+    for &cell in &fell {
+        let b = *r.block(cell);
+        let mut left = b.free();
+        while left != 0 {
+            let bit = left.trailing_zeros() as i64;
+            left &= left - 1;
+            let p = [cell[0] * 4 + (bit & 3), cell[1] * 4 + ((bit >> 2) & 3), cell[2] * 4 + (bit >> 4)];
+            if (b.ground >> bit) & 1 != 0 { &mut ground } else { &mut others }.push((p, b.mats[bit as usize]));
+        }
+    }
+    let grounds = ground.len();
+    ground.extend(others);
+    let mut seen: HashSet<Cell, Keyed> = ground.iter().map(|v| v.0).collect();
+    let (slight, slight_of) = hung(r, &ground, &mut seen, most_slight, Kind::Ground);
+    Some(Loose { solid: ground, ground: grounds, slight, slight_of, wet: None, of: None, hung: true })
+}
+
 // ---------------------------------------------------------------------
 // what has been written
 
@@ -1240,6 +1368,39 @@ impl Settled {
         }
         hang
     }
+
+    /// ... and of each that hangs, what and where: for whoever would
+    /// look at it.
+    pub fn hangers(&self, edits: &Edited, phase: &[Phase; 256]) -> Vec<String> {
+        let mut r = Reader::over(edits, phase);
+        let v = crate::VOXEL_M as f64;
+        let mut out = Vec::new();
+        for (voxels, whole) in self.all() {
+            let rest = rests(&mut r, &voxels, whole);
+            if rest.held {
+                continue;
+            }
+            let first = rest.left[0].0;
+            let (lo, hi) = rest.left.iter().fold((first, first), |(lo, hi), p| ([0, 1, 2].map(|a| lo[a].min(p.0[a])), [0, 1, 2].map(|a| hi[a].max(p.0[a]))));
+            // (how far under its lowest voxels the world is)
+            let low: Vec<Cell> = rest.left.iter().map(|p| p.0).filter(|p| p[1] == lo[1]).take(4).collect();
+            let under: Vec<i64> = low.iter().map(|p| (1..40).find(|k| r.solid([p[0], p[1] - k, p[2]])).unwrap_or(99)).collect();
+            out.push(format!(
+                "{} of {} voxels written, {} left, between {:.2},{:.2},{:.2} and {:.2},{:.2},{:.2} m; under its lowest voxels the world is {:?} voxels down",
+                if whole { "a tree" } else { "a piece" },
+                voxels.len(),
+                rest.left.len(),
+                lo[0] as f64 * v,
+                lo[1] as f64 * v,
+                lo[2] as f64 * v,
+                (hi[0] + 1) as f64 * v,
+                (hi[1] + 1) as f64 * v,
+                (hi[2] + 1) as f64 * v,
+                under
+            ));
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1381,9 +1542,14 @@ pub fn cut_loose(
             seeds.extend(by);
         }
         things.extend(loose);
-        let deep = |o: Cell| deep_ground(edits, o);
-        let hanging = islands(&mut r, &mut seeds.into_iter(), Some(&deep), limits.deep, limits.cells, limits.slight);
+        // (the roof of the hollow first: what is left of it when that
+        // has come down may be joined to nothing)
+        let mut hanging: Vec<Loose> = unpropped(&mut r, c, radius, limits.cells, limits.slight).into_iter().collect();
         take(edits, &mut r, &hanging, &mut touched);
+        let deep = |o: Cell| deep_ground(edits, o);
+        let lumps = islands(&mut r, &mut seeds.into_iter(), Some(&deep), limits.deep, limits.cells, limits.slight);
+        take(edits, &mut r, &lumps, &mut touched);
+        hanging.extend(lumps);
         t2 = std::time::Instant::now();
         // ... and what stood on those lumps: whatever the world's
         // source set on the ground in or beside the cells they were in

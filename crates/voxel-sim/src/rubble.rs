@@ -154,6 +154,14 @@ fn late(age_s: f32) -> f32 {
     if age_s > LIE_LATE_S { LIE_LATE } else { 1.0 }
 }
 
+/// ... and of how slow it is to be: twice as long down, and it has only
+/// to stay where it is. (A tree in a run of thirty blasts trembled
+/// where it lay for two minutes, never out of its place, its top going
+/// at seven tenths of a metre a second.)
+fn late_speed(age_s: f32) -> f32 {
+    if age_s > 2.0 * LIE_LATE_S { f32::INFINITY } else { late(age_s) }
+}
+
 fn stays(at: &Pose, now: &Pose, radius: f32, ease: f32) -> bool {
     (now.pos - at.pos).length() as f32 <= LIE_SLIP * ease && now.rot.angle_between(at.rot) * radius <= LIE_TURN * ease
 }
@@ -204,6 +212,10 @@ pub struct Census {
     /// Things that came down whole written though they did not lie as
     /// still as is asked at first (`LIE_LATE_S`).
     pub late: u32,
+    /// ... and written where the simulation held them though nothing
+    /// bore them under their middle: said to lie on nothing, to be
+    /// looked at again and come down in pieces.
+    pub broke: u32,
     /// Where each thing that came down whole was written (its middle,
     /// metres), how far its length (its own y) is from level (the y of
     /// that, turned: 0 lying, 1 standing), and how long it had been
@@ -214,6 +226,16 @@ pub struct Census {
 /// How far under a thing the world is looked into for what holds it,
 /// voxels (half a metre).
 pub const UNDER_FAR: u32 = 8;
+
+/// A thing that lies with the world so many voxels under it, or fewer,
+/// is let down onto it as it is written. What lies on ground too steep
+/// for it lies on a plane over that ground's stairs (`physics::steep`),
+/// up to a voxel over the treads - and came to rest so, where the plane
+/// ends at the foot of a slope: a voxel or two of air under all of it.
+/// (Written there, a tree in a run of thirty blasts in two was found to
+/// hang at the end of the run; and a lump was refused, woken and found
+/// again for as long as it was looked at.)
+const SET_DOWN: u32 = 3;
 
 use crate::fracture::{Settled, UNDER};
 
@@ -403,6 +425,9 @@ struct Lain {
     put: Vec<([i64; 3], u8)>,
     under: Vec<[i64; 3]>,
     gap: u32,
+    /// (how far under `pose` it was let down onto the world, to be
+    /// written: see [`SET_DOWN`])
+    down: f64,
 }
 
 /// The voxels of a fallen thing as it lies, worked out on other threads.
@@ -426,7 +451,7 @@ impl Writing {
     /// under it.
     pub(crate) fn answer(&mut self, e: Entity, ask: u32, pose: Pose) {
         self.going += 1;
-        let _ = self.tx.send(Lain { e, ask, pose, put: Vec::new(), under: Vec::new(), gap: 0 });
+        let _ = self.tx.send(Lain { e, ask, pose, put: Vec::new(), under: Vec::new(), gap: 0, down: 0.0 });
     }
 }
 
@@ -601,8 +626,8 @@ fn settle_fallen(world: &mut World) {
             let vels = world.read::<Velocity>();
             match world.get::<Pose>(e) {
                 Some(p) => (
-                    stays(&lain.pose, &p, radius, ease) && slow(vels.get(e), radius, ease),
-                    vels.get(e).is_some_and(|v| v.lin.length() > 0.1 * ease || v.ang.length() > 0.1 * ease),
+                    stays(&lain.pose, &p, radius, ease) && slow(vels.get(e), radius, late_speed(age)),
+                    vels.get(e).is_some_and(|v| v.lin.length() > 0.1 * late_speed(age) || v.ang.length() > 0.1 * late_speed(age)),
                 ),
                 None => (false, false),
             }
@@ -632,11 +657,13 @@ fn settle_fallen(world: &mut World) {
             census.lain.push((lain.pose.pos.to_array(), up, age));
         }
         // (it is where it was worked out: it moves no more)
+        // (... let down onto the world, if it lay a voxel or two over it)
+        let written = Pose { pos: lain.pose.pos - DVec3::Y * lain.down, rot: lain.pose.rot };
         if let Some(mut f) = world.get_mut::<Fallen>(e) {
-            (f.stage, f.still_s, f.at) = (2, 0.0, Some(lain.pose));
+            (f.stage, f.still_s, f.at) = (2, 0.0, Some(written));
         }
         if let Some(mut p) = world.get_mut::<Pose>(e) {
-            *p = lain.pose;
+            *p = written;
         }
         if let Some(mut s) = world.get_mut::<Sleep>(e) {
             s.asleep = true;
@@ -655,7 +682,21 @@ fn settle_fallen(world: &mut World) {
                 bhi = [0, 1, 2].map(|a| bhi[a].max(p[a]));
             }
         });
-        settled.add(lain.put.iter().filter(|(_, m)| phase[*m as usize] == Phase::Solid).map(|(p, _)| *p).collect(), true, afloat);
+        let solid: Vec<[i64; 3]> = lain.put.iter().filter(|(_, m)| phase[*m as usize] == Phase::Solid).map(|(p, _)| *p).collect();
+        // Does it lie, as whoever digs near it will ask of it - what
+        // bears it under its middle (`fracture::rests`)? The simulation
+        // may hold a tree where that does not: hung by its top over
+        // the lip of a crater, propped on one end. Written so, it is
+        // said at once to lie on nothing (as what was written afloat
+        // is, when the water has gone): it is looked at again, and
+        // comes down in pieces. (Three such in a run of thirty blasts
+        // hung there at its end; left bodies until they lay better,
+        // they were bodies for good.)
+        if !afloat && !crate::fracture::rests(&mut crate::fracture::Reader::over(&edits, &phase), &solid, true).held {
+            world.resource::<Settling>().stranded.lock().unwrap().push((blo, bhi));
+            world.resource_mut::<Census>().broke += 1;
+        }
+        settled.add(solid, true, afloat);
         world.resource_mut::<WorldVoxels>().forget(blo, bhi);
         world.resource::<Settling>().changed.lock().unwrap().push(Edited::reach(blo, bhi));
     }
@@ -683,7 +724,7 @@ fn settle_fallen(world: &mut World) {
                     }
                     // (a dig afoot about it: not asked - nor let stand
                     // in the way of those that can be)
-                    if f.stage == 0 && f.still_s >= after && slow(vels.get(e), radius, ease) && ask.len() < 4 {
+                    if f.stage == 0 && f.still_s >= after && slow(vels.get(e), radius, late_speed(f.age_s)) && ask.len() < 4 {
                         let (lo, hi) = reach_of(pose, radius);
                         if !edits.afoot(lo, hi) {
                             ask.push(e);
@@ -784,8 +825,14 @@ fn settle_fallen(world: &mut World) {
         let (edits, tx) = (edits.clone(), world.resource::<Settling>().writing.tx.clone());
         world.resource_mut::<Settling>().writing.going += 1;
         std::thread::spawn(move || {
-            let (put, under, gap) = lying(model.as_ref(), block, pose, com, cut, &edits, &phase);
-            let _ = tx.send(Lain { e, ask, pose, put, under, gap });
+            let (mut put, mut under, mut gap) = lying(model.as_ref(), block, pose, com, cut, &edits, &phase);
+            let mut down = 0.0;
+            if !under.is_empty() && (1..=SET_DOWN).contains(&gap) {
+                down = gap as f64 * VOXEL_M as f64;
+                let lower = Pose { pos: pose.pos - DVec3::Y * down, rot: pose.rot };
+                (put, under, gap) = lying(model.as_ref(), block, lower, com, cut, &edits, &phase);
+            }
+            let _ = tx.send(Lain { e, ask, pose, put, under, gap, down });
         });
     }
 }
@@ -872,28 +919,37 @@ fn settle(world: &mut World) {
         }
         let (lo, hi) = ((lo / v).floor().as_i64vec3(), (hi / v).ceil().as_i64vec3());
         // (... and as far under it as it is looked for what it lies on)
-        let far = UNDER_FAR as i64;
+        let far = (UNDER_FAR + SET_DOWN) as i64;
         let win = world.resource_mut::<WorldVoxels>().window([lo.x - 2, lo.y - far - 1, lo.z - 2], [hi.x + 2, hi.y, hi.z + 2]);
         let at = |p: [i64; 3]| IVec3::new((p[0] - win.base[0]) as i32, (p[1] - win.base[1]) as i32, (p[2] - win.base[2]) as i32);
-        let mut put: Vec<([i64; 3], u8)> = Vec::new();
-        for z in lo.z..=hi.z {
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let middle = (DVec3::new(x as f64, y as f64, z as f64) + 0.5) * v;
-                    let local = back * (middle - pose.pos).as_vec3() + shape.com;
-                    let cell = (local / VOXEL_M).floor().as_ivec3();
-                    let m = shape.material(cell);
-                    if m == 0 {
-                        continue;
-                    }
-                    // (where the world is solid already, it stays as it is)
-                    if !win.solid(at([x, y, z])) {
-                        put.push(([x, y, z], m));
+        // (as it lies, or let down so many voxels)
+        let laid = |down: i64| {
+            let mut put: Vec<([i64; 3], u8)> = Vec::new();
+            let pos = pose.pos - DVec3::Y * (down as f64 * v);
+            for z in lo.z..=hi.z {
+                for y in lo.y - down..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let middle = (DVec3::new(x as f64, y as f64, z as f64) + 0.5) * v;
+                        let local = back * (middle - pos).as_vec3() + shape.com;
+                        let cell = (local / VOXEL_M).floor().as_ivec3();
+                        let m = shape.material(cell);
+                        if m == 0 {
+                            continue;
+                        }
+                        // (where the world is solid already, it stays as it is)
+                        if !win.solid(at([x, y, z])) {
+                            put.push(([x, y, z], m));
+                        }
                     }
                 }
             }
+            let (under, gap) = undersides(&put, &phase, &mut |p| win.bears(at(p)));
+            (put, under, gap)
+        };
+        let (mut put, mut under, mut gap) = laid(0);
+        if !under.is_empty() && (1..=SET_DOWN).contains(&gap) && !afloat {
+            (put, under, gap) = laid(gap as i64);
         }
-        let (under, gap) = undersides(&put, &phase, &mut |p| win.bears(at(p)));
         drop(win);
         if !lies.held() || !(under.is_empty() || gap < 2 || afloat) {
             // (nothing of the world's under it: it is woken, to fall or

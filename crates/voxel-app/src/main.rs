@@ -1050,8 +1050,8 @@ fn blast_test(
             census.dropped[0], census.dropped[1],
         );
         log::info!(
-            "{} pieces and {} whole things were found still with nothing of the world under them, and woken instead of written; {} whole things were written only after {} s down, lying less still than is asked at first",
-            census.refused[0], census.refused[1], census.late, 20,
+            "{} pieces and {} whole things were found still with nothing of the world under them, and woken instead of written; {} whole things were written only after {} s down, lying less still than is asked at first; {} were written where nothing bore them under their middle, to come down again in pieces",
+            census.refused[0], census.refused[1], census.late, 20, census.broke,
         );
         // (how the trees lie: how far from level, and how long each was
         // a body)
@@ -1091,6 +1091,12 @@ fn blast_test(
         }
         if hang != [0, 0] {
             failed.push(format!("{hang:?} things that were written hang now"));
+            for what in breaker.settled().map(|s| s.hangers(&edits, &phase)).unwrap_or_default().iter().take(6) {
+                log::info!("  hangs: {what}");
+            }
+            for (at, up, age) in &census.lain {
+                log::info!("  a tree was written at {:.1},{:.1},{:.1}: {:.0} degrees from level, {age:.1} s after it was cut", at[0], at[1], at[2], up.asin().to_degrees());
+            }
         }
         if census.dropped != [0, 0] {
             failed.push(format!("{:?} bodies were taken away unwritten", census.dropped));

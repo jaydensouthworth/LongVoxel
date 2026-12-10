@@ -480,6 +480,9 @@ fn about(pos: DVec3, rot: Quat, lin: Vec3, ang: Vec3, shape: &VoxelShape, dt: f3
 const STEEP: f32 = 0.8;
 /// ... and how much less it rubs on steeper ground than on a floor.
 const STEEP_RUBS: f32 = 0.5;
+/// What keeps rubble from rolling holds it as hard as so many times its
+/// weight would, at the most (see [`unroll`]).
+const ROLL_HOLD: f32 = 3.0;
 
 /// The lie of the ground about the cell `c` of `win`, where it is
 /// steeper than rubble comes to rest on: the way straight out of it,
@@ -524,6 +527,56 @@ fn steep(win: &Window, c: IVec3) -> Option<(Vec3, Vec3)> {
     Some((Vec3::new(-gx, 1.0, -gz).normalize(), Vec3::new(c.x as f32 + 0.5, high, c.z as f32 + 0.5)))
 }
 
+/// What a ball at `pv`, of radius `r` (voxels, from the corner of `win`),
+/// meets of the world: up to three things, each the way out of it, the
+/// gap to it, the cell of it, and how much less the ball rubs on it than
+/// on a floor (1: no less). The cubes nearest it ([`nearest`]) - or, of
+/// rubble, what bears; and where what is under it is steep, the slope
+/// and not its stairs ([`steep`]): then of the cubes only one that
+/// stands out of the slope - a wall, a trunk.
+///
+/// What is under it: what bears in its own column, from a voxel over
+/// its middle to three under. (Asked of the cubes within its reach - a
+/// voxel - the slope was there while the ball was near a tread and gone
+/// when the plane, which stands up to a voxel over the treads, had
+/// pushed it out of reach of them: a lump lay trembling between the
+/// two for as long as it was looked at, one in a run of twelve blasts
+/// in six.)
+fn meets(win: &Window, pv: Vec3, r: f32, rubble: bool) -> ([(Vec3, f32, IVec3, f32); 3], usize) {
+    // (rubble is borne only by what has some body to it - not by the
+    // bough of a standing tree, through which it falls: `Window::bears`)
+    let solid = |c: IVec3| if rubble { win.bears(c) } else { win.solid(c) };
+    let mut met = [(Vec3::ZERO, 0f32, IVec3::ZERO, 1f32); 3];
+    let mut n_met = 0;
+    let mut found = |n: Vec3, gap: f32, cell: IVec3| {
+        if n_met < 2 {
+            met[n_met] = (n, gap, cell, 1.0);
+            n_met += 1;
+        }
+    };
+    if !rubble {
+        nearest(pv, r, &solid, &mut found);
+        return (met, n_met);
+    }
+    nearest_or_up(pv, r, &solid, &mut found);
+    let c = pv.floor().as_ivec3();
+    let under = (c.y - 3..=c.y + 1).rev().map(|y| IVec3::new(c.x, y, c.z)).find(|&cell| win.bears(cell));
+    let Some((cell, (n, on))) = under.and_then(|cell| steep(win, cell).map(|s| (cell, s))) else { return (met, n_met) };
+    // (it rubs half as hard as on a floor: the plane is laid on stairs,
+    // and jolts what slides on it at every one - which was as good as
+    // rubbing twice as hard: a trunk went down a slope of fifty degrees
+    // in fits, a fifth of a metre a second)
+    let mut out = [(n, (pv - on).dot(n) - r, cell, STEEP_RUBS), met[0], met[1]];
+    let mut n_out = 1;
+    for m in &met[..n_met] {
+        if (m.2.as_vec3() + 0.5 - on).dot(n) > 0.0 {
+            out[n_out] = *m;
+            n_out += 1;
+        }
+    }
+    (out, n_out)
+}
+
 /// Contacts of body `i` with the world's voxels.
 fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut Vec<Contact>) -> u32 {
     if !win.any_solid {
@@ -532,38 +585,13 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
     let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(b.rot);
-    // (rubble is borne only by what has some body to it - not by the
-    // bough of a standing tree, through which it falls: `Window::bears`)
-    let rubble = b.shape.rubble;
-    let solid = |c: IVec3| if rubble { win.bears(c) } else { win.solid(c) };
     // (the body's balls: half a cell of its own each, whatever its cells
     // - or what the shape says: see `VoxelShape::ball`)
     let ball = b.shape.ball;
     for (k, p) in b.shape.shell.iter().enumerate() {
         let w = rot * *p;
-        let pv = org + w / VOXEL_M;
-        // (the cubes it meets: two at the most)
-        let mut met = [(Vec3::ZERO, 0f32, IVec3::ZERO); 2];
-        let mut n_met = 0;
-        let mut found = |n: Vec3, gap: f32, cell: IVec3| {
-            if n_met < 2 {
-                met[n_met] = (n, gap, cell);
-                n_met += 1;
-            }
-        };
-        if rubble {
-            nearest_or_up(pv, ball / VOXEL_M, &solid, &mut found);
-        } else {
-            nearest(pv, ball / VOXEL_M, &solid, &mut found);
-        }
-        // (what it lies on, where that is steep, is the slope and not
-        // the stair: see `steep`)
-        let slope = if rubble {
-            met[..n_met].iter().filter(|m| m.0.y > 0.7 && m.1 < 0.5).find_map(|m| steep(win, m.2).map(|s| (s, m.2)))
-        } else {
-            None
-        };
-        let mut push = |n: Vec3, gap: f32, cell: IVec3, rubs: f32| {
+        let (met, n_met) = meets(win, org + w / VOXEL_M, ball / VOXEL_M, b.shape.rubble);
+        for &(n, gap, cell, rubs) in &met[..n_met] {
             let ma = matters.0[b.shape.shell_mat[k] as usize];
             let mb = matters.0[win.material(cell) as usize];
             out.push(contact(
@@ -581,28 +609,6 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
                 ma.restitution.max(mb.restitution),
                 ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
             ));
-        };
-        match slope {
-            Some(((n, on), cell)) => {
-                // (it rubs half as hard as on a floor: the plane is laid
-                // on stairs, and jolts what slides on it at every one -
-                // which was as good as rubbing twice as hard: a trunk
-                // went down a slope of fifty degrees in fits, a fifth
-                // of a metre a second)
-                push(n, (pv - on).dot(n) - ball / VOXEL_M, cell, STEEP_RUBS);
-                // (... and of the cubes, only one that stands out of
-                // the slope: a wall, a trunk)
-                for &(m, gap, c) in met[..n_met].iter().filter(|m| m.2 != cell) {
-                    if (c.as_vec3() + 0.5 - on).dot(n) > 0.0 {
-                        push(m, gap, c, 1.0);
-                    }
-                }
-            }
-            None => {
-                for &(n, gap, cell) in &met[..n_met] {
-                    push(n, gap, cell, 1.0);
-                }
-            }
         }
     }
     b.shape.shell.len() as u32
@@ -851,8 +857,18 @@ fn solve(contacts: &mut [Contact], bodies: &mut [Solid], h: f32, pull: bool) {
 /// axes, as much is taken as a push on the world as hard as the one that
 /// bears it up, so far from under its middle, would take - no more than
 /// there is of it. So a lump on a slope stays where a cube would and
-/// turns over where a cube would, and a blow takes most of its spin.
-fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
+/// turns over where a cube would.
+///
+/// As hard as the one that bears it up - three times its weight at the
+/// most (`ROLL_HOLD`), not as hard as the blow it lands with: taken by
+/// that, a lump thrown twenty metres lost all its turning where it came
+/// down and lay there at once, as if it had stuck (seen ten pictures to
+/// the second, 2026-12-10). Held by so much it rolls on where it lands:
+/// a lump that comes down at ten metres a second some five metres on
+/// the level and ten down a hillside of thirty-three degrees, and lies.
+/// (By twice its weight: one seen rolling ten metres and more on the
+/// level, out of the picture.)
+fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>, weigh: f32) {
     borne.clear();
     borne.resize(bodies.len(), 0.0);
     let mut any = false;
@@ -869,6 +885,7 @@ fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
         if push <= 0.0 || b.asleep {
             continue;
         }
+        let push = push.min(ROLL_HOLD * weigh / b.inv_mass.max(1e-9));
         let rot = Mat3::from_quat(b.rot);
         let mut own = rot.transpose() * b.ang;
         let (roll, inv) = (b.shape.roll, b.shape.inv_inertia);
@@ -1209,7 +1226,7 @@ fn step(world: &mut World) {
         // overlap is out of it: taken from the turning it had with the
         // pull in it, a trunk lying on level ground was kept from ever
         // settling the overlap, and crept four centimetres a second)
-        unroll(&sc.contacts, &mut sc.bodies, &mut sc.borne);
+        unroll(&sc.contacts, &mut sc.bodies, &mut sc.borne, cfg.gravity.length() * h);
     }
 
     // joints: what each pushed with is kept for the next step; one that
@@ -1346,19 +1363,16 @@ pub fn lies(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Lies {
     if !win.any_solid {
         return out;
     }
-    // (a point touches if it is no further from a cube than a quarter of
-    // a voxel: at rest it is within the slop of it - a cube that bears,
-    // as rubble meets no other: `against_world`)
-    let rubble = shape.rubble;
-    let solid = |c: IVec3| if rubble { win.bears(c) } else { win.solid(c) };
+    // (a point touches if it is no further than a quarter of a voxel
+    // from what it meets as a step has it meet it - `meets`: at rest it
+    // is within the slop of it)
     let near = 0.25;
     // where they touch, level, from under its middle (metres)
     let mut at: Vec<(f32, f32)> = Vec::new();
     for p in &shape.shell {
         let w = rot * *p;
-        let mut touches = false;
-        nearest(org + w / VOXEL_M, shape.ball / VOXEL_M, &solid, |_, gap, _| touches |= gap <= near);
-        if touches {
+        let (met, n_met) = meets(&win, org + w / VOXEL_M, shape.ball / VOXEL_M, shape.rubble);
+        if met[..n_met].iter().any(|m| m.1 <= near) {
             at.push((w.x, w.z));
         }
     }
