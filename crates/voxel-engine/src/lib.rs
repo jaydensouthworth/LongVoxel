@@ -19,6 +19,7 @@ pub mod renderer;
 pub mod source;
 pub mod stream;
 pub mod types;
+pub mod window;
 pub mod world;
 
 /// Embedded SPIR-V binaries compiled by build.rs.
