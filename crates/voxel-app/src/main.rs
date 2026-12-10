@@ -424,8 +424,17 @@ fn overrides(args: &Args) -> Result<Overrides> {
     set("?Sun", "Sun", "elevation_deg", args.sun_el);
     set("?Air", "Air", "haze", args.haze);
     set("?Spawn", "View", "exposure", args.exposure);
+    // (LV_NO_FLOW: liquids stand still, as they did before they ran - the
+    // scene's simulation without the part that runs them)
+    if std::env::var_os("LV_NO_FLOW").is_some() {
+        over.hide.push((voxel_scene::sim::TABLE.into(), "liquids".into()));
+    }
     Ok(over)
 }
+
+/// The material the test viewer builds with, by the name a scene has it
+/// under.
+const BUILDS_WITH: &str = "rock";
 
 /// The alpine scene's own source, for the tests and switches that are
 /// that scene's: they ask it of its forest and its lake, which no other
@@ -570,21 +579,19 @@ fn spring_test(
     seconds: f32,
     m3_s: f32,
     pour: f32,
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
-    edits: Arc<voxel_engine::edit::Edited>,
-    registry: &MaterialRegistry,
+    scene: &Scene,
     cam_pos: Vec3,
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<()> {
     use voxel_sim::sheet::Sheeted;
-    let (mut sim, library) = scene_sim::build(world_src, registry)?;
-    // (the sheets come with `settling`. Added here a second time as well,
-    // every step of the simulation was two of the sheets' and a spring
-    // poured twice: the figures of e90f235 - 96,000 m3 in two minutes of
-    // a 400 m3/s spring - were of water running at twice its speed.)
-    let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
+    // (the sheets are the scene's simulation's own. Added here a second
+    // time as well, every step of the simulation was two of the sheets'
+    // and a spring poured twice: the figures of e90f235 - 96,000 m3 in
+    // two minutes of a 400 m3/s spring - were of water running at twice
+    // its speed.)
+    let scene_sim::Simulated { mut sim, breaker, .. } = scene_sim::simulation(scene)?;
+    anyhow::ensure!(sim.world.has_resource::<Sheeted>(), "--spring-test: this scene's simulation has no sheets for water to lie in");
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
     let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 800.0) else {
@@ -856,9 +863,7 @@ fn lake_test(
     radius: f32,
     bodies: u32,
     heights: &AlpineSource,
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
-    edits: Arc<voxel_engine::edit::Edited>,
-    registry: &MaterialRegistry,
+    scene: &Scene,
     cam_pos: Vec3,
 ) -> Result<()> {
     use voxel_sim::sheet::Sheeted;
@@ -898,9 +903,7 @@ fn lake_test(
         ((x - cam_pos.x as f64).powi(2) + (z - cam_pos.z as f64).powi(2)).sqrt(),
         centre.x, centre.y, centre.z,
     );
-    let (mut sim, library) = scene_sim::build(world_src, registry)?;
-    let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
+    let scene_sim::Simulated { mut sim, library, breaker, .. } = scene_sim::simulation(scene)?;
     // (LV_BY_CLOCK: stepped sixty times a second of the clock's time, as
     // the viewer's simulation is, and as there taking ground when it has
     // come and never waiting for it. The run takes as long as it says.)
@@ -1128,17 +1131,18 @@ fn lake_test(
 /// post on it - what a heap of rubble and a fallen trunk are once they
 /// are written back - with the ground dug from under the heap.
 fn hang_test(
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    scene: &Scene,
     edits: Arc<voxel_engine::edit::Edited>,
-    registry: &MaterialRegistry,
     cam_pos: Vec3,
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<()> {
-    use voxel_engine::alpine::mat;
-    let (mut sim, library) = scene_sim::build(world_src, registry)?;
-    let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
+    // (what the heap and the post of the last thing set up are made of:
+    // the scene's own earth and wood, by their names)
+    let named = |name: &str| scene.material(name).ok_or_else(|| anyhow::anyhow!("--hang-test: this scene has no material \"{name}\" to set up a heap and a post of"));
+    let (earth, wood) = (named("dirt")?, named("bark")?);
+    let scene_sim::Simulated { mut sim, breaker, .. } = scene_sim::simulation(scene)?;
+    anyhow::ensure!(sim.world.has_resource::<voxel_sim::rubble::Census>(), "--hang-test: this scene's simulation has no rubble for what comes down to be");
     let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
     let v = VOXEL_SIZE_M;
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
@@ -1337,11 +1341,11 @@ fn hang_test(
             let (heap_lo, heap_hi) = ([c[0] - 12, y - 4, c[2] - 12], [c[0] + 11, y + 23, c[2] + 11]);
             let (post_lo, post_hi) = ([c[0] - 2, y + 24, c[2] - 2], [c[0] + 1, y + 87, c[2] + 1]);
             let mut put: Vec<([i64; 3], u8)> = Vec::new();
-            for (lo, hi, m) in [(heap_lo, heap_hi, mat::DIRT), (post_lo, post_hi, mat::BARK)] {
+            for (lo, hi, m) in [(heap_lo, heap_hi, earth), (post_lo, post_hi, wood)] {
                 for z in lo[2]..=hi[2] {
                     for yy in lo[1]..=hi[1] {
                         for x in lo[0]..=hi[0] {
-                            if m == mat::BARK || !solid([x, yy, z]) {
+                            if m == wood || !solid([x, yy, z]) {
                                 put.push(([x, yy, z], m));
                             }
                         }
@@ -1397,17 +1401,15 @@ fn hang_test(
 
 fn blast_test(
     n: u32,
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    scene: &Scene,
     edits: Arc<voxel_engine::edit::Edited>,
-    registry: &MaterialRegistry,
     cam_pos: Vec3,
     yaw_deg: f32,
     pitch_deg: f32,
     spring: Option<(Vec3, f32)>,
 ) -> Result<()> {
-    let (mut sim, library) = scene_sim::build(world_src, registry)?;
-    let _settled = scene_sim::settling(&mut sim, edits.clone());
-    let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
+    let scene_sim::Simulated { mut sim, breaker, .. } = scene_sim::simulation(scene)?;
+    anyhow::ensure!(sim.world.has_resource::<voxel_sim::rubble::Census>(), "--blast-test: this scene's simulation has no rubble for what a blast breaks to be");
     // (`--spring-at x,y,z` with it: a spring there, of `--spring` cubic
     // metres a second, let run for ten seconds before the first blast -
     // set uphill of where the camera looks, the blasts go off in its
@@ -1484,7 +1486,7 @@ fn blast_test(
             bodies_most = bodies_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().bodies);
             wholes_most = wholes_most.max(sim.world.read::<voxel_sim::rubble::Fallen>().len());
             phys_most = phys_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms);
-            let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+            let g = scene_sim::gas_stats(&sim.world);
             gas_most = gas_most.max(g.step_ms);
             shown_most = shown_most.max(g.shown_ms);
             // (made again when it is another figure: every other step)
@@ -1507,7 +1509,7 @@ fn blast_test(
         pieces_all += landed;
         wholes_all += loose;
         let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
-        let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+        let g = scene_sim::gas_stats(&sim.world);
         log::info!(
             "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms and their grids to show {shown_most:.1} ms ({:.2} ms a step) | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
             total / steps.max(1) as f32, dearest.0, dearest.1, shown_all / steps.max(1) as f32, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
@@ -1712,7 +1714,9 @@ fn stream_test(
     from: Vec3,
     delta: Vec3,
     far_root: Option<u32>,
-    edits: Option<Arc<voxel_engine::edit::Edited>>,
+    // (--edit-test: the world's changed voxels, and the material of the
+    // scene's that what the test builds is made of)
+    edits: Option<(Arc<voxel_engine::edit::Edited>, u8)>,
 ) -> Result<()> {
     let to = from + delta;
     let near_units = trees[0].units_per_m;
@@ -1799,12 +1803,12 @@ fn stream_test(
     // voxels changed one by one: the cell was empty, a streamer looks
     // again only into cells that have something, and the wall was never
     // in the tree again - `edit::EditLayer::put`.)
-    if let Some(edits) = &edits {
+    if let Some((edits, stone)) = &edits {
         let (vx, vz) = (((to.x as f64 + 12.0) * near_units) as i64, ((to.z as f64 + 5.0) * near_units) as i64);
         let top = ((to.y as f64 + 4000.0) * near_units) as i64;
         let ground = (0..top).rev().step_by(4).find(|&y| edits.voxel([vx, y, vz]) != 0).unwrap_or(0);
         let wall = [vx, ground + (40.0 * near_units) as i64, vz];
-        let stone = voxel_engine::alpine::mat::ROCK;
+        let stone = *stone;
         edits.edit(|layer| {
             for dy in 0..3 {
                 for dx in 0..3 {
@@ -1908,7 +1912,8 @@ fn stream_test(
     // of that must again be what a fresh build of the changed world is.
     // (how far from anything the tree has the far wall of the edits: 0, in a cell)
     let mut far_wall: Option<f32> = None;
-    if let Some(edits) = &edits {
+    if let Some((edits, stone)) = &edits {
+        let stone = *stone;
         let vox = |m: [f64; 3]| m.map(|c| c * near_units);
         let eye = vec_f64(to);
         // the ground under a point: the first voxel down from well above it
@@ -1917,7 +1922,6 @@ fn stream_test(
             let top = ((eye[1] + 400.0) * near_units) as i64;
             (0..top).rev().step_by(4).find(|&y| edits.voxel([vx, y, vz]) != 0).unwrap_or(0) as f64 / near_units
         };
-        let stone = voxel_engine::alpine::mat::ROCK;
         let far = [eye[0] + 260.0, 0.0, eye[2] + 140.0];
         let changes: [([f64; 3], f64, u8); 4] = [
             ([eye[0] + 1.0, ground(eye[0] + 1.0, eye[2] + 2.0), eye[2] + 2.0], 2.3, 0),
@@ -2134,12 +2138,12 @@ fn stream_test(
 fn tops_check(
     x: f64,
     z: f64,
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
-    registry: &MaterialRegistry,
+    scene: &Scene,
     near_src: &AlpineSource,
 ) -> Result<()> {
     use voxel_sim::voxels::{Phase, WorldVoxels};
-    let (sim, _) = scene_sim::build(world_src, registry)?;
+    // (the scene's simulation, for its reading of the world alone: never stepped)
+    let sim = scene.simulation()?.sim;
     let mut voxels = sim.world.resource_mut::<WorldVoxels>();
     let v = VOXEL_SIZE_M as f64;
     let (n, cell) = (32usize, 16i64);
@@ -2248,8 +2252,7 @@ fn sheet_truth(
     edits: &Arc<voxel_engine::edit::Edited>,
     near_src: &AlpineSource,
     fov_y: f32,
-    world_src: Arc<dyn VoxelSource + Send + Sync>,
-    registry: &MaterialRegistry,
+    scene: &Scene,
 ) -> Result<()> {
     use voxel_engine::edit::{Edited, Shape};
     use voxel_engine::sheet::{SheetTile, SHEET_TILE};
@@ -2371,8 +2374,7 @@ fn sheet_truth(
     let mut sim_tiles: Option<Vec<SheetTile>> = None;
     let (mut level_vox, mut level, mut reach) = (level_vox, level, reach);
     if std::env::var_os("LV_TRUTH_SIM").is_some() {
-        let (mut sim, _) = scene_sim::build(world_src, registry)?;
-        let _settled = scene_sim::settling(&mut sim, edits.clone());
+        let mut sim = scene.simulation()?.sim;
         // (a ball's cap: as much as lies under the level)
         let h = (level - (ground - dip)).max(0.1);
         let volume = std::f64::consts::PI * h * h * (3.0 * r - h) / 3.0;
@@ -2732,6 +2734,13 @@ fn main() -> Result<()> {
     // (the alpine scene's own source, for what is that scene's alone)
     let near_src = scene.content::<AlpineSource>();
     let registry = scene.materials().clone();
+    // The materials this program names: the one its viewer builds with
+    // (and `--edit-test` puts its walls up in), which is the scene's rock
+    // if it has a material of that name; and the liquid that lies in
+    // sheets, which is whichever the scene gives that part to.
+    let build_with = scene.material(BUILDS_WITH);
+    let no_build = format!("this scene has no material \"{BUILDS_WITH}\" to build with");
+    let sheet_liquid = scene.role(voxel_scene::kinds::SHEET_LIQUID).unwrap_or(0);
     let size_vox = 4i64.pow(scene.frame().depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
 
@@ -2850,7 +2859,6 @@ fn main() -> Result<()> {
     // what is dug, built or broken in the world. The tree, the simulation
     // and everything else that reads the world read it through this.
     let edits = scene.voxels()?;
-    let world_src: Arc<dyn VoxelSource + Send + Sync> = edits.clone();
     // (what a quick start has yet to build - `deferred` - and how much
     // room each tree will want once it is all there)
     let (mut world, trees, far_root, world_info, room, deferred) =
@@ -2900,38 +2908,33 @@ fn main() -> Result<()> {
     }
 
     if let (Some(spec), true) = (&args.sheet_truth, std::env::var_os("LV_TOPS_CHECK").is_some()) {
-        return tops_check(spec[0] as f64, spec[1] as f64, world_src, &registry, alpine_of(&near_src, "LV_TOPS_CHECK")?);
+        return tops_check(spec[0] as f64, spec[1] as f64, &scene, alpine_of(&near_src, "LV_TOPS_CHECK")?);
     }
     if let Some(delta) = args.stream_test {
-        return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
+        // (--edit-test: what it builds, it builds of the rock the viewer builds with)
+        let edits = if args.edit_test { Some((edits, build_with.ok_or_else(|| anyhow::anyhow!("--edit-test: {no_build}"))?)) } else { None };
+        return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, edits);
     }
     if args.spring_test > 0.0 {
-        return spring_test(args.spring_test, args.spring, args.pour, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+        return spring_test(args.spring_test, args.spring, args.pour, &scene, cam_pos, args.yaw_deg, args.pitch_deg);
     }
     if args.blast_test > 0 {
-        return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg, args.spring_at.map(|at| (at, args.spring)));
+        return blast_test(args.blast_test, &scene, edits, cam_pos, args.yaw_deg, args.pitch_deg, args.spring_at.map(|at| (at, args.spring)));
     }
     if args.hang_test {
-        return hang_test(world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+        return hang_test(&scene, edits, cam_pos, args.yaw_deg, args.pitch_deg);
     }
     if args.lake_test > 0.0 {
         let radius = if args.dig > 0.0 { args.dig } else { 8.0 };
-        return lake_test(args.lake_test, radius, args.bodies, alpine_of(&near_src, "--lake-test")?, world_src, edits, &registry, cam_pos);
+        return lake_test(args.lake_test, radius, args.bodies, alpine_of(&near_src, "--lake-test")?, &scene, cam_pos);
     }
 
     // (the scene's sun and air, with what `--sun-az`, `--sun-el`, `--haze`
     // and `--exposure` said over them)
     let env = scene.env();
-    // (the wind the simulation's gases drift on: the scene's, at a walk -
-    // or a light air from the west if it has none)
-    let scene_wind = match &effects.wind {
-        Some(w) => {
-            let len = (w.direction[0] * w.direction[0] + w.direction[1] * w.direction[1]).sqrt().max(1e-6);
-            let speed = (0.6 * w.strength).clamp(0.2, 3.0);
-            Vec3::new(w.direction[0] / len * speed, 0.0, w.direction[1] / len * speed)
-        }
-        None => Vec3::new(0.4, 0.0, 0.1),
-    };
+    // (the wind the simulation's gases drift on: made of the wind that is
+    // shown - the scene's, or none with `--no-effects`)
+    let scene_wind = Vec3::from(voxel_scene::sim::gas_wind(effects.wind.as_ref()));
 
     let mut gpu = Gpu::new(args.view)?;
 
@@ -3010,8 +3013,11 @@ fn main() -> Result<()> {
                 effects,
                 sim: if args.no_sim {
                     None
+                } else if !scene.simulates() {
+                    log::info!("the scene \"{}\" names no simulation: the viewer runs without one", scene.name());
+                    None
                 } else {
-                    let sim = scene_sim::SceneSim::start(edits.clone(), &registry)?;
+                    let sim = scene_sim::SceneSim::start(&scene)?;
                     sim.set_sky(env.sun_dir, scene_wind);
                     if args.bodies > 0 {
                         // (`--bodies <n>`: a heap of them ahead, to begin with)
@@ -3049,6 +3055,8 @@ fn main() -> Result<()> {
                 bench_speed: args.bench_speed,
                 bench_agl: args.bench_agl,
                 materials: registry,
+                build_with,
+                sheet_liquid,
                 env,
                 light_budget: args.light_budget,
                 spawn: cam_pos,
@@ -3059,7 +3067,7 @@ fn main() -> Result<()> {
     }
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
-    renderer.sheet_material = voxel_engine::alpine::mat::WATER;
+    renderer.sheet_material = sheet_liquid;
     renderer.inner.bind_world(
         &gpu,
         &gpu_world.nodes,
@@ -3134,7 +3142,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(spec) = &args.sheet_truth {
-        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, alpine_of(&near_src, "--sheet-truth")?, fov_y, world_src.clone(), &registry)?;
+        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, alpine_of(&near_src, "--sheet-truth")?, fov_y, &scene)?;
         drop(streamer);
         renderer.destroy(&mut gpu);
         gpu_world.destroy(&mut gpu);
@@ -3150,18 +3158,16 @@ fn main() -> Result<()> {
     let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
     if args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
-        let (mut sim, library) = scene_sim::build(world_src.clone(), &registry)?;
+        // (the breaker is one for every dig of the run: it keeps count of
+        // the slots its pieces' models are in)
+        let scene_sim::Simulated { mut sim, library, settled, breaker } = scene_sim::simulation(&scene)?;
         scene_sim::set_sky(&mut sim.world, env.sun_dir, scene_wind);
         renderer.set_body_models(&scene_sim::models(&library))?;
         if let Some(table) = near_prefabs.as_deref() {
             renderer.set_body_prefabs(&mut gpu, table)?;
         }
-        let settled = scene_sim::settling(&mut sim, edits.clone());
         let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
-        // (one for every dig of the run: it keeps count of the slots
-        // its pieces' models are in)
-        let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), &registry, library.models.len())?;
         if args.pour > 0.0 {
             // (`--pour <r>`: a ball of water r metres in radius let go a
             // little over where the camera looks)
@@ -3441,7 +3447,7 @@ fn main() -> Result<()> {
                 sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
                 sim.step();
                 // (what the gases cost at their most, said once at the end)
-                let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+                let g = scene_sim::gas_stats(&sim.world);
                 if g.step_ms > gas_most.2 {
                     gas_most = (g.volumes, g.cells, g.step_ms, g.asked, g.ask_ms);
                 }

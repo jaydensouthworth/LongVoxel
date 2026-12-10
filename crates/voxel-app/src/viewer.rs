@@ -67,6 +67,12 @@ pub struct ViewerConfig {
     /// Height the benchmark flight holds over the ground ahead, metres.
     pub bench_agl: f32,
     pub materials: voxel_engine::material::MaterialRegistry,
+    /// The material T puts a ball of where the camera looks (none: the
+    /// scene has none of that name, and T says so).
+    pub build_with: Option<u8>,
+    /// The material of the liquid that lies in sheets (0: the scene does
+    /// not say).
+    pub sheet_liquid: u8,
     pub env: Environment,
     pub light_budget: u32,
     pub spawn: Vec3, // meters
@@ -437,7 +443,11 @@ impl App {
                         log::info!("a ball of water poured at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
                         return;
                     }
-                    let change = sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK);
+                    let Some(rock) = self.cfg.build_with else {
+                        log::info!("this scene has no rock to put there");
+                        return;
+                    };
+                    let change = sim.breaker.fill(before, 0.6, rock);
                     let (lo, hi, _) = sim.change(change);
                     if let Some(streamer) = &self.streamer {
                         streamer.rebuild(0, lo, hi);
@@ -1075,7 +1085,7 @@ impl App {
             gas_parity,
             [eye.x as f64, eye.y as f64, eye.z as f64],
             &self.sheet_list,
-            voxel_engine::alpine::mat::WATER,
+            self.cfg.sheet_liquid,
         );
         renderer.set_sheets(sheets);
         let swap = self.swap.as_ref().unwrap();

@@ -9,9 +9,10 @@ use voxel_engine::bodies::BodyInstance;
 use voxel_engine::gas::GasPuff;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::VoxelSource;
+use voxel_scene::Scene;
 use voxel_sim::app::Sim;
 use voxel_engine::edit::Edited;
-use voxel_sim::data::{BodyLibrary, PhysicsDefs};
+use voxel_sim::data::BodyLibrary;
 use voxel_sim::ecs::World;
 use voxel_sim::gas::GasKinds;
 use voxel_sim::physics::{BodyBundle, Matters, PhysStats, RigidBody};
@@ -46,16 +47,33 @@ const WHOLES_MOST: usize = 96;
 /// slots there are for their models (`Breaker::new`).
 const PIECES_MOST: usize = 416;
 
-/// Where the scene's physical definitions are read from (the working
-/// directory's; the copy compiled in, if there is none).
-const DEFS: &str = "assets/physics.ron";
+/// A scene's simulation, and with it what digs, builds and breaks in the
+/// scene's world.
+pub struct Simulated {
+    pub sim: Sim,
+    /// The kinds of body there are to spawn, and their models.
+    pub library: BodyLibrary,
+    /// The boxes of the world's voxels the simulation changes - rubble
+    /// come to rest, liquid that has run: take them (`std::mem::take`)
+    /// and tell the streamer of each.
+    pub settled: voxel_scene::Changed,
+    pub breaker: Breaker,
+}
 
-/// A simulation of the scene `source` gives, and the bodies it has.
-pub fn build(source: Arc<dyn VoxelSource + Send + Sync>, registry: &MaterialRegistry) -> Result<(Sim, BodyLibrary)> {
-    let defs = PhysicsDefs::load(std::path::Path::new(DEFS))?;
-    let sim = defs.into_sim(registry, source);
-    let library = sim.world.resource::<BodyLibrary>().clone();
-    Ok((sim, library))
+/// The simulation `scene` asks for (the parts its `sim` table names, of
+/// its own voxels and materials: `Scene::simulation`), with a [`Breaker`]
+/// for it. Everything that simulates a scene - the viewer, a picture
+/// with bodies in it, each of the simulation's tests - begins here, so
+/// that all of them step the same simulation.
+///
+/// (The breaker is made here and not by the scene because it is this
+/// program's still: it becomes the engine's when it moves beside the
+/// simulation. It takes what it must know of the scene's materials from
+/// the simulation just made, not from a second reading of anything.)
+pub fn simulation(scene: &Scene) -> Result<Simulated> {
+    let voxel_scene::Simulation { mut sim, library, settled } = scene.simulation()?;
+    let breaker = Breaker::new(&mut sim, scene.voxels()?, scene.materials(), library.models.len())?;
+    Ok(Simulated { sim, library, settled, breaker })
 }
 
 /// A change made to the world, for whoever draws it: the box of voxels
@@ -152,6 +170,16 @@ pub fn let_out(world: &mut World, at: Vec3, radius: f32) {
         if let Some(kind) = kind {
             voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, within, heat);
         }
+    }
+}
+
+/// What the gases cost, the last step they were stepped in: nothing, in a
+/// simulation whose scene names none.
+pub fn gas_stats(world: &World) -> voxel_sim::gas::GasStats {
+    if world.has_resource::<voxel_sim::gas::GasStats>() {
+        *world.resource::<voxel_sim::gas::GasStats>()
+    } else {
+        Default::default()
     }
 }
 
@@ -386,39 +414,6 @@ impl Change {
     }
 }
 
-/// Have what breaks off the world in `sim` go back into it once it lies
-/// still, and its liquids run. Returns where the boxes of world that
-/// changes are left: take them (`std::mem::take`) and tell the streamer
-/// of each.
-pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
-    let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    // (liquid put into the world is not liquid the world gives: what
-    // looks for lakes under a sheet is told which layer to ask)
-    sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>().edits = Some(edits.clone());
-    sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
-        edits: edits.clone(),
-        // (a piece is ground again a second after it comes to rest, and
-        // eight of them a step: the sooner, the fewer are bodies to step
-        // and to draw while a hillside is coming down)
-        after_s: 1.0,
-        most: 8,
-        changed: changed.clone(),
-        writing: Default::default(),
-        settled: Default::default(),
-        stranded: Default::default(),
-    }));
-    let liquids = *sim.world.resource::<voxel_sim::data::LiquidDefs>();
-    let mut flow = liquids.flow(edits);
-    flow.changed = changed.clone();
-    if std::env::var_os("LV_NO_FLOW").is_none() {
-        // (LV_NO_FLOW: liquids stand still, as they did before they ran)
-        sim.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
-    }
-    // ... and liquid that runs as a body: a spring's stream, a flood
-    sim.add_plugin(voxel_sim::sheet::SheetPlugin(voxel_sim::sheet::SheetConfig::default()));
-    changed
-}
-
 /// Digs, builds and breaks: changes the world's voxels through its edit
 /// layer, and makes bodies of what breaks off.
 pub struct Breaker {
@@ -533,11 +528,17 @@ const ISLAND_CELLS: usize = 16_384;
 impl Breaker {
     /// For the simulation `sim` (what it writes into the world is asked
     /// again how it lies, wherever a dig changes the world near it; the
-    /// slots of its pieces' models are kept count of). `statics`: how
-    /// many models the body library has (the run-time ones follow
-    /// them).
+    /// slots of its pieces' models are kept count of; what each material
+    /// is to a body is the simulation's own table). `statics`: how many
+    /// models the body library has (the run-time ones follow them).
     pub fn new(sim: &mut Sim, edits: Arc<Edited>, registry: &MaterialRegistry, statics: usize) -> Result<Self> {
-        let defs = PhysicsDefs::load(std::path::Path::new(DEFS))?;
+        anyhow::ensure!(sim.world.has_resource::<Matters>(), "a simulation with no physics in it: there is nothing for a dig to break");
+        let matters = sim.world.resource::<Matters>().clone();
+        // (A change wakes the soft things near it, whether the scene's
+        // simulation has any or not - `Change::apply` - and in one that
+        // does not name them, the kind itself was unknown: the first dig
+        // in the yard stopped the program.)
+        sim.world.register::<voxel_sim::soft::SoftBody>();
         // (416 slots: with the trees that are down, as many bodies at
         // once as there were when a piece's slot was taken from it two
         // blasts on - 408 in a run of thirty blasts - and what the
@@ -556,7 +557,7 @@ impl Breaker {
         let (fallen_tx, fallen_rx) = std::sync::mpsc::channel();
         Ok(Self {
             edits,
-            matters: defs.matters(registry),
+            matters,
             first: statics,
             slots,
             fallen_tx,
@@ -1530,18 +1531,19 @@ pub struct SceneSim {
     /// what has broken off the world (by slot).
     models: std::cell::RefCell<Vec<Arc<VoxelShape>>>,
     pub breaker: Breaker,
-    /// Boxes of the world that settled rubble has changed (see `settling`).
-    settled: Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>>,
+    /// Boxes of the world that settled rubble has changed (see
+    /// [`Simulated::settled`]).
+    settled: voxel_scene::Changed,
     thrown: std::cell::Cell<usize>,
     /// Where the eye was when the simulation was last told (see `frame`).
     eye: std::cell::Cell<Vec3>,
 }
 
 impl SceneSim {
-    pub fn start(edits: Arc<Edited>, registry: &MaterialRegistry) -> Result<Self> {
-        let (mut sim, library) = build(edits.clone(), registry)?;
-        let settled = settling(&mut sim, edits.clone());
-        let breaker = Breaker::new(&mut sim, edits, registry, library.models.len())?;
+    /// The scene's simulation ([`simulation`]), set going on a thread of
+    /// its own.
+    pub fn start(scene: &Scene) -> Result<Self> {
+        let Simulated { sim, library, settled, breaker } = simulation(scene)?;
         log::info!(
             "simulation: {} kinds of body ({}), stepped {:.0} times a second on its own thread",
             library.models.len(),
@@ -1691,5 +1693,47 @@ impl SceneSim {
                 world.despawn(e);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxel_scene::{Overrides, Project, Registry};
+
+    /// A dig in a scene whose simulation names neither gases nor anything
+    /// soft - the yard: the ground is taken out, the pieces come down and
+    /// are ground again. (A change woke the soft things near it without
+    /// asking whether the simulation knew of any: the first dig in such a
+    /// scene stopped the program.)
+    #[test]
+    fn a_dig_in_a_scene_that_names_nothing_soft() {
+        let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
+        let Simulated { mut sim, library, settled, breaker } = simulation(&scene).unwrap();
+        assert_eq!(library.models.len(), 1);
+        let edits = scene.voxels().unwrap();
+        // (the turf's top is at 32 m: the voxel under it, and one a metre down)
+        let (top, under) = ([8080, 511, 8080], [8080, 496, 8080]);
+        assert_eq!((edits.voxel(top), edits.voxel([8080, 512, 8080])), (1, 0));
+        breaker.dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+        let mut pieces = 0;
+        for change in breaker.fallen(true) {
+            pieces += change.models.len();
+            change.apply(&mut sim.world);
+        }
+        assert!(pieces > 0, "nothing broke off");
+        assert_eq!((edits.voxel(top), edits.voxel(under)), (0, 0));
+        // ten seconds on: every piece lies still and is ground again
+        for _ in 0..600 {
+            for change in breaker.fallen(false) {
+                change.apply(&mut sim.world);
+            }
+            sim.step();
+        }
+        assert_eq!(sim.world.read::<RigidBody>().len(), 0);
+        assert_eq!(sim.world.resource::<voxel_sim::rubble::Census>().written[0] as usize, pieces);
+        assert!(!settled.lock().unwrap().is_empty());
     }
 }
