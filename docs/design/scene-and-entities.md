@@ -1124,6 +1124,27 @@ In stream.rs, world.rs, gpu_world.rs, renderer.rs and the shaders' frame block; 
 - `--shift-test`: headless, forces a shift on each axis in turn with the camera at rest, and flies a straight 200 km.
 - The cache key gains the corner.
 
+**How it is built, in two parts** (written 2026-12-10, from a reading of stream.rs and world.rs as they stand; part A touches no file the scene steps touch and is begun beside them).
+
+*Part A - the engine's side, no GPU: a tree has a corner, and the streamer can move it.*
+- `voxel-engine/src/window.rs`: `Windowed { inner, corner }`, a `VoxelSource` that adds `corner` (the tree's units, a whole number of shift cells) to every origin it is asked about and hands the question on. The builder and the streamer go on thinking in the tree's own coordinates, as they do; a tree's source is its content behind a `Windowed`, and nothing inside world.rs changes (it is one of the fingerprinted files). `TreeDesc.offset` stays what it is - the tree's coordinates of the world's origin - and is the corner with its sign turned.
+- `Streamer::shift(tree, by)`, done by the worker between two batches, when nothing is in flight. `by` is whole shift cells on each axis (a shift cell: a sixteenth of the root).
+  - The root and its 64 children are written again from the third-level subtrees that stay: a node record (mask, base, meta) and its normal are copied to its new slot, and what hangs below it is not touched.
+  - A second-level child that is not an inner node (one material through and through, or a leaf), and every third-level block of the slab that enters, is not carried: it is queued to be built again from the source, at the detail its place now wants, by the path a changed region takes (`Kind::Rebuild`), most urgent first.
+  - The slab that leaves is freed, nodes and materials.
+  - Everything the planner holds by a block's place (what is waiting, what is to be made coarse, what to look at again, the slots a coarsening emptied, the cache of kept slots, what the rays said was too coarse) is dropped, and the next plan is from scratch. (Translating it instead is a later saving: a plan from scratch is about half a second of the streamer's thread, once every 4 km of travel.)
+  - The writes of one shift are one packet, and the packet says so: it carries the trees' corners as they are once it is applied. Whoever applies packets (the viewer's drain, headless) takes the corner with the packet, so the picture and the tree change frame together.
+- The streamer's own calls take the world's coordinates, not a tree's: `set_camera` (metres, as now), `rebuild` (near-tree voxels of the world), `clearance_vox`, `submerged`. They turn them by the corner inside.
+- It moves by itself: when the camera is more than half a shift cell from the middle of a tree's window on an axis, the worker shifts that tree one cell that way. A tree whose source is bounded smaller than a window is never shifted.
+- `voxel --shift-test`: no GPU. For a camera at the spawn: shift the detailed tree one cell on each axis and back, in turn, and after each, settled, compare it with a fresh build at that corner (`compare_trees`); then fly 200 km in a straight line in steps of 500 m, the trees shifting as they will, and compare both trees with fresh builds where it ends. Nodes and materials in use against the fresh build's.
+
+*Part B - what looks at the tree, after steps 3 and 4 have merged (it touches main.rs, viewer.rs and the renderer).*
+- `Camera.pos` f64 at the engine's API; the renderer turns the camera, and last frame's, into the window's coordinates with the corner it was last given - so on the frame of a shift both move together and the history holds.
+- The frame block gains the corner (voxels, and what the shaders need of it reduced to their own periods). The light cache's keys and every pattern a shader takes from a voxel's place are made from the window's coordinates and the corner. An audit of every shader for a hash or a wave taken from a position comes first, as a list in this document.
+- What lives on the GPU in the world's coordinates across frames (particles, the smoke's grids, the sheets' tile map, bodies' lists) is given the shift on its frame.
+- The cache: the key gains the corner. The alpine source loses `with_origin_offset`; the far tree's source is the plain one behind a `Windowed`.
+- The simulation is in the world's coordinates and is not told of a shift at all.
+
 **Check.** - Golden block identical where no shift has happened (hashes, stills, counts, the flight's last frame): the standard flight never leaves its shift cell.
 - A forced shift with the camera at rest: the frame after differs from the frame before by no more than two frames at rest differ (`--flicker`'s own measure), on each axis, in the forest, over the lake and from the 6 km-up vantage.
 - After a 200 km flight (about fifty shifts) and a wait until idle, the near tree's hash equals a fresh build at that corner; the same for the far tree after a forced far shift.
