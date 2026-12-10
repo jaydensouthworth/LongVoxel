@@ -34,6 +34,13 @@
 //! of them, and by the sheets, in the same hollow.) With no sheets,
 //! all of it is as it was.
 //!
+//! Only voxels that are looked at are asked about. Voxel liquid that
+//! lies at rest in the open when a sheet comes to lie over it - none
+//! is made any more by anything here, but a world may be given some -
+//! stays where it is, under the sheet, until something stirs it (a
+//! dig beside it, a thing settling in it); then it is poured in like
+//! any other. To a body the two are one liquid meanwhile, not two.
+//!
 //! Not yet: a body cut off from its source (dammed) goes on behaving as
 //! one, and loose liquid does not find its level through a pipe. Nor
 //! does a sheet run into a cave: what is under the ground beside a
@@ -93,9 +100,12 @@ pub struct Flow {
     pub flood_blocks_s: f64,
     /// Voxels that cannot be dealt with until the sheets know the
     /// ground they are over ([`Place::Coming`]), and how many times
-    /// each has been looked at and put off: they are looked at again
-    /// every fourth step, and no step is spent on them between.
+    /// each has been looked at and put off. They are looked at again
+    /// every fourth step for the first two seconds there are any, and
+    /// once a second after that (`waiting_since`: the step the first of
+    /// them was put off in); no step is spent on them between.
     waiting: HashMap<Cell, u16>,
+    waiting_since: u64,
     calls: u64,
     /// Voxels of loose liquid found in the open and poured into the
     /// sheets; and how many times a voxel of a body had room beside or
@@ -116,10 +126,14 @@ enum Whose {
     Wait,
 }
 
-/// Looked at and put off this many times (five seconds), a voxel is
-/// dealt with as if there were no sheets: no ground is coming for it
-/// (no more tiles may be kept: `Sheeted::most_tiles`).
-const WAIT_MOST: u16 = 40;
+/// Looked at and put off this many times - a minute, at the least - a
+/// voxel is dealt with as if there were no sheets: no ground is coming
+/// for it (no more tiles may be kept: `Sheeted::most_tiles`). Not
+/// sooner: a tile's ground is some tens of milliseconds of a thread,
+/// but a lake's worth of tiles asked for at once (its 231, when it is
+/// measured) is twelve seconds of them, and a voxel given up on in
+/// that time is let out into a hollow the sheets will fill as well.
+const WAIT_MOST: u16 = 75;
 
 /// How far under a cell's ground (voxels) a place may be and still be
 /// taken for on it: the ground is right to a quarter of a metre
@@ -222,6 +236,7 @@ impl Flow {
             flood_from: 48.0,
             flood_blocks_s: 40_000.0,
             waiting: HashMap::new(),
+            waiting_since: 0,
             calls: 0,
             handed: 0,
             stood: 0,
@@ -411,10 +426,13 @@ impl Flow {
     /// - where the sheets do not yet know the ground - a tile on its
     ///   way, cells being found again after a dig - nothing is done
     ///   with the voxel until they do: it is put off, and looked at
-    ///   again every fourth step. Where no tile is, one is asked for.
+    ///   again every fourth step (once a second, after two seconds of
+    ///   that). Where no tile is, one is asked for.
     pub fn step(&mut self, voxels: &mut WorldVoxels, mut sheets: Option<&mut Sheeted>) -> Vec<(Cell, Cell)> {
         self.calls += 1;
-        if !self.waiting.is_empty() && self.calls % 4 == 0 {
+        if self.waiting.is_empty() {
+            self.waiting_since = self.calls;
+        } else if self.calls % if self.calls - self.waiting_since < 60 { 4 } else { 30 } == 0 {
             self.awake.extend(self.waiting.keys().copied());
         }
         if self.awake.is_empty() {
@@ -677,7 +695,10 @@ impl Flow {
             }
         });
         if let Some(sheets) = sheets.as_deref_mut() {
-            // (asked for once a tile, whatever was asked in it)
+            // (asked for once a tile, however many voxels of it asked)
+            let tile = per * crate::sheet::TILE as i64;
+            wants.sort_unstable_by_key(|p| [p[0].div_euclid(tile), p[2].div_euclid(tile)]);
+            wants.dedup_by_key(|p| [p[0].div_euclid(tile), p[2].div_euclid(tile)]);
             for p in wants {
                 sheets.want_about(p);
             }
