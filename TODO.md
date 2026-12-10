@@ -95,8 +95,15 @@ that go with how threads fall.
   slab of lake was asked for again at every plan from scratch, five to
   seven of them each time the camera rested, and a plan from scratch now
   finds nothing ("0 missed by incremental planning", which had never been
-  0 by a lake). `--stream-test` with `--edit-test` settles before it moves,
-  goes off and comes back, and passes 60 m, 300 m and 6 km from the spawn.)
+  0 by a lake); and an empty slot looked into more coarsely than the
+  neighbour that led to it - a look is cut by the LOD rule at the slot's
+  own distance - is remembered with the cells it was looked into with and
+  looked into again when it is near enough for finer ones (after 200 km the
+  far tree lacked a block of 16 that a fresh build had, with the trees'
+  windows moving or without: `--shift-test`). `--stream-test` with
+  `--edit-test` settles before it moves, goes off and comes back, and
+  passes 60 m, 300 m and 6 km from the spawn; `--shift-test` ends its
+  200 km with both trees a fresh build's and nothing missed by the planner.)
 - **Far forest** about 8/255 darker than its voxels at 1-4 m cells.
 - **The user has not signed off** on: smoke, moving bodies shaded at half
   resolution, simulated water, felled trees and debris in motion.

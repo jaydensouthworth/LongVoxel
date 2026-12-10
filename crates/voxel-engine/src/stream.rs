@@ -740,6 +740,9 @@ impl std::hash::Hasher for KeyHasher {
 type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
 /// Slots of nodes (the node's key; a bit a slot, x + 4y + 16z).
 type SlotMap = HashMap<Key, u64, std::hash::BuildHasherDefault<KeyHasher>>;
+/// Slots, each with the size of cell (tree units) it was last looked into
+/// with.
+type LookMap = HashMap<Key, i64, std::hash::BuildHasherDefault<KeyHasher>>;
 type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 
 /// What the source has said of nodes' empty slots
@@ -1031,6 +1034,7 @@ impl Streamer {
             pending: KeyMap::default(),
             pending_coarsen: KeyMap::default(),
             emptied: SlotMap::default(),
+            looked: LookMap::default(),
             slots: SlotCache::new(),
             recheck: Vec::new(),
             recheck_moved: Vec::new(),
@@ -1551,6 +1555,8 @@ struct PlanCtx<'a> {
     pending_coarsen: &'a KeyMap,
     /// Slots a coarsening emptied (`Worker::emptied`).
     emptied: &'a SlotMap,
+    /// ... and what the rest of them were looked into with (`Worker::looked`).
+    looked: &'a LookMap,
     /// The trees' sources: asked what an empty slot may hold after all.
     trees: &'a [TreeDesc],
     slots: &'a SlotCache,
@@ -1848,12 +1854,12 @@ impl PlanCtx<'_> {
                 }
                 near_enough |= 1u64 << bit;
             }
-            let mut slight = if near_enough != 0 && keeps {
+            let kept = if near_enough != 0 && keeps {
                 self.slots.get(own, || self.trees[tree].source.kept_slots(origin, size)) & near_enough
             } else {
                 0
             };
-            slight |= gone & near_enough;
+            let mut slight = kept | (gone & near_enough);
             while slight != 0 {
                 let bit = slight.trailing_zeros() as usize;
                 slight &= slight - 1;
@@ -1877,6 +1883,15 @@ impl PlanCtx<'_> {
                     continue;
                 }
                 let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
+                // (a slot that is here only for having been found empty:
+                // not unless it is near enough for finer cells than it
+                // was last looked into with - `Worker::looked`)
+                if kept >> bit & 1 == 0 {
+                    let with = self.looked.get(&key).map_or(ccell, |&c| c as f64);
+                    if with < d * ga {
+                        continue;
+                    }
+                }
                 // (Tried, 2026-12-09: built as it would be kept - at the
                 // coarsening's angle, which coming nearer is that margin
                 // early - and three times as urgent as a refinement, so
@@ -1970,6 +1985,28 @@ struct Worker {
     /// no account - it is asked of again only if the node is there again,
     /// and then says what is still true of the place.
     emptied: SlotMap,
+    /// ... and a slot that was looked into and found empty by a look cut
+    /// short: the cells it was looked into with, for each of `emptied`'s
+    /// slots that has more to say than "the cells a block of its size is
+    /// drawn in" (which is what a coarsening looked with).
+    ///
+    /// When a block's new detail comes up against the face of an empty
+    /// slot, the slot is looked into to the level of that detail
+    /// (`Kind::Probe`) - but any look is cut by the LOD rule at the
+    /// slot's own distance, and a slot a little further off than its
+    /// neighbour, beyond a line the neighbour is within, is sampled in
+    /// cells four times the size: a voxel of a slope that pokes into it
+    /// is in none of them. Nothing looked again when the camera had come
+    /// nearer - the neighbour had its detail already - and a tree built
+    /// from there had a block the streamed tree never found
+    /// (`--shift-test`: the far tree after 200 km, one block of 16, with
+    /// windows moving or without). Such a slot is remembered with the
+    /// cells it was looked into with, and looked into again when it is
+    /// near enough for finer ones - once for each size of cell, and so a
+    /// plan from scratch finds nothing more to ask of it than the plan
+    /// before. (Remembered without the cells, every plan from scratch
+    /// asked for all of them again: twenty thousand looks into air.)
+    looked: LookMap,
     slots: SlotCache,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
@@ -2802,6 +2839,13 @@ impl Worker {
                 self.emptied.insert(Key { tree: t, origin, size: k.size }, m);
             }
         }
+        for (k, with) in std::mem::take(&mut self.looked) {
+            if k.tree != t {
+                self.looked.insert(k, with);
+            } else if let Some(origin) = moved(k.origin, k.size).filter(|_| k.size * 4 <= cell && !forgets) {
+                self.looked.insert(Key { tree: t, origin, size: k.size }, with);
+            }
+        }
         for task in owed {
             let k = task.key;
             if k.size < cell {
@@ -2958,6 +3002,69 @@ impl Worker {
                     );
                 }
                 if !applied {
+                    // (a look into an empty slot that found nothing - and
+                    // was cut, by the rule that cuts every look at the
+                    // slot's own distance, before the level it was sent
+                    // to: `looked`)
+                    let tree = &self.trees[t.key.tree as usize];
+                    if t.kind == Kind::Probe && what == "nothing" && t.key.size < tree.size() {
+                        let d = aabb_dist(&tree.anchor(built_for), t.key.origin, t.key.size);
+                        // the cells the rule cuts at there: the largest
+                        // power of four below d * ga, one at the least
+                        let mut by_rule = 1i64;
+                        while ((by_rule * 4) as f64) < d * ga && by_rule * 16 <= t.key.size {
+                            by_rule *= 4;
+                        }
+                        // ... and the cells of the level it was sent to
+                        let sent_to = if t.levels >= 24 { 1 } else { (t.key.size >> (2 * (t.levels + 1))).max(1) };
+                        let with = by_rule.max(sent_to);
+                        let ps = t.key.size * 4;
+                        let parent = Key { tree: t.key.tree, origin: t.key.origin.map(|o| o.div_euclid(ps) * ps), size: ps };
+                        let c = [0, 1, 2].map(|a| (t.key.origin[a] - parent.origin[a]) / t.key.size);
+                        let bit = 1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+                        let known = self.emptied.get(&parent).is_some_and(|m| m & bit != 0);
+                        if with <= 1 || tree.source.kept_empty(t.key.origin, t.key.size) {
+                            // (looked into to the voxel: there is nothing
+                            // finer to ask. Or the source says it keeps
+                            // what is here out of cells this size, and
+                            // will be asked by that path. Either way it
+                            // is no longer waited for here - left
+                            // remembered with what it was looked into
+                            // with before, it was asked for again by
+                            // every plan from scratch, and by none other:
+                            // 1,781 looks in a 200 km flight that the
+                            // planner counted as its own misses.)
+                            if known {
+                                if let Some(m) = self.emptied.get_mut(&parent) {
+                                    *m &= !bit;
+                                }
+                                self.looked.remove(&t.key);
+                            }
+                        } else if by_rule > sent_to || known {
+                            // (... and it was cut for where the camera
+                            // was when the look was sent off: if the
+                            // camera has travelled since, the line the
+                            // slot is waiting for may be behind it
+                            // already, and the walk, which looks only at
+                            // what the camera's last step can have
+                            // changed, would not see it cross. Its node
+                            // is handed to the planner to look at again,
+                            // as far back as that - as what is taken in
+                            // is, below.)
+                            let (now, then) = (tree.anchor(cam), tree.anchor(built_for));
+                            if now != then {
+                                self.recheck_moved.push((parent, built_for));
+                            }
+                            // (the finest it has been looked into with: a
+                            // look to a neighbour's level, coarser than
+                            // one before it, tells nothing new - taken
+                            // for what the slot was known at, it had the
+                            // slot asked for again by the next plan from
+                            // scratch and by none other)
+                            let with = if known { with.min(self.looked.get(&t.key).copied().unwrap_or(t.key.size / 4)) } else { with };
+                            self.remember_empty(t.key, with);
+                        }
+                    }
                     continue;
                 }
                 self.merge_up(&mut nodes, t.key, cam, &mut writes);
@@ -3111,6 +3218,7 @@ impl Worker {
             flying: &self.flying,
             pending_coarsen: &self.pending_coarsen,
             emptied: &self.emptied,
+            looked: &self.looked,
             trees: &self.trees,
             slots: &self.slots,
             keeps: self.trees.iter().map(|t| t.source.keeps_from()).collect(),
@@ -3881,6 +3989,27 @@ impl Worker {
         }
     }
 
+    /// The slot `slot` was looked into with cells of `with` (tree units)
+    /// and nothing found: to be looked into again when it is near enough
+    /// for finer ones (`emptied`, `looked`).
+    fn remember_empty(&mut self, slot: Key, with: i64) {
+        let ps = slot.size * 4;
+        let po = slot.origin.map(|o| o.div_euclid(ps) * ps);
+        let c = [0, 1, 2].map(|a| (slot.origin[a] - po[a]) / slot.size);
+        if self.emptied.len() >= EMPTIED_MOST {
+            log::debug!("the emptied slots of {} nodes forgotten: no more are kept", self.emptied.len());
+            self.emptied.clear();
+            self.looked.clear();
+        }
+        *self.emptied.entry(Key { tree: slot.tree, origin: po, size: ps }).or_insert(0) |= 1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+        if with == slot.size / 4 {
+            // (what a slot not in `looked` is taken to have been looked into with)
+            self.looked.remove(&slot);
+        } else {
+            self.looked.insert(slot, with);
+        }
+    }
+
     /// Replace the subtree at the task's region with `new`. Returns whether
     /// anything changed.
     fn apply(&mut self, nodes: &mut [GpuNode], t: &Task, new: Option<BNode>, writes: &mut Vec<Write>) -> bool {
@@ -4010,15 +4139,7 @@ impl Worker {
                 if t.kind == Kind::Coarsen && path.len() > 1 {
                     let tree = &self.trees[t.key.tree as usize];
                     if !tree.source.kept_empty(t.key.origin, t.key.size) {
-                        let ps = t.key.size * 4;
-                        let po = t.key.origin.map(|o| o.div_euclid(ps) * ps);
-                        let c = [0, 1, 2].map(|a| (t.key.origin[a] - po[a]) / t.key.size);
-                        if self.emptied.len() >= EMPTIED_MOST {
-                            log::debug!("the emptied slots of {} nodes forgotten: no more are kept", self.emptied.len());
-                            self.emptied.clear();
-                        }
-                        *self.emptied.entry(Key { tree: t.key.tree, origin: po, size: ps }).or_insert(0) |=
-                            1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+                        self.remember_empty(t.key, t.key.size / 4);
                     }
                 }
                 // nothing there at this resolution: unlink from the parent,
