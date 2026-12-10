@@ -594,8 +594,8 @@ fn spring_test(
             }
             log::info!("      (the middle of what is a voxel deep: {:.0},{:.0})", mid.0 / mid.2.max(1.0), mid.1 / mid.2.max(1.0));
             log::info!(
-                "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms | ground asked for {} times off the thread: {:.1} ms each, the dearest {:.1} ms; {} tiles let go",
-                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, voxel_deep, deepest, s.volume(), s.taken, far, low, hit.y,
+                "{:>4.0} s: {} tiles ({} stepped, {} of a lake taken), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying over what any lake had, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms | ground asked for {} times off the thread: {:.1} ms each, the dearest {:.1} ms; {} tiles let go",
+                k as f32 / 60.0, st.tiles, st.awake, s.taken_tiles(), st.wet_cells, voxel_deep, deepest, s.volume() - s.released + s.returned, s.taken - s.given, far, low, hit.y,
                 sum_step / k as f32, worst_step, st.asked, st.arm_ms_all / st.asked.max(1) as f32, worst_arm, st.dropped,
             );
         }
@@ -743,6 +743,10 @@ fn lake_test(
     let steps = (seconds * 60.0) as u32;
     let (mut sum_sheet, mut worst_sheet, mut sum_all, mut worst_all, mut late, mut waited) = (0f32, 0f32, 0f32, 0f32, 0u32, 0f32);
     let (mut most_tiles, mut most_awake, mut most_wet) = (0u32, 0u32, 0u32);
+    // (the most tiles of the lake that were the simulation's at once, how
+    // far from the crater the furthest of them was, and the dearest step
+    // of the sheets while any were)
+    let (mut most_taken, mut far_taken, mut peak_ms) = (0usize, 0f64, 0f32);
     // (how the crater's water stands: over its middle, and over a place
     // well inside its landward half)
     let inland = {
@@ -769,6 +773,27 @@ fn lake_test(
         most_tiles = most_tiles.max(st.tiles);
         most_awake = most_awake.max(st.awake);
         most_wet = most_wet.max(st.wet_cells);
+        let (taken, far) = {
+            let s = &sim.world.resource::<Sheeted>().sheets;
+            let tile_m = s.tile_m();
+            let far = s.tiles().iter().filter(|t| t.taken()).map(|t| {
+                // (to the nearest point of the tile)
+                let (dx, dz) = (
+                    (t.key[0] as f64 * tile_m - x).max(x - (t.key[0] + 1) as f64 * tile_m).max(0.0),
+                    (t.key[1] as f64 * tile_m - z).max(z - (t.key[1] + 1) as f64 * tile_m).max(0.0),
+                );
+                (dx * dx + dz * dz).sqrt()
+            });
+            (s.taken_tiles(), far.fold(0.0, f64::max))
+        };
+        most_taken = most_taken.max(taken);
+        far_taken = far_taken.max(far);
+        if taken > 0 {
+            peak_ms = peak_ms.max(st.step_ms);
+        }
+        if std::env::var_os("LV_SHEET_SAY").is_some() && st.step_ms > 3.0 {
+            log::info!("      (step {k}: the sheets took {:.1} ms, {} tiles, {} stepped, {taken} taken)", st.step_ms, st.tiles, st.awake);
+        }
         let say = k == steps || if k <= 600 { k % 60 == 0 } else { k % 600 == 0 };
         if say {
             let sheeted = sim.world.resource::<Sheeted>();
@@ -776,8 +801,8 @@ fn lake_test(
             let at = |p: (f64, f64)| s.surface_at(p.0, p.1).map_or("none".to_string(), |v| format!("{:+.2} m", v as f64 - level));
             let flow = sim.world.has_resource::<voxel_sim::fluid::Flow>().then(|| sim.world.resource::<voxel_sim::fluid::Flow>());
             log::info!(
-                "{:>4.0} s: {} tiles ({} stepped), {} cells wet, {:.0} m3 lying as a sheet ({:.0} the lake has given, {:.0} gone back into it or the ground); over the crater's middle the surface is at {} of the lake's level, inland in it {} | a step of the sheets {:.2} ms (the dearest {:.1}), of all the simulation {:.2} ms (the dearest {:.1}, {late} over a sixtieth of a second) | ground asked for {} times off the thread ({} cells), {:.1} ms each, the dearest {:.1}{}",
-                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, s.volume(), s.given, s.taken, at((x, z)), at(inland),
+                "{:>4.0} s: {} tiles ({} stepped, {taken} of the lake taken, to {far:.0} m off), {} cells wet, {:.0} m3 over what the lake had there ({:.0} given by what of it is held, {:.0} gone back into that or the ground; {:.0} taken with its tiles, {:.0} given back with them, {:.1} written off); over the crater's middle the surface is at {} of the lake's level, inland in it {} | a step of the sheets {:.2} ms (the dearest {:.1}), of all the simulation {:.2} ms (the dearest {:.1}, {late} over a sixtieth of a second) | ground asked for {} times off the thread ({} cells), {:.1} ms each, the dearest {:.1}{}",
+                k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, s.volume() - s.released + s.returned, s.given, s.taken, s.released, s.returned, s.written_off, at((x, z)), at(inland),
                 sum_sheet / k as f32, worst_sheet, sum_all / k as f32, worst_all,
                 st.asked, st.asked_cells, st.arm_ms_all / st.asked.max(1) as f32, st.arm_ms,
                 flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling", f.made(), f.floods())),
@@ -786,9 +811,17 @@ fn lake_test(
     }
     let wall = began.elapsed().as_secs_f32();
     let st = sim.world.resource::<Sheeted>().stats;
+    if std::env::var_os("LV_SHEET_SAY").is_some() {
+        log::info!("awake at the end:{}", sim.world.resource::<Sheeted>().sheets.say_awake());
+        log::info!("taken at the end:{}", sim.world.resource::<Sheeted>().sheets.say_taken());
+    }
     log::info!(
         "at the most {most_tiles} tiles, {most_awake} stepped, {most_wet} cells wet; at the end {} tiles, {} stepped, {} let go",
         st.tiles, st.awake, st.dropped,
+    );
+    log::info!(
+        "of the lake, at the most {most_taken} tiles were the simulation's at once, the furthest {far_taken:.0} m from the crater; the dearest step of the sheets while any were: {peak_ms:.2} ms; at the end {} are",
+        sim.world.resource::<Sheeted>().sheets.taken_tiles(),
     );
     log::info!(
         "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",

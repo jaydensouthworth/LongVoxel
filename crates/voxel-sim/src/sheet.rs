@@ -27,11 +27,19 @@
 //! near its edge ([`StepNote::wants`]). A tile in which nothing moves is
 //! not stepped.
 //!
-//! A **body the world gives** - a lake of the scene's source - stands at
-//! its own height however much leaves it, for as long as its cells in a
-//! tile are *held*: a sheet beside one is fed by it, or runs back into
-//! it, and what has passed either way is kept count of
-//! ([`Sheets::given`], [`Sheets::taken`]).
+//! A **body the world gives** - a lake of the scene's source - is, over
+//! each cell of an armed tile, either *held* or *taken*. Held, it is the
+//! world's still: it stands at its own height however much leaves it, a
+//! sheet beside it is fed by it or runs back into it, and what has
+//! passed either way is kept count of ([`Sheets::given`],
+//! [`Sheets::taken`]). Taken, it is a column like any other, as deep as
+//! the body stood over its bed: the lake there can fall, rise and rock.
+//! A small body is taken whole when it is armed; a large one where
+//! liquid runs into it or out of it faster than a trickle, and as far as
+//! that goes - there is always a rim of held cells round what is taken,
+//! which waves leave by and do not come back from. What is taken and
+//! lies still again at the world's level is given back. See
+//! [`Sheets::step`] for the rule and its numbers.
 //!
 //! This module is the liquid alone - cells, heights, a step. Where the
 //! ground's heights come from, and who draws the sheet and floats on it,
@@ -87,6 +95,38 @@ pub struct SheetConfig {
     /// than this passes, in metres of a cell's depth a second (a
     /// millimetre: a litre a second through the side of a metre cell).
     pub rest_m_s: f32,
+    /// No face carries more than this times the flow that is critical
+    /// over its sill (as fast as a wave on water that deep): what runs
+    /// over a weir, or out through a breach. With no such limit a breach
+    /// with a drop behind it ran at the quarter-cell limit, 15 m/s - some
+    /// three times a weir's flow, and another at another step length -
+    /// and the lake let into a crater stood 2.7 m over its own level on
+    /// the far wall.
+    pub froude: f32,
+    /// A held tile of the world's body is taken when what it has given
+    /// (or been given), less what a trickle would have given in the
+    /// time, comes to this depth over its own cells (metres): it would
+    /// have moved so far had it been its own. Under half a voxel, so
+    /// that no border between held and taken shows as a step.
+    pub release_m: f32,
+    /// ... a trickle being what would move it by `release_m` in this
+    /// long (seconds): what it gives is forgotten at that rate.
+    pub trickle_s: f32,
+    /// ... or when a column beside one of its cells has stood more than
+    /// `release_m` off its level, through a way at least `strain_way_m`
+    /// deep, for `strain_s` seconds: a wave too large to leave by it.
+    pub strain_way_m: f32,
+    pub strain_s: f32,
+    /// A taken tile is given back - held again - when it has been asleep
+    /// this long (seconds) with every cell of the body within
+    /// `hold_dh_m` of the world's level, and none beside it is awake.
+    pub hold_after_s: f32,
+    pub hold_dh_m: f32,
+    /// A body of the world's of no more cells than this that lies wholly
+    /// within armed tiles is taken whole when it is armed: a pond is its
+    /// own from the start, and can be drained. (Four tiles' worth: a
+    /// pond 140 m across at metre cells.)
+    pub pond_cells: usize,
 }
 
 impl Default for SheetConfig {
@@ -101,6 +141,14 @@ impl Default for SheetConfig {
             soak_below_m: 0.01,
             rest_s: 1.5,
             rest_m_s: 0.001,
+            froude: 1.0,
+            release_m: 0.02,
+            trickle_s: 60.0,
+            strain_way_m: 0.25,
+            strain_s: 0.5,
+            hold_after_s: 4.0,
+            hold_dh_m: 0.003,
+            pond_cells: 16384,
         }
     }
 }
@@ -124,6 +172,13 @@ pub struct Tile {
     /// column, or - over a held cell - the world's own body down to its
     /// bed.
     d: Box<[f32]>,
+    /// What of each column's last changes was too small for its depth
+    /// to take, kept for the next: a depth of ten metres is a number
+    /// good to a millionth of a metre, and what a slow flow moves in a
+    /// step is less. Dropped, a deep cell giving to a shallow one lost
+    /// nothing while the shallow one gained: a tarn running slowly out
+    /// over its sill made 4 m3 of its 8,900 in an hour.
+    carry: Box<[f32]>,
     /// Its surface over each cell (from `base`): ground and depth added,
     /// or - over a held cell - the body's level itself, so that two held
     /// cells stand at the same height to the last bit.
@@ -146,6 +201,18 @@ pub struct Tile {
     awake: bool,
     /// How many of its cells have a sheet over them.
     pub wet: u32,
+    /// How many of its cells the world gives a body over, and over how
+    /// many of those it is held; whether any lie on each of its edges.
+    body_n: u32,
+    held_n: u32,
+    edge_body: [bool; 4],
+    /// What its held cells have given to columns, less what they have
+    /// taken, less what a trickle would have (cubic metres); and for how
+    /// long a column beside one of them has stood off its level.
+    lent: f64,
+    strain_s: f32,
+    /// The step it fell asleep in.
+    slept: u64,
     // what the last step found of it
     moved: bool,
     gave: f64,
@@ -168,6 +235,9 @@ struct Flux {
     /// Liquid stands against a tile beside this one that is not being
     /// stepped: it is to be.
     stir: bool,
+    /// A column stands off the level of a held cell beside it: a cell of
+    /// this tile, of the tile to +x, of the tile to +z.
+    strain: [bool; 3],
 }
 
 impl Tile {
@@ -209,6 +279,51 @@ impl Tile {
 
     pub fn is_awake(&self) -> bool {
         self.awake
+    }
+
+    /// Has any of the world's body over this tile been taken - is it the
+    /// simulation's there, a column that may fall and rise?
+    pub fn taken(&self) -> bool {
+        self.body_n > self.held_n
+    }
+
+    /// How many of its cells the world's body is held over.
+    pub fn held_cells(&self) -> u32 {
+        self.held_n
+    }
+
+    /// (how many cells have a body, how many are held, which edges have any)
+    fn count(&mut self) {
+        (self.body_n, self.held_n, self.edge_body) = (0, 0, [false; 4]);
+        for c in 0..CELLS {
+            if self.body[c] > NONE {
+                self.body_n += 1;
+                let (x, z) = (c % TILE, c / TILE);
+                self.edge_body[EAST] |= x == TILE - 1;
+                self.edge_body[WEST] |= x == 0;
+                self.edge_body[NORTH] |= z == TILE - 1;
+                self.edge_body[SOUTH] |= z == 0;
+            }
+        }
+        self.held_n = self.held.iter().map(|m| m.count_ones()).sum();
+    }
+
+    /// Does every cell of the body that has been taken stand within
+    /// `within` of the world's level - and, if `only`, is nothing else
+    /// in the tile wet? (The body's shallows are not asked: over a shelf
+    /// a few centimetres under the level what is left of a wave creeps
+    /// back as a film, long after everything is asleep, and a tile's
+    /// worth of lake was kept for a cupful out of place.)
+    fn as_given(&self, within: f32, only: bool) -> bool {
+        (0..CELLS).all(|c| {
+            if self.is_held(c) {
+                true
+            } else if self.body[c] > NONE {
+                self.body[c] - self.g[c] < 0.05 || (self.d[c] > 0.0 && (self.h[c] - self.body[c]).abs() <= within)
+            } else {
+                !only || self.d[c] <= 0.0
+            }
+        })
     }
 
     /// (the bits of a row's eight-cell blocks that have a wet column)
@@ -258,6 +373,23 @@ pub struct Sheets {
     /// dropped or was pushed aside by a body come to stand where it lay.
     pub poured: f64,
     pub lost: f64,
+    /// Cubic metres of the world's bodies that became columns when they
+    /// were taken, and of columns that became the world's again when
+    /// they were given back. What lies in sheets is, to the rounding of
+    /// the numbers, poured + given + released - taken - returned - lost
+    /// ([`Sheets::books`]).
+    pub released: f64,
+    pub returned: f64,
+    /// What the world's bodies gave before they were taken and never had
+    /// taken off them (the shallows cannot pay), with what they stood
+    /// off the world's level by when they were given back: the lake's
+    /// own gain, in cubic metres.
+    pub written_off: f64,
+    steps: u64,
+    dt_last: f32,
+    strained: Vec<bool>,
+    /// Tiles a small body goes on into, to be asked for ([`Sheets::ponds`]).
+    pond_wants: Vec<[i64; 2]>,
 }
 
 /// What a step goes by, worked out once.
@@ -278,6 +410,12 @@ struct Consts {
     rest_q: f32,
     soak: f32,
     soak_below: f32,
+    /// (froude l sqrt(g): times a depth to the 3/2, the most a face carries)
+    crit: f32,
+    /// (l sqrt(g): times the root of a depth and a height, a wave's flow)
+    wave: f32,
+    way: f32,
+    release: f32,
 }
 
 #[inline(always)]
@@ -310,10 +448,10 @@ fn fmin(a: f32, b: f32) -> f32 {
 /// more may pass than a quarter of what the cell it comes from has over
 /// its film - four faces, so no cell gives more than it has: this in
 /// place of the scaling of all a cell's outflows together, which needs
-/// the neighbours' answer before a face can be finished. It is a limit
-/// on speed: a quarter of a cell a step, 15 m/s for metre cells at 60
-/// steps a second - a flood down a 27-degree slope a metre deep runs at
-/// 12 by its roughness.
+/// the neighbours' answer before a face can be finished. And before
+/// that, no more than is critical over the sill ([`SheetConfig::froude`]):
+/// the pipes know nothing of the speed water has to gain to pass, and
+/// without it a breach runs as fast as the quarter allows.
 #[inline(always)]
 fn face(q: f32, ha: f32, hb: f32, da: f32, db: f32, k: &Consts) -> f32 {
     let (ga, gb) = (ha - da, hb - db);
@@ -323,10 +461,13 @@ fn face(q: f32, ha: f32, hb: f32, da: f32, db: f32, k: &Consts) -> f32 {
     // where a power was the dearest thing in the step - within 5% of it
     // from a centimetre to ten metres)
     let d = fmax(deep, k.film);
-    let r = d.sqrt().sqrt();
+    let root = d.sqrt();
+    let r = root.sqrt();
     let d73 = d * d * r * r.sqrt().sqrt();
     // q0 / (1 + dt (drag + g n² |q0| / (l d^(7/3)))), as one division
     let q1 = q0 * d73 / (d73 * k.slow + k.rub * q0.abs());
+    let crit = k.crit * deep * root;
+    let q1 = fmin(fmax(q1, -crit), crit);
     let lim = fmax(if q1 > 0.0 { da } else { db } - k.film, 0.0) * k.quarter;
     let q2 = fmin(fmax(q1, -lim), lim);
     if deep > 0.0 {
@@ -334,6 +475,39 @@ fn face(q: f32, ha: f32, hb: f32, da: f32, db: f32, k: &Consts) -> f32 {
     } else {
         0.0
     }
+}
+
+/// What passes through the face between a cell of the world's body,
+/// held at its level, and a column beside it (from the first cell to the
+/// second, whichever is the held one: `a_held`), and whether the column
+/// stands off the body's level by more than a held tile leaves be.
+///
+/// The body's edge is open water. A wave so high in water so deep
+/// carries its height times its speed past a place, and that is what
+/// passes here, by how far the column stands off the level: so a wave
+/// that comes to a held cell leaves by it and does not come back (a
+/// wall, or a level held fast, sends it back whole) - and nothing of it
+/// is kept for the next step, so what the body gives never carries on
+/// past the level and stands the column over the lake. No more than
+/// runs over a weir (0.544 of the depth over the sill, at the speed of
+/// a wave on it), and into the body no more than a quarter of what the
+/// column has.
+#[inline]
+fn open_face(ha: f32, hb: f32, da: f32, db: f32, a_held: bool, k: &Consts) -> (f32, bool) {
+    let deep = fmax(ha, hb) - fmax(ha - da, hb - db);
+    if deep <= 0.0 {
+        return (0.0, false);
+    }
+    // how far the body stands over the column, and what the column has
+    let (dh, has) = if a_held { (ha - hb, db) } else { (hb - ha, da) };
+    if dh < 0.0 && has <= k.film {
+        return (0.0, false);
+    }
+    let mut q = k.wave * fmin(deep, k.cap).sqrt() * fmin(dh.abs(), 0.544 * deep);
+    if dh < 0.0 {
+        q = -fmin(q, fmax(has - k.film, 0.0) * k.quarter);
+    }
+    (if a_held { q } else { -q }, deep > k.way && dh.abs() > k.release)
 }
 
 impl Sheets {
@@ -350,7 +524,61 @@ impl Sheets {
             soaked: 0.0,
             poured: 0.0,
             lost: 0.0,
+            released: 0.0,
+            returned: 0.0,
+            written_off: 0.0,
+            steps: 0,
+            dt_last: 1.0 / 60.0,
+            strained: Vec::new(),
+            pond_wants: Vec::new(),
         }
+    }
+
+    /// What should lie in sheets by what has been counted in and out
+    /// (cubic metres): [`Sheets::volume`], to the rounding of the numbers.
+    pub fn books(&self) -> f64 {
+        self.poured + self.given + self.released - self.taken - self.returned - self.lost
+    }
+
+    /// (for a log: the tiles that are awake, and what of them)
+    pub fn say_awake(&self) -> String {
+        let mut out = String::new();
+        for (i, t) in self.tiles.iter().enumerate().filter(|(_, t)| t.awake) {
+            let (mut q, mut at) = (0f32, 0usize);
+            for c in 0..CELLS {
+                let m = self.flux[i].qx[c].abs().max(self.flux[i].qz[c].abs());
+                if m > q {
+                    (q, at) = (m, c);
+                }
+            }
+            out += &format!(
+                "\n        {:?}: {} wet, body {} held {}, moved {} stir {}, still {:.1} s, lent {:.2}, strain {:.2} s, most through a face {:.5} m3/s at cell {},{} (ground {:.3} depth {:.4} held {} body {:?})",
+                t.key, t.wet, t.body_n, t.held_n, t.moved, self.flux[i].stir, t.still_s, t.lent, t.strain_s, q, at % TILE, at / TILE, t.ground(at), t.d[at], t.is_held(at), t.body(at)
+            );
+        }
+        out
+    }
+
+    /// (for a log: the tiles some of the world's body is taken in, and
+    /// what of it does not lie as the world gave it)
+    pub fn say_taken(&self) -> String {
+        let mut out = String::new();
+        for t in self.tiles.iter().filter(|t| t.taken()) {
+            let off: Vec<usize> = (0..CELLS)
+                .filter(|&c| !t.is_held(c) && t.body[c] > NONE && t.body[c] - t.g[c] >= 0.05 && !(t.d[c] > 0.0 && (t.h[c] - t.body[c]).abs() <= self.cfg.hold_dh_m))
+                .collect();
+            out += &format!(
+                "\n        {:?}: awake {} (asleep {} steps), body {} held {}, {} cells off the level{}",
+                t.key, t.awake, self.steps.saturating_sub(t.slept), t.body_n, t.held_n, off.len(),
+                off.first().map_or(String::new(), |&c| format!(": {},{} stands {:+.4} m off, {:.3} m deep", c % TILE, c / TILE, t.h[c] - t.body[c], t.d[c]))
+            );
+        }
+        out
+    }
+
+    /// How many tiles have any of the world's body taken in them.
+    pub fn taken_tiles(&self) -> usize {
+        self.tiles.iter().filter(|t| t.taken()).count()
     }
 
     /// The tile a place is in, and the cell of it (metres along x and z).
@@ -412,6 +640,7 @@ impl Sheets {
                     base,
                     g: vec![WALL; CELLS].into_boxed_slice(),
                     d: vec![0.0; CELLS].into_boxed_slice(),
+                    carry: vec![0.0; CELLS].into_boxed_slice(),
                     h: vec![WALL; CELLS].into_boxed_slice(),
                     body: vec![NONE; CELLS].into_boxed_slice(),
                     held: [0; TILE],
@@ -421,6 +650,12 @@ impl Sheets {
                     still_s: 0.0,
                     awake: true,
                     wet: 0,
+                    body_n: 0,
+                    held_n: 0,
+                    edge_body: [false; 4],
+                    lent: 0.0,
+                    strain_s: 0.0,
+                    slept: 0,
                     moved: false,
                     gave: 0.0,
                     took: 0.0,
@@ -431,12 +666,16 @@ impl Sheets {
                     qz: vec![0.0; CELLS].into_boxed_slice(),
                     live: [0; TILE],
                     stir: false,
+                    strain: [false; 3],
                 });
                 self.neighbours();
                 self.tiles.len() - 1
             }
         };
         let t = &mut self.tiles[i];
+        // (where the body has been taken it is the simulation's: the
+        // world's word that a body stands there holds nothing again)
+        let loose = t.taken();
         let mut drowned = 0f64;
         for z in 0..nz {
             for x in 0..nx {
@@ -447,7 +686,7 @@ impl Sheets {
                 let was_held = t.is_held(c);
                 t.g[c] = g;
                 t.body[c] = level;
-                if level > NONE {
+                if level > NONE && (was_held || !loose) {
                     if !was_held {
                         drowned += t.d[c] as f64;
                     }
@@ -466,8 +705,252 @@ impl Sheets {
         self.taken += drowned * area;
         t.version += 1;
         t.mark_wet();
+        t.count();
+        // (It is stepped again - and with it, as beside any tile awake,
+        // those about it: if liquid stands against it there, they wake.
+        // Woken outright, each tile that came woke those about it, which
+        // asked for the tiles beyond them, which woke them again when
+        // they came: a lake's worth of tiles taken and at rest had 1,678
+        // tiles armed and let go in ten minutes.)
+        (t.awake, t.still_s) = (true, 0.0);
+        let held = t.held_n > 0;
         self.rims_about(key);
-        self.wake_about(key);
+        // (whenever anything of a tile with held cells is armed - not
+        // only when cells are held that were not: a pond that lay still
+        // was given back, and a dig at its rim is this)
+        if held {
+            self.ponds(key);
+        }
+    }
+
+    /// The small bodies with a cell in the tile `key` are taken whole: a
+    /// group of held cells, joined side to side through whatever tiles,
+    /// of no more than [`SheetConfig::pond_cells`] and nowhere at an edge
+    /// beyond which no tile is armed. (Where a small one is at such an
+    /// edge it may go on there: the tile beyond is asked for, and it is
+    /// looked at again when that comes. So a touch at a lake's shore has
+    /// the four tiles beside it armed, and no more: by then it is more
+    /// than a pond.) Looked for whenever a tile with held cells is
+    /// armed, in whole or in part. A pond that comes to lie still at the
+    /// world's level is given back like any other taken tile, and taken
+    /// again when next something is dug at it: while it is held, what
+    /// leaves it under a trickle it gives without end.
+    fn ponds(&mut self, key: [i64; 2]) {
+        let Some(&first) = self.index.get(&key) else { return };
+        let mut seen: Vec<Option<Box<[u64; TILE]>>> = (0..self.tiles.len()).map(|_| None).collect();
+        let mark = |seen: &mut Vec<Option<Box<[u64; TILE]>>>, i: usize, c: usize| -> bool {
+            let m = seen[i].get_or_insert_with(|| Box::new([0; TILE]));
+            let new = (m[c / TILE] >> (c % TILE)) & 1 == 0;
+            m[c / TILE] |= 1 << (c % TILE);
+            new
+        };
+        for start in 0..CELLS {
+            if !self.tiles[first].is_held(start) || !mark(&mut seen, first, start) {
+                continue;
+            }
+            // one group, from this cell: is it open (it goes on where no
+            // tile is), and is it more than a pond?
+            // (What has been taken of it already is of it still: a tile
+            // armed beside a lake's taken tiles is no pond's.)
+            let mut group: Vec<(usize, usize)> = Vec::new();
+            let mut front = vec![(first, start)];
+            let (mut open, mut big, mut cells) = (false, false, 0usize);
+            let mut beyond: Vec<[i64; 2]> = Vec::new();
+            while let Some((i, c)) = front.pop() {
+                if !big {
+                    if self.tiles[i].is_held(c) {
+                        group.push((i, c));
+                    }
+                    cells += 1;
+                    big = cells > self.cfg.pond_cells;
+                }
+                let (x, z) = ((c % TILE) as i64, (c / TILE) as i64);
+                for s in 0..4 {
+                    let (nx, nz) = (x + SIDES[s][0], z + SIDES[s][1]);
+                    let (j, nc) = if nx < 0 || nz < 0 || nx >= TILE as i64 || nz >= TILE as i64 {
+                        let j = self.beside[i][s];
+                        if j == NO {
+                            open = true;
+                            let key = self.tiles[i].key;
+                            beyond.push([key[0] + SIDES[s][0], key[1] + SIDES[s][1]]);
+                            continue;
+                        }
+                        (j as usize, nx.rem_euclid(TILE as i64) as usize + TILE * nz.rem_euclid(TILE as i64) as usize)
+                    } else {
+                        (i, nx as usize + TILE * nz as usize)
+                    };
+                    // (once it is known for more than a pond, only the
+                    // rest of it in this tile is gone over, so as not to
+                    // be begun again)
+                    if (!big || j == first) && self.tiles[j].body[nc] > NONE && mark(&mut seen, j, nc) {
+                        front.push((j, nc));
+                    }
+                }
+            }
+            if big {
+                continue;
+            }
+            if open {
+                // (small so far, and it goes on where no tile is: those
+                // tiles are asked for, and it is looked at again when
+                // they come - a pond is taken whole, not a tile of it)
+                self.pond_wants.extend(beyond);
+                continue;
+            }
+            let area = self.area();
+            let mut tiles: Vec<usize> = Vec::new();
+            for &(i, _) in &group {
+                if !tiles.contains(&i) {
+                    tiles.push(i);
+                }
+            }
+            if group.is_empty() {
+                continue;
+            }
+            // (what its tiles gave while it was held - the steps it took
+            // to find it whole - comes off it: it had no more to give)
+            let lent: f64 = tiles.iter().map(|&i| std::mem::take(&mut self.tiles[i].lent)).sum();
+            let drop = (lent / (group.len() as f64 * area)) as f32;
+            let mut paid = 0f64;
+            for &(i, c) in &group {
+                let t = &mut self.tiles[i];
+                t.held[c / TILE] &= !(1 << (c % TILE));
+                let d = fmax(t.d[c] - drop, 0.0);
+                paid += (t.d[c] - d) as f64 * area;
+                t.d[c] = d;
+                t.h[c] = t.g[c] + d;
+                self.released += d as f64 * area;
+            }
+            self.written_off += lent - paid;
+            for i in tiles {
+                let t = &mut self.tiles[i];
+                t.version += 1;
+                t.mark_wet();
+                t.count();
+                let key = t.key;
+                self.rims_about(key);
+            }
+        }
+    }
+
+    /// Take the world's body over the tile `key` now, whatever it has
+    /// lent (for whoever knows it is to move: a test; a keeper that has
+    /// had something dropped in a lake). False if there is none held there.
+    pub fn take_tile(&mut self, key: [i64; 2]) -> bool {
+        let Some(&i) = self.index.get(&key) else { return false };
+        if self.tiles[i].held_n == 0 {
+            return false;
+        }
+        self.take(i);
+        true
+    }
+
+    /// The world's body over the tile `i` is taken: every held cell of it
+    /// becomes a column, as deep as the body stood there - less what the
+    /// tile has lent (or more by what it was lent), as far as would have
+    /// had it taken for lending: so the taking makes no liquid that the
+    /// body had already given.
+    fn take(&mut self, i: usize) {
+        let area = self.area();
+        // (no more comes off it than would move it as far as has it taken)
+        let share = self.cfg.release_m as f64 * self.tiles[i].held_n as f64 * area;
+        let t = &mut self.tiles[i];
+        if t.held_n == 0 {
+            return;
+        }
+        let want = t.lent.clamp(-share, share);
+        let drop = (want / (t.held_n as f64 * area)) as f32;
+        let (mut became, mut stood) = (0f64, 0f64);
+        for c in 0..CELLS {
+            if t.is_held(c) {
+                let full = t.d[c];
+                let d = fmax(full - drop, 0.0);
+                t.d[c] = d;
+                t.h[c] = t.g[c] + d;
+                stood += full as f64;
+                became += d as f64;
+            }
+        }
+        t.held = [0; TILE];
+        self.released += became * area;
+        self.written_off += t.lent - (stood - became) * area;
+        (t.lent, t.strain_s) = (0.0, 0.0);
+        t.version += 1;
+        t.mark_wet();
+        t.count();
+        (t.awake, t.still_s) = (true, 0.0);
+        let key = t.key;
+        self.rims_about(key);
+    }
+
+    /// The tile `i` is given back: what was taken of the world's body in
+    /// it is held again, at the world's level.
+    fn give_back(&mut self, i: usize) {
+        let area = self.area();
+        let t = &mut self.tiles[i];
+        let (mut was, mut stands) = (0f64, 0f64);
+        for c in 0..CELLS {
+            if t.body[c] > NONE && !t.is_held(c) {
+                was += t.d[c] as f64 + t.carry[c] as f64;
+                t.carry[c] = 0.0;
+                t.held[c / TILE] |= 1 << (c % TILE);
+                t.d[c] = t.body[c] - t.g[c];
+                t.h[c] = t.body[c];
+                stands += t.d[c] as f64;
+            }
+        }
+        self.returned += was * area;
+        self.written_off += (was - stands) * area;
+        (t.lent, t.strain_s) = (0.0, 0.0);
+        t.version += 1;
+        t.mark_wet();
+        t.count();
+        self.flux[i].qx.fill(0.0);
+        self.flux[i].qz.fill(0.0);
+        let key = t.key;
+        self.rims_about(key);
+    }
+
+    /// The films of a tile that is falling asleep are drunk by the
+    /// ground, all that is left of them at once: columns thinner than
+    /// `below` over ground the world gives no body on, with no deeper
+    /// liquid beside them that stands over their ground. Returns the
+    /// depth drunk, summed over cells.
+    fn dry(t: &mut Tile, below: f32) -> f64 {
+        let mut drunk = 0f64;
+        for c in 0..CELLS {
+            let v = t.d[c];
+            if v <= 0.0 || v >= below || t.is_held(c) || t.body[c] > NONE {
+                continue;
+            }
+            let (x, z) = (c % TILE, c / TILE);
+            let deep = |n: usize| t.d[n] >= below && t.h[n] > t.g[c];
+            if (x > 0 && deep(c - 1)) || (x + 1 < TILE && deep(c + 1)) || (z > 0 && deep(c - TILE)) || (z + 1 < TILE && deep(c + TILE)) {
+                continue;
+            }
+            drunk += v as f64;
+            t.d[c] = 0.0;
+            t.h[c] = t.g[c];
+        }
+        if drunk > 0.0 {
+            t.version += 1;
+            t.mark_wet();
+        }
+        drunk
+    }
+
+    /// Does the tile `key` lie as the world gave it - asleep these
+    /// [`SheetConfig::hold_after_s`], nothing wet in it but what was
+    /// taken of the world's body, and that at the world's level? (It may
+    /// be let go: the world has its water as it stands.)
+    pub fn rests_as_given(&self, key: [i64; 2]) -> bool {
+        let Some(t) = self.tile(key) else { return false };
+        !t.awake && self.calm(t) && t.as_given(self.cfg.hold_dh_m, true)
+    }
+
+    /// (asleep for long enough to be held again, or let go)
+    fn calm(&self, t: &Tile) -> bool {
+        !t.awake && (self.steps.saturating_sub(t.slept)) as f32 * self.dt_last >= self.cfg.hold_after_s
     }
 
     /// (who is beside whom: found again whenever a tile comes or goes)
@@ -516,11 +999,15 @@ impl Sheets {
         }
     }
 
-    /// Take a tile away (what sheet it had is counted as lost).
+    /// Take a tile away. What had been taken of the world's body in it is
+    /// the world's again (counted as returned); what other sheet it had
+    /// is lost.
     pub fn drop_tile(&mut self, key: [i64; 2]) {
         let Some(i) = self.index.remove(&key) else { return };
         let t = &self.tiles[i];
-        self.lost += (0..CELLS).map(|c| t.depth(c) as f64).sum::<f64>() * self.area();
+        let of_body = (0..CELLS).filter(|&c| t.body[c] > NONE).map(|c| t.depth(c) as f64).sum::<f64>() * self.area();
+        self.returned += of_body;
+        self.lost += (0..CELLS).map(|c| t.depth(c) as f64).sum::<f64>() * self.area() - of_body;
         self.tiles.swap_remove(i);
         self.flux.swap_remove(i);
         if i < self.tiles.len() {
@@ -542,15 +1029,28 @@ impl Sheets {
         }
     }
 
-    /// Pour `volume_m3` onto the cell at a place (if its tile is armed
-    /// and no body of the world's stands there): true if it was taken.
+    /// Pour `volume_m3` onto the cell at a place (if its tile is armed):
+    /// true if it was taken. Onto the world's body where it is held, it
+    /// is the body's - and counted as lent to its tile, so that a spring
+    /// over a lake has the lake taken there, and then fills it. (It used
+    /// to be refused: a spring aimed at the lake, the first thing anyone
+    /// does with one, did nothing.)
     pub fn pour(&mut self, x_m: f64, z_m: f64, volume_m3: f32) -> bool {
         let (key, c) = self.cell_of(x_m, z_m);
         let Some(&i) = self.index.get(&key) else { return false };
         let area = self.cfg.cell_m * self.cfg.cell_m;
         let t = &mut self.tiles[i];
-        if t.is_held(c) || t.g[c] >= 0.5 * WALL {
+        if t.g[c] >= 0.5 * WALL {
             return false;
+        }
+        if t.is_held(c) {
+            t.lent -= volume_m3 as f64;
+            self.poured += volume_m3 as f64;
+            self.taken += volume_m3 as f64;
+            if !t.awake || t.still_s > 0.0 {
+                self.wake_about(key);
+            }
+            return true;
         }
         if t.d[c] <= 0.0 {
             t.wet += 1;
@@ -586,11 +1086,12 @@ impl Sheets {
         let mut sum = 0f64;
         for t in &self.tiles {
             for z in 0..TILE {
-                let row = &t.d[z * TILE..(z + 1) * TILE];
+                // (with what the depths have yet to take: `Tile::carry`)
+                let (row, carry) = (&t.d[z * TILE..(z + 1) * TILE], &t.carry[z * TILE..(z + 1) * TILE]);
                 if t.held[z] == 0 {
-                    sum += row.iter().map(|&d| d as f64).sum::<f64>();
+                    sum += row.iter().zip(carry).map(|(&d, &c)| d as f64 + c as f64).sum::<f64>();
                 } else {
-                    sum += (0..TILE).filter(|&x| (t.held[z] >> x) & 1 == 0).map(|x| row[x] as f64).sum::<f64>();
+                    sum += (0..TILE).filter(|&x| (t.held[z] >> x) & 1 == 0).map(|x| row[x] as f64 + carry[x] as f64).sum::<f64>();
                 }
             }
         }
@@ -623,6 +1124,20 @@ impl Sheets {
     /// at 60 steps a second, 5 m at 10), and no face carries more than a
     /// quarter of what its cell has.
     ///
+    /// **The world's bodies.** The face between a held cell and a column
+    /// is open water ([`open_face`]). A held tile keeps count of what its
+    /// cells have given less what they have taken, forgetting it at the
+    /// rate of a trickle; when that comes to [`SheetConfig::release_m`]
+    /// over its own cells - or a column has stood that far off its level
+    /// for half a second - it is taken ([`Sheets::take`]): its cells are
+    /// columns from then on. Not before the tiles beyond those of its
+    /// edges the body reaches are armed (they are asked for:
+    /// [`StepNote::wants`]), so that what is taken always has held cells
+    /// or a shore round it; where no more tiles may be had, it stays
+    /// held, and gives and takes without end as it did. A taken tile
+    /// asleep at the world's level is held again
+    /// ([`SheetConfig::hold_after_s`]).
+    ///
     /// Measured (`voxel --sheet-bench`: every cell wet and running, a
     /// Ryzen 7 9800X3D with other work on it): four million columns in
     /// 1.2-1.5 ms a step on its 16 threads, a million in 0.30-0.37; on
@@ -645,6 +1160,10 @@ impl Sheets {
             rest_q: cfg.rest_m_s * area,
             soak: cfg.soak_m_s * dt,
             soak_below: cfg.soak_below_m,
+            crit: if cfg.froude > 0.0 { cfg.froude * l * cfg.gravity.sqrt() } else { f32::MAX },
+            wave: l * cfg.gravity.sqrt(),
+            way: cfg.strain_way_m,
+            release: cfg.release_m,
         };
         // a tile is stepped if it is awake, or a tile beside it is (liquid
         // may be on its way in)
@@ -667,11 +1186,41 @@ impl Sheets {
         });
 
         let mut note = StepNote::default();
+        self.steps += 1;
+        self.dt_last = dt;
+        // (a column standing off a held cell's level strains the tile the
+        // held cell is in: this one, or the one to +x or +z)
+        self.strained.clear();
+        self.strained.resize(self.tiles.len(), false);
+        for i in 0..self.tiles.len() {
+            if self.stepped[i] {
+                let strain = std::mem::take(&mut self.flux[i].strain);
+                self.strained[i] |= strain[0];
+                for (s, side) in [(1, EAST), (2, NORTH)] {
+                    if strain[s] && self.beside[i][side] != NO {
+                        self.strained[self.beside[i][side] as usize] = true;
+                    }
+                }
+            }
+        }
+        let forgets = 1.0 - (dt / cfg.trickle_s.max(dt)) as f64;
+        let mut asks: Vec<usize> = Vec::new();
         for i in 0..self.tiles.len() {
             if !self.stepped[i] {
                 continue;
             }
             let t = &mut self.tiles[i];
+            if t.held_n > 0 {
+                t.lent = t.lent * forgets + (t.gave - t.took) * area as f64;
+                t.strain_s = if self.strained[i] { t.strain_s + dt } else { fmax(t.strain_s - dt, 0.0) };
+                // (as over no less than a quarter of a tile: a tile with a
+                // corner of the lake in it passes what the lake beyond
+                // gives, and would be taken for a bucketful)
+                let over = t.held_n.max((CELLS / 4) as u32) as f64 * area as f64;
+                if t.lent.abs() > cfg.release_m as f64 * over || t.strain_s > cfg.strain_s {
+                    asks.push(i);
+                }
+            }
             self.given += std::mem::take(&mut t.gave) * area as f64;
             self.taken += (std::mem::take(&mut t.took) + t.soaked) * area as f64;
             self.soaked += std::mem::take(&mut t.soaked) * area as f64;
@@ -680,8 +1229,14 @@ impl Sheets {
                 t.awake = true;
             } else {
                 t.still_s += dt;
-                if t.still_s > cfg.rest_s {
+                if t.still_s > cfg.rest_s && t.awake {
                     t.awake = false;
+                    t.slept = self.steps;
+                    if cfg.soak_m_s > 0.0 && t.wet > 0 {
+                        let drunk = Self::dry(t, cfg.soak_below_m) * area as f64;
+                        self.soaked += drunk;
+                        self.taken += drunk;
+                    }
                 }
             }
             if t.moved {
@@ -707,6 +1262,35 @@ impl Sheets {
                 }
             }
         }
+        // Held tiles that are to be taken: once there is a tile beyond
+        // each edge the body reaches (asked for, if not).
+        for i in asks {
+            let t = &self.tiles[i];
+            let mut ringed = true;
+            for s in 0..4 {
+                if t.edge_body[s] && self.beside[i][s] == NO {
+                    note.wants.push([t.key[0] + SIDES[s][0], t.key[1] + SIDES[s][1]]);
+                    ringed = false;
+                }
+            }
+            if ringed {
+                self.take(i);
+            }
+        }
+        // Taken tiles that lie as the world gave them: held again.
+        if self.steps % 32 == 0 {
+            for i in 0..self.tiles.len() {
+                let t = &self.tiles[i];
+                if t.taken() && self.calm(t) && t.as_given(cfg.hold_dh_m, false) {
+                    let quiet = self.beside[i].iter().all(|&j| j == NO || !self.tiles[j as usize].awake);
+                    if quiet {
+                        self.give_back(i);
+                    }
+                }
+            }
+        }
+        note.wants.append(&mut self.pond_wants);
+        note.wants.retain(|k| !self.index.contains_key(k));
         note.wants.sort_unstable();
         note.wants.dedup();
         note
@@ -770,6 +1354,20 @@ fn faces(i: usize, f: &mut Flux, tiles: &[Tile], beside: &[[u32; 4]], stepped: &
                 q[j] = face(q[j], ha[j], hb[j], da[j], db[j], k);
             }
         }
+        // (the faces between the world's body and a column are open
+        // water: few, and done again one by one)
+        let held = t.held[z];
+        let span = if n == TILE { u64::MAX } else { ((1u64 << n) - 1) << x0 };
+        let beyond = east.map_or((held >> (TILE - 1)) & 1, |e| e.held[z] & 1);
+        let mut edge = (held ^ ((held >> 1) | (beyond << (TILE - 1)))) & span;
+        while edge != 0 {
+            let x = edge.trailing_zeros() as usize;
+            edge &= edge - 1;
+            let a_held = (held >> x) & 1 != 0;
+            let (q, strained) = open_face(hh[x], hh[x + 1], dd[x], dd[x + 1], a_held, k);
+            f.qx[r + x] = q;
+            f.strain[if a_held || x + 1 < TILE { 0 } else { 1 }] |= strained;
+        }
         // ... and the row beyond
         let mut hn = [WALL; TILE];
         let zero = [0f32; TILE];
@@ -788,6 +1386,17 @@ fn faces(i: usize, f: &mut Flux, tiles: &[Tile], beside: &[[u32; 4]], stepped: &
         let q = &mut f.qz[r + x0..r + x1];
         for j in 0..n {
             q[j] = face(q[j], ha[j], hb[j], da[j], db[j], k);
+        }
+        let beyond = if z + 1 < TILE { t.held[z + 1] } else { north.map_or(held, |nn| nn.held[0]) };
+        let mut edge = (held ^ beyond) & span;
+        while edge != 0 {
+            let x = edge.trailing_zeros() as usize;
+            edge &= edge - 1;
+            let a_held = (held >> x) & 1 != 0;
+            let j = x - x0;
+            let (q, strained) = open_face(ha[j], hb[j], da[j], db[j], a_held, k);
+            f.qz[r + x] = q;
+            f.strain[if a_held || z + 1 < TILE { 0 } else { 2 }] |= strained;
         }
     }
     // Liquid standing against a tile that is not being stepped, higher
@@ -850,12 +1459,17 @@ fn depths(i: usize, t: &mut Tile, flux: &[Flux], beside: &[[u32; 4]], stepped: &
         };
         let qn = &f.qz[r + x0..r + x1];
         let (d, h, g) = (&mut t.d[r + x0..r + x1], &mut t.h[r + x0..r + x1], &t.g[r + x0..r + x1]);
+        let carry = &mut t.carry[r + x0..r + x1];
         let held = (t.held[z] >> x0) & (if n == TILE { u64::MAX } else { (1u64 << n) - 1 });
         let mut thin = 0u32;
         if held == 0 {
             for j in 0..n {
                 let net = qa[j] - qb[j] + qs[j] - qn[j];
-                let nd = fmax(d[j] + k.dta * net, 0.0);
+                // (with what the depth could not take the last time, and
+                // what it cannot take of this kept for the next)
+                let more = k.dta * net + carry[j];
+                let nd = fmax(d[j] + more, 0.0);
+                carry[j] = more - (nd - d[j]);
                 d[j] = nd;
                 h[j] = g[j] + nd;
                 // (through none of its faces more than a trickle, and
@@ -877,26 +1491,48 @@ fn depths(i: usize, t: &mut Tile, flux: &[Flux], beside: &[[u32; 4]], stepped: &
                     }
                     continue;
                 }
-                let nd = fmax(d[j] + k.dta * net, 0.0);
+                let more = k.dta * net + carry[j];
+                let nd = fmax(d[j] + more, 0.0);
+                carry[j] = more - (nd - d[j]);
                 d[j] = nd;
                 h[j] = g[j] + nd;
                 thin |= ((nd > 0.0) & (nd < k.soak_below)) as u32;
             }
         }
         if thin != 0 && k.soak > 0.0 {
-            // what the ground drinks of a film
-            for j in 0..n {
-                if (held >> j) & 1 == 0 && d[j] > 0.0 && d[j] < k.soak_below {
-                    let s = fmin(k.soak, d[j]);
-                    d[j] -= s;
-                    h[j] = g[j] + d[j];
-                    soaked += s as f64;
+            // What the ground drinks of a film. Not where the world
+            // gives a body (a lake's bed drinks nothing: its shallows,
+            // once they were columns, were drunk and filled again from
+            // the lake for as long as anyone looked, and no tile of a
+            // taken lake's shore ever lay still), nor beside liquid
+            // that stands deeper - the edge of a pool is wet ground, and
+            // the pool is not to be drunk through it.
+            for x in x0..x1 {
+                let c = r + x;
+                let v = t.d[c];
+                if (t.held[z] >> x) & 1 != 0 || v <= 0.0 || v >= k.soak_below || t.body[c] > NONE {
+                    continue;
                 }
+                // (deeper, and standing over this cell's ground: a
+                // splash left on the shore above a lake is drunk)
+                let deep = |n: usize| t.d[n] >= k.soak_below && t.h[n] > t.g[c];
+                if (x > 0 && deep(c - 1)) || (x + 1 < TILE && deep(c + 1)) || (z > 0 && deep(c - TILE)) || (z + 1 < TILE && deep(c + TILE)) {
+                    continue;
+                }
+                let s = fmin(k.soak, v);
+                t.d[c] = v - s;
+                t.h[c] = t.g[c] + t.d[c];
+                soaked += s as f64;
+                // (A film being drunk is at rest all the same: what is
+                // left of it when its tile falls asleep is drunk then,
+                // `Sheets::dry`. While drinking kept a tile awake, a
+                // shore a taken lake lapped at by a hair's breadth was
+                // wetted and drunk by turns for ever, and the lake's
+                // tiles beside it were never given back.)
             }
-            // (a film being drunk is not at rest)
-            moved |= 1;
         }
         // which eights of the row have a column with liquid, and how many cells
+        let d = &t.d[r + x0..r + x1];
         let mut bits = 0u8;
         if held == 0 {
             for b in 0..n / 8 {
@@ -1220,10 +1856,13 @@ impl Sheeted {
         self.springs.iter().any(|s| in_it(&s.0)) || self.pours.iter().any(|p| in_it(&p.0))
     }
 
-    /// A tile that may be let go: nothing lies on it, nothing moves in
-    /// it, nothing is poured into it.
+    /// A tile that may be let go: nothing moves in it, nothing is poured
+    /// into it, and nothing lies on it - or only what was taken of the
+    /// world's body, lying as the world gave it (the world has its water
+    /// as it stands: a pond armed because something was dug beside it,
+    /// and never touched).
     fn idle(&self, t: &Tile) -> bool {
-        t.wet == 0 && !t.is_awake() && !self.fed(t.key)
+        !t.is_awake() && !self.fed(t.key) && (t.wet == 0 || self.sheets.rests_as_given(t.key))
     }
 
     /// The world has changed under or beside tiles: the ground of the
@@ -1331,15 +1970,26 @@ impl Sheeted {
     /// are let go: every tile a stream ever touched used to be kept, 112
     /// KB each, until at the most there may be the water stopped.
     fn let_dry_go(&mut self) {
-        let idle: Vec<[i64; 2]> = self
-            .sheets
-            .tiles()
-            .iter()
-            .filter(|t| {
-                self.idle(t) && !SIDES.iter().any(|d| self.sheets.tile([t.key[0] + d[0], t.key[1] + d[1]]).is_some_and(|n| n.wet > 0))
-            })
-            .map(|t| t.key)
-            .collect();
+        let mut idle: Vec<[i64; 2]> = self.sheets.tiles().iter().filter(|t| self.idle(t)).map(|t| t.key).collect();
+        // (None goes that a wet tile which stays lies beside. A wet tile
+        // may itself be going - what was taken of the world's body in
+        // it lies as the world gave it - but not while one beside it
+        // stays: let go while its neighbour was kept, a tile was asked
+        // for again by that neighbour at its next step, and a lake's
+        // worth of taken tiles had 4,000 armed and let go in ten minutes.)
+        loop {
+            let before = idle.len();
+            let going: std::collections::HashSet<[i64; 2]> = idle.iter().copied().collect();
+            idle.retain(|key| {
+                !SIDES.iter().any(|d| {
+                    let n = [key[0] + d[0], key[1] + d[1]];
+                    self.sheets.tile(n).is_some_and(|n| n.wet > 0) && !going.contains(&n)
+                })
+            });
+            if idle.len() == before {
+                break;
+            }
+        }
         for key in idle {
             self.let_go(key);
         }
