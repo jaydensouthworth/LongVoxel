@@ -1014,13 +1014,22 @@ fn blast_test(
         );
         for (e, b) in bodies.iter().take(12) {
             let (Some(p), Some(s)) = (poses.get(e), sleeps.get(e)) else { continue };
+            let v = sim.world.get::<voxel_sim::physics::Velocity>(e).map_or((0.0, 0.0), |v| (v.lin.length(), v.ang.length()));
+            // (how it lies, and whether a dig is still afoot about it)
+            let lies = voxel_sim::physics::lies(&mut sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>(), p, &b.shape);
+            let at = [p.pos.x, p.pos.y, p.pos.z].map(|c| (c / VOXEL_SIZE_M as f64) as i64);
+            let afoot = edits.afoot(at.map(|c| c - 16), at.map(|c| c + 16));
+            let rubble = sim.world.get::<voxel_sim::rubble::Rubble>(e).map(|r| (r.asleep_s, r.age_s));
+            log::info!("    it lies {lies:?}; a dig afoot there: {afoot}; as rubble (seconds still, seconds old): {rubble:?}");
             log::info!(
-                "  left: {} at {:.1},{:.1},{:.1}, {}{}",
+                "  left: {} at {:.1},{:.1},{:.1}, {}, going {:.2} m/s and turning {:.2} rad/s{}",
                 if b.model >= voxel_engine::bodies::PREFAB_BASE { "a tree" } else { "a piece" },
                 p.pos.x,
                 p.pos.y,
                 p.pos.z,
                 if s.asleep { "asleep" } else { "awake" },
+                v.0,
+                v.1,
                 fallen.get(e).map_or(String::new(), |f| format!(", {:.0} s down, still {:.1} s", f.age_s, f.still_s)),
             );
         }

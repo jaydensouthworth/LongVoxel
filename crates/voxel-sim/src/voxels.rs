@@ -35,10 +35,10 @@ pub struct Mixed {
     pub mats: [u8; 4096],
     /// The solid voxels that bear what comes to lie on them: those with
     /// something solid at three or more of their six faces (see
-    /// [`Window::bears`]). What is beyond the chunk's edge is taken for
-    /// nothing: the bough is told from the ground wherever it runs, and
-    /// of the ground a voxel at a chunk's very corner may be missed -
-    /// what lies there lies a voxel lower.
+    /// [`Window::bears`]). Right for the voxels inside the chunk; of
+    /// those at its faces, what is beyond the face is taken for nothing
+    /// here, and whoever asks about one of them asks the voxels
+    /// themselves.
     pub bears: [u16; 256],
 }
 
@@ -737,11 +737,27 @@ impl Window {
     /// Rubble is borne only by what bears (`physics`): on such a bough
     /// a lump came to rest, kept from turning off it, and was written
     /// into the world up in the crown.
+    ///
+    /// (Kept a bit a voxel with each chunk. At a chunk's faces the
+    /// voxels themselves are asked: counted from the chunk alone, with
+    /// what is beyond its face taken for nothing, the voxels of a slope
+    /// along the upright edges of every chunk bore nothing - grooves a
+    /// voxel wide, sixteen apart, in which what slid down a slope
+    /// caught.)
     #[inline]
     pub fn bears(&self, c: IVec3) -> bool {
         match self.at(c) {
             Some((Chunk::Solid(_), ..)) => true,
-            Some((Chunk::Mixed(m), row, x)) => (m.bears[row] >> x) & 1 != 0,
+            Some((Chunk::Mixed(m), row, x)) => {
+                if (m.solid[row] >> x) & 1 == 0 {
+                    return false;
+                }
+                let inside = |v: i32| (1..15).contains(&(v & 15));
+                if inside(c.x) && inside(c.y) && inside(c.z) {
+                    return (m.bears[row] >> x) & 1 != 0;
+                }
+                [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z].iter().filter(|&&d| self.solid(c + d)).count() >= 3
+            }
             _ => false,
         }
     }

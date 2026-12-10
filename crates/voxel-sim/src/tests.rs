@@ -2866,3 +2866,117 @@ fn a_piece_keeps_the_slot_of_its_model_until_it_is_ground_again() {
     run(&mut s, 1);
     assert_eq!(slots.wholes(), 1);
 }
+
+/// A tree that comes down on its cut end goes over and lies: nothing
+/// keeps a long thing from turning while it stands on end. (What keeps
+/// a lying tree from pivoting on a hump kept this one standing - on the
+/// wall of a crater, where it was written so.)
+#[test]
+fn a_tree_that_lands_on_its_cut_end_goes_over() {
+    let edits = Arc::new(Edited::new(Arc::new(Stand)));
+    let mut s = settling_sim(&edits, post_phases());
+    let tree = felled_pine();
+    assert!(tree.long);
+    // (let fall from a metre up, three degrees from upright)
+    let e = s.world.spawn(BodyBundle::new(tree.clone(), 0, DVec3::new(5.0, tree.com.y as f64 + 1.0, 5.0), Quat::from_rotation_z(0.05)));
+    s.world.insert(e, Fallen::of(0));
+    let mut lay = None;
+    for _ in 0..1800 {
+        if let Some(f) = s.world.get::<Fallen>(e).map(|f| *f) {
+            if f.stage == 2 && lay.is_none() {
+                lay = Some(pose(&s, e));
+            }
+            if f.stage == 1 {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
+        }
+        s.step();
+    }
+    let lay = lay.expect("it was written");
+    assert!((lay.rot * Vec3::Y).y.abs() < 0.1 && lay.pos.y < 0.3, "it was written {:?} from level, its middle {:.2} m up", lay.rot * Vec3::Y, lay.pos.y);
+    let census = s.world.resource::<Census>();
+    assert_eq!((census.written[1], census.moving[1], census.unheld[1]), (1, 0, 0));
+    assert!(census.lain[0].1 < 0.1);
+    assert_eq!(census.refused[1], 0, "it went over by itself: it was never found on end and pushed");
+}
+
+/// Level stone ground at height 0 where x is under 0, and from there a
+/// slope that rises `rise` voxels in every hundred along x.
+struct Ramp {
+    rise: i64,
+}
+
+impl Ramp {
+    fn top(&self, x: i64) -> i64 {
+        (x * self.rise).div_euclid(100).max(0)
+    }
+}
+
+impl VoxelSource for Ramp {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        let (a, b) = (self.top(o[0]), self.top(o[0] + s - 1));
+        if o[1] + s <= a.min(b) {
+            RegionClass::Solid(STONE)
+        } else if o[1] >= a.max(b) {
+            RegionClass::Empty
+        } else {
+            RegionClass::Mixed
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64usize {
+            let (x, y) = (o[0] + (i & 3) as i64 * cell, o[1] + ((i >> 2) & 3) as i64 * cell);
+            if y < self.top(x) {
+                mask |= 1 << i;
+                mats[i] = STONE;
+            }
+        }
+        mask
+    }
+}
+
+/// Rubble does not lie on ground steeper than some forty degrees: a
+/// lump and a felled trunk let down on a slope of fifty slide to the
+/// foot of it and are written there, on the level; on a slope of
+/// thirty-three they lie where they came down. (The slope is stairs,
+/// and held whatever stood on a tread: a tree lay on the wall of a
+/// crater, sixty degrees steep, its top up the slope.)
+#[test]
+fn rubble_slides_down_ground_too_steep_to_lie_on() {
+    for (rise, slides) in [(120i64, true), (65, false)] {
+        let edits = Arc::new(Edited::new(Arc::new(Ramp { rise })));
+        let mut s = settling_sim(&edits, phases());
+        // (five metres along from the foot of the slope, a little over it)
+        let up = |x: f64| x * rise as f64 / 100.0;
+        let piece = Arc::new(VoxelShape::cuboid([6, 6, 6], STONE, 2600.0).as_rubble());
+        let lump = s.world.spawn(BodyBundle::new(piece, 0, DVec3::new(5.0, up(5.0) + 0.5, 0.0), Quat::IDENTITY));
+        s.world.insert(lump, Rubble::default());
+        // (the trunk lies along the fall of the slope, its foot down it)
+        let along = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2 + (rise as f32 / 100.0).atan());
+        let trunk = s.world.spawn(BodyBundle::new(felled_trunk(96), 0, DVec3::new(8.0, up(8.0) + 0.6, 6.0), along));
+        let mut at = [pose(&s, lump), pose(&s, trunk)];
+        for _ in 0..60 * 30 {
+            s.step();
+            for (k, e) in [lump, trunk].into_iter().enumerate() {
+                if s.world.is_alive(e) {
+                    at[k] = pose(&s, e);
+                }
+            }
+        }
+        let (lump_x, trunk_x) = (at[0].pos.x, at[1].pos.x);
+        if slides {
+            assert!(!s.world.is_alive(lump), "the lump has come to rest and is written");
+            assert!(lump_x < 0.5, "the lump lies {lump_x:.2} m along: on the level, at the foot of the slope");
+            assert!(trunk_x < 4.0 && at[1].pos.y < 3.0, "the trunk has slid down: its middle is {trunk_x:.2} m along, {:.2} m up", at[1].pos.y);
+            // (and nothing of the lump is left up on the slope)
+            let stone_up = (40..200i64).flat_map(|x| (-12..12i64).map(move |z| (x, z))).filter(|&(x, z)| edits.voxel([x, Ramp { rise }.top(x), z]) == STONE).count();
+            assert_eq!(stone_up, 0);
+        } else {
+            assert!(!s.world.is_alive(lump));
+            assert!((lump_x - 5.0).abs() < 1.0, "the lump lies {lump_x:.2} m along: where it came down");
+            assert!((trunk_x - 8.0).abs() < 1.5, "the trunk lies {trunk_x:.2} m along: where it came down");
+        }
+    }
+}

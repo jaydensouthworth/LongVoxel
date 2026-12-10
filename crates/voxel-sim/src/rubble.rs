@@ -55,10 +55,16 @@ use voxel_engine::edit::{Edited, Keyed};
 /// A body that becomes world again when it has slept long enough.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rubble {
-    /// Seconds it has been asleep - or, with liquid by it, all but
-    /// still: what floats rocks on the water long after it has come to
-    /// rest there, and never sleeps.
+    /// Seconds it has been asleep - or, with liquid by it or a long
+    /// while a body (`LIE_LATE_S`), all but still: what floats rocks on
+    /// the water long after it has come to rest there, and never
+    /// sleeps; nor does a lump that trembles where it lies, between a
+    /// slope too steep for it and the foot of it (one in a run of
+    /// twelve blasts in two did, a tenth of a metre a second, for as
+    /// long as it was looked at).
     pub asleep_s: f32,
+    /// Seconds since it broke off.
+    pub age_s: f32,
 }
 
 /// Where rubble settles to, and how.
@@ -725,6 +731,22 @@ fn settle_fallen(world: &mut World) {
         else {
             continue;
         };
+        // On end - its length nearer upright than 64 degrees from level:
+        // it is not written so, whatever holds it there. It is pushed,
+        // to go over. (A long while down and still on end, it is
+        // wedged upright where it cannot fall: then it is.)
+        let on_end = shape.long && (pose.rot * glam::Vec3::Y).y.abs() > 0.9;
+        if on_end && world.get::<Fallen>(e).is_some_and(|f| f.age_s <= 2.0 * LIE_LATE_S) {
+            if let Some(mut f) = world.get_mut::<Fallen>(e) {
+                f.still_s = 0.0;
+            }
+            wake(world, e);
+            if let Some(mut v) = world.get_mut::<Velocity>(e) {
+                v.ang += pose.rot * glam::Vec3::X * 0.5;
+            }
+            world.resource_mut::<Census>().refused[1] += 1;
+            continue;
+        }
         let lies = crate::physics::lies(&mut world.resource_mut::<WorldVoxels>(), &pose, &shape);
         let Some(mut f) = world.get_mut::<Fallen>(e) else { continue };
         // (one that has been down a long while and is at rest where the
@@ -800,7 +822,8 @@ fn settle(world: &mut World) {
             // (a block of wood on a lake was a body for good: it rocks
             // there at a tenth of a radian a second, and what the
             // simulation calls asleep is stiller than that)
-            let rocks = sleep.wet && slow(vels.get(e), body.shape.radius, LIE_LATE);
+            r.age_s += dt;
+            let rocks = (sleep.wet || r.age_s > LIE_LATE_S) && slow(vels.get(e), body.shape.radius, LIE_LATE);
             r.asleep_s = if sleep.asleep || rocks { r.asleep_s + dt } else { 0.0 };
             if r.asleep_s >= after && due.len() < most {
                 // (a dig is afoot about it that the simulation has not
@@ -809,7 +832,7 @@ fn settle(world: &mut World) {
                 // for as long as the dig is afoot)
                 let (lo, hi) = reach_of(pose, body.shape.radius);
                 if !edits.afoot(lo, hi) {
-                    due.push((e, *pose, body.shape.clone(), sleep.asleep));
+                    due.push((e, *pose, body.shape.clone(), sleep.asleep || r.age_s > LIE_LATE_S));
                 }
             }
         }
@@ -883,8 +906,11 @@ fn settle(world: &mut World) {
             world.resource_mut::<Census>().refused[0] += 1;
             continue;
         }
-        // (what floats rocks where it floats: that is not on the move)
-        let moving = !afloat && world.get::<Velocity>(e).is_some_and(|v| v.lin.length() > 0.1 || v.ang.length() > 0.1);
+        // (what floats rocks where it floats: that is not on the move;
+        // nor is what was taken, late, for lying though it trembles)
+        let ease = if asleep && world.get::<Sleep>(e).is_some_and(|s| !s.asleep) { LIE_LATE } else { 1.0 };
+        let moving =
+            !afloat && world.get::<Velocity>(e).is_some_and(|v| v.lin.length() > 0.1 * ease || v.ang.length() > 0.1 * ease);
         world.resource_mut::<Census>().count(false, moving, (!under.is_empty(), gap), afloat);
         world.despawn(e);
         if put.is_empty() {

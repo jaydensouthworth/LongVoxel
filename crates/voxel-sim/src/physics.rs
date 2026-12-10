@@ -474,6 +474,56 @@ fn about(pos: DVec3, rot: Quat, lin: Vec3, ang: Vec3, shape: &VoxelShape, dt: f3
     )
 }
 
+/// The steepest ground rubble comes to rest on: its rise over its run
+/// (a slope of some forty degrees - the benchmark's hillside is of
+/// thirty-three, and what a blast throws out is to lie on that).
+const STEEP: f32 = 0.8;
+/// ... and how much less it rubs on steeper ground than on a floor.
+const STEEP_RUBS: f32 = 0.5;
+
+/// The lie of the ground about the cell `c` of `win`, where it is
+/// steeper than rubble comes to rest on: the way straight out of it,
+/// and a place on it (from the window's corner, voxels) - a plane laid
+/// on the stairs the slope is of where `c` is, turned as what bears
+/// stands higher or lower four voxels to each side.
+///
+/// The world is voxels, and a slope of it is stairs: whatever the
+/// slope, what stands on a tread is pushed straight up by it and
+/// nothing pushes it down the stairs. So a lump lay where it landed on
+/// the wall of a crater, sixty degrees steep and steeper, and a felled
+/// tree lay on the same wall, its top up the slope - which is a tree
+/// leaning in a crater to anyone who looks at it (of thirty-three felled
+/// by twelve blasts, thirteen lay steeper than forty-nine degrees).
+/// On ground this steep, rubble meets the slope and not its stairs: it
+/// slides, to where the ground is less steep. So it does off a heap of
+/// its own kind, whose sides are no steeper for it.
+///
+/// (Pushed the slope's way by each tread it met - the stairs still
+/// there to go down one by one, a fall and a blow at each - a lump
+/// crept down a slope of fifty degrees at a third of a metre a second
+/// and stopped half way. With the plane laid through the middle of the
+/// stairs, so that what lay on it lay half sunk in the treads, the
+/// voxels of a tread to either side of a point held it between them:
+/// the plane lies on the stairs' corners - half the rise of a voxel's
+/// run over the top of the voxel at `c` - and what is under it is no
+/// obstacle. And laid on the highest of the corners for four voxels
+/// round, it stood over whatever lay in a hollow, beside a heap or at
+/// the foot of a slope, and threw it out, again and again: one lump in
+/// a run of twelve blasts in two never came to rest.)
+fn steep(win: &Window, c: IVec3) -> Option<(Vec3, Vec3)> {
+    const RUN: i32 = 4;
+    const RISE: i32 = 7;
+    let top = |x: i32, z: i32| (c.y - RISE..=c.y + RISE).rev().find(|&y| win.bears(IVec3::new(x, y, z))).unwrap_or(c.y - RISE - 1);
+    let gx = (top(c.x + RUN, c.z) - top(c.x - RUN, c.z)) as f32 / (2 * RUN) as f32;
+    let gz = (top(c.x, c.z + RUN) - top(c.x, c.z - RUN)) as f32 / (2 * RUN) as f32;
+    let g = (gx * gx + gz * gz).sqrt();
+    if g <= STEEP {
+        return None;
+    }
+    let high = top(c.x, c.z) as f32 + 1.0 + 0.5 * g.min(2.0);
+    Some((Vec3::new(-gx, 1.0, -gz).normalize(), Vec3::new(c.x as f32 + 0.5, high, c.z as f32 + 0.5)))
+}
+
 /// Contacts of body `i` with the world's voxels.
 fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut Vec<Contact>) -> u32 {
     if !win.any_solid {
@@ -492,7 +542,28 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     for (k, p) in b.shape.shell.iter().enumerate() {
         let w = rot * *p;
         let pv = org + w / VOXEL_M;
+        // (the cubes it meets: two at the most)
+        let mut met = [(Vec3::ZERO, 0f32, IVec3::ZERO); 2];
+        let mut n_met = 0;
         let mut found = |n: Vec3, gap: f32, cell: IVec3| {
+            if n_met < 2 {
+                met[n_met] = (n, gap, cell);
+                n_met += 1;
+            }
+        };
+        if rubble {
+            nearest_or_up(pv, ball / VOXEL_M, &solid, &mut found);
+        } else {
+            nearest(pv, ball / VOXEL_M, &solid, &mut found);
+        }
+        // (what it lies on, where that is steep, is the slope and not
+        // the stair: see `steep`)
+        let slope = if rubble {
+            met[..n_met].iter().filter(|m| m.0.y > 0.7 && m.1 < 0.5).find_map(|m| steep(win, m.2).map(|s| (s, m.2)))
+        } else {
+            None
+        };
+        let mut push = |n: Vec3, gap: f32, cell: IVec3, rubs: f32| {
             let ma = matters.0[b.shape.shell_mat[k] as usize];
             let mb = matters.0[win.material(cell) as usize];
             out.push(contact(
@@ -503,17 +574,35 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
                 n,
                 gap * VOXEL_M,
                 // (it rubs the harder - a felled tree's boughs dig in -
-                // on what it lies on, not on what it leans against: a
-                // trunk propped on a standing one slides off it)
-                (ma.friction * mb.friction).sqrt() * if n.y > 0.7 { b.shape.grip } else { 1.0 },
+                // on what it lies on, not on what it leans against, nor
+                // on ground too steep to lie on: a trunk propped on a
+                // standing one slides off it)
+                (ma.friction * mb.friction).sqrt() * rubs * if n.y > 0.8 { b.shape.grip } else { 1.0 },
                 ma.restitution.max(mb.restitution),
                 ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
             ));
         };
-        if b.shape.rubble {
-            nearest_or_up(pv, ball / VOXEL_M, &solid, &mut found);
-        } else {
-            nearest(pv, ball / VOXEL_M, &solid, &mut found);
+        match slope {
+            Some(((n, on), cell)) => {
+                // (it rubs half as hard as on a floor: the plane is laid
+                // on stairs, and jolts what slides on it at every one -
+                // which was as good as rubbing twice as hard: a trunk
+                // went down a slope of fifty degrees in fits, a fifth
+                // of a metre a second)
+                push(n, (pv - on).dot(n) - ball / VOXEL_M, cell, STEEP_RUBS);
+                // (... and of the cubes, only one that stands out of
+                // the slope: a wall, a trunk)
+                for &(m, gap, c) in met[..n_met].iter().filter(|m| m.2 != cell) {
+                    if (c.as_vec3() + 0.5 - on).dot(n) > 0.0 {
+                        push(m, gap, c, 1.0);
+                    }
+                }
+            }
+            None => {
+                for &(n, gap, cell) in &met[..n_met] {
+                    push(n, gap, cell, 1.0);
+                }
+            }
         }
     }
     b.shape.shell.len() as u32
@@ -785,7 +874,14 @@ fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
         let (roll, inv) = (b.shape.roll, b.shape.inv_inertia);
         // (about each axis by itself: the shape's own axes are near
         // enough the ones it turns most easily about)
-        let most = Vec3::new(inv.x_axis.x, inv.y_axis.y, inv.z_axis.z) * roll * push;
+        let mut most = Vec3::new(inv.x_axis.x, inv.y_axis.y, inv.z_axis.z) * roll * push;
+        if b.shape.long {
+            // (a long thing is kept from pivoting as far as it lies:
+            // on end it is a pole on its foot, and goes over)
+            let up = rot.y_axis.y;
+            most.x *= 1.0 - up * up;
+            most.z *= 1.0 - up * up;
+        }
         own -= own.clamp(-most, most);
         b.ang = rot * own;
     }

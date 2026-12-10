@@ -32,6 +32,10 @@ pub struct VoxelShape {
     /// flats and corners of the one and the boughs of the other (see
     /// `physics`, where a body is turned).
     pub roll: Vec3,
+    /// A long thing, its length along its own y - a felled tree: what
+    /// keeps it from turning about its other two axes (`roll`) keeps it
+    /// only as far as it lies. On end, nothing does: it goes over.
+    pub long: bool,
     /// How much harder it rubs on the world than what it is made of
     /// does (1: no harder): a felled tree's boughs dig in.
     pub grip: f32,
@@ -104,6 +108,7 @@ impl VoxelShape {
             inv_inertia: Mat3::IDENTITY,
             rubble: false,
             roll: Vec3::ZERO,
+            long: false,
             grip: 1.0,
             shell: Vec::new(),
             ball: 0.5 * size,
@@ -211,9 +216,16 @@ impl VoxelShape {
     /// asks) - of twenty-seven trees twelve blasts felled there, eight
     /// were still creeping down it ten seconds after the last, bodies
     /// all the while. A tree has boughs: they keep it from rolling
-    /// (`keel`), from pivoting on a hump (a quarter of a metre, about
-    /// its other axes: not so much that it could stand on its cut end),
-    /// and they dig in (it rubs twice as hard as bark).
+    /// (`keel`), from pivoting on a hump as it lies (a quarter of a
+    /// metre, about its other axes - as far as it lies: `long`), and
+    /// they dig in (it rubs twice as hard as bark).
+    ///
+    /// (Kept so from turning about those axes however it stood, a top
+    /// that came down on its cut end - the ground blown from under its
+    /// tree, or its trunk taken from under it - stayed standing there,
+    /// on the wall of the crater, and was written so: a quarter of a
+    /// metre is more than a trunk is through. Seen in the first
+    /// pictures of a second blast on the rim of a first, 2026-12-10.)
     ///
     /// (Felt with a ball for every cell of its surface, each looking at
     /// the 343 voxels round it, seventy-four felled trees were most of
@@ -231,6 +243,7 @@ impl VoxelShape {
         }
         self.rubble = true;
         self.roll = Vec3::new(0.25, keel, 0.25);
+        self.long = true;
         self.grip = 2.0;
         self
     }

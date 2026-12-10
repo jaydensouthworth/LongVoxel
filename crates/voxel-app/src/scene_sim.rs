@@ -1188,12 +1188,13 @@ fn whole_of(
     let corner_m = DVec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * VOXEL_M as f64;
     let pos = corner_m + shape.com.as_dvec3();
     // It goes over away from the dig, about its foot: slowly to begin
-    // with - its weight does the rest. (What was left hanging with the
-    // ground it stood on goes down with that, and over as it may.)
+    // with - its weight does the rest. (So does what was left hanging
+    // with the ground it stood on, as it goes down with that: let
+    // straight down, it landed on its foot and stood there.)
     let foot_m = corner_m + DVec3::new(foot[0] as f64 + 0.5, foot[1] as f64, foot[2] as f64 + 0.5) * VOXEL_M as f64;
     let away = Vec3::new((pos.x - centre.x as f64) as f32, 0.0, (pos.z - centre.z as f64) as f32);
     let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
-    let ang = Vec3::Y.cross(away) * if thing.hung { 0.1 } else { 0.35 };
+    let ang = Vec3::Y.cross(away) * 0.35;
     let lin = ang.cross((pos - foot_m).as_vec3());
     let own_n = own.len().max(1);
     let (lo, hi) = thing.bounds()?;
