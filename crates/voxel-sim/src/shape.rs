@@ -288,6 +288,27 @@ impl VoxelShape {
             .collect()
     }
 
+    /// Of the voxels `own` of a tree (as [`VoxelShape::points_along`]
+    /// takes them; its length along y), those of its trunk: the ones
+    /// with its own over them and under them. A bough is a line of bark
+    /// one voxel through, a metre or two out from the trunk, and has
+    /// neither. If that leaves next to nothing - a thing that is all
+    /// boughs - all of them.
+    ///
+    /// For what a felled tree touches the world with. Of all its solid
+    /// voxels the furthest out are the tips of its boughs: it came to
+    /// rest on a few of those, its trunk a metre or two off the ground,
+    /// and was written so - a trunk in the air.
+    pub fn trunk_of(own: &[([i32; 3], u8)]) -> Vec<([i32; 3], u8)> {
+        let all: std::collections::HashSet<[i32; 3]> = own.iter().map(|v| v.0).collect();
+        let trunk: Vec<([i32; 3], u8)> = own
+            .iter()
+            .copied()
+            .filter(|(p, _)| all.contains(&[p[0], p[1] + 1, p[2]]) && all.contains(&[p[0], p[1] - 1, p[2]]))
+            .collect();
+        if trunk.len() >= 32 { trunk } else { own.to_vec() }
+    }
+
     pub fn cuboid(size: [u32; 3], mat: u8, density: f32) -> Self {
         Self::from_fn(size.map(|s| s.max(1)), |_, _, _| mat, |_| density).unwrap()
     }

@@ -482,7 +482,10 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
     let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(b.rot);
-    let solid = |c: IVec3| win.solid(c);
+    // (rubble is borne only by what has some body to it - not by the
+    // bough of a standing tree, through which it falls: `Window::bears`)
+    let rubble = b.shape.rubble;
+    let solid = |c: IVec3| if rubble { win.bears(c) } else { win.solid(c) };
     // (the body's balls: half a cell of its own each, whatever its cells
     // - or what the shape says: see `VoxelShape::ball`)
     let ball = b.shape.ball;
@@ -499,7 +502,10 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
                 Vec3::ZERO,
                 n,
                 gap * VOXEL_M,
-                (ma.friction * mb.friction).sqrt() * b.shape.grip,
+                // (it rubs the harder - a felled tree's boughs dig in -
+                // on what it lies on, not on what it leans against: a
+                // trunk propped on a standing one slides off it)
+                (ma.friction * mb.friction).sqrt() * if n.y > 0.7 { b.shape.grip } else { 1.0 },
                 ma.restitution.max(mb.restitution),
                 ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
             ));
@@ -1245,8 +1251,10 @@ pub fn lies(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Lies {
         return out;
     }
     // (a point touches if it is no further from a cube than a quarter of
-    // a voxel: at rest it is within the slop of it)
-    let solid = |c: IVec3| win.solid(c);
+    // a voxel: at rest it is within the slop of it - a cube that bears,
+    // as rubble meets no other: `against_world`)
+    let rubble = shape.rubble;
+    let solid = |c: IVec3| if rubble { win.bears(c) } else { win.solid(c) };
     let near = 0.25;
     // where they touch, level, from under its middle (metres)
     let mut at: Vec<(f32, f32)> = Vec::new();

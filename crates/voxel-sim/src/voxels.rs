@@ -33,6 +33,49 @@ pub struct Mixed {
     pub liquid: [u16; 256],
     /// Material of every solid or liquid voxel, `x + 16 (y + 16 z)`.
     pub mats: [u8; 4096],
+    /// The solid voxels that bear what comes to lie on them: those with
+    /// something solid at three or more of their six faces (see
+    /// [`Window::bears`]). What is beyond the chunk's edge is taken for
+    /// nothing: the bough is told from the ground wherever it runs, and
+    /// of the ground a voxel at a chunk's very corner may be missed -
+    /// what lies there lies a voxel lower.
+    pub bears: [u16; 256],
+}
+
+impl Mixed {
+    fn empty() -> Box<Self> {
+        Box::new(Mixed { solid: [0; 256], liquid: [0; 256], mats: [0; 4096], bears: [0; 256] })
+    }
+
+    /// Work `bears` out of `solid`.
+    fn bear(&mut self) {
+        for z in 0..16usize {
+            for y in 0..16usize {
+                let row = self.solid[y + 16 * z];
+                if row == 0 {
+                    self.bears[y + 16 * z] = 0;
+                    continue;
+                }
+                let side = |on: bool, at: usize| if on { self.solid[at] } else { 0 };
+                let around = [
+                    row << 1,
+                    row >> 1,
+                    side(y > 0, (y.max(1) - 1) + 16 * z),
+                    side(y < 15, (y + 1).min(15) + 16 * z),
+                    side(z > 0, y + 16 * (z.max(1) - 1)),
+                    side(z < 15, y + 16 * (z + 1).min(15)),
+                ];
+                // (a bit a voxel, counted three deep: is it three or more?)
+                let (mut one, mut two, mut three) = (0u16, 0u16, 0u16);
+                for n in around {
+                    three |= two & n;
+                    two |= one & n;
+                    one |= n;
+                }
+                self.bears[y + 16 * z] = row & three;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -118,7 +161,7 @@ impl WorldVoxels {
             RegionClass::Solid(m) => return self.uniform(m),
             RegionClass::Mixed => {}
         }
-        let mut mx = Box::new(Mixed { solid: [0; 256], liquid: [0; 256], mats: [0; 4096] });
+        let mut mx = Mixed::empty();
         let mut any = false;
         for bz in 0..4usize {
             for by in 0..4usize {
@@ -151,6 +194,7 @@ impl WorldVoxels {
             }
         }
         if any {
+            mx.bear();
             Chunk::Mixed(mx)
         } else {
             Chunk::Empty
@@ -484,10 +528,11 @@ impl WorldVoxels {
         let Some(c) = self.chunks.get_mut(&p.map(|v| v.div_euclid(CHUNK))) else { return };
         let chunk = Arc::make_mut(c);
         if !matches!(chunk, Chunk::Mixed(_)) {
-            let mut mx = Box::new(Mixed { solid: [0; 256], liquid: [0; 256], mats: [0; 4096] });
+            let mut mx = Mixed::empty();
             match *chunk {
                 Chunk::Solid(m) => {
                     mx.solid = [u16::MAX; 256];
+                    mx.bears = [u16::MAX; 256];
                     mx.mats = [m; 4096];
                 }
                 Chunk::Liquid(m) => {
@@ -501,15 +546,23 @@ impl WorldVoxels {
         let Chunk::Mixed(mx) = chunk else { unreachable!() };
         let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
         let (row, bit) = (l[1] + 16 * l[2], 1u16 << l[0]);
+        let was = mx.solid[row] & bit != 0;
         mx.solid[row] &= !bit;
         mx.liquid[row] &= !bit;
         mx.mats[l[0] + 16 * row] = 0;
         match phase {
             Phase::Solid => mx.solid[row] |= bit,
             Phase::Liquid => mx.liquid[row] |= bit,
-            Phase::Nothing => return,
+            Phase::Nothing => {}
         }
-        mx.mats[l[0] + 16 * row] = mat;
+        if phase != Phase::Nothing {
+            mx.mats[l[0] + 16 * row] = mat;
+        }
+        // (what bears, only where something solid came or went: liquid
+        // running, which this is for, changes none of it)
+        if was != (phase == Phase::Solid) {
+            mx.bear();
+        }
     }
 
     /// Every liquid voxel of the box `lo..=hi`, given to `f`.
@@ -673,6 +726,22 @@ impl Window {
         match self.at(c) {
             Some((Chunk::Solid(_), ..)) => true,
             Some((Chunk::Mixed(m), row, x)) => (m.solid[row] >> x) & 1 != 0,
+            _ => false,
+        }
+    }
+
+    /// Does the cell bear what comes to lie on it: is it solid, with
+    /// something solid at three or more of its six faces? The ground
+    /// does, and a trunk, and a heap; the bough of a standing tree - a
+    /// line of bark one voxel through - does not, nor a stub of one.
+    /// Rubble is borne only by what bears (`physics`): on such a bough
+    /// a lump came to rest, kept from turning off it, and was written
+    /// into the world up in the crown.
+    #[inline]
+    pub fn bears(&self, c: IVec3) -> bool {
+        match self.at(c) {
+            Some((Chunk::Solid(_), ..)) => true,
+            Some((Chunk::Mixed(m), row, x)) => (m.bears[row] >> x) & 1 != 0,
             _ => false,
         }
     }
