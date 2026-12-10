@@ -102,6 +102,12 @@ impl SimHandle {
                         job(&mut sim.world);
                     }
                     if !paused2.load(Ordering::Relaxed) {
+                        // (more than a step late: the next follows this
+                        // one at once, and what is shown of the gas need
+                        // not be made for this one - `gas::GasHurry`)
+                        if sim.world.has_resource::<crate::gas::GasHurry>() {
+                            sim.world.insert_resource(crate::gas::GasHurry(Instant::now().saturating_duration_since(due) > dt));
+                        }
                         sim.step();
                         let mut snap = sim.world.resource::<SnapshotOut>().0.clone();
                         snap.at = Some(due);

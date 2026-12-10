@@ -141,7 +141,7 @@ const float GAS_LEFT = 0.01;
 // (exponents), by a field of lumps that drifts with the gas. Under the
 // first there are no cubes at all - thin smoke is veil; over the second
 // every cube is there - a mass with faces.
-const float GAS_CUBE_LO = 0.12, GAS_CUBE_HI = 0.7;
+const float GAS_CUBE_LO = 0.16, GAS_CUBE_HI = 0.7;
 // Where there are cubes at all they are no fewer than this share of the
 // places there are for them: the least is asked over that much of the
 // field. Smoke that thins does not end as a scatter of lone cubes - nor
@@ -149,20 +149,38 @@ const float GAS_CUBE_LO = 0.12, GAS_CUBE_HI = 0.7;
 // the one in fifty that is.
 const float GAS_FEWEST = 0.25;
 // The gas is looked at for a cube up to half this far from the cube's
-// middle, each way (metres; four times it for the coarser cubes): the
+// middle, each way (metres; four times it for the coarsest cubes): the
 // depth of the billows.
 const float GAS_WARP = 2.6;
-// ... and it comes by degrees: all there once the gas hides this share
-// more than is asked.
-const float GAS_RIM = 0.2;
+// A cube is a block with faces, which hides what is behind it - and it
+// comes by degrees: all there once the gas hides GAS_RIM more than is
+// asked, and until then that share of it laid over what is behind it:
+// the next cube, most often.
+//   (GAS_RIM is for a cube a quarter of a metre wide, and by its edge
+// for another: so that of the cubes at the face of a mass - which are
+// those where the gas hides just more than is asked - about one in eight
+// is less than whole. All there once the gas hid a fifth more, whatever
+// the size, and with what was behind a cube that was part there taken
+// to be the veil, every cube at the rim of a plume, and every cube of a
+// plume thinning past what is asked, was a pane of glass with straight
+// sides, a metre and more of them in a row; and a face came and went
+// whole as the cube before it passed a fifteenth. And grown in its
+// place, as a smaller cube in the middle of it, the face of a mass was
+// dots in rows at three tenths and bricks with dark joints at a
+// twenty-fifth.)
+const float GAS_RIM = 0.04;
 // A cube is at least this many pixels across: a quarter of a metre while
 // that is so many, then half a metre, and so on up to four metres -
-// chosen for each cube by how far off its own middle is (`gasCube`).
+// chosen for each cube by how far off its own middle is (`gasCubeOf`).
 //   (One size to a grid, at first, by how near the nearest gas in the
 // grid was: every cube of every plume doubled in one frame when a nearer
 // puff faded out, or the eye came within 62 m.)
+//   (Finer cubes for what is near were tried - an eighth of a metre, and
+// a sixteenth, which is the world's own voxel - so that none was ever
+// large in the picture: a plume ten metres off was then a smooth thing
+// with contour lines, clay and not blocks, and its picture cost a third
+// more to make.)
 const float GAS_CUBE_PX = 8.0;
-const int GAS_CUBE_SIZES = 4;
 // What a cell of a wide grid holds is the gas of a plume narrower than
 // the cell, spread through it: for whether a cube of it is there, a
 // metre of it is taken to hide this many times what the cell says - by
@@ -173,12 +191,31 @@ const int GAS_CUBE_SIZES = 4;
 const float GAS_CUBE_GAIN[4] = float[4](1.0, 1.25, 2.5, 5.0);
 // How the sun's light comes off a cube's face: so much whichever way the
 // face lies (x), and so much more as it faces the sun (y).
-const vec2 GAS_FACE = vec2(0.40, 0.50);
-// No cubes nearer the eye than x of their own edges; all of them from y
-// on. Inside a cloud it is fog. (A cube an arm's length off is a square
-// hundreds of pixels across, and the whole picture stepped as the eye
-// crossed one's face.)
-const vec2 GAS_NEAR = vec2(6.0, 16.0);
+//   (0.40 and 0.50: a face to the sun more than twice one turned from
+// it, and a plume was a cliff of grey rock.)
+const vec2 GAS_FACE = vec2(0.62, 0.30);
+// ... and by where in its billow the cube is: so many times as bright at
+// the middle of a lump (x), and at the crease between two (y). Seen
+// level, every face in sight lies the same way; what is left to tell one
+// billow from the next is this.
+const vec2 GAS_BILLOW = vec2(1.15, 0.7);
+// ... and by which side of its billow it is on: so many times as bright
+// on the side the sun is on (x) and on the other (y) - by how the lumps
+// lie a little way toward the sun from the cube (z, metres). It is what
+// makes a billow round to look at: faces alone are three shades, laid in
+// terraces.
+const vec3 GAS_ROUND = vec3(1.3, 0.6, 0.6);
+// No cube is more than the first of these across, in pixels, and those
+// that are more than the second across show the less the larger they
+// are: three or four metres from the eye the cubes go into the veil, and
+// nearer than that there are none - inside a cloud it is fog. (It is the
+// cubes of a pixel together that go, by how near the first of them is,
+// and the veil that shows for them - which is thick, where there are
+// cubes. Each cube by itself, the nearer the fainter, was panes of glass
+// one behind another.)
+//   (By how many of its own edges off a cube was, at first, and from six
+// of them: a cube a metre and a half off, two hundred pixels across.)
+const vec2 GAS_NEAR_PX = vec2(110.0, 70.0);
 
 // Where the cells of grid g are read for the place p (m from the eye).
 vec3 gasUvw(int g, vec3 p) {
@@ -247,6 +284,27 @@ vec3 gasLight(float lit, float sun, vec3 sky) {
     return pc.sunColor.rgb * (lit * sun) + sky * mix(0.6, 1.0, lit);
 }
 
+// Two to the `k` sixteenths of a metre: the edges cubes come in, k from
+// GAS_CUBE_LEAST to 6. And which of them the cubes `r` times gasCubeFar() off are: by
+// the number's own exponent. (By a logarithm and a power, four cubes
+// asked about were sixteen of those to a pixel of smoke.)
+float gasCubeEdge(int k) {
+    return uintBitsToFloat(uint(k + 123) << 23);
+}
+// (the smallest there are: a quarter of a metre)
+const int GAS_CUBE_LEAST = 2;
+// How far off the nearest cubes are (`far`: gasCubeFar()), and how much
+// shows of cubes whose first is `t` metres off: GAS_NEAR_PX.
+float gasCubeNearest(float far) {
+    return GAS_CUBE_PX * 4.0 * gasCubeEdge(GAS_CUBE_LEAST) * far / GAS_NEAR_PX.x;
+}
+float gasCubeNearShows(float t, float far) {
+    return 1.0 - smoothstep(GAS_NEAR_PX.y, GAS_NEAR_PX.x, GAS_CUBE_PX * 4.0 * gasCubeEdge(GAS_CUBE_LEAST) * far / max(t, 1e-3));
+}
+int gasCubeSize(float r) {
+    return clamp((floatBitsToInt(r) >> 23) - 124, GAS_CUBE_LEAST, 6);
+}
+
 #ifdef GAS_SET
 // The field the lumps are cut from (gas.rs, `lumps`): four numbers from 0
 // to 1 at each place, smooth from place to place, the same again after
@@ -258,34 +316,59 @@ layout(set = GAS_SET, binding = 7) uniform sampler3D gasLumps;
 // `anchor` in it): 0 - it is not there - to 1.
 //
 // A cube is there where the gas hides more than is asked: both by a
-// field of lumps - four metres across with lumps of two on them, for
-// cubes of a quarter and half a metre; four times that for the coarser
-// cubes of what is far off. The field says how much is asked at the
-// place (little in a lump, much between two), and how far to one side
-// of the cube's middle the gas is looked at: so that a plume with a
-// front as sharp as a blast's - none here, all it has a metre on - is
-// billows a metre or two deep, not a wall one cube deep in relief. The
-// lumps go with the gas - with the wind, and up or down as it goes:
-// nailed to the world, the gas went through them, and smoke that had
-// stopped billowing was a pattern that stood still.
-//   It comes by degrees - all there once the gas hides GAS_RIM more than
-// is asked - so that a cube comes and goes as the gas thickens and
-// thins, and does not blink.
-//   `e`: the gas where it was looked at (as gasAt), `at`: where that was
-// (from the eye), `g`: the grid its colour is to be read in.
+// field of lumps - four metres across with lumps of two on them (four
+// times that for cubes of two metres and four, of what is far off). The
+// field says how much is asked at the place (little in a lump, much
+// between two), and how far to one side of the cube's middle the gas is
+// looked at: so that a plume with a front as sharp as a blast's - none
+// here, all it has a metre on - is billows a metre or two deep, not a
+// wall one cube deep in relief. The lumps go with the gas - with the
+// wind, and up or down as it goes: nailed to the world, the gas went
+// through them, and smoke that had stopped billowing was a pattern that
+// stood still.
+//   It comes by degrees (GAS_RIM), so that a cube comes and goes as the
+// gas thickens and thins, and does not blink.
+//   `far`: gasCubeFar(). `e`: the gas where it was looked at (as gasAt),
+// `at`: where that was (from the eye), `g`: the grid its colour is to be
+// read in, `lump`: what the field says is asked there - 0 at the middle
+// of a lump to 1 in the crease between two.
 //   (One read of the field: a second, for finer lumps on these, was a
 // quarter of what a cube cost to ask about. And the field kept, not
 // worked out - gas.rs, `lumps`.)
-float gasCubeIs(vec3 c0, float s, vec3 anchor, out vec2 e, out vec3 at, out int g) {
+//   (The wider field from cubes of a metre on, at first - the size they
+// are from 78 m off: a plume fifteen metres through was then one lump,
+// a tower of planks; and walked up to, it made itself anew at 78 m.)
+float gasCubeIs(vec3 c0, float s, vec3 anchor, float far, out vec2 e, out vec3 at, out int g, out float lump) {
     vec3 mid = c0 + 0.5 * s;
     vec3 q = mid - pc.gasMore[1].xyz;
-    bool fine = s < 0.75;
-    vec4 lump = fine ? textureLod(gasLumps, q * (1.0 / 16.0), 0.0) : textureLod(gasLumps, q * (1.0 / 64.0), 0.0).gbar;
-    at = mid - anchor + (lump.gba - 0.5) * (fine ? GAS_WARP : 4.0 * GAS_WARP);
+    bool fine = s < 1.5;
+    vec4 l = fine ? textureLod(gasLumps, q * (1.0 / 16.0), 0.0) : textureLod(gasLumps, q * (1.0 / 64.0), 0.0).gbar;
+    lump = l.r;
+    at = mid - anchor + (l.gba - 0.5) * (fine ? GAS_WARP : 4.0 * GAS_WARP);
     e = gasAt(at, g);
     if (e.x <= GAS_CUBE_LO) return 0.0;
-    float asks = GAS_CUBE_LO * exp2(max(lump.r - GAS_FEWEST, 0.0) * (log2(GAS_CUBE_HI / GAS_CUBE_LO) / (1.0 - GAS_FEWEST)));
-    return smoothstep(1.0, 1.0 + GAS_RIM, e.x / asks);
+    float over = e.x / (GAS_CUBE_LO * exp2(max(l.r - GAS_FEWEST, 0.0) * (log2(GAS_CUBE_HI / GAS_CUBE_LO) / (1.0 - GAS_FEWEST))));
+    if (over <= 1.0) return 0.0;
+    // (none so near the eye as to be more than GAS_NEAR_PX.x across)
+    if (s < 1.5 * gasCubeEdge(GAS_CUBE_LEAST)) {
+        vec3 d = mid - anchor;
+        if (dot(d, d) < gasCubeNearest(far) * gasCubeNearest(far)) return 0.0;
+    }
+    return clamp((over - 1.0) / (GAS_RIM * 4.0 * s), 0.02, 1.0);
+}
+
+// How a cube of edge `s` at `c0` (as gasCubeIs), `lump` in its billow, is
+// shaded for where in the billow it is: darker in the crease between two
+// lumps than at the middle of one (GAS_BILLOW), and brighter on the side
+// of its lump that the sun is on (GAS_ROUND).
+float gasCubeShade(vec3 c0, float s, float lump) {
+    vec3 q = c0 + 0.5 * s - pc.gasMore[1].xyz;
+    bool fine = s < 1.5;
+    float sunward = fine ? textureLod(gasLumps, (q + pc.sun.xyz * GAS_ROUND.z) * (1.0 / 16.0), 0.0).r
+                         : textureLod(gasLumps, (q + pc.sun.xyz * (4.0 * GAS_ROUND.z)) * (1.0 / 64.0), 0.0).g;
+    // (out of the lump toward the sun: this side of it faces the sun)
+    float round = clamp(0.5 + 1.6 * (sunward - lump), 0.0, 1.0);
+    return mix(GAS_BILLOW.x, GAS_BILLOW.y, clamp((lump - GAS_FEWEST) / (1.0 - GAS_FEWEST), 0.0, 1.0)) * mix(GAS_ROUND.y, GAS_ROUND.x, round);
 }
 #endif
 
@@ -295,46 +378,38 @@ float gasCubeFar() {
     return 0.125 * pc.params.w / (pc.params.x * GAS_CUBE_PX);
 }
 
-// The edge of the cubes about `dist` metres off: a quarter of a metre,
-// and twice that from each doubling of gasCubeFar() on. (By comparing,
-// here and below: with a logarithm and a power for it, four cubes asked
-// about were sixteen of those to a pixel of smoke.)
+// The edge of the cubes about `dist` metres off: a quarter of a metre as
+// far as gasCubeFar(), and twice that from each doubling of it on.
 float gasCubeNear(float dist) {
-    float r = dist / gasCubeFar();
-    return r < 1.0 ? 0.25 : r < 2.0 ? 0.5 : r < 4.0 ? 1.0 : r < 8.0 ? 2.0 : 4.0;
+    return gasCubeEdge(gasCubeSize(dist / gasCubeFar()));
 }
 
-// The cube the place `q` is in (metres in the cubes' lattice, which is
-// the world's; the eye is at `anchor` in it, and `q` is `t` metres from
-// the eye): its edge, and `c0`, its low corner. Of the cubes about the
-// place - a quarter of a metre, a half, and so on to four metres
-// (GAS_CUBE_SIZES doublings) - it is the largest whose own middle is far
-// enough off for its size (`far`: gasCubeFar()), so that whoever asks
-// about any place in a cube is given that cube, and a cube is one size
-// all over. (By how far off the place itself is, where that leaves no
-// doubt: everywhere but within a cube or two of where the sizes change.)
+// The cube's place the point `q` is in (metres in the cubes' lattice,
+// which is the world's; the eye is at `anchor` in it, and `q` is `t`
+// metres from the eye): its edge, and `c0`, its low corner. Of the places
+// about the point - a quarter of a metre, a half, and so on to four
+// metres - it is the largest whose own middle is far enough off for its
+// size (`far`: gasCubeFar()), so that whoever asks about any point of a
+// place is given that place, and a cube is one size all over. (By how
+// far off the point itself is, where that leaves no doubt: everywhere but
+// within a cube or two of where the sizes change - and there it is one
+// of the two sizes that meet: the larger, if the larger place's middle
+// lies beyond the change.)
 float gasCubeOf(vec3 q, float t, vec3 anchor, float far, out vec3 c0) {
     float r = t / far;
-    float s = r < 1.0 ? 0.25 : r < 2.0 ? 0.5 : r < 4.0 ? 1.0 : r < 8.0 ? 2.0 : 4.0;
-    // (the nearest distance at which the size changes)
-    float turn = far * (r < 1.5 ? 1.0 : r < 3.0 ? 2.0 : r < 6.0 ? 4.0 : 8.0);
-    c0 = floor(q / s) * s;
+    float s = gasCubeEdge(gasCubeSize(r));
+    // (the nearest distance at which the size changes, and the larger of
+    // the sizes that meet there)
+    int j = clamp((floatBitsToInt(r * (4.0 / 3.0)) >> 23) - 127, GAS_CUBE_LEAST - 2, 3);
+    float turn = far * gasCubeEdge(j + 4);
     if (abs(t - turn) < 2.0 * s + 0.5) {
-        s = 0.25;
-        c0 = floor(q * 4.0) * 0.25;
-        float sk = 4.0, least = 8.0 * far;
-        for (int k = GAS_CUBE_SIZES; k > 0; k--) {
-            vec3 ck = floor(q / sk) * sk;
-            vec3 mk = ck + 0.5 * sk - anchor;
-            if (dot(mk, mk) >= least * least) {
-                s = sk;
-                c0 = ck;
-                break;
-            }
-            sk *= 0.5;
-            least *= 0.5;
-        }
+        s = gasCubeEdge(j + 3);
+        c0 = floor(q / s) * s;
+        vec3 m = c0 + 0.5 * s - anchor;
+        if (dot(m, m) >= turn * turn) return s;
+        s *= 0.5;
     }
+    c0 = floor(q / s) * s;
     return s;
 }
 

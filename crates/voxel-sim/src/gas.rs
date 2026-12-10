@@ -207,7 +207,19 @@ pub struct GasStats {
     /// took of the step.
     pub asked: u32,
     pub ask_ms: f32,
+    /// What making the grids that are shown took, the last time they
+    /// were made ([`GasShot`]; not part of `step_ms`).
+    pub shown_ms: f32,
 }
+
+/// Is the simulation late - is the step after this one to follow at
+/// once? (Said by whoever steps it: `runner`.) What is shown of the gas
+/// is then not made anew for this step: nobody will be shown it.
+/// (Made every step all the same, a thread that had fallen behind under
+/// thirty blasts' smoke spent the steps it was catching up in gathering
+/// grids that were replaced before a frame had read them.)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GasHurry(pub bool);
 
 /// A puff of gas: a grid of cells with a place in the world.
 pub struct GasVolume {
@@ -405,10 +417,26 @@ impl GasVolume {
         if into.is_empty() {
             return 0.0;
         }
-        let each = amount / into.len() as f32;
+        // Most of it at the middle, and the hotter there: a ball of it
+        // then goes up by its middle first and rounds over as it rises.
+        // (As much in every cell of the ball, and as hot: a blast's
+        // smoke went up as one slab, flat on top and straight at the
+        // sides - from the ground, a dark rectangle standing on the
+        // crater.)
+        // (`heat` is how hot it is where it is hottest; at the rim of a
+        // wide ball it is a third as hot: what is let out by a blast
+        // stands as a stem and a head, not as a block)
+        let share = |i: usize| (1.0 - middle(i) / (r * r)).max(0.05);
+        let (mut all, mut most) = (0f32, 0f32);
         for &i in &into {
+            all += share(i);
+            most = most.max(share(i));
+        }
+        for &i in &into {
+            let w = share(i);
+            let each = amount * w / all;
             self.rho[i] += each;
-            self.heat[i] += each * heat.clamp(0.0, 1.0);
+            self.heat[i] += each * heat.clamp(0.0, 1.0) * (0.3 + 0.7 * w / most);
         }
         // (the cells that hold any now take these in)
         if self.mass <= 0.0 {
@@ -675,14 +703,14 @@ impl GasVolume {
     }
 
     /// Move the grid after what it holds: where gas has come to within a
-    /// few cells of one side, the grid is shifted that way by as many
-    /// whole cells as hold next to nothing on the other (a puff that
-    /// rises leaves a thin tail, which is let go).
+    /// few cells of one side and there is more room on the other, the
+    /// grid is shifted that way by half the difference - whole cells that
+    /// hold next to nothing (a puff that rises leaves a thin tail, which
+    /// is let go).
     fn follow(&mut self) {
         if self.mass <= 0.0 {
             return;
         }
-        const MOST: usize = 10;
         // (A grid went after its gas once the gas was within four cells
         // of a side - the four over which what is shown of a puff is
         // faded toward its sides (`gather_level`) - and let go of as
@@ -695,24 +723,29 @@ impl GasVolume {
         for a in 0..3 {
             let n = GAS_DIMS[a];
             // (how many layers from one end hold no more than can be
-            // spared)
-            let few = |from_low: bool| -> usize {
+            // spared - the room there is at that end)
+            let few = |from_low: bool| -> isize {
                 let mut sum = 0f32;
-                (0..MOST)
+                (0..2 * NEAR)
                     .take_while(|&k| {
                         sum += self.layers[a][if from_low { k } else { n - 1 - k }];
                         sum <= spare
                     })
-                    .count()
+                    .count() as isize
             };
-            let (near_high, near_low) = (n - self.hi[a] < NEAR, self.lo[a] < NEAR);
-            if near_high && !near_low || near_high && self.layers[a][..4].iter().sum::<f32>() <= spare {
-                by[a] = few(true) as isize;
-            } else if near_low && self.layers[a][n - 4..].iter().sum::<f32>() <= spare {
-                by[a] = -(few(false) as isize);
-            }
-            if by[a].abs() < 2 {
-                by[a] = 0;
+            // (By all the room at the far end, at first, whenever any gas
+            // at all was within eight cells of the near one: a plume
+            // drawn out taller than twenty-four cells - its middle is the
+            // hotter, and goes up the faster - was then near both ends,
+            // and its grid went up ten cells in one step and down ten in
+            // the next, for as long as it stood: its top in the cells
+            // that are shown faintly every other step, and out of them
+            // the next.)
+            let (below, above) = (few(true), few(false));
+            if above < NEAR as isize && below - above >= 4 {
+                by[a] = (below - above) / 2;
+            } else if below < NEAR as isize && above - below >= 4 {
+                by[a] = -((above - below) / 2);
             }
         }
         if by == [0; 3] {
@@ -802,9 +835,13 @@ pub struct GasShot {
     /// the same two as they were a step ago, for the same place in the
     /// world.
     pub cells: Arc<[u8]>,
-    /// Four bytes a cell: its colour, and 255 if any cell of its block
-    /// of four each way, or beside that block, holds any (0: a ray may
-    /// pass the whole block by).
+    /// Four bytes a cell: its colour, and the most there is within
+    /// [`near_cells`] of the cell, now or a step ago, as the first byte
+    /// of `cells` has it (a cube of gas is drawn by the gas up to a metre
+    /// and more to one side of it: whoever looks for cubes looks where
+    /// this says there can be one) - 1 at the least if any cell of its
+    /// block of four each way, or near that block, holds any, and 0 if
+    /// none does: a ray may pass the whole block by.
     pub tints: Arc<[u8]>,
 }
 
@@ -828,6 +865,7 @@ impl Plugin for GasPlugin {
         sim.world.insert_resource(GasEye::default());
         sim.world.insert_resource(Shown::default());
         sim.world.insert_resource(GasStats::default());
+        sim.world.insert_resource(GasHurry::default());
         sim.world.insert_resource(Every(every));
         sim.world.register::<GasVolume>();
         sim.on_step(StepSet::After, step);
@@ -848,6 +886,7 @@ fn step(world: &mut World) {
             *world.resource_mut::<GasStats>() = GasStats::default();
             return;
         }
+        let shown_ms = world.resource::<GasStats>().shown_ms;
         let t0 = std::time::Instant::now();
         let kinds = world.resource::<GasKinds>();
         let wind = world.resource::<GasWind>().0;
@@ -882,6 +921,7 @@ fn step(world: &mut World) {
             stats.cells += ((v.hi[0] - v.lo[0]) * (v.hi[1] - v.lo[1]) * (v.hi[2] - v.lo[2])) as u32;
         }
         stats.step_ms = t0.elapsed().as_secs_f32() * 1e3;
+        stats.shown_ms = shown_ms;
         *world.resource_mut::<GasStats>() = stats;
     }
     for e in gone {
@@ -996,6 +1036,18 @@ fn lit_of(ext: &[f32], lo: [usize; 3], hi: [usize; 3], cell_m: f32, sun: [f32; 3
     lit
 }
 
+/// A layer of a puff's cells across one axis, for the grid it is being
+/// gathered into: the cells of that grid it lies in along the axis -
+/// `n` of them from `first` (none: it is outside the grid) - and how much
+/// of each it takes up; and how much of it is shown for how near the
+/// puff's own side it is (`side`).
+struct Layer {
+    first: usize,
+    n: usize,
+    part: [f32; 5],
+    side: f32,
+}
+
 /// The least that shows of what a metre of a cell hides: what its byte
 /// rounds to one for. The same for cells of every size.
 /// (It was a density, at first, and less for the wider cells: thin smoke
@@ -1010,70 +1062,31 @@ const SHOWN_LEAST: f32 = SHOWN_FULL * (0.5 / 255.0) * (0.5 / 255.0);
 /// hides, and that times its colour. (The light is worked out after:
 /// `lit_of`.)
 fn gather_level(cell: i64, origin: [i64; 3], puffs: &[&GasVolume], kinds: &GasKinds) -> (Level, Vec<[f32; 3]>) {
-    let n = GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2];
-    let far = [0, 1, 2].map(|a| origin[a] + GAS_DIMS[a] as i64 * cell);
-    let mut ext: Vec<f32> = vec![0.0; n];
-    let mut tint: Vec<[f32; 3]> = vec![[0.0; 3]; n];
-    for v in puffs {
-        let Some(kind) = kinds.kinds.get(v.kind as usize) else { continue };
-        if v.mass <= 0.0 {
-            continue;
-        }
-        // (where the puff's cells that hold any lie, voxels)
-        let (plo, phi) = ([0, 1, 2].map(|a| v.origin[a] + v.lo[a] as i64 * v.cell), [0, 1, 2].map(|a| v.origin[a] + v.hi[a] as i64 * v.cell));
-        if (0..3).any(|a| phi[a] <= origin[a] || plo[a] >= far[a]) {
-            continue;
-        }
-        // A puff's cell goes into the cells of this grid it lies in, by
-        // how much of each it takes up. (The two are any size to one
-        // another: a puff's are a metre or four, this grid's a metre,
-        // three, nine or twenty-seven.)
-        for z in v.lo[2]..v.hi[2] {
-            for y in v.lo[1]..v.hi[1] {
-                for x in v.lo[0]..v.hi[0] {
-                    let r = v.rho[at(x, y, z)];
-                    if r <= 0.0 {
-                        continue;
-                    }
-                    let p = [v.origin[0] + x as i64 * v.cell, v.origin[1] + y as i64 * v.cell, v.origin[2] + z as i64 * v.cell];
-                    // (What reaches a puff's own sides is about to be
-                    // lost by them: shown the fainter the nearer a side
-                    // it is, over four cells. Shown in full, the thin
-                    // dust of eight blasts stood in the air as a box.)
-                    let edge = [x, y, z].iter().zip(GAS_DIMS).map(|(&c, n)| c.min(n - 1 - c)).min().unwrap();
-                    let e = r * (edge as f32 / 4.0).min(1.0) * kind.thick;
-                    let c0 = [0, 1, 2].map(|a| (p[a] - origin[a]).div_euclid(cell));
-                    let c1 = [0, 1, 2].map(|a| (p[a] + v.cell - 1 - origin[a]).div_euclid(cell));
-                    // (how much of the cell `q` of this grid along axis
-                    // `a` the puff's cell takes up)
-                    let part = |a: usize, q: i64| {
-                        let (lo, hi) = (origin[a] + q * cell, origin[a] + (q + 1) * cell);
-                        ((p[a] + v.cell).min(hi) - p[a].max(lo)) as f32 / cell as f32
-                    };
-                    for qz in c0[2]..=c1[2] {
-                        for qy in c0[1]..=c1[1] {
-                            for qx in c0[0]..=c1[0] {
-                                let q = [qx, qy, qz];
-                                if (0..3).all(|a| q[a] >= 0 && (q[a] as usize) < GAS_DIMS[a]) {
-                                    let i = at(q[0] as usize, q[1] as usize, q[2] as usize);
-                                    let e = e * part(0, qx) * part(1, qy) * part(2, qz);
-                                    ext[i] += e;
-                                    for k in 0..3 {
-                                        tint[i][k] += e * kind.colour[k];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // the cells that hold enough to be seen
+    // Many puffs: gathered a few at a time side by side, and the lots
+    // added up. (The grids are gathered side by side already, one to a
+    // thread; there are four of them, and more threads than that.)
+    let (ext, tint, tlo, thi) = if puffs.len() >= 8 {
+        use rayon::prelude::*;
+        puffs
+            .par_chunks(puffs.len().div_ceil(4))
+            .map(|some| gather_some(cell, origin, some, kinds))
+            .reduce_with(|mut a, b| {
+                a.0.iter_mut().zip(&b.0).for_each(|(a, b)| *a += b);
+                a.1.iter_mut().zip(&b.1).for_each(|(a, b)| (0..3).for_each(|k| a[k] += b[k]));
+                (a.0, a.1, [0, 1, 2].map(|k| a.2[k].min(b.2[k])), [0, 1, 2].map(|k| a.3[k].max(b.3[k])))
+            })
+            .unwrap()
+    } else {
+        gather_some(cell, origin, puffs, kinds)
+    };
+    // the cells that hold enough to be seen (of those a puff reaches:
+    // all 92,000 of each grid were looked at for it, at first, every
+    // step of the gas)
     let (mut lo, mut hi) = ([usize::MAX; 3], [0usize; 3]);
-    for z in 0..GAS_DIMS[2] {
-        for y in 0..GAS_DIMS[1] {
-            for x in 0..GAS_DIMS[0] {
+    let reach = |a: usize| if tlo[a] < thi[a] { tlo[a] as usize..thi[a] as usize } else { 0..0 };
+    for z in reach(2) {
+        for y in reach(1) {
+            for x in reach(0) {
                 if ext[at(x, y, z)] >= SHOWN_LEAST {
                     let c = [x, y, z];
                     for a in 0..3 {
@@ -1088,6 +1101,103 @@ fn gather_level(cell: i64, origin: [i64; 3], puffs: &[&GasVolume], kinds: &GasKi
         (lo, hi) = ([0; 3], [0; 3]);
     }
     (Level { origin, ext, lit: Vec::new(), lo, hi }, tint)
+}
+
+/// What `gather_level` gathers of some puffs: of each cell of the grid
+/// how much a metre of what they have put in it hides, and that times
+/// its colour; and the cells they reach, each way (from, up to).
+#[allow(clippy::type_complexity)]
+fn gather_some(cell: i64, origin: [i64; 3], puffs: &[&GasVolume], kinds: &GasKinds) -> (Vec<f32>, Vec<[f32; 3]>, [i64; 3], [i64; 3]) {
+    let n = GAS_DIMS[0] * GAS_DIMS[1] * GAS_DIMS[2];
+    let far = [0, 1, 2].map(|a| origin[a] + GAS_DIMS[a] as i64 * cell);
+    let mut ext: Vec<f32> = vec![0.0; n];
+    let mut tint: Vec<[f32; 3]> = vec![[0.0; 3]; n];
+    // (the cells any puff reaches, each way)
+    let (mut tlo, mut thi) = ([i64::MAX; 3], [i64::MIN; 3]);
+    for v in puffs {
+        let Some(kind) = kinds.kinds.get(v.kind as usize) else { continue };
+        if v.mass <= 0.0 {
+            continue;
+        }
+        // (where the puff's cells that hold any lie, voxels)
+        let (plo, phi) = ([0, 1, 2].map(|a| v.origin[a] + v.lo[a] as i64 * v.cell), [0, 1, 2].map(|a| v.origin[a] + v.hi[a] as i64 * v.cell));
+        if (0..3).any(|a| phi[a] <= origin[a] || plo[a] >= far[a]) {
+            continue;
+        }
+        for a in 0..3 {
+            tlo[a] = tlo[a].min((plo[a] - origin[a]).div_euclid(cell).max(0));
+            thi[a] = thi[a].max(((phi[a] - 1 - origin[a]).div_euclid(cell) + 1).min(GAS_DIMS[a] as i64));
+        }
+        // A puff's cell goes into the cells of this grid it lies in, by
+        // how much of each it takes up. (The two are any size to one
+        // another: a puff's are a metre or four, this grid's a metre,
+        // three, nine or twenty-seven.) Which those are, and how much of
+        // each, is the same for every cell of a layer of the puff across
+        // an axis: worked out once for each layer, each way.
+        // (Worked out for every cell by itself - six divisions and nine
+        // more for its parts - gathering the smoke of thirty blasts was
+        // 2.5 ms of every step of the simulation, and 11 ms of one.)
+        let layers: [Vec<Layer>; 3] = [0, 1, 2].map(|a| {
+            (v.lo[a]..v.hi[a])
+                .map(|c| {
+                    let p = v.origin[a] + c as i64 * v.cell;
+                    let (c0, c1) = ((p - origin[a]).div_euclid(cell), (p + v.cell - 1 - origin[a]).div_euclid(cell));
+                    let mut l = Layer { first: c0.max(0) as usize, n: 0, part: [0.0; 5], side: c.min(GAS_DIMS[a] - 1 - c).min(4) as f32 / 4.0 };
+                    for q in c0.max(0)..=c1.min(GAS_DIMS[a] as i64 - 1).min(c0.max(0) + 4) {
+                        let (lo, hi) = (origin[a] + q * cell, origin[a] + (q + 1) * cell);
+                        l.part[l.n] = ((p + v.cell).min(hi) - p.max(lo)) as f32 / cell as f32;
+                        l.n += 1;
+                    }
+                    // (`side`: what reaches a puff's own sides is about
+                    // to be lost by them: shown the fainter the nearer a
+                    // side it is, over four cells. Shown in full, the
+                    // thin dust of eight blasts stood in the air as a
+                    // box.)
+                    l
+                })
+                .collect()
+        });
+        let tinted = kind.colour.map(|c| c * kind.thick);
+        for z in v.lo[2]..v.hi[2] {
+            let lz = &layers[2][z - v.lo[2]];
+            for y in v.lo[1]..v.hi[1] {
+                let ly = &layers[1][y - v.lo[1]];
+                if lz.n == 0 || ly.n == 0 {
+                    continue;
+                }
+                for x in v.lo[0]..v.hi[0] {
+                    let r = v.rho[at(x, y, z)];
+                    if r <= 0.0 {
+                        continue;
+                    }
+                    let lx = &layers[0][x - v.lo[0]];
+                    let r = r * lx.side.min(ly.side).min(lz.side);
+                    for kz in 0..lz.n {
+                        for ky in 0..ly.n {
+                            let (row, share) = (at(0, ly.first + ky, lz.first + kz), r * lz.part[kz] * ly.part[ky]);
+                            for kx in 0..lx.n {
+                                let (i, r) = (row + lx.first + kx, share * lx.part[kx]);
+                                ext[i] += r * kind.thick;
+                                for k in 0..3 {
+                                    tint[i][k] += r * tinted[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (ext, tint, tlo, thi)
+}
+
+/// How many cells from a cell of this edge (voxels) the gas a cube is
+/// drawn by can be: whoever draws them looks at the gas up to a metre and
+/// a third from a cube's middle, and reads what a cell says between that
+/// cell and the next. (And so many cells about those that hold any are
+/// given with them.)
+const fn near_cells(cell: i64) -> usize {
+    if cell < 32 { 2 } else { 1 }
 }
 
 /// What whoever draws the gas is given of a level: as it stands (`now`,
@@ -1129,10 +1239,12 @@ fn shot_of(
     if !any {
         return None;
     }
-    // (... and those beside them, which are read too where what is drawn
-    // is worked out between one cell and the next)
-    let lo = [0, 1, 2].map(|a| (lo[a] - 1).max(0) as usize);
-    let hi = [0, 1, 2].map(|a| (hi[a] + 1).min(dims[a]) as usize);
+    // (... and those near them: read too where what is drawn is worked
+    // out between one cell and the next, and where a cube is looked for
+    // by the gas to one side of it)
+    let near = near_cells(cell);
+    let lo = [0, 1, 2].map(|a| (lo[a] - near as i64).max(0) as usize);
+    let hi = [0, 1, 2].map(|a| (hi[a] + near as i64).min(dims[a]) as usize);
     let enc = |e: f32| ((e.max(0.0) / SHOWN_FULL).sqrt() * 255.0).round().clamp(0.0, 255.0) as u8;
     let byte = |l: f32| (l * 255.0).round().clamp(0.0, 255.0) as u8;
     let mut cells = vec![0u8; n * 4];
@@ -1143,6 +1255,8 @@ fn shot_of(
     let blocks = GAS_DIMS.map(|d| d.div_ceil(BLOCK));
     let mut held = vec![false; blocks[0] * blocks[1] * blocks[2]];
     let mut some = false;
+    // (the most there is in each cell, now or then, as its byte)
+    let mut most = vec![0u8; n];
     for z in lo[2]..hi[2] {
         for y in lo[1]..hi[1] {
             for x in lo[0]..hi[0] {
@@ -1173,8 +1287,9 @@ fn shot_of(
                 }
                 if b > 0 || b0 > 0 {
                     some = true;
+                    most[i] = b.max(b0);
                     let c = [x, y, z];
-                    let (b0, b1) = ([0, 1, 2].map(|a| c[a].saturating_sub(1) / BLOCK), [0, 1, 2].map(|a| ((c[a] + 1).min(GAS_DIMS[a] - 1)) / BLOCK));
+                    let (b0, b1) = ([0, 1, 2].map(|a| c[a].saturating_sub(near) / BLOCK), [0, 1, 2].map(|a| ((c[a] + near).min(GAS_DIMS[a] - 1)) / BLOCK));
                     for bz in b0[2]..=b1[2] {
                         for by in b0[1]..=b1[1] {
                             for bx in b0[0]..=b1[0] {
@@ -1189,15 +1304,38 @@ fn shot_of(
     if !some {
         return None;
     }
+    // The most there is within `near` cells of each: along one axis
+    // after another.
+    let step = [1, GAS_DIMS[0], GAS_DIMS[0] * GAS_DIMS[1]];
+    for a in 0..3 {
+        let from = most.clone();
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    let (i, c) = (at(x, y, z), [x, y, z][a]);
+                    let mut m = from[i];
+                    for k in 1..=near {
+                        if c >= lo[a] + k {
+                            m = m.max(from[i - k * step[a]]);
+                        }
+                        if c + k < hi[a] {
+                            m = m.max(from[i + k * step[a]]);
+                        }
+                    }
+                    most[i] = m;
+                }
+            }
+        }
+    }
     // A cell that holds none has the colour of those beside it that do:
     // what is drawn is worked out between one cell and the next, and the
-    // edge of a puff is not to go dark for it. (And it is told whether a
-    // ray may pass its block by.)
+    // edge of a puff is not to go dark for it. (And it is told how much
+    // there is near it, and whether a ray may pass its block by.)
     for z in lo[2]..hi[2] {
         for y in lo[1]..hi[1] {
             for x in lo[0]..hi[0] {
                 let i = at(x, y, z);
-                tints[4 * i + 3] = if held[x / BLOCK + blocks[0] * (y / BLOCK + blocks[1] * (z / BLOCK))] { 255 } else { 0 };
+                tints[4 * i + 3] = if held[x / BLOCK + blocks[0] * (y / BLOCK + blocks[1] * (z / BLOCK))] { most[i].max(1) } else { 0 };
                 if cells[4 * i] > 0 || tints[4 * i + 3] == 0 {
                     continue;
                 }
@@ -1253,6 +1391,13 @@ fn extract(world: &mut World) {
         *shown = Shown::default();
         return;
     }
+    // (late, and another step to follow at once: what was shown last
+    // stands - see `GasHurry`)
+    if world.resource::<GasHurry>().0 && !shown.now.is_empty() {
+        out.0.gases.clone_from(&shown.shots);
+        return;
+    }
+    let t0 = std::time::Instant::now();
     let puffs: Vec<&GasVolume> = volumes.iter().map(|(_, v)| v).collect();
     // about the eye - or, if nobody has said where that is, about the
     // middle of the gas there is
@@ -1356,6 +1501,7 @@ fn extract(world: &mut World) {
     shown.puffs = key;
     shown.corners = corners;
     out.0.gases.clone_from(&shown.shots);
+    world.resource_mut::<GasStats>().shown_ms = t0.elapsed().as_secs_f32() * 1e3;
 }
 
 /// The edge of the cells (voxels) for something `radius_m` across its

@@ -616,6 +616,9 @@ fn blast_test(
     let mut steps_all = 0u32;
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
+        // (the grids of gas that are shown: what making them took at
+        // the most, and in all)
+        let (mut shown_most, mut shown_all, mut shown_was) = (0f32, 0f32, -1f32);
         let (mut landed, mut loose) = (0usize, 0usize);
         // (of the dearest step: the chunks of the world it asked for,
         // and how long taking in what had come loose took of it)
@@ -638,14 +641,21 @@ fn blast_test(
             total += ms;
             late += (ms > 1000.0 / 60.0) as u32;
             phys_most = phys_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms);
-            gas_most = gas_most.max(sim.world.resource::<voxel_sim::gas::GasStats>().step_ms);
+            let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
+            gas_most = gas_most.max(g.step_ms);
+            shown_most = shown_most.max(g.shown_ms);
+            // (made again when it is another figure: every other step)
+            if g.shown_ms != shown_was {
+                shown_all += g.shown_ms;
+                shown_was = g.shown_ms;
+            }
         }
         steps_all += steps;
         let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
         let g = *sim.world.resource::<voxel_sim::gas::GasStats>();
         log::info!(
-            "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
-            total / steps.max(1) as f32, dearest.0, dearest.1, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
+            "{what}: {steps} steps, {:.2} ms a step, the dearest {worst:.1} ms ({} chunks asked for in it, {:.1} ms taking in what came loose), {late} over a sixtieth of a second | physics at most {phys_most:.1} ms, gases {gas_most:.1} ms and their grids to show {shown_most:.1} ms ({:.2} ms a step) | {} bodies ({} awake), {} contacts, {} chunks held, {} puffs over {} cells | {landed} pieces and {loose} whole things came loose",
+            total / steps.max(1) as f32, dearest.0, dearest.1, shown_all / steps.max(1) as f32, p.bodies, p.awake, p.contacts, p.chunks, g.volumes, g.cells,
         );
     };
     for k in 0..n {

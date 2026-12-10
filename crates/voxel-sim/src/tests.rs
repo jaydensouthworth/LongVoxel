@@ -1506,7 +1506,12 @@ fn one_puff_too_many_is_let_go_not_dropped() {
 
 #[test]
 fn a_grid_goes_after_its_gas_before_the_gas_is_at_its_side() {
-    let mut sim = gas_sim(GasKind { rise: 4.0, ..still() }, 1 << 20);
+    // (A ball two cells through is not so hot at its rim as at its
+    // middle - `GasVolume::add` - and its middle goes up the faster: a
+    // gas that never cooled would be drawn out into a column taller than
+    // its grid, which can go after its head only by letting go of its
+    // tail. This one cools as smoke does, a little.)
+    let mut sim = gas_sim(GasKind { rise: 4.0, cool: 0.1, ..still() }, 1 << 20);
     gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 60.0, 2.0, 1.0);
     // The four cells next to a side are shown the fainter the nearer the
     // side: gas that rose into them dimmed, and came back at full
@@ -1522,8 +1527,112 @@ fn a_grid_goes_after_its_gas_before_the_gas_is_at_its_side() {
         most = most.max(top / v.mass);
     }
     let (m, y, ..) = gas_state(&sim);
-    assert!(y > 30.0 && m > 50.0, "it went up, and most of it came along: {y:.1} m, {m:.1}");
+    assert!(y > 14.0 && m > 50.0, "it went up, and most of it came along: {y:.1} m, {m:.1}");
     assert!(most < 0.02, "the most of it ever in the four cells under the top: {most}");
+}
+
+#[test]
+fn a_grid_that_has_gone_after_its_gas_does_not_go_back() {
+    // A column drawn out taller than the room a grid has between the
+    // cells near its top and those near its bottom: the grid went up ten
+    // cells after its head in one step and down ten after its tail in
+    // the next, for as long as the column stood.
+    let mut sim = gas_sim(GasKind { rise: 4.0, cool: 0.1, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.0, 2.0, 0.0), 60.0, 2.0, 1.0);
+    let mut was = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin[1];
+    let (mut ups, mut downs) = (0, 0);
+    for _ in 0..900 {
+        sim.step();
+        let now = sim.world.read::<GasVolume>().iter().next().unwrap().1.origin[1];
+        ups += (now > was) as u32;
+        downs += (now < was) as u32;
+        was = now;
+    }
+    assert!(ups >= 2, "the grid went up after it: {ups} times");
+    assert_eq!(downs, 0, "and never back down");
+}
+
+#[test]
+fn a_ball_of_gas_is_thickest_and_hottest_at_its_middle_and_rounds_over_as_it_rises() {
+    let mut sim = gas_sim(GasKind { rise: 3.0, cool: 0.3, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 10.5, 0.5), 2000.0, 8.0, 1.0);
+    let at = |sim: &Sim, x: f64, y: f64| sim.world.read::<GasVolume>().iter().next().unwrap().1.density_at([x / v, y / v, 0.5 / v]) as f64;
+    let (middle, rim) = (at(&sim, 0.5, 10.5), at(&sim, 6.5, 10.5));
+    assert!(middle > 2.0 * rim && rim > 0.0, "more of it at the middle than six metres out: {middle} and {rim}");
+    let (m0, ..) = gas_state(&sim);
+    assert!((m0 - 2000.0).abs() < 1.0, "and all of it there: {m0}");
+    // (how high the gas over a place stands, taken all together)
+    let height = |sim: &Sim, x: f64| {
+        let (mut sum, mut all) = (0.0, 0.0);
+        for y in 0..80 {
+            let r = at(sim, x, y as f64 + 0.5);
+            sum += r * (y as f64 + 0.5);
+            all += r;
+        }
+        sum / all.max(1e-9)
+    };
+    let (middle0, rim0) = (height(&sim, 0.5), height(&sim, 5.5));
+    run(&mut sim, 120);
+    let (middle1, rim1) = (height(&sim, 0.5), height(&sim, 5.5));
+    // As hot all through, it went up as a slab, flat on top; with the
+    // middle the hotter, the middle goes up first.
+    assert!(rim1 > rim0 + 1.0, "it has gone up five metres out: from {rim0:.1} m to {rim1:.1}");
+    assert!(middle1 - middle0 > rim1 - rim0 + 0.8, "and further at the middle: {:.1} m for {:.1}", middle1 - middle0, rim1 - rim0);
+}
+
+#[test]
+fn what_is_shown_says_how_much_gas_there_is_near_each_cell() {
+    let mut sim = gas_sim(GasKind { spread: 0.1, ..still() }, 1 << 20);
+    let v = VOXEL_M as f64;
+    sim.world.insert_resource(gas::GasEye(Some([0.0, 6.0 / v, 0.0])));
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 6.5, 0.5), 60.0, 2.0, 0.0);
+    run(&mut sim, 2);
+    let i = |c: [usize; 3]| 4 * (c[0] + GAS_DIMS[0] * (c[1] + GAS_DIMS[1] * c[2]));
+    for (g, near) in shots(&sim).iter().zip([2usize, 1, 1, 1]) {
+        let mut some = 0;
+        for z in 0..GAS_DIMS[2] {
+            for y in 0..GAS_DIMS[1] {
+                for x in 0..GAS_DIMS[0] {
+                    let here = g.cells[i([x, y, z])].max(g.cells[i([x, y, z]) + 2]);
+                    if here == 0 {
+                        continue;
+                    }
+                    some += 1;
+                    // (whoever looks for cubes of gas looks wherever this
+                    // says there is enough near: a cube is drawn by the
+                    // gas up to a metre and more to one side of it)
+                    for (dx, dy, dz) in [(near, 0, 0), (0, near, 0), (0, 0, near), (near, near, near)] {
+                        for sign in [-1i64, 1] {
+                            let c = [x as i64 + sign * dx as i64, y as i64 + sign * dy as i64, z as i64 + sign * dz as i64];
+                            if (0..3).all(|a| c[a] >= 0 && c[a] < GAS_DIMS[a] as i64) {
+                                let said = g.tints[i(c.map(|c| c as usize)) + 3];
+                                assert!(said >= here, "grid {}: {said} said {near} cells from a cell that holds {here}", g.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(some > 0, "grid {} holds some", g.id);
+        // (and far from all of it: nothing, and a ray may pass by)
+        assert_eq!(g.tints[i([1, 1, 1]) + 3], 0, "grid {}: a corner of it", g.id);
+    }
+}
+
+#[test]
+fn what_is_shown_is_not_made_anew_for_a_step_with_another_at_its_heels() {
+    let mut sim = gas_sim(GasKind { rise: 2.0, ..still() }, 1 << 20);
+    gas::emit(&mut sim.world, 0, DVec3::new(0.5, 6.5, 0.5), 60.0, 2.0, 1.0);
+    run(&mut sim, 4);
+    let before = shots(&sim)[0].version;
+    // (the simulation's thread is late, and says so: `runner`)
+    sim.world.insert_resource(gas::GasHurry(true));
+    run(&mut sim, 4);
+    assert_eq!(shots(&sim)[0].version, before, "late: what was shown stands");
+    sim.world.insert_resource(gas::GasHurry(false));
+    run(&mut sim, 2);
+    assert_ne!(shots(&sim)[0].version, before, "caught up: the gas as it is now");
 }
 
 #[test]

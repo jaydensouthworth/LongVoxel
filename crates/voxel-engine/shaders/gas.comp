@@ -18,14 +18,19 @@
 // squares the size of the cells: a metre, four, sixteen, as the grids
 // then were.)
 //
-// And each ray's first cube of gas is found here (see weather.glsl for
-// what a cube is): gas.frag, which draws the cubes pixel by pixel, takes
-// for each pixel the nearest that its own ray meets of the cubes the
-// four rays about it found.
+// And where each ray comes to its first cube of gas is found here (see
+// weather.glsl for what a cube is): gas.frag, which draws the cubes pixel
+// by pixel, walks each pixel's own ray through them from where the rays
+// about it say - a step or two, most of them.
 //   (Every pixel walked its own ray through the cubes, at first, from
 // where the gas thickened: most of them cubes that are not there, in
 // smoke that is lumps and gaps - 0.33 to 0.48 ms of a frame for one
-// blast's smoke from 24 m.)
+// blast's smoke from 24 m. Then each of these rays found its first cube
+// and said which it was, and a pixel was given the nearest that its own
+// ray met of the four the rays about it had found: a cube with a ray
+// through no more than its corner had notches four pixels wide, and a
+// face came and went whole in a frame as a ray's first cube became
+// another.)
 //
 // Run only while there is gas; see gas.rs.
 
@@ -43,28 +48,21 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D lightOut;
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D frontOut;
 layout(set = 1, binding = 5, rgba32f) uniform writeonly image2D depthOut;
-layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D cubeOut;
 
-// A cube can be within half a step of a place where the gas hides this
-// share of the least that is asked for one anywhere (it is looked for
+// A cube can be where the most the gas hides within a cell or two is
+// more than the least that is asked for one anywhere (it is looked for
 // by the gas a metre and more to one side of it: weather.glsl,
-// gasCubeIs). A ray looks for
-// its first cube from the first such place it comes to, and as far on
-// from there as so many cubes are wide: every cube on its way, so that
-// two rays through one cube both find it - and the last of that stretch
-// fainter, so that where one ray's look ends and the next one's does not
-// no cube is cut off.
-//   (Looked for only about the places where the gas hid a good share of
-// what the lumps asked at that very place: half a step on - a metre, in
-// the cells of three - they ask a third of it or three times it. And then
-// every cube, but no more than 32 of them a ray. Either way a cube was
-// found by one ray and missed by the next, and drawn about the one: in
-// squares, eight pixels wide.)
-// (In cells of three metres and more the gas a metre off is much what it
-// is here: a larger share.)
-const float CUBES_FROM = 0.4, CUBES_FROM_WIDE = 0.7;
-const float LOOK_CUBES = 20.0;
-const int LOOKS = 80;
+// gasCubeIs) - which each cell says of itself (voxel-sim's gas.rs,
+// `GasShot::tints`). A ray looks at every cube on its way through such
+// places until it comes to one that is there, and at no more than LOOKS
+// of them.
+//   (Looked for where the gas at the ray's own places, a cell apart, hid
+// a good share of what is asked, and as far on from the first of those
+// as twenty cubes are wide: a cube that reads its gas a metre to one
+// side was found by one ray and not by the next, and by the same ray in
+// one frame and not in the next - whole faces, and slabs thirty pixels by
+// a hundred, there and gone in a frame with the gas standing still.)
+const int LOOKS = 64;
 
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -79,13 +77,9 @@ void main() {
     float through = 1.0;    // how much still shows through
     vec3 light = vec3(0.0); // the gas's light gathered so far
     float m1 = 0.0, m2 = 0.0;
-    float met = 0.0;     // the first cube: how far off the middle of the ray's way through it is (0: none yet)
-    float tHit = 0.0;    // ... and how far off the ray comes to it
+    float tHit = 0.0;    // the first cube: how far off the ray comes to its place (0: none yet)
     float tLooked = 0.0; // how far cubes have been looked for
-    float tFrom = -1.0;  // ... and from where, and how far on at the most
-    float tUpto = 0.0;
     int looks = 0;
-    vec4 cube = vec4(0.0);
     vec4 front = vec4(0.0);
     float far = gasCubeFar();
     // (towards the sun its thin parts are bright)
@@ -119,62 +113,67 @@ void main() {
             vec3 p = rd * t;
             vec3 uvw = gasUvw(g, p);
             vec4 cells = textureLod(gasSmooth, uvw, 0.0);
-            if (cells.r + cells.b <= 0.0) {
-                // None here. And if none in this block of four cells each
-                // way, nor beside it (the tints' fourth byte): on to the
+            bool none = cells.r + cells.b <= 0.0;
+            // (the cell's colour, and what gas there is near it: read
+            // where either is wanted)
+            // (no cube is looked for behind gas that hides all but a
+            // thirtieth of it: from inside a cloud, none at all)
+            bool looking = tHit <= 0.0 && looks < LOOKS && t >= tWas && through > 0.03;
+            vec4 tints = vec4(0.0);
+            if (none || looking) tints = textureLod(gasSmooth, uvw + GAS_TINTS, 0.0);
+            if (none && tints.a <= 0.0) {
+                // None here, and none in this block of four cells each
+                // way, nor near it (the tints' fourth byte): on to the
                 // block's far side, by whole steps.
-                float skip = 1.0;
-                if (textureLod(gasSmooth, uvw + GAS_TINTS, 0.0).a <= 0.0) {
-                    vec3 c = (p - low) / cell;
-                    vec3 tx = ((floor(c * 0.25) + pos) * (4.0 * cell) + low) * inv;
-                    skip = max(ceil((min(tx.x, min(tx.y, tx.z)) - t) / step), 1.0);
-                }
-                t += skip * step;
+                vec3 c = (p - low) / cell;
+                vec3 tx = ((floor(c * 0.25) + pos) * (4.0 * cell) + low) * inv;
+                t += max(ceil((min(tx.x, min(tx.y, tx.z)) - t) / step), 1.0) * step;
                 continue;
-            }
-            vec2 e = gasNow(cells, g);
-            // The cubes of this stretch of the ray, one by one: is one
-            // of them there? (Looked for in the finest grid that reaches
-            // the place, by all it holds.)
-            if (met <= 0.0 && t >= tWas && e.x * GAS_CUBE_GAIN[g] > (g == 0 ? CUBES_FROM : CUBES_FROM_WIDE) * GAS_CUBE_LO && looks < LOOKS) {
-                if (tFrom < 0.0) {
-                    tFrom = max(t - 0.5 * step, 0.0);
-                    tUpto = tFrom + LOOK_CUBES * gasCubeNear(tFrom);
-                }
-                if (t - 0.5 * step < tUpto) {
-                    float tc = max(t - 0.5 * step, tLooked);
-                    tLooked = min(t + 0.5 * step, tUpto);
-                    for (; looks < LOOKS && tc < tLooked; looks++) {
-                        vec3 c0;
-                        float s = gasCubeOf(anchor + rd * (tc + 2e-3), tc, anchor, far, c0);
-                        vec3 lo = c0 - anchor;
-                        vec3 cn = (lo + (1.0 - pos) * s) * inv, cf = (lo + pos * s) * inv;
-                        float tIn = max(cn.x, max(cn.y, cn.z));
-                        tc = min(cf.x, min(cf.y, cf.z));
-                        int gc;
-                        vec3 mid;
-                        vec2 ec;
-                        float there = gasCubeIs(c0, s, anchor, ec, mid, gc)
-                            * (1.0 - smoothstep(0.6, 1.0, (tIn - tFrom) / (tUpto - tFrom)));
-                        if (there > 0.0) {
-                            tHit = max(tIn, 1e-3);
-                            met = max(0.5 * (max(tIn, 0.0) + tc), 1e-3);
-                            cube = vec4(textureLod(gasSmooth, gasUvw(gc, mid) + GAS_TINTS, 0.0).rgb, gasCubeSays(ec.y, there));
-                            // (what was gathered up to here is what
-                            // stands before it)
-                            front = vec4(light, 1.0 - through);
-                            break;
-                        }
-                    }
-                }
             }
             // (how much of this grid counts here: as gasShare, for a
             // place on a ray from the eye)
+            vec2 e = none ? vec2(0.0, 1.0) : gasNow(cells, g);
             e.x *= (1.0 - smoothstep(GAS_HAND, 1.0, t / tReach)) * (tWas > 0.0 ? smoothstep(GAS_HAND, 1.0, t / tWas) : 1.0);
+            // The cubes of this stretch of the ray, one by one: is one
+            // of them there? (Looked for in the finest grid that reaches
+            // the place.)
+            if (looking && tints.a * tints.a * pc.gasUpto[g].w * GAS_CUBE_GAIN[g] > GAS_CUBE_LO) {
+                float tc = max(t - 0.5 * step, tLooked);
+                tLooked = t + 0.5 * step;
+                for (; looks < LOOKS && tc < tLooked; looks++) {
+                    vec3 c0;
+                    float s = gasCubeOf(anchor + rd * (tc + 2e-3), tc, anchor, far, c0);
+                    vec3 lo = c0 - anchor;
+                    vec3 cf = (lo + pos * s) * inv;
+                    int gc;
+                    vec3 mid;
+                    vec2 ec;
+                    float lump;
+                    if (gasCubeIs(c0, s, anchor, far, ec, mid, gc, lump) > 0.0) {
+                        vec3 cn = (lo + (1.0 - pos) * s) * inv;
+                        tHit = max(max(cn.x, max(cn.y, cn.z)), 1e-3);
+                        // What stands before it: what was gathered up
+                        // to this stretch, and of this stretch as much
+                        // as lies before the cube. (Without that last,
+                        // the veil over a wall of cubes went up a step
+                        // wherever the wall crossed from one stretch of
+                        // the rays into the next: arcs across it, a
+                        // metre apart, seen from in the smoke.)
+                        float part = 1.0 - exp(-e.x * clamp(tHit - (t - 0.5 * step), 0.0, step));
+                        front = vec4(light + through * part * tints.rgb * gasLight(e.y, sunVeil, skyUp), 1.0 - through * (1.0 - part));
+                        break;
+                    }
+                    tc = max(min(cf.x, min(cf.y, cf.z)), tc + 1e-3);
+                }
+            }
+            if (none) {
+                t += step;
+                continue;
+            }
             float takes = 1.0 - exp(-e.x * step);
             if (takes > 1e-5) {
-                // (its colour: read again where it matters)
-                if (takes > 0.004 || tint == vec3(0.0)) tint = textureLod(gasSmooth, uvw + GAS_TINTS, 0.0).rgb;
+                // (its colour: taken again where it matters)
+                if (takes > 0.004 || tint == vec3(0.0)) tint = looking ? tints.rgb : textureLod(gasSmooth, uvw + GAS_TINTS, 0.0).rgb;
                 float w = through * takes;
                 light += w * tint * gasLight(e.y, sunVeil, skyUp);
                 m1 += w * t;
@@ -186,11 +185,19 @@ void main() {
     }
 
     float all = 1.0 - through;
-    if (all < 1e-4) {
+    if (all < 1e-4 && tHit <= 0.0) {
         imageStore(lightOut, at, vec4(0.0));
         imageStore(frontOut, at, vec4(0.0));
         imageStore(depthOut, at, vec4(0.0));
         return;
+    }
+    // (a cube out beyond the last of the gas - it is looked for by the
+    // gas to one side of it: its ray has that much gas at it, so that
+    // whoever lays the picture over a frame looks here)
+    if (tHit > 0.0 && all < 0.004) {
+        m1 += (0.004 - all) * tHit;
+        m2 += (0.004 - all) * tHit * tHit;
+        all = 0.004;
     }
     // (what a ray is let go with is taken off every ray: GAS_LEFT)
     float k = min(1.0 / (1.0 - GAS_LEFT), 1.0 / all);
@@ -204,10 +211,9 @@ void main() {
     // What stands before the first cube: nothing said of it by a ray
     // that met none (and so that what is read between four rays is of
     // those that did, each says whether it did).
-    if (met <= 0.0) front = vec4(0.0);
+    if (tHit <= 0.0) front = vec4(0.0);
     else if (front.a > 1e-4) front = vec4(aerialPerspective(front.rgb / front.a, rd, min(mean, tHit)) * front.a, front.a) * k;
-    imageStore(lightOut, at, vec4(light, float(met > 0.0)));
+    imageStore(lightOut, at, vec4(light, float(tHit > 0.0)));
     imageStore(frontOut, at, front);
-    imageStore(depthOut, at, vec4(m1, m2, all, met));
-    if (met > 0.0) imageStore(cubeOut, at, cube);
+    imageStore(depthOut, at, vec4(m1, m2, all, tHit));
 }
