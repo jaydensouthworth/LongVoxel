@@ -158,6 +158,10 @@ pub struct Sleep {
     /// Seconds it has been all but still.
     pub still_s: f32,
     pub asleep: bool,
+    /// Of rubble: where it was when it last stirred from its place, and
+    /// the seconds it has stayed there since ([`STAYS_S`]).
+    pub at: Option<Pose>,
+    pub stays_s: f32,
     /// Liquid stood within a metre of it when it was last looked for
     /// (every step it is awake, twice a second asleep): only then can
     /// any of it be seen through water from the air, and whoever draws
@@ -474,6 +478,39 @@ fn about(pos: DVec3, rot: Quat, lin: Vec3, ang: Vec3, shape: &VoxelShape, dt: f3
     )
 }
 
+/// Rubble that has stayed in its place so long (seconds) is asleep,
+/// whatever its speed is said to be: no further from where it was than
+/// `STAY_SLIP` (metres: half a voxel), no point of it further by its
+/// turning than `STAY_TURN` - what `rubble` asks of a thing that is to
+/// be written: that it lie still, not that it be slow.
+///
+/// A body sleeps when it is slow, and what is slow is told from the
+/// speed the last step left it with. A lump with a trunk written
+/// through it - felled trees pass through other rubble, and are written
+/// where they lie - is pushed out of the trunk's voxels one way by its
+/// points on the one side and the other way by those on the other; one
+/// at the foot of ground too steep to lie on is on the slope's plane
+/// at one step and on a cube that stands out of it at the next
+/// ([`meets`]). Neither goes anywhere, and neither is ever slow: a
+/// tenth of a metre a second and more, this way and that, for as long
+/// as it was looked at. (They were left bodies until they had been
+/// down twenty seconds, and then written though they moved - one or
+/// two lumps and trees of every thirty blasts' three thousand. What
+/// does not leave its place in a second is at rest, and is found so
+/// at once.)
+const STAYS_S: f32 = 1.0;
+const STAY_SLIP: f32 = 0.5 * VOXEL_M;
+const STAY_TURN: f32 = VOXEL_M;
+/// ... and rubble is slow enough to sleep at so many times the speed
+/// anything else is: a lump kept from rolling ([`unroll`]) on a
+/// hillside crept down it at seven hundredths of a metre a second,
+/// neither held nor let go, for as long as it was looked at.
+const RUBBLE_SLEEPS: f32 = 2.5;
+
+/// A long thing all of whose bearing is further over its middle than
+/// this (metres) hangs: see [`against_world`].
+const HANGS: f32 = 0.5;
+
 /// The steepest ground rubble comes to rest on: its rise over its run
 /// (a slope of some forty degrees - the benchmark's hillside is of
 /// thirty-three, and what a blast throws out is to lie on that).
@@ -588,6 +625,10 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     // (the body's balls: half a cell of its own each, whatever its cells
     // - or what the shape says: see `VoxelShape::ball`)
     let ball = b.shape.ball;
+    let start = out.len();
+    // (what a thing that has lost its hold rubs with, wherever it
+    // touches: `VoxelShape::slick`)
+    let grip = b.shape.grip;
     for (k, p) in b.shape.shell.iter().enumerate() {
         let w = rot * *p;
         let (met, n_met) = meets(win, org + w / VOXEL_M, ball / VOXEL_M, b.shape.rubble);
@@ -605,10 +646,28 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
                 // on what it lies on, not on what it leans against, nor
                 // on ground too steep to lie on: a trunk propped on a
                 // standing one slides off it)
-                (ma.friction * mb.friction).sqrt() * rubs * if n.y > 0.8 { b.shape.grip } else { 1.0 },
+                (ma.friction * mb.friction).sqrt() * rubs * if grip < 1.0 || n.y > 0.8 { grip } else { 1.0 },
                 ma.restitution.max(mb.restitution),
                 ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
             ));
+        }
+    }
+    // A pole does not hang. A felled tree touches the world at a few
+    // points of its trunk, three quarters of a metre apart along it:
+    // the edge of a crater's lip passes between two rings of them, the
+    // topmost comes to rest on the lip, and the tree hangs there by its
+    // top, straight down into the crater, swinging - for two minutes,
+    // in the run it was found in, and for good (2026-12-10; `lies`
+    // called it held, its one point being right over its middle). What
+    // bears a long thing up at points that are all well over its
+    // middle bears nothing a pole could hang by: it is let go, and
+    // falls until something under its middle meets it.
+    if b.shape.long {
+        let bears = |c: &Contact| c.n.y > 0.3 && c.sep0 <= 0.25 * VOXEL_M;
+        let hung = out[start..].iter().filter(|c| bears(c)).count();
+        if hung > 0 && out[start..].iter().filter(|c| bears(c)).all(|c| c.ra.y > HANGS) {
+            let rest: Vec<Contact> = out.drain(start..).filter(|c| !bears(c)).collect();
+            out.extend(rest);
         }
     }
     b.shape.shell.len() as u32
@@ -868,6 +927,15 @@ fn solve(contacts: &mut [Contact], bodies: &mut [Solid], h: f32, pull: bool) {
 /// the level and ten down a hillside of thirty-three degrees, and lies.
 /// (By twice its weight: one seen rolling ten metres and more on the
 /// level, out of the picture.)
+///
+/// (Tried, 2026-12-10: the hold growing with every second a lump has
+/// been awake past three, for those that bound on down the benchmark's
+/// hillside - of thirty blasts' three thousand pieces some sixty are
+/// still going sixteen seconds after their blast, the furthest fifty
+/// to a hundred metres down. It made little of it: fifty still going,
+/// as far. They do not roll, they bound - a slope of thirty-three
+/// degrees is all but as steep as earth rubs on earth - and each blast
+/// within three times its radius wakes them anew. Taken out again.)
 fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>, weigh: f32) {
     borne.clear();
     borne.resize(bodies.len(), 0.0);
@@ -1304,8 +1372,16 @@ fn step(world: &mut World) {
         pose.pos = b.pos;
         pose.rot = b.rot;
         let speed = b.lin.length() + b.ang.length() * b.shape.radius;
-        sleep.still_s = if speed < cfg.sleep_speed { sleep.still_s + dt } else { 0.0 };
-        if sleep.still_s > 0.5 {
+        sleep.still_s = if speed < cfg.sleep_speed * if b.shape.rubble { RUBBLE_SLEEPS } else { 1.0 } { sleep.still_s + dt } else { 0.0 };
+        if b.shape.rubble {
+            match sleep.at {
+                Some(at) if (b.pos - at.pos).length() as f32 <= STAY_SLIP && b.rot.angle_between(at.rot) * b.shape.radius <= STAY_TURN => {
+                    sleep.stays_s += dt
+                }
+                _ => (sleep.at, sleep.stays_s) = (Some(Pose { pos: b.pos, rot: b.rot }), 0.0),
+            }
+        }
+        if sleep.still_s > 0.5 || sleep.stays_s > STAYS_S {
             sleep.asleep = true;
             *vel = Velocity::default();
         } else {
@@ -1390,6 +1466,33 @@ pub fn lies(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Lies {
             widest = widest.max(turns[k] - turns[k - 1]);
         }
         out.over = widest < 200f32.to_radians();
+    }
+    out
+}
+
+/// What the body of `shape` at `pose` meets of the world, as a step has
+/// it meet it ([`meets`]): of each of its points that is within a voxel
+/// of something, where the point is from the body's middle (metres, as
+/// the body is turned), the way out of what it meets, the gap to it
+/// (voxels: under 0, it is in it), and how much less it rubs there than
+/// on a floor (under 1: it is the plane laid on ground too steep to lie
+/// on, not a voxel). For whoever would know why a body does not come to
+/// rest.
+pub fn touches(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Vec<(Vec3, Vec3, f32, f32)> {
+    let c = pose.pos / VOXEL_M as f64;
+    let (lo, hi) = about(pose.pos, pose.rot, Vec3::ZERO, Vec3::ZERO, shape, 0.0);
+    let win = voxels.window(lo, hi);
+    let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
+    let org = (c - base).as_vec3();
+    let rot = Mat3::from_quat(pose.rot);
+    let mut out = Vec::new();
+    if !win.any_solid {
+        return out;
+    }
+    for p in &shape.shell {
+        let w = rot * *p;
+        let (met, n_met) = meets(&win, org + w / VOXEL_M, shape.ball / VOXEL_M, shape.rubble);
+        out.extend(met[..n_met].iter().filter(|m| m.1 <= 1.0).map(|m| (w, m.0, m.1, m.3)));
     }
     out
 }

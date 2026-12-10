@@ -3032,3 +3032,76 @@ fn a_roof_with_nothing_under_it_comes_down() {
     assert_eq!(edits.voxel([0, -2, 0]), 0, "the middle of the span is gone");
     assert_eq!((edits.voxel([0, -2, 20]), edits.voxel([0, -14, 0])), (STONE, STONE), "the ground beside the gallery and under it stands");
 }
+
+// ---- what will not lie still ----
+
+/// A pole does not hang: a felled tree whose top has come to rest on a
+/// ledge that passes between two of the rings of points it touches the
+/// world with - its trunk through the ledge, its foot in the air - is
+/// let go, comes down, goes over and lies on the ground. (It hung there
+/// by its top and swung, for good: all that bore it was right over its
+/// middle, and it was taken to be held.)
+#[test]
+fn a_felled_tree_does_not_hang_by_its_top() {
+    let edits = Arc::new(Edited::new(Arc::new(Stand)));
+    let phase = post_phases();
+    // a ledge four voxels thick, six metres up; the tree upright, its
+    // foot three quarters of a metre off the ground: its topmost point
+    // is three voxels over the ledge, the ring of points under that
+    // three and a half under it
+    set(&edits, [60, 100, 60], [140, 103, 140], STONE);
+    let mut s = settling_sim(&edits, phase);
+    let tree = felled_pine();
+    let v = VOXEL_M as f64;
+    let at = DVec3::new(100.0 * v, 12.0 * v, 100.0 * v) - DVec3::new(16.0 * v, 0.0, 16.0 * v) + tree.com.as_dvec3();
+    let e = s.world.spawn(BodyBundle::new(tree.clone(), 0, at, Quat::IDENTITY));
+    s.world.insert(e, Fallen::of(0));
+    run(&mut s, 30);
+    let foot = pose(&s, e).pos.y - tree.com.y as f64;
+    assert!(foot < 0.3, "half a second on its foot is {foot:.2} m up: it has not been caught by its top (it hung with its foot 0.56 m up)");
+    for _ in 0..1800 {
+        if s.world.get::<Fallen>(e).is_some_and(|f| f.stage == 1) {
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+        s.step();
+    }
+    assert!(!s.world.is_alive(e), "it has come to rest and is written: {:?} {:?}", s.world.get::<Pose>(e).map(|p| *p), s.world.get::<Fallen>(e).map(|f| *f));
+    let census = s.world.resource::<Census>();
+    assert_eq!((census.written[1], census.moving[1], census.unheld[1]), (1, 0, 0));
+    assert!(census.lain[0].1 < 0.2 && census.lain[0].0[1] < 0.4, "it lies on the ground: {:?}", census.lain[0]);
+}
+
+/// Rubble that stays where it is is asleep, however fast it is said to
+/// go: a lump shaken half a metre a second this way and that,
+/// step by step - as one is that the world pushes two ways at once -
+/// never leaves its place, and sleeps in a second; one that goes as
+/// fast one way does not.
+#[test]
+fn rubble_that_stays_where_it_is_sleeps_though_it_is_not_slow() {
+    let mut s = sim(0, 0);
+    let piece = Arc::new(VoxelShape::cuboid([6, 6, 6], STONE, 2600.0).as_rubble());
+    let shaken = s.world.spawn(BodyBundle::new(piece.clone(), 0, DVec3::new(3.0, 0.19, 3.0), Quat::IDENTITY));
+    let going = s.world.spawn(BodyBundle::new(piece.clone(), 0, DVec3::new(3.0, 0.19, 9.0), Quat::IDENTITY));
+    // (a crate is no rubble: shaken so, it is awake)
+    let other = put(&mut s, &wood_crate(), [9.0, 0.38, 3.0]);
+    let mut slept = None;
+    for step in 0..180 {
+        // (half a metre a second, of which what it rubs with leaves
+        // four tenths at the end of a step)
+        let way = if step % 2 == 0 { 0.5 } else { -0.5 };
+        for e in [shaken, other] {
+            if !s.world.get::<Sleep>(e).unwrap().asleep {
+                s.world.get_mut::<Velocity>(e).unwrap().lin.x = way;
+            }
+        }
+        s.world.get_mut::<Velocity>(going).unwrap().lin.x = 0.5;
+        s.step();
+        if slept.is_none() && s.world.get::<Sleep>(shaken).unwrap().asleep {
+            slept = Some(step);
+        }
+    }
+    assert!(slept.is_some_and(|at| (50..120).contains(&at)), "the lump that is shaken where it lies sleeps: at step {slept:?}");
+    assert!((pose(&s, shaken).pos - DVec3::new(3.0, 0.19, 3.0)).length() < 0.03);
+    assert!(!s.world.get::<Sleep>(other).unwrap().asleep, "a crate is not put to sleep so");
+    assert!(pose(&s, going).pos.x > 3.6 && !s.world.get::<Sleep>(going).unwrap().asleep, "the one that goes, goes");
+}

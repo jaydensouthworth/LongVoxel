@@ -58,6 +58,12 @@ pub struct VoxelShape {
     pub radius: f32,
 }
 
+/// How much harder a felled tree rubs on what it lies on than bark
+/// does, and how far (metres) from under its middle it is held against
+/// pivoting on a hump: see [`VoxelShape::as_felled`].
+const FELLED_GRIP: f32 = 2.0;
+const FELLED_PIVOT: f32 = 0.25;
+
 impl VoxelShape {
     /// A shape from a material per cell (0: none) and what a cubic metre
     /// of each material weighs. `None` if no cell is filled.
@@ -242,9 +248,9 @@ impl VoxelShape {
             }
         }
         self.rubble = true;
-        self.roll = Vec3::new(0.25, keel, 0.25);
+        self.roll = Vec3::new(FELLED_PIVOT, keel, FELLED_PIVOT);
         self.long = true;
-        self.grip = 2.0;
+        self.grip = FELLED_GRIP;
         self
     }
 
@@ -255,6 +261,25 @@ impl VoxelShape {
         let mut s = self.clone();
         s.grip = 1.0;
         s.roll = Vec3::new(0.0, s.roll.y, 0.0);
+        s
+    }
+
+    /// The same thing rubbing on nothing at all, wherever it touches:
+    /// what a felled tree is made when it has come to rest on end,
+    /// leaning on something - its foot slides out from under it.
+    pub fn slick(&self) -> Self {
+        let mut s = self.clone();
+        s.grip = 0.0;
+        s.roll = Vec3::new(0.0, s.roll.y, 0.0);
+        s
+    }
+
+    /// ... and with its hold again, as [`VoxelShape::as_felled`] gives
+    /// it.
+    pub fn hold(&self) -> Self {
+        let mut s = self.clone();
+        s.grip = FELLED_GRIP;
+        s.roll = Vec3::new(FELLED_PIVOT, s.roll.y, FELLED_PIVOT);
         s
     }
 
