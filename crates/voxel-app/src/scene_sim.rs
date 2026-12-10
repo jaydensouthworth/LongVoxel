@@ -128,17 +128,50 @@ pub fn set_sky(world: &mut World, sun: Vec3, wind: Vec3) {
 
 /// The simulation's puffs of gas as the renderer takes them.
 /// The tiles of liquid lying in sheets, as the renderer takes them.
+///
+/// (The simulation now says more of a tile than the renderer's
+/// `SheetTile` holds - `deep`, `held`, `film`, `level`, `runs`, `taken`:
+/// see `voxel_sim::sheet::SheetShot` - and gives a surface over the
+/// cells the world's own liquid is held over, where it gave none. Until
+/// what draws sheets takes those, it is handed what it always was: no
+/// surface over a held cell. That is a copy of the tile's surfaces,
+/// made once for each version of a tile that has held cells and kept.)
 pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
-    snap.sheets
-        .iter()
-        .map(|t| voxel_engine::sheet::SheetTile {
-            key: t.key,
-            version: t.version,
-            cell_m: t.cell_m,
-            span: t.span,
-            top: t.top.clone(),
-        })
-        .collect()
+    use std::collections::HashMap;
+    thread_local! {
+        static BARE: std::cell::RefCell<HashMap<[i64; 2], (u64, Arc<[f32]>, [f32; 2])>> = std::cell::RefCell::new(HashMap::new());
+    }
+    BARE.with(|bare| {
+        let mut bare = bare.borrow_mut();
+        bare.retain(|key, _| snap.sheets.iter().any(|t| t.key == *key));
+        snap.sheets
+            .iter()
+            .map(|t| {
+                let (top, span) = if t.held.iter().all(|&row| row == 0) {
+                    (t.top.clone(), t.span)
+                } else {
+                    let kept = bare.entry(t.key).or_insert_with(|| (u64::MAX, t.top.clone(), t.span));
+                    if kept.0 != t.version {
+                        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                        let top: Vec<f32> = (0..t.top.len())
+                            .map(|c| {
+                                if (t.held[c / 64] >> (c % 64)) & 1 != 0 {
+                                    return f32::NEG_INFINITY;
+                                }
+                                if t.top[c].is_finite() {
+                                    (lo, hi) = (lo.min(t.top[c]), hi.max(t.top[c]));
+                                }
+                                t.top[c]
+                            })
+                            .collect();
+                        *kept = (t.version, top.into(), [lo, hi]);
+                    }
+                    (kept.1.clone(), kept.2)
+                };
+                voxel_engine::sheet::SheetTile { key: t.key, version: t.version, cell_m: t.cell_m, span, top }
+            })
+            .collect()
+    })
 }
 
 /// Liquid comes out of the ground at `at` from now on, `m3_s` cubic

@@ -671,6 +671,50 @@ fn sheet_bench() -> Result<()> {
     run(32, "four million columns");
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     one.install(|| run(16, "a million columns, one thread"));
+    // ... and what it costs to say what is to be drawn of four million
+    // columns all moving: looked at after every step, shown anew when a
+    // cell has moved an eighth of a voxel
+    {
+        use voxel_sim::sheet::Sheeted;
+        let mut sheeted = Sheeted::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let n = TILE as i64;
+        for kz in 0..32 {
+            for kx in 0..32 {
+                let g: Vec<f32> = (0..n * n)
+                    .map(|c| {
+                        let (x, z) = ((kx * n + c % n) as f32, (kz * n + c / n) as f32);
+                        10.0 + 0.4 * (x / 37.0).sin() * (z / 53.0).cos() + 0.15 * (x / 7.3 + z / 11.1).sin()
+                    })
+                    .collect();
+                sheeted.sheets.arm([kx, kz], g, vec![NONE; TILE * TILE]);
+            }
+        }
+        for z in 0..32 * n {
+            for x in 0..32 * n {
+                sheeted.sheets.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        let (mut sum, mut worst, mut anew) = (0f64, 0f64, 0u64);
+        let mut last: std::collections::HashMap<[i64; 2], u64> = Default::default();
+        for _ in 0..300 {
+            sheeted.sheets.step(1.0 / 60.0);
+            let t = std::time::Instant::now();
+            let shots = sheeted.shots();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            sum += ms;
+            worst = worst.max(ms);
+            for s in &shots {
+                if last.insert(s.key, s.version) != Some(s.version) {
+                    anew += 1;
+                }
+            }
+        }
+        log::info!(
+            "what is to be drawn of four million columns, all moving: {:.3} ms a step to look (the dearest {worst:.2}), {:.0} of 1,024 tiles shown anew a step",
+            sum / 300.0,
+            anew as f64 / 300.0
+        );
+    }
     Ok(())
 }
 

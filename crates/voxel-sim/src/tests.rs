@@ -2651,6 +2651,146 @@ mod sheets {
         assert!(worst < 0.5 && s.given < 0.01 * stood && s.written_off.abs() < 0.5, "{worst} m3 off the books at the worst; {} m3 given before it was taken, {} written off", s.given, s.written_off);
     }
 
+    // ---- what is handed to whoever draws ----
+
+    fn shots(sim: &crate::app::Sim) -> Vec<crate::sheet::SheetShot> {
+        sim.world.resource::<crate::runner::SnapshotOut>().0.sheets.clone()
+    }
+
+    #[test]
+    fn a_tile_at_rest_is_shown_as_it_was_and_one_that_moves_only_when_a_cell_has_moved_an_eighth_of_a_voxel() {
+        use voxel_engine::edit::Edited;
+        // A pit eight metres square and a metre deep in level stone, and
+        // 40 m3 of water poured into it.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 64, water: 0 })));
+        edits.edit(|l| {
+            l.fill(voxel_engine::edit::Shape::Box { lo: [448, 48, 448], hi: [575, 63, 575] }, 0);
+        });
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        sim.world.resource_mut::<Sheeted>().pour([32.0, 4.0, 32.0], 40.0);
+        let (mut versions, mut ran) = (0, false);
+        let mut last = 0;
+        for k in 0..240 * 60 {
+            sim.step();
+            let shots = shots(&sim);
+            if let Some(t) = shots.first() {
+                versions += (t.version != last) as u32;
+                last = t.version;
+                ran |= t.runs;
+            }
+            if k > 600 && sim.world.resource::<Sheeted>().sheets.awake() == 0 {
+                break;
+            }
+        }
+        assert_eq!(sim.world.resource::<Sheeted>().sheets.awake(), 0, "the pool is still rocking");
+        // (it came in as a column forty metres high, and rocked: shown
+        // anew whenever a cell of it had moved an eighth of a voxel, and
+        // said to be running)
+        assert!(ran && versions > 5, "shown anew {versions} times");
+        let rest = shots(&sim);
+        assert_eq!(rest.len(), 1);
+        let t = &rest[0];
+        let v = crate::VOXEL_M;
+        // the pool: 64 cells, 62.5 cm deep, its surface at 3.625 m - as
+        // shown, to the eighth of a voxel a shot is good for; no films,
+        // nothing of the world's
+        let pit = 30 + TILE * 30;
+        let near = 0.125 * v;
+        assert!((t.deep[pit] - 0.625).abs() < near && (t.top[pit] - 3.625).abs() < near, "{} m deep, to {} m", t.deep[pit], t.top[pit]);
+        assert!(t.top[0] == NONE && t.deep[0] == 0.0 && t.level.is_none() && !t.taken && !t.runs);
+        // (what splashed out of the pit lies about it as a film: wet
+        // stone, said to be so and not a surface to draw)
+        let films: u32 = t.film.iter().map(|r| r.count_ones()).sum();
+        assert!(t.held.iter().all(|&r| r == 0) && (t.film[30] >> 30) & 1 == 0 && films > 0, "{films} cells of film");
+        assert!((t.span[0] - 3.625).abs() < near && t.span[1] < 4.0 + 0.5 * v, "{:?}", t.span);
+        // At rest: the same shot, the same slices, step after step.
+        for _ in 0..120 {
+            sim.step();
+        }
+        let again = shots(&sim);
+        assert!(again[0].version == t.version && std::sync::Arc::ptr_eq(&again[0].top, &t.top) && std::sync::Arc::ptr_eq(&again[0].deep, &t.deep));
+        // A millimetre more over all of it (64 litres): it runs, it comes
+        // to rest, and nothing that is drawn has changed - no new shot.
+        let rain = |sim: &mut crate::app::Sim, m: f32| {
+            let mut sheeted = sim.world.resource_mut::<Sheeted>();
+            for z in 28..36 {
+                for x in 28..36 {
+                    sheeted.pour([x as f64 + 0.5, 4.0, z as f64 + 0.5], m);
+                }
+            }
+        };
+        rain(&mut sim, 0.001);
+        for _ in 0..40 * 60 {
+            sim.step();
+        }
+        let more = shots(&sim);
+        assert!(more[0].version == t.version && std::sync::Arc::ptr_eq(&more[0].top, &t.top), "a millimetre was shown anew");
+        // Two centimetres more: a third of a voxel. Shown anew, and said to be running while it is.
+        rain(&mut sim, 0.02);
+        let mut ran = false;
+        for _ in 0..60 * 60 {
+            sim.step();
+            ran |= shots(&sim)[0].runs;
+        }
+        let risen = shots(&sim);
+        assert!(risen[0].version > t.version && ran && !risen[0].runs, "two centimetres were not shown");
+        assert!((risen[0].top[pit] - 3.646).abs() < near, "shown at {} m", risen[0].top[pit]);
+    }
+
+    #[test]
+    fn what_is_taken_of_the_worlds_body_is_shown_as_the_worlds_until_it_has_moved_a_voxel() {
+        use voxel_engine::edit::Edited;
+        // The tarn again. A spadeful is dug on the table beside it: its
+        // tiles are armed and the tarn, a pond, is taken whole - the
+        // simulation's now. Nothing of it has moved: there is nothing for
+        // the simulation to draw, and nothing is handed over at all. The
+        // world draws its water as it did.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Tarn)));
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, rough: 0.015, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        let dig = |sim: &mut crate::app::Sim, lo: [i64; 3], hi: [i64; 3]| {
+            edits.edit(|l| {
+                l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        };
+        dig(&mut sim, [Tarn::MID + 250, 312, Tarn::MID - 8], [Tarn::MID + 265, 319, Tarn::MID + 7]);
+        let mut most = 0;
+        for _ in 0..60 {
+            sim.step();
+            most = most.max(sim.world.resource::<Sheeted>().sheets.taken_tiles());
+            assert!(shots(&sim).is_empty(), "{} tiles handed over of a tarn that has not moved", shots(&sim).len());
+        }
+        assert!(most == 4 && sim.world.resource::<Sheeted>().sheets.volume() > 2000.0, "{most} tiles of the tarn taken");
+        // (... and ten seconds on, lying as the world gave it, it has
+        // been given back, and its tiles let go: it costs nothing)
+        for _ in 0..600 {
+            sim.step();
+        }
+        assert!(sim.world.resource::<Sheeted>().sheets.tiles().is_empty() && shots(&sim).is_empty());
+        // Then its rim is cut. It falls; and when it would be drawn a
+        // voxel lower its tiles are handed over as taken: the world's
+        // water there is to be treated as gone, and here is where it stands.
+        dig(&mut sim, [Tarn::MID + 192, 256, Tarn::MID - 128], [Tarn::MID + 352, 330, Tarn::MID + 127]);
+        for _ in 0..30 * 60 {
+            sim.step();
+        }
+        let v = crate::VOXEL_M;
+        let now = shots(&sim);
+        assert_eq!(now.len(), 4);
+        // the tile to +x, +z of the tarn's middle, and a cell near that middle
+        let t = now.iter().find(|t| t.key == [1, 1]).unwrap();
+        let c = 2 + TILE * 2;
+        assert!(t.taken && t.runs, "taken {}, running {}", t.taken, t.runs);
+        assert!((t.held[2] >> 2) & 1 == 0 && t.top[c] < 18.0 - 0.5 * v && t.top[c] > 16.0, "its surface is shown at {} m", t.top[c]);
+        // (the bowl's floor is at 10.55 m there)
+        assert!((t.top[c] - t.deep[c] - 10.55).abs() < 0.15, "{} m of water to {} m", t.deep[c], t.top[c]);
+        // (the table beside it is dry, and the tile is not one level all over)
+        assert!(t.top[40 + TILE * 40] == NONE && t.level.is_none());
+    }
+
     #[test]
     fn a_film_on_a_hillside_is_drunk_by_the_ground() {
         let mut s = Sheets::new(SheetConfig { cell_m: 0.5, ..SheetConfig::default() });
