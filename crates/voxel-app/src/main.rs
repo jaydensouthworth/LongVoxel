@@ -2158,10 +2158,11 @@ fn stream_test(
 /// `--stream-test 6000,0,0 --edit-test` found a peak that lost its top
 /// when the camera went 300 m off and came back (stream.rs, `emptied`);
 /// off those 300 m, the detailed window moved a cell while it is there,
-/// back, and the tree compared with a fresh build. (With
-/// LV_SHIFT_FORGETS the streamer drops what it knew of slots made coarse
-/// to nothing when it moves a window, as it drops the rest of its plans:
-/// what that costs.)
+/// back, and the tree compared with a fresh build. (It matches - and
+/// matches as well with LV_SHIFT_FORGETS, which has the streamer drop
+/// what it knew of slots made coarse to nothing when it moves a window:
+/// this scene's round trip is not where that shows. A unit test in
+/// stream.rs is, with a speck in the air that nothing else leads to.)
 fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, gen_angle: f64, from: Vec3) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     use voxel_engine::window::Windowed;
