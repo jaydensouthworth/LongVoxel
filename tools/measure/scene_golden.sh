@@ -20,6 +20,11 @@
 # over (part 2) and leaves the cache holding the default world's files, as
 # it found them. It will not start while a viewer is open: the two do not
 # fit on the card together.
+#
+# Part 9 is a second scene, the yard (assets/scenes/yard): what a scene
+# made of nothing but the engine's own must go on being. Its world is
+# kept in a folder of its own in the cache and pushes none of the test
+# scene's out.
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; T=$(dirname "$0")
 if [ "$1" = "--compare" ]; then
   # scene_golden.sh --compare <label> <label>: two runs set side by side.
@@ -28,10 +33,14 @@ if [ "$1" = "--compare" ]; then
   # 0.002-0.04% of pixels beyond 8/255 - so what is asked of them is a
   # mean under 0.1/255 and under 0.1% beyond 8. The times: the flights
   # that do not stream came within 0.02 ms of themselves; the turn, which
-  # does, within 0.2.
+  # does, within 0.2. (The yard's still is another matter: level turf seen
+  # at a glancing angle is 0.17/255 from itself in the mean, with no more
+  # than 16/255 anywhere and a handful of pixels beyond 8.)
   a=$S/golden_$2; b=$S/golden_$3
   if diff $a.txt $b.txt; then echo "the blocks are the same"; else echo "THE BLOCKS DIFFER"; fi
-  for f in still_plain still_all flight; do
+  for f in still_plain still_all flight yard; do
+    # (a run from before there was a yard has no picture of it)
+    [ -f $a/$f.png ] && [ -f $b/$f.png ] || continue
     echo -n "$f: "; ./target/release/voxel --diff $a/$f.png $b/$f.png 8 2>&1 | sed -E 's/^.*\.png: //' | tail -1
   done
   grep -E '^forest, cells|^flight|^ +[^ ]+ (flight40|groundwalk|groundstrafe|turn3)' ${a}_varies.txt | sed "s/^/  $2: /"
@@ -106,4 +115,9 @@ cargo test --release --offline --workspace 2>&1 | grep -E '^test result|FAILED|p
 say "== 8. the streamer six kilometres on, as it stands"
 $B --stream-test 6000,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|wall six|FAILED|panic' | bare \
   | sed -E 's/ \([0-9]+ nodes.*$//; s/(size [0-9]+).*/\1/' | cut -c1-200 | tee -a "$G"
+
+say "== 9. a second scene, the yard: built afresh, and streamed (its still: yard.png)"
+LV_WORLD_HASH=1 $B --scene yard --frames 96 --out $D/yard.png 2>&1 | grep -E 'world: nodes [0-9a-f]+|rror|panic' | bare | cut -c1-200 | tee -a "$G"
+$B --scene yard --stream-test 20,0,0 --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|rror|panic' | bare \
+  | sed -E 's/ \(.*$//' | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"

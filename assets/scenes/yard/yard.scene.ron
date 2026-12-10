@@ -1,0 +1,31 @@
+// A yard: 1,024 m of flat turf, made by hand, of nothing but the engine's own - no game's code is asked
+// for (no `needs`). Its first form: the ground, its own materials, a sun, and where a session starts.
+// What is built in it - walls, a pond, a crate on a spring - comes as the engine learns to read each.
+(
+    format: 1,
+    name: "yard",
+    role: Scene,
+    defs: {
+        // The window the engine looks through: 4^7 voxels of 6.25 cm = 1,024 m a side, and no far tree.
+        // `bounds` gives the scene an edge, in metres: read, and nothing done with it yet.
+        "world": { "main": (voxel_m: 0.0625, depth: 7, block: 16, place_seed: 1,
+                            bounds: Some(((0.0, 0.0, 0.0), (1024.0, 1024.0, 1024.0)))) },
+        // id: the byte a voxel of it is.
+        // look: Solid | Foliage | Hard (albedo; vary: from voxel to voxel; drift: over metres) | Clear (scatter, absorb, f0).
+        "material": {
+            "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05), vary: 0.30, drift: 0.30)),
+            "stone": (id: 2, look: Hard(albedo: (0.30, 0.29, 0.27), vary: 0.20, drift: 0.20)),
+            "oak":   (id: 3, look: Hard(albedo: (0.20, 0.13, 0.07), vary: 0.30, drift: 0.10)),
+            "water": (id: 4, look: Clear(scatter: (0.03, 0.12, 0.13), absorb: (1.0, 0.2, 0.15), f0: 0.02)),
+        },
+        "layer": {
+            // turf half a metre deep over stone, its top at 32 m
+            "ground": (is: Generator(kind: "core:flat", with: (top_m: 32.0, surface: "turf", depth_m: 0.5, under: "stone"))),
+        },
+    },
+    entities: [
+        (id: "sun", name: "sun", parts: { "Sun": (azimuth_deg: 220.0, elevation_deg: 28.0) }),
+        (id: "start", name: "start", parts: {
+            "Transform": (at: (505.0, 33.7, 503.0), rot: YawPitch(30.0, -4.0)), "View": (fov_deg: 60.0), "Spawn": () }),
+    ],
+)

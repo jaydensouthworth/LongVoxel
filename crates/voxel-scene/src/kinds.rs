@@ -1,0 +1,359 @@
+//! The engine's own kinds, as a file writes them, and what the engine
+//! takes each for.
+//!
+//! Only the ones the first scenes are opened with: the world's frame, a
+//! layer of its voxels, a material; a sun, the air, a place and a turn,
+//! a view, and the mark of where a session starts. Each engine struct is
+//! made from its kind by a literal that names every field, so one added
+//! to the engine does not compile until its kind has said what it is.
+
+use crate::file::{Fields, Table};
+use crate::Part;
+use anyhow::{anyhow, bail, ensure, Result};
+use ron::value::RawValue;
+use serde::{Deserialize, Serialize};
+use voxel_engine::atmosphere::Environment;
+use voxel_engine::material::{Material, MaterialRegistry};
+
+/// The world's frame - of the windows the engine looks at it through,
+/// not of the world, which has no size: the detailed tree is `4^depth`
+/// voxels of `voxel_m` a side, the far one (if there is one) the same
+/// generator again at its own. A scene that wants an edge says `bounds`
+/// (metres, the two corners); nothing is done with it yet but to read it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorldDef {
+    pub voxel_m: f64,
+    pub depth: u32,
+    /// The edge of the blocks models are placed in, voxels.
+    pub block: i64,
+    pub place_seed: u64,
+    pub far: Option<FarDef>,
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+}
+
+impl Default for WorldDef {
+    fn default() -> Self {
+        Self { voxel_m: voxel_engine::VOXEL_SIZE_M as f64, depth: 10, block: 16, place_seed: 0, far: None, bounds: None }
+    }
+}
+
+impl Part for WorldDef {
+    const NAME: &'static str = "world";
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FarDef {
+    pub voxel_m: f64,
+    pub depth: u32,
+}
+
+/// One layer of the voxel world. Only a generator so far: placed things
+/// and stored edits are layers too, when there is something to read them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LayerDef {
+    pub is: LayerIs,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum LayerIs {
+    /// Code the game has registered, by name, with its numbers.
+    Generator {
+        kind: String,
+        #[serde(deserialize_with = "crate::file::trimmed")]
+        with: Box<RawValue>,
+    },
+}
+
+impl Part for LayerDef {
+    const NAME: &'static str = "layer";
+}
+
+/// A material: the byte a voxel of it is, and how it looks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialDef {
+    /// The byte, pinned. (0: not said - which is refused for now: there
+    /// is no rule yet for giving out the bytes nobody pinned.)
+    #[serde(default)]
+    pub id: u8,
+    pub look: Look,
+    /// Moves in the wind: a blade of grass, a flower's head.
+    #[serde(default)]
+    pub sways: bool,
+}
+
+/// `vary`: brightness from voxel to voxel; `drift`: tint over metres;
+/// both as a share of the albedo.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Look {
+    Solid {
+        albedo: [f32; 3],
+        #[serde(default)]
+        vary: f32,
+        #[serde(default)]
+        drift: f32,
+    },
+    /// Thin and lit through: leaves, grass.
+    Foliage {
+        albedo: [f32; 3],
+        #[serde(default)]
+        vary: f32,
+        #[serde(default)]
+        drift: f32,
+    },
+    /// Shaded as crisp cubes: bark, what is built.
+    Hard {
+        albedo: [f32; 3],
+        #[serde(default)]
+        vary: f32,
+        #[serde(default)]
+        drift: f32,
+    },
+    /// Light passes through: the colour a deep body of it shows, what a
+    /// metre of it takes from light, and what its surface sends back
+    /// seen head on.
+    Clear { scatter: [f32; 3], absorb: [f32; 3], f0: f32 },
+}
+
+impl Part for MaterialDef {
+    const NAME: &'static str = "material";
+}
+
+impl MaterialDef {
+    pub fn material(&self) -> Material {
+        // (what the engine makes of each look - its roughness, its f0 -
+        // stays the engine's to say ...)
+        let base = match self.look {
+            Look::Solid { albedo, vary, drift } => Material::solid(albedo, vary, drift),
+            Look::Foliage { albedo, vary, drift } => Material::foliage(albedo, vary, drift),
+            Look::Hard { albedo, vary, drift } => Material::hard(albedo, vary, drift),
+            Look::Clear { scatter, absorb, f0 } => Material::clear(scatter, absorb, f0),
+        };
+        // (... and every field is named here, so that a new one is asked
+        // of this kind by the compiler)
+        Material {
+            albedo: base.albedo,
+            variation: base.variation,
+            macro_variation: base.macro_variation,
+            roughness: base.roughness,
+            emission: base.emission,
+            foliage: base.foliage,
+            hard_faces: base.hard_faces,
+            transparent: base.transparent,
+            sways: self.sways,
+            absorb: base.absorb,
+            f0: base.f0,
+        }
+    }
+}
+
+/// The table a scene's `material` rows make. A byte two rows pin is an
+/// error that says which are free.
+pub fn material_table(rows: &Table<Fields>) -> Result<MaterialRegistry> {
+    let mut table = MaterialRegistry::new();
+    let mut taken: Vec<Option<&str>> = vec![None; 256];
+    for (name, fields) in rows.iter() {
+        let def: MaterialDef = fields.to().map_err(|e| anyhow!("material \"{name}\": {e}"))?;
+        ensure!(def.id != 0, "material \"{name}\" has no id: the byte of each material is written, for now");
+        if let Some(other) = taken[def.id as usize] {
+            let free: Vec<String> = (1..256).filter(|&i| taken[i].is_none()).take(8).map(|i| i.to_string()).collect();
+            bail!("materials \"{other}\" and \"{name}\" both pin the byte {}; free: {} ..", def.id, free.join(", "));
+        }
+        taken[def.id as usize] = Some(name);
+        table.set(def.id, name, def.material());
+    }
+    Ok(table)
+}
+
+/// The byte of the material of this name.
+pub fn material_id(table: &MaterialRegistry, name: &str) -> Option<u8> {
+    (1..table.len()).map(|i| i as u8).find(|&i| table.name(i) == name)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sun {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    /// Its angular radius, radians (the real sun's is 0.0047; larger
+    /// softens shadows).
+    pub radius: f32,
+    pub intensity: f32,
+}
+
+impl Default for Sun {
+    fn default() -> Self {
+        Self { azimuth_deg: 125.0, elevation_deg: 34.0, radius: 0.012, intensity: 1.75 }
+    }
+}
+
+impl Part for Sun {
+    const NAME: &'static str = "Sun";
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Air {
+    /// Haze at 800 m, 1/m.
+    pub haze: f32,
+    pub haze_height_m: f32,
+}
+
+impl Default for Air {
+    fn default() -> Self {
+        Self { haze: 1.1e-5, haze_height_m: 1400.0 }
+    }
+}
+
+impl Part for Air {
+    const NAME: &'static str = "Air";
+}
+
+/// What the engine takes a sun, the air and a view's exposure for.
+pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
+    Environment {
+        // (the engine's own reckoning of where the sun stands)
+        sun_dir: Environment::with_sun_angles(sun.azimuth_deg, sun.elevation_deg).sun_dir,
+        sun_radius: sun.radius,
+        sun_intensity: sun.intensity,
+        haze: air.haze,
+        haze_height: air.haze_height_m,
+        exposure: view.exposure,
+    }
+}
+
+/// Where a thing is: metres in the world's own space, y up, and turned by
+/// so many degrees. (A turn about any axis is to come with the things
+/// that can be turned so; a view has these two.)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Transform {
+    pub at: [f64; 3],
+    pub rot: Rot,
+    pub scale: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub enum Rot {
+    #[default]
+    None,
+    Yaw(f32),
+    YawPitch(f32, f32),
+}
+
+impl Rot {
+    /// Yaw and pitch, degrees.
+    pub fn yaw_pitch(self) -> (f32, f32) {
+        match self {
+            Rot::None => (0.0, 0.0),
+            Rot::Yaw(yaw) => (yaw, 0.0),
+            Rot::YawPitch(yaw, pitch) => (yaw, pitch),
+        }
+    }
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self { at: [0.0; 3], rot: Rot::None, scale: 1.0 }
+    }
+}
+
+impl Part for Transform {
+    const NAME: &'static str = "Transform";
+}
+
+/// A camera standing where its entity is.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct View {
+    pub fov_deg: f32,
+    pub exposure: f32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { fov_deg: 60.0, exposure: 1.0 }
+    }
+}
+
+impl Part for View {
+    const NAME: &'static str = "View";
+}
+
+/// Where a session starts: the view it is on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Spawn {}
+
+impl Part for Spawn {
+    const NAME: &'static str = "Spawn";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kind's defaults are the engine's: a scene that says nothing of
+    /// its sun or its air is lit as the engine lights one that says
+    /// nothing.
+    #[test]
+    fn the_kinds_defaults_are_the_engines() {
+        let (ours, theirs) = (environment(&Sun::default(), &Air::default(), &View::default()), Environment::default());
+        let bits = |e: &Environment| {
+            [e.sun_dir.x, e.sun_dir.y, e.sun_dir.z, e.sun_radius, e.sun_intensity, e.haze, e.haze_height, e.exposure].map(f32::to_bits)
+        };
+        assert_eq!(bits(&ours), bits(&theirs));
+    }
+
+    /// Every kind's default written out and read back is itself, and
+    /// written as nothing but `()` it is itself again.
+    #[test]
+    fn every_kinds_default_goes_round() {
+        fn round<T: Part + Default + PartialEq + std::fmt::Debug>() {
+            let fields = Fields::of(&T::default()).unwrap();
+            assert_eq!(fields.to::<T>().unwrap(), T::default(), "{}", T::NAME);
+            assert_eq!(Fields::default().to::<T>().unwrap(), T::default(), "{}", T::NAME);
+        }
+        round::<WorldDef>();
+        round::<Sun>();
+        round::<Air>();
+        round::<Transform>();
+        round::<View>();
+        round::<Spawn>();
+        // (the two that have no default: a layer and a material say what they are)
+        let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
+        assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
+        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false };
+        assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
+    }
+
+    #[test]
+    fn a_table_of_materials() {
+        let rows: Table<Fields> = ron::from_str(
+            r#"{
+                "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05), vary: 0.30, drift: 0.30)),
+                "water": (id: 4, look: Clear(scatter: (0.03, 0.12, 0.13), absorb: (1.0, 0.2, 0.15), f0: 0.02)),
+                "bloom": (id: 2, look: Foliage(albedo: (0.8, 0.6, 0.1)), sways: true),
+            }"#,
+        )
+        .unwrap();
+        let table = material_table(&rows).unwrap();
+        // as the engine's own constructors make them
+        let mut direct = MaterialRegistry::new();
+        direct.set(1, "turf", Material::foliage([0.11, 0.18, 0.05], 0.30, 0.30));
+        direct.set(4, "water", Material::clear([0.03, 0.12, 0.13], [1.0, 0.2, 0.15], 0.02));
+        direct.set(2, "bloom", Material::foliage([0.8, 0.6, 0.1], 0.0, 0.0).swaying());
+        assert_eq!(table.gpu_bytes(), direct.gpu_bytes());
+        assert_eq!((material_id(&table, "water"), material_id(&table, "bloom"), material_id(&table, "oak")), (Some(4), Some(2), None));
+
+        let twice: Table<Fields> =
+            ron::from_str(r#"{ "a": (id: 3, look: Solid(albedo: (1.0, 1.0, 1.0))), "b": (id: 3, look: Solid(albedo: (0.0, 0.0, 0.0))) }"#).unwrap();
+        let said = material_table(&twice).err().unwrap().to_string();
+        assert!(said.contains("\"a\" and \"b\"") && said.contains("free: 1, 2, 4"), "{said}");
+        let unpinned: Table<Fields> = ron::from_str(r#"{ "a": (look: Solid(albedo: (1.0, 1.0, 1.0))) }"#).unwrap();
+        assert!(material_table(&unpinned).is_err());
+    }
+}

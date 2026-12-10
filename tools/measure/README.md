@@ -101,4 +101,6 @@ was written for.)
   beyond 8/255; a mean colour of `lod_truth.sh` 1/255 off; the flights that
   do not stream within 0.02 ms of themselves (2.74-2.76 ms), the turn
   within 0.2. About seventeen minutes a run, and it builds the world four
-  times.
+  times. Its last part is a second scene, the yard (`assets/scenes/yard`,
+  `--scene yard`): its world's hash, its streamed tree against a fresh
+  build, and a still of it (flat turf to the horizon).

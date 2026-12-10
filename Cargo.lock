@@ -1780,7 +1780,9 @@ dependencies = [
  "mimalloc",
  "raw-window-handle",
  "rayon",
+ "serde",
  "voxel-engine",
+ "voxel-scene",
  "voxel-sim",
  "winit",
 ]
@@ -1800,6 +1802,18 @@ dependencies = [
  "log",
  "png",
  "rayon",
+]
+
+[[package]]
+name = "voxel-scene"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "log",
+ "ron",
+ "serde",
+ "voxel-engine",
 ]
 
 [[package]]

@@ -1,0 +1,12 @@
+// For the tests of voxel-scene: a scene over two layers, with changes that land and changes that do not.
+(
+    format: 1, name: "layered", role: Scene,
+    layers: [File("lib/base.defs.ron"), File("evening.layer.ron")],
+    // (a kind nobody registered)
+    defs: { "recipe": { "bread": (flour: 3) } },
+    over: (
+        // (the second names a material nothing defines)
+        defs: { "world": { "main": (place_seed: 9) }, "material": { "sand": (id: 9) } },
+        entities: { "lamp": (off: Some(true), parent: Some(None)), "ghost": (name: Some("nobody")) },
+    ),
+)
