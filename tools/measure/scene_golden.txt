@@ -1,18 +1,18 @@
 == 1. the cached world, loaded
-loaded cached near world (63594009 nodes)
+loaded cached near world (63594649 nodes)
 loaded cached far world (43452725 nodes)
 == 2. the world, built afresh (LV_WORLD_HASH)
    --no-placed
-near world: nodes 4b83639d31a49475, materials 3bad9c6f3f801885, normals d6b675223ae25249
+near world: nodes 146bbc3d5c47aea6, materials 3bad9c6f3f801885, normals eca508878159f8cc
 far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
    --scene-forest
-near world: nodes 9addf7baa9d638ab, materials df76652fc17718bc, normals b2ef14335a754e84
+near world: nodes 5aa6540f8c25eb15, materials df76652fc17718bc, normals ac31209f95ab4b03
 far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
    --no-forest
-near world: nodes 1acf4f43f5595927, materials 8059034a56c1c873, normals 138d622f99369418
+near world: nodes a2ff08a8ab03cdf7, materials 8059034a56c1c873, normals 399eeb0fe30a59e3
 far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
    default
-near world: nodes 9844edc8a49ab277, materials 045f3c4f8bcc3eb3, normals efa2ffd36bcdad99
+near world: nodes 6cd676681a515b75, materials 045f3c4f8bcc3eb3, normals 3a272965dc30f9e9
 far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
 == 3. stills at the spawn (still_plain.png, still_all.png beside the block)
 == 4. the streamer against a fresh build, with edits; the forest against its voxels
@@ -27,7 +27,7 @@ ok: a standing tree, the ground it stands on cut round and a dig made beside tha
 ok: a standing tree, cut through at its foot: 1 came down whole; of 2327 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
 ok: a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in 91 pieces, and 0 voxels of the post are left where it stood
 ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving, [0, 0] with nothing under them, [0, 0] hang now; 0 bodies are left (0 awake)
-   lake-test at 240 s: 237 tiles, 0 stepped, 8 of the lake taken
+   lake-test at 300 s: 237 tiles, 0 stepped, 8 of the lake taken
    lake-test: it kept up
    spring-test at 120 s: 89 tiles, 48108 m3 lying
    spring-test: it kept up

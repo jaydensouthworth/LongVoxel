@@ -71,25 +71,17 @@ as step 0 found it, 1.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made
   detail arrive later at speed.
-- **A merged block that straddles an LOD boundary is asked for at every
-  plan from scratch.** Uniform children (a slab of lake) are merged into one
-  block "as exact as its coarsest part" (`world.rs`, and the streamer's own
-  merge); the planner asks of the block by its nearest point; where a
-  boundary crosses the block the two cannot both be satisfied, and each time
-  the camera rests the same five to seven slabs 1.2 km from the spawn are
-  refined and merge back (`LV_PLAN_SAYS=1`; the streamer's "missed by
-  incremental planning" is these). No picture is wrong for it. The cure is
-  to merge only children known alike. It is in `world.rs`, which moves the
-  world's hashes: **to be done as soon as step 2 of the scene work has
-  merged** (its checks stand on today's hashes), with the golden block made
-  again for it.
 - (Fixed 2026-12-10, for the record: "the streamer's round trip" was the
   test saying the camera once - the streamer now takes a camera it has not
   heard from for a quarter of a second to be standing still; and a block
   made coarse to nothing, which was not brought back when the camera
-  returned, is remembered and looked into again. `--stream-test` with
-  `--edit-test` settles before it moves, goes off and comes back, and
-  passes 60 m, 300 m and 6 km from the spawn.)
+  returned, is remembered and looked into again; and uniform parts are made
+  one block only where the whole is then fine enough for where it is - a
+  slab of lake was asked for again at every plan from scratch, five to
+  seven of them each time the camera rested, and a plan from scratch now
+  finds nothing ("0 missed by incremental planning", which had never been
+  0 by a lake). `--stream-test` with `--edit-test` settles before it moves,
+  goes off and comes back, and passes 60 m, 300 m and 6 km from the spawn.)
 - **Far forest** about 8/255 darker than its voxels at 1-4 m cells.
 - **The user has not signed off** on: smoke, moving bodies shaded at half
   resolution, simulated water, felled trees and debris in motion.

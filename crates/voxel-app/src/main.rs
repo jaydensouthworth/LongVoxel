@@ -1731,6 +1731,47 @@ fn stream_test(
             )
         })
         .collect();
+    // (diagnostic, LV_NODE="x,y,z,size" in the near tree's units: the
+    // nodes of the tree as it was built, from the root down to that
+    // block - what each is, how finely it is known and how far from the
+    // anchor - and what the rule that cuts the tree says of the block)
+    if let Ok(spec) = std::env::var("LV_NODE") {
+        use voxel_engine::world::{homog_res, META_HOMOG, META_LEAF};
+        let v: Vec<i64> = spec.split(',').map(|s| s.parse().unwrap()).collect();
+        let (target, tsize) = ([v[0], v[1], v[2]], v[3]);
+        let (mut idx, mut o, mut s) = (trees[0].root as usize, [0i64; 3], 4i64.pow(trees[0].depth));
+        let a = { let f = vec_f64(from); [0, 1, 2].map(|i| f[i] * trees[0].units_per_m + trees[0].offset[i]) };
+        log::info!("gen_angle {gen_angle:.9}, anchor {a:?}");
+        for sz in [256i64, 64, 16] {
+            let o = target.map(|t| t.div_euclid(sz) * sz);
+            log::info!(
+                "lod_cut of {o:?} size {sz}: {} ({:.1} units off, its cells {} against {:.3})",
+                voxel_engine::world::lod_cut(&a, gen_angle, o, sz),
+                voxel_engine::world::aabb_dist(&a, o, sz),
+                sz / 4,
+                voxel_engine::world::aabb_dist(&a, o, sz) * gen_angle
+            );
+        }
+        loop {
+            let n = world.nodes[idx];
+            let kind = if n.meta & META_LEAF != 0 { "leaf" } else if n.meta & META_HOMOG != 0 { "homog" } else { "inner" };
+            log::info!("node at {o:?} size {s}: {kind}, res {}, {:.1} units from the anchor", homog_res(n.meta), voxel_engine::world::aabb_dist(&a, o, s));
+            if s <= tsize || kind != "inner" {
+                break;
+            }
+            let cell = s / 4;
+            let c = [0, 1, 2].map(|i| (target[i] - o[i]) / cell);
+            let bit = c[0] + 4 * c[1] + 16 * c[2];
+            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+            if mask >> bit & 1 == 0 {
+                log::info!("  ... and its slot there is empty");
+                break;
+            }
+            idx = (n.base + (mask & ((1u64 << bit) - 1)).count_ones()) as usize;
+            o = [0, 1, 2].map(|i| o[i] + c[i] * cell);
+            s = cell;
+        }
+    }
     let roots: Vec<(u32, i64)> = trees.iter().map(|t| (t.root, 4i64.pow(t.depth))).collect();
     let tables: Vec<_> = trees.iter().map(|t| t.prefabs.clone()).collect();
     let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);

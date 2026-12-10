@@ -2272,7 +2272,7 @@ impl Worker {
                 if !applied {
                     continue;
                 }
-                self.merge_up(&mut nodes, t.key, &mut writes);
+                self.merge_up(&mut nodes, t.key, cam, &mut writes);
                 let tree = &self.trees[t.key.tree as usize];
                 {
                     let (now, then) = (tree.anchor(cam), tree.anchor(built_for));
@@ -2551,6 +2551,27 @@ impl Worker {
                     t.key.size / 4, t.key.size / 16,
                     (t.key.size / 4) as f64 / self.gen_angle, (t.key.size / 16) as f64 / self.gen_angle,
                 );
+                // (... and of its children that are asked for: what each is)
+                if t.kind == Kind::RefineKids {
+                    let nodes = shared.nodes.read().unwrap();
+                    if let Some(path) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size) {
+                        let n = nodes[*path.last().unwrap() as usize];
+                        let (mask, cell) = (mask_of(&n), t.key.size / 4);
+                        let mut kids = t.kids;
+                        while kids != 0 {
+                            let bit = kids.trailing_zeros() as usize;
+                            kids &= kids - 1;
+                            let c = nodes[(n.base + (mask & ((1u64 << bit) - 1)).count_ones()) as usize];
+                            let co = [0, 1, 2].map(|a| t.key.origin[a] + ((bit >> (2 * a)) & 3) as i64 * cell);
+                            log::info!(
+                                "    its child at {co:?}: {}, known in cells of {:?}, {:.1} units off",
+                                if c.meta & META_LEAF != 0 { "a leaf" } else if c.meta & META_HOMOG != 0 { "one material" } else { "inner" },
+                                sampled_cell(&c, cell),
+                                aabb_dist(&tree.anchor(cam), co, cell),
+                            );
+                        }
+                    }
+                }
             }
             if t.kind == Kind::Coarsen {
                 self.pending.remove(&t.key);
@@ -3078,9 +3099,13 @@ impl Worker {
     /// Merge fully solid interior nodes above the region `key` into single
     /// homogeneous nodes, as the builder does: an interior node whose 64
     /// children are all solid blocks is one solid block.
-    fn merge_up(&mut self, nodes: &mut [GpuNode], mut key: Key, writes: &mut Vec<Write>) {
+    ///
+    /// ... and only where the one block is then fine enough for where the
+    /// camera is (`cam`, metres): `world::whole_is_fine`.
+    fn merge_up(&mut self, nodes: &mut [GpuNode], mut key: Key, cam: [f64; 3], writes: &mut Vec<Write>) {
         let tree = &self.trees[key.tree as usize];
         let (root, root_size) = (tree.root, tree.size());
+        let anchor = tree.anchor(cam);
         loop {
             let psize = key.size * 4;
             if psize >= root_size {
@@ -3131,6 +3156,9 @@ impl Worker {
                 for c in 0..3 {
                     nsum[c] += n[c];
                 }
+            }
+            if !exact && !crate::world::whole_is_fine(&anchor, self.gen_angle, porigin, psize, res) {
+                return;
             }
             // (what its columns show from above, as `assemble` has it)
             let avg = crate::world::top_mean(u64::MAX, |bit| Some(shown[bit])).unwrap_or([0.0; 3]);

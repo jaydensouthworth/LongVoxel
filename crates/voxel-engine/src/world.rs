@@ -114,6 +114,25 @@ pub fn lod_cut(anchor_vox: &[f64; 3], gen_angle: f64, origin: [i64; 3], size: i6
     gen_angle > 0.0 && ((size / 4) as f64) < aabb_dist(anchor_vox, origin, size) * gen_angle
 }
 
+/// May 64 solid blocks, the coarsest of them known in cells of `4^res`
+/// voxels, be made the one block `[origin, origin + size)^3`? Only if
+/// that block is then fine enough by the rule it will be held to - which
+/// asks of a block by its nearest point: [`lod_cut`], as the streamer's
+/// planner applies it to a block of one material.
+///
+/// (They were made one whatever they were known at, "as exact as its
+/// coarsest part". A slab of lake that an LOD boundary runs through has
+/// its far blocks known in cells of a metre, rightly, and its near ones
+/// finer or exactly; made one block it was known in cells of a metre, and
+/// too coarse for its near side. Every plan from scratch asked for it
+/// again, built it again part by part, and it was made one again: the
+/// same five to seven slabs 1.2 km from the test scene's spawn, each time
+/// the camera came to rest. Left as its parts, each is asked of by its
+/// own distance, which is the rule it was built by.)
+pub fn whole_is_fine(anchor_vox: &[f64; 3], gen_angle: f64, origin: [i64; 3], size: i64, res: u8) -> bool {
+    gen_angle <= 0.0 || (4i64.pow(res as u32) as f64) < aabb_dist(anchor_vox, origin, size) * gen_angle
+}
+
 /// Class flag: most of the node's content is foliage.
 const CLASS_FOLIAGE: u8 = 1;
 /// Class flag: most of the node's content lets light through. A ray
@@ -464,7 +483,7 @@ pub(crate) fn subdivide(
         (0..64usize).map(build_child).collect()
     };
 
-    assemble(reg, results)
+    assemble(reg, results, Some((p, origin, size)))
 }
 
 /// Cells of a 4x4x4 mask lying on each face: -x, +x, -y, +y, -z, +z.
@@ -478,7 +497,9 @@ pub(crate) const FACE_CELLS: [u64; 6] = [
 ];
 
 /// One interior node from its 64 child regions' results.
-fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode> {
+/// (`held_to`: the anchor and angle the block is built for, and where it
+/// is - what a block made one of its parts has to be fine enough for.)
+fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>, held_to: Option<(&BuildParams, [i64; 3], i64)>) -> Option<BNode> {
     let mut mask = 0u64;
     let mut children = Vec::new();
     let mut acc = [0f32; 3];
@@ -554,14 +575,19 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>) -> Option<BNode
                     }
                 }
             }
-            let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
-            return Some(BNode::Homog {
-                material: dominant,
-                avg: if mostly_clear { albedo_f(reg, dominant) } else { avg },
-                normal,
-                class: class_of(reg, dominant),
-                res: if exact { RES_EXACT } else { res },
-            });
+            // ... and only if, made one, it is fine enough for where it
+            // is: `whole_is_fine`.
+            let fine = exact || held_to.is_none_or(|(p, origin, size)| whole_is_fine(&p.anchor_vox, p.gen_angle, origin, size, res));
+            if fine {
+                let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
+                return Some(BNode::Homog {
+                    material: dominant,
+                    avg: if mostly_clear { albedo_f(reg, dominant) } else { avg },
+                    normal,
+                    class: class_of(reg, dominant),
+                    res: if exact { RES_EXACT } else { res },
+                });
+            }
         }
     }
     Some(BNode::Inner {
@@ -1417,6 +1443,30 @@ pub fn compare_trees(
             let ra = homog_res(na.meta);
             let known = if ra == RES_EXACT { 0 } else { 4i64.pow(ra as u32) };
             if finest_sampled(b, b_prefabs, ib, size, na.base) >= known {
+                continue;
+            }
+        }
+        // ... and the other way about: `a` has in its 64 parts, each one
+        // block of one material, what `b` has made one block of - and
+        // knows every part at a resolution no coarser than `b` knows the
+        // whole. Parts are made one only where the whole is then fine
+        // enough for where the anchor is (`whole_is_fine`), and a tree
+        // that has been somewhere else was not: its parts are as they
+        // were built, and nothing has landed there since to make them
+        // one. The same block, as well known or better.
+        if na.meta & (META_LEAF | META_HOMOG) == 0
+            && nb.meta & META_HOMOG != 0
+            && (na.mask[0] & na.mask[1]) == u32::MAX
+        {
+            let rb = homog_res(nb.meta);
+            let kids = &a[na.base as usize..na.base as usize + 64];
+            let as_well = |k: &GpuNode| {
+                let rk = homog_res(k.meta);
+                k.meta & META_HOMOG != 0
+                    && (k.meta ^ nb.meta) & 0x0200_0000 == 0
+                    && (rk == RES_EXACT || (rb != RES_EXACT && rk <= rb))
+            };
+            if a_prefabs.is_none_or(|t| !kids.iter().any(|k| t.is_link(k))) && kids.iter().all(as_well) {
                 continue;
             }
         }
