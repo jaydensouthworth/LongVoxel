@@ -2,6 +2,7 @@
 
 mod alpine_content;
 mod governor;
+mod live;
 mod scene_sim;
 mod viewer;
 
@@ -13,6 +14,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Result;
 use glam::Vec3;
+use live::{Live, Pace, Run, Who};
 use std::sync::Arc;
 use voxel_engine::alpine::AlpineSource;
 use voxel_engine::gpu::Gpu;
@@ -2613,7 +2615,9 @@ fn sheet_truth(
     gpu: &Gpu,
     gpu_world: &mut GpuWorld,
     renderer: &mut HeadlessRenderer,
-    streamer: &Streamer,
+    // (the streamer is its: this test makes its frames itself, and digs
+    // by hand - `Who::Hand`)
+    live: &mut Live,
     edits: &Arc<voxel_engine::edit::Edited>,
     near_src: &AlpineSource,
     fov_y: f32,
@@ -2691,8 +2695,7 @@ fn sheet_truth(
     let ball = Shape::Ball { c, r: rv };
     let dug = edits.edit(|l| l.fill(ball, 0));
     let (lo, hi) = Edited::reach(dug.0, dug.1);
-    streamer.rebuild(0, lo, hi);
-    renderer.note_changed_box(lo, hi);
+    live.changed(lo, hi, Who::Hand, Some(&mut *renderer));
     // ... and a ride felled through the forest for the cameras to look
     // along, `ride` metres to each side (12; 0: none): everything from
     // knee height over the ground up, in squares along the way from the
@@ -2731,7 +2734,9 @@ fn sheet_truth(
             along += step;
         }
         let (lo, hi) = Edited::reach(all_lo, all_hi);
-        streamer.rebuild(0, lo, hi);
+        // (of the ride the streamer is told and the renderer is not: so
+        // it was written, and so it is kept)
+        live.changed(lo, hi, Who::Hand, None::<&mut HeadlessRenderer>);
     }
 
     // (LV_TRUTH_SIM) The bowl filled by the simulation, and its tiles as
@@ -2877,7 +2882,7 @@ fn sheet_truth(
     let frames = args.frames.max(240);
     let mut made = 0u64;
     let mut seen = Vec::new();
-    let mut shoot = |renderer: &mut HeadlessRenderer, gpu_world: &mut GpuWorld, camera: Camera| -> Result<Vec<u8>> {
+    let mut shoot = |streamer: &Streamer, renderer: &mut HeadlessRenderer, gpu_world: &mut GpuWorld, camera: Camera| -> Result<Vec<u8>> {
         // (Until the tree has stood still for so many frames - however
         // many that takes. A limit of eight thousand frames in all was
         // met once, on a machine busy with other work: the picture was of
@@ -2949,30 +2954,29 @@ fn sheet_truth(
     // of the difference is the pictures' own noise.)
     let same = std::env::var_os("LV_TRUTH_SAME").is_some();
     let began = std::time::Instant::now();
-    let fill_tree = |renderer: &mut HeadlessRenderer| {
+    let fill_tree = |live: &mut Live, renderer: &mut HeadlessRenderer| {
         let fill = edits.edit(|l| l.fill_from_below(ball, voxel_engine::alpine::mat::WATER));
         if let Some((flo, fhi)) = edits.edit(|l| l.raise(fill, level_vox - 1)) {
             let (lo, hi) = Edited::reach(flo, fhi);
-            streamer.rebuild(0, lo, hi);
-            renderer.note_changed_box(lo, hi);
+            live.changed(lo, hi, Who::Hand, Some(renderer));
         }
     };
     if same {
-        fill_tree(renderer);
+        fill_tree(live, renderer);
     } else {
         renderer.set_sheets(tiles);
     }
     let mut as_sheet = Vec::new();
     for &i in &chosen {
-        as_sheet.push(shoot(renderer, gpu_world, cams[i].2)?);
+        as_sheet.push(shoot(live.streamer(), renderer, gpu_world, cams[i].2)?);
     }
     renderer.set_sheets(Vec::new());
     if !same {
-        fill_tree(renderer);
+        fill_tree(live, renderer);
     }
     let mut as_tree = Vec::new();
     for &i in &chosen {
-        as_tree.push(shoot(renderer, gpu_world, cams[i].2)?);
+        as_tree.push(shoot(live.streamer(), renderer, gpu_world, cams[i].2)?);
     }
     log::info!("{} pictures in {:.1} s", 2 * chosen.len(), began.elapsed().as_secs_f32());
 
@@ -3372,29 +3376,38 @@ fn main() -> Result<()> {
     let streaming = !args.no_stream;
 
     if args.view {
+        // What the viewer's frames are made with: the streamer and, on a
+        // thread of its own, the scene's simulation if it runs one.
+        let mut live = Live::new(
+            streamer,
+            live::Options {
+                streaming,
+                // (LV_NO_SEEN is read by a run without a window alone)
+                seen: true,
+                // (experiment: LV_QUIET_SETTLE leaves the picture's
+                // history alone where rubble has settled)
+                quiet_settle: std::env::var_os("LV_QUIET_SETTLE").is_some(),
+            },
+        );
+        if args.no_sim {
+        } else if !scene.simulates() {
+            log::info!("the scene \"{}\" names no simulation: the viewer runs without one", scene.name());
+        } else {
+            live.simulate(scene_sim::simulation(&scene)?, Run::Apart, env.sun_dir, scene_wind);
+            if args.bodies > 0 {
+                // (`--bodies <n>`: a heap of them ahead, to begin with)
+                let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
+                live.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5);
+            }
+        }
         return viewer::run(
             gpu,
             gpu_world,
-            streamer,
+            live,
             viewer::ViewerConfig {
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
                 effects,
-                sim: if args.no_sim {
-                    None
-                } else if !scene.simulates() {
-                    log::info!("the scene \"{}\" names no simulation: the viewer runs without one", scene.name());
-                    None
-                } else {
-                    let sim = scene_sim::SceneSim::start(&scene)?;
-                    sim.set_sky(env.sun_dir, scene_wind);
-                    if args.bodies > 0 {
-                        // (`--bodies <n>`: a heap of them ahead, to begin with)
-                        let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
-                        sim.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5);
-                    }
-                    Some(sim)
-                },
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,
@@ -3414,7 +3427,6 @@ fn main() -> Result<()> {
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,
-                streaming,
                 ground: match ground.clone() {
                     Some(ground) => Arc::new(move |x, z| ground.height_m(x, z, 1.0)),
                     // (a scene whose ground says nothing of its height:
@@ -3434,6 +3446,14 @@ fn main() -> Result<()> {
             },
         );
     }
+
+    // What the frames of a run without a window are made with: the
+    // streamer and, if the run asks for one (`--bodies`, `--dig` and the
+    // like, below), the scene's simulation, stepped here.
+    // (diagnostic: LV_NO_SEEN keeps what the rays met from the streamer)
+    let no_seen = std::env::var_os("LV_NO_SEEN").is_some();
+    // (LV_QUIET_SETTLE is the viewer's experiment, and is not read here)
+    let mut live = Live::new(streamer, live::Options { streaming, seen: !no_seen, quiet_settle: false });
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
     renderer.sheet_material = sheet_liquid;
@@ -3511,8 +3531,8 @@ fn main() -> Result<()> {
     }
 
     if let Some(spec) = &args.sheet_truth {
-        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, alpine_of(&near_src, "--sheet-truth")?, fov_y, &scene)?;
-        drop(streamer);
+        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &mut live, &edits, alpine_of(&near_src, "--sheet-truth")?, fov_y, &scene)?;
+        drop(live);
         renderer.destroy(&mut gpu);
         gpu_world.destroy(&mut gpu);
         return Ok(());
@@ -3524,18 +3544,22 @@ fn main() -> Result<()> {
     // `--dig <r>`: before that, everything within r metres of where the
     // camera looks is taken out of the world, and what was solid there
     // breaks into pieces.
-    let mut bodies_sim = None;
     let mut bursts: Vec<(usize, [f64; 3], f32)> = Vec::new();
+    // (what there is of a simulation is `live`'s: this is said where one
+    // is taken for granted)
+    const HERE: &str = "the simulation of a run without a window is stepped here";
     if args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
         // (the breaker is one for every dig of the run: it keeps count of
         // the slots its pieces' models are in)
-        let scene_sim::Simulated { mut sim, library, settled, breaker } = scene_sim::simulation(&scene)?;
-        scene_sim::set_sky(&mut sim.world, env.sun_dir, scene_wind);
-        renderer.set_body_models(&scene_sim::models(&library))?;
+        live.simulate(scene_sim::simulation(&scene)?, Run::Here, env.sun_dir, scene_wind);
+        // (What is set up in it before the first frame is done by hand,
+        // here, between the calls that are `Live`'s: what digs have done
+        // handed on, and the steps before the first frame.)
+        let (sim, breaker, library) = live.here().expect(HERE);
+        renderer.set_body_models(&scene_sim::models(library))?;
         if let Some(table) = near_prefabs.as_deref() {
             renderer.set_body_prefabs(&mut gpu, table)?;
         }
-        let mut models = library.models.clone();
         let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
         if args.pour > 0.0 {
             // (`--pour <r>`: a ball of water r metres in radius let go a
@@ -3556,6 +3580,7 @@ fn main() -> Result<()> {
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             let (sy, cy) = (args.yaw_deg + (k as f32 - (args.dig_row.max(1) as f32 - 1.0) * 0.5) * 6.0).to_radians().sin_cos();
             let dir = Vec3::new(cy * cp, sp, sy * cp);
+            let breaker = live.breaker().expect(HERE);
             match args.dig_at.map(|at| (at, at)).or_else(|| breaker.look(cam_pos, dir, 600.0)) {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
@@ -3571,22 +3596,15 @@ fn main() -> Result<()> {
                     }
                     // The dig's own change and what it cut loose (waited
                     // for here: a run without a window is to be the same
-                    // every time).
-                    for change in breaker.fallen(true) {
-                        // (a dig that cut nothing loose: for the simulation alone)
-                        if change.nothing() {
-                            change.apply(&mut sim.world);
-                            continue;
-                        }
+                    // every time). Of each, this: the models of its
+                    // pieces to what draws bodies, its rubble to be
+                    // thrown up with the dig's, and what is said of it.
+                    // The rest is `Live`'s - the streamer, the renderer
+                    // and the simulation told.
+                    live.land(true, &mut renderer, &mut |change, renderer| {
                         for (slot, shape) in &change.models {
-                            let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
-                            if models.len() <= index {
-                                models.resize(index + 1, shape.clone());
-                            }
-                            models[index] = shape.clone();
+                            renderer.set_body_model(*slot, shape.dims, &shape.mats)?;
                         }
-                        streamer.rebuild(0, change.lo, change.hi);
-                        renderer.note_changed_box(change.lo, change.hi);
                         scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
                         match change.dug {
                             Some(ms) => log::info!(
@@ -3600,45 +3618,43 @@ fn main() -> Result<()> {
                                 t.elapsed().as_secs_f64() * 1e3
                             ),
                         }
-                        change.apply(&mut sim.world);
-                    }
+                        Ok(())
+                    })?;
                 }
                 None => log::warn!("--dig: nothing within 600 m of where the camera looks"),
             }
         }
+        let (sim, _, library) = live.here().expect(HERE);
         let mut at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
         if args.bridge > 0.0 {
             let mid = cam_pos + Vec3::new(cy, 0.0, sy) * 10.0 - Vec3::Y * 2.0;
             let half = Vec3::new(-sy, 0.0, cy) * (0.5 * args.bridge);
-            let n = scene_sim::lay_bridge(&mut sim.world, &library, mid - half, mid + half);
+            let n = scene_sim::lay_bridge(&mut sim.world, library, mid - half, mid + half);
             log::info!("a bridge of {n} planks, {:.1} m long", args.bridge);
             at = mid + Vec3::Y * 2.0;
         }
         let ahead = Vec3::new(cy, 0.0, sy);
         if args.cloth {
-            scene_sim::hang_cloth(&mut sim.world, &library, cam_pos + ahead * 8.0 + Vec3::Y * 1.0, -ahead);
+            scene_sim::hang_cloth(&mut sim.world, library, cam_pos + ahead * 8.0 + Vec3::Y * 1.0, -ahead);
         }
         if args.lump {
-            scene_sim::drop_lump(&mut sim.world, &library, cam_pos + ahead * 6.0 + Vec3::new(-sy, 0.0, cy) * 2.5 + Vec3::Y * 1.0);
+            scene_sim::drop_lump(&mut sim.world, library, cam_pos + ahead * 6.0 + Vec3::new(-sy, 0.0, cy) * 2.5 + Vec3::Y * 1.0);
         }
         if let Some(at) = args.spring_at {
             scene_sim::spring(&mut sim.world, at, args.spring);
             log::info!("a spring of {} m3/s at {:.0},{:.0},{:.0}", args.spring, at.x, at.y, at.z);
         }
-        let library = models;
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
         let began = std::time::Instant::now();
         let (mut worst, mut total) = (0f32, 0f32);
         for _ in 0..args.sim_steps {
-            sim.step();
-            for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
-                streamer.rebuild(0, lo, hi);
-                renderer.note_changed_box(lo, hi);
-            }
-            let ms = sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms;
+            // (a step, and what it changed of the world handed on)
+            live.step(&mut renderer);
+            let ms = live.sim().expect(HERE).world.resource::<voxel_sim::physics::PhysStats>().step_ms;
             worst = worst.max(ms);
             total += ms;
         }
+        let sim = live.sim().expect(HERE);
         let st = *sim.world.resource::<voxel_sim::physics::PhysStats>();
         log::info!(
             "simulation: {} bodies, {} steps in {:.2} s ({:.2} ms a step, worst {:.2}); {} awake, {} contacts, {} chunks of the world asked for",
@@ -3679,9 +3695,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        bodies_sim = Some((sim, library, settled, breaker));
     }
-    let mut body_list = Vec::new();
 
     let cam = Camera {
         pos: cam_pos,
@@ -3743,11 +3757,8 @@ fn main() -> Result<()> {
         pos.x,
         pos.y,
         pos.z,
-        setup_for(cam, &streamer).clearance_vox * VOXEL_SIZE_M
+        setup_for(cam, live.streamer()).clearance_vox * VOXEL_SIZE_M
     );
-    let no_seen = std::env::var_os("LV_NO_SEEN").is_some();
-    let mut seen = Vec::new();
-    let mut seen_turn = 0u32;
     // one frame: tell the streamer where we are, apply what it has, render
     // (LV_SIM_AFTER=n: the simulation stands still for the first n frames -
     // what a dig set going begins once the detail around it has streamed
@@ -3765,106 +3776,74 @@ fn main() -> Result<()> {
     // moves on is what shows of it in a picture traced sparsely)
     let sim_every: u32 = std::env::var("LV_SIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let dig_then = args.dig_then.clone();
-    let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
+    let mut frame = |live: &mut Live, renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
         if frames_made > sim_after {
             for (effect, at, scale) in bursts.drain(..) {
                 renderer.burst(effect, at, scale);
             }
         }
-        if let Some((sim, library, settled, breaker)) = &mut bodies_sim {
-            if frames_made > sim_after && frames_made <= sim_until && frames_made % sim_every == 0 {
-                // (`--dig-then`: the digs whose time has come)
-                let (now, half) = (sim.world.resource::<voxel_sim::app::Time>().step as f32 * sim.dt(), 0.5 * sim.dt());
-                for (at, radius, _) in dig_then.iter().filter(|d| d.2 >= now - half && d.2 < now + half) {
-                    breaker.dig(*at, *radius, (2.0 + 3.0 * radius).min(24.0), if *radius > 4.0 { 240 } else { 96 });
-                    scene_sim::let_out(&mut sim.world, *at + Vec3::Y * 0.2, *radius);
-                    for (name, scale) in scene_sim::dig_throws(*radius) {
-                        if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
-                            renderer.burst(*effect, [at.x as f64, at.y as f64 + 0.2, at.z as f64], scale);
-                        }
+        // (does the simulation, if there is one, go a step with this
+        // frame? - LV_SIM_AFTER, LV_SIM_UNTIL, LV_SIM_EVERY, above)
+        let running = frames_made > sim_after && frames_made <= sim_until;
+        let steps = running && frames_made % sim_every == 0;
+        let mut now = 0.0;
+        if let (true, Some((sim, breaker, _))) = (steps, live.here()) {
+            // (`--dig-then`: the digs whose time has come)
+            let half = 0.5 * sim.dt();
+            now = sim.world.resource::<voxel_sim::app::Time>().step as f32 * sim.dt();
+            for (at, radius, _) in dig_then.iter().filter(|d| d.2 >= now - half && d.2 < now + half) {
+                breaker.dig(*at, *radius, (2.0 + 3.0 * radius).min(24.0), if *radius > 4.0 { 240 } else { 96 });
+                scene_sim::let_out(&mut sim.world, *at + Vec3::Y * 0.2, *radius);
+                for (name, scale) in scene_sim::dig_throws(*radius) {
+                    if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
+                        renderer.burst(*effect, [at.x as f64, at.y as f64 + 0.2, at.z as f64], scale);
                     }
-                    log::info!("at {now:.1} s: dug {radius:.1} m at {:.1},{:.1},{:.1}", at.x, at.y, at.z);
                 }
-                // What digs have done, and what the simulation says has
-                // lost the liquid that bore it (waited for: a run
-                // without a window is to be the same every time - what
-                // a dig cuts loose comes down some tenths of a second
-                // sooner here than it does for someone playing).
-                for change in breaker.fallen(true) {
-                    if change.nothing() {
-                        change.apply(&mut sim.world);
-                        continue;
-                    }
-                    for (slot, shape) in &change.models {
-                        let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
-                        if library.len() <= index {
-                            library.resize(index + 1, shape.clone());
-                        }
-                        library[index] = shape.clone();
-                    }
-                    streamer.rebuild(0, change.lo, change.hi);
-                    renderer.note_changed_box(change.lo, change.hi);
-                    scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| renderer.burst(e, at, scale));
-                    if change.dug.is_none() {
-                        log::info!("at {now:.1} s: cut loose: {} whole, and {} pieces", change.wholes, change.models.len());
-                    }
-                    change.apply(&mut sim.world);
-                }
-                // (the gases are shown about the eye)
-                let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
-                sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
-                sim.step();
-                // (what the gases cost at their most, said once at the end)
-                let g = scene_sim::gas_stats(&sim.world);
-                if g.step_ms > gas_most.2 {
-                    gas_most = (g.volumes, g.cells, g.step_ms, g.asked, g.ask_ms);
-                }
-                if g.volumes > 0 {
-                    gas_all.push(g.step_ms);
-                }
-            }
-            for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
-                streamer.rebuild(0, lo, hi);
-                renderer.note_changed_box(lo, hi);
-            }
-            let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
-            scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
-            renderer.set_bodies(body_list.clone());
-            // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn, to
-            // tell what drawing them costs)
-            if std::env::var_os("LV_NO_GAS_DRAW").is_none() {
-                // (as far past the last step as this frame is: the gases
-                // are drawn between their last two states, as a viewer
-                // draws them)
-                let on = if frames_made > sim_after && frames_made <= sim_until {
-                    (frames_made % sim_every) as f32 / sim_every as f32
-                } else {
-                    1.0
-                };
-                renderer.set_gases(scene_sim::puffs(&out.0, on));
-            }
-            renderer.set_sheets(scene_sim::sheet_tiles(&out.0));
-        }
-        if streaming {
-            streamer.set_camera(vec_f64(camera.pos));
-            streamer.set_view(vec_f64(camera.basis().z_axis));
-            // (diagnostic: LV_NO_SEEN keeps what the rays met from it)
-            // (every fourth frame's: the streamer makes a pass thirty
-            // times a second)
-            seen_turn += 1;
-            if !no_seen && seen_turn % 4 == 0 {
-                renderer.inner.take_seen(&mut seen);
-                streamer.set_seen(&seen);
+                log::info!("at {now:.1} s: dug {radius:.1} m at {:.1},{:.1},{:.1}", at.x, at.y, at.z);
             }
         }
-        let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
-        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, &streamer))
+        // (as far past the last step as this frame is: the gases are
+        // drawn between their last two states, as a viewer draws them)
+        let on = if running { (frames_made % sim_every) as f32 / sim_every as f32 } else { 1.0 };
+        // The frame itself (`Live::frame`): on a frame that steps, what
+        // digs have done - of each, the models of its pieces to what
+        // draws bodies, its rubble thrown up, and what is said of it are
+        // this run's, here - the step, and what it changed; the lists of
+        // what is drawn; then the streamer told of the camera, and its
+        // writes.
+        let writes = live.frame(&camera, Pace::Here { step: steps, on }, renderer, &mut |change, renderer| {
+            for (slot, shape) in &change.models {
+                renderer.set_body_model(*slot, shape.dims, &shape.mats)?;
+            }
+            scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| renderer.burst(e, at, scale));
+            if change.dug.is_none() {
+                log::info!("at {now:.1} s: cut loose: {} whole, and {} pieces", change.wholes, change.models.len());
+            }
+            Ok(())
+        })?;
+        if let (true, Some(sim)) = (steps, live.sim()) {
+            // (what the gases cost at their most, said once at the end)
+            let g = scene_sim::gas_stats(&sim.world);
+            if g.step_ms > gas_most.2 {
+                gas_most = (g.volumes, g.cells, g.step_ms, g.asked, g.ask_ms);
+            }
+            if g.volumes > 0 {
+                gas_all.push(g.step_ms);
+            }
+        }
+        if live.simulated() {
+            renderer.set_bodies(live.bodies.clone());
+            // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
+            renderer.set_gases(std::mem::take(&mut live.gases));
+            renderer.set_sheets(std::mem::take(&mut live.sheets));
+        }
+        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, live.streamer()))
     };
 
     if !replay.is_empty() {
         for (i, (camera, clr)) in replay.iter().enumerate() {
-            let mut setup = setup_for(*camera, &streamer);
+            let mut setup = setup_for(*camera, live.streamer());
             setup.clearance_vox = *clr;
             let t = renderer.render_streamed(&gpu, &mut gpu_world, &[], &setup)?;
             log::info!(
@@ -3884,7 +3863,7 @@ fn main() -> Result<()> {
             };
             let mut times = Vec::new();
             for _ in 0..32 {
-                times.push(frame(&mut renderer, camera)?);
+                times.push(frame(&mut live, &mut renderer, camera)?);
             }
             let s = steady(&times);
             log::info!(
@@ -3968,7 +3947,7 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
             }
-            times.push(frame(&mut renderer, camera)?);
+            times.push(frame(&mut live, &mut renderer, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
             if let Some((prefix, every, from)) = &seq {
                 if i >= *from && (i - *from) % *every == 0 {
@@ -4013,7 +3992,7 @@ fn main() -> Result<()> {
                 break;
             }
             worst_px.push(
-                streamer.stats().worst_px_milli.load(std::sync::atomic::Ordering::Relaxed) as f32
+                live.streamer().stats().worst_px_milli.load(std::sync::atomic::Ordering::Relaxed) as f32
                     / 1000.0,
             );
         }
@@ -4053,13 +4032,13 @@ fn main() -> Result<()> {
             // with the tree as the streamer had left it at that moment.
             // Against the settled frame, that is exactly what its lag
             // costs on screen.
-            streamer.pause(true);
+            live.streamer().pause(true);
             for _ in 0..300 {
-                frame(&mut renderer, camera)?;
+                frame(&mut live, &mut renderer, camera)?;
             }
             let px = renderer.read_pixels(&gpu)?;
             save_png(std::path::Path::new(&frozen), args.width, args.height, &px)?;
-            streamer.pause(false);
+            live.streamer().pause(false);
         }
         if args.settle && streaming {
             // hold the final view until the LOD has caught up, then long
@@ -4067,19 +4046,19 @@ fn main() -> Result<()> {
             // (history weighs 0.96 per traced frame: 240 frames leave 0.7%)
             let t0 = std::time::Instant::now();
             let mut extra = 0;
-            while !streamer.settled() {
-                frame(&mut renderer, camera)?;
+            while !live.streamer().settled() {
+                frame(&mut live, &mut renderer, camera)?;
                 extra += 1;
             }
             for _ in 0..240 {
-                frame(&mut renderer, camera)?;
+                frame(&mut live, &mut renderer, camera)?;
             }
             if std::env::var_os("LV_REST_COST").is_some() {
                 // diagnostic: what a frame costs at rest in the tree as
                 // streaming has left it (tools/measure/long_flight.sh)
                 let mut ts = Vec::new();
                 for _ in 0..300 {
-                    ts.push(frame(&mut renderer, camera)?);
+                    ts.push(frame(&mut live, &mut renderer, camera)?);
                 }
                 let m = steady(&ts);
                 log::info!(
@@ -4232,7 +4211,7 @@ fn main() -> Result<()> {
         }
         {
             use std::sync::atomic::Ordering::Relaxed;
-            let st = streamer.stats();
+            let st = live.streamer().stats();
             if std::env::var_os("LV_STREAM_STATS").is_some() {
                 // (diagnostic: what the streamer did, whatever it did)
                 log::info!(
@@ -4280,7 +4259,7 @@ fn main() -> Result<()> {
             let mut before: Option<Vec<u8>> = None;
             for k in 0..args.flicker {
                 let camera = moving.map_or(camera, |p| path_camera(cam, p, args.frames + k));
-                frame(&mut renderer, camera)?;
+                frame(&mut live, &mut renderer, camera)?;
                 let cur = renderer.read_pixels(&gpu)?;
                 if moving.is_some() {
                     if let Some(b0) = &before {
@@ -4318,7 +4297,7 @@ fn main() -> Result<()> {
                 args.flicker, mean, vals[(n as f64 * 0.99) as usize], over2, over8
             );
         }
-        if let Some((sim, _, _, breaker)) = &bodies_sim {
+        if let (Some(sim), Some(breaker)) = (live.sim(), live.breaker()) {
             // (LV_SAY_LAIN: where each thing that came down whole was
             // written, how far from level it lies and how long it was
             // a body - to put a camera by one)
@@ -4379,7 +4358,7 @@ fn main() -> Result<()> {
                     log::info!(
                         "liquids, in all: {} steps, {} voxels changed, {} let out of the world's own, {} still awake; the streamer built {} regions again for all changes",
                         flow.steps, flow.moved, flow.made(), flow.awake(),
-                        streamer.stats().rebuilt.load(std::sync::atomic::Ordering::Relaxed)
+                        live.streamer().stats().rebuilt.load(std::sync::atomic::Ordering::Relaxed)
                     );
                 }
             }
@@ -4400,7 +4379,9 @@ fn main() -> Result<()> {
         log::info!("wrote {}", args.out.display());
     }
 
-    drop(streamer);
+    // (the streamer goes before the world it was building; with it, the
+    // simulation, if there was one)
+    drop(live);
     renderer.destroy(&mut gpu);
     gpu_world.destroy(&mut gpu);
     // (a quick start asked for with no window: the full world is built

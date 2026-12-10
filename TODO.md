@@ -33,10 +33,39 @@ the engine's own beside it (`--scene yard`); and the simulation made by
 the scene - a `sim` table names its parts, `Scene::simulation()` makes
 them of the scene's own voxels and materials, and everything that
 simulates begins at `scene_sim::simulation(&scene)`. The yard's is all its
-file's (a crate of its own oak, its materials' weights). Step 4 is next:
-one frame for the window and for a picture, and one way a change to
-voxels is announced. What it will meet first is at the end of step 3's
-"As done".
+file's (a crate of its own oak, its materials' weights).
+
+Step 4 is built and **waits for its one check that needs the window**:
+one frame for the window and for a picture (`Live::frame`,
+`voxel-app/src/live.rs`), and one way a change to voxels is told
+(`Live::changed`). Everything without a window passes (its "As done").
+Still to run: the windowed benchmark, old binary and new turn about, two
+or more runs a side, the user told first. What moved in the viewer's
+frame is listed in that "As done" (the particles are prepared before
+the streamer is told of the camera; nothing else changed place).
+
+Put aside by step 4:
+- `--sheet-truth` still makes its frames itself, on `Live::streamer()`.
+- A change made by hand beside a running simulation is not told to it
+  (`live::Who::Hand` says so in the log): there is no telling a
+  simulation of a box alone until what it is told is data (step 8).
+- The four tests of the simulation (`--blast-test`, `--hang-test`,
+  `--lake-test`, `--spring-test`) hold it themselves and apply what digs
+  did by hand: they have no streamer and no picture.
+- Each frame's caller still builds its own `FrameSetup` and uploads the
+  frame's lists to its own body, gas and sheet renderers (the viewer's
+  beside its swapchain, a picture's inside `HeadlessRenderer`).
+
+Seen while step 4 was measured, and not explained (2026-12-10; the
+numbers are under the step's check 3):
+- One streaming benchmark flight of the new binary took 2.77 ms where
+  every other, old or new, took 2.83-2.86 (fourteen more of the new,
+  fourteen of the old). It kept no log and did not come again.
+- With either binary, about one such flight in ten has the streamer make
+  half its usual passes (125-135 of some 240), with the coarsest waiting
+  block at 3-8 px where it is 1.8. Those flights take what the others
+  take. Whether it is the machine's other work or the streamer's own is
+  not known: nothing was run to tell.
 
 Put aside by step 3:
 - `assets/physics.ron` is no longer read when the program starts: the

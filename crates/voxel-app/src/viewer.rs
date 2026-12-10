@@ -1,14 +1,14 @@
 //! Interactive windowed viewer: flycam + uncapped present for honest
 //! frame-pacing numbers (1% lows) on a moving camera.
 
+use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::Vec3;
 use std::collections::HashSet;
 use std::time::Instant;
 use voxel_engine::gpu::Gpu;
-use voxel_engine::gpu_world::{GpuWorld, UPLOAD_SEGMENT};
-use voxel_engine::stream::Streamer;
+use voxel_engine::gpu_world::GpuWorld;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::renderer::{PassTimes, TraceRenderer, WorldInfo, COLOR_SUBRANGE};
 use voxel_engine::types::{Camera, FrameSetup};
@@ -54,12 +54,7 @@ pub struct ViewerConfig {
     pub tour: Vec<voxel_engine::alpine_effects::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
-    /// The scene's simulation, if it runs one: its bodies are drawn, and
-    /// G throws one, H drops a heap, J clears them.
-    pub sim: Option<crate::scene_sim::SceneSim>,
     pub world: WorldInfo,
-    /// Keep the LOD centred on the camera (off: the world stays as built).
-    pub streaming: bool,
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
     /// Benchmark flight speed, m/s.
@@ -168,7 +163,10 @@ struct Frame {
     timings: usize,
 }
 
-pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> Result<()> {
+/// `live`: the streamer of `world`, and the scene's simulation if it runs
+/// one (on a thread of its own: `live::Run::Apart`) - its bodies are
+/// drawn, and G throws one, H drops a heap, J clears them.
+pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig) -> Result<()> {
     let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -177,15 +175,13 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         cfg,
         gpu: Some(gpu),
         world: Some(world),
-        streamer: Some(streamer),
+        live: Some(live),
         window: None,
         surface_loader: None,
         surface: vk::SurfaceKHR::null(),
         swap: None,
         frames: Vec::new(),
         renderer: None,
-        seen: Vec::new(),
-        seen_turn: 0,
         frame_idx: 0,
         cam: Camera {
             pos: Vec3::ZERO,
@@ -209,10 +205,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, streamer: Streamer, cfg: ViewerConfig) -> 
         phases: Vec::with_capacity(4096),
         draw_end: Instant::now(),
         recent: std::collections::VecDeque::new(),
-        body_list: Vec::new(),
         bodies_most: (0, 0),
-        gas_list: Vec::new(),
-        sheet_list: Vec::new(),
+        thrown: 0,
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
@@ -252,17 +246,16 @@ struct App {
     cfg: ViewerConfig,
     gpu: Option<Gpu>,
     world: Option<GpuWorld>,
-    streamer: Option<Streamer>,
+    /// The streamer, and the scene's simulation if it runs one; with
+    /// them, what each frame does between the camera and the renderer
+    /// (`Live::frame`). (None: the viewer is closing.)
+    live: Option<Live>,
     window: Option<Window>,
     surface_loader: Option<ash::khr::surface::Instance>,
     surface: vk::SurfaceKHR,
     swap: Option<SwapCtx>,
     frames: Vec<Frame>,
     renderer: Option<TraceRenderer>,
-    /// (the cells the renderer's rays met too coarse, on their way to
-    /// the streamer)
-    seen: Vec<[u32; 2]>,
-    seen_turn: u32,
     frame_idx: u64,
     cam: Camera,
     keys: HashSet<KeyCode>,
@@ -280,15 +273,13 @@ struct App {
     draw_end: Instant,
     /// The last few frames' cameras and clearances (diagnostics).
     recent: std::collections::VecDeque<(voxel_engine::types::Camera, f32)>,
-    /// This frame's bodies (see `ViewerConfig::sim`), and when the
-    /// simulation last said how it is doing.
-    body_list: Vec<voxel_engine::bodies::BodyInstance>,
     /// The most bodies drawn in a frame, and the most of them that had
     /// liquid by them (for the benchmark's report).
     bodies_most: (usize, usize),
-    /// The simulation's puffs of gas, as of this frame.
-    gas_list: Vec<voxel_engine::gas::GasPuff>,
-    sheet_list: Vec<voxel_engine::sheet::SheetTile>,
+    /// How many bodies G has thrown (each the next kind there is).
+    thrown: usize,
+    /// When the simulation last said how it is doing. (A frame's bodies,
+    /// puffs of gas and sheets of liquid are `Live`'s lists.)
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
@@ -332,17 +323,17 @@ impl App {
     /// L: a cloth hung by one edge three metres over where the camera
     /// looks. O: a lump of jelly let fall five metres ahead.
     fn soft_thing(&mut self, code: KeyCode) {
-        let Some(sim) = &self.cfg.sim else { return };
+        let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
         let dir = self.cam.basis().z_axis;
         let flat = glam::Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
         if code == KeyCode::KeyO {
-            sim.lump(self.cam.pos + flat * 5.0 + glam::Vec3::Y * 2.0);
+            live.lump(self.cam.pos + flat * 5.0 + glam::Vec3::Y * 2.0);
             log::info!("a lump of jelly, 5 m ahead");
             return;
         }
-        match sim.breaker.look(self.cam.pos, dir, 40.0) {
+        match live.look(self.cam.pos, dir, 40.0) {
             Some((_, before)) => {
-                sim.cloth(before + glam::Vec3::Y * 3.0, -flat);
+                live.cloth(before + glam::Vec3::Y * 3.0, -flat);
                 log::info!("a cloth hung over {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 40 m to hang a cloth over"),
@@ -354,10 +345,10 @@ impl App {
     /// A spring where the camera looks: water out of the ground there
     /// from now on, three cubic metres a second (see `voxel_sim::sheet`).
     fn spring(&mut self) {
-        let Some(sim) = &self.cfg.sim else { return };
-        match sim.breaker.look(self.cam.pos, self.cam.basis().z_axis, 300.0) {
+        let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
+        match live.look(self.cam.pos, self.cam.basis().z_axis, 300.0) {
             Some((_, before)) => {
-                sim.spring(before + glam::Vec3::Y * 0.5, 3.0);
+                live.spring(before + glam::Vec3::Y * 0.5, 3.0);
                 log::info!("a spring at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 300 m to set a spring on"),
@@ -365,10 +356,10 @@ impl App {
     }
 
     fn smoke_pot(&mut self) {
-        let Some(sim) = &self.cfg.sim else { return };
-        match sim.breaker.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
+        let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
+        match live.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
             Some((_, before)) => {
-                sim.puff("smoke", before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
+                live.puff("smoke", before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
                 log::info!("smoke let out at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 150 m to set a smoke pot on"),
@@ -378,11 +369,11 @@ impl App {
     /// A bridge of planks, jointed, from under the camera to where it
     /// looks.
     fn build_bridge(&mut self) {
-        if let Some(sim) = &self.cfg.sim {
+        if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match sim.breaker.look(self.cam.pos, dir, 40.0) {
+            match live.look(self.cam.pos, dir, 40.0) {
                 Some((_, before)) => {
-                    sim.bridge(self.cam.pos, before + glam::Vec3::Y * 0.3);
+                    live.bridge(self.cam.pos, before + glam::Vec3::Y * 0.3);
                     log::info!("a bridge of planks to {:.1},{:.1},{:.1}", before.x, before.y, before.z);
                 }
                 None => log::info!("nothing within 40 m to bridge to"),
@@ -397,9 +388,9 @@ impl App {
         // R blasts a crater, X a great one (twenty-four metres across),
         // T puts a ball of rock there, Y a ball of water, which runs
         // off. What was solid breaks into pieces the simulation takes.
-        if let Some(sim) = &self.cfg.sim {
+        if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match sim.breaker.look(self.cam.pos, dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
+            match live.look(self.cam.pos, dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
                 Some((hit, before)) => {
                     // (a dig is a thread's work: what it changed comes
                     // back by `Breaker::fallen`, a few frames on)
@@ -419,7 +410,9 @@ impl App {
                         // are let out when its change comes back: into
                         // the crater, not onto the ground before there
                         // is one)
-                        sim.breaker.dig(hit, radius, speed, most);
+                        if let Some(breaker) = live.breaker() {
+                            breaker.dig(hit, radius, speed, most);
+                        }
                         // (what it throws up, if the scene has them)
                         if let Some(swap) = self.swap.as_mut() {
                             let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
@@ -439,7 +432,7 @@ impl App {
                         // metre it used to be, lying a voxel deep where
                         // it fell, is as a sheet a film on the ground
                         // within a second.)
-                        sim.pour(before + Vec3::Y * 1.1, 1.0);
+                        live.pour(before + Vec3::Y * 1.1, 1.0);
                         log::info!("a ball of water poured at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
                         return;
                     }
@@ -447,14 +440,11 @@ impl App {
                         log::info!("this scene has no rock to put there");
                         return;
                     };
-                    let change = sim.breaker.fill(before, 0.6, rock);
-                    let (lo, hi, _) = sim.change(change);
-                    if let Some(streamer) = &self.streamer {
-                        streamer.rebuild(0, lo, hi);
-                    }
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.note_changed_box(lo, hi);
-                    }
+                    let Some(breaker) = live.breaker() else { return };
+                    let change = breaker.fill(before, 0.6, rock);
+                    // (the simulation, the streamer and the renderer
+                    // each hear of it)
+                    live.changed(change.lo, change.hi, Who::Breaker(change), self.renderer.as_mut());
                     log::info!("the world changed at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
                 }
                 None => log::info!("nothing within 150 m to change"),
@@ -615,9 +605,9 @@ impl App {
             if let Some(table) = &self.cfg.prefabs {
                 bodies.set_prefabs(gpu, table)?;
             }
-            if let Some(sim) = &self.cfg.sim {
-                bodies.set_models(&crate::scene_sim::models(&sim.library))?;
-                for (slot, shape) in sim.broken_off() {
+            if let Some((live, library)) = self.live.as_ref().and_then(|live| Some((live, live.library()?))) {
+                bodies.set_models(&crate::scene_sim::models(library))?;
+                for (slot, shape) in live.broken_off() {
                     bodies.set_dynamic(slot, shape.dims, &shape.mats)?;
                 }
             }
@@ -848,10 +838,10 @@ impl App {
                 KeyCode::KeyM => self.smoke_pot(),
                 KeyCode::KeyU => self.spring(),
                 KeyCode::KeyH => {
-                    if let Some(sim) = &self.cfg.sim {
+                    if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                         let ahead = self.cam.basis().z_axis;
                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                        sim.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                        live.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
                     }
                 }
                 _ => self.change_world(code),
@@ -932,16 +922,18 @@ impl App {
             temporal_start: self.cfg.temporal_start,
             eye_submerged: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
-                self.streamer
+                self.live
                     .as_ref()
                     .unwrap()
+                    .streamer()
                     .submerged([p.x as f64, p.y as f64, p.z as f64])
             },
             clearance_vox: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
-                self.streamer
+                self.live
                     .as_ref()
                     .unwrap()
+                    .streamer()
                     .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
             },
             time_s: self.time0.elapsed().as_secs_f64(),
@@ -975,32 +967,18 @@ impl App {
         if self.recent.len() > 12 {
             self.recent.pop_front();
         }
-        // LOD follows the camera; whatever the streamer has ready is copied
-        // in at the top of this frame
-        let streamer = self.streamer.as_ref().unwrap();
-        if self.cfg.streaming {
-            let p = self.cam.pos;
-            streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
-            let f = self.cam.basis().z_axis;
-            streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
-            // what the rays met that was too coarse (every fourth
-            // frame's: the streamer makes a pass thirty times a second)
-            self.seen_turn = self.seen_turn.wrapping_add(1);
-            if self.seen_turn % 4 == 0 {
-                if let Some(r) = self.renderer.as_mut() {
-                    r.take_seen(&mut self.seen);
-                    streamer.set_seen(&self.seen);
-                }
-            }
-        }
-        let stream_writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
-        let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let frame = &self.frames[slot];
         let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
         let renderer = self.renderer.as_mut().unwrap();
         // the scene's particles for this frame: what is in reach and in view
+        // (They are worked out before the streamer is told of the camera,
+        // where they used to come between that and the simulation's part:
+        // the two are one call now, and what a dig that lands in this
+        // frame throws up is to begin with the next frame's particles, as
+        // it did - so these cannot come after it. Nothing they read is
+        // the streamer's.)
         let draws = self.swap.as_mut().unwrap().particles.prepare(
             renderer.next_parity(),
             &self.cfg.effects,
@@ -1011,44 +989,27 @@ impl App {
             renderer.wind_speed(),
             setup.clearance_vox * voxel_engine::VOXEL_SIZE_M,
         )?;
-        // ... and the simulation's bodies, where they are at this moment
-        self.body_list.clear();
-        if let Some(sim) = &self.cfg.sim {
-            let st = sim.frame(self.cam.pos, &mut self.body_list, &mut self.gas_list, &mut self.sheet_list);
-            let by_liquid = self.body_list.iter().filter(|b| b.spare[1] > 0.5).count();
-            self.bodies_most = (self.bodies_most.0.max(self.body_list.len()), self.bodies_most.1.max(by_liquid));
-            // (rubble that came to rest is world again: draw it so)
-            for (lo, hi) in sim.world_changes() {
-                if let Some(streamer) = &self.streamer {
-                    streamer.rebuild(0, lo, hi);
-                }
-                // (experiment: LV_QUIET_SETTLE leaves the picture's
-                // history alone where rubble has settled)
-                if std::env::var_os("LV_QUIET_SETTLE").is_none() {
-                    renderer.note_changed_box(lo, hi);
-                }
-            }
-            // (what a dig has been found to have cut loose - a tree gone
-            // through at the trunk - leaves the world and comes down)
-            for change in sim.breaker.fallen(false) {
-                // (a dig that cut nothing loose: for the simulation alone)
-                if change.nothing() {
-                    sim.change(change);
-                    continue;
-                }
+        // LOD follows the camera; whatever the streamer has ready is copied
+        // in at the top of this frame
+        // ... and the simulation's bodies, where they are at this moment,
+        // with what it and the digs have changed of the world handed on
+        // (`Live::frame`: the simulation goes by the clock, on its own
+        // thread).
+        let live = self.live.as_mut().unwrap();
+        let stream_writes = {
+            let (swap, effects) = (&mut self.swap, &self.cfg.effects);
+            // (what a dig has made of the world, or has been found to
+            // have cut loose - a tree gone through at the trunk - which
+            // leaves the world and comes down: its rubble is thrown up
+            // and the models of its pieces are set, before the next frame
+            // is drawn)
+            live.frame(&self.cam, Pace::Clock, renderer, &mut |change, _| {
                 let (pieces, dug, wholes) = (change.models.len(), change.dug, change.wholes);
-                if let Some(swap) = self.swap.as_mut() {
-                    crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {
+                if let Some(swap) = swap.as_mut() {
+                    crate::scene_sim::throw_rubble(effects, &change.thrown, |e, at, scale| {
                         swap.particles.burst(e, at, scale)
                     });
-                }
-                let (lo, hi, models) = sim.change(change);
-                if let Some(streamer) = &self.streamer {
-                    streamer.rebuild(0, lo, hi);
-                }
-                renderer.note_changed_box(lo, hi);
-                if let Some(swap) = &mut self.swap {
-                    for (slot, shape) in &models {
+                    for (slot, shape) in &change.models {
                         if let Err(e) = swap.bodies.set_dynamic(*slot, shape.dims, &shape.mats) {
                             log::warn!("a piece not drawn: {e}");
                         }
@@ -1058,33 +1019,35 @@ impl App {
                     Some(ms) => log::info!("dug: {pieces} pieces broke off ({ms:.1} ms of a thread's time)"),
                     None => log::info!("cut loose: {wholes} whole, and {pieces} pieces"),
                 }
-            }
-            if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
-                self.sim_said = std::time::Instant::now();
-                log::info!(
-                    "simulation: {} bodies ({} awake), {} contacts, {:.2} ms a step",
-                    st.bodies, st.awake, st.contacts, st.step_ms
-                );
-            }
+                Ok(())
+            })?
+        };
+        let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
+        let by_liquid = live.bodies.iter().filter(|b| b.spare[1] > 0.5).count();
+        self.bodies_most = (self.bodies_most.0.max(live.bodies.len()), self.bodies_most.1.max(by_liquid));
+        let st = live.stats;
+        if st.bodies > 0 && self.sim_said.elapsed().as_secs_f32() > 5.0 {
+            self.sim_said = std::time::Instant::now();
+            log::info!(
+                "simulation: {} bodies ({} awake), {} contacts, {:.2} ms a step",
+                st.bodies, st.awake, st.contacts, st.step_ms
+            );
         }
         let eye = self.cam.pos;
         let body_count = self.swap.as_mut().unwrap().bodies.upload(
             renderer.next_parity(),
             [eye.x as f64, eye.y as f64, eye.z as f64],
-            &self.body_list,
+            &live.bodies,
         );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
-        // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn)
-        if std::env::var_os("LV_NO_GAS_DRAW").is_some() {
-            self.gas_list.clear();
-        }
-        let gases = self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &self.gas_list);
+        // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
+        let gases = self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &live.gases);
         renderer.set_gases(gases);
         let sheets = self.swap.as_mut().unwrap().sheet.prepare(
             gas_parity,
             [eye.x as f64, eye.y as f64, eye.z as f64],
-            &self.sheet_list,
+            &live.sheets,
             self.cfg.sheet_liquid,
         );
         renderer.set_sheets(sheets);
@@ -1486,7 +1449,7 @@ impl App {
 
         if self.cfg.after_settle.is_some()
             && self.frame_idx % 64 == 0
-            && (self.streamer.as_ref().is_some_and(|s| s.settled())
+            && (self.live.as_ref().is_some_and(|live| live.streamer().settled())
                 // (a camera that never rests leaves the streamer never
                 // quite done: two minutes is long enough to have waited)
                 || self.time0.elapsed().as_secs_f32() > 120.0)
@@ -1519,7 +1482,7 @@ impl App {
             );
             {
                 use std::sync::atomic::Ordering::Relaxed;
-                let st = self.streamer.as_ref().unwrap().stats();
+                let st = self.live.as_ref().unwrap().streamer().stats();
                 log::info!(
                     "  lod stream: {} refined, {} coarsened, {} pending, {:.1} MB queued, nodes {:.1}M / mats {:.0} MB in use{}",
                     st.refined.load(Relaxed),
@@ -1579,7 +1542,10 @@ impl App {
             Some(g) => g,
             None => return,
         };
-        drop(self.streamer.take());
+        // (the streamer goes before the world it was building; and with
+        // it now the simulation's thread, which used to go on until the
+        // viewer itself was let go, a moment later)
+        drop(self.live.take());
         if let Some(w) = self.world.take() {
             w.destroy(&mut gpu);
         }
@@ -1708,17 +1674,18 @@ impl ApplicationHandler for App {
                                 }
                                 KeyCode::KeyG => {
                                     // throw a body where the camera looks
-                                    if let Some(sim) = &self.cfg.sim {
-                                        let kind = sim.throw(self.cam.pos, self.cam.basis().z_axis);
+                                    if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
+                                        let kind = live.throw(self.thrown, self.cam.pos, self.cam.basis().z_axis);
+                                        self.thrown += 1;
                                         log::info!("thrown: {kind}");
                                     }
                                 }
                                 KeyCode::KeyH => {
                                     // a heap of them, let fall ahead
-                                    if let Some(sim) = &self.cfg.sim {
+                                    if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                                         let ahead = self.cam.basis().z_axis;
                                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                                        sim.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                                        live.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
                                         log::info!("a heap of 40 bodies, 7 m ahead");
                                     }
                                 }
@@ -1727,8 +1694,8 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyM => self.smoke_pot(),
                                 KeyCode::KeyU => self.spring(),
                                 KeyCode::KeyJ => {
-                                    if let Some(sim) = &self.cfg.sim {
-                                        sim.clear();
+                                    if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
+                                        live.clear_bodies();
                                         log::info!("bodies cleared");
                                     }
                                 }
