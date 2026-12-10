@@ -116,6 +116,48 @@ uint quadParity() {
     return uint(pc.misc2.z) & 1u;
 }
 
+// What a pass keeps at a pixel from frame to frame (the image a mirrored
+// ray found, how far one has got) is as old as that pixel's own last
+// ray: a pixel has one in four, eight or sixteen frames, in modes 2 to 4.
+// `tracedAgo` - how many frames ago `c` had its ray, counting from the
+// frame before this one (1: last frame). `tracedLast` - the pixel of
+// `c`'s block that had one last frame: what is kept there is of last
+// frame, and of what was seen within a few pixels of `c` then. (As the
+// pattern above; for a few frames after the share traced changes, wrong,
+// and harmlessly.) `restFrames` - how many frames the camera has now
+// been exactly at rest (renderer.rs, `rest_cycles`).
+uint tracedAgo(ivec2 c) {
+    int mode = traceMode();
+    if (mode < 2) return 1u;
+    uint f = uint(pc.misc2.z);
+    uvec2 o = uvec2(c) & 1u;
+    uint a = (o.x ^ o.y) != 0u ? 3u - o.x : o.x;
+    if (mode == 2) return ((f + 15u - a) & 3u) + 1u;
+    if (mode == 3) return ((f + 15u - (2u * a + (uint((c.x >> 1) + (c.y >> 1)) & 1u))) & 7u) + 1u;
+    uvec2 b = (uvec2(c) >> 1) & 1u;
+    return ((f + 15u - (4u * a + ((b.x ^ b.y) != 0u ? 3u - b.x : b.x))) & 15u) + 1u;
+}
+
+ivec2 tracedLast(ivec2 c) {
+    int mode = traceMode();
+    if (mode < 2) return c;
+    uint f = (uint(pc.misc2.z) + 15u) & 15u;
+    uint ph = (mode == 3 ? f >> 1 : mode == 4 ? f >> 2 : f) & 3u;
+    ivec2 q = ivec2(((ph + 1u) >> 1) & 1u, ph & 1u);
+    if (mode == 2) return (c & ~1) + q;
+    if (mode == 3) {
+        int by = c.y >> 1;
+        return ivec2(((c.x >> 2) * 2 + int((f + uint(by)) & 1u)) * 2, by * 2) + q;
+    }
+    uint bp = f & 3u;
+    return ((c >> 2) * 2 + ivec2(((bp + 1u) >> 1) & 1u, bp & 1u)) * 2 + q;
+}
+
+float restFrames() {
+    int mode = traceMode();
+    return floor(pc.light2.z * (mode == 4 ? 130.0 : mode == 3 ? 66.0 : mode == 2 ? 34.0 : 18.0) + 0.5);
+}
+
 // Sub-pixel jitter (Halton 2,3) used by the temporal accumulation.
 vec2 frameJitter() {
     // a pixel is traced every 2^mode frames: advance the phase at that

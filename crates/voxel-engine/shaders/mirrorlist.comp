@@ -55,6 +55,18 @@ layout(push_constant) uniform PassParams {
     uint list;    // 0: the traced grid; 1: a ray list (the holes)
 } pp;
 
+// Where what is kept of the water that was at pixel `c` last frame is to
+// be read: at `c`, if `c` has had its ray since the picture last moved
+// over the pixels by more than a pixel and a half (`slide`: pixels a
+// frame, now); else at the pixel of its block that had its ray last
+// frame - whose own was read the same way, and so on back.
+ivec2 keptAt(ivec2 c, float slide, ivec2 last) {
+    c = clamp(c, ivec2(0), last);
+    float age = float(tracedAgo(c));
+    bool stale = pc.light2.y > 0.5 ? age > restFrames() : slide * age > 1.5;
+    return stale ? clamp(tracedLast(c), ivec2(0), last) : c;
+}
+
 void main() {
     uvec2 pix;
     ivec2 gAt;
@@ -126,6 +138,31 @@ void main() {
             // traced, the depth of a trunk beside it. What is kept at a
             // pixel that was not water is from when it last was.)
             ivec2 c = ivec2(was);
+            // What is kept at `c` is this water's only if `c` has had a
+            // ray since the picture last moved over the pixels: else it
+            // is read where last frame's ray nearest this water went (the
+            // pixel of the block that had one - `keptAt`), and only if
+            // that ray met this water.
+            // (It was read at `c` whatever the camera did. A pixel keeps
+            // what its own last ray left there, up to sixteen frames
+            // before with a sixteenth of the image traced: the same water
+            // with the camera at rest, and in a turn the water forty
+            // degrees round the lake. That was taken for this water's
+            // all the same - the image of another place shown at the
+            // distance kept with it, "nothing to meet" where a forest
+            // stands, a walk gone on from where another had got to. A
+            // turn left the lake's image in blocks and pale specks, and
+            // at rest one ray in eight looks again: it was a hundred
+            // frames and more in coming right. As a half turn ended the
+            // water was 4.9/255 from the settled picture, 4.0 twenty
+            // frames on, 1.8 at eighty; with every walk let run to its
+            // end - no limit of turns - 2.9, 2.2 and 1.1, which is what a
+            // picture just come into view is off by for being one sample
+            // a pixel.)
+            ivec2 last = ivec2(res) - 1;
+            float slideNow = length(was - (vec2(pix) + 0.5));
+            ivec2 c0 = c;
+            c = keptAt(c0, slideNow, last);
             own = imageLoad(gbufMirror, c).rg;
             sofar = imageLoad(mirrorFar, c).r;
             float tp = imageLoad(tPrev, c).r;
@@ -144,7 +181,11 @@ void main() {
             // samples alone, the camera turning over a stream at a
             // sixteenth: 0.61 ms of mirrored rays with it and without.)
             bool known = tp < 1e29
-                && abs(prevRay(floor(was) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp);
+                && abs(prevRay(vec2(c) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp);
+            if (c != c0 && !known) {
+                own = uvec2(0u);
+                sofar = 0.0;
+            }
             if (sofar > 0.0) {
                 // a walk in hand: on from where it stopped
                 from = tS + max(sofar - 0.5, 0.0) / VOXEL_M;
@@ -157,7 +198,6 @@ void main() {
                 // image has come as far across it as the water slides in
                 // the frames between (the pixels a frame, times the
                 // frames a pixel waits).
-                ivec2 last = ivec2(res) - 1;
                 float slide = pc.tops.z / max(tS * 2.0 * pc.params.x / pc.params.w, 1e-3);
                 bool moving = pc.light2.y < 0.5;
                 float reach = moving ? clamp(slide * exp2(float(traceMode())), 2.0, 16.0) : 2.0;
@@ -167,7 +207,7 @@ void main() {
                     vec2 way = vec2(j == 0 ? -1 : (j == 1 ? 1 : 0), j == 2 ? -1 : (j == 3 ? 1 : 0));
                     if (k >= 4 && k < 8) way = vec2((j & 1) == 0 ? -0.7 : 0.7, j < 2 ? -0.7 : 0.7);
                     if (k >= 8) way *= 0.5;
-                    ivec2 cc = clamp(c + ivec2(round(way * reach)), ivec2(0), last);
+                    ivec2 cc = keptAt(c0 + ivec2(round(way * reach)), slideNow, last);
                     uint far = (imageLoad(gbufMirror, cc).g >> 22) & 511u;
                     if (far != 0u) beside = min(beside, mirrorDistMetres(far));
                 }

@@ -507,6 +507,10 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
         "pan" => cam.yaw += 0.3f32.to_radians() * frame as f32,
         // a whip of the mouse: `speed` degrees a frame
         "turn" => cam.yaw += speed.to_radians() * frame as f32,
+        // ... and then held: a turn of sixty frames, and the camera at
+        // rest from there on - how long what a turn brings into view
+        // takes to come right (the lake's mirror, most of all)
+        "turnstop" => cam.yaw += speed.to_radians() * frame.min(60) as f32,
         // looking around while climbing: a swing of the view with the
         // camera rising `speed` m/s (parallax against a ridge line)
         "sweep" => {
@@ -523,7 +527,7 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
             cam.pos += b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
                 + Vec3::Y * (f * 0.02).sin() * 0.8;
         }
-        other => panic!("unknown path {other} (strafe|stopgo|forward|rise|pan|turn|sweep|fly)[:speed]"),
+        other => panic!("unknown path {other} (strafe|stopgo|forward|rise|pan|turn|turnstop|sweep|fly)[:speed]"),
     }
     cam
 }
