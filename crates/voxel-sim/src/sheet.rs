@@ -1077,7 +1077,25 @@ impl Sheets {
                 t.h[c] = t.g[c] + d;
                 self.released += d as f64 * area;
             }
-            self.written_off += lent - paid;
+            // What it could not pay. Of a pond, written off. Of what was
+            // left held of a larger body, still the body's to pay where
+            // the body is judged as one - lent by whatever of it is held
+            // yet. (The cells left held round a 30 m crater's bowl had
+            // given the crater 521 m3 in its first second; written off
+            // here, that was 521 m3 the lake never fell by.)
+            let rest = lent - paid;
+            let mut heir = None;
+            if held_only && !self.tiles[tiles[0].0].sea {
+                if self.dirty {
+                    self.regroup();
+                }
+                let g = self.group[tiles[0].0];
+                heir = (0..self.tiles.len()).find(|&j| self.group[j] == g && self.tiles[j].held_n > 0 && !tiles.iter().any(|t| t.0 == j));
+            }
+            match heir {
+                Some(j) => self.tiles[j].lent += rest,
+                None => self.written_off += rest,
+            }
             for (i, _) in tiles {
                 let t = &mut self.tiles[i];
                 t.version += 1;
@@ -1659,10 +1677,10 @@ impl Sheets {
     ///
     /// | crater | tile by tile | as one body |
     /// |---|---|---|
-    /// | 8 m, 1,300 m3 | 39, 190 s | 35, 240 s |
-    /// | 12 m (the viewer's X), 4,100 m3 | 113, 420 s | 64, 240 s |
-    /// | 16 m, 10,100 m3 | 161, 133 stepped still at 900 s | 96, 400 s |
-    /// | 30 m, a twentieth of a metre of the lake | all 231; 196 stepped at 600 s and the last held cells giving for ever | all, at once when it had given 18,900 m3; 98 stepped at 900 s, 4 at 1,800 |
+    /// | 8 m, 1,300 m3 | 39, 190 s | 35, 190 s |
+    /// | 12 m (the viewer's X), 4,100 m3 | 113, 420 s | 64, 270 s |
+    /// | 16 m, 10,000 m3 | 161, 133 stepped still at 900 s | 94, 400 s |
+    /// | 30 m, 7 cm of the lake | all 231; 196 stepped at 600 s and the last held cells giving for ever | all, at once when it had given 18,800 m3; 94 stepped at 900 s, none from 1,280 s on |
     ///
     /// (The tiles a crater's own inrush strains are most of what is
     /// still taken: a 12 m hole at a shore draws the lake down by 2 cm
