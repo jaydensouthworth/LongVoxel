@@ -319,6 +319,12 @@ impl Tile {
         self.awake
     }
 
+    /// Has its liquid moved within the last quarter of a second - more
+    /// than the trickle a tile at rest may have (`SheetConfig::rest_m_s`)?
+    pub fn runs(&self) -> bool {
+        self.awake && self.still_s < 0.25
+    }
+
     /// Has any of the world's body over this tile been taken - is it the
     /// simulation's there, a column that may fall and rise?
     pub fn taken(&self) -> bool {
@@ -2201,6 +2207,11 @@ pub struct Sheeted {
     /// Liquid to be poured once, when its tile is there.
     pours: Vec<([f64; 3], f32)>,
     shown: HashMap<[i64; 2], Shown>,
+    /// What was last handed over, and what the tiles were then (how
+    /// many, their counts of changes added up, how many awake): while
+    /// that is the same and none is awake, nothing is looked at.
+    listed: Vec<SheetShot>,
+    stamp: (usize, u64, usize),
     /// How many shots have been made: each has its number for a version,
     /// so that none is ever taken for another, of whatever tile.
     shots_made: u64,
@@ -2227,8 +2238,17 @@ pub struct Sheeted {
 ///
 /// **When it changes.** `version` rises only when what would be drawn
 /// has: some cell's surface an eighth of a voxel from where it was last
-/// shown (or come, or gone), or a bit of `held` or `taken` another. A
-/// tile at rest is the same shot, the same slices, step after step.
+/// shown (or come, or gone), the depth under one half a voxel from it
+/// (the ground dug away under a held cell: its surface is the body's
+/// level still), or a bit of `held`, `film` or `taken` another. A tile
+/// at rest is the same shot, the same slices, step after step - and
+/// with every tile at rest nothing is looked at, and the list handed
+/// over is the one that was ([`Sheeted::show`]).
+///
+/// **A tile with no surface at all** is handed over when it is `taken`:
+/// what was taken of the world's body there has run out, and that the
+/// world's water is to be treated as gone is all there is to say of it
+/// (`span` is then [`NONE`] twice).
 #[derive(Clone, Debug)]
 pub struct SheetShot {
     pub key: [i64; 2],
@@ -2248,12 +2268,19 @@ pub struct SheetShot {
     /// and still the world's to draw.
     pub held: Arc<[u64; TILE]>,
     /// A bit a cell: only wet - liquid under half a voxel deep, not to
-    /// be drawn as a surface.
+    /// be drawn as a surface. (With an eighth of a voxel's play: a cell
+    /// said to be a film is one until it is five eighths deep, and one
+    /// said not to be until it is three - lying at the half, it would
+    /// be a film and a surface by turns.)
     pub film: Arc<[u64; TILE]>,
     /// Every cell has liquid and all of it rounds to one voxel's level:
     /// that level (metres).
     pub level: Option<f32>,
-    /// What is drawn of it changed within the last quarter of a second.
+    /// Its liquid moved within the last quarter of a second
+    /// ([`Tile::runs`]): a river that stands where it stood is running
+    /// all the same. (It used to say that what is drawn had changed,
+    /// which a steady river's does not.) It changes without `version`
+    /// changing: nothing that is drawn of the cells has.
     pub runs: bool,
     /// The world's own liquid over this tile is the simulation's now,
     /// and stands elsewhere than the world would draw it: the world's
@@ -2263,11 +2290,14 @@ pub struct SheetShot {
 
 /// What is kept of a tile between one showing and the next.
 struct Shown {
-    shot: SheetShot,
-    /// The tile's own count of changes when it was last looked at, and
-    /// the step in which what is shown of it last changed.
+    /// (None: there is nothing of it to hand over, as it was when it
+    /// was last looked at - all its liquid is the world's, where the
+    /// world has it. Kept so that it is not looked at again until
+    /// something in it has changed: a lake's worth of tiles taken and
+    /// lying at the world's level were looked at at every step.)
+    shot: Option<SheetShot>,
+    /// The tile's own count of changes when it was last looked at.
     seen: u64,
-    rose: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2340,6 +2370,8 @@ impl Sheeted {
             springs: Vec::new(),
             pours: Vec::new(),
             shown: HashMap::new(),
+            listed: Vec::new(),
+            stamp: (0, 0, 0),
             shots_made: 0,
             stats: SheetStats::default(),
             steps: 0,
@@ -2743,20 +2775,50 @@ impl Sheeted {
     }
 
     /// The tiles there is anything to draw of, as they are to be drawn
-    /// ([`SheetShot`]). Only tiles in which something has changed since
-    /// they were last looked at are looked at again - side by side, a
-    /// lake's worth of them is four million cells - and of those only
-    /// the ones a cell of which has moved an eighth of a voxel from
-    /// where it was shown are shown anew. (`voxel --sheet-bench` says
-    /// what it costs with every tile of 1,024 moving.)
+    /// ([`SheetShot`]): [`Sheeted::show`], and a copy of the list.
     pub fn shots(&mut self) -> Vec<SheetShot> {
-        let (cell_m, now) = (self.sheets.cfg.cell_m, self.steps);
+        self.show();
+        self.listed.clone()
+    }
+
+    /// What was last made ready to hand over ([`Sheeted::show`]).
+    pub fn shown(&self) -> &[SheetShot] {
+        &self.listed
+    }
+
+    /// Make ready what is to be handed over of the tiles as they now
+    /// are; true if it is another list than it was (a shot made or
+    /// gone, or a tile's `runs` another).
+    ///
+    /// Only tiles in which something has changed since they were last
+    /// looked at are looked at again - side by side, a lake's worth of
+    /// them is four million cells - and of those only the ones a cell of
+    /// which has moved an eighth of a voxel from where it was shown are
+    /// shown anew. And with no tile awake and none changed, come or
+    /// gone, nothing is done at all: every shown shot used to be copied
+    /// into a new list at every step, 0.17 ms of a busy machine's step
+    /// for 1,024 tiles at rest. (`voxel --sheet-bench` says what it
+    /// costs with every tile of 1,024 moving, and with all at rest.)
+    pub fn show(&mut self) -> bool {
+        let cell_m = self.sheets.cfg.cell_m;
         let tiles = self.sheets.tiles();
+        let (mut versions, mut awake) = (0u64, 0usize);
+        for t in tiles {
+            versions = versions.wrapping_add(t.version);
+            awake += t.is_awake() as usize;
+        }
+        let stamp = (tiles.len(), versions, awake);
+        if stamp == self.stamp && awake == 0 {
+            return false;
+        }
+        let mut changed = false;
         let shown = &self.shown;
+        // (a tile some of the world's body is taken in is looked at
+        // though nothing lie on it: see `picture`)
         let looked: Vec<(usize, Option<Option<SheetShot>>)> = (0..tiles.len())
             .into_par_iter()
-            .filter(|&i| tiles[i].wet > 0 && shown.get(&tiles[i].key).is_none_or(|s| s.seen != tiles[i].version))
-            .map(|i| (i, picture(&tiles[i], shown.get(&tiles[i].key).map(|s| &s.shot), cell_m)))
+            .filter(|&i| (tiles[i].wet > 0 || tiles[i].taken()) && shown.get(&tiles[i].key).is_none_or(|s| s.seen != tiles[i].version))
+            .map(|i| (i, picture(&tiles[i], shown.get(&tiles[i].key).and_then(|s| s.shot.as_ref()), cell_m)))
             .collect();
         for (i, new) in looked {
             let t = &tiles[i];
@@ -2765,25 +2827,49 @@ impl Sheeted {
                 None => self.shown.get_mut(&t.key).unwrap().seen = t.version,
                 // (nothing of it for anyone but the world to draw)
                 Some(None) => {
-                    self.shown.remove(&t.key);
+                    let was = self.shown.insert(t.key, Shown { shot: None, seen: t.version });
+                    changed |= was.is_some_and(|w| w.shot.is_some());
                 }
                 Some(Some(mut shot)) => {
                     self.shots_made += 1;
                     shot.version = self.shots_made;
-                    self.shown.insert(t.key, Shown { shot, seen: t.version, rose: now });
+                    self.shown.insert(t.key, Shown { shot: Some(shot), seen: t.version });
+                    changed = true;
                 }
             }
         }
-        let mut out = Vec::new();
-        self.shown.retain(|key, _| self.sheets.tile(*key).is_some_and(|t| t.wet > 0));
-        for t in self.sheets.tiles() {
-            if let Some(s) = self.shown.get_mut(&t.key) {
-                // (a quarter of a second, in steps of this simulation)
-                s.shot.runs = ((now - s.rose) as f32) * self.sheets.dt_last < 0.25;
-                out.push(s.shot.clone());
+        // (tiles gone, or dry and wholly the world's again: only looked
+        // for when something has come, gone or changed)
+        if stamp != self.stamp {
+            let sheets = &self.sheets;
+            self.shown.retain(|key, s| {
+                let stays = sheets.tile(*key).is_some_and(|t| t.wet > 0 || t.taken());
+                changed |= !stays && s.shot.is_some();
+                stays
+            });
+        }
+        // is its liquid moving? (said of a shot without making it anew)
+        for t in tiles {
+            if t.wet == 0 && !t.taken() {
+                continue;
+            }
+            if let Some(Shown { shot: Some(shot), .. }) = self.shown.get_mut(&t.key) {
+                if shot.runs != t.runs() {
+                    shot.runs = t.runs();
+                    changed = true;
+                }
             }
         }
-        out
+        self.stamp = stamp;
+        if changed {
+            self.listed.clear();
+            for t in tiles {
+                if let Some(Shown { shot: Some(shot), .. }) = self.shown.get(&t.key) {
+                    self.listed.push(shot.clone());
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -2815,12 +2901,17 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     }
     // what is shown of a cell: its surface ([`NONE`]: nothing), the
     // depth under it, whether it is the world's own where the world has
-    // it, and whether it is only a film
+    // it, and whether it is only a film (by what it was last said to
+    // be, with an eighth of a voxel's play)
     let show = |c: usize| -> (f32, f32, bool, bool) {
         if let (Some(level), true) = (t.body(c), t.is_held(c) || (!departed && !t.is_cut(c))) {
             (level, level - t.ground(c), true, false)
         } else if t.d[c] > 0.0 {
-            (t.ground(c) + t.d[c], t.d[c], false, t.d[c] < 0.5 * v)
+            let thin = match was {
+                Some(w) if w.top[c] > NONE => 0.5 + if (w.film[c / TILE] >> (c % TILE)) & 1 != 0 { 0.125 } else { -0.125 },
+                _ => 0.5,
+            };
+            (t.ground(c) + t.d[c], t.d[c], false, t.d[c] < thin * v)
         } else {
             (NONE, 0.0, false, false)
         }
@@ -2830,13 +2921,24 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     // are looked at have moved, and not by an eighth of a voxel.)
     let (mut any, mut same) = (false, was.is_some_and(|w| w.taken == departed));
     for c in 0..CELLS {
-        let (top, _, held, _) = show(c);
+        let (top, deep, held, thin) = show(c);
         any |= top > NONE && !held;
         if let (true, Some(w)) = (same, was) {
-            same = ((w.held[c / TILE] >> (c % TILE)) & 1 != 0) == held && (top == w.top[c] || (top - w.top[c]).abs() <= 0.125 * v);
+            // (the surface, and the depth under it - which a dig under
+            // a held cell changes by metres while its surface is the
+            // body's level still - and both bits)
+            let bit = |m: &[u64; TILE]| (m[c / TILE] >> (c % TILE)) & 1 != 0;
+            same = bit(&w.held) == held
+                && bit(&w.film) == thin
+                && (top == w.top[c] || (top - w.top[c]).abs() <= 0.125 * v)
+                && (deep - w.deep[c]).abs() <= 0.5 * v;
         }
     }
-    if !any {
+    // (Nothing of it to draw - unless what was taken of the world's
+    // body has left it: then that it is taken is to be said, though no
+    // cell of it have a surface. Not said, the world's water is drawn
+    // over a bed that has run dry.)
+    if !any && !departed {
         return Some(None);
     }
     if same {
@@ -2866,15 +2968,15 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     let level = (all && voxel(lo) == voxel(hi)).then(|| voxel(lo) * v);
     Some(Some(SheetShot {
         key: t.key,
-        version: 0, // (given by whoever keeps the shots: `Sheeted::shots`)
+        version: 0, // (given by whoever keeps the shots: `Sheeted::show`)
         cell_m,
-        span: [lo, hi],
+        span: if lo <= hi { [lo, hi] } else { [NONE, NONE] },
         top: top.into(),
         deep: deep.into(),
         held: Arc::new(held),
         film: Arc::new(film),
         level,
-        runs: true,
+        runs: t.runs(),
         taken: departed,
     }))
 }
@@ -2897,9 +2999,13 @@ impl Plugin for SheetPlugin {
             let voxels = world.resource::<WorldVoxels>();
             sheeted.step(&voxels, dt);
         });
+        // (the list that was is left where it lies while nothing of it
+        // has changed)
         sim.on_extract(|world: &mut World| {
-            let shots = world.resource_mut::<Sheeted>().shots();
-            world.resource_mut::<SnapshotOut>().0.sheets = shots;
+            let mut sheeted = world.resource_mut::<Sheeted>();
+            if sheeted.show() {
+                world.resource_mut::<SnapshotOut>().0.sheets = sheeted.shown().to_vec();
+            }
         });
     }
 }

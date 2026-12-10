@@ -2735,11 +2735,25 @@ mod sheets {
             }
         };
         rain(&mut sim, 0.001);
+        // (it is said to be running while it runs, the same shot though
+        // it is: `runs` used to say that what is drawn had changed, and
+        // of this - as of a river that stands where it stood - said no)
+        for _ in 0..5 {
+            sim.step();
+        }
+        let wet = shots(&sim);
+        assert!(wet[0].runs && wet[0].version == t.version, "a millimetre of rain on it: running {}, shown anew {}", wet[0].runs, wet[0].version != t.version);
         for _ in 0..40 * 60 {
             sim.step();
         }
         let more = shots(&sim);
-        assert!(more[0].version == t.version && std::sync::Arc::ptr_eq(&more[0].top, &t.top), "a millimetre was shown anew");
+        assert!(more[0].version == t.version && std::sync::Arc::ptr_eq(&more[0].top, &t.top) && !more[0].runs, "a millimetre was shown anew");
+        // ... and at rest again nothing is so much as looked at: the
+        // list handed over is the one that was
+        for _ in 0..30 {
+            sim.step();
+            assert!(!sim.world.resource_mut::<Sheeted>().show(), "a list made anew of tiles at rest");
+        }
         // Two centimetres more: a third of a voxel. Shown anew, and said to be running while it is.
         rain(&mut sim, 0.02);
         let mut ran = false;
@@ -3300,12 +3314,15 @@ mod sheets {
         assert!(sheeted.stats.walled > 0 && !sheeted.sheets.has([10, 0]) && sheeted.stats.dropped == 0, "{:?}", sheeted.stats);
     }
 
-    /// Land eleven metres up west of x = 64 m, and east of it a sea ten
-    /// metres deep on a bed at 0: the shore runs along a tile's edge.
-    struct Cliff;
+    /// Land eleven metres up west of voxel `shore` along x, and east of
+    /// it a sea ten metres deep on a bed at 0. (At 1024 the shore runs
+    /// along a tile's edge.)
+    struct Cliff {
+        shore: i64,
+    }
     impl Cliff {
-        fn at(p: [i64; 3]) -> u8 {
-            let top = if p[0] < 1024 { 176 } else { 0 };
+        fn at(&self, p: [i64; 3]) -> u8 {
+            let top = if p[0] < self.shore { 176 } else { 0 };
             if p[1] < top {
                 super::STONE
             } else if p[1] < 160 && top < 160 {
@@ -3319,9 +3336,9 @@ mod sheets {
         fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
             use voxel_engine::source::RegionClass::*;
             let (lo, hi) = (o[1], o[1] + s);
-            if o[0] + s <= 1024 {
+            if o[0] + s <= self.shore {
                 if hi <= 176 { Solid(super::STONE) } else if lo >= 176 { Empty } else { Mixed }
-            } else if o[0] >= 1024 {
+            } else if o[0] >= self.shore {
                 if hi <= 0 { Solid(super::STONE) } else if lo >= 160 { Empty } else if lo >= 0 && hi <= 160 { Solid(super::WATER) } else { Mixed }
             } else {
                 Mixed
@@ -3330,7 +3347,7 @@ mod sheets {
         fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
             let mut mask = 0u64;
             for i in 0..64i64 {
-                let m = Self::at([o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell]);
+                let m = self.at([o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell]);
                 if m != 0 {
                     mask |= 1 << i;
                     mats[i as usize] = m;
@@ -3350,7 +3367,7 @@ mod sheets {
         // liquid was found, the pit's tile was not armed, and the sea's
         // tile, all held and nothing beside it to run into, was let go.
         // The pit stayed dry against the sea.
-        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Cliff)));
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Cliff { shore: 1024 })));
         let mut sim = world(edits.clone(), sea_cfg());
         sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
         for _ in 0..60 {
@@ -3462,5 +3479,119 @@ mod sheets {
         let t = sheeted.sheets.tile([0, 0]).unwrap();
         assert!((t.ground(42 + TILE * 30) - 3.0).abs() < 0.01, "the pit where the world was slow: its floor at {} m", t.ground(42 + TILE * 30));
         assert!((t.ground(30 + TILE * 30) - 2.0).abs() < 0.01, "the pit dug two metres deep has its floor at {} m", t.ground(30 + TILE * 30));
+    }
+
+    #[test]
+    fn ground_dug_from_under_the_worlds_water_is_shown_as_deeper() {
+        use voxel_engine::edit::Edited;
+        // A tile with land in its west half and the sea in its east, and
+        // a pool lying still in a pit on the land, so that there is a
+        // shot of the tile. Then the sea's bed is dug two metres deeper
+        // under one cell, from below: the water over it is the world's
+        // still, held at its level - its surface has not moved, and so
+        // the shot was not made anew: the depth it gave was two metres
+        // short.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Cliff { shore: 1536 })));
+        let mut sim = world(edits.clone(), sea_cfg());
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        let dig = |sim: &mut crate::app::Sim, lo: [i64; 3], hi: [i64; 3]| {
+            edits.edit(|l| {
+                l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        };
+        // (a pit two metres square and one deep, half a metre of water
+        // let down into each of its cells: nothing splashes, nothing creeps)
+        dig(&mut sim, [1024 + 96, 160, 480], [1024 + 127, 175, 511]);
+        for (x, z) in [(70.5, 30.5), (71.5, 30.5), (70.5, 31.5), (71.5, 31.5)] {
+            sim.world.resource_mut::<Sheeted>().pour([x, 11.0, z], 0.5);
+        }
+        for _ in 0..10 * 60 {
+            sim.step();
+        }
+        let before = shots(&sim);
+        let c = 40 + TILE * 30;
+        let t = before.iter().find(|t| t.key == [1, 0]).expect("the tile is handed over");
+        assert!(sim.world.resource::<Sheeted>().sheets.awake() == 0 && (t.top[6 + TILE * 30] - 10.5).abs() < 1e-3, "the pool stands at {} m", t.top[6 + TILE * 30]);
+        assert!((t.held[30] >> 40) & 1 != 0 && t.top[c] == 10.0 && (t.deep[c] - 10.0).abs() < 1e-3 && !t.taken, "the sea over the cell: to {} m, {} m deep", t.top[c], t.deep[c]);
+        dig(&mut sim, [1024 + 640, -32, 480], [1024 + 655, -1, 495]);
+        for _ in 0..120 {
+            sim.step();
+        }
+        let after = shots(&sim);
+        let now = after.iter().find(|t| t.key == [1, 0]).unwrap();
+        assert!((now.held[30] >> 40) & 1 != 0 && now.top[c] == 10.0, "the cell is the world's still, to {} m", now.top[c]);
+        assert!(now.version != t.version && (now.deep[c] - 12.0).abs() < 1e-3, "two metres dug from under it: shown anew {}, {} m deep", now.version != t.version, now.deep[c]);
+    }
+
+    #[test]
+    fn a_pond_baled_dry_is_kept_and_said_to_be_gone() {
+        use voxel_engine::edit::Edited;
+        // The tarn, taken whole because a spadeful was dug beside it,
+        // and then baled out to the last drop (no sheet runs so dry by
+        // itself: a film is left on the bed - but a tile may come to
+        // have nothing on it). Its tiles used to be let go for dry ones,
+        // and the next spadeful armed them again from the world: the
+        // tarn full, made again. And they were handed to nobody: the
+        // world's water was drawn over the dry bed.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(Tarn)));
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        let dig = |sim: &mut crate::app::Sim, lo: [i64; 3], hi: [i64; 3]| {
+            edits.edit(|l| {
+                l.fill(voxel_engine::edit::Shape::Box { lo, hi }, 0);
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        };
+        dig(&mut sim, [Tarn::MID + 250, 312, Tarn::MID - 8], [Tarn::MID + 265, 319, Tarn::MID + 7]);
+        for _ in 0..600 {
+            sim.step();
+            if sim.world.resource::<Sheeted>().sheets.taken_tiles() == 4 {
+                break;
+            }
+        }
+        let stood = {
+            let mut sheeted = sim.world.resource_mut::<Sheeted>();
+            assert_eq!(sheeted.sheets.taken_tiles(), 4);
+            let stood = sheeted.sheets.volume();
+            let wet: Vec<(f64, f64, f32)> = sheeted
+                .sheets
+                .tiles()
+                .iter()
+                .flat_map(|t| (0..TILE * TILE).filter(|&c| t.depth(c) > 0.0).map(|c| ((t.key[0] * 64) as f64 + (c % TILE) as f64 + 0.5, (t.key[1] * 64) as f64 + (c / TILE) as f64 + 0.5, t.depth(c))))
+                .collect();
+            for (x, z, d) in wet {
+                sheeted.sheets.pour(x, z, -d);
+            }
+            assert!(stood > 2000.0 && sheeted.sheets.volume() == 0.0, "{stood} m3 stood in it, {} left", sheeted.sheets.volume());
+            stood
+        };
+        for _ in 0..20 * 60 {
+            sim.step();
+        }
+        {
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            for key in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+                assert!(s.tile(key).is_some_and(|t| t.taken() && t.wet == 0), "the tarn's tile {key:?} is {}", if s.has(key) { "held, or wet" } else { "gone" });
+            }
+        }
+        // handed over as taken, with no surface anywhere
+        let now = shots(&sim);
+        assert_eq!(now.len(), 4, "{} tiles handed over", now.len());
+        for t in &now {
+            assert!(t.taken && t.top.iter().all(|&h| h == NONE) && t.span == [NONE, NONE] && t.level.is_none() && !t.runs, "tile {:?}: taken {}, span {:?}", t.key, t.taken, t.span);
+        }
+        // another spadeful beside it makes none of it again
+        let before = sim.world.resource::<Sheeted>().sheets.released;
+        dig(&mut sim, [Tarn::MID - 265, 312, Tarn::MID - 8], [Tarn::MID - 250, 319, Tarn::MID + 7]);
+        for _ in 0..600 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let s = &sheeted.sheets;
+        assert!(s.released - before < 0.5 && s.volume() < 0.5, "{} m3 of the tarn's {stood:.0} made again by a dig beside it; {} lying", s.released - before, s.volume());
     }
 }

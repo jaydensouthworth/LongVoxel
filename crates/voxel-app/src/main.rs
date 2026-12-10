@@ -737,17 +737,19 @@ fn sheet_bench() -> Result<()> {
             sheeted.shots();
             steps += 1;
         }
-        let (t, mut step_ms) = (std::time::Instant::now(), 0f64);
+        let (t, mut step_ms, mut anew) = (std::time::Instant::now(), 0f64, 0);
         for _ in 0..1000 {
             let began = std::time::Instant::now();
             sheeted.sheets.step(1.0 / 60.0);
             step_ms += began.elapsed().as_secs_f64();
-            sheeted.shots();
+            // (as after a step of the simulation: the list is made anew
+            // only if `show` says it is another)
+            anew += sheeted.show() as u32;
         }
         log::info!(
-            "four million columns at rest ({} of 1,024 tiles stepped, {} tiles to be drawn): {:.4} ms a step to step them, {:.4} ms to hand over what was",
+            "four million columns at rest ({} of 1,024 tiles stepped, {} tiles to be drawn): {:.4} ms a step to step them, {:.4} ms to see that what is handed over is as it was ({anew} lists made anew in 1,000 steps)",
             sheeted.sheets.awake(),
-            sheeted.shots().len(),
+            sheeted.shown().len(),
             step_ms,
             t.elapsed().as_secs_f64() - step_ms,
         );
