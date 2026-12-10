@@ -762,11 +762,44 @@ pub struct Edited {
     layer: RwLock<EditLayer>,
     /// (so that a world with no edits pays nothing for the asking)
     any: AtomicBool,
+    /// Changes that are afoot (see [`Edited::begin`]): which, and the
+    /// box of each.
+    afoot: std::sync::Mutex<(u64, Vec<(u64, [i64; 3], [i64; 3])>)>,
 }
 
 impl Edited {
     pub fn new(inner: Arc<dyn VoxelSource + Send + Sync>) -> Self {
-        Self { inner, layer: RwLock::new(EditLayer::default()), any: AtomicBool::new(false) }
+        Self {
+            inner,
+            layer: RwLock::new(EditLayer::default()),
+            any: AtomicBool::new(false),
+            afoot: std::sync::Mutex::new((0, Vec::new())),
+        }
+    }
+
+    /// A change somewhere in the voxels `lo..=hi` is afoot: it will be
+    /// made by something other than whoever simulates the world - a dig,
+    /// on a thread of its own - and the simulation told of it only when
+    /// it has been made. Until then ([`Edited::told`]) what the
+    /// simulation knows of that box may be the world as it was; it can
+    /// ask ([`Edited::afoot`]) before it does there what cannot be
+    /// undone. Returns what to say `told` of.
+    pub fn begin(&self, lo: [i64; 3], hi: [i64; 3]) -> u64 {
+        let mut afoot = self.afoot.lock().unwrap();
+        afoot.0 += 1;
+        let id = afoot.0;
+        afoot.1.push((id, lo, hi));
+        id
+    }
+
+    /// The simulation has been told of all of the change `id`.
+    pub fn told(&self, id: u64) {
+        self.afoot.lock().unwrap().1.retain(|c| c.0 != id);
+    }
+
+    /// Is a change afoot that may reach the voxels `lo..=hi`?
+    pub fn afoot(&self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+        self.afoot.lock().unwrap().1.iter().any(|c| (0..3).all(|a| c.1[a] <= hi[a] && c.2[a] >= lo[a]))
     }
 
     /// The source the edits are laid over, as it is without them.

@@ -21,6 +21,18 @@
 //!
 //! **Liquid.** A cell of liquid lifts the part of a body that is in it by
 //! the weight of what it displaces, and drags on it.
+//!
+//! **Rubble.** What a blast breaks off, and what it brings down whole,
+//! there are hundreds of at once: such a body meets the world at a few
+//! of its voxels only and other rubble not at all (`VoxelShape::
+//! as_rubble`, `as_felled`), and is kept from rolling on those few
+//! points as if it were round ([`unroll`]). It is a body until it lies
+//! ([`lies`]); then it is world again (`rubble`).
+//!
+//! **What a body lay on.** A body asleep is not stepped. When the world
+//! under it changes it is woken by whoever changed it ([`world_changed`]);
+//! when a body goes that it may have lain on - taken away, or written
+//! into the world - it is woken here, at the next step.
 
 use crate::app::{Sim, StepSet, Time};
 use crate::ecs::{Bundle, Entity, World};
@@ -349,6 +361,32 @@ pub(crate) fn nearest(pv: Vec3, r: f32, solid: &impl Fn(IVec3) -> bool, mut foun
     }
 }
 
+/// As [`nearest`], but that a ball whose middle is inside a cube is sent
+/// up out of it, if up is a way out at all (within `ESCAPE` cells) -
+/// not the nearest way, whichever that is.
+///
+/// For rubble, which has few points and finds itself inside the world
+/// without having been driven there: a trunk lying through another (they
+/// do not meet as bodies) when the other is written into the world has
+/// a ring of its points inside the other's voxels - those on its one
+/// side nearest out that way, those on its other side the other way.
+/// Sent each its nearest way they held it between them for good, never
+/// still and never written (one tree in twenty felled in a crowd, in a
+/// run in six). Sent up, it comes to lie across the other.
+#[inline]
+fn nearest_or_up(pv: Vec3, r: f32, solid: &impl Fn(IVec3) -> bool, mut found: impl FnMut(Vec3, f32, IVec3)) {
+    let c = pv.floor().as_ivec3();
+    if solid(c) {
+        for up in 1..=ESCAPE {
+            if !solid(c + IVec3::new(0, up, 0)) {
+                found(Vec3::Y, -((c.y + up) as f32 - pv.y + r), c);
+                return;
+            }
+        }
+    }
+    nearest(pv, r, solid, found)
+}
+
 pub(crate) struct Solid {
     pub(crate) pos: DVec3,
     pub(crate) rot: Quat,
@@ -395,6 +433,47 @@ impl Solid {
     }
 }
 
+/// The box of the world's voxels a body may meet in a step of `dt`: all
+/// that is within its reach, whichever way it is turned - or, of a thing
+/// that touches the world at few points far apart (a felled tree:
+/// `VoxelShape::as_felled`), the box those points lie in as it is turned
+/// now, with the points its volume is felt at, and as far round that as
+/// it can move or turn in the step.
+///
+/// (A tree's trunk is fifteen metres of pole: the cube round all it
+/// could reach is some eight thousand chunks of a metre, nearly all of
+/// them air, to be looked up for every tree at every step; the box it
+/// lies in is a few dozen to a few hundred. With felled trees left to
+/// come to rest and the cube looked up for each, twelve blasts in a row
+/// took 13.1 s to step, physics up to 54 and 65 ms a step; with the
+/// box, 8.9 s, and under 19 ms in all but one two-second spell of it.)
+fn about(pos: DVec3, rot: Quat, lin: Vec3, ang: Vec3, shape: &VoxelShape, dt: f32) -> ([i64; 3], [i64; 3]) {
+    let v = VOXEL_M as f64;
+    let c = pos / v;
+    if shape.rubble && shape.radius > 1.0 {
+        let turn = Mat3::from_quat(rot);
+        let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+        for p in shape.shell.iter().chain(&shape.samples) {
+            let w = turn * *p;
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        // (as far out as a point buried in the ground looks for the way
+        // out of it: `ESCAPE`)
+        let more = ((lin.length() + ang.length() * shape.radius) * dt + shape.ball) as f64 / v + ESCAPE as f64 + 1.0;
+        let (lo, hi) = (c + lo.as_dvec3() / v - more, c + hi.as_dvec3() / v + more);
+        return (
+            [lo.x.floor() as i64, lo.y.floor() as i64, lo.z.floor() as i64],
+            [hi.x.floor() as i64, hi.y.floor() as i64, hi.z.floor() as i64],
+        );
+    }
+    let reach = (shape.radius + lin.length() * dt) as f64 / v + 2.0;
+    (
+        [(c.x - reach).floor() as i64, (c.y - reach).floor() as i64, (c.z - reach).floor() as i64],
+        [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
+    )
+}
+
 /// Contacts of body `i` with the world's voxels.
 fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut Vec<Contact>) -> u32 {
     if !win.any_solid {
@@ -404,12 +483,13 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
     let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(b.rot);
     let solid = |c: IVec3| win.solid(c);
-    // (the body's balls: half a cell of its own each, whatever its cells)
-    let ball = BALL * b.shape.cell;
+    // (the body's balls: half a cell of its own each, whatever its cells
+    // - or what the shape says: see `VoxelShape::ball`)
+    let ball = b.shape.ball;
     for (k, p) in b.shape.shell.iter().enumerate() {
         let w = rot * *p;
         let pv = org + w / VOXEL_M;
-        nearest(pv, ball / VOXEL_M, &solid, |n, gap, cell| {
+        let mut found = |n: Vec3, gap: f32, cell: IVec3| {
             let ma = matters.0[b.shape.shell_mat[k] as usize];
             let mb = matters.0[win.material(cell) as usize];
             out.push(contact(
@@ -419,11 +499,16 @@ fn against_world(i: usize, b: &Solid, win: &Window, matters: &Matters, out: &mut
                 Vec3::ZERO,
                 n,
                 gap * VOXEL_M,
-                (ma.friction * mb.friction).sqrt(),
+                (ma.friction * mb.friction).sqrt() * b.shape.grip,
                 ma.restitution.max(mb.restitution),
                 ((b.id as u64) << 32) | ((k as u64 & 0xFFFFF) << 12) | 0xFFF,
             ));
-        });
+        };
+        if b.shape.rubble {
+            nearest_or_up(pv, ball / VOXEL_M, &solid, &mut found);
+        } else {
+            nearest(pv, ball / VOXEL_M, &solid, &mut found);
+        }
     }
     b.shape.shell.len() as u32
 }
@@ -438,7 +523,7 @@ fn against_body(ai: usize, a: &Solid, bi: usize, b: &Solid, matters: &Matters, o
     // (in b's cells, which may not be a's size: a's balls are as large
     // in them as they are)
     let size = b.shape.cell;
-    let ball = BALL * a.shape.cell;
+    let ball = a.shape.ball;
     let r = ball / size;
     let reach = r + REACH - BALL;
     let org = (rb_inv * d + b.shape.com) / size;
@@ -666,6 +751,40 @@ fn solve(contacts: &mut [Contact], bodies: &mut [Solid], h: f32, pull: bool) {
     }
 }
 
+/// What lies on few points is kept from rolling on them as if it were
+/// round ([`VoxelShape::roll`]): of its turning about each of its own
+/// axes, as much is taken as a push on the world as hard as the one that
+/// bears it up, so far from under its middle, would take - no more than
+/// there is of it. So a lump on a slope stays where a cube would and
+/// turns over where a cube would, and a blow takes most of its spin.
+fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
+    borne.clear();
+    borne.resize(bodies.len(), 0.0);
+    let mut any = false;
+    for c in contacts {
+        if c.b == WORLD && c.jn > 0.0 && bodies[c.a as usize].shape.roll != Vec3::ZERO {
+            borne[c.a as usize] += c.jn;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    for (b, &push) in bodies.iter_mut().zip(borne.iter()) {
+        if push <= 0.0 || b.asleep {
+            continue;
+        }
+        let rot = Mat3::from_quat(b.rot);
+        let mut own = rot.transpose() * b.ang;
+        let (roll, inv) = (b.shape.roll, b.shape.inv_inertia);
+        // (about each axis by itself: the shape's own axes are near
+        // enough the ones it turns most easily about)
+        let most = Vec3::new(inv.x_axis.x, inv.y_axis.y, inv.z_axis.z) * roll * push;
+        own -= own.clamp(-most, most);
+        b.ang = rot * own;
+    }
+}
+
 /// Lift and drag of the liquid a body is in, and the drag of the air.
 fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) {
     b.lift = Vec3::ZERO;
@@ -714,6 +833,9 @@ pub struct Scratch {
     joints: Vec<crate::joints::Live>,
     /// Pairs of bodies a joint keeps from striking each other.
     apart: std::collections::HashSet<(u32, u32)>,
+    /// How hard the world pushed up on each body this sub-step (see
+    /// `unroll`).
+    borne: Vec<f32>,
 }
 
 fn step(world: &mut World) {
@@ -733,6 +855,27 @@ fn step(world: &mut World) {
     let h = dt / subs as f32;
     let step_no = world.resource::<Time>().step;
 
+    // What was a body a step ago and is one no longer - taken out of the
+    // simulation, or written into the world - may have had something
+    // asleep on it, which nothing else would tell: that is woken, to
+    // fall or to lie on what is there now. (Rubble lies on no rubble,
+    // and is not looked at for rubble that has gone: eight pieces a step
+    // become ground while a hillside settles.)
+    for (b, e) in sc.bodies.iter().zip(&sc.entities) {
+        if shapes.contains(*e) {
+            continue;
+        }
+        for (other, body) in shapes.iter() {
+            if b.shape.rubble && body.shape.rubble {
+                continue;
+            }
+            let (Some(pose), Some(sleep)) = (poses.get(other), sleeps.get_mut(other)) else { continue };
+            let reach = (b.shape.radius + body.shape.radius + 2.0 * VOXEL_M) as f64;
+            if sleep.asleep && pose.pos.distance_squared(b.pos) < reach * reach {
+                *sleep = Sleep { wet: sleep.wet, ..Sleep::default() };
+            }
+        }
+    }
     sc.bodies.clear();
     sc.entities.clear();
     for (e, body) in shapes.iter() {
@@ -797,14 +940,7 @@ fn step(world: &mut World) {
     // the world round each body that is awake, wide enough for the step
     // (what of it has not been asked about before is asked for first,
     // all of it together: see `WorldVoxels::prepare`)
-    let round = |b: &Solid| -> ([i64; 3], [i64; 3]) {
-        let reach = (b.shape.radius + b.lin.length() * dt) as f64 / VOXEL_M as f64 + 2.0;
-        let c = b.pos / VOXEL_M as f64;
-        (
-            [(c.x - reach).floor() as i64, (c.y - reach).floor() as i64, (c.z - reach).floor() as i64],
-            [(c.x + reach).floor() as i64, (c.y + reach).floor() as i64, (c.z + reach).floor() as i64],
-        )
-    };
+    let round = |b: &Solid| about(b.pos, b.rot, b.lin, b.ang, &b.shape, dt);
     // (a body asleep is looked at twice a second, for liquid that has
     // come to stand about it since: see `Sleep::wet`)
     let looked = |b: &Solid| !b.asleep || (b.id as u64).wrapping_add(step_no) % 32 == 0;
@@ -967,6 +1103,11 @@ fn step(world: &mut World) {
         }
         crate::joints::solve(&mut sc.joints, &mut sc.bodies, h, false);
         solve(&mut sc.contacts, &mut sc.bodies, h, false);
+        // (of the turning it is left with once the pull toward no
+        // overlap is out of it: taken from the turning it had with the
+        // pull in it, a trunk lying on level ground was kept from ever
+        // settling the overlap, and crept four centimetres a second)
+        unroll(&sc.contacts, &mut sc.bodies, &mut sc.borne);
     }
 
     // joints: what each pushed with is kept for the next step; one that
@@ -1065,6 +1206,76 @@ fn step(world: &mut World) {
     sc.windows.clear();
 }
 
+/// How a body lies on the world as it is (see [`lies`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lies {
+    /// How many of the points it touches the world with touch it.
+    pub points: u32,
+    /// ... and its middle is over them - within reach of one, or with
+    /// them on more sides of it than one: they can be all that holds it.
+    pub over: bool,
+    /// The part of it that is in liquid, 0..1.
+    pub wet: f32,
+}
+
+impl Lies {
+    /// Is it held up by the world - the ground, or liquid that bears it?
+    pub fn held(&self) -> bool {
+        (self.points > 0 && self.over) || self.wet > 0.25
+    }
+}
+
+/// How the body of `shape` at `pose` lies on the world: asked of the
+/// world's voxels as they are, whatever the last step made of it - a
+/// body asleep is not stepped, and one that lay on another body may have
+/// nothing under it now.
+pub fn lies(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Lies {
+    let c = pose.pos / VOXEL_M as f64;
+    let (lo, hi) = about(pose.pos, pose.rot, Vec3::ZERO, Vec3::ZERO, shape, 0.0);
+    let win = voxels.window(lo, hi);
+    let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
+    let org = (c - base).as_vec3();
+    let rot = Mat3::from_quat(pose.rot);
+    let mut out = Lies::default();
+    if win.any_liquid && !shape.samples.is_empty() {
+        let wet = shape.samples.iter().filter(|p| win.liquid((org + rot * **p / VOXEL_M).floor().as_ivec3())).count();
+        out.wet = wet as f32 / shape.samples.len() as f32;
+    }
+    if !win.any_solid {
+        return out;
+    }
+    // (a point touches if it is no further from a cube than a quarter of
+    // a voxel: at rest it is within the slop of it)
+    let solid = |c: IVec3| win.solid(c);
+    let near = 0.25;
+    // where they touch, level, from under its middle (metres)
+    let mut at: Vec<(f32, f32)> = Vec::new();
+    for p in &shape.shell {
+        let w = rot * *p;
+        let mut touches = false;
+        nearest(org + w / VOXEL_M, shape.ball / VOXEL_M, &solid, |_, gap, _| touches |= gap <= near);
+        if touches {
+            at.push((w.x, w.z));
+        }
+    }
+    out.points = at.len() as u32;
+    // Its middle is over them if one of them is as near under it as it
+    // can be held from (`VoxelShape::roll`, and a voxel or two), or if
+    // no half of the way round it is without one.
+    let within = shape.roll.max_element() + 2.0 * VOXEL_M;
+    out.over = at.iter().any(|a| a.0 * a.0 + a.1 * a.1 <= within * within);
+    if !out.over && at.len() >= 2 {
+        let mut turns: Vec<f32> = at.iter().map(|a| a.1.atan2(a.0)).collect();
+        turns.sort_by(|a, b| a.total_cmp(b));
+        let mut widest = turns[0] + std::f32::consts::TAU - turns[turns.len() - 1];
+        for k in 1..turns.len() {
+            widest = widest.max(turns[k] - turns[k - 1]);
+        }
+        out.over = widest < 200f32.to_radians();
+    }
+    out
+}
+
 /// The world's voxels `lo..=hi` are no longer what they were (something
 /// was dug, built or broken there): what the simulation knew of them is
 /// forgotten, and every body asleep within reach of them is woken - what
@@ -1101,6 +1312,7 @@ pub fn wake_near(world: &World, lo: [i64; 3], hi: [i64; 3]) {
 /// distance, nothing at `reach` - with a turn of its own.
 pub fn blast(world: &mut World, centre: DVec3, reach: f32, speed: f32) {
     let poses = world.read::<Pose>();
+    let shapes = world.read::<RigidBody>();
     let mut vels = world.write::<Velocity>();
     let mut sleeps = world.write::<Sleep>();
     for (e, pose) in poses.iter() {
@@ -1117,7 +1329,12 @@ pub fn blast(world: &mut World, centre: DVec3, reach: f32, speed: f32) {
         vel.lin += dir * push;
         let h = e.index.wrapping_mul(0x9E37_79B9);
         let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0 - 0.5;
-        vel.ang += Vec3::new(unit(0), unit(8), unit(16)) * push;
+        // (a turn that takes its furthest point no faster than it would
+        // a piece's, a stride across: the same turn given to a felled
+        // tree - eleven radians a second, beside a great blast - had
+        // its top going at eighty metres a second)
+        let size = shapes.get(e).map_or(1.0, |b| (0.4 / b.shape.radius).min(1.0));
+        vel.ang += Vec3::new(unit(0), unit(8), unit(16)) * push * size;
         *sleep = Sleep { wet: sleep.wet, ..Sleep::default() };
     }
 }

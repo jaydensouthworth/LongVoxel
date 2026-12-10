@@ -103,6 +103,10 @@ struct Args {
     /// `--blast-test <n>`: no picture - n great blasts side by side where
     /// the camera looks, and what the simulation costs after each.
     blast_test: u32,
+    /// `--hang-test`: no picture - things that a dig may leave hanging
+    /// are set up where the camera looks and undermined: each has to
+    /// come down.
+    hang_test: bool,
     /// `--spring-test <seconds>`: no window and no GPU - a spring is set
     /// going where the camera looks and let run so long; says where the
     /// water went and what it cost.
@@ -193,6 +197,7 @@ fn parse_args() -> Args {
         no_sim: false,
         bodies: 0,
         blast_test: 0,
+        hang_test: false,
         spring_test: 0.0,
         spring: 3.0,
         spring_at: None,
@@ -279,6 +284,7 @@ fn parse_args() -> Args {
             "--no-sim" => a.no_sim = true,
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--blast-test" => a.blast_test = val().parse().unwrap(),
+            "--hang-test" => a.hang_test = true,
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
             "--spring-at" => {
@@ -599,6 +605,283 @@ fn spring_test(
     Ok(())
 }
 
+/// `--hang-test`: the simulation alone, no picture. Where the camera
+/// looks, the things a dig may leave hanging are set up by hand and
+/// undermined, one after another, and each has to come down:
+/// a lump of the ground cut round (a small dig beside it); a standing
+/// tree with the ground dug from under its foot, its trunk untouched;
+/// one cut through above its foot; and a heap put on the ground with a
+/// post on it - what a heap of rubble and a fallen trunk are once they
+/// are written back - with the ground dug from under the heap.
+fn hang_test(
+    world_src: Arc<dyn VoxelSource + Send + Sync>,
+    edits: Arc<voxel_engine::edit::Edited>,
+    registry: &MaterialRegistry,
+    cam_pos: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Result<()> {
+    use voxel_engine::alpine::mat;
+    let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    let _settled = scene_sim::settling(&mut sim, edits.clone());
+    let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    sim.world.resource_mut::<voxel_sim::rubble::Census>().keep = true;
+    let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
+    let v = VOXEL_SIZE_M;
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 600.0) else {
+        anyhow::bail!("nothing within 600 m of where the camera looks");
+    };
+    let solid = |p: [i64; 3]| {
+        let m = edits.voxel(p);
+        m != 0 && phase[m as usize] == voxel_sim::voxels::Phase::Solid
+    };
+    // (solid voxels of the box `lo..=hi`)
+    let count = |lo: [i64; 3], hi: [i64; 3]| {
+        let mut n = 0usize;
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    n += solid([x, y, z]) as usize;
+                }
+            }
+        }
+        n
+    };
+    // (a dig, and the simulation stepped for `seconds`: the pieces and
+    // the whole things that came loose in that time)
+    let dig = |sim: &mut voxel_sim::app::Sim, at: Vec3, radius: f32, seconds: f32| -> (usize, usize) {
+        breaker.dig(at, radius, 3.0, 96);
+        let (mut pieces, mut wholes) = (0, 0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs_f32(1.5);
+        let mut step = 0;
+        while step < (seconds * 60.0) as u32 {
+            let changes = breaker.fallen(false);
+            for change in changes {
+                if change.dug.is_none() {
+                    pieces += change.models.len();
+                    wholes += change.wholes;
+                }
+                change.apply(&mut sim.world);
+            }
+            sim.step();
+            step += 1;
+            // (the dig is a thread's work, and so is the working out of
+            // where a fallen tree lies: the steps wait for them here,
+            // where a second of them is a few milliseconds)
+            let working = sim.world.read::<voxel_sim::rubble::Fallen>().iter().any(|(_, f)| f.stage == 1);
+            if working || std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        (pieces, wholes)
+    };
+    let mut failed = 0;
+    let mut say = |ok: bool, what: String| {
+        failed += !ok as u32;
+        log::info!("{}: {what}", if ok { "ok" } else { "FAILED" });
+    };
+    let h = [hit.x, hit.y, hit.z].map(|c| (c / v).floor() as i64);
+
+    // 1. A lump of the ground two metres each way, the top of it the
+    // hillside, cut round: a pit six metres square about it and a metre
+    // deeper. It hangs in the pit, joined to nothing.
+    {
+        let (lump_lo, lump_hi) = ([h[0] - 16, h[1] - 40, h[2] - 16], [h[0] + 15, h[1] + 23, h[2] + 15]);
+        let (pit_lo, pit_hi) = ([h[0] - 48, h[1] - 56, h[2] - 48], [h[0] + 47, h[1] + 55, h[2] + 47]);
+        edits.edit(|l| {
+            for z in pit_lo[2]..=pit_hi[2] {
+                for y in pit_lo[1]..=pit_hi[1] {
+                    for x in pit_lo[0]..=pit_hi[0] {
+                        let p = [x, y, z];
+                        if (0..3).any(|a| p[a] < lump_lo[a] || p[a] > lump_hi[a]) {
+                            l.set(p, 0);
+                        }
+                    }
+                }
+            }
+        });
+        voxel_sim::physics::world_changed(&mut sim.world, pit_lo, pit_hi);
+        let before = count(lump_lo, lump_hi);
+        // (a spadeful taken beside it, a voxel short of touching it)
+        let beside = Vec3::new((h[0] - 16 - 17) as f32 * v, (h[1] - 12) as f32 * v, h[2] as f32 * v);
+        let (pieces, _) = dig(&mut sim, beside, 1.0, 8.0);
+        let after = count([lump_lo[0], h[1] - 30, lump_lo[2]], lump_hi);
+        say(
+            before > 20_000 && pieces > 0 && after == 0,
+            format!("a lump of the ground cut round ({before} solid voxels of it): a dig beside it brought it down in {pieces} pieces, and {after} voxels of it are left where it hung"),
+        );
+    }
+
+    // 2 and 3. Standing trees: the nearest two of the world's models
+    // that are some metres high, each found by a block of its own and
+    // followed down its trunk to its foot.
+    let block = edits.instance_block();
+    let prefabs = edits.prefabs();
+    let ground = |p: [i64; 3]| {
+        let o = p.map(|c| c.div_euclid(4) * 4);
+        (edits.grounded(o) >> ((p[0] - o[0]) + 4 * (p[1] - o[1]) + 16 * (p[2] - o[2]))) & 1 != 0
+    };
+    let mut feet: Vec<[i64; 3]> = Vec::new();
+    if block > 0 {
+        let mut seen: Vec<(u32, [i64; 3])> = Vec::new();
+        let b0 = h.map(|c| c.div_euclid(block));
+        'look: for ring in 6..40i64 {
+            for dz in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs().max(dz.abs()) != ring {
+                        continue;
+                    }
+                    for dy in -28..=28i64 {
+                        let o = [(b0[0] + dx) * block, (b0[1] + dy) * block, (b0[2] + dz) * block];
+                        let Some(inst) = edits.instance_at(o) else { continue };
+                        let corner = [0, 1, 2].map(|a| o[a] - inst.block[a] as i64 * block);
+                        let dims = prefabs[inst.prefab as usize].dims().map(|d| d as i64 * block);
+                        if seen.contains(&(inst.prefab, corner)) || dims[1] < 160 {
+                            continue;
+                        }
+                        seen.push((inst.prefab, corner));
+                        // (its trunk: something solid that is not ground
+                        // about the middle of it, a metre and a half up)
+                        let mid = [corner[0] + dims[0] / 2, corner[1] + 24, corner[2] + dims[2] / 2];
+                        let near = (-8..8i64).flat_map(|z| (-8..8i64).map(move |x| (x, z)));
+                        let trunk = near.map(|(x, z)| [mid[0] + x, mid[1], mid[2] + z]).find(|p| solid(*p) && !ground(*p));
+                        let Some(mut p) = trunk else { continue };
+                        while solid([p[0], p[1] - 1, p[2]]) && !ground([p[0], p[1] - 1, p[2]]) {
+                            p[1] -= 1;
+                        }
+                        if ground([p[0], p[1] - 1, p[2]]) && feet.iter().all(|f| (f[0] - p[0]).abs() + (f[2] - p[2]).abs() > 200) {
+                            feet.push(p);
+                            if feet.len() == 2 {
+                                break 'look;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, foot) in feet.iter().enumerate() {
+        let at = Vec3::new((foot[0] as f32 + 0.5) * v, foot[1] as f32 * v, (foot[2] as f32 + 0.5) * v);
+        // (solid voxels of its trunk from 2 to 5 metres up: what is
+        // above any of these digs)
+        let trunk = || count([foot[0] - 8, foot[1] + 32, foot[2] - 8], [foot[0] + 8, foot[1] + 79, foot[2] + 8]);
+        let written = sim.world.resource::<voxel_sim::rubble::Census>().written[1];
+        let before = trunk();
+        let (what, wholes) = if k == 0 {
+            // The ground it stands on cut round, its trunk untouched: a
+            // lump two metres square with the tree on it, in a pit six
+            // metres square (of the ground only: the tree is left).
+            let (lump_lo, lump_hi) = ([foot[0] - 16, foot[1] - 40, foot[2] - 16], [foot[0] + 15, foot[1] + 63, foot[2] + 15]);
+            let (pit_lo, pit_hi) = ([foot[0] - 48, foot[1] - 56, foot[2] - 48], [foot[0] + 47, foot[1] + 63, foot[2] + 47]);
+            let mut gone: Vec<[i64; 3]> = Vec::new();
+            for z in (pit_lo[2]..=pit_hi[2]).step_by(4) {
+                for y in (pit_lo[1]..=pit_hi[1]).step_by(4) {
+                    for x in (pit_lo[0]..=pit_hi[0]).step_by(4) {
+                        let o = [x, y, z].map(|c| c.div_euclid(4) * 4);
+                        let mask = edits.grounded(o);
+                        for bit in (0..64i64).filter(|b| (mask >> b) & 1 != 0) {
+                            let p = [o[0] + (bit & 3), o[1] + ((bit >> 2) & 3), o[2] + (bit >> 4)];
+                            if (0..3).all(|a| p[a] >= pit_lo[a] && p[a] <= pit_hi[a]) && (0..3).any(|a| p[a] < lump_lo[a] || p[a] > lump_hi[a]) {
+                                gone.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            edits.edit(|l| {
+                for p in &gone {
+                    l.set(*p, 0);
+                }
+            });
+            voxel_sim::physics::world_changed(&mut sim.world, pit_lo, pit_hi);
+            let beside = Vec3::new((foot[0] - 16 - 17) as f32 * v, (foot[1] - 12) as f32 * v, foot[2] as f32 * v);
+            ("the ground it stands on cut round and a dig made beside that", dig(&mut sim, beside, 1.0, 20.0).1)
+        } else {
+            // (through its trunk: a ball of a metre and a half about its foot)
+            ("cut through at its foot", dig(&mut sim, at, 1.5, 20.0).1)
+        };
+        let after = trunk();
+        let lain = sim.world.resource::<voxel_sim::rubble::Census>().written[1] - written;
+        say(
+            before > 0 && wholes == 1 && after == 0 && lain == 1,
+            format!("a standing tree, {what}: {wholes} came down whole; of {before} voxels of its trunk from two to five metres up {after} still stand; {lain} lay still and was written into the world"),
+        );
+    }
+    if feet.len() < 2 {
+        say(false, format!("{} standing trees found to try", feet.len()));
+    }
+
+    // 4. What has been written back, undermined: a heap of earth a metre
+    // and a half each way put on the ground, a post four metres high on
+    // it - neither is the ground, nor one of the world's models.
+    {
+        let c = [h[0] + 320, 0, h[2]];
+        let from = Vec3::new(c[0] as f32 * v, hit.y + 80.0, c[2] as f32 * v);
+        if let Some((top, _)) = breaker.look(from, -Vec3::Y, 300.0) {
+            let y = (top.y / v).floor() as i64 + 1;
+            let (heap_lo, heap_hi) = ([c[0] - 12, y - 4, c[2] - 12], [c[0] + 11, y + 23, c[2] + 11]);
+            let (post_lo, post_hi) = ([c[0] - 2, y + 24, c[2] - 2], [c[0] + 1, y + 87, c[2] + 1]);
+            let mut put: Vec<([i64; 3], u8)> = Vec::new();
+            for (lo, hi, m) in [(heap_lo, heap_hi, mat::DIRT), (post_lo, post_hi, mat::BARK)] {
+                for z in lo[2]..=hi[2] {
+                    for yy in lo[1]..=hi[1] {
+                        for x in lo[0]..=hi[0] {
+                            if m == mat::BARK || !solid([x, yy, z]) {
+                                put.push(([x, yy, z], m));
+                            }
+                        }
+                    }
+                }
+            }
+            edits.edit(|l| {
+                for (p, m) in &put {
+                    l.set(*p, *m);
+                }
+            });
+            voxel_sim::physics::world_changed(&mut sim.world, heap_lo, post_hi);
+            let before = count(post_lo, post_hi);
+            // (a ball of three metres whose top is a quarter of a metre
+            // up in the heap: on a hillside that leaves the heap its
+            // uphill edge to lie on, and nothing else)
+            let under = Vec3::new(c[0] as f32 * v, (y + 4) as f32 * v - 3.0, c[2] as f32 * v);
+            let (pieces, _) = dig(&mut sim, under, 3.0, 12.0);
+            // (the post is gone from the air; of the heap, what lies
+            // there now may be pieces of it come to rest on the lip)
+            let after = count(post_lo, post_hi);
+            say(
+                before == 4 * 4 * 64 && pieces > 0 && after == 0,
+                format!("a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in {pieces} pieces, and {after} voxels of the post are left where it stood"),
+            );
+        } else {
+            say(false, "no ground found to put a heap on".into());
+        }
+    }
+
+    // ... and when all of it has come to rest
+    for _ in 0..900 {
+        for change in breaker.fallen(false) {
+            change.apply(&mut sim.world);
+        }
+        sim.step();
+    }
+    let census = sim.world.resource::<voxel_sim::rubble::Census>();
+    let hang = census.hanging(&*edits, &phase);
+    let p = *sim.world.resource::<voxel_sim::physics::PhysStats>();
+    say(
+        census.moving == [0, 0] && census.unheld == [0, 0] && hang == [0, 0],
+        format!(
+            "written into the world: {} pieces and {} whole things; {:?} of them moving, {:?} with nothing under them, {:?} hang now; {} bodies are left ({} awake)",
+            census.written[0], census.written[1], census.moving, census.unheld, hang, p.bodies, p.awake
+        ),
+    );
+    drop(census);
+    drop(say);
+    anyhow::ensure!(failed == 0, "{failed} of the things set up were left hanging");
+    Ok(())
+}
+
 fn blast_test(
     n: u32,
     world_src: Arc<dyn VoxelSource + Send + Sync>,
@@ -611,8 +894,13 @@ fn blast_test(
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
     let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
+    sim.world.resource_mut::<voxel_sim::rubble::Census>().keep = true;
     let began = std::time::Instant::now();
     let mut steps_all = 0u32;
+    // (the most bodies there were at once - what is drawn - and of them
+    // the most that were things come down whole; and how many steps in
+    // all took longer than the sixtieth of a second they stand for)
+    let (mut bodies_most, mut wholes_most, mut late_all) = (0u32, 0usize, 0u32);
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
         let (mut landed, mut loose) = (0usize, 0usize);
@@ -636,6 +924,9 @@ fn blast_test(
             worst = worst.max(ms);
             total += ms;
             late += (ms > 1000.0 / 60.0) as u32;
+            late_all += (ms > 1000.0 / 60.0) as u32;
+            bodies_most = bodies_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().bodies);
+            wholes_most = wholes_most.max(sim.world.read::<voxel_sim::rubble::Fallen>().len());
             phys_most = phys_most.max(sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms);
             gas_most = gas_most.max(sim.world.resource::<voxel_sim::gas::GasStats>().step_ms);
         }
@@ -657,7 +948,13 @@ fn blast_test(
         };
         breaker.dig(hit, 12.0, 22.0, 240);
         scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, 12.0);
-        run(&mut sim, &breaker, 120, &format!("blast {} at {:.0},{:.0},{:.0}", k + 1, hit.x, hit.y, hit.z));
+        // (LV_BLAST_STEPS: so many steps from one blast to the next, not
+        // two seconds of them - 20 is three blasts a second. A dig is a
+        // thread's work, some tenths of a second of the clock's time,
+        // and here the steps do not wait for the clock: its pieces come
+        // as many steps late as the steps are quick.)
+        let between = std::env::var("LV_BLAST_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+        run(&mut sim, &breaker, between, &format!("blast {} at {:.0},{:.0},{:.0}", k + 1, hit.x, hit.y, hit.z));
     }
     run(&mut sim, &breaker, 600, "ten seconds on");
     let wall = began.elapsed().as_secs_f32();
@@ -667,11 +964,31 @@ fn blast_test(
         edits.read(|l| l.size()),
     );
     {
+        // what was written into the world: was any of it in the air, or
+        // on the move - and does any of it hang now, over a later crater?
+        let census = sim.world.resource::<voxel_sim::rubble::Census>();
+        let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
+        let hang = census.hanging(&*edits, &phase);
+        log::info!(
+            "written into the world: {} pieces ({} moving, {} with nothing under them within two voxels, {} of those with nothing within half a metre; {} hang now) and {} things come down whole ({} moving, {} with nothing under them within two voxels, {} of those with nothing within half a metre; {} hang now); {} pieces and {} whole things more were taken away unwritten, for want of room",
+            census.written[0], census.moving[0], census.unheld[0], census.adrift[0], hang[0],
+            census.written[1], census.moving[1], census.unheld[1], census.adrift[1], hang[1],
+            census.dropped[0], census.dropped[1],
+        );
+        log::info!(
+            "{} pieces and {} whole things were found still with nothing of the world under them, and woken instead of written",
+            census.refused[0], census.refused[1],
+        );
+    }
+    {
         let sleeps = sim.world.read::<voxel_sim::physics::Sleep>();
         let wet = sleeps.iter().filter(|(_, s)| s.wet).count();
         let loose = sim.world.has_resource::<voxel_sim::fluid::Flow>() && sim.world.resource::<voxel_sim::fluid::Flow>().awake() > 0;
         log::info!("{wet} of {} bodies have liquid by them; liquid is on the move: {loose}", sleeps.len());
     }
+    log::info!(
+        "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_all} steps of {steps_all} took longer than a sixtieth of a second"
+    );
     log::info!(
         "{steps_all} steps ({:.0} s of the simulation's time) took {wall:.1} s: {}",
         steps_all as f32 / 60.0,
@@ -1303,6 +1620,9 @@ fn main() -> Result<()> {
     if args.blast_test > 0 {
         return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
     }
+    if args.hang_test {
+        return hang_test(world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+    }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
     if let Some(h) = args.haze {
@@ -1518,6 +1838,11 @@ fn main() -> Result<()> {
                     // for here: a run without a window is to be the same
                     // every time).
                     for change in breaker.fallen(true) {
+                        // (a dig that cut nothing loose: for the simulation alone)
+                        if change.nothing() {
+                            change.apply(&mut sim.world);
+                            continue;
+                        }
                         for (slot, shape) in &change.models {
                             let index = renderer.set_body_model(*slot, shape.dims, &shape.mats)? as usize;
                             if models.len() <= index {

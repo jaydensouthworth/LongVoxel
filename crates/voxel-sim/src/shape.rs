@@ -5,6 +5,7 @@
 use crate::VOXEL_M;
 use glam::{IVec3, Mat3, Vec3};
 
+#[derive(Clone)]
 pub struct VoxelShape {
     /// Edge of a cell of the grid, metres: a voxel's, or - of a thing too
     /// large to be felt voxel by voxel, a tree - several voxels'.
@@ -23,10 +24,25 @@ pub struct VoxelShape {
     /// Rubble (see [`VoxelShape::as_rubble`]): it passes through other
     /// rubble.
     pub rubble: bool,
+    /// How far from under its centre of mass it can be held up without
+    /// turning over, metres, about each of its own axes (0: it rolls
+    /// freely, as a thing does that is all its voxels). Rubble has only
+    /// its outermost points to lie on, and on those a lump of ground is
+    /// as round as a ball and a trunk as a pole: this stands for the
+    /// flats and corners of the one and the boughs of the other (see
+    /// `physics`, where a body is turned).
+    pub roll: Vec3,
+    /// How much harder it rubs on the world than what it is made of
+    /// does (1: no harder): a felled tree's boughs dig in.
+    pub grip: f32,
     /// The middle of every voxel on the surface, metres from the centre
     /// of mass: the body touches the world with a ball of half a voxel
     /// round each (see `physics`).
     pub shell: Vec<Vec3>,
+    /// Radius of the ball round each of those, metres: half a cell - or
+    /// half a voxel, of a thing of coarse cells that touches the world
+    /// with voxels of its own ([`VoxelShape::as_felled`]).
+    pub ball: f32,
     /// The material of each of those voxels.
     pub shell_mat: Vec<u8>,
     /// Voxels spread through the body, metres from the centre of mass,
@@ -87,7 +103,10 @@ impl VoxelShape {
             com,
             inv_inertia: Mat3::IDENTITY,
             rubble: false,
+            roll: Vec3::ZERO,
+            grip: 1.0,
             shell: Vec::new(),
+            ball: 0.5 * size,
             shell_mat: Vec::new(),
             samples: Vec::new(),
             sample_volume: 0.0,
@@ -166,7 +185,107 @@ impl VoxelShape {
         self.shell = far.iter().map(|&k| self.shell[k]).collect();
         self.shell_mat = far.iter().map(|&k| self.shell_mat[k]).collect();
         self.rubble = true;
+        // It lies as a lump with flats and corners does - a cube is held
+        // up as far out as half its side, a little over half as far as
+        // it reaches - and does not roll like the ball its few points
+        // make of it. (Without this, of the pieces of twelve blasts on
+        // a hillside of thirty-three degrees some ninety were still
+        // rolling down it ten seconds after the last, at up to eight
+        // metres a second: 2026-12-09.)
+        self.roll = Vec3::splat(0.5 * self.radius);
         self
+    }
+
+    /// The same thing as one of the world's that has come down whole - a
+    /// tree a blast cut through, of which a forest coming down is dozens
+    /// at once. It is rubble: it touches the world only at `points`
+    /// (metres from the grid's corner, and what each is of), a ball of
+    /// half a voxel round each - voxels of its own, so that it lies on
+    /// what it is made of and not on cells of several voxels - and
+    /// other rubble not at all. `keel`: how far out its boughs would
+    /// hold it from rolling about its length (its y), metres.
+    ///
+    /// What is solid of a tree is its trunk: a pole, that on a hillside
+    /// rolls, and slides where bark on earth just fails to hold (three
+    /// fifths, against the two thirds a slope of thirty-three degrees
+    /// asks) - of twenty-seven trees twelve blasts felled there, eight
+    /// were still creeping down it ten seconds after the last, bodies
+    /// all the while. A tree has boughs: they keep it from rolling
+    /// (`keel`), from pivoting on a hump (a quarter of a metre, about
+    /// its other axes: not so much that it could stand on its cut end),
+    /// and they dig in (it rubs twice as hard as bark).
+    ///
+    /// (Felt with a ball for every cell of its surface, each looking at
+    /// the 343 voxels round it, seventy-four felled trees were most of
+    /// the simulation's slow steps - see `scene_sim` - and were for
+    /// that written into the world wherever they were after two
+    /// seconds: in the air, and half gone over.)
+    pub fn as_felled(mut self, points: &[(Vec3, u8)], keel: f32) -> Self {
+        if !points.is_empty() {
+            self.shell = points.iter().map(|p| p.0 - self.com).collect();
+            self.shell_mat = points.iter().map(|p| p.1).collect();
+            self.ball = 0.5 * VOXEL_M;
+            for p in &self.shell {
+                self.radius = self.radius.max(p.length() + self.ball);
+            }
+        }
+        self.rubble = true;
+        self.roll = Vec3::new(0.25, keel, 0.25);
+        self.grip = 2.0;
+        self
+    }
+
+    /// The same thing with its hold gone ([`VoxelShape::grip`], and what
+    /// keeps it from pivoting): what a felled tree is made when it is
+    /// found caught where it cannot lie (see `rubble`).
+    pub fn let_go(&self) -> Self {
+        let mut s = self.clone();
+        s.grip = 1.0;
+        s.roll = Vec3::new(0.0, s.roll.y, 0.0);
+        s
+    }
+
+    /// Of the voxels `own` of a long thing (in voxels from its grid's
+    /// corner; `along`: which axis its length is), a few to touch the
+    /// world with: in every stretch of `every` voxels of its length the
+    /// furthest out each of eight ways round it, and its two ends. As
+    /// [`VoxelShape::as_felled`] takes them.
+    pub fn points_along(own: &[([i32; 3], u8)], along: usize, every: i32) -> Vec<(Vec3, u8)> {
+        let (u, w) = ((along + 1) % 3, (along + 2) % 3);
+        let Some(lo) = own.iter().map(|v| v.0[along]).min() else { return Vec::new() };
+        let hi = own.iter().map(|v| v.0[along]).max().unwrap();
+        let every = every.max(1);
+        let ways: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+        // (of each stretch, each way: how far out, and which voxel)
+        let stretches = ((hi - lo) / every + 1) as usize;
+        let mut far = vec![[(i32::MIN, usize::MAX); 8]; stretches];
+        let (mut first, mut last) = (0, 0);
+        for (i, (p, _)) in own.iter().enumerate() {
+            let s = &mut far[((p[along] - lo) / every) as usize];
+            for (k, (a, b)) in ways.iter().enumerate() {
+                let out = p[u] * a + p[w] * b;
+                if out > s[k].0 {
+                    s[k] = (out, i);
+                }
+            }
+            if p[along] < own[first].0[along] {
+                first = i;
+            }
+            if p[along] > own[last].0[along] {
+                last = i;
+            }
+        }
+        let mut picked: Vec<usize> = far.iter().flatten().map(|f| f.1).filter(|&i| i != usize::MAX).collect();
+        picked.extend([first, last]);
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+            .into_iter()
+            .map(|i| {
+                let (p, m) = own[i];
+                ((Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) + 0.5) * VOXEL_M, m)
+            })
+            .collect()
     }
 
     pub fn cuboid(size: [u32; 3], mat: u8, density: f32) -> Self {

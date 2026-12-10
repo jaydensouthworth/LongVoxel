@@ -65,6 +65,11 @@ impl WorldVoxels {
         self.chunks.len()
     }
 
+    /// What each material is to a body.
+    pub fn phases(&self) -> &[Phase; 256] {
+        &self.phase
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }

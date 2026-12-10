@@ -23,7 +23,17 @@ use voxel_sim::VOXEL_M;
 /// The most bodies the scene's simulation is given to step (see
 /// `Change::apply`).
 const BODIES_MOST: usize = 2400;
-/// ... and of those, the most that are things come down whole (trees).
+/// ... and of those, the most that are things come down whole (trees):
+/// each is drawn from its whole model while it is a body (seventy-four
+/// of them, 0.27 ms of a frame), which is what this is for - to step,
+/// a felled tree is now little more than a piece. (Thirty blasts in a
+/// row across the forested hillside, two seconds apart, 2026-12-09:
+/// sixty-eight to seventy-one trees brought down and let come to rest,
+/// never more than 16 of them bodies at once, physics at most 16.5 ms
+/// a step on a machine with nothing else to do. Before - felled trees
+/// felt with every cell of their surface, and for that written into
+/// the world two seconds after they fell, wherever they were: 26 at
+/// once, and 33 ms.)
 const WHOLES_MOST: usize = 96;
 
 /// Where the scene's physical definitions are read from (the working
@@ -60,6 +70,10 @@ pub struct Change {
     pub dug: Option<f32>,
     /// How many things came loose whole (a tree, as one body).
     pub wholes: usize,
+    /// With this the simulation has been told all of a dig (see
+    /// `Edited::begin`): whose, and which.
+    told: Option<(Arc<Edited>, u64)>,
+    nothing: bool,
 }
 
 /// Where a change has made room for liquid to run into.
@@ -209,11 +223,28 @@ pub fn throw_rubble(
 }
 
 impl Change {
+    /// Is it of nothing that shows - a dig that cut nothing loose saying
+    /// so, for the simulation alone? ([`Change::apply`] it all the same:
+    /// until then nothing settles into the world about that dig.)
+    pub fn nothing(&self) -> bool {
+        self.nothing
+    }
+
     /// The simulation's part of it: the world there is asked about
     /// afresh, what lay near is woken, and the pieces are put in. (Pieces
     /// still about from the last time their models' slots were used are
     /// taken out: the slots are theirs no longer.)
     pub fn apply(self, world: &mut World) {
+        // (when this returns: what settles may be written there again)
+        struct Told(Option<(Arc<Edited>, u64)>);
+        impl Drop for Told {
+            fn drop(&mut self) {
+                if let Some((edits, id)) = self.0.take() {
+                    edits.told(id);
+                }
+            }
+        }
+        let _told = Told(self.told.clone());
         voxel_sim::physics::world_changed(world, self.lo, self.hi);
         voxel_sim::soft::wake_near(world, self.lo, self.hi);
         // (what was in a gas's way there may be gone, or new)
@@ -236,11 +267,14 @@ impl Change {
         let reused: Vec<u32> = self.bodies.iter().map(|b| b.body.model).filter(|&m| m < prefab).collect();
         let gone: Vec<_> =
             world.read::<RigidBody>().iter().filter(|(_, b)| reused.contains(&b.model)).map(|(e, _)| e).collect();
+        // (pieces are rubble: once they lie still they are ground again)
+        let settles = world.has_resource::<voxel_sim::rubble::Settling>();
+        if settles {
+            world.resource_mut::<voxel_sim::rubble::Census>().dropped[0] += gone.len() as u32;
+        }
         for e in gone {
             world.despawn(e);
         }
-        // (pieces are rubble: once they lie still they are ground again)
-        let settles = world.has_resource::<voxel_sim::rubble::Settling>();
         // No more bodies than the simulation steps in its time: where a
         // blast would take it past that, only so many of its pieces are
         // bodies - what came down whole first - and the rest of what it
@@ -259,23 +293,21 @@ impl Change {
         let share = (1.0 - about as f32 / 750.0).clamp(0.2, 1.0);
         let room = BODIES_MOST.saturating_sub(about).max(24).min(wholes + (pieces as f32 * share) as usize);
         // No more than so many things that came down whole are bodies at
-        // once: past that the longest fallen go. (Only a guard now: a
-        // fallen tree is world again a second or two after it comes to
-        // rest - `rubble::Fallen`. When it stayed a body, ten blasts in
-        // a forest felled seventy-four: most of what drawing the bodies
-        // cost, and of the simulation's slow steps.)
-        if wholes > 0 {
-            let mut lying: Vec<_> =
-                world.read::<RigidBody>().iter().filter(|(_, b)| b.model >= prefab).map(|(e, _)| e).collect();
-            lying.sort_by_key(|e| e.index);
-            let over = (lying.len() + wholes).saturating_sub(WHOLES_MOST);
-            for e in lying.into_iter().take(over) {
-                world.despawn(e);
-            }
+        // once: past that, those of a blast there is no room for are not
+        // made bodies - gone in the blast, with the rubble thrown up for
+        // them - and those already coming down are left to. (Only a
+        // guard: a fallen tree is world again a second or two after it
+        // comes to rest - `rubble::Fallen`. The longest fallen used to
+        // be taken away instead, from where they lay or fell.)
+        let down = world.read::<RigidBody>().iter().filter(|(_, b)| b.model >= prefab).count();
+        let wholes_room = WHOLES_MOST.saturating_sub(down).min(wholes);
+        if settles {
+            world.resource_mut::<voxel_sim::rubble::Census>().dropped[1] += (wholes - wholes_room) as u32;
         }
         let mut bodies = self.bodies;
         bodies.sort_by_key(|b| b.body.model < prefab);
-        bodies.truncate(room.max(wholes.min(WHOLES_MOST)));
+        bodies.drain(wholes_room..wholes);
+        bodies.truncate(room.saturating_sub(wholes - wholes_room).max(wholes_room));
         for b in bodies {
             // (... but for what came down whole: it lies as it fell)
             let whole = b.body.model >= prefab;
@@ -351,6 +383,10 @@ struct Fallen {
     blast: Option<(DVec3, f32, f32)>,
     wet: Wet,
     dug: Option<f32>,
+    /// (the last of a dig: `Edited::told` of this when it is taken in)
+    told: Option<u64>,
+    /// (... and nothing came loose: it is said only for that)
+    nothing: bool,
 }
 
 /// A thing that came loose whole - a tree gone through at the trunk: it
@@ -370,6 +406,9 @@ struct Whole {
 /// come down whole for one dig (the rest come down in pieces).
 const WHOLE_CELL: i64 = 4;
 const WHOLE_MOST: usize = 48;
+/// The least of a prefab's solid voxels that comes down whole: a foot or
+/// two of the thinnest trunk. Less is a sliver, and comes down in pieces.
+const WHOLE_LEAST: usize = 96;
 
 /// Edge of the pieces the ground breaks into, voxels (a run-time body
 /// model is at most that large: `voxel_engine::bodies::DYN_VOXELS`).
@@ -384,6 +423,10 @@ const SAMPLED_FROM: f64 = 40.0;
 const LOOSE_MOST: usize = 60_000;
 const LOOSE_SLIGHT: usize = 400_000;
 const LOOSE_PIECES: usize = 240;
+/// A lump of the ground a dig has left hanging is followed as far as
+/// this many cells of four voxels (sixty-four cubic metres, were they
+/// full): a larger one is taken to stand.
+const ISLAND_CELLS: usize = 4096;
 
 impl Breaker {
     /// `statics`: how many models the body library has (the run-time
@@ -443,6 +486,13 @@ impl Breaker {
     /// crater eight metres across a third of a second). The changes are
     /// to be had from [`Breaker::fallen`] - the dig's own first.
     pub fn dig(&self, centre: Vec3, radius: f32, speed: f32, most: usize) {
+        // (From now until the simulation has been told all of it -
+        // the ball, and what it cut loose, which may stand a tree's
+        // height from it - nothing is to settle into the world there:
+        // see `Edited::begin`.)
+        let far = ((radius + 32.0) / VOXEL_M) as i64 + 1;
+        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as i64);
+        let afoot = self.edits.begin(c.map(|v| v - far), c.map(|v| v + far));
         let job = DigJob {
             edits: self.edits.clone(),
             matters: self.matters.clone(),
@@ -452,6 +502,7 @@ impl Breaker {
             radius,
             speed,
             most: most.min(self.slots),
+            afoot,
         };
         self.looking.set(self.looking.get() + 2);
         std::thread::spawn(move || job.run());
@@ -459,8 +510,9 @@ impl Breaker {
 
     /// What digs have done since this was last asked: each dig's own
     /// change (`Change::dug`) and, after it, what it was found to have
-    /// cut loose, as a change of its own. `wait` for every dig still
-    /// going, or take what has come.
+    /// cut loose, as a change of its own - or that it cut nothing loose
+    /// (`Change::nothing`): every one of them is to be applied. `wait`
+    /// for every dig still going, or take what has come.
     pub fn fallen(&self, wait: bool) -> Vec<Change> {
         let mut out = Vec::new();
         while self.looking.get() > 0 {
@@ -479,6 +531,8 @@ impl Breaker {
                 wet: fallen.wet,
                 dug: fallen.dug,
                 wholes: 0,
+                told: fallen.told.map(|id| (self.edits.clone(), id)),
+                nothing: fallen.nothing,
             };
             for w in fallen.whole {
                 change.wholes += 1;
@@ -516,6 +570,8 @@ impl Breaker {
             wet: Wet::Box(touched.0, touched.1),
             dug: None,
             wholes: 0,
+            told: None,
+            nothing: false,
         }
     }
 }
@@ -530,6 +586,8 @@ struct DigJob {
     radius: f32,
     speed: f32,
     most: usize,
+    /// (what `Edited::begin` gave for it)
+    afoot: u64,
 }
 
 impl DigJob {
@@ -670,6 +728,8 @@ impl DigJob {
             blast: (speed >= 6.0).then(|| (centre.as_dvec3(), 3.0 * radius, speed)),
             wet: Wet::Ball(c, r),
             dug: None,
+            told: None,
+            nothing: false,
         };
         if seen > 0 {
             fallen.thrown.push(Thrown {
@@ -711,14 +771,102 @@ impl DigJob {
     /// - is taken out of the world too, and sent to come down. (For a
     /// tree it is the best part of a tenth of a second, most of it the
     /// following of its leaves.)
+    ///
+    /// And what it has left hanging that is the ground, or stands on
+    /// such: a lump craters have cut round, the tree on it, the heap
+    /// that settled on it, whatever lay on a thing that has just come
+    /// loose (`fracture::islands`). Nothing of the world's is held up
+    /// by having been written there.
     fn loose(self, c: [f64; 3], r: f64) {
+        let afoot = self.afoot;
         let (edits, matters, tx, albedo, centre) = (self.edits, self.matters, self.tx, self.albedo, self.centre);
         let mut phase = [Phase::Solid; 256];
         for (p, m) in phase.iter_mut().zip(matters.0.iter()) {
             *p = m.phase;
         }
         let mut rim = voxel_sim::fracture::rim_of_ball(c, r, 2.0);
-        let loose = voxel_sim::fracture::loose_from(&*edits, &phase, &mut rim, LOOSE_MOST, LOOSE_SLIGHT);
+        let t0 = std::time::Instant::now();
+        let mut reader = voxel_sim::fracture::Reader::new(&*edits, &phase);
+        // (what the ball took: asked, of what still reaches the ground,
+        // whether it has anything left under its middle)
+        let gone = |p: [i64; 3]| (0..3).map(|a| (p[a] as f64 + 0.5 - c[a]).powi(2)).sum::<f64>() <= r * r;
+        let mut loose = voxel_sim::fracture::loose_in(&mut reader, &mut rim, Some(&gone), LOOSE_MOST, LOOSE_SLIGHT);
+        let t1 = std::time::Instant::now();
+        let (mut blo, mut bhi) = ([i64::MAX; 3], [i64::MIN; 3]);
+        let mut take = |things: &[voxel_sim::fracture::Loose], reader: &mut voxel_sim::fracture::Reader| {
+            if things.is_empty() {
+                return;
+            }
+            let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+            edits.edit(|layer| {
+                for thing in things {
+                    for p in thing.solid.iter().map(|s| &s.0).chain(&thing.slight) {
+                        layer.set(*p, 0);
+                        lo = [0, 1, 2].map(|a| lo[a].min(p[a]));
+                        hi = [0, 1, 2].map(|a| hi[a].max(p[a]));
+                    }
+                }
+            });
+            reader.forget(lo, hi);
+            blo = [0, 1, 2].map(|a| blo[a].min(lo[a]));
+            bhi = [0, 1, 2].map(|a| bhi[a].max(hi[a]));
+        };
+        take(&loose, &mut reader);
+        // ... then what that, or the ball, has left hanging: looked for
+        // from the cells of the ball's rim, and from those beside what
+        // has just been taken out.
+        let mut seeds = voxel_sim::fracture::rim_cells_of_ball(c, r, 2.0);
+        {
+            let mut by: std::collections::HashSet<[i64; 3]> = Default::default();
+            for (p, _) in loose.iter().flat_map(|t| &t.solid) {
+                let k = p.map(|v| v >> 2);
+                if by.insert(k) {
+                    for (a, d) in [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)] {
+                        let mut n = k;
+                        n[a] += d;
+                        by.insert(n);
+                    }
+                }
+            }
+            seeds.extend(by);
+        }
+        // (ground that is deep: a cube of a metre no change has touched,
+        // under the ground all through, as the cube over it is - so that
+        // no voxel of it is at the surface)
+        let inner = edits.inner().clone();
+        let deep = |o: [i64; 3]| {
+            if edits.read(|l| l.any_in(o, 16)) {
+                return false;
+            }
+            let mut mats = [0u8; 64];
+            inner.buried(o, 4, &mut mats) == u64::MAX && inner.buried([o[0], o[1] + 16, o[2]], 4, &mut mats) == u64::MAX
+        };
+        let hanging = voxel_sim::fracture::islands(&mut reader, &mut seeds.into_iter(), Some(&deep), ISLAND_CELLS, LOOSE_SLIGHT);
+        take(&hanging, &mut reader);
+        // (LV_SAY_LOOSE: what the search found, and what it cost)
+        if std::env::var_os("LV_SAY_LOOSE").is_some() {
+            log::info!(
+                "a dig's rim: {:.0} ms looking for what came loose and {:.0} ms for what hangs ({} blocks of the world read): {} things loose, {} left hanging (voxels of ground, of what stood on it, of what hung on that: {:?})",
+                (t1 - t0).as_secs_f32() * 1e3,
+                t1.elapsed().as_secs_f32() * 1e3,
+                reader.read(),
+                loose.len(),
+                hanging.len(),
+                hanging.iter().map(|t| (t.ground, t.solid.len() - t.ground, t.slight.len())).collect::<Vec<_>>()
+            );
+        }
+        drop(reader);
+        // (a lump of the ground, and what stood on it: each its own
+        // thing - what stood on it may be a tree, to come down whole.
+        // `lumps`: where in the list what was left hanging begins.)
+        let lumps = loose.len();
+        for mut island in hanging {
+            if island.ground > 0 && island.ground < island.solid.len() {
+                let stood = island.solid.split_off(island.ground);
+                loose.push(voxel_sim::fracture::Loose { solid: stood, ground: 0, slight: Vec::new(), slight_of: 0, wet: None });
+            }
+            loose.push(island);
+        }
         let mut fallen = Fallen {
             touched: None,
             pieces: Vec::new(),
@@ -727,23 +875,21 @@ impl DigJob {
             blast: None,
             wet: Wet::Nowhere,
             dug: None,
+            // (the last the simulation hears of this dig)
+            told: Some(afoot),
+            nothing: false,
         };
         if loose.is_empty() {
+            // (nothing: said all the same, as a change to the voxel at
+            // the middle of the dig, for the simulation to be told with)
+            let at = c.map(|v| v.floor() as i64);
+            fallen.touched = Some((at, at));
+            fallen.nothing = true;
             let _ = tx.send(fallen);
             return;
         }
         let lo0 = [0, 1, 2].map(|a| (c[a] - r).floor() as i64);
         let mut grids: std::collections::HashMap<[i64; 3], Box<[u8; 512]>> = Default::default();
-        let (mut blo, mut bhi) = ([i64::MAX; 3], [i64::MIN; 3]);
-        edits.edit(|layer| {
-            for thing in &loose {
-                for p in thing.solid.iter().map(|s| &s.0).chain(&thing.slight) {
-                    layer.set(*p, 0);
-                    blo = [0, 1, 2].map(|a| blo[a].min(p[a]));
-                    bhi = [0, 1, 2].map(|a| bhi[a].max(p[a]));
-                }
-            }
-        });
         fallen.touched = Some((blo, bhi));
         // (whatever liquid any of it stood in has room to run into now)
         for (a, b) in loose.iter().filter_map(|t| t.wet) {
@@ -762,11 +908,32 @@ impl DigJob {
         // of what came loose, in pieces.
         let prefabs = edits.prefabs();
         let block = edits.instance_block();
+        // Of each prefab as it stood, one thing: the most of its trunk
+        // that came loose, if that is a length of trunk at all. A ball
+        // that grazes a trunk, or goes through a tree near its top,
+        // leaves slivers of it besides - a voxel or two of wood with
+        // the crown's needles hanging on them - and each of those used
+        // to come down as the whole tree over again: the model drawn
+        // entire about a body the size of a pebble, tumbling like one,
+        // and written into the world as it came to rest - on its head,
+        // as like as not. (Of the 83 things twelve blasts brought down
+        // whole, some fifty were such.)
+        let stood: Vec<Option<(u32, [i64; 3])>> =
+            loose.iter().map(|t| if block > 0 { stood_as(&edits, block, t) } else { None }).collect();
+        let mut most: std::collections::HashMap<(u32, [i64; 3]), usize> = Default::default();
+        for (i, at) in stood.iter().enumerate() {
+            if let Some(at) = at {
+                let best = most.entry(*at).or_insert(i);
+                if loose[i].solid.len() > loose[*best].solid.len() {
+                    *best = i;
+                }
+            }
+        }
         let mut in_pieces = Vec::new();
-        for thing in &loose {
-            let whole = (fallen.whole.len() < WHOLE_MOST && block > 0)
-                .then(|| whole_of(&edits, &prefabs, block, &matters, thing, centre, c, r))
-                .flatten();
+        for (i, thing) in loose.iter().enumerate() {
+            let whole = stood[i]
+                .filter(|at| fallen.whole.len() < WHOLE_MOST && most[at] == i && thing.solid.len() >= WHOLE_LEAST)
+                .and_then(|at| whole_of(&prefabs, block, &matters, thing, at, centre, c, r));
             match whole {
                 Some(w) => fallen.whole.push(w),
                 None => in_pieces.push(thing),
@@ -774,6 +941,11 @@ impl DigJob {
         }
         // (its rubble: by slices of its height, three metres each)
         let mut slices: std::collections::BTreeMap<i64, ([f64; 3], [f32; 3], u32)> = Default::default();
+        // (the pieces that are of what was left hanging: they drop)
+        let mut dropped: std::collections::HashSet<[i64; 3]> = Default::default();
+        for thing in &loose[lumps..] {
+            dropped.extend(thing.solid.iter().map(|(p, _)| [0, 1, 2].map(|a| (p[a] - lo0[a]).div_euclid(PIECE))));
+        }
         for (p, m) in in_pieces.iter().flat_map(|t| &t.solid) {
             let k = [0, 1, 2].map(|a| (p[a] - lo0[a]).div_euclid(PIECE));
             let l = [0, 1, 2].map(|a| (p[a] - lo0[a]).rem_euclid(PIECE) as usize);
@@ -785,6 +957,29 @@ impl DigJob {
                 [s.1[0] + c[0], s.1[1] + c[1], s.1[2] + c[2]],
                 s.2 + 1,
             );
+        }
+        // (... and of what hung on them - the needles of a tree's top,
+        // gone with a sliver of its trunk - a puff where they were: once
+        // for each such crown, though several slivers held it)
+        let mut puffed: Vec<([i64; 3], [i64; 3])> = Vec::new();
+        for thing in in_pieces.iter().filter(|t| t.slight.len() >= 512) {
+            let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+            for p in &thing.slight {
+                lo = [0, 1, 2].map(|a| lo[a].min(p[a]));
+                hi = [0, 1, 2].map(|a| hi[a].max(p[a]));
+            }
+            if puffed.contains(&(lo, hi)) {
+                continue;
+            }
+            puffed.push((lo, hi));
+            let wide = (0..3).map(|a| (hi[a] - lo[a] + 1) as f32).sum::<f32>() / 3.0 * VOXEL_M;
+            fallen.thrown.push(Thrown {
+                at: [0, 1, 2].map(|a| (lo[a] + hi[a] + 1) as f64 * 0.5 * VOXEL_M as f64),
+                // (bits of it, not lumps: see `throw_rubble`)
+                radius: (0.5 * wide).min(2.5),
+                colour: albedo[thing.slight_of as usize],
+                voxels: thing.slight.len() as u32,
+            });
         }
         // (of a wood brought down at once, not every tree's every slice:
         // the most there is room to throw up)
@@ -830,31 +1025,21 @@ impl DigJob {
             let away = Vec3::new((pos.x - centre.x as f64) as f32, 0.0, (pos.z - centre.z as f64) as f32);
             let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
             let up = ((pos.y - centre.y as f64) as f32).max(0.0);
-            let lin = away * (0.45 * up).min(6.0) + Vec3::new(unit(0) - 0.5, 0.0, unit(8) - 0.5) * 0.4;
-            let ang = Vec3::new(away.z, 0.0, -away.x) * 0.6 + Vec3::new(unit(8) - 0.5, unit(16) - 0.5, unit(24) - 0.5);
+            // (... but what was left hanging goes nowhere but down)
+            let over = if dropped.contains(&k) { 0.0 } else { 1.0 };
+            let lin = away * (0.45 * up).min(6.0) * over + Vec3::new(unit(0) - 0.5, 0.0, unit(8) - 0.5) * 0.4;
+            let ang = Vec3::new(away.z, 0.0, -away.x) * 0.6 * over + Vec3::new(unit(8) - 0.5, unit(16) - 0.5, unit(24) - 0.5);
             fallen.pieces.push((pos, Arc::new(shape), lin, ang));
         }
         let _ = tx.send(fallen);
     }
 }
 
-/// If `thing`, which a dig (middle `c`, radius `r`, voxels; `centre`,
-/// metres) has cut loose, is one of the world's prefabs - what is left
-/// of one - it as a body of its own.
-#[allow(clippy::too_many_arguments)]
-fn whole_of(
-    edits: &Edited,
-    prefabs: &[Arc<dyn voxel_engine::source::Prefab>],
-    block: i64,
-    matters: &Matters,
-    thing: &voxel_sim::fracture::Loose,
-    centre: Vec3,
-    c: [f64; 3],
-    r: f64,
-) -> Option<Whole> {
-    // which prefab, standing where: as the world without its edits has
-    // the blocks some of its voxels are in (a block shared with the
-    // ground, or with another tree, is no one's: others are asked)
+/// Which of the world's prefabs `thing` is of, and where that stood (its
+/// corner, voxels): as the world without its edits has the blocks some
+/// of its voxels are in (a block shared with the ground, or with another
+/// tree, is no one's: others are asked).
+fn stood_as(edits: &Edited, block: i64, thing: &voxel_sim::fracture::Loose) -> Option<(u32, [i64; 3])> {
     let source = edits.inner();
     let n = thing.solid.len();
     let mut found: Option<(u32, [i64; 3])> = None;
@@ -870,18 +1055,39 @@ fn whole_of(
             }
         }
     }
-    let (prefab, corner) = found?;
+    found
+}
+
+/// `thing`, which a dig (middle `c`, radius `r`, voxels; `centre`,
+/// metres) has cut loose and which is what is left of one of the
+/// world's prefabs (`stood`: which, and where: [`stood_as`]), as a body
+/// of its own.
+#[allow(clippy::too_many_arguments)]
+fn whole_of(
+    prefabs: &[Arc<dyn voxel_engine::source::Prefab>],
+    block: i64,
+    matters: &Matters,
+    thing: &voxel_sim::fracture::Loose,
+    stood: (u32, [i64; 3]),
+    centre: Vec3,
+    c: [f64; 3],
+    r: f64,
+) -> Option<Whole> {
+    let n = thing.solid.len();
+    let (prefab, corner) = stood;
     let dims = prefabs.get(prefab as usize)?.dims().map(|d| d as i64 * block);
     // felt in cells of several voxels: a cell is there if enough of it is
     let gd = dims.map(|d| (d / WHOLE_CELL) as u32);
     let mut cells = vec![(0u8, 0u8); (gd[0] * gd[1] * gd[2]) as usize];
     let (mut outside, mut lowest, mut foot) = (0usize, i64::MAX, [0i64; 3]);
+    let mut own: Vec<([i32; 3], u8)> = Vec::with_capacity(n);
     for &(p, m) in &thing.solid {
         let l = [0, 1, 2].map(|a| p[a] - corner[a]);
         if (0..3).any(|a| l[a] < 0 || l[a] >= dims[a]) {
             outside += 1;
             continue;
         }
+        own.push((l.map(|v| v as i32), m));
         if l[1] < lowest {
             (lowest, foot) = (l[1], l);
         }
@@ -902,6 +1108,17 @@ fn whole_of(
         },
         |m| matters.0[m as usize].density,
     )?;
+    // It touches the world with voxels of its own: of every three
+    // quarters of a metre of its height, the furthest out eight ways
+    // round - a few dozen to a hundred and fifty to a tree, each a ball
+    // of half a voxel that looks at the 27 voxels round it, where the
+    // cells of its surface were as many balls and more of two voxels,
+    // looking at 343 each. What is solid of a tree is its trunk (needles are nothing
+    // to a body), so it lies on its trunk, crown and all, as it did;
+    // and its boughs, which it has not got to lie on, keep it from
+    // rolling as a pole: as if it were held a quarter of its width out.
+    let keel = 0.25 * dims[0].min(dims[2]) as f32 * VOXEL_M;
+    let shape = shape.as_felled(&VoxelShape::points_along(&own, 1, 12), keel);
     let corner_m = DVec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * VOXEL_M as f64;
     let pos = corner_m + shape.com.as_dvec3();
     // It goes over away from the dig, about its foot: slowly to begin

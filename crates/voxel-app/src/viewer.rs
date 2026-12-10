@@ -1001,6 +1001,11 @@ impl App {
             // (what a dig has been found to have cut loose - a tree gone
             // through at the trunk - leaves the world and comes down)
             for change in sim.breaker.fallen(false) {
+                // (a dig that cut nothing loose: for the simulation alone)
+                if change.nothing() {
+                    sim.change(change);
+                    continue;
+                }
                 let (pieces, dug, wholes) = (change.models.len(), change.dug, change.wholes);
                 if let Some(swap) = self.swap.as_mut() {
                     crate::scene_sim::throw_rubble(&self.cfg.effects, &change.thrown, |e, at, scale| {

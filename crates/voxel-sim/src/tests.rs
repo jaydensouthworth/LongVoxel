@@ -1654,3 +1654,461 @@ mod sheets {
         assert_eq!(s.awake(), 0);
     }
 }
+
+// ---- what comes down whole, what lies, and what is left hanging ----
+
+use crate::rubble::{Census, Fallen, Rubble, RubblePlugin, Settling};
+
+/// Stone under a slope that rises `rise` voxels in every hundred along
+/// x (0: level ground at height 0), the same all along z.
+struct Hill {
+    rise: i64,
+}
+
+impl Hill {
+    fn top(&self, x: i64) -> i64 {
+        (x * self.rise).div_euclid(100)
+    }
+}
+
+impl VoxelSource for Hill {
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        let (a, b) = (self.top(o[0]), self.top(o[0] + s - 1));
+        if o[1] + s <= a.min(b) {
+            RegionClass::Solid(STONE)
+        } else if o[1] >= a.max(b) {
+            RegionClass::Empty
+        } else {
+            RegionClass::Mixed
+        }
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64usize {
+            let (x, y) = (o[0] + (i & 3) as i64 * cell, o[1] + ((i >> 2) & 3) as i64 * cell);
+            if y < self.top(x) {
+                mask |= 1 << i;
+                mats[i] = STONE;
+            }
+        }
+        mask
+    }
+}
+
+/// A trunk `long` voxels long and four through, felt as a felled tree is
+/// (`VoxelShape::as_felled`): standing along its y.
+fn felled_trunk(long: u32) -> Arc<VoxelShape> {
+    let own: Vec<([i32; 3], u8)> = (0..long as i32)
+        .flat_map(|y| (0..4).flat_map(move |z| (0..4).map(move |x| ([x, y, z], WOOD))))
+        .collect();
+    let shape = VoxelShape::of_cells([1, long / 4, 1], 4.0 * VOXEL_M, |_, _, _| WOOD, |_| 600.0).unwrap();
+    Arc::new(shape.as_felled(&VoxelShape::points_along(&own, 1, 12), 1.0))
+}
+
+/// A trunk ten metres long, let fall along a slope and across it: it
+/// comes to rest, on a hillside as steep as thirty-three degrees, and
+/// stays where it came to rest. (As a pole of nothing but its outermost
+/// points it rolled down a slope of seventeen degrees for good, and slid
+/// down one of thirty-three at thirteen metres a second.)
+#[test]
+fn a_felled_trunk_comes_to_rest_on_a_hillside() {
+    for rise in [0i64, 30, 65] {
+        for across in [false, true] {
+            let mut s = Sim::new(60.0);
+            s.add_plugin(PhysicsPlugin {
+                config: PhysicsConfig::default(),
+                matters: matters(),
+                voxels: WorldVoxels::new(Arc::new(Hill { rise }), phases()),
+            });
+            let rot = if across { Quat::from_rotation_x(1.5) } else { Quat::from_rotation_z(1.5 - (rise as f32 / 100.0).atan()) };
+            let at = DVec3::new(10.0, 10.0 * rise as f64 / 100.0 + 1.5, 0.0);
+            let e = s.world.spawn(BodyBundle::new(felled_trunk(160), 0, at, rot));
+            run(&mut s, 480);
+            let lay = pose(&s, e);
+            assert!((lay.pos - at).length() < 3.0, "rise {rise}, across {across}: it went {:.1} m", (lay.pos - at).length());
+            run(&mut s, 240);
+            let (now, v) = (pose(&s, e), *s.world.get::<Velocity>(e).unwrap());
+            assert!(
+                (now.pos - lay.pos).length() < 0.03 && now.rot.angle_between(lay.rot) < 0.01,
+                "rise {rise}, across {across}: it has not come to rest - {:.3} m and {:.3} rad in four seconds",
+                (now.pos - lay.pos).length(),
+                now.rot.angle_between(lay.rot)
+            );
+            assert!(v.lin.length() < 0.1 && v.ang.length() < 0.02, "rise {rise}, across {across}: still going at {v:?}");
+        }
+    }
+}
+
+/// Level stone ground, and a model to be felled on it: a trunk 4 x 4
+/// voxels through and 96 high in the middle of a box of 2 x 6 x 2 blocks
+/// of 16 voxels, with needles round its upper half.
+struct Stand;
+struct Pine;
+
+impl Pine {
+    fn at(p: [i64; 3]) -> u8 {
+        let [x, y, z] = p;
+        if !(0..96).contains(&y) || !(0..32).contains(&x) || !(0..32).contains(&z) {
+            0
+        } else if (14..18).contains(&x) && (14..18).contains(&z) {
+            WOOD
+        } else if y >= 48 && (8..24).contains(&x) && (8..24).contains(&z) {
+            NEEDLE
+        } else {
+            0
+        }
+    }
+}
+
+impl voxel_engine::source::Prefab for Pine {
+    fn dims(&self) -> [u32; 3] {
+        [2, 6, 2]
+    }
+
+    fn sample_block(&self, o: [i64; 3], _cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..64i64 {
+            let m = Self::at([o[0] + (i & 3), o[1] + ((i >> 2) & 3), o[2] + (i >> 4)]);
+            if m != 0 {
+                mask |= 1 << i;
+                mats[i as usize] = m;
+            }
+        }
+        mask
+    }
+}
+
+impl VoxelSource for Stand {
+    fn instance_block(&self) -> i64 {
+        16
+    }
+
+    fn prefabs(&self) -> Vec<Arc<dyn voxel_engine::source::Prefab>> {
+        vec![Arc::new(Pine)]
+    }
+
+    fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+        Layers { ground: 0, water: 0 }.classify(o, s)
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+        Layers { ground: 0, water: 0 }.sample_block(o, cell, mats, n)
+    }
+}
+
+/// A simulation over `edits` in which what breaks off settles back into
+/// them.
+fn settling_sim(edits: &Arc<Edited>, phase: [Phase; 256]) -> Sim {
+    let mut s = Sim::new(60.0);
+    let mut matters = matters();
+    matters.0[NEEDLE as usize].phase = phase[NEEDLE as usize];
+    s.add_plugin(PhysicsPlugin { config: PhysicsConfig::default(), matters, voxels: WorldVoxels::new(edits.clone(), phase) });
+    s.add_plugin(RubblePlugin(Settling {
+        edits: edits.clone(),
+        after_s: 1.0,
+        most: 8,
+        changed: Default::default(),
+        writing: Default::default(),
+    }));
+    s
+}
+
+/// Twenty trees standing in a crowd, each pushed over its own way: they
+/// fall through one another, and every one of them has come to rest ON
+/// the ground - lying, still - when it is written into the world; none
+/// is written where it stood, or on the way down. (More than eight down
+/// at once used to be written after two seconds wherever they then
+/// were.)
+#[test]
+fn a_tree_tipped_over_in_a_crowd_lies_on_the_ground_before_it_is_written() {
+    let edits = Arc::new(Edited::new(Arc::new(Stand)));
+    let mut s = settling_sim(&edits, post_phases());
+    // the tree as a body: felt in cells of four voxels, touching the
+    // world with voxels of its trunk
+    let own: Vec<([i32; 3], u8)> = (0..96)
+        .flat_map(|y| (14..18).flat_map(move |z| (14..18).map(move |x| ([x, y, z], WOOD))))
+        .collect();
+    let cells = VoxelShape::of_cells(
+        [8, 24, 8],
+        4.0 * VOXEL_M,
+        |x, y, z| if Pine::at([x as i64 * 4 + 2, y as i64 * 4, z as i64 * 4 + 2]) == WOOD { WOOD } else { 0 },
+        |_| 600.0,
+    )
+    .unwrap();
+    let tree = Arc::new(cells.as_felled(&VoxelShape::points_along(&own, 1, 12), 0.5));
+    assert!(tree.rubble && tree.shell.len() < 100, "it touches the world at {} points", tree.shell.len());
+    let mut trees = Vec::new();
+    for i in 0..20 {
+        let corner = DVec3::new((i % 5) as f64 * 2.5, 0.0, (i / 5) as f64 * 2.5);
+        // (each over its own way, about its foot)
+        let turn = i as f32 * 2.4;
+        let ang = Vec3::new(turn.cos(), 0.0, turn.sin()) * 0.6;
+        let e = s.world.spawn(
+            BodyBundle::new(tree.clone(), 0, corner + tree.com.as_dvec3(), Quat::IDENTITY)
+                .with_velocity(ang.cross(Vec3::new(0.0, tree.com.y, 0.0)), ang),
+        );
+        s.world.insert(e, Fallen::of(0));
+        trees.push(e);
+    }
+    // where each was, and how fast, a step before; and those written
+    let mut before: Vec<Option<(Pose, Velocity)>> = vec![None; trees.len()];
+    let mut written = vec![false; trees.len()];
+    let began = std::time::Instant::now();
+    // (steps taken while no tree was being worked out: those are the
+    // simulation's own time; the others wait on a thread)
+    let mut steps = 0;
+    loop {
+        assert!(
+            steps < 60 * 60 && began.elapsed().as_secs() < 120,
+            "after {steps} steps and {:.0} s, {} of them are written; the rest: {:?}",
+            began.elapsed().as_secs_f32(),
+            written.iter().filter(|w| **w).count(),
+            trees
+                .iter()
+                .zip(&written)
+                .filter(|(_, w)| !**w)
+                .map(|(e, _)| (pose(&s, *e).pos, *s.world.get::<Velocity>(*e).unwrap(), *s.world.get::<Fallen>(*e).unwrap()))
+                .collect::<Vec<_>>()
+        );
+        s.step();
+        let mut working = false;
+        for (k, &e) in trees.iter().enumerate() {
+            let stage = s.world.get::<Fallen>(e).map(|f| f.stage);
+            working |= stage == Some(1);
+            if !written[k] && stage != Some(0) && stage != Some(1) {
+                // written in this step (or gone, which it is not before)
+                written[k] = true;
+                let (was, v) = before[k].expect("none is written in its first step");
+                assert!(was.pos.y < 0.5, "tree {k} was written with its middle {:.2} m up", was.pos.y);
+                assert!((was.rot * Vec3::Y).y.abs() < 0.2, "tree {k} was written leaning: its trunk {:?}", was.rot * Vec3::Y);
+                assert!(v.lin.length() < 0.15 && v.ang.length() < 0.15, "tree {k} was written moving: {v:?}");
+            }
+            if !written[k] {
+                before[k] = Some((pose(&s, e), *s.world.get::<Velocity>(e).unwrap()));
+            }
+        }
+        if written.iter().all(|w| *w) {
+            break;
+        }
+        // (the working out of where a tree lies is a thread's: the
+        // steps wait for it, as a second of them is no time at all here)
+        if working {
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        } else {
+            steps += 1;
+        }
+    }
+    {
+        let census = s.world.resource::<Census>();
+        assert_eq!(census.written[1], 20);
+        assert_eq!((census.moving[1], census.unheld[1], census.adrift[1]), (0, 0, 0), "moving, with nothing under them, in the air");
+    }
+    // their trunks are in the world, on the ground: none of it higher
+    // than a trunk lying across another
+    let (mut wood, mut top) = (0, 0);
+    for z in -120..260i64 {
+        for y in 0..100i64 {
+            for x in -120..300i64 {
+                if edits.voxel([x, y, z]) == WOOD {
+                    wood += 1;
+                    top = top.max(y);
+                }
+            }
+        }
+    }
+    assert!(wood > 20 * 96 * 16 * 6 / 10, "{wood} voxels of trunk in the world, of twenty trunks of 1536");
+    assert!(top < 16, "trunk as high as {top} voxels up");
+}
+
+/// A piece that came to rest on a crate is asleep, and is not written
+/// into the world where it lies - the crate is no ground; when the crate
+/// is taken away it wakes, falls, and is written on the ground.
+#[test]
+fn a_piece_asleep_on_a_body_that_is_removed_falls() {
+    let edits = Arc::new(Edited::new(Arc::new(Layers { ground: 0, water: 0 })));
+    let mut s = settling_sim(&edits, phases());
+    let c = put(&mut s, &wood_crate(), [3.0, 0.375, 3.0]);
+    let piece = Arc::new(VoxelShape::cuboid([6, 6, 6], STONE, 2600.0).as_rubble());
+    let e = s.world.spawn(BodyBundle::new(piece, 0, DVec3::new(3.0, 0.75 + 0.19 + 0.05, 3.0), Quat::IDENTITY));
+    s.world.insert(e, Rubble::default());
+    // (and a ball that is no rubble on a crate of its own: nothing would
+    // ever ask how it lies)
+    let c2 = put(&mut s, &wood_crate(), [6.0, 0.375, 6.0]);
+    let ball = put(&mut s, &stone_ball(), [6.0, 0.75 + 0.375 + 0.05, 6.0]);
+    run(&mut s, 400);
+    assert!(s.world.is_alive(e), "the piece is still a body: what it lies on is one");
+    let on = pose(&s, e).pos.y;
+    assert!((on - (0.75 + 0.1875)).abs() < 0.03, "it lies on the crate, its middle {on:.3} m up");
+    assert!(s.world.resource::<Census>().refused[0] > 0, "it was asked, and not written");
+    assert_eq!(s.world.resource::<Census>().written[0], 0);
+    // (asleep, by now or in a moment)
+    for _ in 0..120 {
+        if s.world.get::<Sleep>(e).unwrap().asleep {
+            break;
+        }
+        s.step();
+    }
+    assert!(s.world.get::<Sleep>(e).unwrap().asleep, "it sleeps there");
+    let ball_on = pose(&s, ball).pos.y;
+    assert!(s.world.get::<Sleep>(ball).unwrap().asleep && (ball_on - 1.125).abs() < 0.03, "the ball sleeps on its crate, at {ball_on:.3} m");
+    s.world.despawn(c);
+    s.world.despawn(c2);
+    run(&mut s, 60);
+    let fell = on - pose(&s, e).pos.y;
+    assert!((fell - 0.75).abs() < 0.05, "a second after the crate went it has fallen {fell:.3} m of 0.75");
+    let fell = ball_on - pose(&s, ball).pos.y;
+    assert!((fell - 0.75).abs() < 0.05, "... and the ball {fell:.3} m of 0.75");
+    run(&mut s, 240);
+    assert!(!s.world.is_alive(e), "... and on the ground it is ground");
+    let census = s.world.resource::<Census>();
+    assert_eq!((census.written[0], census.moving[0], census.unheld[0]), (1, 0, 0));
+    let c = [(3.0 / VOXEL_M) as i64, 0, (3.0 / VOXEL_M) as i64];
+    let (mut stone, mut top) = (0, 0);
+    for z in -8..8 {
+        for y in 0..24 {
+            for x in -8..8 {
+                if edits.voxel([c[0] + x, y, c[2] + z]) == STONE {
+                    stone += 1;
+                    top = top.max(y);
+                }
+            }
+        }
+    }
+    assert!((stone - 216i64).abs() < 40 && top < 8, "{stone} voxels of it in the world, up to {top} voxels up");
+}
+
+/// Every voxel of `lo..=hi` made `m`.
+fn set(edits: &Edited, lo: [i64; 3], hi: [i64; 3], m: u8) {
+    edits.edit(|l| {
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    l.set([x, y, z], m);
+                }
+            }
+        }
+    });
+}
+
+/// The cells of four voxels the voxels `lo..=hi` are in.
+fn cells_of(lo: [i64; 3], hi: [i64; 3]) -> Vec<[i64; 3]> {
+    let (a, b) = (lo.map(|v| v >> 2), hi.map(|v| v >> 2));
+    (a[2]..=b[2]).flat_map(|z| (a[1]..=b[1]).flat_map(move |y| (a[0]..=b[0]).map(move |x| [x, y, z]))).collect()
+}
+
+/// A pit dug round a block of the ground: the block stands while a stalk
+/// of it reaches the pit's floor, and while a beam of it reaches the
+/// pit's side; cut through, it is an island - found, taken out of the
+/// world, let fall as pieces, and ground again on the floor of the pit.
+#[test]
+fn a_block_of_the_ground_left_hanging_by_a_dig_comes_down() {
+    use crate::fracture::{islands, Reader};
+    let edits = Arc::new(Edited::new(Arc::new(Layers { ground: 0, water: 0 })));
+    let phase = phases();
+    // the pit: 40 voxels square and 28 deep; in it a block of 16 each
+    // way, its top at the surface, on a stalk and with a beam to the side
+    let (pit_lo, pit_hi) = ([-12, -28, -12], [27, -1, 27]);
+    set(&edits, pit_lo, pit_hi, 0);
+    set(&edits, [0, -16, 0], [15, -1, 15], STONE);
+    set(&edits, [6, -28, 6], [9, -17, 9], STONE);
+    set(&edits, [16, -8, 6], [27, -5, 9], STONE);
+    let about = || cells_of([-16, -32, -16], [31, 3, 31]);
+    let hangs = |edits: &Edited| islands(&mut Reader::new(edits, &phase), &mut about().into_iter(), None, 4096, 1000);
+    assert!(hangs(&edits).is_empty(), "it stands on its stalk and by its beam");
+    set(&edits, [6, -20, 6], [9, -18, 9], 0);
+    assert!(hangs(&edits).is_empty(), "the stalk cut: it stands by its beam, from the pit's side");
+    set(&edits, [20, -8, 6], [23, -5, 9], 0);
+    let found = hangs(&edits);
+    assert_eq!(found.len(), 1, "the beam cut too: one thing hangs");
+    let island = &found[0];
+    // the block, what is left on it of the stalk and of the beam
+    assert_eq!(island.solid.len(), 16 * 16 * 16 + 4 * 4 + 4 * 4 * 4);
+    assert_eq!(island.ground, 0, "(what was put there is not the ground)");
+    assert!(island.solid.iter().all(|(p, m)| *m == STONE && p[1] >= -17 && p[0] < 20));
+    // ... and a thing too large to be broken up is left where it is
+    assert!(islands(&mut Reader::new(&*edits, &phase), &mut about().into_iter(), None, 40, 1000).is_empty());
+
+    // It is taken out of the world and comes down in pieces of eight
+    // voxels each way, as a dig's own rubble does.
+    let mut s = settling_sim(&edits, phase);
+    edits.edit(|l| {
+        for (p, _) in &island.solid {
+            l.set(*p, 0);
+        }
+    });
+    world_changed(&mut s.world, pit_lo, pit_hi);
+    let mut grids: std::collections::HashMap<[i64; 3], Box<[u8; 512]>> = Default::default();
+    for (p, m) in &island.solid {
+        let (k, l) = (p.map(|v| v.div_euclid(8)), p.map(|v| v.rem_euclid(8) as usize));
+        grids.entry(k).or_insert_with(|| Box::new([0; 512]))[l[0] + 8 * (l[1] + 8 * l[2])] = *m;
+    }
+    let mut pieces = Vec::new();
+    for (k, grid) in grids {
+        let Some(shape) = VoxelShape::from_fn([8, 8, 8], |x, y, z| grid[(x + 8 * (y + 8 * z)) as usize], |_| 2600.0) else { continue };
+        let shape = Arc::new(shape.as_rubble());
+        let at = DVec3::new(k[0] as f64, k[1] as f64, k[2] as f64) * 8.0 * VOXEL_M as f64 + shape.com.as_dvec3();
+        let e = s.world.spawn(BodyBundle::new(shape, 0, at, Quat::IDENTITY));
+        s.world.insert(e, Rubble::default());
+        pieces.push(e);
+    }
+    assert!(pieces.len() >= 8);
+    run(&mut s, 600);
+    assert!(pieces.iter().all(|e| !s.world.is_alive(*e)), "every piece of it has come to rest and is ground again");
+    {
+        let census = s.world.resource::<Census>();
+        assert_eq!((census.moving[0], census.unheld[0]), (0, 0), "none written moving, or with nothing under it");
+    }
+    // nothing of it is left where it hung; it lies on the floor of the
+    // pit, twelve voxels under where its underside was
+    let (mut lying, mut top) = (0, i64::MIN);
+    for z in pit_lo[2]..=pit_hi[2] {
+        for y in pit_lo[1]..=pit_hi[1] + 8 {
+            for x in pit_lo[0]..=19 {
+                if edits.voxel([x, y, z]) == STONE && !((6..10).contains(&x) && (6..10).contains(&z) && y <= -21) {
+                    lying += 1;
+                    top = top.max(y);
+                }
+            }
+        }
+    }
+    assert!(lying > 1500, "{lying} voxels of it lie in the pit");
+    assert!(top < -28 + 16 + 4, "the highest of it is at {top}: the floor is at -28, and it hung from -16 up");
+    assert_eq!(s.world.resource::<Census>().hanging(&*edits, &phase), [0, 0]);
+}
+
+/// The ground itself, cut round: a lump of it with a post standing on
+/// it is one island - the lump, the post on it, the needles on the post
+/// - where the post alone, the ground under it whole, is none. And the
+/// cells of a ball's rim are every cell a voxel of its rim is in.
+#[test]
+fn a_lump_of_the_ground_cut_round_hangs_with_what_stands_on_it() {
+    use crate::fracture::{islands, rim_cells_of_ball, rim_of_ball, Reader};
+    let edits = Edited::new(Arc::new(Post { tall: 40 }));
+    let phase = post_phases();
+    let about = || cells_of([-20, -24, -20], [23, 43, 23]);
+    assert!(islands(&mut Reader::new(&edits, &phase), &mut about().into_iter(), None, 4096, 10_000).is_empty());
+    // a trench round the post's foot, eight voxels deep: the lump it
+    // leaves is still of the ground under it
+    for (lo, hi) in [([-12, -8, -12], [-5, -1, 15]), ([8, -8, -12], [15, -1, 15]), ([-4, -8, -12], [7, -1, -5]), ([-4, -8, 8], [7, -1, 15])] {
+        set(&edits, lo, hi, 0);
+    }
+    assert!(islands(&mut Reader::new(&edits, &phase), &mut about().into_iter(), None, 4096, 10_000).is_empty());
+    // ... and cut under
+    set(&edits, [-12, -12, -12], [15, -9, 15], 0);
+    let found = islands(&mut Reader::new(&edits, &phase), &mut about().into_iter(), None, 4096, 10_000);
+    assert_eq!(found.len(), 1);
+    let island = &found[0];
+    assert_eq!(island.ground, 12 * 8 * 12, "the lump");
+    assert_eq!(island.solid.len() - island.ground, 4 * 4 * 40, "the post");
+    assert!(island.solid[..island.ground].iter().all(|(p, m)| *m == STONE && (-8..0).contains(&p[1])));
+    assert!(island.solid[island.ground..].iter().all(|(p, m)| *m == WOOD && p[1] >= 0));
+    assert_eq!(island.slight.len(), 10 * 10 * 6 - 4 * 4 * 6, "the needles");
+
+    for (c, r) in [([3.3, -7.0, 10.6], 9.4), ([100.5, 3.2, -40.1], 41.0)] {
+        let cells: std::collections::HashSet<[i64; 3]> = rim_cells_of_ball(c, r, 2.0).into_iter().collect();
+        assert!(rim_of_ball(c, r, 2.0).all(|p| cells.contains(&p.map(|v| v >> 2))));
+        // (and few besides: no more cells than the rim has voxels)
+        assert!(cells.len() <= rim_of_ball(c, r, 2.0).count());
+    }
+}
