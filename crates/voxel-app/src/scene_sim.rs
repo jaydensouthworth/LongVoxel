@@ -137,6 +137,12 @@ pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
             cell_m: t.cell_m,
             span: t.span,
             top: t.top.clone(),
+            deep: t.deep.clone(),
+            held: t.held.clone(),
+            film: t.film.clone(),
+            level: t.level,
+            runs: t.runs,
+            taken: t.taken,
         })
         .collect()
 }

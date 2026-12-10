@@ -260,10 +260,12 @@ impl WorldVoxels {
     /// ground under a sheet of water is a thousand columns, and a column
     /// a voxel at a time is no way to find a hillside: the source is asked
     /// which blocks hold anything, from four metres down to one, and of
-    /// those what their quarter-metre cells hold. So the heights are
-    /// right to a quarter of a metre, the
-    /// ground's a mean over each cell; a blade of grass and the needles of
-    /// a tree are not ground (their `Phase` says), a trunk is.
+    /// those what their quarter-metre cells hold; and then, of the middle
+    /// of each cell, its voxels (see below). So the ground's heights are
+    /// right to a voxel or so where the ground is even over a cell, and
+    /// the liquid's likewise; a blade of grass and the needles of a tree
+    /// are not ground (their `Phase` says), nor is a trunk that stands in
+    /// less than half of a cell.
     pub fn tops(&self, x0: i64, z0: i64, n: usize, cell: i64, y_hi: i64, y_lo: i64) -> (Vec<f32>, Vec<f32>) {
         use rayon::prelude::*;
         assert!(cell % 4 == 0 && cell > 0);
@@ -387,28 +389,118 @@ impl WorldVoxels {
             }
         }
         let v = crate::VOXEL_M;
-        let mut ground = Vec::with_capacity(n * n);
-        let mut liquid = Vec::with_capacity(n * n);
-        for cz in 0..n {
-            for cx in 0..n {
-                let (mut sum, mut wet, mut top) = (0f64, 0usize, i64::MIN);
-                for dz in 0..per {
-                    for dx in 0..per {
-                        let i = (cx * per + dx) + fine * (cz * per + dz);
-                        sum += if g[i] == i64::MIN { y_lo } else { g[i] } as f64;
-                        if l[i] != i64::MIN {
-                            wet += 1;
-                            top = top.max(l[i]);
-                        }
+        // That is where the ground is to a quarter of a metre, as the
+        // source draws it at a quarter of a metre: and a source's coarse
+        // cell is filled if anything in it may be (`VoxelSource`) - its
+        // foot under the ground, and in this scene under the grass that
+        // stands on the ground. Taken as it came, the mean of each cell's
+        // columns, the ground under a sheet was found 40-46 cm higher than
+        // the voxels that are drawn (6.3-7.3 voxels in the mean over a
+        // meadow, `LV_TOPS_CHECK=1 voxel --sheet-truth 29986,30788`; never
+        // less than 8 cm), and a film of water was drawn standing that
+        // high over the grass. So where each cell's ground is, by the
+        // coarse cells, is asked again of the voxels themselves: of the
+        // two quarter-metre columns nearest the cell's middle that stand
+        // at the height most of its columns do - 32 voxel columns, a
+        // voxel at a time. (Most of its columns: a trunk standing in a
+        // cell, or a bough over it, is not its ground - by the mean it
+        // was, by a share of however high the band went. All 256 voxel
+        // columns of every cell would be sixteen times the questions, for
+        // ground that is nowhere so rough.) Measured on the same meadows:
+        // half a centimetre low in the mean, between 19 cm low - a cell
+        // with a trunk in it, which the voxels' own mean counts - and
+        // 4 cm high; a tile's ground found in 5-8 ms for 2.4-2.8.
+        let mut order: Vec<(usize, usize)> = (0..per * per).map(|i| (i % per, i / per)).collect();
+        order.sort_by_key(|&(dx, dz)| {
+            let m = per as i64 - 1;
+            (2 * dx as i64 - m).pow(2) + (2 * dz as i64 - m).pow(2)
+        });
+        let cells: Vec<(f32, f32)> = (0..n * n)
+            .into_par_iter()
+            .map(|ci| {
+                let (cx, cz) = (ci % n, ci / n);
+                let at = |dx: usize, dz: usize| (cx * per + dx) + fine * (cz * per + dz);
+                let mut tops: Vec<i64> = order.iter().map(|&(dx, dz)| g[at(dx, dz)]).collect();
+                tops.sort_unstable();
+                let most = tops[tops.len() / 2];
+                let (mut wet, mut top) = (0usize, i64::MIN);
+                for &(dx, dz) in &order {
+                    if l[at(dx, dz)] != i64::MIN {
+                        wet += 1;
+                        top = top.max(l[at(dx, dz)]);
                     }
                 }
-                ground.push((sum / (per * per) as f64) as f32 * v);
+                if most == i64::MIN {
+                    // (no ground in the band under most of it)
+                    return (y_lo as f32 * v, if wet * 2 >= per * per { top as f32 * v } else { f32::NEG_INFINITY });
+                }
+                let (mut sum, mut asked, mut wet_top) = (0f64, 0u32, i64::MIN);
+                let stands = |dx: usize, dz: usize| g[at(dx, dz)] != i64::MIN && (g[at(dx, dz)] - most).abs() <= 4;
+                for &(dx, dz) in &order {
+                    if !stands(dx, dz) {
+                        continue;
+                    }
+                    // (... and the one across the cell's middle from it,
+                    // if that stands there too: on a slope two columns to
+                    // one side of the middle are both higher than it, or
+                    // both lower - half a voxel off, on this hillside)
+                    let across = (per - 1 - dx, per - 1 - dz);
+                    for (dx, dz) in [(dx, dz), across].into_iter().take(if stands(across.0, across.1) && across != (dx, dz) { 2 } else { 1 }) {
+                        let i = at(dx, dz);
+                        let (qx, qz) = (x0 + 4 * (cx * per + dx) as i64, z0 + 4 * (cz * per + dz) as i64);
+                        sum += self.column_top(qx, g[i], qz, Phase::Solid);
+                        if l[i] != i64::MIN {
+                            wet_top = wet_top.max(self.column_top(qx, l[i], qz, Phase::Liquid).ceil() as i64);
+                        }
+                        asked += 1;
+                    }
+                    break;
+                }
+                let ground = if asked > 0 { sum / asked as f64 } else { most as f64 };
                 // (a body of the world's stands over the cell if it stands
-                // over half of it)
-                liquid.push(if wet * 2 >= per * per { top as f32 * v } else { f32::NEG_INFINITY });
+                // over half of it - as high as it does over the columns
+                // asked, if it stands over those)
+                let liquid = if wet * 2 >= per * per {
+                    (if wet_top != i64::MIN { wet_top } else { top }) as f32 * v
+                } else {
+                    f32::NEG_INFINITY
+                };
+                (ground as f32 * v, liquid)
+            })
+            .collect();
+        cells.into_iter().unzip()
+    }
+
+    /// How high, in the mean over the sixteen voxel columns of the
+    /// quarter-metre column at `qx`, `qz`, matter of `phase` stands
+    /// (voxels): the source's coarse cells say no higher than `top`, and
+    /// its voxels are asked from the cell under that down - three cells at
+    /// the most, which is as far as a coarse cell that stands for what
+    /// grows on the ground stands over the ground.
+    fn column_top(&self, qx: i64, top: i64, qz: i64, phase: Phase) -> f64 {
+        let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+        let mut found = [i64::MIN; 16];
+        let mut left = 16;
+        let mut y = top;
+        for _ in 0..3 {
+            y -= 4;
+            let mask = self.source.sample_block([qx, y, qz], 1, &mut mats, &mut normal);
+            for (c, f) in found.iter_mut().enumerate().filter(|(_, f)| **f == i64::MIN) {
+                for cy in (0..4usize).rev() {
+                    let bit = (c & 3) + 4 * cy + 16 * (c >> 2);
+                    if (mask >> bit) & 1 == 1 && self.phase[mats[bit] as usize] == phase {
+                        *f = y + cy as i64 + 1;
+                        left -= 1;
+                        break;
+                    }
+                }
+            }
+            if left == 0 {
+                break;
             }
         }
-        (ground, liquid)
+        // (a voxel column with none of it so far down: no higher than that)
+        found.iter().map(|&f| if f == i64::MIN { y } else { f } as f64).sum::<f64>() / 16.0
     }
 
     /// Is the cube of `size` voxels at `origin` closed to what drifts - a

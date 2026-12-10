@@ -535,26 +535,69 @@ pub struct Sheeted {
     /// Springs: where liquid comes out of the ground (metres: x, y, z),
     /// and how much of it a second.
     pub springs: Vec<([f64; 3], f32)>,
-    shown: HashMap<[i64; 2], SheetShot>,
+    shown: HashMap<[i64; 2], Shown>,
     pub stats: SheetStats,
 }
 
-/// A tile of a sheet, as it is shown: the height of the liquid's surface
-/// over each of its cells.
+/// A tile of a sheet, as it is shown: what whoever draws it is handed
+/// (`voxel_engine::sheet::SheetTile` is this, field for field, and says
+/// what each kind of cell holds).
 #[derive(Clone, Debug)]
 pub struct SheetShot {
     pub key: [i64; 2],
+    /// Rises only when what would be drawn of the tile has changed.
+    pub version: u64,
     /// A cell's edge (metres): the tile's low corner is at `key` times
     /// [`TILE`] of them.
     pub cell_m: f32,
-    /// The surface over each cell, metres up (x within z, [`TILE`] a
-    /// side); [`NONE`] where there is no sheet. Where the world gives a
-    /// body, none either: that is in the world as it is.
-    pub top: Arc<[f32]>,
-    /// The lowest and the highest of them.
+    /// The lowest and the highest surface in it.
     pub span: [f32; 2],
-    pub version: u64,
+    /// The surface over each cell, metres up (x within z, [`TILE`] a
+    /// side); [`NONE`] where there is none. Over a cell where the world
+    /// gives a body: that body's level. Over a dry cell beside liquid,
+    /// its ground at about that liquid's level or higher - a bank: the
+    /// level beside it.
+    pub top: Arc<[f32]>,
+    /// How deep the liquid is under it, metres (0: none - a bank).
+    pub deep: Arc<[f32]>,
+    /// A bit a cell (row z, bit x): its liquid is the world's own.
+    pub held: Arc<[u64; 64]>,
+    /// A bit a cell: only wet - too thin to draw as a surface.
+    pub film: Arc<[u64; 64]>,
+    /// Every cell has liquid and all round to one voxel's level: that
+    /// level.
+    pub level: Option<f32>,
+    /// Its liquid changed within the last quarter second.
+    pub runs: bool,
+    /// (For when a body of the world's is let go to the sheets: the
+    /// world's own liquid over this tile is no longer there. Not yet.)
+    pub taken: bool,
 }
+
+/// A tile as it was last shown, and what that was made of.
+struct Shown {
+    shot: SheetShot,
+    /// The versions of the tile and of those about it then, as one number.
+    seen: u64,
+    /// The step what is shown of it last changed in.
+    changed: u64,
+}
+
+/// What is shown of a cell is held until the liquid has moved this far
+/// from it (metres: an eighth of a voxel). What is drawn of a surface is
+/// the nearest voxel to it, and one that stood at the middle between two
+/// was drawn a voxel up and a voxel down by turns, as a millimetre of
+/// slosh took it: a stream in steady flow flickered.
+const SHOWN_HOLD_M: f32 = 0.125 * crate::VOXEL_M;
+/// Liquid running down a slope thinner than this is not drawn as a
+/// surface (metres: a voxel and a quarter): a film, the ground under it
+/// wet. (`voxel_engine`'s sheet.glsl has the same, and why.)
+const FILM_M: f32 = 1.25 * crate::VOXEL_M;
+/// A dry cell beside liquid is a bank - shown the liquid's level, for its
+/// own voxels to cut the shore by - if its ground stands no lower under
+/// that level than this (metres). Lower, and it is a place the liquid is
+/// about to run into, or falls past: its surface ends there.
+const BANK_M: f32 = 1.5 * crate::VOXEL_M;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SheetStats {
@@ -702,40 +745,199 @@ impl Sheeted {
         };
     }
 
-    /// The tiles with a sheet on them, as they are to be shown.
-    fn shots(&mut self) -> Vec<SheetShot> {
+    /// The tiles with a sheet on them, as they are to be shown - and a
+    /// tile beside one of those that holds a body of the world's, so that
+    /// a sheet comes down to that body's level where it meets it, and not
+    /// to a wall. `step`, `dt`: the simulation's clock.
+    ///
+    /// What is shown of a tile changes only when what would be drawn of
+    /// it does: a cell keeps the surface and the depth it was last shown
+    /// with until the liquid has moved [`SHOWN_HOLD_M`] clear of them. (A
+    /// tile was shown afresh whenever a depth in it had changed by a fifth
+    /// of a millimetre: sixty times a second while anything ran in it,
+    /// every cell of it sent to the renderer again, and the picture of a
+    /// stream in steady flow never the same two steps running.)
+    fn shots(&mut self, step: u64, dt: f32) -> Vec<SheetShot> {
         let cell_m = self.sheets.cfg.cell_m;
+        let n = TILE as i64;
+        let sheets = &self.sheets;
+        let shown = &mut self.shown;
+        shown.retain(|key, _| sheets.has(*key));
         let mut out = Vec::new();
-        for t in self.sheets.tiles() {
-            if t.wet == 0 {
-                self.shown.remove(&t.key);
+        for t in sheets.tiles() {
+            // (the tile and the eight about it)
+            let mut about: [Option<&Tile>; 9] = [None; 9];
+            for (i, b) in about.iter_mut().enumerate() {
+                *b = sheets.tile([t.key[0] + i as i64 % 3 - 1, t.key[1] + i as i64 / 3 - 1]);
+            }
+            if t.wet == 0 && !(about.iter().flatten().any(|b| b.wet > 0) && t.fixed.iter().any(|&f| f > NONE)) {
+                shown.remove(&t.key);
                 continue;
             }
-            if self.shown.get(&t.key).is_none_or(|s| s.version != t.version) {
-                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-                let top: Vec<f32> = (0..TILE * TILE)
-                    .map(|c| {
-                        if t.fixed[c] > NONE || t.depth[c] <= 0.0 {
-                            return NONE;
+            // Looked at again only when it or a tile about it has changed
+            // (a bank's level is its neighbours') ...
+            let seen = about.iter().fold(0u64, |h, b| h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(b.map_or(0, |b| b.version + 1)));
+            let look = match shown.get(&t.key) {
+                None => true,
+                Some(s) if s.seen == seen => false,
+                Some(s) => {
+                    // ... and made again only if a cell of it has moved
+                    // clear of what is shown, or has liquid where it is
+                    // shown with none, or a tile about it was made again
+                    // a step ago. (Asked first, of every cell and nothing
+                    // more: a tile in steady flow changes by less than is
+                    // shown at every step.)
+                    let (top, deep) = (&s.shot.top, &s.shot.deep);
+                    let own = (0..CELLS).any(|c| {
+                        let (now, was) = (t.depth[c], deep[c]);
+                        if t.fixed[c] > NONE {
+                            (t.fixed[c] - top[c]).abs() > SHOWN_HOLD_M
+                        } else {
+                            (now > 0.0) != (was > 0.0)
+                                || (now > 0.0 && ((now - was).abs() > SHOWN_HOLD_M || (t.ground[c] + now - top[c]).abs() > SHOWN_HOLD_M))
                         }
-                        let s = t.ground[c] + t.depth[c];
-                        lo = lo.min(s);
-                        hi = hi.max(s);
-                        s
-                    })
-                    .collect();
-                self.shown.insert(
-                    t.key,
-                    SheetShot {
-                        key: t.key,
-                        cell_m,
-                        top: top.into(),
-                        span: [lo, hi],
-                        version: t.version,
-                    },
-                );
+                    });
+                    own || about.iter().flatten().any(|b| b.key != t.key && shown.get(&b.key).is_some_and(|o| o.changed + 1 >= step))
+                }
+            };
+            if look {
+                // a cell of this tile or of one beside it: its ground, and
+                // its liquid's surface if it has any
+                let cell = |x: i64, z: i64| -> Option<(f32, Option<f32>)> {
+                    let b = about[((x.div_euclid(n) + 1) + 3 * (z.div_euclid(n) + 1)) as usize]?;
+                    let c = x.rem_euclid(n) as usize + TILE * z.rem_euclid(n) as usize;
+                    Some((b.ground[c], b.surface(c)))
+                };
+                let mut top = vec![NONE; CELLS];
+                let mut deep = vec![0f32; CELLS];
+                let mut held = [0u64; 64];
+                let mut wet = [0u64; 64];
+                for c in 0..CELLS {
+                    if t.fixed[c] > NONE {
+                        top[c] = t.fixed[c];
+                        deep[c] = (t.fixed[c] - t.ground[c]).max(0.0);
+                        held[c / TILE] |= 1 << (c % TILE);
+                        wet[c / TILE] |= 1 << (c % TILE);
+                    } else if t.depth[c] > 0.0 {
+                        top[c] = t.ground[c] + t.depth[c];
+                        deep[c] = t.depth[c];
+                        wet[c / TILE] |= 1 << (c % TILE);
+                    }
+                }
+                // Banks: a dry cell beside liquid, whose ground is not
+                // well under that liquid's surface, is shown its level -
+                // the mean of those beside it, by its sides before its
+                // corners. (Looked for only beside liquid: by the rows'
+                // bits, and at the tile's edge, where what lies beside is
+                // another tile's, cell by cell.)
+                for z in 0..TILE {
+                    let spread = |r: u64| r | r << 1 | r >> 1;
+                    let mut maybe = if z == 0 || z + 1 == TILE {
+                        !0
+                    } else {
+                        spread(wet[z - 1]) | spread(wet[z]) | spread(wet[z + 1]) | 1 | 1 << 63
+                    };
+                    maybe &= !wet[z];
+                    while maybe != 0 {
+                        let x = maybe.trailing_zeros() as usize;
+                        maybe &= maybe - 1;
+                        let c = x + TILE * z;
+                        let (mut sides, mut corners) = ((0f32, 0u32), (0f32, 0u32));
+                        for (i, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)].into_iter().enumerate() {
+                            let Some((_, Some(s))) = cell(x as i64 + dx, z as i64 + dz) else { continue };
+                            if t.ground[c] + BANK_M >= s {
+                                let to = if i < 4 { &mut sides } else { &mut corners };
+                                *to = (to.0 + s, to.1 + 1);
+                            }
+                        }
+                        if sides.1 > 0 {
+                            top[c] = sides.0 / sides.1 as f32;
+                        } else if corners.1 > 0 {
+                            top[c] = corners.0 / corners.1 as f32;
+                        }
+                    }
+                }
+                // What was shown of a cell stands, if this is within a
+                // hair of it.
+                let was = shown.get(&t.key).map(|s| &s.shot);
+                let mut moved = was.is_none_or(|w| *w.held != held);
+                if let Some(w) = was {
+                    for c in 0..CELLS {
+                        if (top[c] - w.top[c]).abs() <= SHOWN_HOLD_M {
+                            top[c] = w.top[c];
+                        } else {
+                            // (one of them none, too: the difference is
+                            // then no number, or no small one)
+                            moved |= top[c] != w.top[c];
+                        }
+                        if (deep[c] > 0.0) == (w.deep[c] > 0.0) && (deep[c] - w.deep[c]).abs() <= SHOWN_HOLD_M {
+                            deep[c] = w.deep[c];
+                        } else {
+                            moved = true;
+                        }
+                    }
+                }
+                if moved {
+                    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                    let mut film = [0u64; 64];
+                    // (every cell has liquid, and all of it stands at the
+                    // voxel `at` - until one does not)
+                    let mut level = Some(i64::MIN);
+                    for c in 0..CELLS {
+                        let (x, z) = (c % TILE, c / TILE);
+                        let own = deep[c] > 0.0 && held[z] >> x & 1 == 0;
+                        if top[c] > NONE {
+                            lo = lo.min(top[c]);
+                            hi = hi.max(top[c]);
+                        }
+                        let at = (top[c] / crate::VOXEL_M + 0.5).floor() as i64;
+                        level = match level {
+                            Some(l) if top[c] > NONE && (own || held[z] >> x & 1 == 1) && (l == i64::MIN || l == at) => Some(at),
+                            _ => None,
+                        };
+                        if own && deep[c] < FILM_M {
+                            // a film, if it lies along a slope: its
+                            // surface over the cells beside it stands
+                            // higher or lower by half a voxel and more
+                            let beside = [(x > 0).then(|| c - 1), (x + 1 < TILE).then(|| c + 1), (z > 0).then(|| c - TILE), (z + 1 < TILE).then(|| c + TILE)];
+                            if beside.into_iter().flatten().any(|b| top[b] > NONE && (top[b] - top[c]).abs() >= 0.5 * crate::VOXEL_M) {
+                                film[z] |= 1 << x;
+                            }
+                        }
+                    }
+                    let version = was.map_or(0, |w| w.version + 1);
+                    shown.insert(
+                        t.key,
+                        Shown {
+                            shot: SheetShot {
+                                key: t.key,
+                                version,
+                                cell_m,
+                                span: [lo, hi],
+                                top: top.into(),
+                                deep: deep.into(),
+                                held: Arc::new(held),
+                                film: Arc::new(film),
+                                level: level.filter(|&l| l != i64::MIN).map(|l| l as f32 * crate::VOXEL_M),
+                                runs: true,
+                                taken: false,
+                            },
+                            seen,
+                            changed: step,
+                        },
+                    );
+                }
             }
-            out.push(self.shown[&t.key].clone());
+            let s = shown.get_mut(&t.key).unwrap();
+            s.seen = seen;
+            // (changed within the last quarter second: said, and unsaid
+            // again - which is a change to what is shown too)
+            let runs = step.saturating_sub(s.changed) as f32 * dt < 0.25;
+            if runs != s.shot.runs {
+                s.shot.runs = runs;
+                s.shot.version += 1;
+            }
+            out.push(s.shot.clone());
         }
         out
     }
@@ -754,7 +956,11 @@ impl Plugin for SheetPlugin {
             sheeted.step(&voxels, dt);
         });
         sim.on_extract(|world: &mut World| {
-            let shots = world.resource_mut::<Sheeted>().shots();
+            let (step, dt) = {
+                let time = world.resource::<Time>();
+                (time.step, time.dt)
+            };
+            let shots = world.resource_mut::<Sheeted>().shots(step, dt);
             world.resource_mut::<SnapshotOut>().0.sheets = shots;
         });
     }

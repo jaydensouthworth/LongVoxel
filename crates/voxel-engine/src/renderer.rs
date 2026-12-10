@@ -36,7 +36,7 @@ const UBO_SLOT: u64 = 4096;
 // (the frame's parameters fit in it: they outgrew 1024 once, and that was
 // a write past the buffer's end)
 const _: () = assert!(std::mem::size_of::<FrameParams>() as u64 <= UBO_SLOT);
-const TIMESTAMPS: u32 = 15;
+const TIMESTAMPS: u32 = 16;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -103,6 +103,11 @@ pub struct PassTimes {
     /// and the walks of tiles that sway; the rays water mirrors (and the
     /// copy of what was seen too coarse).
     pub trace_parts: [f64; 5],
+    /// Liquid lying in sheets laid into what the rays found (sheet.comp):
+    /// a part of `trace` too, and nothing with no sheet in the world. (It
+    /// was counted with the holes' rays, and could be had only as the
+    /// difference of two runs.)
+    pub sheet: f64,
     /// What the frame does before its first pass (resets, clears): not a
     /// pass, and not in `total`.
     pub setup: f64,
@@ -321,13 +326,13 @@ impl TraceRenderer {
             )?;
             let mirror_far =
                 gpu.create_storage_image("mirror-search", width, height, vk::Format::R32_SFLOAT, t_usage)?;
-            // (liquid lying in sheets: the surface over each cell of the
-            // tiles shown - sheet.rs)
+            // (liquid lying in sheets: its surface and its depth over each
+            // cell of the tiles shown - sheet.rs)
             let sheet_top = gpu.create_storage_image(
                 "sheet-top",
                 crate::sheet::SHEET_TILE * crate::sheet::SHEET_ACROSS,
                 crate::sheet::SHEET_TILE * crate::sheet::SHEET_DOWN,
-                vk::Format::R32G32_SFLOAT,
+                vk::Format::R16G16B16A16_UINT,
                 t_usage,
             )?;
             // (... and which tile lies where about the eye)
@@ -1612,7 +1617,8 @@ impl TraceRenderer {
             compute_to_compute();
             // Liquid lying in sheets is laid into what the rays found
             // (sheet.comp): over the traced grid and the holes, and only
-            // when there is any.
+            // when there is any. (Between two stamps of its own.)
+            stamp(15);
             if self.sheets.n[0] > 0.0 {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sheet_pipeline);
                 list_params(0, 0);
@@ -1811,7 +1817,8 @@ impl TraceRenderer {
             beam: ms(1, 2),
             schedule: ms(2, 3),
             trace: ms(3, 4),
-            trace_parts: [ms(3, 11), ms(11, 12), ms(12, 13), ms(13, 14), ms(14, 4)],
+            trace_parts: [ms(3, 11), ms(11, 12), ms(12, 13), ms(13, 15), ms(14, 4)],
+            sheet: ms(15, 14),
             light: ms(4, 5),
             shade: ms(5, 6),
             resolve: ms(6, 7),
