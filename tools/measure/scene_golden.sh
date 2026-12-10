@@ -22,9 +22,9 @@
 # fit on the card together.
 #
 # Part 9 is a second scene, the yard (assets/scenes/yard): what a scene
-# made of nothing but the engine's own must go on being. Its world is
-# kept in a folder of its own in the cache and pushes none of the test
-# scene's out.
+# made of nothing but the engine's own must go on being - its world, and
+# the simulation its file names. Its world is kept in a folder of its own
+# in the cache and pushes none of the test scene's out.
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; T=$(dirname "$0")
 if [ "$1" = "--compare" ]; then
   # scene_golden.sh --compare <label> <label>: two runs set side by side.
@@ -35,10 +35,11 @@ if [ "$1" = "--compare" ]; then
   # that do not stream came within 0.02 ms of themselves; the turn, which
   # does, within 0.2. (The yard's still is another matter: level turf seen
   # at a glancing angle is 0.17/255 from itself in the mean, with no more
-  # than 16/255 anywhere and a handful of pixels beyond 8.)
+  # than 16/255 anywhere and a handful of pixels beyond 8; with its crates
+  # on it, 0.14/255 and no pixel beyond 8.)
   a=$S/golden_$2; b=$S/golden_$3
   if diff $a.txt $b.txt; then echo "the blocks are the same"; else echo "THE BLOCKS DIFFER"; fi
-  for f in still_plain still_all flight yard; do
+  for f in still_plain still_all flight yard yard_bodies; do
     # (a run from before there was a yard has no picture of it)
     [ -f $a/$f.png ] && [ -f $b/$f.png ] || continue
     echo -n "$f: "; ./target/release/voxel --diff $a/$f.png $b/$f.png 8 2>&1 | sed -E 's/^.*\.png: //' | tail -1
@@ -123,4 +124,11 @@ say "== 9. a second scene, the yard: built afresh, and streamed (its still: yard
 LV_WORLD_HASH=1 $B --scene yard --frames 96 --out $D/yard.png 2>&1 | grep -E 'world: nodes [0-9a-f]+|rror|panic' | bare | cut -c1-200 | tee -a "$G"
 $B --scene yard --stream-test 20,0,0 --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|rror|panic' | bare \
   | sed -E 's/ \(.*$//' | tee -a "$G"
+# (its simulation, which is all its file's: twenty of its one kind of
+# body, a crate of its own oak, let fall on the turf and lying there six
+# seconds on - yard_bodies.png. What the steps cost is in the other file.)
+$B --scene yard --bodies 20 --frames 400 --out $D/yard_bodies.png 2>&1 | grep -E '^.*(simulation: |bodies between )|rror|panic' | bare > $D/yard_bodies.txt
+cut -c1-400 $D/yard_bodies.txt >> "$V"
+sed -nE 's/^simulation: ([0-9]+) bodies, .*; ([0-9]+) awake, .*/   yard, twenty crates let fall: \1 bodies, \2 awake/p; /^bodies between /s/^/   /p' $D/yard_bodies.txt | tee -a "$G"
+grep -iE 'rror|panic' $D/yard_bodies.txt | cut -c1-200 | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"

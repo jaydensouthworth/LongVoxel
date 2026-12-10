@@ -15,10 +15,15 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use voxel_engine::edit::Edited;
 use voxel_engine::effects::Effects;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::{Prefab, VoxelSource};
+use voxel_sim::app::Sim;
+use voxel_sim::data::{BodyLibrary, PhysicsDefs};
+use voxel_sim::gas::GasKind;
+use voxel_sim::physics::Matters;
 
 /// A kind of row: a part of an entity (`Sun`, `Transform`) or a kind of
 /// definition (`material`, `layer`). Its name is its author's choice and
@@ -106,6 +111,14 @@ pub struct Prebuilt {
     /// rows).
     pub materials: Option<MaterialRegistry>,
     pub effects: Option<Effects>,
+    /// The scene's physical side as the simulation's own data has it
+    /// (voxel-sim, `data`): what its materials are to a body, by their
+    /// names, and the kinds of body, of soft thing and of gas it has.
+    /// Rows of the scene say more beside these (a `body`, a material's
+    /// `matter`). How the simulation runs is not taken from here: its
+    /// rates are the `sim` rows', which a maker that hands this over
+    /// writes from it.
+    pub physics: Option<PhysicsDefs>,
     /// Whatever else, by its type: what the pack's own code asks back
     /// through [`crate::Scene::content`].
     pub content: Vec<Arc<dyn Any + Send + Sync>>,
@@ -141,6 +154,40 @@ pub(crate) fn content_of<T: Any + Send + Sync>(bag: &[Arc<dyn Any + Send + Sync>
     bag.iter().find_map(|c| c.clone().downcast::<T>().ok())
 }
 
+/// Boxes of the world's voxels that have been changed, left for whoever
+/// draws the world to take: each is to be built again.
+pub type Changed = Arc<Mutex<Vec<([i64; 3], [i64; 3])>>>;
+
+/// What a subsystem of a simulation is handed besides its own row: the
+/// scene the simulation is of, as far as a simulation reads one.
+pub struct SimBuild<'a> {
+    /// The scene's materials.
+    pub materials: &'a MaterialRegistry,
+    /// The world, with the voxels changed since over it: what the
+    /// simulation reads the world through, and where it writes what it
+    /// changes of it.
+    pub voxels: &'a Arc<Edited>,
+    /// What each material is to a body.
+    pub matters: &'a Matters,
+    /// The kinds of body and of soft thing there are.
+    pub library: &'a BodyLibrary,
+    /// The kinds of gas there are, by name.
+    pub gases: &'a BTreeMap<String, GasKind>,
+    /// Where the boxes of world the simulation changes are to be left.
+    pub changed: &'a Changed,
+    /// The material of the liquid that lies in sheets, if the scene says
+    /// which it is (its "sheet-liquid" role).
+    pub sheet_liquid: Option<u8>,
+}
+
+/// A registered part of a simulation: where it stands among the others,
+/// whether a row reads as its own, and itself.
+pub(crate) struct Subsystem {
+    pub order: u32,
+    pub check: Box<dyn Fn(&Fields) -> Result<()> + Send + Sync>,
+    pub add: Box<dyn Fn(&Fields, &mut Sim, &SimBuild) -> Result<()> + Send + Sync>,
+}
+
 /// A registered generator: its parameters' key, and itself.
 pub(crate) struct Generator {
     pub key: Box<dyn Fn(&RawValue) -> Result<u64> + Send + Sync>,
@@ -157,6 +204,7 @@ pub struct Registry {
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
     pub(crate) model_makers: BTreeMap<&'static str, ModelMaker>,
     pub(crate) makers: BTreeMap<&'static str, fn(&RawValue, &Build) -> Result<MadeLayer>>,
+    pub(crate) subsystems: BTreeMap<&'static str, Arc<Subsystem>>,
 }
 
 /// The pack a registered name is of: what stands before its colon.
@@ -175,6 +223,10 @@ impl Registry {
     pub fn core() -> Registry {
         let mut reg = Registry::default();
         crate::builtin::register(&mut reg);
+        // (what a simulation is made of decides no voxel: it is registered
+        // apart from the file whose text is the fingerprint of the worlds
+        // made by the engine's own code)
+        crate::sim::register(&mut reg);
         reg
     }
 
@@ -220,6 +272,23 @@ impl Registry {
     /// `layers` calls when the scene is opened.
     pub fn maker(&mut self, by: &'static str, f: fn(&RawValue, &Build) -> Result<MadeLayer>) {
         self.makers.insert(by, f);
+    }
+
+    /// A part of a simulation: what a row of this name in a scene's `sim`
+    /// table switches on. `P`: the row, as its own type. `order`: where
+    /// it is added among the others, least first, whatever order a file
+    /// names them in - the systems of a step run in the order they were
+    /// added, so the order is the engine's to keep and not a file's to
+    /// say.
+    pub fn subsystem<P: DeserializeOwned + 'static>(&mut self, name: &'static str, order: u32, add: fn(&P, &mut Sim, &SimBuild) -> Result<()>) {
+        self.subsystems.insert(
+            name,
+            Arc::new(Subsystem {
+                order,
+                check: Box::new(|fields| fields.to::<P>().map(|_| ())),
+                add: Box::new(move |fields, sim, build| add(&fields.to::<P>()?, sim, build)),
+            }),
+        );
     }
 
     /// The models `by` makes of `with`.

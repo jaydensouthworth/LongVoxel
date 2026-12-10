@@ -103,4 +103,6 @@ was written for.)
   within 0.2. About seventeen minutes a run, and it builds the world four
   times. Its last part is a second scene, the yard (`assets/scenes/yard`,
   `--scene yard`): its world's hash, its streamed tree against a fresh
-  build, and a still of it (flat turf to the horizon).
+  build, and a still of it (flat turf to the horizon); and its simulation,
+  which is all its file's - twenty crates of its own oak let fall, and
+  where they lie six seconds on (`yard_bodies.png`).
