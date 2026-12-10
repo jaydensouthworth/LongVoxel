@@ -4135,9 +4135,10 @@ mod sheets {
             // stands otherwise over every cell (poured, and not stepped).
             // What a body's window of the world says is liquid there is
             // set against what is handed over to be drawn, taken as
-            // `sheet.comp` takes it: over each voxel's column the four
-            // cells' middles about it weighed, a dry one as this one's
-            // height, to the nearest voxel.
+            // `sheet.glsl` takes it (`sheetAt`): at the middle of each
+            // voxel's column the four cells whose middles lie about it,
+            // weighed - those that have a surface - to the nearest
+            // voxel; and none where the column's own cell has none.
             let (mut sim, _) = basin([0, -8, 0], [0, -8, 0]);
             armed(&mut sim);
             {
@@ -4149,22 +4150,27 @@ mod sheets {
                 }
             }
             let shot = sim.world.resource_mut::<Sheeted>().shots().into_iter().find(|t| t.key == [0, 0]).expect("the tile is handed over");
-            let top = |cx: i64, cz: i64| if (0..64).contains(&cx) && (0..64).contains(&cz) { shot.top[(cx + 64 * cz) as usize] } else { NONE };
-            // (as the shader has it)
+            let top = |c: [i64; 2]| if (0..64).contains(&c[0]) && (0..64).contains(&c[1]) { shot.top[(c[0] + 64 * c[1]) as usize] } else { NONE };
+            // (as the shader has it: in cells from the middle of the first)
             let drawn = |vx: i64, vz: i64| -> Option<f32> {
-                let (cx, cz) = (vx.div_euclid(16), vz.div_euclid(16));
-                let s = top(cx, cz);
-                if s == NONE {
+                let g = [(vx as f32 + 0.5) * VOXEL_M / shot.cell_m - 0.5, (vz as f32 + 0.5) * VOXEL_M / shot.cell_m - 0.5];
+                let base = [g[0].floor(), g[1].floor()];
+                let f = [g[0] - base[0], g[1] - base[1]];
+                let cell = |i: usize| [base[0] as i64 + (i & 1) as i64, base[1] as i64 + (i >> 1) as i64];
+                if top(cell((f[0] >= 0.5) as usize + 2 * (f[1] >= 0.5) as usize)) == NONE {
                     return None;
                 }
-                let h: Vec<f32> = (0..9).map(|j| top(cx + j % 3 - 1, cz + j / 3 - 1)).map(|v| if v > NONE { v } else { s }).collect();
-                let f = [((vx - cx * 16) as f32 + 0.5) / 16.0 - 0.5, ((vz - cz * 16) as f32 + 0.5) / 16.0 - 0.5];
-                let o = [if f[0] < 0.0 { 0usize } else { 1 }, if f[1] < 0.0 { 0usize } else { 1 }];
-                let w = [f[0] + 1.0 - o[0] as f32, f[1] + 1.0 - o[1] as f32];
-                let mix = |a: f32, b: f32, w: f32| a * (1.0 - w) + b * w;
-                let along0 = mix(h[o[0] + 3 * o[1]], h[o[0] + 1 + 3 * o[1]], w[0]);
-                let along1 = mix(h[o[0] + 3 * (o[1] + 1)], h[o[0] + 1 + 3 * (o[1] + 1)], w[0]);
-                Some(mix(along0, along1, w[1]) / VOXEL_M + 0.5)
+                let (mut sum, mut height) = (0f32, 0f32);
+                for i in 0..4 {
+                    let t = top(cell(i));
+                    if t == NONE {
+                        continue;
+                    }
+                    let k = (if i & 1 != 0 { f[0] } else { 1.0 - f[0] }) * (if i >> 1 != 0 { f[1] } else { 1.0 - f[1] });
+                    sum += k;
+                    height += k * t;
+                }
+                Some(height / (sum * VOXEL_M) + 0.5)
             };
             let (lo, hi) = ([300, -20, 300], [470, 40, 470]);
             let mut voxels = sim.world.resource_mut::<WorldVoxels>();

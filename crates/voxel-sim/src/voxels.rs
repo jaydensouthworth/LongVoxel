@@ -1095,10 +1095,13 @@ impl Grounds {
 ///
 /// **The surface is the one that is drawn.** Over each voxel's column
 /// it stands where the cells about it say - taken smoothly from one
-/// cell's middle to the next, a dry cell counting as this one's height,
-/// and to the nearest voxel: `voxel-engine`'s `sheet.comp`, which reads
-/// the same heights (`crate::sheet::SheetShot::top`). What floats,
-/// floats on what is seen.
+/// cell's middle to the next, of the cells that have a surface, and to
+/// the nearest voxel: `voxel-engine`'s `sheet.glsl` (`sheetAt`), which
+/// reads the same heights (`crate::sheet::SheetShot::top`). What
+/// floats, floats on what is seen. (To within what the image the pass
+/// reads keeps of a height: four millimetres. And of a tile that is
+/// one level all over the pass takes that level for every cell, where
+/// this takes each cell's own, a voxel's rounding from it at the most.)
 pub struct Lying {
     /// A cell's edge, voxels.
     pub cell: i32,
@@ -1174,12 +1177,16 @@ impl Lying {
     }
 
     /// The height the surface is drawn at over the column of voxel `c`,
-    /// which is in the cell `x`, `z` (`me`): voxels up from the base,
-    /// a whole number of them.
+    /// which is in the cell `x`, `z` (`me`, which has a surface): voxels
+    /// up from the base, a whole number of them.
+    ///
+    /// `sheet.glsl`'s `sheetAt`: at the column's middle, the four cells
+    /// whose middles lie about it weighed by how near each is - those
+    /// of them that have a surface; one with none says nothing of where
+    /// this one's goes - and to the nearest voxel.
     #[inline]
     fn surface(&self, c: IVec3, x: i32, z: i32, me: &Lie) -> f32 {
-        // where in the cell the column's middle is, from the cell's own:
-        // the four cells' middles about it, weighed
+        // where in the cell the column's middle is, from the cell's own
         let per = self.cell as f32;
         let f = [
             ((c.x - self.x0 - x * self.cell) as f32 + 0.5) / per - 0.5,
@@ -1187,16 +1194,24 @@ impl Lying {
         ];
         let o = [if f[0] < 0.0 { -1 } else { 0 }, if f[1] < 0.0 { -1 } else { 0 }];
         let w = [f[0] - o[0] as f32, f[1] - o[1] as f32];
-        let h = |dx: i32, dz: i32| {
+        let (mut sum, mut top) = (0f32, 0f32);
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let (ax, az) = (x + o[0] + dx, z + o[1] + dz);
             if ax < 0 || az < 0 || ax >= self.n[0] || az >= self.n[1] {
-                return me.top;
+                continue;
             }
             let t = self.cols[(ax + self.n[0] * az) as usize].top;
-            if t > f32::NEG_INFINITY { t } else { me.top }
-        };
-        let (a, b) = (h(0, 0) + (h(1, 0) - h(0, 0)) * w[0], h(0, 1) + (h(1, 1) - h(0, 1)) * w[0]);
-        (a + (b - a) * w[1] + 0.5).floor()
+            if t > f32::NEG_INFINITY {
+                let k = (if dx == 1 { w[0] } else { 1.0 - w[0] }) * (if dz == 1 { w[1] } else { 1.0 - w[1] });
+                sum += k;
+                top += k * t;
+            }
+        }
+        // (its own cell is one of the four, and never the furthest)
+        if sum <= 0.0 {
+            return (me.top + 0.5).floor();
+        }
+        (top / sum + 0.5).floor()
     }
 }
 
