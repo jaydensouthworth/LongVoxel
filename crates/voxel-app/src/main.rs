@@ -3397,6 +3397,9 @@ fn main() -> Result<()> {
     // moves on is what shows of it in a picture traced sparsely)
     let sim_every: u32 = std::env::var("LV_SIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let dig_then = args.dig_then.clone();
+    // (diagnostic, asked of the environment once: which bodies are left
+    // undrawn)
+    let undrawn = scene_sim::Undrawn::asked();
     let mut frame = |renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
         if frames_made > sim_after {
@@ -3461,7 +3464,7 @@ fn main() -> Result<()> {
                 renderer.note_changed_box(lo, hi);
             }
             let out = sim.world.resource::<voxel_sim::runner::SnapshotOut>();
-            scene_sim::instances(&out.0, 1.0, library, camera.pos, &mut body_list);
+            scene_sim::instances(&out.0, 1.0, library, camera.pos, undrawn, &mut body_list);
             renderer.set_bodies(body_list.clone());
             // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn, to
             // tell what drawing them costs)

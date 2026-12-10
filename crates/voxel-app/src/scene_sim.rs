@@ -1452,8 +1452,6 @@ pub fn models(library: &BodyLibrary) -> Vec<([u32; 3], &[u8])> {
     library.models.iter().map(|m| (m.dims, &m.mats[..])).collect()
 }
 
-/// What to draw of a step, seen from `cam` (metres): each body `alpha`
-/// of the way from its last pose to this one.
 /// Is a body moving more than a crawl (by its last step)?
 fn moving(b: &voxel_sim::runner::BodyPose, dt: f32) -> bool {
     let dt = dt.max(1e-4);
@@ -1462,7 +1460,30 @@ fn moving(b: &voxel_sim::runner::BodyPose, dt: f32) -> bool {
     lin > 1.0 || ang > 0.5
 }
 
-pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, out: &mut Vec<BodyInstance>) {
+/// Which bodies are left undrawn (diagnostic: LV_NO_TREE_DRAW leaves the
+/// world's prefabs that are bodies undrawn, LV_NO_PIECE_DRAW everything
+/// else). Whoever lists bodies every frame asks once and keeps the
+/// answer: the environment used to be asked once a body a frame, some
+/// hundreds of times a frame with a blast's pieces about.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Undrawn {
+    pub wholes: bool,
+    pub pieces: bool,
+}
+
+impl Undrawn {
+    /// As the environment says.
+    pub fn asked() -> Self {
+        Self {
+            wholes: std::env::var_os("LV_NO_TREE_DRAW").is_some(),
+            pieces: std::env::var_os("LV_NO_PIECE_DRAW").is_some(),
+        }
+    }
+}
+
+/// What to draw of a step, seen from `cam` (metres): each body `alpha`
+/// of the way from its last pose to this one.
+pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, undrawn: Undrawn, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
         // (a model of the library's or of the run-time's, or one of the
@@ -1470,10 +1491,9 @@ pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: V
         if b.model < voxel_engine::bodies::PREFAB_BASE && models.get(b.model as usize).is_none() {
             continue;
         }
-        // (diagnostic: LV_NO_TREE_DRAW leaves the world's prefabs that are
-        // bodies undrawn, LV_NO_PIECE_DRAW everything else)
+        // (diagnostic: see `Undrawn`)
         let whole = b.model >= voxel_engine::bodies::PREFAB_BASE;
-        if std::env::var_os(if whole { "LV_NO_TREE_DRAW" } else { "LV_NO_PIECE_DRAW" }).is_some() {
+        if if whole { undrawn.wholes } else { undrawn.pieces } {
             continue;
         }
         let pose = b.at(alpha);
@@ -1537,6 +1557,8 @@ pub struct SceneSim {
     thrown: std::cell::Cell<usize>,
     /// Where the eye was when the simulation was last told (see `frame`).
     eye: std::cell::Cell<Vec3>,
+    /// (diagnostic, asked of the environment once: see [`Undrawn`])
+    undrawn: Undrawn,
 }
 
 impl SceneSim {
@@ -1555,7 +1577,16 @@ impl SceneSim {
             1.0 / sim.dt()
         );
         let models = std::cell::RefCell::new(library.models.clone());
-        Ok(Self { handle: SimHandle::spawn(sim), library, models, breaker, settled, thrown: std::cell::Cell::new(0), eye: std::cell::Cell::new(Vec3::splat(f32::MAX)) })
+        Ok(Self {
+            handle: SimHandle::spawn(sim),
+            library,
+            models,
+            breaker,
+            settled,
+            thrown: std::cell::Cell::new(0),
+            eye: std::cell::Cell::new(Vec3::splat(f32::MAX)),
+            undrawn: Undrawn::asked(),
+        })
     }
 
     /// This frame's bodies and puffs of gas, and what the last step did.
@@ -1568,7 +1599,7 @@ impl SceneSim {
     ) -> PhysStats {
         let snap = self.handle.snapshot();
         let alpha = snap.alpha(std::time::Instant::now());
-        instances(&snap, alpha, &self.models.borrow(), cam, out);
+        instances(&snap, alpha, &self.models.borrow(), cam, self.undrawn, out);
         *gases = puffs(&snap, alpha);
         *sheets = sheet_tiles(&snap);
         // (the gases are shown about the eye: said when it has moved)
