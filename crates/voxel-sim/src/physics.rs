@@ -190,6 +190,14 @@ pub struct Soak {
     /// surface: asked against that, it was woken twice a second by a
     /// pond that had not moved.)
     pub lain: bool,
+    /// Cubic metres of it that were in a sheet's liquid a step ago; of
+    /// those that have gone into it as it went down, the ones the sheet
+    /// has not yet been shouldered aside for; and whether it has done
+    /// its going in - it shoulders nothing more until it has been out
+    /// of the sheet (see `step`, where a body is immersed).
+    pub sunk: f32,
+    pub owed: f32,
+    pub plunged: bool,
 }
 
 /// Everything a body needs, to spawn one with.
@@ -277,6 +285,14 @@ const BOUNCE_MIN: f32 = 1.0;
 /// this much more or less than when it fell asleep: a voxel's rise or
 /// fall of the surface about a crate (a twelfth of it).
 const WAKE_PART: f32 = 0.06;
+/// A body shoulders a sheet aside for no less of itself come to be in
+/// it than this - so many cubic metres, or this share of the body,
+/// whichever is more - nor more at once than `SHOULDER_MOST`; and only
+/// while it goes down this fast, m/s.
+const SHOULDER_M3: f32 = 0.01;
+const SHOULDER_PART: f32 = 0.04;
+const SHOULDER_MOST: f32 = 0.5;
+const SHOULDER_SPEED: f32 = 0.25;
 
 #[derive(Clone, Copy)]
 struct Contact {
@@ -446,6 +462,10 @@ pub(crate) struct Solid {
     /// What the liquid it is in gives it of the liquid's own speed:
     /// velocity gained a second, against `drag` (see [`immerse`]).
     wash: Vec3,
+    /// Cubic metres of it that are in a sheet's liquid, and where the
+    /// middle of that is (metres, world).
+    sunk: f32,
+    sunk_at: DVec3,
 }
 
 impl Solid {
@@ -832,6 +852,7 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     b.spin_drag = cfg.spin_drag;
     b.part = 0.0;
     b.wash = Vec3::ZERO;
+    b.sunk = 0.0;
     if !win.any_liquid {
         return;
     }
@@ -851,10 +872,12 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     // (how the liquid runs past it: summed over what of it is in liquid,
     // with where each part is from its middle - and how heavy the liquid is)
     let (mut run, mut turn, mut lever, mut heavy) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0f32);
+    // (... and how much of it is in a sheet's liquid, about where)
+    let (mut sunk, mut sunk_at) = (0f32, Vec3::ZERO);
     for p in &b.shape.samples {
         let w = rot * *p;
         let cell = (org + w / VOXEL_M).floor().as_ivec3();
-        let Some((share, mat, u, _)) = win.immersed(cell, tall) else { continue };
+        let Some((share, mat, u, sheet)) = win.immersed(cell, tall) else { continue };
         // (a sheet whose keeper has not said what it is of: water)
         let rho = if mat == 0 { 1000.0 } else { matters.0[mat as usize].density };
         let f = -cfg.gravity * (rho * b.shape.sample_volume * share);
@@ -862,6 +885,10 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
         torque += w.cross(f);
         wet += share;
         heavy += rho * share;
+        if sheet {
+            sunk += share;
+            sunk_at += w * share;
+        }
         if u != [0.0; 2] {
             let u = Vec3::new(u[0], 0.0, u[1]) * share;
             run += u;
@@ -875,6 +902,10 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     let n = b.shape.samples.len() as f32;
     let part = wet / n;
     b.part = part;
+    if sunk > 0.0 {
+        b.sunk = sunk * b.shape.sample_volume;
+        b.sunk_at = b.pos + (sunk_at / sunk).as_dvec3();
+    }
     b.lift = force * b.inv_mass;
     b.twist = b.inv_i * torque;
     // water takes most of a body's speed in a second, and of its spin
@@ -972,6 +1003,9 @@ pub struct Scratch {
     /// How hard the world pushed up on each body this sub-step (see
     /// `unroll`).
     borne: Vec<f32>,
+    /// Where bodies have gone into a sheet's liquid this step or come
+    /// out of it (metres: x, z), and by how many cubic metres.
+    shoulders: Vec<([f64; 2], f32)>,
 }
 
 fn step(world: &mut World) {
@@ -1043,6 +1077,8 @@ fn step(world: &mut World) {
             spin_drag: 0.0,
             part: 0.0,
             wash: Vec3::ZERO,
+            sunk: 0.0,
+            sunk_at: DVec3::ZERO,
         };
         b.turned();
         // how far its fastest point goes in a step, in voxels: more than
@@ -1130,11 +1166,50 @@ fn step(world: &mut World) {
         }
         immerse(b, &win, &matters, &cfg);
         if b.part > 0.0 || win.sheeted() || was.is_some() {
-            soaks.insert(e, Soak { part: b.part, sheet: win.sheeted(), lain: false });
+            // A body going into a sheet shoulders the liquid aside: by
+            // as much more of it as is in the sheet than a step ago,
+            // while it goes down into it at a quarter of a metre a
+            // second or more - moved when it comes to a hundredth of a
+            // cubic metre, or a twenty-fifth of the body, and no more
+            // than half a cubic metre at once.
+            //
+            // Once for each time it goes in: from when it stops going
+            // down until it has been out of the sheet altogether, it
+            // moves no water. The sheet does not know a body stands in
+            // it, so what is shouldered aside is taken from under the
+            // body itself, and the body is borne up the less for it
+            // while it is going down. Done for every dip of a thing
+            // afloat, and undone as it rose, that drove the bobbing it
+            // came from: a crate let fall into a pond six metres square
+            // had the pond rocking 22 cm either way a quarter of a
+            // minute later, ten shoulderings a second, and never slept.
+            // (So one that rides on a sheet moves none of it, and the
+            // tile it rides on comes to rest.)
+            let (before, mut owed, mut plunged) = was.map_or((0.0, 0.0, false), |s| (s.sunk, s.owed, s.plunged));
+            if !win.sheeted() || b.sunk <= 0.0 {
+                (owed, plunged) = (0.0, false);
+            } else if !plunged {
+                if b.lin.y < -SHOULDER_SPEED {
+                    owed += (b.sunk - before).max(0.0);
+                } else {
+                    (owed, plunged) = (0.0, true);
+                }
+            }
+            if owed > SHOULDER_M3.max(SHOULDER_PART * b.shape.samples.len() as f32 * b.shape.sample_volume) {
+                sc.shoulders.push(([b.sunk_at.x, b.sunk_at.z], owed.min(SHOULDER_MOST)));
+                owed = 0.0;
+            }
+            soaks.insert(e, Soak { part: b.part, sheet: win.sheeted(), lain: false, sunk: b.sunk, owed, plunged });
         }
         sc.windows.push(Some(win));
     }
     drop(sheets);
+    if !sc.shoulders.is_empty() {
+        let mut sheeted = world.resource_mut::<crate::sheet::Sheeted>();
+        for (at, m3) in sc.shoulders.drain(..) {
+            sheeted.sheets.shoulder(at[0], at[1], m3);
+        }
+    }
 
     // which bodies may touch this step: balls round each, swept along x
     sc.order.clear();

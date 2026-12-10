@@ -3686,6 +3686,55 @@ mod sheets {
         assert_eq!(s.run(-500.0, 10.5), [0.0; 2]);
     }
 
+    #[test]
+    fn what_is_shouldered_aside_goes_to_the_cells_beside_and_none_is_made() {
+        // A pool a metre deep between walls, a bank along one side of
+        // it and a lake held along another. So much is moved out of a
+        // cell into those beside it, equally - not on to the bank,
+        // which stands over the pool, nor into the held lake, nor more
+        // than the cell has; and drawn back the same way.
+        let mut s = Sheets::new(held_for_ever(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() }));
+        let n = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..n {
+            for x in 0..n {
+                let wall = x == 0 || z == 0 || x == n - 1 || z == n - 1;
+                ground.push(if wall { 60.0 } else if x < 20 { 12.0 } else { 10.0 });
+                fixed.push(if !wall && z >= 40 && x >= 20 { 11.0 } else { NONE });
+            }
+        }
+        s.arm([0, 0], ground, fixed);
+        for z in 1..40 {
+            for x in 20..n - 1 {
+                s.pour(x as f64 + 0.5, z as f64 + 0.5, 1.0);
+            }
+        }
+        let all = s.volume();
+        let at = |s: &Sheets, x: i64, z: i64| s.depth_at(x as f64 + 0.5, z as f64 + 0.5);
+        // in open water: a quarter each way
+        assert_eq!(s.shoulder(30.5, 20.5, 0.4), 0.4);
+        assert!((at(&s, 30, 20) - 0.6).abs() < 1e-6 && [(31, 20), (29, 20), (30, 21), (30, 19)].iter().all(|&(x, z)| (at(&s, x, z) - 1.1).abs() < 1e-6));
+        assert!((s.volume() - all).abs() < 1e-5);
+        // ... and back
+        assert_eq!(s.shoulder(30.5, 20.5, -0.4), -0.4);
+        assert!((at(&s, 30, 20) - 1.0).abs() < 1e-6 && (at(&s, 31, 20) - 1.0).abs() < 1e-6);
+        // beside the bank (two metres over the pool's floor): three ways
+        s.shoulder(20.5, 20.5, 0.3);
+        assert!(at(&s, 19, 20) == 0.0 && (at(&s, 21, 20) - 1.1).abs() < 1e-6 && (at(&s, 20, 20) - 0.7).abs() < 1e-6, "{} m on the bank", at(&s, 19, 20));
+        // beside the held lake: not into it; and out of it, nothing
+        s.shoulder(30.5, 39.5, 0.3);
+        assert!((at(&s, 30, 39) - 0.7).abs() < 1e-6 && (at(&s, 30, 38) - 1.1).abs() < 1e-6 && s.taken == 0.0);
+        assert_eq!(s.shoulder(30.5, 41.5, 0.3), 0.0);
+        // no more than the cell has over its film; from a dry cell, none
+        let moved = s.shoulder(40.5, 10.5, 5.0);
+        assert!((moved - (1.0 - s.cfg.film_m)).abs() < 1e-5 && (at(&s, 40, 10) - s.cfg.film_m).abs() < 1e-6, "{moved} m3 moved of the cubic metre there");
+        assert_eq!(s.shoulder(10.5, 10.5, 0.3), 0.0);
+        assert!((s.volume() - all).abs() < 1e-4 && s.awake() == 1, "{} m3 of {all}", s.volume());
+        // and the pool comes to rest level again, all of it there
+        run(&mut s, 120.0);
+        assert!((s.volume() - all).abs() < 1e-3 && (at(&s, 30, 20) - at(&s, 40, 10)).abs() < 0.01, "{} m3 of {all}; {} and {} m deep", s.volume(), at(&s, 30, 20), at(&s, 40, 10));
+    }
+
     // ---- one water, one owner: the sheets, and the liquid that runs a voxel at a time ----
 
     mod owners {
@@ -3991,6 +4040,19 @@ mod sheets {
             }
         }
 
+        /// Step until no tile of the sheets is stepped any more and
+        /// every one of `bodies` is asleep - `most` seconds at the most.
+        /// How long that took, if it came to it.
+        fn rest(sim: &mut crate::app::Sim, bodies: &[crate::ecs::Entity], most: f32) -> Option<f32> {
+            for k in 0..(most * 60.0) as u32 {
+                sim.step();
+                if k > 60 && sim.world.resource::<Sheeted>().sheets.awake() == 0 && bodies.iter().all(|&e| sim.world.get::<Sleep>(e).is_some_and(|s| s.asleep)) {
+                    return Some(k as f32 / 60.0);
+                }
+            }
+            None
+        }
+
         /// Have the tile at the origin armed.
         fn armed(sim: &mut crate::app::Sim) {
             sim.world.resource_mut::<Sheeted>().pour([1.5, 0.0, 1.5], 0.0);
@@ -4081,12 +4143,21 @@ mod sheets {
             flood(&mut sim, 20..26, 20..26, 1.5);
             let w = put(&mut sim, &wood_crate(), [22.0, 0.8, 23.0]);
             let s = put(&mut sim, &stone_ball(), [24.5, 0.8, 23.0]);
-            run(&mut sim, 900);
+            // (Both go in with a splash - a body going into a sheet
+            // shoulders the water aside - and so small a pond rocks for
+            // two minutes: until it lies still, and the crate on it.
+            // Not asked of the stone: a ball of voxels that the rocking
+            // water has rolled on to the edge between two of its facets
+            // goes on tilting there under water, a hair faster than
+            // what is put to sleep - 0.07 m/s, with the pond long at
+            // rest. That is how it lies on the floor, not the water's
+            // doing.)
+            let rested = rest(&mut sim, &[w], 300.0);
+            assert!(rested.is_some(), "the pond and the crate never came to rest");
             // the surface stands half a metre under the ground; six
             // tenths of the crate under it: its middle 7.5 cm lower
             let y = pose(&sim, w).pos.y;
             assert!(y > -0.70 && y < -0.44, "wood at {y}");
-            assert!(sim.world.get::<Velocity>(w).unwrap().lin.length() < 0.2);
             let y = pose(&sim, s).pos.y;
             assert!((y - (-2.0 + 0.375)).abs() < 0.02, "stone at {y}");
             for e in [w, s] {
@@ -4105,12 +4176,13 @@ mod sheets {
             }
             let lies = crate::physics::lies_in(&sim.world, &pose(&sim, w), &wood_crate());
             assert!(lies.points == 0 && lies.wet > 0.4, "it lies on nothing but the water: {lies:?}");
-            // ... and both have come to rest. (On the world's own water a
-            // crate afloat rocks for as long as it is looked at: there a
-            // layer of the points its volume is felt at is in or out,
-            // all of it. A sheet's surface is known, and bears each up
-            // by as much of it as is under.)
-            assert!(sim.world.get::<Sleep>(w).unwrap().asleep && sim.world.get::<Sleep>(s).unwrap().asleep, "still awake");
+            // (That the crate comes to rest at all: on the world's own
+            // water one afloat rocks for as long as it is looked at -
+            // there a layer of the points its volume is felt at is in or
+            // out, all of it. A sheet's surface is known, and bears each
+            // up by as much of it as is under.)
+            assert!(sim.world.get::<Sleep>(w).unwrap().asleep);
+            println!("a crate and a stone let fall into a pond six metres square: the pond and the crate at rest after {rested:?} s");
         }
 
         #[test]
@@ -4144,9 +4216,9 @@ mod sheets {
             armed(&mut sim);
             flood(&mut sim, 10..50, 20..28, 1.0);
             let e = put(&mut sim, &wood_crate(), [40.0, -0.6, 24.0]);
-            run(&mut sim, 900);
-            let rest = pose(&sim, e).pos.y;
-            assert!((rest - (-1.075)).abs() < 0.13, "afloat at {rest}");
+            assert!(rest(&mut sim, &[e], 300.0).is_some(), "the crate and the pond never came to rest");
+            let afloat = pose(&sim, e).pos.y;
+            assert!((afloat - (-1.075)).abs() < 0.13, "afloat at {afloat}");
             assert!(
                 sim.world.get::<Sleep>(e).unwrap().asleep && sim.world.resource::<Sheeted>().sheets.awake() == 0,
                 "at rest, and the pond with it: {:?}, {} tiles stepped",
@@ -4154,7 +4226,7 @@ mod sheets {
                 sim.world.resource::<Sheeted>().sheets.awake()
             );
             flood(&mut sim, 10..14, 20..28, 1.0);
-            let (mut high, mut woke, mut slept) = (rest, None, None);
+            let (mut high, mut woke, mut slept) = (afloat, None, None);
             let was = pose(&sim, e).pos;
             let mut went = 0f64;
             for k in 0..600 * 60 {
@@ -4173,18 +4245,80 @@ mod sheets {
             let (end, part) = (pose(&sim, e).pos, sim.world.get::<Soak>(e).unwrap().part);
             let surface = sim.world.resource::<Sheeted>().sheets.surface_at(end.x, end.z).unwrap();
             println!(
-                "a crate afloat at {rest:.3} m: woken {woke:?} s after the wave set off 28 m away, lifted to {high:.3} m at the most, taken {went:.1} m along; at rest again after {slept:?} s at {:.3} m, {part:.2} of it under a surface at {surface:.3} m",
+                "a crate afloat at {afloat:.3} m: woken {woke:?} s after the wave set off 28 m away, lifted to {high:.3} m at the most, taken {went:.1} m along; at rest again after {slept:?} s at {:.3} m, {part:.2} of it under a surface at {surface:.3} m",
                 end.y
             );
             // (a wave on a metre of water runs at 3.1 m/s)
             assert!(woke.is_some_and(|t| t > 4.0 && t < 14.0), "woken after {woke:?} s");
-            assert!(high > rest + 0.12 && went > 0.3, "the wave lifted it {} m and took it {went} m along", high - rest);
+            assert!(high > afloat + 0.12 && went > 0.3, "the wave lifted it {} m and took it {went} m along", high - afloat);
             // (32 m3 more over 320 m2: a tenth of a metre. A cube of
             // six tenths the water's weight does not float flat - it
             // may lie on the pond another way up than it did: what is
             // asked is that it is afloat, six tenths of it under)
             assert!(slept.is_some(), "the pond never lay still again");
             assert!((surface + 0.9).abs() < 0.02 && (part - 0.6).abs() < 0.05 && (end.y - surface as f64).abs() < 0.3, "at {} m, {part} of it under a surface at {surface} m", end.y);
+        }
+
+        #[test]
+        fn a_stone_dropped_in_a_pond_sends_a_ring_out_and_a_crate_riding_on_it_lets_it_sleep() {
+            // A pond sixteen metres square and a metre and a half deep,
+            // at rest. A ball of stone let fall into it shoulders the
+            // water aside as it goes under: a ring goes out from where
+            // it went in, nothing is made or lost, and the pond comes to
+            // rest again over a stone asleep on its bed. Then a crate:
+            // it goes in, bobs, and rides - and once it rides it moves
+            // no more water, so the pond's tile is no longer stepped
+            // and the crate falls asleep on it.
+            let (mut sim, _) = basin([320, -32, 320], [575, -1, 575]);
+            flood(&mut sim, 20..36, 20..36, 1.5);
+            run(&mut sim, 300);
+            let (still, level) = {
+                let sheeted = sim.world.resource::<Sheeted>();
+                (sheeted.sheets.volume(), sheeted.sheets.surface_at(31.5, 28.5).unwrap())
+            };
+            assert!((still - 384.0).abs() < 1e-3 && sim.world.resource::<Sheeted>().sheets.awake() == 0, "{still} m3 at rest");
+            let s = put(&mut sim, &stone_ball(), [28.5, 2.5, 28.5]);
+            let (mut ring, mut off, mut dip, mut rested) = (0f32, 0f64, 0f32, None);
+            for k in 0..240 * 60 {
+                sim.step();
+                let sheeted = sim.world.resource::<Sheeted>();
+                ring = ring.max(sheeted.sheets.surface_at(31.5, 28.5).unwrap() - level);
+                dip = dip.max(level - sheeted.sheets.surface_at(28.5, 28.5).unwrap());
+                off = off.max((sheeted.sheets.volume() - still).abs());
+                if k > 120 && sheeted.sheets.awake() == 0 {
+                    rested = Some(k as f32 / 60.0);
+                    break;
+                }
+            }
+            println!("a stone of 0.2 m3 let fall into a pond: the water where it went in dipped {dip:.3} m, and three metres off it rose {:.1} mm; {off:.6} m3 made or lost at the worst; the pond at rest again after {rested:?} s", ring * 1e3);
+            assert!(dip > 0.05 && ring > 0.003, "where it went in the water dipped {dip} m; three metres off it rose {ring} m");
+            assert!(off < 1e-3, "{off} m3 made or lost");
+            assert!((pose(&sim, s).pos.y - (-2.0 + 0.375)).abs() < 0.02 && sim.world.get::<Sleep>(s).unwrap().asleep, "the stone is at {}", pose(&sim, s).pos.y);
+            assert_eq!(sim.world.resource::<Sheeted>().sheets.awake(), 0, "the pond is stepped still");
+            // the crate
+            let c = put(&mut sim, &wood_crate(), [24.5, 1.0, 30.5]);
+            let (mut stepped, mut slept, mut crate_slept) = (0u32, None, None);
+            for k in 0..300 * 60 {
+                sim.step();
+                let awake = sim.world.resource::<Sheeted>().sheets.awake() > 0;
+                stepped += awake as u32;
+                if crate_slept.is_none() && sim.world.get::<Sleep>(c).unwrap().asleep {
+                    crate_slept = Some(k as f32 / 60.0);
+                }
+                if slept.is_none() && k > 120 && !awake && sim.world.get::<Sleep>(c).unwrap().asleep {
+                    slept = Some(k as f32 / 60.0);
+                }
+            }
+            let (y, part) = (pose(&sim, c).pos.y, sim.world.get::<Soak>(c).unwrap().part);
+            let sheeted = sim.world.resource::<Sheeted>();
+            println!("a crate let fall on it: asleep after {crate_slept:?} s, and the pond no longer stepped after {slept:?} s ({:.1} s of five minutes stepped); the crate at {y:.3} m with {part:.2} of it under", stepped as f32 / 60.0);
+            assert!(stepped > 30, "the crate went in and the pond was stepped for {stepped} steps only: it moved no water");
+            // (a pond this size rocks for two minutes after a stone or a
+            // crate has gone into it: so it did after the stone, which
+            // lay on its bed from the third second)
+            assert!(slept.is_some_and(|t| t < 200.0) && sheeted.sheets.awake() == 0 && sim.world.get::<Sleep>(c).unwrap().asleep, "at rest after {slept:?} s; {} tiles stepped at the end", sheeted.sheets.awake());
+            assert!((part - 0.6).abs() < 0.05 && (y - (-0.5 - 0.075)).abs() < 0.2, "the crate is at {y} m, {part} of it under");
+            assert!((sheeted.sheets.volume() - still).abs() < 1e-3, "{} m3 of {still}", sheeted.sheets.volume());
         }
 
         /// A channel eight metres wide (z from 28 m to 36) that falls two

@@ -485,6 +485,9 @@ pub struct Sheets {
     /// off the world's level by when they were given back: the lake's
     /// own gain, in cubic metres.
     pub written_off: f64,
+    /// How many times liquid has been shouldered aside by a body, or
+    /// let back ([`Sheets::shoulder`]).
+    pub shoulders: u64,
     steps: u64,
     dt_last: f32,
     strained: Vec<bool>,
@@ -656,6 +659,7 @@ impl Sheets {
             released: 0.0,
             returned: 0.0,
             written_off: 0.0,
+            shoulders: 0,
             steps: 0,
             dt_last: 1.0 / 60.0,
             strained: Vec::new(),
@@ -1579,6 +1583,90 @@ impl Sheets {
             self.wake_about(key);
         }
         true
+    }
+
+    /// A body has come to be in the sheet at a place, or more of it
+    /// has, by `m3` cubic metres (less of it, if negative: it is coming
+    /// out). So much is moved out of the cell under it into the cells
+    /// beside it, in equal shares - it shoulders the liquid aside - or
+    /// drawn in from them; and the step makes of that what it makes of
+    /// any heap or hollow: a ring that goes out, and comes to rest.
+    /// Returns what was moved (cubic metres, signed).
+    ///
+    /// Nothing is made or lost by it, and nothing is kept: the sheet
+    /// does not know a body stands in it, and what was shouldered aside
+    /// runs back under it - so a thing afloat lies as deep in the sheet
+    /// as it did, and one written into the world where it sank is
+    /// ground from then on, which lifts the liquid over it for good
+    /// (`Sheets::arm`). No more is moved than the cell has over its
+    /// film, nor into a cell whose ground stands over this one's
+    /// surface, nor from or into the world's own body where it is held
+    /// (that makes no wave).
+    pub fn shoulder(&mut self, x_m: f64, z_m: f64, m3: f32) -> f32 {
+        let (key, c) = self.cell_of(x_m, z_m);
+        let Some(&i) = self.index.get(&key) else { return 0.0 };
+        let area = self.cfg.cell_m * self.cfg.cell_m;
+        let film = self.cfg.film_m;
+        let t = &self.tiles[i];
+        if t.g[c] >= 0.5 * WALL || t.is_held(c) {
+            return 0.0;
+        }
+        // the cells beside it that may take liquid from it, or give it
+        let (x, z, n) = ((c % TILE) as i64, (c / TILE) as i64, TILE as i64);
+        let top = t.h[c] + t.base;
+        let mut beside: [(usize, usize); 4] = [(usize::MAX, 0); 4];
+        let mut any = 0;
+        for s in 0..4 {
+            let (nx, nz) = (x + SIDES[s][0], z + SIDES[s][1]);
+            let (j, nc) = if nx < 0 || nz < 0 || nx >= n || nz >= n {
+                if self.beside[i][s] == NO {
+                    continue;
+                }
+                (self.beside[i][s] as usize, nx.rem_euclid(n) as usize + TILE * nz.rem_euclid(n) as usize)
+            } else {
+                (i, nx as usize + TILE * nz as usize)
+            };
+            let o = &self.tiles[j];
+            let fits = if m3 > 0.0 { o.g[nc] + o.base < top } else { o.d[nc] > film };
+            if o.g[nc] < 0.5 * WALL && !o.is_held(nc) && fits {
+                beside[any] = (j, nc);
+                any += 1;
+            }
+        }
+        if any == 0 {
+            return 0.0;
+        }
+        // (a depth each: what the cell gives, each of them takes - or
+        // what the least of them has to give, each of them gives)
+        let each = if m3 > 0.0 {
+            fmin(m3, fmax(self.tiles[i].d[c] - film, 0.0) * area) / (any as f32 * area)
+        } else {
+            let least = beside[..any].iter().map(|&(j, nc)| self.tiles[j].d[nc] - film).fold(f32::MAX, fmin);
+            -fmin(-m3 / (any as f32 * area), fmax(least, 0.0))
+        };
+        if each == 0.0 {
+            return 0.0;
+        }
+        let put = |tiles: &mut Vec<Tile>, j: usize, at: usize, by: f32| {
+            let t = &mut tiles[j];
+            if t.d[at] <= 0.0 && by > 0.0 {
+                t.wet += 1;
+                t.wet8[at / TILE] |= 1 << ((at % TILE) / 8);
+            }
+            t.d[at] = fmax(t.d[at] + by, 0.0);
+            t.h[at] = t.g[at] + t.d[at];
+            t.version += 1;
+        };
+        for &(j, nc) in &beside[..any] {
+            put(&mut self.tiles, j, nc, each);
+        }
+        // (the same depth, as many times as there are cells it went to)
+        for _ in 0..any {
+            put(&mut self.tiles, i, c, -each);
+        }
+        self.wake_about(key);
+        self.shoulders += 1;
+        each * any as f32 * area
     }
 
     /// The height of the liquid's surface at a place, if any stands there
