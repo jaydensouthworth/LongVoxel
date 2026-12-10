@@ -2899,4 +2899,62 @@ mod sheets {
         let t = s.tile([0, 0]).unwrap();
         assert!(t.is_cut(32 + TILE * 32) && t.dug() && (t.depth(32 + TILE * 32) - 10.0).abs() < 0.02);
     }
+
+    #[test]
+    fn a_piece_of_a_lake_cut_off_within_its_tile_is_no_pond() {
+        // A shore tile whose water is in two pieces: the lake proper
+        // west of a spit of land (x < 40), and a bay east of it that is
+        // shut in on every side but the north, where it joins the lake
+        // through the tile beyond. The lake goes on south for fourteen
+        // tiles more: far more than a pond. Looking for ponds from the shore
+        // tile, the first piece is followed out into the lake until it
+        // is known for more than a pond, and no further - and the second
+        // was then followed only as far as the cells the first had
+        // marked: it counted its own few cells and what of the tile to
+        // the north the first had not come to, met no edge with nothing
+        // beyond, and was taken for a pond. So were (measured on the
+        // real lake's shore) 41 cells of one tile, 200 of another.
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        for k in 1..=14 {
+            sea(&mut s, [0, -k]);
+        }
+        // (the tile to the north: sea, with land along its far sides)
+        let n = TILE;
+        let north: Vec<f32> = (0..n * n).map(|c| if c % n == n - 1 || c / n == n - 1 { 9.0 } else { 0.0 }).collect();
+        s.arm([0, 1], north.clone(), north.iter().map(|&g| if g > 5.0 { NONE } else { 5.0 }).collect());
+        assert_eq!(s.taken_tiles(), 0);
+        let shore: Vec<f32> = (0..n * n)
+            .map(|c| {
+                let (x, z) = (c % n, c / n);
+                if x == 40 || x == n - 1 || (z == 0 && x >= 40) { 9.0 } else { 0.0 }
+            })
+            .collect();
+        s.arm([0, 0], shore.clone(), shore.iter().map(|&g| if g > 5.0 { NONE } else { 5.0 }).collect());
+        let (here, there) = (s.tile([0, 0]).unwrap(), s.tile([0, 1]).unwrap());
+        assert!(
+            s.taken_tiles() == 0 && s.released == 0.0,
+            "{} tiles taken for a pond's: {} cells of the shore tile's {} and {} of the {} to the north, {:.0} m3",
+            s.taken_tiles(), here.body_cells() - here.held_cells(), here.body_cells(), there.body_cells() - there.held_cells(), there.body_cells(), s.released
+        );
+    }
+
+    #[test]
+    fn a_pond_that_comes_to_its_tiles_edge_and_no_further_is_taken_when_the_tile_beyond_has_come() {
+        // A pond whose water reaches the last column of its tile, with
+        // dry land beyond. It may go on there, so the tile beyond is
+        // asked for, and the pond looked at again when that comes - but
+        // it was looked at only from a tile that itself had held cells:
+        // the land came, and the pond stayed held, a spring without end
+        // to anything dug beside it.
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let n = TILE;
+        let ground: Vec<f32> = (0..n * n).map(|c| if (40..n).contains(&(c % n)) && (20..40).contains(&(c / n)) { 0.0 } else { 9.0 }).collect();
+        s.arm([0, 0], ground.clone(), ground.iter().map(|&g| if g > 5.0 { NONE } else { 5.0 }).collect());
+        assert_eq!(s.taken_tiles(), 0, "it may go on east: not yet known for a pond");
+        let wants = s.step(1.0 / 60.0).wants;
+        assert_eq!(wants, vec![[1, 0]], "the tile beyond is asked for");
+        land(&mut s, [1, 0], |_, _| 9.0);
+        assert!(s.taken_tiles() == 1 && s.tile([0, 0]).unwrap().held_cells() == 0, "the land beyond has come, and the pond is held still over {} cells", s.tile([0, 0]).unwrap().held_cells());
+        assert!((s.volume() - 24.0 * 20.0 * 5.0).abs() < 1e-3 && (s.volume() - s.books()).abs() < 1e-6);
+    }
 }

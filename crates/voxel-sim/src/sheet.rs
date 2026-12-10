@@ -317,6 +317,11 @@ impl Tile {
         self.held_n
     }
 
+    /// How many of its cells the world gives a body over.
+    pub fn body_cells(&self) -> u32 {
+        self.body_n
+    }
+
     /// (how many cells have a body, how many are held, which edges have any)
     fn count(&mut self) {
         (self.body_n, self.held_n, self.edge_body) = (0, 0, [false; 4]);
@@ -793,6 +798,30 @@ impl Sheets {
         if held {
             self.ponds(key);
         }
+        // ... and from the tiles beside it whose held cells come to the
+        // edge they share where this one has no body: a pond that
+        // reached its tile's last column and no further had the tile
+        // beyond asked for, and was to be looked at again when it came -
+        // which it was only from a tile with held cells of its own. The
+        // land came, and the pond stayed held.
+        for s in 0..4 {
+            let j = self.beside[i][s];
+            if j == NO || self.tiles[j as usize].held_n == 0 || self.tiles[i].edge_body[s] {
+                continue;
+            }
+            // (the cells of that tile along the edge it shares with this)
+            let n = &self.tiles[j as usize];
+            let edge = match s {
+                EAST => n.held.iter().any(|m| m & 1 != 0),
+                WEST => n.held.iter().any(|m| (m >> (TILE - 1)) & 1 != 0),
+                NORTH => n.held[0] != 0,
+                _ => n.held[TILE - 1] != 0,
+            };
+            if edge {
+                let beside = n.key;
+                self.ponds(beside);
+            }
+        }
     }
 
     /// The small bodies with a cell in the tile `key` are taken whole: a
@@ -807,19 +836,42 @@ impl Sheets {
     /// world's level is given back like any other taken tile, and taken
     /// again when next something is dug at it: while it is held, what
     /// leaves it under a trickle it gives without end.
+    ///
+    /// Each group's cells are marked with the group's own number. A
+    /// group that is followed no further than it takes to know it for
+    /// more than a pond leaves cells of its body unmarked beyond, and a
+    /// second piece of the same body in this tile - a bay behind a spit,
+    /// joined to the rest through the tile beside - used to be followed
+    /// only as far as the first one's marks: it counted itself and
+    /// whatever the first had not come to, and was taken for a pond
+    /// (3,338 cells and 16,690 m3 of a sea, in the test of it). A group
+    /// that meets another's mark is of that other's body: no pond.
     fn ponds(&mut self, key: [i64; 2]) {
         let Some(&first) = self.index.get(&key) else { return };
-        let mut seen: Vec<Option<Box<[u64; TILE]>>> = (0..self.tiles.len()).map(|_| None).collect();
-        let mark = |seen: &mut Vec<Option<Box<[u64; TILE]>>>, i: usize, c: usize| -> bool {
-            let m = seen[i].get_or_insert_with(|| Box::new([0; TILE]));
-            let new = (m[c / TILE] >> (c % TILE)) & 1 == 0;
-            m[c / TILE] |= 1 << (c % TILE);
-            new
+        let mut seen: Vec<Option<Box<[u8; CELLS]>>> = (0..self.tiles.len()).map(|_| None).collect();
+        // (the number a cell is marked with; 0: none - and it is marked)
+        let mark = |seen: &mut Vec<Option<Box<[u8; CELLS]>>>, i: usize, c: usize, id: u8| -> u8 {
+            let m = seen[i].get_or_insert_with(|| Box::new([0; CELLS]));
+            let was = m[c];
+            if was == 0 {
+                m[c] = id;
+            }
+            was
         };
+        let mut groups = 0u8;
         for start in 0..CELLS {
-            if !self.tiles[first].is_held(start) || !mark(&mut seen, first, start) {
+            if !self.tiles[first].is_held(start) || seen[first].as_ref().is_some_and(|m| m[start] != 0) {
                 continue;
             }
+            // (more pieces in one tile than there are numbers: the rest
+            // are left held)
+            if groups == u8::MAX {
+                break;
+            }
+            groups += 1;
+            let id = groups;
+            mark(&mut seen, first, start, id);
+            let mut joined = false;
             // one group, from this cell: is it open (it goes on where no
             // tile is), and is it more than a pond?
             // (What has been taken of it already is of it still: a tile
@@ -854,12 +906,15 @@ impl Sheets {
                     // (once it is known for more than a pond, only the
                     // rest of it in this tile is gone over, so as not to
                     // be begun again)
-                    if (!big || j == first) && self.tiles[j].body[nc] > NONE && mark(&mut seen, j, nc) {
-                        front.push((j, nc));
+                    if (!big || j == first) && self.tiles[j].body[nc] > NONE {
+                        match mark(&mut seen, j, nc, id) {
+                            0 => front.push((j, nc)),
+                            other => joined |= other != id,
+                        }
                     }
                 }
             }
-            if big {
+            if big || joined {
                 continue;
             }
             if open {
