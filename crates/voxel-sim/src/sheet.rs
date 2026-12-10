@@ -2283,6 +2283,10 @@ pub struct Sheeted {
     pub sheets: Sheets,
     /// A cell's edge in voxels (a multiple of 4).
     pub cell_vox: i64,
+    /// What the sheets are of, to a body in them (its weight is what
+    /// bears the body up): a material of the simulation's. 0: not said -
+    /// as heavy as water.
+    pub material: u8,
     /// No more tiles than this are kept: past it, a tile is armed only
     /// in place of a dry one - the furthest dry one from it - and with no
     /// dry one, a sheet that would run further stops at the last tile's
@@ -2478,6 +2482,7 @@ impl Sheeted {
         Self {
             sheets: Sheets::new(cfg),
             cell_vox,
+            material: 0,
             most_tiles: 1024,
             waits: true,
             arm_after: 3,
@@ -2904,6 +2909,85 @@ impl Sheeted {
         self.listed.clone()
     }
 
+    /// The liquid lying about the voxels `base..=max` - a body's window
+    /// of the world, whose corner `base` is - for the window to answer
+    /// for ([`crate::voxels::Window::lay`]): of every cell of ground
+    /// that box reaches and one more all round, where the surface
+    /// stands. None where there is nothing to say: no tile, or tiles in
+    /// which every drop is the world's own and where the world has it.
+    ///
+    /// What a cell says is what is handed over to be drawn of it
+    /// ([`SheetShot::top`]): a column's surface; over a held cell the
+    /// body's level, which is the world's to bear a body up by (its
+    /// voxels are in the world) and is here only for the cells beside
+    /// it; nothing where it is dry. And over a cell whose body has been
+    /// taken, or dug into, that the world's own liquid there is gone:
+    /// to a body there is no water in a lake that has run out, though
+    /// the world's voxels have it still.
+    ///
+    /// Asked for each body that is looked at, in the step's own time: a
+    /// lookup a tile, and some dozens of cells read where there is
+    /// anything - nothing is made for a body with no sheet near it.
+    pub fn over(&self, base: [i64; 3], max: [i64; 3]) -> Option<crate::voxels::Lying> {
+        use crate::voxels::{Lie, Lying};
+        if self.sheets.tiles.is_empty() {
+            return None;
+        }
+        let (m, n) = (self.cell_vox, TILE as i64);
+        let lo = [base[0].div_euclid(m) - 1, base[2].div_euclid(m) - 1];
+        let hi = [max[0].div_euclid(m) + 1, max[2].div_euclid(m) + 1];
+        let wide = [(hi[0] - lo[0] + 1) as usize, (hi[1] - lo[1] + 1) as usize];
+        let v = crate::VOXEL_M as f64;
+        let mut cols: Vec<Lie> = Vec::new();
+        for kz in lo[1].div_euclid(n)..=hi[1].div_euclid(n) {
+            for kx in lo[0].div_euclid(n)..=hi[0].div_euclid(n) {
+                let Some(&i) = self.sheets.index.get(&[kx, kz]) else { continue };
+                let t = &self.sheets.tiles[i];
+                if t.wet == 0 && !t.taken() {
+                    continue;
+                }
+                for cz in lo[1].max(kz * n)..=hi[1].min(kz * n + n - 1) {
+                    for cx in lo[0].max(kx * n)..=hi[0].min(kx * n + n - 1) {
+                        let c = (cx - kx * n) as usize + TILE * (cz - kz * n) as usize;
+                        if t.g[c] >= 0.5 * WALL {
+                            continue;
+                        }
+                        let (held, wet) = (t.is_held(c), t.d[c] > 0.0);
+                        let gone = !held && t.body[c] > NONE;
+                        if !held && !wet && !gone {
+                            continue;
+                        }
+                        if cols.is_empty() {
+                            cols = vec![Lie::NONE; wide[0] * wide[1]];
+                        }
+                        let up = |h: f32| (h as f64 / v - base[1] as f64) as f32;
+                        cols[(cx - lo[0]) as usize + wide[0] * (cz - lo[1]) as usize] = Lie {
+                            top: if held {
+                                up(t.body[c] + t.base)
+                            } else if wet {
+                                up(t.ground(c) + t.d[c])
+                            } else {
+                                f32::NEG_INFINITY
+                            },
+                            bed: up(t.ground(c)) - m as f32,
+                            run: [0.0; 2],
+                            sheet: wet && !held,
+                            gone,
+                        };
+                    }
+                }
+            }
+        }
+        (!cols.is_empty()).then(|| Lying {
+            cell: m as i32,
+            x0: (lo[0] * m - base[0]) as i32,
+            z0: (lo[1] * m - base[2]) as i32,
+            n: [wide[0] as i32, wide[1] as i32],
+            mat: self.material,
+            cols,
+        })
+    }
+
     /// What was last made ready to hand over ([`Sheeted::show`]).
     pub fn shown(&self) -> &[SheetShot] {
         &self.listed
@@ -3156,7 +3240,15 @@ impl Plugin for SheetPlugin {
         if sim.world.has_resource::<Sheeted>() {
             return;
         }
-        sim.world.insert_resource(Sheeted::new(self.0));
+        let mut sheeted = Sheeted::new(self.0);
+        // (What they are of: the liquid the simulation's materials have.
+        // The scenes there are have one - water; one with two would have
+        // to say which runs in sheets.)
+        if sim.world.has_resource::<crate::physics::Matters>() {
+            let matters = sim.world.resource::<crate::physics::Matters>();
+            sheeted.material = (1..=255u8).find(|&m| matters.0[m as usize].phase == crate::voxels::Phase::Liquid).unwrap_or(0);
+        }
+        sim.world.insert_resource(sheeted);
         sim.on_step(StepSet::After, |world: &mut World| {
             let dt = world.resource::<Time>().dt;
             let by_the_clock = world.has_resource::<crate::runner::RealTime>();

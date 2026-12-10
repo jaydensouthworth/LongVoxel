@@ -31,6 +31,12 @@ pub struct BodyPose {
     /// Some of it may be seen through liquid (see
     /// [`crate::physics::Sleep::wet`]).
     pub wet: bool,
+    /// ... and that liquid may be one lying in sheets, which is not in
+    /// the world's voxels - or the world's own may be gone from there,
+    /// taken by the sheets (see [`crate::physics::Soak::sheet`]): what
+    /// of the body is under water is not to be learnt from the world
+    /// alone.
+    pub sheet: bool,
 }
 
 impl BodyPose {

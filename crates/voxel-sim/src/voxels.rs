@@ -498,7 +498,34 @@ impl WorldVoxels {
                 }
             }
         }
-        Window { base: k0.map(|k| k * CHUNK), n, chunks, any_solid, any_liquid }
+        Window { base: k0.map(|k| k * CHUNK), n, chunks, any_solid, any_liquid, lying: None }
+    }
+
+    /// Is any voxel of the column over `p`, up to height `top` (voxels),
+    /// solid? Gone up through chunk by chunk: of a chunk that is all one
+    /// thing nothing is asked voxel by voxel. (For whoever asks whether a
+    /// place is under the ground or open to the sky over it: a liquid
+    /// that runs a voxel at a time, `crate::fluid`.)
+    pub fn solid_over(&mut self, p: [i64; 3], top: i64) -> bool {
+        let mut y = p[1] + 1;
+        while y <= top {
+            let key = [p[0].div_euclid(CHUNK), y.div_euclid(CHUNK), p[2].div_euclid(CHUNK)];
+            let end = ((key[1] + 1) * CHUNK - 1).min(top);
+            match &*self.chunk(key) {
+                Chunk::Solid(_) => return true,
+                Chunk::Empty | Chunk::Liquid(_) => {}
+                Chunk::Mixed(mx) => {
+                    let (x, z) = (p[0].rem_euclid(CHUNK) as usize, p[2].rem_euclid(CHUNK) as usize);
+                    for at in y..=end {
+                        if (mx.solid[at.rem_euclid(CHUNK) as usize + 16 * z] >> x) & 1 != 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            y = end + 1;
+        }
+        false
     }
 }
 
@@ -978,6 +1005,126 @@ impl Grounds {
     }
 }
 
+/// Liquid that lies over a window's ground and is not in its chunks - a
+/// sheet ([`crate::sheet`]): of each cell of ground the window reaches,
+/// and one more all round, where the liquid's surface stands and how it
+/// runs. Whoever keeps the sheets lays it over the window
+/// ([`Window::lay`]), and the window answers for it as for the world's
+/// own liquid.
+///
+/// Laid over, and not written into the chunks: a metre cell a metre
+/// deep is 4,096 voxels, and to the liquid that runs a voxel at a time
+/// (`crate::fluid`) liquid in a chunk that nobody put there is a lake's,
+/// with all of the lake behind it. A body is over a few dozen cells.
+///
+/// **The surface is the one that is drawn.** Over each voxel's column
+/// it stands where the cells about it say - taken smoothly from one
+/// cell's middle to the next, a dry cell counting as this one's height,
+/// and to the nearest voxel: `voxel-engine`'s `sheet.comp`, which reads
+/// the same heights (`crate::sheet::SheetShot::top`). What floats,
+/// floats on what is seen.
+pub struct Lying {
+    /// A cell's edge, voxels.
+    pub cell: i32,
+    /// The low corner of the first cell, voxels from the window's base
+    /// along x and z; and how many cells there are each way.
+    pub x0: i32,
+    pub z0: i32,
+    pub n: [i32; 2],
+    /// What the sheets are of.
+    pub mat: u8,
+    /// The cells, x within z.
+    pub cols: Vec<Lie>,
+}
+
+/// One cell of [`Lying`].
+#[derive(Clone, Copy, Debug)]
+pub struct Lie {
+    /// Where the liquid's surface stands over the cell, voxels up from
+    /// the window's base. Negative infinity: no liquid.
+    pub top: f32,
+    /// Nothing lower than this is of it (voxels up from the base): a
+    /// cell's edge under its ground. What is under that is a place the
+    /// sheet knows nothing of - a passage under a stream - and the
+    /// chunks answer for it.
+    pub bed: f32,
+    /// How the liquid runs, m/s along x and z.
+    pub run: [f32; 2],
+    /// The liquid is a sheet's, to be answered for from here. If not,
+    /// the surface is that of the world's own liquid, held: the chunks
+    /// have it, and it is here for the cells beside it to be drawn to.
+    pub sheet: bool,
+    /// The world's own liquid over this cell is the sheets' now - taken,
+    /// or dug into (see `crate::sheet`): what the chunks have of liquid
+    /// from the bed up is not there. (A lake that has been taken and
+    /// has run out is in the world's voxels still, at the level the
+    /// world gave it.)
+    pub gone: bool,
+}
+
+impl Lie {
+    pub const NONE: Lie = Lie { top: f32::NEG_INFINITY, bed: f32::INFINITY, run: [0.0; 2], sheet: false, gone: false };
+}
+
+impl Lying {
+    /// Of the voxel `c`, which is not solid and which the chunks say is
+    /// liquid or not (`own`): how much of a block `tall` voxels high
+    /// about its middle is in liquid (0..1), whether that is a sheet's,
+    /// and how the liquid over its cell runs.
+    ///
+    /// The world's own liquid is there by the voxel - all of the block
+    /// or none. Of a sheet the surface is known, and the block is in it
+    /// as far as that stands up it: a voxel itself (`tall` 1) is in it
+    /// or not, the surface being drawn to the voxel; a larger block by
+    /// parts (see `physics`, where a body's weight is borne up).
+    #[inline]
+    fn at(&self, c: IVec3, own: bool, tall: f32) -> (f32, bool, [f32; 2]) {
+        let all = if own { 1.0 } else { 0.0 };
+        let (x, z) = ((c.x - self.x0).div_euclid(self.cell), (c.z - self.z0).div_euclid(self.cell));
+        if x < 0 || z < 0 || x >= self.n[0] || z >= self.n[1] {
+            return (all, false, [0.0; 2]);
+        }
+        let me = &self.cols[(x + self.n[0] * z) as usize];
+        if (c.y as f32) < me.bed {
+            return (all, false, [0.0; 2]);
+        }
+        if own && !me.gone {
+            return (1.0, false, me.run);
+        }
+        if !me.sheet {
+            return (0.0, false, me.run);
+        }
+        let low = c.y as f32 + 0.5 - 0.5 * tall;
+        (((self.surface(c, x, z, me) - low) / tall).clamp(0.0, 1.0), true, me.run)
+    }
+
+    /// The height the surface is drawn at over the column of voxel `c`,
+    /// which is in the cell `x`, `z` (`me`): voxels up from the base,
+    /// a whole number of them.
+    #[inline]
+    fn surface(&self, c: IVec3, x: i32, z: i32, me: &Lie) -> f32 {
+        // where in the cell the column's middle is, from the cell's own:
+        // the four cells' middles about it, weighed
+        let per = self.cell as f32;
+        let f = [
+            ((c.x - self.x0 - x * self.cell) as f32 + 0.5) / per - 0.5,
+            ((c.z - self.z0 - z * self.cell) as f32 + 0.5) / per - 0.5,
+        ];
+        let o = [if f[0] < 0.0 { -1 } else { 0 }, if f[1] < 0.0 { -1 } else { 0 }];
+        let w = [f[0] - o[0] as f32, f[1] - o[1] as f32];
+        let h = |dx: i32, dz: i32| {
+            let (ax, az) = (x + o[0] + dx, z + o[1] + dz);
+            if ax < 0 || az < 0 || ax >= self.n[0] || az >= self.n[1] {
+                return me.top;
+            }
+            let t = self.cols[(ax + self.n[0] * az) as usize].top;
+            if t > f32::NEG_INFINITY { t } else { me.top }
+        };
+        let (a, b) = (h(0, 0) + (h(1, 0) - h(0, 0)) * w[0], h(0, 1) + (h(1, 1) - h(0, 1)) * w[0]);
+        (a + (b - a) * w[1] + 0.5).floor()
+    }
+}
+
 /// A box of the world's voxels. Cells are named from its corner
 /// ([`Window::base`], in voxel coordinates); a cell outside it is empty.
 pub struct Window {
@@ -986,9 +1133,55 @@ pub struct Window {
     chunks: Vec<Arc<Chunk>>,
     pub any_solid: bool,
     pub any_liquid: bool,
+    /// Liquid lying in sheets about it, if any has been laid over it.
+    lying: Option<Box<Lying>>,
 }
 
 impl Window {
+    /// Lay liquid that lies in sheets over the window: from now on it
+    /// answers for that too.
+    pub fn lay(&mut self, lying: Lying) {
+        self.any_liquid |= lying.cols.iter().any(|l| l.sheet);
+        self.lying = Some(Box::new(lying));
+    }
+
+    /// Has liquid lying in sheets been laid over it?
+    pub fn sheeted(&self) -> bool {
+        self.lying.is_some()
+    }
+
+    /// The liquid the cell `c` is in, if it is in any: what it is of,
+    /// how it runs (m/s along x and z; the world's own liquid in its
+    /// voxels stands still, but for where a sheet draws on it), and
+    /// whether it is a sheet's.
+    #[inline]
+    pub fn in_liquid(&self, c: IVec3) -> Option<(u8, [f32; 2], bool)> {
+        self.immersed(c, 1.0).map(|(_, mat, run, sheet)| (mat, run, sheet))
+    }
+
+    /// As [`Window::in_liquid`], of a block `tall` voxels high about the
+    /// middle of the cell `c`: first, how much of it is in the liquid,
+    /// 0..1 (none: `None`). In the world's own liquid it is all of it or
+    /// none, by the cell; in a sheet's, as far as the surface stands up
+    /// the block ([`Lying`]).
+    #[inline]
+    pub fn immersed(&self, c: IVec3, tall: f32) -> Option<(f32, u8, [f32; 2], bool)> {
+        let own = match self.at(c)? {
+            (Chunk::Solid(_), ..) => return None,
+            (Chunk::Liquid(m), ..) => *m,
+            (Chunk::Empty, ..) => 0,
+            (Chunk::Mixed(m), row, x) => {
+                if (m.solid[row] >> x) & 1 != 0 {
+                    return None;
+                }
+                if (m.liquid[row] >> x) & 1 != 0 { m.mats[x + 16 * row] } else { 0 }
+            }
+        };
+        let Some(l) = &self.lying else { return (own != 0).then_some((1.0, own, [0.0; 2], false)) };
+        let (part, sheet, run) = l.at(c, own != 0, tall);
+        (part > 0.0).then(|| (part, if sheet { l.mat } else { own }, run, sheet))
+    }
+
     #[inline]
     fn at(&self, c: IVec3) -> Option<(&Chunk, usize, usize)> {
         let (kx, ky, kz) = (c.x >> 4, c.y >> 4, c.z >> 4);
@@ -1008,8 +1201,13 @@ impl Window {
         }
     }
 
+    /// Is the cell in liquid - the world's own, or a sheet's that has
+    /// been laid over the window?
     #[inline]
     pub fn liquid(&self, c: IVec3) -> bool {
+        if self.lying.is_some() {
+            return self.in_liquid(c).is_some();
+        }
         match self.at(c) {
             Some((Chunk::Liquid(_), ..)) => true,
             Some((Chunk::Mixed(m), row, x)) => (m.liquid[row] >> x) & 1 != 0,
@@ -1020,6 +1218,9 @@ impl Window {
     /// Material of a solid or liquid cell; 0 for an empty one.
     #[inline]
     pub fn material(&self, c: IVec3) -> u8 {
+        if self.lying.is_some() && !self.solid(c) {
+            return self.in_liquid(c).map_or(0, |l| l.0);
+        }
         match self.at(c) {
             Some((Chunk::Solid(m), ..)) | Some((Chunk::Liquid(m), ..)) => *m,
             Some((Chunk::Mixed(m), row, x)) => m.mats[x + 16 * row],

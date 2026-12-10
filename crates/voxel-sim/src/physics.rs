@@ -165,6 +165,33 @@ pub struct Sleep {
     pub wet: bool,
 }
 
+/// What of a body was in liquid when it was last looked at. Kept by the
+/// step for every body that has been in any, or had liquid lying in
+/// sheets about it ([`crate::sheet`]); a body that has not, has none.
+///
+/// Apart from [`Sleep`], which is made anew whenever a body is woken:
+/// this is not to be forgotten then. A body asleep is asked twice a
+/// second whether the liquid about it stands as it did (`part`) - a
+/// sheet has no voxels of the world's to change, and nobody else would
+/// tell it that a wave has come or its pond has run out.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Soak {
+    /// The share of it that is in liquid, 0..1.
+    pub part: f32,
+    /// Liquid lying in sheets was about it - or a body of the world's
+    /// that the sheets have taken, whether any of it is left there or
+    /// not. (For whoever draws it: such liquid is not in the world's
+    /// voxels, and what of the world's is there may be gone.)
+    pub sheet: bool,
+    /// `part` is of the body as it lies asleep: found at the first step
+    /// it is asleep in. (Until then it is of the body as it was at the
+    /// start of its last step awake - a hair from where it came to
+    /// rest, and a crate afloat has a layer of its voxels at the
+    /// surface: asked against that, it was woken twice a second by a
+    /// pond that had not moved.)
+    pub lain: bool,
+}
+
 /// Everything a body needs, to spawn one with.
 pub struct BodyBundle {
     pub body: RigidBody,
@@ -222,6 +249,7 @@ impl crate::app::Plugin for PhysicsPlugin {
         sim.world.register::<PrevPose>();
         sim.world.register::<Velocity>();
         sim.world.register::<Sleep>();
+        sim.world.register::<Soak>();
         sim.world.register::<Joint>();
         sim.on_step(StepSet::Physics, step);
         sim.on_extract(extract);
@@ -245,6 +273,10 @@ const SLOP: f32 = 0.004;
 const PUSH_MAX: f32 = 3.0;
 /// A blow slower than this does not bounce, m/s.
 const BOUNCE_MIN: f32 = 1.0;
+/// A body asleep is woken when the share of it that is in liquid is
+/// this much more or less than when it fell asleep: a voxel's rise or
+/// fall of the surface about a crate (a twelfth of it).
+const WAKE_PART: f32 = 0.06;
 
 #[derive(Clone, Copy)]
 struct Contact {
@@ -409,6 +441,8 @@ pub(crate) struct Solid {
     /// Fraction of speed and spin lost a second to air and liquid.
     drag: f32,
     spin_drag: f32,
+    /// The share of it that is in liquid (as [`Soak::part`]).
+    part: f32,
 }
 
 impl Solid {
@@ -785,40 +819,72 @@ fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
     }
 }
 
-/// Lift and drag of the liquid a body is in, and the drag of the air.
+/// Lift and drag of the liquid a body is in - the world's own, in its
+/// voxels, or a sheet's laid over the window (`Window::lay`) - and the
+/// drag of the air.
 fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) {
     b.lift = Vec3::ZERO;
     b.twist = Vec3::ZERO;
     b.drag = cfg.air_drag;
     b.spin_drag = cfg.spin_drag;
+    b.part = 0.0;
     if !win.any_liquid {
         return;
     }
     let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
     let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(b.rot);
-    let (mut force, mut torque, mut wet) = (Vec3::ZERO, Vec3::ZERO, 0u32);
+    let (mut force, mut torque, mut wet) = (Vec3::ZERO, Vec3::ZERO, 0f32);
+    // Each of the points its volume is felt at stands for a block of it,
+    // so many voxels high. In the world's own liquid the block is in or
+    // out with its middle voxel; in a sheet's, whose surface is known,
+    // as much of it as is under that (`Window::immersed`). (All or
+    // nothing, a crate afloat has a layer of its points at the surface,
+    // a sixth of its lift on and off: it rocks there for as long as
+    // anyone looks, and never falls asleep - as it does on a lake's own
+    // water still.)
+    let tall = sample_tall(&b.shape);
     for p in &b.shape.samples {
         let w = rot * *p;
         let cell = (org + w / VOXEL_M).floor().as_ivec3();
-        if !win.liquid(cell) {
-            continue;
-        }
-        let rho = matters.0[win.material(cell) as usize].density;
-        let f = -cfg.gravity * (rho * b.shape.sample_volume);
+        let Some((share, mat, _, _)) = win.immersed(cell, tall) else { continue };
+        // (a sheet whose keeper has not said what it is of: water)
+        let rho = if mat == 0 { 1000.0 } else { matters.0[mat as usize].density };
+        let f = -cfg.gravity * (rho * b.shape.sample_volume * share);
         force += f;
         torque += w.cross(f);
-        wet += 1;
+        wet += share;
     }
-    if wet == 0 {
+    if wet == 0.0 {
         return;
     }
-    let part = wet as f32 / b.shape.samples.len() as f32;
+    let part = wet / b.shape.samples.len() as f32;
+    b.part = part;
     b.lift = force * b.inv_mass;
     b.twist = b.inv_i * torque;
     // water takes most of a body's speed in a second, and of its spin
     b.drag += 2.5 * part;
     b.spin_drag += 2.5 * part;
+}
+
+/// How many voxels high the block is that each of a shape's sample
+/// points stands for.
+fn sample_tall(shape: &VoxelShape) -> f32 {
+    (shape.sample_volume.cbrt() / VOXEL_M).max(1.0)
+}
+
+/// The share of a body that is in liquid, as the window has it (as
+/// [`immerse`] finds it).
+fn wet_part(pos: DVec3, rot: Quat, shape: &VoxelShape, win: &Window) -> f32 {
+    if !win.any_liquid || shape.samples.is_empty() {
+        return 0.0;
+    }
+    let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
+    let org = (pos / VOXEL_M as f64 - base).as_vec3();
+    let rot = Mat3::from_quat(rot);
+    let tall = sample_tall(shape);
+    let wet: f32 = shape.samples.iter().filter_map(|p| win.immersed((org + rot * *p / VOXEL_M).floor().as_ivec3(), tall)).map(|l| l.0).sum();
+    wet / shape.samples.len() as f32
 }
 
 #[derive(Default)]
@@ -851,6 +917,10 @@ fn step(world: &mut World) {
     let mut prevs = world.write::<PrevPose>();
     let mut vels = world.write::<Velocity>();
     let mut sleeps = world.write::<Sleep>();
+    let mut soaks = world.write::<Soak>();
+    // (liquid lying in sheets, as their last step left it: it is not in
+    // the world's voxels, and is laid over each body's window of them)
+    let sheets = world.has_resource::<crate::sheet::Sheeted>().then(|| world.resource::<crate::sheet::Sheeted>());
     let subs = cfg.substeps.max(1);
     let h = dt / subs as f32;
     let step_no = world.resource::<Time>().step;
@@ -901,6 +971,7 @@ fn step(world: &mut World) {
             twist: Vec3::ZERO,
             drag: 0.0,
             spin_drag: 0.0,
+            part: 0.0,
         };
         b.turned();
         // how far its fastest point goes in a step, in voxels: more than
@@ -943,27 +1014,56 @@ fn step(world: &mut World) {
     let round = |b: &Solid| about(b.pos, b.rot, b.lin, b.ang, &b.shape, dt);
     // (a body asleep is looked at twice a second, for liquid that has
     // come to stand about it since: see `Sleep::wet`)
-    let looked = |b: &Solid| !b.asleep || (b.id as u64).wrapping_add(step_no) % 32 == 0;
-    let boxes: Vec<([i64; 3], [i64; 3])> = sc.bodies.iter().filter(|b| looked(b)).map(round).collect();
+    // (... and at once when it has just fallen asleep where liquid lies
+    // in sheets: how much of it is in liquid as it lies is what it is
+    // asked again from then on - see `Soak::lain`)
+    let looked = |b: &Solid, soak: Option<&Soak>| {
+        !b.asleep || (b.id as u64).wrapping_add(step_no) % 32 == 0 || soak.is_some_and(|s| s.sheet && !s.lain)
+    };
+    let boxes: Vec<([i64; 3], [i64; 3])> =
+        sc.bodies.iter().zip(&sc.entities).filter(|(b, e)| looked(b, soaks.get(**e))).map(|(b, _)| round(b)).collect();
     voxels.prepare(&boxes);
     sc.windows.clear();
     for (b, &e) in sc.bodies.iter_mut().zip(&sc.entities) {
-        if !looked(b) {
+        if !looked(b, soaks.get(e)) {
             sc.windows.push(None);
             continue;
         }
         let (min, max) = round(b);
-        let win = voxels.window(min, max);
+        let mut win = voxels.window(min, max);
+        if let Some(lying) = sheets.as_ref().and_then(|s| s.over(win.base, max)) {
+            win.lay(lying);
+        }
         if let Some(sleep) = sleeps.get_mut(e) {
             sleep.wet = win.any_liquid;
         }
+        let was = soaks.get(e).copied();
         if b.asleep {
+            // Asleep, and the liquid about it stands otherwise than it
+            // did - a sheet has come to it, a wave is passing under it,
+            // the pond it floated on has run out: it is woken. (Asked
+            // only where sheets are or were: liquid in the world's own
+            // voxels wakes what is near when it changes, `fluid`.)
+            if win.sheeted() || was.is_some_and(|s| s.sheet) {
+                let part = wet_part(b.pos, b.rot, &b.shape, &win);
+                match was {
+                    // (the first look at it since it fell asleep: as it lies)
+                    Some(s) if s.sheet && !s.lain => {
+                        soaks.insert(e, Soak { part, lain: true, ..s });
+                    }
+                    _ => b.wake = (part - was.map_or(0.0, |s| s.part)).abs() > WAKE_PART,
+                }
+            }
             sc.windows.push(None);
             continue;
         }
         immerse(b, &win, &matters, &cfg);
+        if b.part > 0.0 || win.sheeted() || was.is_some() {
+            soaks.insert(e, Soak { part: b.part, sheet: win.sheeted(), lain: false });
+        }
         sc.windows.push(Some(win));
     }
+    drop(sheets);
 
     // which bodies may touch this step: balls round each, swept along x
     sc.order.clear();
@@ -1230,9 +1330,26 @@ impl Lies {
 /// body asleep is not stepped, and one that lay on another body may have
 /// nothing under it now.
 pub fn lies(voxels: &mut WorldVoxels, pose: &Pose, shape: &VoxelShape) -> Lies {
+    lies_among(voxels, None, pose, shape)
+}
+
+/// [`lies`], asked of a simulation's world: with the liquid that lies
+/// in sheets there, if it has any ([`crate::sheet`]). A thing afloat on
+/// a stream is in liquid, and one on the bed of a lake that has been
+/// taken and has run out is in none, though the world's voxels say
+/// otherwise of both.
+pub fn lies_in(world: &World, pose: &Pose, shape: &VoxelShape) -> Lies {
+    let sheets = world.has_resource::<crate::sheet::Sheeted>().then(|| world.resource::<crate::sheet::Sheeted>());
+    lies_among(&mut world.resource_mut::<WorldVoxels>(), sheets.as_deref(), pose, shape)
+}
+
+fn lies_among(voxels: &mut WorldVoxels, sheets: Option<&crate::sheet::Sheeted>, pose: &Pose, shape: &VoxelShape) -> Lies {
     let c = pose.pos / VOXEL_M as f64;
     let (lo, hi) = about(pose.pos, pose.rot, Vec3::ZERO, Vec3::ZERO, shape, 0.0);
-    let win = voxels.window(lo, hi);
+    let mut win = voxels.window(lo, hi);
+    if let Some(lying) = sheets.and_then(|s| s.over(win.base, hi)) {
+        win.lay(lying);
+    }
     let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
     let org = (c - base).as_vec3();
     let rot = Mat3::from_quat(pose.rot);
@@ -1345,6 +1462,7 @@ fn extract(world: &mut World) {
     let mut out = world.resource_mut::<SnapshotOut>();
     let (shapes, poses, prevs, sleeps) =
         (world.read::<RigidBody>(), world.read::<Pose>(), world.read::<PrevPose>(), world.read::<Sleep>());
+    let soaks = world.read::<Soak>();
     // (liquid on the move may stand in the air between the eye and a
     // body that is dry)
     let loose = world.has_resource::<crate::fluid::Flow>() && world.resource::<crate::fluid::Flow>().awake() > 0;
@@ -1365,6 +1483,7 @@ fn extract(world: &mut World) {
             radius: body.shape.radius,
             cut: body.cut,
             wet: sleep.wet || loose,
+            sheet: soaks.get(e).is_some_and(|s| s.sheet),
         });
     }
 }
