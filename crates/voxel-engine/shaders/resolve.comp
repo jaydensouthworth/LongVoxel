@@ -266,7 +266,10 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
 // showed it then. (A function of its own, and four taps: folded into
 // fetchHistory it cost every pixel 5% more, mirror or not, and a mirror
 // image on rippled water has no fine detail to lose.)
-vec4 fetchMirror(vec3 dir, float t, float tImage, vec2 pixCenter, vec2 res, out float motion) {
+// `room`: how far from that level (voxels) what the pixel found was
+// looking at may have stood - half a voxel, but for a pixel not traced
+// beside liquid that lies in sheets (see there).
+vec4 fetchMirror(vec3 dir, float t, float tImage, float room, vec2 pixCenter, vec2 res, out float motion) {
     const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
     motion = 0.0;
     vec2 pp;
@@ -288,7 +291,7 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, vec2 pixCenter, vec2 res, out 
     float tp = imageLoad(tPrev, nearest).r;
     float level = dir.y * t + dv.y;
     vec3 pr = prevRay(vec2(nearest) + 0.5, res);
-    if (tp > 1e29 || abs(pr.y * tp - level) > 0.5 + 0.0006 * (t + tp)) return NONE;
+    if (tp > 1e29 || abs(pr.y * tp - level) > room + 0.0006 * (t + tp)) return NONE;
     if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
         return imageLoad(colorPrev, nearest);
     }
@@ -370,7 +373,7 @@ void main() {
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
             if (tImage > 0.0) {
-                h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
+                h = fetchMirror(dir, tEst, tImage, 0.5, pixCenter, res, motion);
                 // What stands in rippled water changes as the water goes
                 // by, though the thing mirrored be at rest on the screen
                 // - a far mountain seen from a camera moving along a lake
@@ -389,9 +392,11 @@ void main() {
             }
         }
         // (what the sample says of itself beside its colour: 1 - it is of
-        // something the wind moves; 2 - it is seen through gas)
+        // something the wind moves; 2 - it is seen through gas; 4 -
+        // through liquid lying in a sheet that is changing)
+        // (the first, whatever else is said: is the number odd)
         bool throughGas = ray.a > 1.5;
-        if (ray.a - (throughGas ? 2.0 : 0.0) > 0.5 && pc.cloudN.z > 0.0) {
+        if (fract(ray.a * 0.5) > 0.25 && pc.cloudN.z > 0.0) {
             motion = max(motion, swayMotion(ro, dir, tEst));
         }
 
@@ -423,6 +428,17 @@ void main() {
             // two thirds of each sample - a puff at rest flickered with
             // its samples: 1.2% of the picture by more than 2/255 a
             // frame for 0.15%.)
+            // Nor is liquid that runs in a sheet, while what is drawn of
+            // it changes: the shading pass says the same of a sample of
+            // that (whoever simulates the sheet says when: a tile's
+            // `runs` - not of a stream that flows as it flowed a moment
+            // ago, which is drawn the same and is to stand as still as a
+            // lake). Its history is of where its surface stood: a flood's
+            // front crossing dry ground, or a level falling, was a
+            // cross-fade twenty-five samples long - a second and a half
+            // with a sixteenth of the image traced a frame. (It is the
+            // same thing to ask of a pixel's history: `throughGas` is
+            // true of either.)
             if (throughGas) aMin = max(aMin, GAS_FRESH);
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
@@ -512,6 +528,7 @@ void main() {
                 // frame, with the camera still - at a sixteenth of the
                 // image traced, 30,000 pixels of a lake a frame, each one
                 // sample and no more. That was noise in a still picture.)
+                float spread = 0.0;
                 if (dir.y < -1e-4) {
                     vec2 k = 2.0 / res;
                     float level = 1e30;
@@ -525,8 +542,28 @@ void main() {
                         tFirst = level / dir.y;
                         tEst = tFirst;
                     }
+                    // (While liquid lies in sheets, the lowest of the four
+                    // is not always the surface: a sheet on a hillside
+                    // ends over ground lower than itself. As far as the
+                    // four stand apart, to so many voxels, is room for
+                    // what the pixel found to have been looking at too.
+                    // Without it the pixels along the far edge of every
+                    // pool on a slope had no history, and were traced
+                    // again out of turn every frame: an outline that
+                    // flashed with the camera and the water both at rest
+                    // - 0.28% of the picture by more than 8/255 a frame,
+                    // for 0.01% with it.)
+                    // (Worked out apart, and only then: with no sheet in
+                    // the world the lowest is found as it always was, and
+                    // the benchmark flight - a lake in it - takes this
+                    // pass the same 0.567 ms.)
+                    if (pc.sheetN.x > 0.5) {
+                        float most = max(max(cameraRay(vec2(u1.x, -u1.y)).y * t1, cameraRay(vec2(u2.x, -u2.y)).y * t2),
+                                         max(cameraRay(vec2(u3.x, -u3.y)).y * t3, cameraRay(vec2(u4.x, -u4.y)).y * t4));
+                        spread = min(most - level, 8.0);
+                    }
                 }
-                h = fetchMirror(dir, tFirst, tImage, pixCenter, res, motion);
+                h = fetchMirror(dir, tFirst, tImage, 0.5 + spread, pixCenter, res, motion);
                 // ... and with the camera moving, what it showed is held
                 // to what the four samples of this frame beside it show:
                 // where they are all sky it is not still mountain. (Its
@@ -574,7 +611,13 @@ void main() {
         if (h.a >= 0.0) {
             col = h.rgb;
             count = h.a;
-            if (pc.gasN.x > 0.0
+            // (... or are of liquid in a sheet that is changing, or of the
+            // ground it lies on: sheet.comp sets the same bit. Is there
+            // gas, or a sheet: asked as one number. As "this or that" it
+            // was 0.008 ms of the benchmark flight, which has neither -
+            // 0.565 -> 0.573 ms of this pass, three pairs - and as it is
+            // here, nothing: 0.566 for 0.566.)
+            if (pc.gasN.x + pc.sheetN.x > 0.25
                 && ((floatBitsToUint(t1) | floatBitsToUint(t2) | floatBitsToUint(t3) | floatBitsToUint(t4)) & 1u) != 0u) {
                 // Where the samples beside this pixel are seen through
                 // gas, what it showed is held to what they show now - to
@@ -600,6 +643,23 @@ void main() {
                 vec3 lo = min(min(c1, c2), min(c3, c4));
                 vec3 hi = max(max(c1, c2), max(c3, c4));
                 vec3 room = 0.5 * (hi - lo) + 1.5 / 255.0;
+                // (Where none of the four is seen through gas it is a
+                // sheet's doing, and the room is wider: what is to be
+                // caught there is a pixel that still shows water where
+                // the ground is now, or ground where the water is - not
+                // the fine things water mirrors, which at the gas's room
+                // were smeared, and flickered at twice as many pixels.
+                // Which it is, a sample's depth says in the bit above
+                // its lowest: set for a sheet, clear for gas. Asked of
+                // whether there was gas anywhere in the scene, one puff
+                // of smoke across a valley took the wider room from every
+                // stream in it. And asked of what the four samples say
+                // beside their colours, read here already, this pass
+                // took 0.577 ms of the benchmark flight for 0.568 - which
+                // has neither gas nor sheet, and never comes here.)
+                if (!any(equal(uvec4(floatBitsToUint(t1), floatBitsToUint(t2), floatBitsToUint(t3), floatBitsToUint(t4)) & 3u, uvec4(1u)))) {
+                    room = (hi - lo) + 16.0 / 255.0;
+                }
                 col = clamp(col, lo - room, hi + room);
             }
         } else {

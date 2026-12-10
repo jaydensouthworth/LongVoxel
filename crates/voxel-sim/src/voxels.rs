@@ -669,6 +669,13 @@ impl Grounds {
         let mut liquid = Vec::with_capacity(n[0] * n[1]);
         let mut left = Vec::with_capacity(n[0] * n[1]);
         let mut tops: Vec<i64> = Vec::with_capacity(per * per);
+        // (a cell's quarter-metre columns, those nearest its middle first:
+        // see where a cell's ground is asked again, below)
+        let mut order: Vec<(usize, usize)> = (0..per * per).map(|i| (i % per, i / per)).collect();
+        order.sort_by_key(|&(dx, dz)| {
+            let m = per as i64 - 1;
+            (2 * dx as i64 - m).pow(2) + (2 * dz as i64 - m).pow(2)
+        });
         for cz in 0..n[1] {
             for cx in 0..n[0] {
                 let mut level = i64::MIN;
@@ -692,7 +699,44 @@ impl Grounds {
                 let quartile = tops[(tops.len() - 1) / 4];
                 let open = tops.iter().take_while(|&&t| t <= quartile + 8).count();
                 let of = if open * 2 >= tops.len() { &tops[..open] } else { &tops[..] };
-                let height = of.iter().map(|&t| t as f64).sum::<f64>() / of.len() as f64 * v;
+                let mut height = of.iter().map(|&t| t as f64).sum::<f64>() / of.len() as f64 * v;
+                // That is where the ground is to a quarter of a metre, as
+                // the source draws it at a quarter of a metre: and a
+                // source's coarse cell is filled if anything in it may be
+                // (`VoxelSource`) - its foot under the ground, and in the
+                // test scene under the grass that stands on the ground.
+                // Taken as it came, the ground under a sheet was found
+                // 40-46 cm higher than the voxels that are drawn (over a
+                // meadow, `LV_TOPS_CHECK=1 voxel --sheet-truth
+                // 29986,30788`; never less than 8 cm), and a film of
+                // water was drawn standing that high over the grass, in
+                // stripes down a slope. So the ground of a cell is asked
+                // again of the voxels themselves: of the quarter-metre
+                // column nearest the cell's middle that stands where most
+                // of its open columns do, and of the one across the
+                // middle from it (on a slope two columns to one side of
+                // the middle are both higher than it, or both lower) -
+                // 32 voxel columns, a voxel at a time. Not under deep
+                // water of the world's own: a lake's bed a third of a
+                // metre out is nothing to a column of water metres deep,
+                // and a lake is hundreds of tiles.
+                let deep_under = level != i64::MIN && level as f64 * v - height > 1.0;
+                if !deep_under && quartile != i64::MIN {
+                    let most = of[of.len() / 2];
+                    let at = |dx: usize, dz: usize| (cx * per + dx) + fx * (cz * per + dz);
+                    let stands = |dx: usize, dz: usize| g[at(dx, dz)] != i64::MIN && (g[at(dx, dz)] - most).abs() <= 4;
+                    if let Some(&(dx, dz)) = order.iter().find(|&&(dx, dz)| stands(dx, dz)) {
+                        let across = (per - 1 - dx, per - 1 - dz);
+                        let both = stands(across.0, across.1) && across != (dx, dz);
+                        let (mut sum, mut asked) = (0f64, 0u32);
+                        for (dx, dz) in [(dx, dz), across].into_iter().take(if both { 2 } else { 1 }) {
+                            let (qx, qz) = (x0 + 4 * (cx * per + dx) as i64, z0 + 4 * (cz * per + dz) as i64);
+                            sum += self.column_top(qx, g[at(dx, dz)], qz);
+                            asked += 1;
+                        }
+                        height = sum / asked as f64 * v;
+                    }
+                }
                 ground.push(height as f32);
                 // (a body of the world's stands over the cell if it stands
                 // over any of it and the cell's ground is under its surface:
@@ -711,6 +755,38 @@ impl Grounds {
             }
         }
         (ground, liquid, left)
+    }
+
+    /// How high, in the mean over the sixteen voxel columns of the
+    /// quarter-metre column at `qx`, `qz`, the ground stands (voxels):
+    /// the source's coarse cells say no higher than `top`, and its voxels
+    /// are asked from the cell under that down - three cells at the most,
+    /// which is as far as a coarse cell that stands for what grows on the
+    /// ground stands over the ground.
+    fn column_top(&self, qx: i64, top: i64, qz: i64) -> f64 {
+        let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+        let mut found = [i64::MIN; 16];
+        let mut left = 16;
+        let mut y = top;
+        for _ in 0..3 {
+            y -= 4;
+            let mask = self.source.sample_block([qx, y, qz], 1, &mut mats, &mut normal);
+            for (c, f) in found.iter_mut().enumerate().filter(|(_, f)| **f == i64::MIN) {
+                for cy in (0..4usize).rev() {
+                    let bit = (c & 3) + 4 * cy + 16 * (c >> 2);
+                    if (mask >> bit) & 1 == 1 && self.phase[mats[bit] as usize] == Phase::Solid {
+                        *f = y + cy as i64 + 1;
+                        left -= 1;
+                        break;
+                    }
+                }
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        // (a voxel column with none of it so far down: no higher than that)
+        found.iter().map(|&f| if f == i64::MIN { y } else { f } as f64).sum::<f64>() / 16.0
     }
 
     /// One four-metre column of the world, looked through from the top
