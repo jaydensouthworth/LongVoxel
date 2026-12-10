@@ -1,0 +1,495 @@
+## summary
+Read-only review of how physics, the voxel fluid, rubble and gases meet the new sheets. Nothing was built or run; every claim is from reading the code.
+
+1. Today nothing but the renderer reads a sheet. A body feels liquid only through `Window::liquid/material`, which are bit tests on cached chunks (voxels.rs:647-693; immerse, physics.rs:670-703). A crate dropped in a spring's stream gets no lift, drag or push, and `Sleep::wet` stays false (physics.rs:821-823).
+2. The step order already gives "physics sees the sheet of the step before". Physics runs in `StepSet::Physics` (physics.rs:214). Soft, gas, rubble, flow and sheet run in `StepSet::After` in the order added (data.rs:255-261, scene_sim.rs:300-318), sheet last (sheet.rs:750).
+3. In the app a dug shore never reaches the sheets. `sheet::disturbed` is called only from `fluid::world_changed` (fluid.rs:534), which only tests call (tests.rs:677, 693). `Change::apply` calls `physics::world_changed`, `gas::world_changed` and `fluid::disturbed(_ball)` (scene_sim.rs:216-225). So a breach is still let out by fluid.rs alone: at most 2^21 voxels = 512 m3 ever, 4096 voxels a step at 30 Hz = 30 m3/s (fluid.rs:98-99). Sheets start only from springs.
+4. Once that is wired, water would be let out or made twice by three paths:
+   - the body branch of `Flow::step` (fluid.rs:277-323) beside `fixed` cells that feed the sheet (sheet.rs:343-355);
+   - the `Flood` of `disturbed_ball` (fluid.rs:181-200) filling a crater the sheet is also filling;
+   - `WorldVoxels::tops` taking any liquid voxel for "a body of the world's". Over an edit layer a quarter-metre cell holding one poured voxel reads as water (edit.rs:965-972), so a puddle over half a cell is armed as an endless reservoir (voxels.rs:399-408).
+5. `--spring-test` adds `SheetPlugin` twice (scene_sim.rs:318, then main.rs:539). `insert_resource` replaces the resource and both step closures stay, so every sim step runs two sheet steps and pours each spring twice. Its figures are for a 6 m3/s spring at double speed, with `step_ms` showing one of the two steps.
+6. Rubble and fallen trees written back as ground do not tell the sheets (rubble.rs:381-388, 238-239). When they do, `Sheeted::step` re-arms a whole 64 m tile per box with no dedup (sheet.rs:645-662); eight pieces a step would be eight full re-arms.
+7. Bearing on "the simulated water looks different":
+   - body.frag finds water over a body by walking the tree (`traceThrough`, body.frag:340-346) and discards when it finds none, so what lies under a sheet's surface is not drawn at all;
+   - sheet.comp does not bend the ray at the surface (sheet.comp:26-27), while tree water does;
+   - still sheet water is never made lake water again.
+
+The plan below costs per body and per dig, never per wet cell.
+
+## recommendation
+**Design: `Sheeted` stays the one owner of sheet water; the others read it.**
+
+**(1) Window.** After `voxels.window(..)`, physics asks `Sheeted::over(base, max)` for a small overlay (`Lying`): one `Lie {top, bed, run}` per sheet cell under that body, plus one cell of rim. `Window::liquid/material` and a new `Window::in_liquid` answer from chunk bits OR the overlay.
+- The surface is computed exactly as sheet.comp draws it (between four cell middles, a dry one counting as this one's height, rounded to the voxel; sheet.comp:176-200), so a body floats on what is seen.
+- No chunk is copied or patched; no Arc or lock. `Sheeted` is read in `StepSet::Physics` and written in `StepSet::After`.
+- Arming moves to `StepSet::Control`, so a tile dug under is re-armed before the bodies step and before Flow's step of the same sim step.
+
+**(2) Push.** `Sheets::run_at(tile, cell)` derives a velocity lazily from the pipe fluxes: net flow through two opposite faces, halved, over cell width times depth. In `immerse` the liquid's drag pulls toward the liquid's own speed, not toward rest: `lin = (lin + wash*h) / (1 + h*drag)`, with `wash = 2.5 * carry * sum(u) / samples` and `carry = min(1, rho_liquid / rho_body)`. Flotsam goes with the stream; stone on the bed mostly stays. A cross-product term turns a log lying across a shear. Fixed (lake) cells carry `run` too, so a crate at a breach is drawn out.
+
+**(3) Ownership.** Over an armed tile, what is in the open (not `fixed`, at or above the cell's ground less a quarter metre) is the sheet's. Flow keeps loose liquid and whatever a height field cannot see: pits in a lake bed, holes cut in the lake, passages, sub-cell trenches.
+- `Flow::step`, body branch: makes no voxel in an open place.
+- `Flow::step`, loose branch: a voxel a sheet stands over is removed and poured into the sheet (conserving).
+- `Flow::disturbed_ball`: starts no `Flood` when the ball's top is above the head and the sheets can take the ground. A hollow wholly under the surface still floods as a shape.
+- `disturbed`, `flood`, `head`, `look`, `wake`: unchanged.
+- Arming takes liquid for a body only if `Flow::body_at` says so (own, fed, or a filled flood).
+
+**(4) A body going in.** It shoulders its newly immersed volume from its cell into the four beside it (`Sheets::shoulder`), conserving; the pipe model makes the ring. Only when more than a centimetre of a cell's depth changes in one step, so a riding crate does not keep a tile awake. Settled rubble re-arms the cells under it, which lifts the sheet there for free.
+
+**Rejected alternatives**
+- Patching sheet water into chunks with `WorldVoxels::patch`: `Flow::head` takes any liquid voxel absent from the edit layer as the world's own with an endless head (fluid.rs:443-446), so sheet water would become a lake; and a metre cell a metre deep is 4096 voxel patches.
+- Sharing tile arrays into windows as `Arc<[f32]>`: puts cross-tile lookups in `Window`'s hot path; copying a few dozen columns per wet body is cheaper.
+- Physics asking `Sheeted` per sample: a hash lookup per sample, up to about 256 a body.
+- Storing a velocity field per tile every step: costs per wet cell (about 32 MB at 1024 tiles) for something only wet bodies read.
+- Persistent displacement (raise the bed by immersed volume): exact, but needs per-cell state for sleeping bodies and re-waking.
+- Letting Flow pour into the sheet where a trench meets the open: the low side of every sloping shore cell looks like a trench, so it would be a second phantom inflow along the whole shore.
+- Keeping the Flood for open craters with the sheet standing down inside the ball: loses the rush through the breach, which is what "at scale" is for.
+
+**Critical files**
+- /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/voxels.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/physics.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/fluid.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+
+## steps
+--- steps 1
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/voxels.rs
+  [where] Window (647-693); window() constructor (641)
+  [change] Add the overlay and make Window answer for it. `window()` sets `lying: None`.
+
+```rust
+/// Liquid lying over a window's ground that is not in its chunks - a
+/// sheet (see [`crate::sheet`]): over each cell of it the window reaches
+/// (and one more all round), how high it stands and how it runs.
+pub struct Lying {
+    /// A cell's edge (voxels); the first cell's low corner from the
+    /// window's base (x, z); cells along x and z; what it is of.
+    pub cell: i32, pub x0: i32, pub z0: i32, pub n: [i32; 2], pub mat: u8,
+    pub cols: Vec<Lie>, // x within z
+}
+#[derive(Clone, Copy)]
+pub struct Lie {
+    /// Its surface, voxels up from the window's base (NEG_INFINITY: no
+    /// sheet - dry, or a body of the world's, which the chunks have).
+    pub top: f32,
+    /// Nothing lower is of it: the cell's ground less half a cell.
+    pub bed: f32,
+    /// How it runs, m/s along x and z.
+    pub run: [f32; 2],
+}
+impl Lie { pub const NONE: Lie = Lie { top: f32::NEG_INFINITY, bed: f32::INFINITY, run: [0.0; 2] }; }
+
+impl Lying {
+    /// Is the voxel `c` under the sheet's surface, and how the liquid over its cell runs.
+    #[inline]
+    fn at(&self, c: IVec3) -> (bool, [f32; 2]) {
+        let (x, z) = ((c.x - self.x0).div_euclid(self.cell), (c.z - self.z0).div_euclid(self.cell));
+        if x < 0 || z < 0 || x >= self.n[0] || z >= self.n[1] { return (false, [0.0; 2]); }
+        let me = self.cols[(x + self.n[0] * z) as usize];
+        if me.top == f32::NEG_INFINITY || (c.y as f32) < me.bed { return (false, me.run); }
+        // the surface as it is drawn (sheet.comp 193-200): between the four
+        // cells' middles about it, a dry one as this one's, to the voxel
+        let f = [(c.x - self.x0 - x * self.cell) as f32 + 0.5, (c.z - self.z0 - z * self.cell) as f32 + 0.5]
+            .map(|v| v / self.cell as f32 - 0.5);
+        let o = [if f[0] < 0.0 { -1 } else { 0 }, if f[1] < 0.0 { -1 } else { 0 }];
+        let w = [f[0] - o[0] as f32, f[1] - o[1] as f32];
+        let h = |dx: i32, dz: i32| {
+            let (ax, az) = ((x + o[0] + dx).clamp(0, self.n[0] - 1), (z + o[1] + dz).clamp(0, self.n[1] - 1));
+            let t = self.cols[(ax + self.n[0] * az) as usize].top;
+            if t > f32::NEG_INFINITY { t } else { me.top }
+        };
+        let (a, b) = (h(0, 0) + (h(1, 0) - h(0, 0)) * w[0], h(0, 1) + (h(1, 1) - h(0, 1)) * w[0]);
+        ((c.y as f32) < (a + (b - a) * w[1] + 0.5).floor(), me.run)
+    }
+}
+
+impl Window {
+    pub fn lay(&mut self, lying: Lying) { self.any_liquid = true; self.lying = Some(Box::new(lying)); }
+    pub fn sheeted(&self) -> bool { self.lying.is_some() }
+    /// The liquid `c` is in, if any: what it is of, how it runs, and whether it is a sheet's.
+    #[inline]
+    pub fn in_liquid(&self, c: IVec3) -> Option<(u8, [f32; 2], bool)> {
+        let own = match self.at(c)? {
+            (Chunk::Solid(_), ..) => return None,
+            (Chunk::Liquid(m), ..) => *m,
+            (Chunk::Mixed(m), row, x) if (m.solid[row] >> x) & 1 != 0 => return None,
+            (Chunk::Mixed(m), row, x) if (m.liquid[row] >> x) & 1 != 0 => m.mats[x + 16 * row],
+            _ => 0,
+        };
+        let Some(l) = &self.lying else { return (own != 0).then_some((own, [0.0; 2], false)) };
+        let (under, run) = l.at(c);
+        if own != 0 { Some((own, run, false)) } else if under { Some((l.mat, run, true)) } else { None }
+    }
+}
+```
+
+`liquid(c)` keeps its chunk fast path and falls through to `lying.at(c).0` only for a cell the chunks have neither solid nor liquid. `material(c)` returns `lying.mat` for such a cell under a sheet. With no overlay both are bit-for-bit what they are now, so `window_is_the_source` (tests.rs:121-134) is untouched.
+--- steps 2
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+  [where] impl Sheets (154-508): new run_at, shoulder, arm_part; pour (248-258); index (139)
+  [change] (a) Velocity from the fluxes, on demand (`flux` is private at line 101, so this lives here; the renderer can use the same helper if it wants flow in the atlas):
+
+```rust
+/// How the liquid over cell `c` of tile `ti` runs, m/s along x and z:
+/// what crosses each side is what it gives by it less what its neighbour
+/// gives back; the mean of two opposite sides over the cell's width and
+/// its depth is its speed that way.
+pub fn run_at(&self, ti: usize, c: usize) -> [f32; 2] {
+    let t = &self.tiles[ti];
+    let (x, z, n) = ((c % TILE) as i64, (c / TILE) as i64, TILE as i64);
+    let out = t.flux[c];
+    let back = |s: usize| -> f32 {
+        let (nx, nz) = (x + SIDES[s][0], z + SIDES[s][1]);
+        if nx >= 0 && nz >= 0 && nx < n && nz < n {
+            return t.flux[nx as usize + TILE * nz as usize][BACK[s]];
+        }
+        self.index.get(&[t.key[0] + SIDES[s][0], t.key[1] + SIDES[s][1]])
+            .map_or(0.0, |&j| self.tiles[j].flux[nx.rem_euclid(n) as usize + TILE * nz.rem_euclid(n) as usize][BACK[s]])
+    };
+    let through = [(out[0] - back(0)) + (back(1) - out[1]), (out[2] - back(2)) + (back(3) - out[3])];
+    let deep = (if t.fixed[c] > NONE { t.fixed[c] - t.ground[c] } else { t.depth[c] }).max(0.05);
+    let most = 3.0 * (self.cfg.gravity * deep).sqrt() + 0.5; // (a film has no speed to carry a crate by)
+    through.map(|q| (0.5 * q / (self.cfg.cell_m * deep)).clamp(-most, most))
+}
+```
+
+(b) `shoulder(x_m, z_m, m3)`: move up to `m3 / area` of depth from the cell into those of its four neighbours that are armed, not `fixed`, and whose ground is no higher than this cell's surface plus 0.3 m, in equal shares. For `m3 < 0` draw it in from them. Bump `version`, call `wake_about`. Never changes `volume()`.
+
+(c) `arm_part(key, cx0, cz0, n, ground, fixed)`: splice an n by n square into a tile that is there, with the same rule as `arm` for depth under a newly fixed cell (195-199).
+
+(d) `pour` (254): `if t.depth[c] <= 0.0 { t.wet += 1 }` before adding. `Sheeted::over` skips tiles with `wet == 0`, and `wet` is otherwise refreshed only by a step (481).
+
+(e) Optional: `index: HashMap<[i64; 2], usize, voxel_engine::edit::Keyed>` as `WorldVoxels::chunks` has (voxels.rs:46-51). `over()` and `place()` look tiles up per body and per awake voxel.
+--- steps 3
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+  [where] Sheeted (522-742), SheetPlugin::build (747-761), disturbed (765-769)
+  [change] (a) New field `pub material: u8` and resource `pub struct Shouldered(pub Vec<([f64; 2], f32)>)`.
+
+(b) The overlay for a window:
+
+```rust
+pub fn over(&self, base: [i64; 3], max: [i64; 3]) -> Option<Lying> {
+    let (m, t, v) = (self.cell_vox, TILE as i64, crate::VOXEL_M);
+    let lo = [base[0].div_euclid(m) - 1, base[2].div_euclid(m) - 1];
+    let hi = [max[0].div_euclid(m) + 1, max[2].div_euclid(m) + 1];
+    let n = [(hi[0] - lo[0] + 1) as i32, (hi[1] - lo[1] + 1) as i32];
+    let mut cols: Vec<Lie> = Vec::new(); // (not made until a wet cell is found: for most bodies there is none)
+    for kz in lo[1].div_euclid(t)..=hi[1].div_euclid(t) {
+        for kx in lo[0].div_euclid(t)..=hi[0].div_euclid(t) {
+            let Some(&ti) = self.sheets.index.get(&[kx, kz]) else { continue };
+            let tile = &self.sheets.tiles[ti];
+            if tile.wet == 0 { continue; }
+            for cz in lo[1].max(kz * t)..=hi[1].min(kz * t + t - 1) {
+                for cx in lo[0].max(kx * t)..=hi[0].min(kx * t + t - 1) {
+                    let c = (cx - kx * t) as usize + TILE * (cz - kz * t) as usize;
+                    let lake = tile.fixed[c] > NONE;
+                    if !lake && tile.depth[c] <= 0.0 { continue; }
+                    let run = self.sheets.run_at(ti, c);
+                    if lake && run == [0.0; 2] { continue; }
+                    if cols.is_empty() { cols = vec![Lie::NONE; (n[0] * n[1]) as usize]; }
+                    cols[((cx - lo[0]) + n[0] as i64 * (cz - lo[1])) as usize] = Lie {
+                        top: if lake { f32::NEG_INFINITY } else { (tile.ground[c] + tile.depth[c]) / v - base[1] as f32 },
+                        bed: tile.ground[c] / v - base[1] as f32 - 0.5 * m as f32,
+                        run,
+                    };
+                }
+            }
+        }
+    }
+    (!cols.is_empty()).then(|| Lying { cell: m as i32, x0: (lo[0] * m - base[0]) as i32, z0: (lo[1] * m - base[2]) as i32, n, mat: self.material, cols })
+}
+```
+
+(c) Whose a voxel is, for Flow:
+
+```rust
+pub enum Place {
+    /// No tile, or under the ground a tile was armed with (a trench narrower than a cell, a passage): a voxel's.
+    Under,
+    /// Over a cell a body of the world's stands on: within the body, a voxel's.
+    Body,
+    /// In the open over a tile's ground: the sheet's. Its surface there, metres (the ground's where dry).
+    Open(f32),
+}
+pub fn place(&self, p: [i64; 3]) -> Place {
+    let (m, t) = (self.cell_vox, TILE as i64);
+    let (cx, cz) = (p[0].div_euclid(m), p[2].div_euclid(m));
+    let Some(tile) = self.sheets.tile([cx.div_euclid(t), cz.div_euclid(t)]) else { return Place::Under };
+    let c = cx.rem_euclid(t) as usize + TILE * cz.rem_euclid(t) as usize;
+    if tile.fixed[c] > NONE { return Place::Body; }
+    // (the ground is right to a quarter of a metre: voxels.rs, `tops`)
+    if (p[1] as f32) * crate::VOXEL_M < tile.ground[c] - 0.25 { return Place::Under; }
+    Place::Open(tile.ground[c] + tile.depth[c])
+}
+/// Have the sheets the ground under `lo..=hi`, or room to take it?
+pub fn takes(&self, lo: [i64; 3], hi: [i64; 3]) -> bool
+```
+
+(d) Split `step` (639-703). `arm_changed(&mut self, voxels, body: Option<&dyn Fn([i64; 3]) -> bool>)` is lines 644-672, changed so that:
+- the boxes are folded per tile first, in a Vec or BTreeMap (not a HashMap: a windowless run is to be the same every time, main.rs:1514-1516);
+- a tile that is there gets one `voxels.tops(..)` over the union square of cells plus one rim, then `arm_part`;
+- a tile not there is armed whole, as now.
+
+`run(&mut self, voxels, dt)` is the rest: springs, `Sheets::step`, wants, stats.
+
+(e) In `arm_from`, after `tops`, do not take a puddle for a lake. For each cell with `lake[c] > NONE` test the voxel under its top at the cell's middle: `if !body(p) { lake[c] = NONE }`.
+
+(f) Plugin:
+
+```rust
+fn build(self, sim: &mut Sim) {
+    if sim.world.has_resource::<Sheeted>() { return; } // (added twice: stepped twice - main.rs:539)
+    let mut sheeted = Sheeted::new(self.0);
+    if sim.world.has_resource::<crate::physics::Matters>() {
+        let m = sim.world.resource::<crate::physics::Matters>();
+        sheeted.material = (1..=255u8).find(|&i| m.0[i as usize].phase == Phase::Liquid).unwrap_or(0);
+    }
+    sim.world.insert_resource(sheeted);
+    sim.world.insert_resource(Shouldered::default());
+    // Before the bodies and before the liquid that runs a voxel at a time:
+    // the ground the world has changed under a tile is found again.
+    sim.on_step(StepSet::Control, |world: &mut World| {
+        let flow = world.has_resource::<crate::fluid::Flow>().then(|| world.resource::<crate::fluid::Flow>());
+        let body = flow.as_deref().map(|f| move |p: [i64; 3]| f.body_at(p));
+        let voxels = world.resource::<WorldVoxels>();
+        world.resource_mut::<Sheeted>().arm_changed(&voxels, body.as_ref().map(|b| b as &dyn Fn([i64; 3]) -> bool));
+    });
+    sim.on_step(StepSet::After, |world: &mut World| {
+        let dt = world.resource::<Time>().dt;
+        let mut sheeted = world.resource_mut::<Sheeted>();
+        for (at, m3) in std::mem::take(&mut world.resource_mut::<Shouldered>().0) {
+            sheeted.sheets.shoulder(at[0], at[1], m3);
+        }
+        let voxels = world.resource::<WorldVoxels>();
+        sheeted.run(&voxels, dt);
+    });
+    // on_extract as now
+}
+```
+
+The step is then: jobs (`Change::apply`) -> Control: `sheet.arm` -> Physics (reads `Sheeted` as the last `run` left it, on this step's ground) -> After: soft, gas, rubble, flow (stands down, pours), `sheet.run` -> extract.
+--- steps 4
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/physics.rs
+  [where] Sleep (144-154); Solid (352-374, literal 744-761); immerse (670-703); windows loop (814-830); forces (943-948); wake sites (1039, 1094, 1121)
+  [change] (a) `Sleep` gains `pub sunk: f32` (cubic metres of it under sheets when last looked for) and `pub fn woken(self) -> Self { Self { still_s: 0.0, asleep: false, ..self } }`. Use it at 1039, 1094 and 1121 in place of `Sleep { wet: sleep.wet, ..Sleep::default() }`, so a woken body does not shoulder its whole volume again.
+
+(b) `Solid` gains `wash: Vec3`, `sunk: f32`, `sunk_at: DVec3`, all zero in the literal.
+
+(c) immerse:
+
+```rust
+b.wash = Vec3::ZERO; b.sunk = 0.0;
+if !win.any_liquid { return; }
+...
+let (mut run, mut turn, mut rho_all, mut in_sheet, mut at) = (Vec3::ZERO, Vec3::ZERO, 0f32, 0u32, Vec3::ZERO);
+for p in &b.shape.samples {
+    let w = rot * *p;
+    let cell = (org + w / VOXEL_M).floor().as_ivec3();
+    let Some((mat, u, sheet)) = win.in_liquid(cell) else { continue };
+    let rho = if mat == 0 { 1000.0 } else { matters.0[mat as usize].density };
+    let f = -cfg.gravity * (rho * b.shape.sample_volume);
+    force += f; torque += w.cross(f); wet += 1; rho_all += rho;
+    let u = Vec3::new(u[0], 0.0, u[1]);
+    run += u; turn += w.cross(u);
+    if sheet { in_sheet += 1; at += w; }
+}
+if wet == 0 { return; }
+let n = b.shape.samples.len() as f32;
+let part = wet as f32 / n;
+b.lift = force * b.inv_mass;
+b.twist = b.inv_i * torque;
+b.drag += 2.5 * part;
+b.spin_drag += 2.5 * part;
+// What runs carries what is in it: the liquid's drag is toward its own
+// speed - all of it for what floats, so much less for what is heavier
+// (a stone on a stream's bed stays; a log goes with it).
+let carry = ((rho_all / wet as f32) / (b.shape.mass / (n * b.shape.sample_volume))).min(1.0);
+b.wash = run * (2.5 * carry / n);
+// (and where it runs faster past one end than the other, it turns it)
+b.twist += b.inv_i * (turn * (2.5 * carry * b.shape.mass / n));
+b.sunk = in_sheet as f32 * b.shape.sample_volume;
+if in_sheet > 0 { b.sunk_at = b.pos + (at / in_sheet as f32).as_dvec3(); }
+```
+
+(d) forces, line 946:
+
+```rust
+b.lin = (b.lin + b.wash * h) * (1.0 / (1.0 + h * b.drag));
+```
+
+With no wash this is the same arithmetic as now, so no existing test moves.
+
+(e) windows loop. Before it:
+
+```rust
+let sheets = world.has_resource::<Sheeted>().then(|| world.resource::<Sheeted>());
+let mut shouldered = world.has_resource::<Shouldered>().then(|| world.resource_mut::<Shouldered>());
+```
+
+In it:
+
+```rust
+let mut win = voxels.window(min, max);
+// (liquid lying in sheets is not in the chunks: laid over them, as the sheets' last step left it)
+if let Some(l) = sheets.as_ref().and_then(|s| s.over(win.base, max)) { win.lay(l); }
+if let Some(sleep) = sleeps.get_mut(e) {
+    sleep.wet = win.any_liquid;
+    if b.asleep {
+        // (a sheet has risen about it, or fallen, since it lay still: it is woken)
+        if (win.sheeted() || sleep.sunk > 0.0)
+            && (sunk(b, &win) - sleep.sunk).abs() > 0.06 * b.shape.samples.len() as f32 * b.shape.sample_volume {
+            b.wake = true;
+        }
+    }
+}
+if b.asleep { sc.windows.push(None); continue; }
+immerse(b, &win, &matters, &cfg);
+if let Some(sleep) = sleeps.get_mut(e) {
+    // (a centimetre of a cell's depth in one step: a thing going in or coming out, not one riding)
+    if let (Some(out), true) = (shouldered.as_mut(), (b.sunk - sleep.sunk).abs() > 0.01) {
+        out.0.push(([b.sunk_at.x, b.sunk_at.z], b.sunk - sleep.sunk));
+    }
+    sleep.sunk = b.sunk;
+}
+```
+
+`sunk(b, win)` is the sample loop counting only `in_liquid(..).2`. A sleeping body is looked at every 32 steps (810), so it starts to float within about half a second of the water reaching it. `Sleep::wet` then also covers sheets and `BodyPose::wet` follows (1150).
+--- steps 5
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/fluid.rs
+  [where] Flow::disturbed_ball (155-201), Flow::step (243-435), flow system (498-526), free disturbed_ball (538-544); new Flow::body_at
+  [change] Function by function:
+
+- `disturbed` (136-142), `flood` (210-231), `head` (439-468), `look`, `wake`, `world_changed` (531-535): unchanged.
+
+- `disturbed_ball(&mut self, voxels, c, r, sheets: Option<&Sheeted>)`: the rim is woken as now. After `let Some(surface) = own else { return };` (196):
+
+```rust
+// Open to the sky - its top stands over the liquid's surface - and the
+// sheets have the ground there: it fills as a sheet, in over the rim,
+// and no shape is made of it. (Wholly under the surface - a hollow in a
+// lake's bed, a cave under its shore - no sheet can know of it: it
+// fills from below as before.)
+if c[1] + r > surface[1] as f64 + 1.0 && sheets.is_some_and(|s| s.takes(lo, hi)) { return; }
+```
+
+- `step(&mut self, voxels, mut sheets: Option<&mut Sheeted>)`. With `fn ours(s: Option<&Sheeted>, n: Cell) -> bool { !matches!(s.map(|s| s.place(n)), Some(Place::Open(_))) }`, the body branch (286-315) becomes:
+
+```rust
+if under == Phase::Nothing {
+    if ours(sheets.as_deref(), below) { to = Some(below); }
+} else {
+    ... // in the loop over sides, after `open = true;`:
+    if !ours(sheets.as_deref(), n) { continue; } // (the sheet draws on the body itself there: a `fixed` cell)
+    ...
+    if !open && c[1] < h && look(&over, voxels, above).0 == Phase::Nothing && ours(sheets.as_deref(), above) { to = Some(above); }
+}
+```
+
+  A voxel that may make nothing is not put back in `next`, so the rim of a breach goes to sleep at once.
+
+- `step`, loose branch, at the top of `None =>` (324):
+
+```rust
+// Loose, and a sheet stands over it: it is of the sheet now.
+if let Some(s) = sheets.as_deref_mut() {
+    if let Place::Open(top) = s.place(c) {
+        let v = VOXEL_M as f64;
+        if top >= (c[1] + 1) as f32 * VOXEL_M
+            && s.sheets.pour((c[0] as f64 + 0.5) * v, (c[2] as f64 + 0.5) * v, VOXEL_M.powi(3)) {
+            over.insert(c, 0);
+            wake(&mut next, c);
+            continue;
+        }
+    }
+}
+```
+
+- `flow` (system): `let mut sheets = world.has_resource::<Sheeted>().then(|| world.resource_mut::<Sheeted>());` and `flow.step(&mut voxels, sheets.as_deref_mut())`.
+
+- free `disturbed_ball`: pass `world.resource::<Sheeted>()` if there is one.
+
+- new:
+
+```rust
+/// Is the liquid at `p` of a body the world gives - its own, what has
+/// run out of it, a hollow it has filled - and not loose?
+pub fn body_at(&self, p: Cell) -> bool {
+    self.fed.contains_key(&p)
+        || self.floods.iter().any(|f| p[1] <= f.top && Shape::Ball { c: f.c, r: f.r }.holds(p))
+        || self.edits.read(|layer| layer.get(p).is_none())
+}
+```
+
+Tests calling `flow.step(voxels)` (tests.rs:528) and `flow.disturbed_ball(..)` (569) pass `None` and behave as now.
+--- steps 6
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/rubble.rs
+  [where] settle (381-388), settle_fallen (238-239)
+  [change] After `world.resource_mut::<WorldVoxels>().forget(blo, bhi);` in both, add `crate::sheet::disturbed(world, blo, bhi);`. The cells under a piece or a fallen trunk are re-armed in the next step's Control; "built up under, it is lifted and runs off" (sheet.rs:185-187).
+
+Optional guard in `settle` (317-320): do not count `asleep_s` for a piece with `sleep.sunk > 0.0` whose mean density is below the liquid's. A floating bark piece written into the world as ground would hang in the air once the sheet drained. (It does that on the lake today as well.)
+--- steps 7
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+  [where] Change::apply (216-225)
+  [change] After `voxel_sim::gas::world_changed(world, self.lo, self.hi);` add:
+
+```rust
+// (the ground under a sheet there is found again; beside a lake a tile is armed for what may run out)
+voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+```
+
+It must come before the `match self.wet`, though order within the job does not matter to arming, which happens in Control. This is the one line that lets a dug shore reach the sheets in the app.
+--- steps 8
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+  [where] spring_test (538-539)
+  [change] Remove `sim.add_plugin(SheetPlugin(SheetConfig::default()));`. `scene_sim::settling` on the line above has already added it (scene_sim.rs:318). The guard in `SheetPlugin::build` makes this harmless either way, but re-measure the spring figures afterwards: they were taken at two sheet steps and two pourings per sim step.
+--- steps 9
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/gas.rs
+  [where] GasVolume::learn (292-307). Later, not in the first patch
+  [change] Leave as is for now. `WorldVoxels::blocked` (voxels.rs:421-447) asks the source only, so smoke passes through sheet water. A gas cell is 1 m or 4 m (gas.rs:66) and is closed only when more than half full, so a sheet under 0.5 m would never close one anyway.
+
+If smoke in a flooded pit is wanted: add `Sheeted::fills(o, size) -> bool` (surface over the cube's middle is above the cube's middle and its ground below it) and apply it as a per-step mask in `GasVolume::step`, not through `open[]`. That cache is only forgotten on `gas::world_changed` (1142-1150), and re-asking the source is most of what a gas costs (288-291).
+--- steps 10
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/body.frag
+  [where] 316-348. The renderer's, flagged for whoever owns it
+  [change] Not part of the simulation patch, but the simulation's work shows wrong without it. A body pixel behind the frame's depth is walked through the tree for water (`traceThrough`) and discarded when none is found (345). A sheet is not in the tree (sheet.comp:5), and sheet.comp has already made the frame's depth the sheet's surface. So everything of a body under a sheet's surface is discarded: a floating crate is cut off at the waterline and a stone on the bed is invisible.
+
+The fix belongs with the sheet pass: either test the ray against the sheet's surface the way sheet.comp does when `traceThrough` finds nothing, or take the clear word sheet.comp wrote for that pixel.
+
+## risks
+ - Thin walls leak and narrow trenches do not carry. A cell's ground is the mean of its quarter-metre columns (voxels.rs:394-405), so a dyke thinner than a cell does not hold a sheet, and a trench narrower than a cell fills a voxel at a time (Flow) but no longer floods the land beyond it. Before this patch Flow would have, up to 512 m3. Half-metre cells (cell_vox 8, already supported, sheet.rs:573) quarter the problem at four times the cells.
+ - Spaces a height field cannot see stay dry beside sheet water: an undercut at a crater's rim, a cave beside a flooded pit. Flow does not see sheet water (`voxels.at` says nothing is there), so nothing fills them, and a vertical face of water shows at the cell's edge.
+ - The lake does not fall (sheet.rs:27). At the boundary between fixed and simulated cells the lake's surface and the sheet's differ by up to the head: a standing step along the breach. Bodies in the lake feel a pull only in the shore cell that has an outflow.
+ - Sheet water that has come to rest in a crater at the lake's level stays a sheet for ever: a tile slot, a pass over it every frame, and a seam against tree water. `drop_tile` is never called (sheet.rs:224 has no caller), so tiles only accumulate, about 115 KB each. A later step should commit still water joined to a body as one `fill_from_below` + `raise` shape and re-arm the cells as fixed. The Flood becomes the way a settled sheet is written back, not a second simulation.
+ - Loose voxel water lying at rest when a sheet comes over it is not awake, so it is not taken into the sheet. sheet.comp leaves a pixel alone where tree water was met first (sheet.comp:257-258), so such a puddle shows as a hole in the sheet's surface until something stirs it.
+ - The carry rule ignores size (a rate per kilogram). A boulder and a pebble of the same rock start moving at the same stream speed, about 5 m/s for rock on these constants by my arithmetic. If small stones should roll and boulders stay, the push has to be a force, 0.5 * rho * Cd * A * |u|u over the mass, at the cost of two tunables.
+ - Shouldering feeds back on buoyancy: the water under a body is lowered, the body sinks, and so on. The 0.01 m3 a step threshold is meant to keep a riding body from doing it, but a body bobbing hard in shallow water could keep its tile and itself awake. The pond test has to show the tile going to sleep.
+ - `place()` and `over()` are hash lookups per awake Flow voxel (up to 4096 a step, several candidates each) and per body. With std's default hasher on `Sheets::index` (sheet.rs:139) that is an estimated millisecond in the worst flow step. Not measured; use `Keyed` if it shows.
+ - Arming in `StepSet::Control` puts `tops()` (thousands of questions to the source, sheet.rs:529-531) ahead of physics in the same step. Folding boxes per tile and re-arming only the cells changed is what keeps a blast's settling rubble (eight pieces a step, scene_sim.rs:305-306) from re-arming whole tiles eight times a step. Without that part the patch makes blasts near water slower than they are now.
+ - The first-liquid-material rule for `Sheeted::material` takes any clear material for the liquid (`matters()` marks every transparent material Liquid, data.rs:187-188). The test scene has one, water. A scene with glass would need the material said outright.
+ - Existing behaviour changes where sheets are present: a crater at a shore no longer fills as tree water to the lake's level (the test at tests.rs:559-591 holds only with `sheets = None`), and what fills it is drawn by sheet.comp. Until the sheet's look matches the tree's, that makes the difference the user noticed more visible, not less.
+
+## tests
+ - a_window_answers_for_a_sheet_as_for_the_worlds_own_liquid. Layers{ground 0, water 0}; a `Sheeted` whose tile [0,0] is armed with level ground at 0 m (walls at its edge) and 1 m poured over every cell. `win.lay(sheeted.over(win.base, max).unwrap())`. For y in -20..=40 at several columns: `solid == (y < 0)`, `liquid == (0..16).contains(&y)`, `material == STONE / WATER / 0`, the same table `window_is_the_source` checks for Layers{0, 16}; `any_liquid` true. A window far from the tile gets `None` from `over`.
+ - wood_floats_on_a_sheet_as_on_the_lake_and_stone_sinks. Edited over Layers{0,0}; a pit of voxels 320..=415 in x and z, -32..=-1 in y (6 m square, 2 m deep, on cell edges); Physics + SheetPlugin with soak 0; arm, then pour 1.5 m into each of the 36 pit cells. Crate and stone ball let fall in; 900 steps. Crate's middle in (-0.70, -0.44), the bounds of `wood_floats_and_stone_sinks` (tests.rs:222-223) moved down by the surface's -0.5 m; stone at -2 + 0.375 within 0.02; `Sleep::wet` true for both; `sheets.volume()` within 0.01 of 54.
+ - the_speed_of_a_stream_is_what_its_spring_gives_by_its_depth (Sheets alone). A flume in one tile: channel 8 cells wide falling 2 cm a cell along x, walls elsewhere, the last two columns `fixed` low as a lake to run into; 2 m3/s poured across cells x = 2..4 every step for 60 s. At x = 32 the sum over z of `run_at(ti, c)[0] * depth[c] * cell_m` is within 10 % of 2; `|run_at[1]| < 0.05` in mid-channel; speeds between 0.3 and 5 m/s.
+ - a_stream_carries_a_crate_and_leaves_a_slab_lying. A test source `Flume` (stone channel 8 m wide, 2 % fall, banks 3 m higher); Physics + SheetPlugin; a spring of 6 m3/s at its head for 20 s; then a wood crate and a stone slab (cuboid [24, 5, 16] of STONE) set down in mid-channel; 10 s more. The crate has gone more than 5 m downstream and is still moving; the slab less than 1 m. Thresholds to be confirmed on the first run: my estimate is about 0.5 m of water at about 1.5 m/s.
+ - a_shore_cut_away_is_let_out_once. Edited over tests' Shore{bed 0, water 40, land 44}; Physics + FlowPlugin + SheetPlugin (soak 0). Take out x 0..=159, y 8..=43, z 0..=95 (a basin 10 x 6 m, floor 0.5 m, lake at 2.5 m, land beyond at 2.75 m); `fluid::world_changed`; 60 s. Then: `flow.made() == 0` and `flow.floods() == 0`; no liquid voxel in the basin (`liquid_in == 0`); `sheets.surface_at(5.0, 3.0)` within 0.03 of 2.5; `sheets.volume()` in (118, 122); `|volume - (given - taken)| < 0.05`.
+ - a_crater_open_to_the_sky_is_the_sheets_and_one_under_the_surface_still_fills_as_a_shape. `Flow::disturbed_ball(.., Some(&sheeted))`. On Shore{0, 40, 60} with c = [30, 40, 0], r = 64: `floods() == 0`. On Shore{0, 200, 220} with c = [-100, 60, 0], r = 48 (top at 108, under the surface at 199): `floods() == 1`. With `None` both give 1, as tests.rs:559-591 has it.
+ - what_the_sheets_cannot_see_still_fills_a_voxel_at_a_time. The scenarios of tests.rs:593-617 (a pit in the lake's bed, a box taken out of the lake, a passage and shaft under the land) run through a Sim with SheetPlugin and the tiles armed: the same voxel counts as without sheets, and `sheets.volume() == 0`.
+ - a_crate_asleep_in_a_pit_floats_when_a_sheet_comes_in. As tests.rs:657-699 with SheetPlugin added, the pit on cell edges (x 16..=47, z 0..=31) and the wall a cell thick (x 0..=15). The crate asleep on the floor; the wall taken out; 1500 steps. The crate rides between 30 and 42 voxels up, `flow.made() == 0`, and its `Sleep` was woken by the rising sheet, not by `wake_near`.
+ - a_stone_dropped_in_a_pond_sends_a_ring_out_and_none_is_lost. A pond 16 m square, 1.5 m deep, at rest (`awake() == 0`); a stone ball let fall from 3 m. `sheets.volume()` never differs from its start by more than 0.01; at some step the surface 3 m from where it went in stands more than 5 mm over the level; 30 s later `awake() == 0` and the stone is asleep on the bed.
+ - poured_water_that_a_sheet_stands_over_is_the_sheets. The same pond with FlowPlugin; a 4 x 4 x 4 block of WATER voxels set a metre over it and told (`fluid::world_changed`). After 5 s: `liquid_in` of the pond's box is 0, `sheets.volume()` has grown by 64 * VOXEL_M^3 within 1e-4, `flow.awake() == 0`.
+ - a_puddle_is_not_taken_for_a_lake. Edited over Layers{0,0} with FlowPlugin + SheetPlugin; a dish 2 m square and 4 voxels deep filled with WATER voxels by `layer.set`; the tile armed. `tile.fixed[c] == NONE` over the dish, and after 10 s `sheets.given == 0.0`. With no Flow in the simulation the same cells are fixed, as today; say so in the test.
+ - rubble_come_to_rest_under_a_sheet_is_its_ground. A piece settles (RubblePlugin) on the floor of the pond: the tile's `ground` under it has risen by about the piece's height over its cells, `volume()` is unchanged, and `stats.armed` rose by one tile's worth and no more for the step (the fold per tile).
+ - Call sites to update: tests.rs:528 `flow.step(voxels, None)`; tests.rs:569 `flow.disturbed_ball(&mut voxels, c, r, None)`. All existing tests should pass unchanged otherwise: with no `Sheeted` every new branch is skipped, and the forces line is the same arithmetic when `wash` is zero.
+
+## open_questions
+ - Should a crater at the shore end up as lake (tree water, fixed) once the sheet in it has come to rest at the lake's level? I recommend yes, as a later step that reuses `fill_from_below`/`raise`. It is the one place simulated water can become the same thing as the lake. It depends on whether the renderer's sheet look is made identical first; if it is, the commit is only a cost saving.
+ - What does re-arming cost on the alpine source? `Sheeted.stats.arm_ms` (the "dearest arming" of --spring-test, once main.rs:539 is fixed) for a whole tile and for a 4 x 4 cell square decides whether the partial re-arm is needed in the first patch, and how many disturbed tiles a step may be armed.
+ - What does the overlay cost physics? `PhysStats.step_ms` in --blast-test with a spring set under the blasts (--spring-at) against the same run without. I expect it to be lost in the noise, since `over()` returns None before allocating for any body not over a wet cell, but it is not measured.
+ - Are 2.5 a second and `carry = min(1, rho_liquid / rho_body)` the right feel, or should the push be a force that depends on size? Decided by eye: a crate, a small stone and a boulder in a 6 m3/s spring's channel (viewer key U).
+ - Cell size: one metre (default, sheet.rs:77) or half? A spade's trench (0.6 m radius, viewer.rs:401) is about one cell wide at a metre and will mostly not carry water. Half-metre cells are four times the cells and the step. Needs the spring test's step time at both.
+ - Should bulk pours (`--pour r`, main.rs:1479-1493, a ball of water r metres across) go into the sheet instead of the edit layer when a `Sheeted` is present? It would make all bulk liquid one thing, and it changes what the Y key and --pour do today.
+ - Should a settling piece that floats stay a body, be removed, or be written where it floats as now? Today it is written (rubble.rs:317-320 has no test for floating); on a sheet that later drains it would hang in the air.
+ - Does anything need bodies to dam a stream while they are still bodies (a log jam)? In this plan they obstruct flow only once written back as ground. Doing it for live bodies means a displacement field per cell, the alternative rejected above.

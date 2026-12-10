@@ -1,0 +1,342 @@
+=== BUILD REPORT (/home/jayden/Documents/LongVoxel/.claude/worktrees/wf_787a8d86-4d9-1, water/one-water, da9246d1bcf851a432781c333cd948b591a86e02)
+
+## summary
+A sheet's water now reads as the lake's at 30 m and beyond, the stripes and scribbles are gone, and the pass is two to five times cheaper. The truth test's aim (mean under 2/255, no patch over 8) is NOT met: sheet against tree is 2.7-6.0/255 by the camera and 11.7 at 300 m / 8 degrees, down from 6.4-16.7. Three commits on water/one-water, branched from 22a4e6d; main has since moved to f3814d0 and `git merge-tree` reports no conflict.
+
+**What I found**
+- **The stripes were mostly the ground, not the shader.** `WorldVoxels::tops` found the ground under a tile 40-46 cm too high on a meadow, worse than the 25 cm the review suspected. The scene's quarter-metre cells stand for the grass on the ground too (ground + 0.23 m, then rounded up a cell). A 3 cm film was drawn floating 7 voxels over the grass with a sawtooth depth.
+- **The review's unbent length, bed-lit texel and unmirrored risers were all real.** Its fix for the length (straight ray times ci/ct) is still wrong at a flat look across deep water, so I used the sheet's depth where the bent ray lands.
+- **The review's 2.5-voxel mirror room measured as no gain** (mirror 0.27 ms before and after, same flicker) and changed the lake beside a sheet. I left it out and recorded it in `mirrorlist.comp`.
+- **The flashing outline was a different cause.** A pixel not traced takes its level from the lowest of four neighbouring samples, and on a hillside that is ground beyond the pool, not the water. Those pixels had no history and were retraced every frame.
+- **A general walk for rays that leave liquid again cannot be made cheap.** It cost 0.2 ms at a sixteenth however many rays were spared, because a lane group waits for its one walker.
+
+**What I changed**
+1. **Truth test:** `voxel --sheet-truth x,z` digs a bowl, draws it as a sheet and as tree water from nine cameras, and reports the difference pixel for pixel and patch for patch. `LV_TRUTH_SAME` gives the noise floor; `LV_TOPS_CHECK=1` runs the CPU check of `tops()`.
+2. **Pass by what the ray met:** new `shaders/sheet.glsl` with `sheetAt()`; `sheet.comp` asks where the ray ended and backs up to the surface. It has its own timestamp (`PassTimes::sheet`). In place of the walk: two looks back along a ray that ended past the liquid's edge, and a bounded walk only for rays that rise into sky.
+3. **Same sample as the lake:** bent-ray length from the sheet's depth, a lighting texel on the surface, steps of up to 2.5 voxels mirror, tree water beyond is merged, sky behind is drawn near the eye.
+4. **Where it ends:**
+   - Liquid running down a slope thinner than 1.25 voxels is wet ground (3 G-buffer bits into `shade.comp`'s wet look).
+   - Level liquid is drawn to the last voxel, with the level carried into bank cells so the ground cuts the shore.
+   - Lake cells are published at the lake's level.
+   - `tops()` is fixed: about half a centimetre low in the mean now.
+5. **Still and quick:**
+   - Published cells are held until the liquid moves a quarter voxel (you asked for an eighth; an eighth and five sixteenths flickered the same).
+   - Changing liquid uses the gas's sign, so its samples take 30% and untraced neighbours are clamped to them.
+   - Untraced pixels beside sheets get room for the spread of their four samples.
+
+`SheetTile` is exactly as specified. I added one meaning inside it: a dry bank cell carries `top` = the level beside it with `deep` 0.
+
+## numbers
+All at 2560x1440. Wrapper for every render: `flock /tmp/claude-1000/s/403788284916/scratchpad/gpu.lock <binary> ...` inside `nix develop`. "Before" is a copy of the binary built from 22a4e6d; the truth-test "before" is that renderer plus the test (f1dc7e5).
+
+**Truth test** — `voxel --sheet-truth 29660,30670 --yaw 0 --no-effects --out x.png` (a quarter traced, 240 frames after the streamer settles). Mean difference /255 over the water's pixels, pixel for pixel:
+
+| camera | before | after | same water twice (`LV_TRUTH_SAME=1`) |
+|---|---|---|---|
+| 3 m, 60 deg | 14.81 | 4.98 | 0.54 |
+| 3 m, 30 deg | 14.13 | 5.02 | 0.65 |
+| 3 m, 8 deg | 16.72 | 6.00 | 3.14 |
+| 30 m, 60 deg | 12.95 | 4.59 | 0.55 |
+| 30 m, 30 deg | 16.05 | 4.42 | 0.49 |
+| 30 m, 8 deg | 9.20 | 2.67 | 1.47 |
+| 300 m, 60 deg | 6.43 | 3.28 | 0.55 |
+| 300 m, 30 deg | 12.22 | 3.07 | 0.34 |
+| 300 m, 8 deg | 14.04 | 11.73 | 1.59 |
+
+- Worst 8x8 patch (mean pixel difference): before 33-88; after 23-61 at 3 m, 15-22 at 30 m, 8-30 at 300 m. The same water twice gives 80, 26, 52 at 3 m and 16, 12.5, 56 at 30 m, so the "no patch over 8" aim is under the pictures' own noise near the eye.
+- Patch for patch (mean colours of 8x8 patches), after: 3.89, 3.55, 4.03 / 1.22, 1.27, 1.10 / 2.45, 2.55, 5.28. Same water twice: 0.44, 0.42, 1.67 / 0.25, 0.19, 0.72 / 0.18, 0.13, 0.73.
+- What is left: the bed is seen where the straight ray met it, not where the bent ray would have (same voxels displaced, and foreshortened at flat looks); one-to-two-pixel shore differences far off; mirror noise at 8 degrees.
+
+**Ground under a tile** — `LV_TOPS_CHECK=1 voxel --sheet-truth X,Z --no-effects` (CPU only, 1024 metre cells):
+
+| place | before (mean, range) | after (mean, range) |
+|---|---|---|
+| 29986,30788 | +43.3 cm, 28.9 to 229.9 | -0.4 cm, -18.6 to +3.2 |
+| 29660,30670 | +39.7 cm, 8.2 to 371.1 | -0.5 cm, -18.7 to +109.9 |
+| 29990,30800 | +45.7 cm, 16.7 to 239.9 | -0.6 cm, -18.6 to +3.8 |
+
+The low outliers are cells with a trunk, which the reference counts as ground. A whole tile's ground: 2.4-2.8 ms before, 4.8-8.3 ms after.
+
+**Sheet pass time** — stream: `LV_SIM_EVERY=7 voxel --view-pos 29968,0,30764 --agl 1.8 --yaw 53 --pitch -8 --spring-at 29986,1279.5,30788 --spring 3 --sim-steps 2400 --no-effects --sixteenth|--quarter --frames 361`; flood: `--view-pos 30040,1345,30822 --yaw 213 --pitch -33 ... --spring 400 --sim-steps 3600`. Medians of the back half from `LV_DUMP_TIMES`. "Before" for the sheet pass is the old combined stamp minus the same view with no spring.
+
+| view, rate | sheet before | sheet after | mirror before | mirror after | frame before | frame after | frame, no spring |
+|---|---|---|---|---|---|---|---|
+| stream, sixteenth | 0.180 | 0.069 | 0.326 | 0.256 | 1.58 | 1.30-1.47 | 1.05 |
+| stream, quarter | 0.565 | 0.201 | 0.622 | 0.517 | 2.86 | 2.32 | 1.57 |
+| flood, sixteenth | 0.335 | 0.051 | 0.156 | 0.154 | 2.39 | 2.12 | 2.04 |
+| flood, quarter | 0.630 | 0.120 | 0.217 | 0.212 | 4.47 | 3.57 | 3.45 |
+
+Resolve on the stream view read 0.41 in one run and 0.52 in another with the same binary, against 0.47 before; I could not separate the neighbour clamp's cost from that scatter.
+
+**Standard flight, no sheets** — `voxel --frames 1000 --path bench:40 --no-stream --quarter --no-effects`, three interleaved pairs:
+- before: trace 1.743 / 1.743 / 1.740, resolve 0.567 x3, total 2.782 / 2.783 / 2.778 ms
+- after: trace 1.742 / 1.742 / 1.742, resolve 0.567 x3, total 2.782 / 2.776 / 2.786 ms
+- An intermediate version cost the resolve 0.008 ms (0.565 -> 0.573, three pairs) from one test written as "gas or sheet"; written as a sum it costs nothing. `trace.comp` is untouched.
+
+**Flicker at rest** — stream view, `--sixteenth --frames 361 --flicker 32`, simulation running (`LV_SIM_EVERY=7`):
+
+| scene | before (mean, p99, >2, >8) | after |
+|---|---|---|
+| 3 m3/s | 0.024, 0.25, 0.13-0.14%, 0.033-0.034% | 0.024, 0.31, 0.08%, 0.008% |
+| 30 m3/s | 0.120, 2.34, 1.50%, 0.032% | 0.118, 1.78, 0.80%, 0.037% |
+| no spring | 0.006, 0.09, 0%, 0% | same |
+
+With the simulation stood still (`LV_SIM_UNTIL=100 --frames 700`, 30 m3/s): before 0.17% / 0.026%; mid-way, before the spread fix, 0.46% / 0.281%; final 0.14% / 0.011%.
+
+**Lake in the flood picture** — crop 1100x130+1100+190 of open lake, `voxel --diff a b 8`:
+- before vs after: mean 0.40 and 0.47 /255, max 53
+- before vs before: 0.30, max 44
+- after vs after: 0.39, max 60
+- with the rejected 2.5-voxel mirror room: 0.70, max 144
+
+**Validation** — `LONGVOXEL_VALIDATE=1` on the 30 m3/s stream view, 120 frames: layers enabled, no message.
+
+**Tests** — `cargo test --release --offline -p voxel-sim -p voxel-engine`: 30 passed (engine, including one new test of the cell packing), 54 passed (sim).
+
+## sim_diff
+Two files in `crates/voxel-sim`. Line numbers are of the branch's files.
+
+**`src/sheet.rs`** — only `SheetShot`, `shots()` and what they need; `Sheets::step`, `Tile` and arming are untouched.
+- Line 538: `Sheeted.shown` is now `HashMap<[i64; 2], Shown>` (was `HashMap<..., SheetShot>`).
+- Lines 543-575: `SheetShot` rewritten to match `SheetTile` field for field: `key, version, cell_m, span, top, deep, held, film, level, runs, taken`.
+- Lines 577-584: new private `struct Shown { shot, seen, changed }`.
+- Lines 586-602: three new constants: `SHOWN_HOLD_M` (0.25 voxel), `FILM_M` (1.25 voxel), `BANK_M` (1.5 voxel).
+- Lines 748-946: `shots(&mut self)` replaced by `shots(&mut self, step: u64, dt: f32)`. It reads only `Tile.{key, ground, depth, fixed, version, wet}`, `Tile::surface()`, `Sheets::{tiles, tile, has}` and `cfg.cell_m`. What it does:
+  - drops shown entries of tiles that no longer exist;
+  - publishes a tile if `wet > 0`, or if it has fixed cells and a neighbouring tile is wet;
+  - skips work unless the tile's or a neighbour's version changed and a cell moved past the hold;
+  - fills held cells at the fixed level, wet cells at ground + depth, and bank cells (dry, beside liquid, ground + `BANK_M` >= that surface) at the mean of the levels beside them with depth 0;
+  - keeps the shown top and deep of any cell within the hold;
+  - computes `film` (own liquid under `FILM_M` whose surface differs from a 4-neighbour's by half a voxel or more), `level`, `span`;
+  - bumps `version` only on a real change or when `runs` flips; `runs` is true for 0.25 s of simulated time after a change; `taken` is always false.
+- Lines 960-965, in `SheetPlugin::build`'s extract closure: reads `Time.step` and `Time.dt` and calls `shots(step, dt)`.
+
+**`src/voxels.rs`** — the `tops()` fix that item 4 allowed; signature unchanged.
+- Lines 263-268: doc comment of `tops()` updated.
+- Lines 389-471: the final averaging loop is replaced. Per cell it takes the median of its quarter-metre columns' coarse tops, then asks the source at voxel size for the column nearest the middle that stands at that height and the one across the middle from it; the ground is their mean. Liquid tops are refined the same way where present. Runs in parallel over cells.
+- Lines 473-500: new private `fn column_top(&self, qx, top, qz, phase) -> f64` (up to three `sample_block(.., 1, ..)` calls).
+- Behaviour change to know about: a trunk or bough over less than half a cell no longer lifts that cell's ground.
+
+No change to `tests.rs`.
+
+## room_for_later
+- **Releasing the lake:** `SheetTile.taken` reaches the map's bits (4) and nothing reads it yet. The merge with tree water beyond a sheet's surface is in place, so case 2 of the review's proposal 7 already works. `sheetAt()` and its two bindings are in `sheet.glsl` for `body.frag`, `psim.comp`, `landing.comp` and the eye-under-water test to include.
+- **Eye under a sheet:** the pass detects it (`inside`) and draws nothing rather than a wall. The underwater look is still missing.
+- **Bed along the bent ray** (review proposal 9): this is what the truth test says is left near the eye. A short list-and-walk pass from the surface would close it.
+- **Uploads at lake scale:** untouched. Sends are still nearest-first, 48 a frame, with a whole-map rebuild each frame; only the per-frame scan of every cell for "flat" is gone. `sheetAt()` now weighs four cells at every distance (one read far off gave metre-square tinting), so a far ring of coarser data would cut reads.
+- **Finer `runs`:** it is per tile. A per-cell version would confine the faster history and the neighbour clamp to the liquid that is actually changing.
+- **Taller walls:** the two looks back cover layers up to about 2 voxels. A wall of water seen from behind loses a strip near its top edge; doing that properly needs a compacted list pass like the mirror's.
+- **Level thin films:** drawing them wet needs a per-cell "deepest liquid nearby" so a pond's shallow shore cells are not wetted too.
+
+## pictures
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_30m_30deg.png - truth test before, 30 m / 30 degrees: tree water | sheet | difference x8 (contour rings on the bed, displaced shadow, deeper teal)
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_30m_30deg.png - the same after: shore, shadow and colour agree; what is left is speckle
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_3m_8deg.png - truth test before, 3 m / 8 degrees: the sheet has a dark stippled patch where the bed is in shadow
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_3m_8deg.png - the same after: same colour and mirror; the bed's voxel pattern is foreshortened under the sheet and not in the tree
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_30m_8deg.png - truth test before, 30 m / 8 degrees
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_30m_8deg.png - the same after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_3m_60deg.png - truth test before, looking down from 3 m
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_3m_60deg.png - the same after: the difference is the bed's voxels displaced
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_300m_60deg.png - truth test before, 300 m / 60 degrees, crop enlarged 5x
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_300m_60deg.png - the same after: differences only at the shore ring
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before_300m_8deg.png - truth test before, 300 m / 8 degrees, crop enlarged 5x
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after_300m_8deg.png - the same after: the worst camera, a pond 12 pixels tall, edges and mirror noise
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_still_before.png - 3 m3/s stream at rest, a sixteenth traced, before: horizontal stripes of water and ground
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_still_after.png - the same after: a dark wet track, water between the blades where it is deep enough
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_still_crop_before_after.png - full-resolution crop of the two side by side
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_turn_before.png - 3 m3/s stream while turning, before
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_turn_after.png - the same after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream3_turning_crop_before_after.png - full-resolution crop while turning, before | after: stripes gone
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_still_before.png - 30 m3/s stream at rest, before: dim teal with stripes
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_still_after.png - the same after: clear shallow water over grass, trees mirrored, reads as water
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_still_crop_before_after.png - full-resolution crop of the two side by side
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_turn_before.png - 30 m3/s stream while turning, before
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_turn_after.png - the same after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_turning_crop_before_after.png - full-resolution crop while turning, before | after: soft in motion, no stripes
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/stream30_turning_run_after.png - four frames eight apart of the turning run, after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flood_before.png - the 400 m3/s flood from above, before, with the lake at the top
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flood_after.png - the same after: the pond is the lake's shallows, shadows lie on the water
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flood_pond_before_after.png - the pond itself, before | after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flood_before_lake.png - the lake's part of the flood picture, before
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flood_after_lake.png - the lake's part, after (compared by voxel --diff)
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_before.txt - the truth test's output before
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_after.txt - the truth test's output after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/truth_same_water.txt - the truth test with tree water both times: the noise floor
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/times_after.txt - pass times and flicker of the stream and flood views, after
+ - /tmp/claude-1000/s/403788284916/scratchpad/b1/flight_before_after.txt - the standard flight, three interleaved pairs
+
+## unverified
+ - Nothing was looked at in the windowed viewer; every picture is a headless render with a fixed camera or the turn:0.05 path. Governor rates and the 250 fps 1% low were not checked.
+ - The simulation side (shots(): banks, held cells, the hold, film bits, level, runs) has no unit test of its own; it is exercised only through the stream and flood renders.
+ - Held cells and the stream-meets-lake junction were never rendered: no test view has a sheet reaching the lake, so 'a stream meets the lake without a wall' is implemented but not seen.
+ - The merge with tree water beyond a sheet's surface, a sheet against sky, and the bounded walk for sky rays were not exercised by any view I rendered.
+ - The far-off allowance (ground counted lower by 0.75 of a pixel's footprint) moved the 300 m truth figures only slightly (3.7 to 3.1-3.3); a thin stream at 300 m and 1 km was not rendered.
+ - The quarter-voxel hold: an eighth and five sixteenths gave the same flicker on a stream still spreading; a truly steady stream was not tested, so 'no voxel flips when steady' is by construction, not measured.
+ - The cost of the neighbour clamp in the resolve while tiles run could not be told from run-to-run scatter (0.41 to 0.52 ms).
+ - Arming cost after the tops() fix was measured only warm, on two meadow tiles (4.8-8.3 ms); not on steep or lake tiles, and not its effect on simulation step times.
+ - Vulkan validation was run on one view only (30 m3/s stream, 120 frames), not on the truth test or flood.
+ - voxel-app has no tests and was only built and run.
+ - The truth test is sensitive to machine load: one run on a busy machine photographed the bowl before it was dug. It now waits up to two minutes by the clock and warns, but figures taken under heavy load should be rerun.
+ - The branch is based on 22a4e6d; main is now at f3814d0. git merge-tree reports no conflict, but the merged result was not built or tested.
+
+## look_changes
+ - A thin stream on a slope (the 3 m3/s case) is no longer drawn as water at all where it is under about 8 cm: it is a dark, wet track with a sheen, with water showing only in the deeper spots. No stripes, no scribbles.
+ - A stronger stream (30 m3/s) reads as clear shallow water over the grass, with trees mirrored in it and blades standing through it.
+ - A flood or pond has the lake's shallows colour: clear teal instead of dim green, tree shadows lie on the water where they fall, and the shore is cut by the ground's voxels rather than metre squares.
+ - The same amount of water covers less ground than before, because the simulation's ground is now 40 cm lower (where it really is); the flood pond in the test view is visibly smaller.
+ - Under clear shallow sheet water at a flat look, the bed's voxels look squashed compared with the lake's bed. That is the one visible difference left at close range.
+ - The edge of water that is still finding its way no longer shows as a stipple of dots; it updates together, slightly softer.
+ - Wet ground at a still camera has a little shimmer on the top faces of blades: 0.08% of pixels over 2/255 a frame on the 3 m3/s view, against 0.13% for the old stripes.
+ - A level film under about 3 cm on flat ground shows as nothing at all (neither surface nor wet) until it rounds up to a voxel.
+ - The lake itself is unchanged, with or without sheets on screen.
+
+=== REVIEW verdict: needs-change
+
+FINDING 1 [bug] Sheet water whose surface stands higher than the eye, or lies deep on a slope seen from the side, is not drawn at all (regression from main)
+  WHERE: crates/voxel-engine/shaders/sheet.comp:341 and :424 (`dir.y < -1e-4`), :351-357 (`inside = k == 0`), :111-146 with :366 and :382 (sideBetween gives back t1 after 40 columns and the 'skin' test then drops the sample)
+  SCENARIO: The 400 m3/s spring of the task, 2400 steps. From 12 m over the spring looking 50 degrees down the whole view is deep teal water. From 10 m back and 6 m lower (`--view-pos 29980,0,30780 --agl 9 --yaw 53 --pitch -20`, and `--pitch -38`) the same ground is a dry sunlit meadow, with a round dry 'island' about 7 m across centred on the spring. Picture: /tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/sABC.png (top two panels against the third) and /tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/spr400_hi_h.png. At 30 m3/s, standing 10 m below the spring and looking up at it, the branch shows no water where main shows it and the branch itself shows a stream from above: /tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/s30_trio.png. Three causes in the code, which the pictures do not separate: (a) a ray that rises or runs level never passes the test at :341 nor the one at :424, so liquid on ground above the eye is never water; (b) a descending ray that ended under a surface at or above the eye's height is declared `inside` (k == 0) though the eye is in air - the surface merely slopes; (c) when the level-crossing lies more than 40 voxel columns (1.8-2.5 m) before the entry, sideBetween returns t1 = tEnd and :382 discards the sample. By the geometry, (c) drops 30 cm of water on a 10 degree slope for rays flatter than about 5 degrees, i.e. the far end of any stream looked up from eye height. LV_SHEET_SAY gave the tile's highest surface as 1286.9 m with the eye at 1284.3 m. None of the engineer's views has the eye below any water; the truth test's nine cameras are all above it.
+  FIX: In main(), split the test at :341 and find a side entry by halving, asking 'inside' of the eye's own column only:
+
+    bool under = drawn && py - (w.deep > slack ? slack : 0.0) < w.top - 0.05 * VOXEL_M;
+    if (under && (dir.y >= -1e-4 || w.top >= eyeY - 1e-3)) {
+        // Liquid on ground above the eye, or the flank of a flood: the ray never came down through that
+        // surface's level. It came in by a side, somewhere between the eye and here.
+        Wet e = sheetAt(vec2(0.0), true);
+        inside = e.top > -1e29 && e.deep >= sheetThin(e) && eyeY < e.top;
+        if (!inside) {
+            float ta = 1e-3, tb = tEnd;   // in the air at ta, under at tb
+            came = w;
+            for (int k = 0; k < 10 && (tb - ta) * length(dir.xz) > 1.5; k++) {
+                float tm = 0.5 * (ta + tb);
+                Wet a = sheetAt(dir.xz * tm, fine);
+                if (a.top > -1e29 && a.deep >= sheetThin(a) && dir.y * tm + eyeY < a.top - 0.05 * VOXEL_M) { tb = tm; came = a; }
+                else ta = tm;
+            }
+            top = false;
+            float tw = fine ? sideBetween(ta, tb, top, came) : tb;
+            top = top && dir.y < -1e-4;   // a riser met from below is a side
+            if (tw < tEnd - 0.5 * VOXEL_M) tWater = tw;
+        }
+    } else if (under) { /* the present loop */ }
+
+In the present loop replace `inside = k == 0; break;` by `break;`, and before the call at :366 halve the stretch the same way (`float ta = t; ... tw = sideBetween(ta, tw, top, came);`) so that a run-out returns a point known to be under, not tEnd. At :498 use the straight-on length when `!top || dir.y >= -1e-4`. Add truth-test cameras below the water's level and re-render sABC.
+
+FINDING 2 [look] While the camera turns, sheet water still shows the dither and blur the user reported; the lake's shallows under the same turn do not
+  WHERE: crates/voxel-engine/shaders/resolve.comp:515-565 (level of a pixel not traced, fetchMirror) as it meets sheet water with blades standing through it; not isolated to one line
+  SCENARIO: 30 m3/s stream view, a sixteenth traced, `--path turn:0.05`, LV_SIM_EVERY=7, last frame at 400%: a woven lattice four pixels apart over every voxel seen through the water and soft voxel edges (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/t30_turn_x4.png). Dry grass in the same frame is crisp (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/t30_turn_dry_x4.png) and so are the lake's shallows under the same turn (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/lake2_turn_x4.png). Measured inside voxel faces (distance from the 3x3 median): sheet water mean 0.98/255, 17.8% of pixels at 2/255 or more, 4.0% at 4 or more; lake shallows 0.54, 4.2%, 0.03%; dry ground 0.29, 0.35%, 0.02%; main's sheet water 0.58, 7.8%, 1.7% (dimmer picture, so not a clean regression). At rest the sheet and the lake are alike (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/rest_pair_x4.png). I did not isolate the cause: while turning the fresh-sample weight is already above GAS_FRESH, so `runs` is probably not it; the likeliest is mirror history missing where water and blades alternate, leaving untraced pixels as the mean of four samples beside crisp traced ones.
+  FIX: Measure before changing: (1) give `--sheet-truth` a `--path` so the same bowl is drawn turning as tree water and as a sheet, which tells the sheet's share from the engine's; (2) count, on the turning stream view, pixels that reach resolve.comp's `else` at :653 (no history) inside sheet water with and without `spread`. If history is what is missing, take the level of a pixel not traced from the samples that are water only:
+
+    // resolve.comp:533-543: the lowest level among the samples that show an image, not among all four
+    if (i1 > 0.0) level = min(level, cameraRay(...).y * t1);   // i1..i4: the samples' image distances, read already for tImage
+
+FINDING 3 [likely-bug] The wide room for sheets in the neighbour clamp is switched off by any gas anywhere in the scene
+  WHERE: crates/voxel-engine/shaders/resolve.comp:651 (`if (pc.gasN.x <= 0.0) room = ...`), with shade.comp:194
+  SCENARIO: With one puff of smoke anywhere (the user's scenes have smoke), every untraced pixel beside running sheet water is held to the gas's tight room, 0.5 * (hi - lo) + 1.5/255. The engineer's own comment records that at this room what water mirrors was smeared and flickered at twice as many pixels. Read from the code; I had no headless switch for smoke and did not render it.
+  FIX: Let a sheet's sample say so with its own number, and choose the room by the four samples already read:
+
+    // shade.comp:194
+    if ((g.a & GBUF_RUNS) != 0u) throughGas = 4.0;      // a sheet's, told from gas's 2
+    // resolve.comp:397-398
+    bool throughGas = ray.a > 1.5;
+    if (ray.a - (ray.a > 3.5 ? 4.0 : throughGas ? 2.0 : 0.0) > 0.5 && pc.cloudN.z > 0.0) ...
+    // resolve.comp:635-651: keep the four alphas
+    vec4 c1 = imageLoad(rayColor, gbufCell(uvec2(d1))); ...
+    bool gasBy = (c1.a > 1.5 && c1.a < 3.5) || (c2.a > 1.5 && c2.a < 3.5) || (c3.a > 1.5 && c3.a < 3.5) || (c4.a > 1.5 && c4.a < 3.5);
+    if (!gasBy) room = (hi - lo) + 16.0 / 255.0;
+
+shade.comp:391 must not lower a 4 to a 2 where gas lies over a sheet. Then re-run the standard flight, since this branch runs with no sheets too.
+
+FINDING 4 [cost] With the picture full of sheet water the pass is three times the design's estimate and a frame costs about 1 ms more at a quarter; a level tile takes no shortcut
+  WHERE: crates/voxel-engine/shaders/sheet.glsl:59-83 (sheetCell reads the atlas before it looks at the level bit), sheet.comp:325-383 and :514 (three to four sheetAt a ray, four reads each)
+  SCENARIO: `--view-pos 29986,0,30788 --agl 12 --yaw 53 --pitch -50 --spring 400 --sim-steps 2400`, 3000 frames, water over the whole view: sheet pass 0.091 ms at a sixteenth and 0.279 ms at a quarter; mirrored rays 0.274 and 0.471 ms; frame 1.29 and 2.29 ms against 0.83 and 1.30 ms for the same view dry (6000 frames, so the tree had streamed in). The engineer's table stops at a pond over a tenth of the view (0.051 / 0.120 ms). The review's estimate was 0.03 / 0.1 ms. A lake at rest handed over as level tiles would pay the same four-read lookups, since `level` only replaces the height read from the cell.
+  FIX: A plane in one read of the map, before anything else in main():
+
+    ivec2 tile = ivec2(floor((dir.xz * tEnd - pc.sheetMap.xy) / pc.sheetN.w));
+    vec4 word = all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(int(pc.sheetMap.w)))) ? imageLoad(sheetMap, tile) : vec4(0.0);
+    if ((uint(word.a) & 1u) != 0u && dir.y < -1e-4 && eyeY > word.g && py < word.g - 0.05 * VOXEL_M) {
+        float t = (word.g - eyeY) / dir.y;
+        ivec2 in_ = ivec2(floor((dir.xz * t - pc.sheetMap.xy) / pc.sheetN.w));
+        if (in_ == tile) {   // came in over the same level tile: exact, as the tree's own level water is
+            tWater = t; top = true; levelTile = true;   // then: through = straight * ci / ct, no sheetAt
+        }
+    }
+
+Report the pass's time on this full-view case at both rates in the commit, beside the pond's.
+
+FINDING 5 [unmet-acceptance] The truth test misses its aim, and it does not exercise what a real sheet is
+  WHERE: crates/voxel-app/src/main.rs:1207-1243 (tiles by hand: `level: None`, `runs: false`, banks by the test's own rule), :1248-1265 (nine cameras, all above the water)
+  SCENARIO: My run of `--sheet-truth 29660,30670 --yaw 0` reproduces the engineer's figures: mean 5.00, 5.03, 6.02 / 4.58, 4.42, 2.61 / 3.34, 3.10, 12.48 per 255, worst patch 8.2 to 51.6, against the aim of a mean under 2 and no patch over 8. To the eye the pairs agree at 30 m and 300 m; at 3 m the bed's voxels are foreshortened under the sheet (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/truth/t308_pair.png, /tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/tr38_full_pair.png). The engineer reported this honestly. What the test cannot see: tiles that `run` (every tile of every simulated view I rendered said runs = true), anything `Sheeted::shots()` makes (banks by BANK_M, the hold, held cells, level), a camera at rest only, and no eye below the water - which is why the first finding passed it.
+  FIX: Three variants of the same bowl, each one env var: LV_TRUTH_RUNS=1 sets `runs: true` on the hand tiles; LV_TRUTH_SIM=1 fills the dry bowl through the simulation (a spring until the level is reached, then at rest) so the tiles are shots()'s own; and two more cameras - one 2 m below the water's level looking up at a sheet laid on the slope beside the bowl, one with `--path turn:0.05` over the last 64 frames. Print each beside the nine.
+
+FINDING 6 [likely-bug] `film` is handed over and sent but nothing reads it; what is too thin to draw is decided in three places
+  WHERE: crates/voxel-engine/shaders/sheet.glsl:37 (SHEET_FILM defined, never tested) and :171-173 (sheetThin); crates/voxel-sim/src/sheet.rs:597 and :900-907 (FILM_M); crates/voxel-engine/src/sheet.rs:50 (SHALLOW = 0.75 voxel)
+  SCENARIO: The task fixed `film: a bit a cell: only wet - too thin to draw as a surface` as the contract for the parallel rewrite of the simulation. The pass decides thinness itself from `deep` and the spread of four cells' tops (sheetThin), so a simulation that sets or clears `film` by its own rule changes nothing in the picture, and the two rules already differ: the simulation's asks for half a voxel between 4-neighbours, the shader's fades from a quarter voxel to a whole one over four cells. The engine's SHALLOW is a third threshold, so a cell 0.75 to 1.25 voxels deep on a slope is 'deep with a side' to the walk's skip bits and not drawn.
+  FIX: Either honour the bit in the pass, in sheetAt after the loop:
+
+    w.bits = in_.bits;                       // as now
+    // sheet.comp, wherever `drawn` is computed:
+    bool drawn = w.top > -1e29 && (w.bits & SHEET_FILM) == 0u;
+
+and keep sheetThin only for the wet look's strength; or say in SheetTile's doc that `film` is advisory and delete the bit from the image. In both cases derive SHALLOW from the same constant as SHEET_THIN.
+
+FINDING 7 [nit] The 'no spring' figures were probably taken before the tree had streamed in
+  WHERE: /tmp/claude-1000/s/403788284916/scratchpad/b1/times_after.txt (stream_dry_*, flood_dry_*, flick_dry) and the 'frame, no spring' column of the report
+  SCENARIO: A dry run of 300 frames at 1 ms a frame ends 0.3 s after start; without `--settle` its picture is of a coarse world (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/junc_dry_pair.png: two such runs, 7.0/255 apart from each other) and its trace is cheaper (0.20 ms at 6000 frames against 0.23 at 300 on my view; 0.36 on another). A run with a spring waits seconds for arming first. So 'frame with spring minus frame without' compares two different worlds. The pass's own stamp and the mirror's are direct and stand. I saw this on my views, not on the engineer's exact commands.
+  FIX: Take dry baselines with `--frames 6000` (steady is the back half) or after `--settle`, and say so beside the table.
+
+FINDING 8 [nit] A tile's heights are counted from its lowest surface as it comes, so every cell can shift by up to 2 mm when that one cell moves
+  WHERE: crates/voxel-engine/src/sheet.rs:337 and :397-400 (`units(h - lo)` with lo = span[0]), :258
+  SCENARIO: The hold keeps a cell's published top fixed, but the image stores it as a multiple of 1/256 m over span[0]. When the lowest cell republishes, span[0] changes by an arbitrary amount and every other cell is rounded afresh: a column whose weighed surface stood within 2 mm of the middle between two voxels can flip a voxel with nothing near it having moved. Small (about 3% of positions), and against the purpose of the hold.
+  FIX:     // heights counted from a whole number of units: a cell that has not moved is the same number whatever the lowest does
+    let lo = t.level.unwrap_or((t.span[0] / UNIT).floor() * UNIT);
+
+in both cells() and where `said[0]` is set.
+
+FINDING 9 [look] Close to the eye, water between blades shows as blotches of mirrored sky; far off a shallow stream nearly vanishes
+  WHERE: crates/voxel-engine/shaders/sheet.comp:341-383 and :446-458 (surface drawn a pixel at a time between emergent voxels); :340 (no allowance far off unless the liquid is deeper than the allowance)
+  SCENARIO: 30 m3/s, eye 1.2 m up, a metre from wet grass: light blue patches with ragged edges and a dot pattern on a few voxel faces, reading as a glitch (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/s30_below_left_x3.png); the same in the 3 m3/s still (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/s3_after_a.png). From about 400 m the same stream is a faint smudge, fainter than on main (/tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/far30_400_pair.png, branch above main). The engineer listed the far case as not rendered.
+  FIX: Near: fade the mirror in with depth where the liquid is shallower than what stands in it, by writing `top` only when `came.lies >= 2.0 * VOXEL_M` or the look is steeper than about 30 degrees - try it against the truth test's shallow rim, since the lake's shore must not lose its mirror. Far: where `!fine` and the liquid is thinner than the allowance, draw it as wet at full strength rather than nothing (`wet = max(wet, clamp(w.own / 0.01, 0.0, 1.0))` when `tEnd * pixAngle > w.deep`).
+
+## pictures judged
+Engineer's pictures, zoomed:
+- 3 m3/s still and turning: the horizontal stripes are gone. What is left is a dark wet track with fragments of mirror between blades; up the hill the stream is only a faint blue-grey tint.
+- 30 m3/s still: reads as clear shallow water with trees mirrored. At 400% there are a few voxel faces drawn as a dot pattern right of the trunk; in the mean the stipple is no worse than the lake's at rest.
+- Flood from 75 m up: the pond has the lake's shallows colour and a shore cut by voxels.
+- Truth pairs: tree water and sheet agree to the eye at 30 m and 300 m; at 3 m the bed's voxels are squashed under the sheet.
+
+My own renders with the engineer's binary:
+- Against "it should be the same": from above, yes. From the side or below, no - a 400 m3/s flood that is solid teal from 12 m up is a dry meadow from 10 m back (sABC.png), and the task's 30 m3/s spring seen from 10 m below shows no water where main does (s30_trio.png).
+- Against "dithering/smearing/blur": at rest the sheet and the lake's shallows are alike at 400% (rest_pair_x4.png). While turning the sheet has a woven lattice and soft edges; the lake's shallows and dry grass in the same conditions are crisp (t30_turn_x4.png, lake2_turn_x4.png, t30_turn_dry_x4.png).
+- The lake with 52 lake tiles armed by a stream running into it looks unchanged: 0.60/255 from the dry picture where two dry pictures differ by 0.30, all of it in the mirrored forest (lk_trio.png).
+- No stripes and no metre-square shores in any view I rendered.
+
+All of mine are under /tmp/claude-1000/s/403788284916/scratchpad/b1rev/run/ (and /tmp/claude-1000/s/403788284916/scratchpad/b1rev/ for the first crops).
+
+## notes
+Checked and sound:
+- Standard flight, no sheets, two interleaved pairs against the engineer's baseline binary: 2.76 / 2.76 ms and 2.76 / 2.75 ms, trace 1.74 and resolve 0.57 in all four. trace.comp is untouched.
+- The pass is cheaper than main on the turning 30 m3/s view: frame 1.84 ms against 2.06, trace 0.90 against 1.19.
+- LONGVOXEL_VALIDATE=1 on the 400 m3/s flood view, 120 frames: no message.
+- Truth test reproduces the reported figures.
+- Flicker at rest, 30 m3/s: 0.81% of pixels over 2/255 a frame with the simulation running, 0.18% with it stood still. The lake's own view at rest gives 3.3% (its ripples move), so this is not a difference from the lake.
+- Loops all end: 6 back-steps, 40 columns in sideBetween, 96 turns and 48 cells in nearWalk, 7 looks in its quiet test.
+- Read and found nothing wrong in: the hole list, a place not yet sent, map edges, the lighting block against trace.comp's, the G-buffer's low bits (clean before the pass), shade.comp's wet look, shots()'s hold and level.
+
+Not verified:
+- cargo tests (I was told not to run cargo).
+- The merge with main at f3814d0.
+- Anything in the windowed viewer or under governor rates.
+- A sheet in front of sky, and tree water beyond a sheet's surface: no view of mine exercised them.
+- The smoke-and-sheet clamp finding is from reading the code.
+- The cause of the turning lattice is not isolated.
+- The three causes of the first finding are from the code; the pictures show their sum.
+
+For whoever owns the simulation:
+- The 400 m3/s spring stands as a spike about 8 m tall at its cell (tile's highest surface 1286.9 m over ground at 1278.7 m), about 1.7 m at 30 m3/s. That is what exposed the first finding, but it is also odd in itself.
+- A stream reaching the lake armed 52 tiles; at the engineer's 5-8 ms a tile for the new tops() that is 0.3-0.4 s of arming.
+- `runs` is a whole tile's and was true on every simulated tile in every view; it also stays true if the simulation stops stepping.
+
+What the user would see differently from main if this merged as is:
+- Ponds and floods seen from above look like the lake's shallows, and the stripes are gone.
+- Standing in or below running water, they would see a dry meadow where main drew (badly) water. With the eye truly under a deep sheet the whole view is dry; that case is a later stage's, but it is a visible change.
+- A 3 m3/s spring on a meadow is now mostly a dark wet track under the grass rather than visible water.

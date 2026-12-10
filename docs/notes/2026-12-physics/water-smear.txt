@@ -1,0 +1,279 @@
+SUMMARY
+Read-only investigation: nothing was built, run or rendered, so every likelihood below is from reading the code and from crops of the screenshot. All paths are under /home/jayden/Documents/LongVoxel/crates/ — shaders in voxel-engine/shaders/ (resolve.comp, shade.comp, trace.comp, sheet.comp, mirrorlist.comp, mirror.comp, water.glsl, frame.glsl, raystart.glsl, lightcache.glsl, light.comp), voxel-engine/src/{renderer.rs,sheet.rs}, voxel-sim/src/{sheet.rs,fluid.rs,voxels.rs}, voxel-app/src/{viewer.rs,scene_sim.rs,main.rs}.
+
+The screenshot (a 621x648 region, steep look down at flooded craters) shows no mirror image at all. What it shows is: shadow edges 2-4 px wide on land, but 10-20 px wide and blotchy on water (x 430-490, y 330-366; x 540-596, y 455-491), and a 1-2 px stipple of navy and teal in a tree's shadow at a pool's edge (x 232-288, y 392-428). Cause 1 fits that picture best.
+
+The root of most of the rest: a traced pixel takes 59% (a quarter) or 65% (an eighth, a sixteenth) of its fresh sample in motion and 4% at rest (resolve.comp:415-427), and untraced pixels carry history that is checked by the surface's depth alone (resolve.comp:138-162). A water pixel is three things that move three ways — what is on the surface (shadows, scatter, ripple facets, a sheet's steps), the mirror image, and the refracted bed. One history follows one of them; the others show as the tracing pattern (2 px pitch at a quarter, 4 px at a sixteenth) or as a trail.
+
+Which cause explains which word:
+- **Dithering:** a flood's raise appearing pixel by pixel over 4/8/16 frames with unbent first samples (3) and the hot box's boil at rest (4); sheet steps of different ages side by side (6) and the puddle stipple of thin sheets (7); fresh samples of ripples finer than the ray spacing standing as dots (8); stale stamps as a comb at mirrored silhouettes (9); shadow stipple from the bed-normal rule (1) and three-sample texels while flying (10).
+- **Smearing:** moving sheets blended at 4% a sample at rest, 0.36 / 0.71 / 1.43 s at a quarter / eighth / sixteenth and 280 fps (6); deep pools reprojected by their mirror image's depth (2); image depth kept in 6 bits, never under 9.3 m (9); faint images and the bed carried with the surface (11).
+- **Blur:** the bed-normal rule averaged by the jitter at rest (1); fetchMirror's four-tap filter every frame from another ripple's history (8); pixels with no history shown as the flat mean of four samples 4 px apart, which rising floods and sloping sheets produce in bulk (5, 12).
+
+Two corrections to the brief:
+- The ripples do not move in time. water.glsl:20-25 and 42-47 have no clock, and the mirrored ray leaves from the pixel's middle (mirror.glsl:38-49), so a lake at rest is still by construction.
+- No sheet is ever told of a dig (13). Crater pools are fluid.rs's; sheets exist only where U was pressed.
+
+Diagnostics already in the tree that the confirm steps use: --debug 6 (sun visibility as shaded), --debug 2 (logs "hole rays: N per frame", main.rs:1992-2009), --flicker N with a --path (main.rs:2135-2190), --no-ts, --no-cb, --diff a b, LV_SIM_EVERY / LV_SIM_UNTIL (main.rs:1689-1703), LV_KNOB (pc.atmo.w, renderer.rs:265-270), LV_NO_MIRROR_HINT, LV_SHEET_SAY. The lake's surface is 1152 m up (voxel-engine/src/alpine.rs:996). Crops of the screenshot are in /tmp/claude-1000/s/403788284916/scratchpad/ (y1-y4, l1-l4, z1-z4 .png).
+
+CAUSES
+ * [likely] 1. Shadows on the tree's water are gated by the bed's normal: soft blotches and stipple at rest (what the screenshot shows)
+   SYMPTOM: A pool shows a tree's shadow only where the bed under it is near level. Over crater walls, the ridges between overlapping craters and the side faces of bed voxels, the water stays sunlit teal inside the shadow. So a shadow on water is a soft dark blotch that follows the bed, not the tree, with a 1-2 px stipple of navy and teal where the bed slopes about 45 degrees. Land beside it has crisp shadows. It is there at rest, at every tracing rate.
+   EVIDENCE: trace.comp:524-541 gives a ray that went through water a lighting texel on the water's surface, facing up, so sunVis in shade.comp is already what reaches the water. shade.comp:345 still says `float sunOnWater = n.y > 0.7 ? sunVis : open.x;`, where n is the bed's shading normal (trace.comp:479-484, 626) and open.x is clouds only (1.0 with none). Its comment (shade.comp:334-344) is from when the texel was the bed's. Over a bed with n.y <= 0.7 the scatter term `m.albedo * light * (1 - trans)` (shade.comp:93) gets full sun inside a shadow while the bed term gets none. n is a per-node normal (svo.glsl:49-58) plus 0.4 of the voxel's face near the eye, so it crosses 0.7 node by node and face by face; the jitter (frame.glsl:120-129) averages that into soft gradients. Screenshot: land edges 2-4 px, water 10-20 px and blotchy, stipple at x 232-288, y 392-428.
+   CONFIRM: Render a pool or the lake's shallows under trees twice from the same camera: `./target/release/voxel --view-pos <x,y,z over the water> --pitch -50 --frames 400 --out a.png`, and again with `--debug 6`. Debug 6 returns before the water is laid on (shade.comp:323-332), so it shows the texel's sun as it is: the shadow there has the same edges on water as on land, while in a.png it breaks up over the sloping bed. Or put the one-line change behind `pc.atmo.w > 0.5` and compare LV_KNOB=0 and 1 with --diff.
+   FIX: Only a sheet's sample still carries the bed's own texel (sheet.comp runs after the trace). Mark it and use the surface texel otherwise.
+
+frame.glsl (bit 1 of the fourth word is free):
+  const uint GBUF_SHEET = 2u; // the clear matter is a sheet laid over the sample: its lighting word is the bed's own
+
+sheet.comp:261:
+  g.a = (g.a & ~((1023u << 12) | (0xFFu << 22) | (1u << 30))) | word | GBUF_SHEET;
+
+shade.comp:345:
+  // (the tree's own water is lit by a texel on its surface - trace.comp - which says what
+  // reaches the water whatever the bed faces; a sheet's sample has the bed's own texel)
+  float sunOnWater = (g.a & GBUF_SHEET) != 0u ? (n.y > 0.7 ? sunVis : open.x) : sunVis;
+   COST: 0 ms: one bit test in shade.comp.
+ * [likely] 2. Deep water follows its mirror image even when the image is 1% of the pixel: shadows and scatter smear and blur in motion
+   SYMPTOM: Flying over a flooded 12 m crater at 13-33 degrees down, the deep middle of the pool goes soft. Shadows lying on the water trail behind the camera's motion and are blurred, then snap sharp when the camera stops. The shallow rim of the same pool stays crisp. Worst at a sixteenth.
+   EVIDENCE: shade.comp:129-131 marks a pixel as following its image when `fres > 0.3 || max(trans) < 0.25`. Water absorbs 0.15 /m in its clearest channel (voxel-engine/src/alpine.rs:67), so the second clause is true past 9.2 m of water, the middle of every large crater. It needs only show > 0 (shade.comp:112-114), i.e. fres > 0.04, a look under about 33 degrees. At 30 degrees fres is 0.05 and show 0.16: the image is under 1% of the pixel, the rest is scatter lit by the surface texel. resolve.comp:372-373 and 529 then fetch history at the image's distance (fetchMirror, resolve.comp:269-304), with four taps every frame. With the image 10 m beyond a surface 20 m off, the surface's shadows are reprojected with two thirds of their true parallax: a third of the surface's motion in error per frame, for up to 16 frames.
+   CONFIRM: Over a deep pool with tree shadows on it, pitch -25: `--path strafe:8 --sixteenth --frames 300 --out m.png`, and the same with `--no-cb` (every pixel traced) as the reference; `--diff m.png ref.png`. The error sits in the pool's deep middle and falls with the change. `--flicker 64` with the same path measures the flashing there.
+   FIX: Follow the image only where it is a real share of the pixel. shade.comp:129:
+  // (... where the image is most of what the pixel shows. How deep the water is does not
+  // make it so: deep water at a steep look is its own scattered light, lit at its surface.)
+  if (fres * show > 0.3) {
+      code = mirrorCode(dist + image);
+  }
+If open deep water then drags its image at 15-25 degrees, a middle rule: `fres * show > (max(trans.r, max(trans.g, trans.b)) < 0.25 ? 0.15 : 0.3)`.
+   COST: 0 ms. Fewer pixels take the mirror path, so fewer holes.
+ * [certain] 3. A flood's raise: rays that begin inside the risen water are not bent, so each pixel's first sample after a raise is of another picture
+   SYMPTOM: While a crater floods, the pool flashes in the tracing pattern after every step of the level: bands 16 px apart at a sixteenth, the whole pool at a quarter or an eighth. Pixels show the unrefracted look (bed displaced, deeper tint) for one round and are put right the next. It happens at rest and in motion, 5-8 times a second for the ten seconds a 12 m crater takes.
+   EVIDENCE: fluid.rs:217-223 raises a flood four voxels at a time, at 22-32 voxels a second for a 12 m crater. raystart.glsl:150 and 195 begin a ray 2.5 voxels + 0.4% short of the nearest depth history has; at a sixteenth that is the nearest of the 16x16 block (raystart.glsl:180-191). Four voxels of rise are 4/sin(elevation) along the ray: more than that margin within about 50 m at 45 degrees, further at flatter looks. Such a ray starts in water, and trace.comp:295 says `float from = hit.t <= tStart ? 0.0 : hit.t;`, written for an eye under water. With from = 0 the ray is not bent (trace.comp:296-313) and traceThrough walks straight on from the eye. resolve.comp:401 then gives that sample 59-65% of the pixel.
+   CONFIRM: `LV_SIM_EVERY=7 ./target/release/voxel --view-pos <30 m from the shore, 15 m up> --pitch -35 --dig-at <x,1150,z on the shore> --dig 12 --sixteenth --frames N --out f_N.png` for a few N inside the flood. The pool shows bands or stipple of a darker, displaced look. With `--no-ts` (no temporal start) they are gone: that is the proof.
+   FIX: trace.comp, before line 290:
+  // The eye is in the air and the ray began in water all the same: the water has come
+  // up past where history had it begin (a hollow filling, liquid run in). Its way in is
+  // looked for again from the eye, so that it is bent there like every other ray.
+  if (hit.valid && hit.clear && hit.t <= tStart && tStart > 0.0 && pc.light2.w < 0.5) {
+      tStart = 0.0;
+      hit = traceSVO(0u, pc.misc.y, ro, dir, lodK, 0.0, min(tHand, tTop), 1e30, 1e30);
+      iters += hit.iters;
+  }
+(In the sway pass use that pass's own walk.)
+
+At the root, history is not to be trusted inside a just-changed box. raystart.glsl, at the end of rayStart:
+  if (pc.hotLo[0].w > 0.5) {
+      float tb = changeEntry(pc.pos.xyz / VOXEL_M, dir); // frame.glsl: the least t0 of throughChange's boxes, 1e30 for none
+      if (tb < 1e29) {
+          tStart = min(tStart, max(tb - 2.5, 0.0));
+          if (tGap1 > tb) { tGap0 = 1e30; tGap1 = 1e30; }
+      }
+  }
+   COST: 0 ms net for the trace.comp change: the walk from the eye that traceThrough(from = 0) makes today is made by traceSVO instead. The scheduler test is about 0.01 ms while a box is hot, nothing otherwise.
+ * [certain] 4. Hot boxes: for 96 frames after every change, everything seen through the box takes 59-65% of each jittered sample, and untraced pixels wait up to 16 frames
+   SYMPTOM: At rest, beside a flooding crater or a pit that water is running into, the pool and its banks boil: grain flickers, edges crawl, and each change comes in as a 4-px stipple over 4/8/16 frames. It lasts as long as anything flows. With more than four changes going, the boil spreads to whatever lies between them.
+   EVIDENCE: renderer.rs:1057-1071: a changed box is hot for 96 frames; there are four, a fifth is merged into the first ("with the first, it is one box"), and each grows to the chunks around it (voxel-engine/src/edit.rs:825-827). viewer.rs:991-1000 notes one for every box the liquids change: a flood raise every 35-51 frames at 280 fps, a voxel-at-a-time step 30 times a second (fluid.rs:97-98, 498-526). So the box never cools. resolve.comp:401 sets motion to 1 for every traced pixel through it (and 16 m in front: `tEst + 256.0`), which is the moving weight (resolve.comp:415-416) whether or not that pixel's content changed. Untraced pixels are left as they were, so a change is 16 states in a 4x4 pattern for 16 frames.
+   CONFIRM: Camera at rest on a flooding crater: `--dig-at ... --dig 12 --sixteenth --frames 500 --flicker 64 --out heat.png`. The heat map is bright over the whole box, banks included. Then `LV_SIM_UNTIL=500` with `--frames 620`: the heat is gone once the box has cooled. After the fix only the water's edge and what really changed is bright.
+   FIX: (a) Respond by what the sample says. resolve.comp:401 and 416:
+  bool hot = pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0);
+  ...
+  float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
+  if (hot) {
+      // by as much as the sample differs from what is kept: where nothing has
+      // changed, the pixel goes on gathering its samples
+      vec3 d3 = abs(cur - h.rgb);
+      aMin = max(aMin, moving * smoothstep(0.03, 0.10, max(d3.r, max(d3.g, d3.b))));
+  }
+
+(b) Untraced pixels through a box changed within the last round are held to this frame's four samples, as resolve.comp:577-604 does beside gas. Pass the box's age in renderer.rs:1264: `[b.1[0], b.1[1], b.1[2], (96 - b.2) as f32]`, add `float changeAge(vec3 ro, vec3 dir, float tMost)` to frame.glsl (throughChange's loop, returning the least hotHi[i].w crossed, 1e9 for none), and widen the condition at resolve.comp:577:
+  bool beside = pc.gasN.x > 0.0 && ((bits of t1..t4) & 1u) != 0u;
+  if (!beside && pc.hotLo[0].w > 0.5) beside = changeAge(ro, dir, tEst + 256.0) < interval + 8.0;
+   COST: About 0.02-0.04 ms while a box is hot (four slab tests for each untraced pixel, four reads for those in a fresh box). Nothing otherwise.
+ * [likely] 5. The mirror path assumes one level surface: a rising flood or a sloping sheet loses its history every time and becomes holes
+   SYMPTOM: At a flat look (under 13 degrees, or under 33 over deep water), a flooding pool's reflection flashes to a 4-px blur at every raise, and running sheet water never settles even with the camera still. Its pixels alternate between one raw sample and the mean of four neighbours. Frame time jumps with it.
+   EVIDENCE: fetchMirror returns no history unless the pixel found showed the same level within `0.5 + 0.0006 * (t + tp)` voxels (resolve.comp:291). A flood rises 4 voxels at a time, which is over that tolerance within about 180 m. A sheet on a slope is at another voxel step a few pixels away, and the untraced pixel's level is the lowest of four samples that change every frame (resolve.comp:515-528). With no history, a traced pixel restarts at one sample (resolve.comp:430-433); an untraced one is the flat mean of four samples 4 px apart and is queued as a hole (resolve.comp:605-617). Traced the next frame, it fails again the frame after. That is the failure the comment at resolve.comp:502-514 describes for the lake, recreated. Holes are capped at 262,144 a frame (frame.glsl:207), more than the 230,400 rays of a sixteenth.
+   CONFIRM: `--debug 2` logs "hole rays: N per frame". Run it on a flooding crater seen at pitch -10 and on a spring's stream seen from downhill (`--spring-at x,y,z --spring 3 --pitch -8 --sixteenth`), camera at rest: N in the tens or hundreds of thousands where a still lake gives a few thousand. `--flicker 64` shows the same pixels flashing.
+   FIX: A sheet's samples never ask for the mirror path. shade.comp:129, with GBUF_SHEET from cause 1:
+  if ((word & GBUF_SHEET) == 0u && fres * show > 0.3) code = mirrorCode(dist + image);
+
+Nor does a pixel through a just-changed box. resolve.comp:372 and 501:
+  if (tImage > 0.0 && !hot) { ... fetchMirror ... } else { ... fetchHistory ... }
+(`hot` as in cause 4; in the untraced branch `pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tFirst + 256.0)`.)
+fetchHistory checks by distance, 6% + 4 voxels (resolve.comp:138), which holds for any shape of surface and a 4-voxel rise.
+   COST: Negative: each hole avoided is a ray not traced out of turn. A pool at the cap doubles a sixteenth's rays.
+ * [likely] 6. Sheets: nothing tells the picture a sheet has moved, so at rest it is blended at 4% a sample and in motion it is 4/8/16 ages side by side
+   SYMPTOM: Near a spring, with the camera still, a stream's front fades in over a second instead of arriving in voxels, and where it has drained it lingers as a ghost. Every step of its surface is a soft gradient. While the camera moves, the moving steps are a 4-px stipple of older and newer surfaces. Time to follow is 0.36 s at a quarter, 0.71 at an eighth, 1.43 at a sixteenth (280 fps).
+   EVIDENCE: sheet.comp:260-264 writes the sheet's surface as the sample's depth. resolve.comp:138 takes any depth within 6% + 4 voxels as the same surface, and at rest any depth at all (rule (b), resolve.comp:140-162). Motion is 0, so a = max(1/(n+1), 0.04) (resolve.comp:416-427): 25 samples, each 4/8/16 frames apart. Nothing calls note_changed_box for sheets (viewer.rs:1050-1056, set_sheets only), and no sample says of itself that its liquid is moving, as gas does (shade.comp:380-387, resolve.comp:393, 426). The simulation steps 60 times a second with no interpolation between steps (voxel-sim/src/runner.rs:106-108).
+   CONFIRM: `LV_SIM_EVERY=7 LV_SIM_UNTIL=900 ./target/release/voxel --view-pos <20 m from a slope> --spring-at <x,y,z> --spring 3 --sixteenth --frames 916 --out s916.png`, then --frames 1000 and 1300. The simulation stops at frame 900, yet the three pictures differ: the water goes on arriving for about 400 frames. That is the trail, measured. After the fix, 916 and 1300 agree but for convergence.
+   FIX: Give a sheet's samples the mark gas has, by the cell.
+
+voxel-engine/src/sheet.rs: Slot gains `last: Option<Arc<[f32]>>`, `flagged: bool`, `flagged_at: u64`; SheetRenderer counts frames. In prepare (line 181):
+  let due = state.sent != t.version || (state.flagged && self.frame >= state.flagged_at + 20);
+  if due && self.sends[parity].len() < SENDS {
+      state.flagged = Self::cells(t, state.last.as_deref(), &mut to[at..at + SLOT_BYTES]);
+      state.flagged_at = self.frame;
+      state.last = Some(t.top.clone());
+      state.sent = t.version; ...
+  }
+In cells(): a cell is flagged if it, or one beside it, came or went or changed its voxel (`(h / VOXEL_SIZE_M + 0.5).floor()`) against `prev`; the flag is the lowest bit of the second float: `f32::from_bits((m.to_bits() & !1) | flag as u32)`. Returns whether any was flagged; the one extra send 20 frames on clears them.
+
+sheet.comp: keep `bool moving = (floatBitsToUint(sm.g) & 1u) != 0u;` of the cell the surface is found in, then
+  g.a = ... | word | GBUF_SHEET | (moving ? GBUF_MOVING : 0u); // GBUF_MOVING = 4u
+  else imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(tw) & ~1u) | uint(moving))));
+
+shade.comp, before the last emit: `if ((g.a & GBUF_MOVING) != 0u) throughGas = 2.0;`
+resolve.comp:577: `if ((pc.gasN.x > 0.0 || pc.sheetN.x > 0.5) && (...bits... & 1u) != 0u)`.
+
+A traced pixel on moving sheet water then takes at least GAS_FRESH (0.3) of each sample, and the untraced ones beside it are held to this frame's samples.
+   COST: Nothing without sheets. With them: one bit test per cell visited, and the four reads of the clamp for pixels beside moving water, about 0.01-0.03 ms when a stream is a tenth of the view. CPU: one compare of 4,096 cells per tile sent.
+ * [likely] 7. Sheets: a thin sheet is drawn as a stipple of one-voxel puddles, its steps flip at the rounding boundary, and the risers mirror nothing
+   SYMPTOM: The edge and the shallows of a spring's stream are a speckle of water voxels and dry voxels, not a sheet. The speckle reshuffles as the depth changes; contour lines of the surface flicker one voxel up and down; at a flat look the risers of the steps are dull stripes between mirroring treads. Under sparse tracing all of it reads as dither.
+   EVIDENCE: A cell's ground is the mean over a metre of quarter-metre column tops, each a multiple of 4 voxels (voxels.rs:264-266, 351, 405). The drawn surface is that mean plus the depth, smoothed between cell middles and rounded to the voxel (sheet.comp:193-200), and is drawn only where it stands half a voxel clear of what the ray met (sheet.comp:254). The real ground differs from a cell's mean by a voxel or two, so a sheet thinner than that shows only in the hollows. Any depth above zero is shown (voxel-sim/src/sheet.rs:718), though a film under 1 cm takes 20 s to soak away (sheet.rs:81-83). The rounding at sheet.comp:200 has no dead band, and a tile is sent again whenever a depth moves 0.2 mm (sheet.rs:464, 484-487). A column entered by its side has top = false (sheet.comp:201-210), so no sky or image on it (shade.comp:97). A tile flips between one level and per-voxel surfaces at a span of half a voxel (voxel-engine/src/sheet.rs:199, sheet.comp:139-153). No more than 48 tiles are sent a frame, nearest first (voxel-engine/src/sheet.rs:32, 181): past about 240 awake tiles the far ones wait behind the near.
+   CONFIRM: `LV_SHEET_SAY=1 ./target/release/voxel --view-pos <8 m from a spring on a slope> --spring-at ... --spring 3 --frames 900 --out s.png`, then zoom on the stream's margins: single wet voxels among dry ones. Two frames a step apart (`LV_SIM_EVERY=1`, --frames 900 and 901) differ along contour lines though the flow is steady. LV_SHEET_SAY's "sent this frame" stays at dozens for a stream in steady flow.
+   FIX: In voxel-sim/src/sheet.rs, shots() (line 706), show to the voxel with a dead band and nothing under half a voxel, and count a version of what is shown:
+  const SHOW_M: f32 = 0.03;
+  // Sheeted gains: held: HashMap<[i64; 2], Box<[f32]>> (voxels, as shown; NAN: none), shown_no: u64
+  let v = crate::VOXEL_M;
+  let held = self.held.entry(t.key).or_insert_with(|| vec![f32::NAN; TILE * TILE].into());
+  let mut changed = false;
+  let top: Vec<f32> = (0..TILE * TILE).map(|c| {
+      if t.fixed[c] > NONE || t.depth[c] < SHOW_M {
+          changed |= !held[c].is_nan();
+          held[c] = f32::NAN;
+          return NONE;
+      }
+      let s = (t.ground[c] + t.depth[c]) / v;
+      // (not let go of until the surface is three quarters of a voxel from it: one that
+      // hovers at the half is not by turns one voxel and the next)
+      if !((s - held[c]).abs() <= 0.75) { held[c] = s.round(); changed = true; }
+      held[c] * v
+  }).collect();
+  // a new SheetShot, with version = { self.shown_no += 1; self.shown_no }, only if `changed`
+(The loop over self.sheets.tiles() has to be split from the writes to self.held. A level pool may keep a one-voxel bump where cells came to it from above and below; if that shows, hold a cell for 0.25 s after a change instead.)
+
+In sheet.comp, a riser of a voxel or two is part of the top for the mirror: at lines 206-209 `top = dir.y < 0.0 && rel - dir.y * tv < 2.5 * VOXEL_M;`.
+   COST: Saves work: tiles are sent only when the picture of them changes, where a flowing tile is 32 KB every step today. The shader change is 0 ms.
+ * [likely] 8. Reflections in motion: ripples finer than the gap between a frame's rays, a history taken from another ripple, and four-tap resampling every frame
+   SYMPTOM: Over the lake or a pool at a flat look while the camera moves, the reflection is a blurred base with the frame's fresh samples standing on it as a regular 4-px dot pattern, and it snaps sharp on stopping. During floods and flows it also softens with the camera still.
+   EVIDENCE: Ripple slopes are about 0.015 rad (water.glsl:27-28), which turns the mirrored ray about 0.03 rad, some 30 px, over facets a few pixels tall at a flat look. Ripples are faded only against one pixel's reach (water.glsl:31, 44), while a frame's rays are 2, 2.8 or 4 px apart. Each fresh sample is 65% of its pixel (resolve.comp:61, 415). fetchMirror finds history where the image was, with four taps (resolve.comp:269-304), but the pattern the ripples make of the image is fixed to the surface, which moved otherwise; resolve.comp:374-386 and 530-538 say so. The untraced are then clamped to the range of four samples (resolve.comp:539-545), which at a mirrored edge spans both sides. That clamp asks pc.light2.y, which is also off whenever the streamer uploads (renderer.rs:1196, viewer.rs:1125-1127), so it wears the image at rest while water runs. shade.comp:102 takes the ripple at the jittered point, mirror.comp:120-129 at the pixel's middle, so the mirror's share differs from sample to sample.
+   CONFIRM: A camera 2 m over the lake looking along it at trees on the far shore: `--pitch -4 --path strafe:5 --sixteenth --frames 300 --out r16.png`, the same with `--quarter` and with `--no-cb`; `--diff` against the --no-cb frame. For (a) alone, zero the three AMP values in water.glsl:28 for one run: if the dots and the blur go with the ripples, it is this. `--flicker 64 --path strafe:5` gives the number to watch.
+   FIX: (a) Fade ripples against the gap between rays. water.glsl:42-44:
+  // a pixel's reach across the surface, long at a flat look - by as many pixels as lie between
+  // one frame's rays: what is finer than that no frame's rays can show, and each shows as a dot
+  float between = exp2(0.5 * float(traceMode()));
+  float grain = between * dist * (2.0 * pc.params.x / pc.params.w) / max(-dir.y, 0.02);
+
+(b) In motion an untraced pixel inside water takes its image from this frame's samples, by how far the image has slid over its water. In resolve.comp keep the four levels lv1..lv4 of lines 520-523, have fetchMirror also return `pp - pixCenter` (out vec2 went), and replace lines 539-545:
+  bool camMoves = pc.tops.z > 0.0 || any(notEqual(pc.forward.xyz, pc.prevForward.xyz));
+  if (camMoves) {
+      vec3 c1 = ..., c2 = ..., c3 = ..., c4 = ...; // as now
+      vec3 lo4 = min(min(c1, c2), min(c3, c4)), hi4 = max(max(c1, c2), max(c3, c4));
+      float tol = 0.5 + 0.0012 * tFirst;
+      bool own = max(max(abs(lv1 - level), abs(lv2 - level)), max(abs(lv3 - level), abs(lv4 - level))) < tol;
+      if (own) {
+          vec4 w = 1.0 / (vec4(dot(vec2(o1), vec2(o1)), dot(vec2(o2), vec2(o2)), dot(vec2(o3), vec2(o3)), dot(vec2(o4), vec2(o4))) + 0.5);
+          vec3 now = (c1 * w.x + c2 * w.y + c3 * w.z + c4 * w.w) / (w.x + w.y + w.z + w.w);
+          vec2 sp; float sd;
+          float slid = toPrev(camDelta() + dir * tFirst, res, sp, sd) ? length(went - (sp - pixCenter)) : motion;
+          float k = clamp(slid * exp2(float(traceMode())) * 0.5, 0.0, 1.0);
+          if (h.a < 0.0) h = vec4(now, 1.0); // (no hole: the four samples are this water's own)
+          else h.rgb = mix(clamp(h.rgb, lo4, hi4), now, k);
+      } else if (h.a >= 0.0) h.rgb = clamp(h.rgb, lo4, hi4);
+  }
+Use camMoves at resolve.comp:384 too.
+   COST: (a) 0 ms. (b) replaces a clamp over the same four reads and makes holes of fewer pixels: 0 ms or less. The image at a sixteenth is then no finer than 4 px while moving; it gathers its detail back at rest.
+ * [likely] 9. Mirror bookkeeping: stamps that stay at the pixel, an image depth in six bits (never under 9.3 m), hints from another piece of water
+   SYMPTOM: At the edge of anything mirrored (a tree line against sky, a crater's rim) a comb of old and new picture up to 15 times the image's motion wide. Reflections of near things over a pool trail by a few pixels and jump back; flying low, they slide at the wrong speed. Newly mirrored near things fill in as a random stipple over a fraction of a second.
+   EVIDENCE: What a pixel says of its image is read at the pixel, not where its content came from: `float stamp = imageLoad(stampImg, ivec2(pix)).r` (resolve.comp:345-350). For an untraced pixel it is up to 15 frames old and of other content, so it takes the wrong path (mirror or surface) or the wrong distance until its own turn. The distance is 6 bits beside the stamp in an r16f: 8 m x 1.16^code, code at least 1 (frame.glsl:195-203, renderer.rs:304). That is +-7.7% of the image's parallax every frame, and every image nearer than 9.3 m of path is taken to be at 9.3 m. mirrorlist.comp:119-131 reads what is kept at the pixel the water was at last frame, but that entry is from when that pixel was last traced, up to 16 frames and 16 x the slide away. Walks begun just short of it (mirrorlist.comp:175-196) miss what has come in front, and are checked at random, one visit in eight to one (mirrorlist.comp:161-162). The file's own note at 182-186 records trees worn out of a mirrored mountain.
+   CONFIRM: A camera 1.5 m over a pool, 3-6 m from its far bank: `--path strafe:3 --sixteenth`. The bank's image slides at the wrong rate against the --no-cb frame of the same path; the 9.3 m floor shows first. For the comb, the old picture /home/jayden/Pictures/Screenshots/waterbugs/Screenshot from 2026-12-08 21-01-55.png shows the pattern to look for at a mirrored skyline. For the hints, A/B LV_NO_MIRROR_HINT=1 on the same path with --flicker.
+   FIX: (a) Stamp in r32f with ten bits of distance. renderer.rs:304 `vk::Format::R32_SFLOAT`; `r16f` to `r32f` at shade.comp:31 and resolve.comp:84; shade.comp:167 `tracedStamp() + code / 1024.0`; frame.glsl:
+  float mirrorCode(float metres) {
+      return metres > 9e4 ? 1023.0 : clamp(floor(log(max(metres, 0.5) / 0.5) / log(1.012) + 0.5), 1.0, 1022.0);
+  }
+  float mirrorDepth(float alpha) {
+      float c = floor(fract(alpha) * 1024.0 + 0.5);
+      if (c < 0.5) return 0.0;
+      return c > 1022.5 ? 5e8 : 0.5 * pow(1.012, c) / VOXEL_M;
+  }
+
+(b) An untraced pixel takes its image's distance from this frame. In resolve.comp's untraced branch, after d1..d4:
+  float st1 = imageLoad(stampImg, d1).r; // its block's own sample: traced this frame
+  tImage = mirrorDepth(st1);
+and take the mirror path only where the four samples are at one level (the `own` test of cause 8); otherwise fetchHistory by depth as now.
+
+(c) For the hints, first measure with LV_NO_MIRROR_HINT=1 (every ray walked from the water). If the stipple goes with it, key what is kept to the water's cell in the lighting cache's table (lcFindOrInsert with a tag of its own) instead of to a pixel.
+   COST: (a) 0 ms and 7 MB more image. (b) one more read per untraced pixel, 0.01-0.02 ms by the file's own figure (resolve.comp:215-216). (c) LV_NO_MIRROR_HINT itself costs the 0.3-0.4 ms the hints save (mirror.comp:25-31); a cell-keyed table is one bucket read per mirrored ray.
+ * [likely] 10. The water's lighting texels: three samples while the camera travels, and two texels for one place at the surface plane
+   SYMPTOM: Flying at more than about 9 m/s, shadow edges and dappled shade on water near the camera are a blocky noise of four brightness levels, a voxel across, beside land whose shadows are clean. It clears a second after stopping.
+   EVIDENCE: A ray through water is lit by a surface texel that is never a near one (`nearTexel = false`, trace.comp:532-536), so it wants lcCoarseWant() samples (trace.comp:577): 3 while the camera travels over half a voxel a frame, 24 otherwise (lightcache.glsl:125-127, renderer.rs:851). Land within about 32 m has per-face texels that always get 24. The texel's cell is `floor(litAt / s)` (trace.comp:540-542) with litAt on the water's top face, a whole number of voxels: where the level is a multiple of s the floor falls either side of it by rounding, so two texels serve one place, each with its own few samples.
+   CONFIRM: `--debug 5` (a texel's sample count over the count wanted, shade.comp:324) on a path over shaded water: `--path forward:15 --frames 200 --debug 5`. Water near the eye is dark (3 of 24) where the land beside it is white. `--debug 6` on the same path shows the four-level noise itself.
+   FIX: trace.comp:540 (the cell from half a voxel inside the water):
+  cellMid = (floor((litAt + dir * 0.5) / s) + 0.5) * s;
+
+trace.comp:577 and 615:
+  bool full = nearTexel || (clearT > 0.0 && litF <= 2.0); // water near the eye: all its samples, as a voxel's face has
+  float want = full ? pc.light.z : lcCoarseWant();
+  ...
+  r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u) | (full ? 8u : 0u);
+
+light.comp:117:
+  float want = (perFace || volumetric || (r.flags & 8u) != 0u) ? pc.light.z : lcCoarseWant();
+   COST: 0 ms outside the lighting pass's budget: refinement is a lottery held to pc.light2.x samples a frame (trace.comp:592-606), so near water takes a larger share of the same budget while flying.
+ * [possible] 11. One history for two layers: a faint mirror image carried with the surface, and the refracted bed carried with the surface
+   SYMPTOM: At 13-25 degrees down, where the mirror is 10-30% of the pixel, a low-contrast comb on the edges of mirrored trunks and rims while moving. Low and fast over a clear pool, the bed's grain streaks along the motion.
+   EVIDENCE: Below fres 0.3 a pixel follows its surface (shade.comp:129, resolve.comp:387-388) though the image is still mixed in by fres x show (shade.comp:123, 136), 14% at 20 degrees. Each untraced pixel keeps the image as of its own last sample while the image slides over the surface. The bed is seen along a bent ray from a moved origin (trace.comp:306-312), but history follows tSeen, the surface (trace.comp:446-449): at 10 m with 2 m of water the bed's parallax differs by about 17%, over a pixel a frame at 20 m/s, for up to 16 frames.
+   CONFIRM: `--path strafe:8 --sixteenth` at pitch -18 over a pool with trunks on its far bank, against --no-cb on the same path. The error is confined to the mirrored edges and is under a third of their contrast. For the bed: the same at pitch -40, 4 m over clear shallows.
+   FIX: Not a point fix: see the design. A stopgap in the same spirit as resolve.comp:384-386, so that such pixels take their own samples fully: have shade.comp add to the stamp, or to the colour's alpha as it does for sway and gas, that an unfollowed image of more than a tenth is present, and in resolve.comp raise `motion` for it by the image's slide against the surface.
+   COST: The stopgap is 0 ms.
+ * [possible] 12. An untraced water pixel that is not mirror-coded guesses its depth from the nearest of four samples: holes at flat looks in motion
+   SYMPTOM: Far across a lake that mirrors only sky, or on any water under the 0.3 threshold at a flat look, a band of 4-px soft blocks and single-sample noise while the camera travels. Shadows of floating rubble have ragged, shimmering edges on water.
+   EVIDENCE: The exact depth of an untraced water pixel, its own ray down to the samples' level, is worked out only when tImage > 0 (resolve.comp:501-528). Every other water pixel takes tNear4 (resolve.comp:495-498, 547), a sample up to 7 rows away: over 6% wrong under about 6.5 degrees. In motion the sameSurface test (resolve.comp:138) and the slide test (resolve.comp:156-161, nothing past a quarter of a pixel) then fail, tFar4 fails the same way, and the pixel is a hole (resolve.comp:605-617). That guess is also what is written to tOut (resolve.comp:621), which body.frag:246-251 reads to place a body's shadow.
+   CONFIRM: `--debug 2` on `--path forward:20 --sixteenth` at 2 m over the open lake, pitch -3: "hole rays: N per frame" against the same path over a meadow.
+   FIX: Have the depth say that it is a level top of clear matter, and use the level for every such pixel. trace.comp storeDepth gains a flag: bit 1 set when `clearT > 0.0 && clearTop`; sheet.comp sets it when `top`. In resolve.comp's untraced branch, before the choice of path:
+  bool level4 = ((floatBitsToUint(t1) & floatBitsToUint(t2) & floatBitsToUint(t3) & floatBitsToUint(t4)) & 2u) != 0u;
+  if (level4 && dir.y < -1e-4) {
+      ... the level of lines 516-523 ...
+      if (level < 0.0) { tFirst = level / dir.y; tEst = tFirst; }
+  }
+Both fetchMirror and fetchHistory then get the pixel's own depth.
+   COST: 0 ms: bit tests on values already read. The depth loses one more low bit, a 4-millionth of itself.
+ * [certain] 13. No sheet is ever told of a dig or of rubble come to rest: its ground stays what it was
+   SYMPTOM: Not dither, but part of "really bad" near simulated water: a spring's sheet runs across the mouth of a crater blasted after its tile was armed, drawn as a slab of deep teal hanging in the air to the crater's floor. It does not run into new craters.
+   EVIDENCE: The only caller of voxel_sim::sheet::disturbed is fluid::world_changed (fluid.rs:531-535), and nothing calls that. Change::apply calls physics::world_changed, gas::world_changed and fluid::disturbed or disturbed_ball (scene_sim.rs:216-225), and rubble.rs:386 calls flow.disturbed alone. A tile's ground is found once, when a spring or a neighbouring tile arms it (voxel-sim/src/sheet.rs:620-627, 664-672). sheet.comp draws a surface wherever a ray comes down through it before what it met (sheet.comp:254-264).
+   CONFIRM: `--spring-at <a slope> --spring 3 --frames 600`, then on the same run a `--dig-at` in the stream's path a few metres down (or in the viewer: U, wait, R on the stream). The water's surface stays at the old ground across the hole. LV_SHEET_SAY's spans do not change after the dig.
+   FIX: scene_sim.rs, in Change::apply after line 225:
+  // (and the ground under what lies there in sheets is found again)
+  voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+and the same beside flow.disturbed at voxel-sim/src/rubble.rs:386 with that box.
+To think over before doing it: an armed tile beside a flooding crater then feeds the crater as a sheet from the lake's fixed cells (voxel-sim/src/sheet.rs:24-28) while fluid.rs floods the same hollow. The tree's water wins where both are (sheet.comp:258), but one of the two should own a hollow.
+   COST: A tile armed again is some thousands of questions to the world, once per dig near a sheet (arm_ms in SheetStats says how long).
+
+DESIGN
+The point fixes above are worth doing in this order: 1, 2, 3 (one-liners), then 4-6, then 8-9. Past that the right answer is a small redesign of how water goes through the sparse resolve. Four rules, each fitting passes that exist:
+
+**A. A sample says what it is; the resolve stops guessing.**
+Two free low bits of the pattern ray's depth (bit 0 is gas's today) and two free bits of the G-buffer's fourth word:
+- depth bit 0, "changing": gas, a sheet cell whose voxel just moved, later a lake that moves;
+- depth bit 1, "level top of clear matter";
+- GBUF_SHEET = 2u, GBUF_MOVING = 4u.
+
+The resolve then has one rule for anything that is not the camera's doing: a traced pixel takes at least GAS_FRESH of its sample; an untraced pixel beside such samples is held to this frame's samples (resolve.comp:577-604, generalised). Hot boxes become the same thing for the tree's own changes, gated by how much the sample differs (cause 4), and the ray scheduler does not start a ray past the entry of a changed box (cause 3). This is also what "the lake itself must move" will need: a ripple that moves in time only has to set bit 0.
+
+**B. Which layer a water pixel's history follows is chosen by share, not by depth.**
+  followImage = fres * show > 0.3;   // shade.comp:129
+Everything else follows the surface, with its exact depth from the level (cause 12). The image's distance travels in ten bits (cause 9a) and, for untraced pixels, comes from this frame's samples (9b).
+
+**C. In motion the mirror image is rebuilt from this frame, not carried.**
+A sixteenth still traces a 640x360 lattice of mirrored rays every frame. With ripples faded against the gap between rays (water.glsl, cause 8a) that lattice is a complete, current, smooth image:
+  // untraced, inside water, camera moving:
+  col = mix(clamp(history, lo4, hi4), weightedMeanOfFourSamples, clamp(imageSlidPx * interval * 0.5, 0.0, 1.0));
+At rest the history takes over and gathers full detail, as now. No comb, no trail, no holes inside water; the price is an image no finer than the ray spacing while moving, on a surface that "has no fine detail to lose" (resolve.comp:266-268). If the pop of fine ripples at a change of rate shows, ease `between` by a rest figure the CPU supplies.
+
+**D. Water that is changing level is not in the tree until it has stopped.**
+A flood is 5-8 rebuilds a second, each a hot box, a burst of unbent rays and lost mirror histories (causes 3-5). The sheet pass exists for exactly this (sheet.comp:5-7). Sketch, fluid.rs: Flow::flood stops calling `layer.raise` every 4 voxels; it publishes each filling hollow (c, r, level) for the snapshot. The sheets' extract makes tiles of it: over each cell inside the ball whose floor is under `level`, top = level, with the moving flag. One `raise` to the head when it gets there.
+- The surface then rises a voxel at a time at 60 Hz with no rebuild, marked changing.
+- Caveat to settle first: a sheet's ray is not bent (sheet.comp:26-27), so the bed would shift when the pool becomes tree water. Either bend in sheet.comp (re-walk the last stretch from the surface for rays that meet a sheet) or accept the one pop.
+
+Cost of the whole: A and B are bit tests and one more read per untraced pixel, about 0.02 ms. C replaces work the resolve does today and removes hole rays. D removes streamer work and hot boxes; its cost is the sheet pass over a pool for the seconds it fills.
+
+To check it against the bar ("follow the camera at once and be still at rest", at the governor's rates): on a lake path and a crater-pool path, at --quarter, --eighth and --sixteenth, take `--flicker 64 --path strafe:5`, the mean error against the --no-cb frame of the same path, and "hole rays per frame" from --debug 2, before and after.

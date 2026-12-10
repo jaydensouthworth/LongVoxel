@@ -1,0 +1,277 @@
+SUMMARY
+Read-only investigation of the gas pipeline's timing; nothing was run, so every ranking is from reading the code and every fix is untested. Paths are under /home/jayden/Documents/LongVoxel.
+
+FREEZING has two certain causes. (1) In the simulation a cold puff's edge cannot advance: flows thinner than THIN into an empty cell are not sent (crates/voxel-sim/src/gas.rs:516-518, 542-544), which stops the front wherever its outer cells hold less than about 0.04-0.07, three to six times the least that is shown. The dust then lies in the crater and the smoke hangs, with a cell-shaped outline, fading for 10-25 s. This is almost certainly the screenshot. (2) Nothing in the drawing moves unless the density does: the billow field is fixed in the world (`rise = 0.0`, crates/voxel-engine/shaders/weather.glsl:158), and beyond 20-28 m from the eye a plume exists only in 4 m cells (gas.rs:46, 1022-1025).
+
+FLASHING has one certain whole-plume cause: the kinds are laid over one another in order of total mass (gas.rs:1043-1051, weather.glsl:200). Dust starts with more and fades faster, so about 2 s after an X blast (3.2 s after R) smoke and dust swap, pale-over-dark to dark-over-pale in one frame, and swap back at the next blast.
+
+Likely contributors, in order:
+- The gas is shown in 30 Hz whole-field jumps with cubes that are there or not.
+- Rubble settling keeps the blast area in "moving picture" history mode (65% of each sample) for seconds.
+- The handover box between cell sizes snaps 4/16/64 m at a time, with a different least-shown per level.
+- `sub` (cube size) is chosen per frame from the distance to the nearest gas, with no hysteresis.
+- `forget()` freezes gas while cells are re-asked 800 a step.
+
+Checked and cleared:
+- Parameters and texture of a grid always come from the same GasShot (crates/voxel-engine/src/gas.rs:134-139 with record_sends in the same frame). The one exception is a frame dropped at acquire (crates/voxel-app/src/viewer.rs:1100-1108) after prepare has marked the slot sent, which only happens on resize.
+- Cubes do not jump when a grid snaps: corners are whole multiples of four cells and cubes are anchored in the world (engine gas.rs:162-164).
+- The eye the simulation uses is up to 1 m and a step old (crates/voxel-app/src/scene_sim.rs:1137-1141), which is harmless because grids are placed in world coordinates.
+- Staging is written before the fence wait (viewer.rs:1047 against 1062), but the earlier copy has run by then.
+
+CAUSES
+ * [certain] A cold puff's edge cannot advance: the remnant hangs with a cell-shaped outline for 10-25 s
+   SYMPTOM: After the first seconds the smoke stops going anywhere. Pale dust lies in the crater and dark smoke hangs over it, with straight 1 m (or 4 m) steps for an outline, and only fades. This matches 'a frozen/smeared dither effect left frozen right where the blast is' and the screenshot.
+   EVIDENCE: crates/voxel-sim/src/gas.rs:516-518: a flow by drift into a cell that holds none is skipped if f < THIN (1e-3, line 54). gas.rs:542-544: the same for spreading. With dt = 1/30 (line 746) and 1 m cells, per = 0.0333. Cold smoke moves at 0.4 m/s up plus 0.75 m/s wind (crates/voxel-app/src/main.rs:1311-1318, strength 1.25 at crates/voxel-engine/src/alpine_effects.rs:519), so part is 0.013-0.025 cells a step and f = part*r at best. The limiter at 505-512 cuts that to part^2*r at a steep front. So drift is blocked below r of 0.04-0.075. Spreading gives k*r < 1e-3 below r = 0.066 for smoke and 0.054 for dust (k0 = spread*dt, k1 = press*dt, line 445; assets/physics.ron:88-89). The outermost cells therefore hold at least ~0.05 and the next hold exactly 0. SHOWN_LEAST is 0.012 (line 50), so the cliff is visible: 4-8% a metre. Fading from 0.066 to 0.012 takes 24 s for smoke (fade 0.07) and 9 s for dust (0.16). Dust goes cold in under a second (cool 1.4, heat 0.35 at crates/voxel-app/src/scene_sim.rs:109), sinks at 0.5 m/s and lies in the pit, as designed (gas.rs:12-13). The commit message of 1388e1f already records 'the last of a blast's dust ... standing still over its crater for half a minute'.
+   CONFIRM: Headless: `LV_SIM_EVERY=5 ./target/release/voxel --view-pos .. --yaw .. --pitch .. --dig-at x,y,z --dig 12 --sixteenth --frames 3000 --out a.png`, then again with --frames 4500 and 6000 (10, 15, 20 s). Run `voxel --diff` on the pairs: the haze's outline should be the same in all three, only fainter. CPU only: in a test like tests.rs `a_puff_thins_and_is_gone`, print after 10 s the least rho among cells that have an empty neighbour. It should never be below about 0.04.
+   FIX: gas.rs:
+```rust
+// (an eighth of what it was: at a thousandth a cold puff's edge stood still wherever its outer cells held less than 0.04-0.07)
+const THIN: f32 = 1.25e-4;
+```
+GasKind gets `pub gone: f32` (density lost a second whatever there is; default 0.004; in physics.ron smoke 0.004, dust 0.006). In step(), lines 555-569:
+```rust
+let (keep, warm, gone) = ((-kind.fade * dt).exp(), (-kind.cool * dt).exp(), kind.gone * dt);
+...
+let was = (self.rho[i] + self.moved[i][0]).max(0.0) * keep;
+let mut r = (was - gone).max(0.0);
+let mut h = (self.heat[i] + self.moved[i][1]).max(0.0) * keep * warm * if was > 0.0 { r / was } else { 0.0 };
+```
+The edge then thins smoothly to below what is shown, and a cell at 0.066 is gone in about 11 s instead of hanging for 24 s and more.
+   COST: Simulation only. A thin skirt of one or two more cells round each puff (perhaps 20-40% more cells stepped), but puffs live two to five times less long, so fewer are alive at once. Nothing on the GPU.
+ * [certain] Nothing in the drawing moves unless the density does, and beyond 20-28 m a plume is only 4 m cells
+   SYMPTOM: Smoke watched from where one watches an X blast (30-100 m) looks like a still stipple of cubes in large squares that slowly dim. Up close, resting gas is a frozen pattern.
+   EVIDENCE: crates/voxel-engine/shaders/weather.glsl:154-164: gasBillow depends on world position only; `float rise = 0.0` (line 158) with the note 'not until it has been looked at in motion'. The clock in gasN.y (crates/voxel-engine/src/renderer.rs:1267) is unused. A cube is there by `smoothstep(0.1,0.9,gasBillow) < many` (line 333), so it changes only when rho does. gas.rs:46 SHOWN_CELLS = [16,64,256] voxels, and corner() at 1022-1025 puts the 1 m grid at the eye snapped to 4 m less 24 (20) cells. That covers only 20-28 m each way and 16-24 m up and down; everything further is the 4 m grid. Cold smoke at 0.4 m/s takes 10 s to cross one 4 m cell. All cubes of a cell take one density, read at the middle of the ray's way through it (weather.glsl:283-295), which is also where the squares come from.
+   CONFIRM: `LV_SIM_UNTIL=600 ... --frames 700 --flicker 60` with the camera at rest. With the simulation stopped the plume's pixels should change by about 0: nothing in the drawing moves of itself. Two frames a second apart from 60 m with the simulation running should also barely differ. After the fix, judge at --sixteenth with LV_SIM_EVERY=7 and a --path turn:0.05, zoomed in.
+   FIX: Let the billows go with the gas and turn slowly, by a clock worked out on the CPU in f64. GasShot and GasPuff get `drift: [f32; 3]` (m/s: wind*kind.drift sideways, -kind.settle up). GasView gets `time_s`. In prepare():
+```rust
+let d = [0, 1, 2].map(|a| ((p.drift[a] as f64 * view.time_s).rem_euclid(64.0)) as f32);
+out.drift[n] = [d[0], d[1], d[2], ((view.time_s * 0.35) % std::f64::consts::TAU) as f32];
+```
+frame.glsl: `vec4 gasDrift[8];` (the block is 1584 of 2048 bytes). weather.glsl:
+```glsl
+float gasBillow(vec3 at, float vox, vec4 drift) {
+    vec3 a = (at - drift.xyz) * (6.2831853 / 4.0);
+    float big = gasWaves(a + 1.3 * sin(a.zxy * 0.5 + drift.w));
+    if (vox > 0.6) return 0.5 + 0.3 * big;
+    vec3 b = (at - 1.6 * drift.xyz) * (6.2831853 / 1.28) + vec3(1.7, 4.1, 2.9);
+    return 0.5 + 0.2 * big + 0.13 * gasWaves(b + 0.8 * sin(a.yzx + 1.7 * drift.w));
+}
+```
+The waves have periods of 4, 8 and 1.28 m, so a wrap of 64 m (102.4 m for b) is seamless. Have a cube come and go over a little of the range instead of at once:
+```glsl
+float in_ = clamp((many - smoothstep(0.1, 0.9, gasBillow(..., pc.gasDrift[g]))) / 0.06, 0.0, 1.0);
+if (share > 0.0 && in_ > 0.0) { body = tau * share / many * in_; ... }
+```
+   COST: A few arithmetic operations a cube and no reads: under 0.01 ms. The resolve's hold-to-neighbours for gas (crates/voxel-engine/shaders/resolve.comp:577-604) is what keeps the comb out at a sixteenth; drift of 1 m/s or less is a quarter of a cube between a pixel's samples.
+ * [certain] Smoke and dust swap which is laid over which when their total masses cross
+   SYMPTOM: About 2 s after an X blast (about 3.2 s after R) the whole plume, where smoke and dust overlap, goes from pale to dark in one frame. Every further blast flips it back for a second or two.
+   EVIDENCE: gas.rs:1043-1051 sorts the kinds 'the most of first' by mass. 1056-1062 and 1080 put the grids in that order. crates/voxel-engine/src/gas.rs:123-172 keeps the order. weather.glsl:200 walks g from the last to 0, each laid over what is there (349-355), so the kind with the most mass is always on top wherever it is. scene_sim.rs:102-111: dust 1.2 r^3 against smoke 1.0 r^3 (2.0 against 1.5 for R). physics.ron:88-89: dust fades 0.16 a second, smoke 0.07. They cross at ln(1.2)/0.09 = 2.0 s (ln(1.33)/0.09 = 3.2 s). Dust is (0.46,0.39,0.30), smoke (0.17,0.16,0.15). With both letting 20% through, the picture goes from about 0.40 to 0.21 of the light. The same order also lays a kind's far 16 m grid over the other kind's near 1 m grid.
+   CONFIRM: Headless with LV_SIM_EVERY=5: frames 560 to 680 in steps of 10 after `--dig 12`. One consecutive pair differs over the whole plume (use `voxel --diff`) by tens of /255 while its neighbours differ by a few. Or log `shots.iter().map(|s| s.id)` in extract when it changes.
+   FIX: Order by level, kinds side by side and always in the same order. gas.rs:1051-1062:
+```rust
+of_kind.sort_by_key(|&(k, _)| k);
+for level in 0..SHOWN_CELLS.len() {
+    for &(k, _) in &of_kind { if (levels >> level) & 1 == 1 { wanted.push((k, level)); } }
+}
+```
+In gasAffine lay the kinds of one level over each other both ways about, half and half, so no order exists to flip. Replace 349-355:
+```glsl
+if (first >= 0.0) {
+    float got = 1.0 - through;
+    vec3 own = aerialPerspective(mine / max(got, 1e-3), rd, first) * got;
+    lvlAdd = lvlAdd * (0.5 + 0.5 * through) + own * (0.5 + 0.5 * lvlKeep);
+    lvlKeep *= through;
+}
+if (g == 0 || pc.gasLo[g - 1].w != cell) { // the level is done
+    gasTook = 1.0 - (1.0 - gasTook) * lvlKeep;
+    keep *= lvlKeep; add = add * lvlKeep + lvlAdd;
+    lvlKeep = 1.0; lvlAdd = vec3(0.0);
+}
+```
+The flush must also run on the `continue` paths (t1 <= t0). The one-line stopgap is the sort_by_key alone.
+   COST: None: a handful of multiplications a grid a ray.
+ * [likely] The gas is shown in whole-field jumps 30 times a second, with cubes that are there or not
+   SYMPTOM: In a blast's first seconds the plume 'boils': many cubes blink on and off together at each step. A stall of the simulation shows as a freeze and then a lurch.
+   EVIDENCE: gas.rs:714 and 732: gases are stepped every second step of 60. A GasShot is one state (673-700) with nothing between two of them; bodies have prev/cur and alpha (crates/voxel-sim/src/runner.rs:38-46, 65-70), gases do not. scene_sim.rs:1132-1134 takes the newest snapshot each frame, so the texture changes once in 9-14 frames and every cube's threshold `many = 0.1 + 2.5*tau` (weather.glsl:323, 333) moves at once. At a sixteenth a pixel is traced every 16 frames, longer than a gas step, so the picture is never of one state. runner.rs:105-118: a step is published only when all of it is done (physics, rubble, liquids, then gases). A late step is not skipped; up to 4 are caught up back to back, then time slips. The commit message of a45f426 gives the dearest steps as 20-40 ms with twelve blasts running.
+   CONFIRM: Render frames N to N+20 one by one (LV_SIM_EVERY=5, one second after the dig, camera at rest) and diff neighbours. The change is concentrated in the frames after each tenth and decays over 16. After the fix it should be even. For stalls: count in SimHandle's loop the steps that end later than due + dt, or run `--blast-test 1` and read 'over a sixtieth of a second'.
+   FIX: Send what a cell held a step ago with what it holds now, and draw a moment between. The texel's b channel is redundant (it is set exactly where a > 0, gas.rs:970-972). In gather keep each grid's last rho and origin in `Shown` and write
+```rust
+bytes[4 * i + 2] = ((was / SHOWN_FULL).sqrt() * 255.0).round() as u8; // was: last time's cell at the same place in the world (corners move by whole cells), or rho[i] if there was none
+```
+`most` becomes the greater of the two states, and the shader tests `about.a == 0.0` at weather.glsl:262. GasShot gets `since: u64` (the step it was reached) and `over: f32` (seconds a gas step covers). In scene_sim::puffs:
+```rust
+let alpha = (((snap.step - g.since) as f32 * snap.dt + snap.at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32())) / g.over).clamp(0.0, 1.0);
+```
+prepare() puts it in out.inner_hi[n][3]. weather.glsl:286-287:
+```glsl
+vec3 v = textureLod(gasSmooth, uvw, 0.0).rgb;
+float s = mix(v.b, v.r, pc.gasInnerHi[g].w);
+float rho = s * s * pc.gasUpto[g].w;
+```
+With the soft cube of the cause above, the picture then changes a little every frame.
+   COST: GPU: no more reads. Simulation: one more array a grid kept and re-indexed, about 0.1-0.2 ms a gather. It also allows gas_steps_hz of 15-20, which halves what the puffs cost.
+ * [likely] Rubble coming to rest keeps the blast area a 'moving picture' for seconds: raw samples, then smooth at once
+   SYMPTOM: For 5-15 s after a blast the smoke and crater shimmer and crawl in the pattern the pixels are traced in (a 'dither'), then go smooth in one frame, and start again when another piece settles.
+   EVIDENCE: viewer.rs:991-1000: every box of world changed by settling rubble goes to renderer.note_changed_box (LV_QUIET_SETTLE leaves it out; main.rs:1726-1729 has no such switch). scene_sim.rs:305-306: a piece settles a second after it rests, up to eight a step. renderer.rs:1057-1071: each call sets 96 frames on a box; a box that meets none of four is joined to the first (line 1063), so the box grows to the whole debris field. resolve.comp:401: a traced pixel whose ray passes a hot box gets motion = 1, so aMin = min(1 - 0.8^16, 0.65) = 0.65 at a sixteenth (415-416). Every sample of the smoke over the crater replaces two thirds of its pixel. The commit message of e1c83b4 records that 'two thirds of each sample' made a puff at rest flicker in 1.2% of the picture against 0.15%.
+   CONFIRM: In the viewer run with LV_QUIET_SETTLE=1 and blast; if the crawl over the crater is gone, this is it. Headless: `LV_SIM_EVERY=5 LV_SIM_UNTIL=900 ... --dig 12 --sixteenth --frames 905 --flicker 60` (boxes still hot) against `--frames 1100 --flicker 60` (cold, same stopped simulation). The share of pixels changing by more than 2/255 should be several times higher in the first.
+   FIX: Through gas the sample already takes GAS_FRESH. resolve.comp:401:
+```glsl
+if (!throughGas && pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0)) motion = max(motion, 1.0);
+```
+Do not let a fifth box swallow the first. renderer.rs:1063-1070:
+```rust
+match self.hot.iter().position(meets) {
+    Some(i) => { /* as now */ }
+    None if self.hot.len() < 4 => self.hot.push((lo, hi, FRAMES)),
+    None => { let i = (0..self.hot.len()).min_by_key(|&i| self.hot[i].2).unwrap(); self.hot[i] = (lo, hi, FRAMES); }
+}
+```
+Consider making LV_QUIET_SETTLE the default for settles: a piece written back as world is in the picture already.
+   COST: None.
+ * [likely] The box that hands a plume from one cell size to the next snaps 4, 16 or 64 m at a time, and the levels do not show the same gas
+   SYMPTOM: Walking near a plume 16-28 m off (or 80-110 m), a slab of it changes look in one frame: finer or coarser squares, a different brightness. Thin haze has a wall at the box's side that jumps with the eye. A remnant already gone close up still shows from far off and vanishes in slabs on approach.
+   EVIDENCE: gas.rs:1022-1025: a grid's corner is a whole number of four of its cells about the eye. 1072-1075: the coarser grid is told the finer one's snapped box, and weather.glsl:210-222 leaves that stretch of the ray out. gas.rs:921: least = SHOWN_LEAST*16/cell, that is 0.012, 0.003 and 0.00075. Gas between 0.003 and 0.012 inside the fine box is drawn by nobody (byte 0 at 958-960) but drawn outside it. From 0.012 to 0.00075 smoke takes 40 s more to fade, seen only in the 16 m grid. gas.rs:913-915 and 937-939: gather returns None for a finer grid with nothing thick enough, while the coarser still has `inner` set, which leaves a hole. 940: lit_of sees only the gas inside each grid (cells outside are dropped at 894), so the fine grid's light ignores the plume above its box.
+   CONFIRM: Two renders with the eye 0.1 m either side of a multiple of 4 m in x, looking at a plume 20-26 m off: `voxel --diff` shows a 4 m slab changed. `LV_GAS_LEVELS=1` against `LV_GAS_LEVELS=2` from the same place (gas.rs:1053-1055) shows how unlike the two levels draw the same gas.
+   FIX: Hand over at a box that goes with the eye, not with the grid. weather.glsl, in place of 210-222:
+```glsl
+vec3 shift = origin - pc.pos.xyz;
+// what a grid shows is what is within four cells less than half of it from the eye: that much is in it wherever in its step the eye stands
+vec3 reach = (0.5 * GAS_GRID - 4.0) * cell;
+vec3 ca = (-reach - shift) * inv, cb = (reach - shift) * inv;
+vec3 cn = min(ca, cb), cf = max(ca, cb);
+t0 = max(t0, max(max(cn.x, cn.y), cn.z));
+t1 = min(t1, min(min(cf.x, cf.y), cf.z));
+if (pc.gasInnerLo[g].w > 0.5) {
+    vec3 r1 = 0.25 * reach; // the finer grid's reach, within its own box
+    vec3 ha = (max(pc.gasInnerLo[g].xyz, -r1) - shift) * inv, hb = (min(pc.gasInnerHi[g].xyz, r1) - shift) * inv;
+    /* hn, hf, h0, h1 and the cut as now */
+}
+```
+gas.rs gather: one rule of what shows for every level. In the loop over a puff's cells, after the edge fade, add `if r < SHOWN_LEAST { continue; }`, and set `let least = 1e-4;`. extract, after the shots are collected:
+```rust
+let made: Vec<u32> = shots.iter().flatten().map(|s| s.id).collect();
+for s in shots.iter_mut().flatten() { if s.id % 4 > 0 && !made.contains(&(s.id - 1)) { s.inner = None; } }
+```
+   COST: A few vector operations a grid a ray: under 0.01 ms. The coarse grids mark somewhat more thin cells (two reads each, taken as veil).
+ * [likely] The size of a grid's cubes is chosen each frame from how near the nearest gas is, with nothing to steady it
+   SYMPTOM: Every cube of every far plume doubles or halves in one frame. It flickers back and forth when the nearest gas is about 62 m (or 125 m, 250 m) off. It also flips when a nearer plume fades away or a new blast lands close by.
+   EVIDENCE: crates/voxel-engine/src/gas.rs:142-155: near_m is the distance from the eye to the grid's box of cells that hold any, including gas inside the finer grid's box. `sub` halves while cell_px/sub < 5. With fov 60 degrees and 1440 lines, cell_px = 1247*cell/near_m, so the 4 m grid goes from 16 to 8 at 62.4 m and to 4 at 124.7 m; the 16 m grid from 16 to 8 at 249 m. The box (gas.rs:923-936) moves by a cell as fringe cells cross `least`, so near_m jitters by 4 m from one gather to the next. `vox` also sets thinAbout and tau (weather.glsl:279, 319), so the veil-or-cubes choice changes with it.
+   CONFIRM: Renders from 60 m and 65 m from a lone `--dig 12`, same direction: every cube of the plume is twice the size in the second. Or log `sub` per grid in prepare while standing 62 m from a blast.
+   FIX: Choose by how far the cell is from the eye, cell by cell. prepare():
+```rust
+let sub = (p.cell_m / 0.25).round().clamp(4.0, 16.0); // the finest
+let far5 = p.cell_m / sub * 0.5 / view.tan * height_px / 5.0; // where a cube of that size is five pixels
+out.more[n] = [sub, corner[0], corner[1], corner[2]]; // corner in the finest cubes
+out.lod[n] = far5; // any spare float
+```
+weather.glsl, where a cell is entered (after 261):
+```glsl
+float dist = length(low + shift + (vec3(ci) + 0.5) * cell);
+float lod = clamp(floor(log2(max(dist / far5, 1.0))), 0.0, log2(sub0));
+sub = sub0 * exp2(-lod); vox = cell / sub;
+v0 = n0 * int(sub); v1 = (n1 + 1) * int(sub) - 1; world = world0 >> int(lod);
+```
+Stopgap, one line at 152-155: `let sub = if p.cell_m < 2.0 { 4.0 } else { 8.0 };` (cubes 6.5-31 px across each level's range).
+   COST: A log2 and an exp2 a cell: nothing measurable. Cheaper than now for far plumes, which get 0.25 m cubes (3 px at 100 m) whenever any gas is near the eye.
+ * [likely] A change to the world makes the gas there forget what it knew, and it stands still until asked again, 800 cells a step
+   SYMPTOM: A second blast into standing smoke, or the crater arriving under a plume that has billowed for a moment, holds part of the plume still for 0.1-0.6 s while the rest moves, with a flat face sweeping through it along z. Then it lets go.
+   EVIDENCE: scene_sim.rs:220 calls gas::world_changed for every Change, and gas.rs:368-378 sets `open` to 0 over the whole box. For a dig that is Edited::reach of a 24 m ball (crates/voxel-engine/src/edit.rs:825-827). gas.rs:397-423: a step asks about at most ASK_MOST = 800 cells, in z-major order. 456-458, 487-489, 533-535: a cell not known to be open neither sends nor receives. A plume with 13,000 cells in the box takes about 17 gas steps, 0.6 s. In the viewer the dig is a thread's work (scene_sim.rs:445-458) while the gases are let out at once (viewer.rs:412-414), so the crater's change lands on a puff already spreading.
+   CONFIRM: In the viewer: X, wait 5 s, X again on the same spot, and watch the old smoke. Without a window: `--dig-row 2`, or a test that emits, steps 60, calls world_changed over the puff and counts the cells with rho > 0 and open == 0 each step. It takes several steps to reach 0.
+   FIX: Go by the old answer until the new one comes. gas.rs:
+```rust
+/// (a bit on what was known of a cell: to be asked again)
+const STALE: u8 = 4;
+// forget(): if self.open[i] != 0 { self.open[i] |= STALE; }
+// step(), the two places that ask: `if self.open[j] == 0 || self.open[j] & STALE != 0 { self.open[j] = ASKED | (self.open[j] & 3) << 4; asked.push(j); }` - or simply push and let learn() overwrite
+// everywhere a cell is tested: (self.open[x] & 3) == 1 for open, == 2 for filled
+```
+learn() writes 1 or 2, which clears the bit. Cells past the 800 keep behaving as they did and are asked the next step.
+   COST: None.
+ * [possible] The resolve's switch for 'seen through gas' is all or nothing at 1.5%, and a puff that has left a pixel leaves its picture there
+   SYMPTOM: A dithered fringe where the haze thins out. The ground and trees behind the faintest haze never settle, taking 30% of every sample. With the camera still, a shadow of where a lump of smoke was lingers for a second or more.
+   EVIDENCE: crates/voxel-engine/shaders/shade.comp:380-386: the flag and the depth's low bit are set when gasTook > 0.015. resolve.comp:426: flagged samples take at least GAS_FRESH = 0.3. 577-604: an untraced pixel beside any flagged sample is held to the four samples' range. Once a pixel's gas is under 1.5% it is unflagged, with a count of up to 48 (resolve.comp:429, MAX_SAMPLES at 97) and a = max(1/(count+1), 0.04) at rest. What the puff left there fades by 4% a sample, a sample every 16 frames: 85% of it still there after 4 samples.
+   CONFIRM: `--flicker 60` at rest on a thin remnant with the simulation stopped (LV_SIM_UNTIL): the heat map lights up over the whole haze, not only its cubes. For the shadow: a smoke pot (`sim.puff`) rising past a fixed camera, a frame 0.5 s after the plume's foot has passed, against the same view with LV_NO_GAS_DRAW.
+   FIX: Say how much, not whether. shade.comp: `throughGas = 2.0 + 0.9 * gasTook;` and set the depth's bit only when gasTook > 0.08. resolve.comp:
+```glsl
+bool throughGas = ray.a > 1.5;
+float took = throughGas ? fract(ray.a) / 0.9 : 0.0; // (sways is then floor(ray.a) odd)
+...
+if (throughGas) aMin = max(aMin, GAS_FRESH * smoothstep(0.0, 0.3, took));
+// a history of gas stays young, and the first sample after the gas has gone takes most of the pixel
+bool wasGas = pc.gasN.x > 0.0 && !throughGas && h.a <= 2.0;
+if (wasGas) aMin = max(aMin, FRESH_MOST);
+...
+count = throughGas ? min(h.a + 1.0, 2.0) : min(h.a + 1.0, MAX_SAMPLES);
+```
+This needs measuring both ways: it touches the second sample of every disoccluded pixel while any gas exists.
+   COST: None.
+ * [possible] A long step of the simulation holds the gas, then the catch-up runs it forward at once
+   SYMPTOM: Right after a blast, or while liquid sheets or many bodies are being stepped, the smoke stops for a few frames and then jumps.
+   EVIDENCE: runner.rs:99-119: one thread does jobs, the step and the publish. The step is whole (physics, rubble, liquids, sheets, then gases in StepSet::After; crates/voxel-sim/src/app.rs:100-104). A late step is followed at once by up to four more before time slips (114-118). The jobs run on the same thread: Change::apply, and emit, which asks about up to 1200 cells per kind (gas.rs:61, 337-342; 15 ms was measured for a whole ball, 329-332). The gases use the global rayon pool (gas.rs:301, 753), while the streamer rebuilding the crater uses its own pools, so they compete for cores. The commit messages give 3 ms a step for ten blasts and 20-40 ms at the dearest.
+   CONFIRM: Log in SimHandle's loop every step whose end is later than due + dt, with the step's own time, and blast in the viewer. Or read `--blast-test 1`: 'N over a sixtieth of a second', 'gases at most .. ms'. A run without a window steps the simulation in line (main.rs:1711-1716) and cannot show this.
+   FIX: The interpolation above hides a late step: the picture holds at the newer state and blends on when the next comes. Do not catch up more than one step, at runner.rs:114: `} else if now - due > dt { due = now; }`. For a guarantee, step the gases on a task of their own that publishes its GasShots by itself; they need only WorldVoxels and the emits.
+   COST: None for the catch-up change. One more thread's worth of a core for gases on their own.
+ * [possible] Puffs that go at once: the 129th puff, a plume at the far grid's edge, a grid with nothing thick enough
+   SYMPTOM: With very many plumes, an old one vanishes in a frame at each new blast. A far plume appears or disappears 64 m of it at a time on approach.
+   EVIDENCE: gas.rs:1124-1132: past MAX_GAS = 128 (line 41) the puff of least mass is despawned on the spot, by cells not cubic metres, however visible. Each blast is two puffs unless it joins one (1112-1120). gas.rs:862-864: a puff outside a grid is not gathered. The 16 m grid reaches 320-384 m and its corner steps 64 m (1022-1025). viewer.rs:396: X reaches 500 m.
+   CONFIRM: `--blast-test 70` with the count of puffs printed: it stays at 128 while visible mass drops in steps. A render pair either side of a 64 m step of the eye, 330-380 m from a plume.
+   FIX: Have the thinnest go in a second instead of a frame: `GasVolume.going: bool`, set in emit instead of world.despawn(e), with emit allowing a few over MAX_GAS. In step(): `let keep = if self.going { keep * (-4.0 * dt).exp() } else { keep };`. Choose it by `mass * cell_m^3`. The far edge is covered by the `reach` clip of the handover fix, which applies to the coarsest grid as well.
+   COST: None.
+ * [possible] Every grid that changed is copied whole in one frame, 30 times a second
+   SYMPTOM: Not a flash: a frame in every nine or so that is longer, while there is smoke. It works against the 250 fps 1% low.
+   EVIDENCE: crates/voxel-engine/src/gas.rs:134-139: a changed grid is 48*40*48*4 = 368,640 bytes copied into staging on the render thread, all grids in the same frame (six for smoke and dust: 2.2 MB), then copied buffer to image (212-234), whatever part of the grid holds any. The cells looked at are only lo..hi (156-159).
+   CONFIRM: The viewer's phase timings (viewer.rs:1427-1438, begin to fence) with and without LV_NO_GAS_DRAW while a plume is up, looking at every ninth frame.
+   FIX: Send only the cells looked at and one more all round. `sends: [Vec<(usize, [u32; 3], [u32; 3])>; 2]`. In prepare copy only the z layers lo.z-1..hi.z+1 of p.cells. In record_sends:
+```rust
+vk::BufferImageCopy {
+    buffer_offset: (slot * SLOT_BYTES + 4 * (lo[0] + GAS_GRID[0] * (lo[1] + GAS_GRID[1] * lo[2])) as usize) as u64,
+    buffer_row_length: GAS_GRID[0], buffer_image_height: GAS_GRID[1],
+    image_offset: vk::Offset3D { x: (slot as u32 * GAS_GRID[0] + lo[0]) as i32, y: lo[1] as i32, z: lo[2] as i32 },
+    image_extent: vk::Extent3D { width: hi[0] - lo[0], height: hi[1] - lo[1], depth: hi[2] - lo[2] }, ..
+}
+```
+The one cell more matters: the smooth read at the box's face reaches half a cell outside it, and what lies there would be stale.
+   COST: Saves most of an estimated 0.2-0.4 ms on each frame a gas step arrives.
+
+DESIGN
+The point fixes share one idea: give the gas picture one clock, and let nothing in it change for a whole plume or a whole grid at once. I would do it as one piece of work in four parts.
+
+1. What the simulation hands over (crates/voxel-sim/src/gas.rs, GasShot)
+- Grids in level order, kinds side by side, always in the same order (no sort by mass).
+- One rule of what shows for every level: a puff's cell counts if it holds SHOWN_LEAST.
+- `inner` is set only if the finer grid was made.
+- Per grid: the density now and a step ago in two channels of the same texel (r and b; `a > 0` already says 'some near'), plus `since` and `over` so a frame knows how far between the two it is, plus `drift` (wind and the kind's own rise or fall).
+```rust
+pub struct GasShot { /* as now */ pub since: u64, pub over: f32, pub drift: [f32; 3] }
+struct Shown { key: u64, shots: Vec<GasShot>, last: Vec<(u32, [i64; 3], Vec<f32>)> } // each grid's rho and corner, for the next gather's 'a step ago'
+```
+
+2. What a frame does with it (crates/voxel-engine/src/gas.rs prepare, weather.glsl)
+- alpha = (steps since `since` * dt + time since the snapshot's `at`) / `over`, clamped. A late simulation holds the picture and does not jump it.
+- Billows go with `drift` and turn slowly, offsets worked out in f64 on the CPU within 64 m. A cube comes and goes over a little of the range of `many`.
+- Each grid is clipped to a box about the eye itself, `(0.5*GAS_GRID - 4) * cell`, and the coarser one leaves out the finer one's box. The handover glides with the eye.
+- Cube size by the cell's distance from the eye, not one `sub` a grid a frame.
+- Kinds of one level are laid over each other both ways about, half and half, so there is no order to flip.
+- Only the cells looked at are uploaded.
+
+3. The simulation's own behaviour (gas.rs step)
+- THIN an eighth of what it is, and a kind's `gone` (density lost a second), so that an edge thins away instead of standing as a cliff and a remnant ends in about ten seconds.
+- A STALE bit instead of forgetting, so a change to the world never holds the gas.
+- The puff past the 128th fades out over a second.
+- With the interpolation, gas_steps_hz of 15-20 is enough, which with the shorter lives is where hundreds of plumes come from. A puff whose every flow is under THIN could be stepped every fourth time.
+
+4. The resolve (resolve.comp, shade.comp)
+- How much gas a sample is seen through, not whether; a history of gas kept young.
+- No hot-box boost for samples seen through gas, and a fifth hot box replaces the stalest instead of swallowing the first.
+
+Order of work, by what the user will notice most:
+1. THIN and `gone`.
+2. The stable order of kinds.
+3. Drifting billows with the soft cube.
+4. The eye-centred handover and cube size by distance.
+5. The two-state interpolation.
+6. The resolve.
+
+Everything on the GPU is arithmetic on values already read, with no more texture reads: I estimate under 0.02 ms a frame in all, and the smaller uploads give back 0.2-0.4 ms on the frames a gas step arrives.
+
+What this lens does not fix is the squares themselves: all cubes of a cell take the density at the middle of the ray's way through the cell (weather.glsl:283-295). Reading the density where the ray enters and leaves the cell and running it along the cubes would remove the cell-shaped steps for one more read a cell.

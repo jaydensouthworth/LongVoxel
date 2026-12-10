@@ -1,0 +1,668 @@
+## summary
+Read-only review; nothing was built or run, so every cost below is an estimate from figures already recorded in the repository.
+
+**The user's question.** Yes, sheets and the lake should be one water, and today they are not. A sheet's sample does go through the same shade, mirror and resolve code and does get mirror rays. But what `sheet.comp` writes differs from what `trace.comp` writes for tree water in ways that show:
+- **Length through the water:** it is the unbent ray's, 1.5 to 8 times a lake's at the same depth at flat looks. This is the likeliest thing seen.
+- **Lighting:** the sample keeps the bed's lighting texel, not the surface's.
+- **Risers:** the steps of the surface do not mirror.
+- **Mirror reuse and history:** both assume a surface level to half a voxel, so on stepped water they fail.
+- **Drawn depth:** the ground under a tile comes from quarter-metre cells, so water is probably drawn up to 25 cm deeper than simulated and a film shows as water.
+- **Under the surface:** the eye, bodies, rain rings and shore foam all ask the tree and find no sheet.
+
+**Bugs found.**
+- A ray that leaves the sheet again is shaded as water all the way to what it met beyond.
+- A sheet in front of tree water is dropped whole (`sheet.comp:258`).
+- A sheet against sky is not drawn (`sheet.comp:95`).
+- From inside a sheet, this tile is undrawn and the next is a wall.
+- The app never tells sheets of a dig (`scene_sim.rs:216-225`).
+- `--spring-test` registers the plugin twice, so its recorded figures are of a doubled sheet.
+
+**Checked and sound.** Hole-list indexing and depth images, an atlas place not yet sent, ordering across two frames in flight, depth units for far-tree samples, the low-bit flag, and termination of the three walks (256, 128 and 32 steps at most).
+
+**At a lake's scale** three things break before the shader does:
+- Sends go nearest first, 48 a frame, so moving tiles beyond about 200 are never sent and never shown.
+- `prepare()` rescans every cell of every level tile each frame, about 16 MB for a 2 km lake at rest.
+- Mirror walks restart from the water on stepped surfaces.
+
+**Recommended order.**
+1. The small fixes in the pass (proposal 1) and the mirror and history tolerances (proposal 4); near zero cost.
+2. The truth test and the lake-as-sheets timing (proposal 2).
+3. The pass by what the ray met (proposal 3) and the sends (proposal 5).
+4. Water at rest back into the tree, and the release rule (proposals 6 and 7).
+
+**Not decidable from the code.** Which difference the user saw; whether the 0.37 ms of mirror is inherent; the size of the `tops()` bias; whether thin sheets vanish at distance; how long a released tile's rebuild takes. Each has a named measurement in proposal 2.
+
+## findings
+--- findings 1
+  [title] A sheet's water is measured along a ray that was never bent: 1.5 to 8 times the water a lake shows at the same depth
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 260
+  [detail] trace.comp bends a ray that enters tree water by Snell's law (trace.comp:296-313) and adds up clearLen along the bent ray, so over a level bed D deep it is D / cos(bent). sheet.comp writes packClear(tw, tSeen - tw, ...): the straight ray's distance from the surface to whatever it met, D / cos(straight). With water's f0 of 0.02 (alpine.rs:67, index 1.33) the ratio is 1.5 at a look 30 degrees below the horizon, 3.9 at 10 degrees, 7.6 at 5. For 20 cm of water seen 10 degrees down, shade.comp:92 leaves the bed 30% of its red where a lake's shallows keep 73%, and the veil (shade.comp:93) is that much stronger. The bed shown is also the point the straight ray reached, about 0.9 m further out than the bent ray's. A shallow stream therefore reads as deep, dim teal water. This is the largest difference between the two waters in the code and the likeliest thing the user saw. The file's own header says so (sheet.comp:26-27).
+  [fix] Give the word the length the bent ray would have had. Exact over a level bed, no extra reads (binding 9, declared as shade.comp:33-43 declares it):
+
+    MaterialDef m = materials[uint(pc.sheetN.z)];
+    float sq = sqrt(clamp(m.f0, 0.0, 0.5)), eta = (1.0 - sq) / (1.0 + sq);   // trace.comp:306-307
+    float straight = tSeen - tw;                 // voxels, along the ray that went straight on
+    float len = straight;
+    if (top) {
+        // as deep as the straight ray went down, at the angle a bent one goes down at
+        float ci = -dir.y, ct = sqrt(1.0 - eta * eta * (1.0 - ci * ci));
+        len = straight * ci / ct;
+    }
+    uint word = packClear(tw, len, uint(pc.sheetN.z), top);
+
+With the sheet's depth in the atlas (proposal 1) clamp it too: deep = min(straight * ci, deepAt / VOXEL_M + 1.0); len = deep / ct. The bed's displacement is left; proposal 9 deals with it if the truth test says it shows.
+--- findings 2
+  [title] A ray that leaves the sheet again is given water all the way to what it met beyond
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 201-218, 260
+  [detail] The voxel walk stops at the first entry (sheet.comp:201-218) and nothing asks whether the ray comes out. A ray that enters a tread just before a lip where the water falls away more steeply than the ray, or passes through a fall's face or the wall a sheet ends at, is in liquid for centimetres and then goes on to a hillside tens or hundreds of metres off. tSeen - tw is all of that distance, exp(-absorb * len) is 0, and the pixel is the water's own colour, opaque. The band along such a lip is a voxel of height tall: about 15 pixels at 5 m, 4 at 20 m. The G-buffer sample under it is the far hillside's, so sunOnWater (shade.comp:345) is that hillside's sun.
+  [fix] Needs the depth of the sheet where the ray came in (the atlas holds only the surface and the highest about it, sheet.rs:242-266). With it:
+
+    // no deeper than the sheet is where the ray came in: one that clipped a step's corner went on over dry ground
+    float deep = min(straight * ci, deepAt / VOXEL_M + 1.0);
+    len = top ? deep / ct : min(straight, deepAt / (VOXEL_M * max(-dir.y, 0.05)));
+--- findings 3
+  [title] A sheet's sample is lit by the bed's lighting texel, not the water surface's
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 256-264
+  [detail] For water in the tree trace.comp moves the lighting texel to the surface, facing up (trace.comp:524-541), and says why: lit by the bed's own texel the water was darker over every riser of the bed, the bed's contours drawn on the lake in stripes (shade.comp:334-344). sheet.comp rewrites only the fourth word and the depth, so g.b is still the bed's texel: per face near the eye, of whatever face the straight ray met. Shallow sheets get those stripes back. For deep sheets the veil's sun (shade.comp:345, 368-370) is that of wherever the straight ray ended, perhaps the far bank hundreds of metres off, so shadows on the water are the far bank's and a near tree's shadow does not lie on it. The trace also queued a lighting sample for a bed that cannot be seen.
+  [fix] Do in the pass what trace.comp does (include lightcache.glsl as mirror.comp does, and copy the block as mirror.comp:199-256 copied it):
+
+    // lit as the water's surface is, where the eye meets it (trace.comp:524-541): a texel there, facing up
+    vec3 ro = pc.pos.xyz / VOXEL_M;
+    float lodK = (2.0 * pc.params.x / pc.params.w) * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z);
+    vec3 litAt = ro + dir * tw;                          // tw in voxels
+    float litF = max(tw * lodK, 1.0), s = exp2(ceil(log2(litF)));
+    vec3 cellMid = (floor(litAt / s) + 0.5) * s;
+    bool claimed;
+    uint slot = lcFindOrInsert(ivec3(floor(cellMid / s)), uint(log2(s) + 0.5) | (6u << 5), claimed);
+    uint lightWord = slot, settled = 0u;
+    // ... lcTouch, the seed from the coarser texel, the request: trace.comp:556-622 with nearTexel = perFace = volumetric = false, tree 0
+    g.b = lightWord;
+    g.a = (g.a & ~(GBUF_LIGHT_INLINE | (1023u << 12) | (0xFFu << 22) | (1u << 30))) | settled | word;
+
+The key has the same form as the lake's, so a tile given back to the tree finds the same texels. Cost: trace.comp:16-17 puts this work at 0.13 ms for 921,600 hits, so about 0.03 ms at a sixteenth with the whole picture water.
+--- findings 4
+  [title] The risers of a stepped sheet do not mirror
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 201-209
+  [detail] A ray that comes in by a column's side gets top = false. shade.comp:97 gives the sky's image only to a top face and mirrorlist.comp:81 lists a mirror ray only for one. In the lake a side face is almost never seen. On a sheet that steps down a slope a voxel at a time, every look up the stream meets risers, a share of the pixels that grows as the look flattens. Those pixels show bed and veil with no sky, beside treads that mirror. One pixel's jittered samples fall on tread and riser by turns, so it flickers, and its history is found by depth on one sample and by image on the next.
+  [fix] A step of a voxel or two is the surface still; only a wall is a side. Keep the last column's height across cells:
+
+    float relWas = -1e30;                 // the column before this one (outside the cell loop; -1e30 after a dry or passed-over cell)
+    ...
+    if (dir.y * tv <= rel) {
+        if (tv > 1e-3) {
+            tWater = tv;
+            // a step of the same sheet mirrors as its tread does; a fall's face, or the edge a sheet ends at, is a side
+            top = dir.y < 0.0 && rel - relWas <= 2.5 * VOXEL_M;
+        }
+        found = true;
+        break;
+    }
+    ...
+    relWas = rel;                          // before the step to the next column
+--- findings 5
+  [title] Mirror reuse and mirror history assume a surface level to half a voxel; on stepped water both fail
+  [severity] likely-bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/mirrorlist.comp
+  [line] 133-134
+  [detail] Three tests are by level, with 0.5 + 0.0006 * (dist + tp) voxels of room: `known` in mirrorlist.comp:133-134, fetchMirror in resolve.comp:291, and the depth of a pixel not traced, taken from the lowest level of its four samples (resolve.comp:515-528). At 20 m the room is 0.88 voxel. Two neighbouring treads of a sloped sheet differ by a whole voxel, and a pixel's depth on 15 frames of 16 is an estimate from its neighbours (resolve.comp:621), which may be on another tread. So within about 26 m a one-voxel step fails `known`, and within 78 m a two-voxel step does. The mirror walk then starts from the water, the regime mirror.comp:29-31 records as five times dearer. fetchMirror returns none: a traced pixel starts over with one sample, a pixel not traced becomes a hole and is traced out of turn (resolve.comp:605-617), every frame. This probably explains part of the 0.37 ms of mirror for a stream at a sixteenth (commit 6284853) against 0.09 ms for the lake at a quarter (mirror.comp:26-28), and the noise in a stream's image. Not measured.
+  [fix] Room for a step while there are sheets, and for the spread of the four samples:
+
+    // mirrorlist.comp:133 and resolve.comp:291
+    // (water lying in sheets steps a voxel at a time down a slope: what is kept a step away is of the same water)
+    float room = pc.sheetN.x > 0.5 ? 2.5 : 0.5;
+    ... <= room + 0.0006 * (dist + tp);
+
+    // resolve.comp:517-527: keep the highest of the four levels beside the lowest
+    float spread = highest - level;        // nothing on a lake; a voxel or two on a stream
+    h = fetchMirror(dir, tFirst, tImage, spread, pixCenter, res, motion);   // room + spread inside
+
+Measure trace_parts[4] (renderer.rs:1814, stamps 14 to 4) and the hole count on the spring view before and after. A lake with no sheet in the world is untouched.
+--- findings 6
+  [title] From inside a sheet: this tile undrawn, the next tile a wall, and no underwater look at all
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 201-212, 229, 133
+  [detail] With the eye under a column's surface the first voxel step has tv = 0: found is set without tWater (sheet.comp:206-211), the cell loop breaks (229), and the walk across the map goes on because tWater is still 1e30 (133). In the next tile that is not flat the first wet column has tv > 1e-3 and is taken as a side entry there: a wall of water at the tile's edge, with tSeen - tw of liquid behind it. Flat tiles are skipped from below (143). So wading into a deep sheet shows a dry, sunlit bed out to 64 m and then a wall. The underwater look is missing altogether: eye_submerged comes from the tree alone (viewer.rs:903-908, stream.rs:1104-1110), so light2.w is 0 (renderer.rs:1200), shade's eyeInClear paths (shade.comp:225-231, 346-366) never run, and mirror rays are still sent (renderer.rs:1631).
+  [fix] Rust: SheetRenderer::prepare knows the surface over the eye's cell; return it and use it wherever eye_submerged is used.
+
+    // sheet.rs, prepare(): the eye is under a sheet's surface
+    out.lim[3] = tiles.iter().find(|t| t.key == eye_tile).map_or(0.0, |t| {
+        let c = ((eye[0] / cell_m as f64).floor() as i64).rem_euclid(64) as usize
+            + 64 * ((eye[2] / cell_m as f64).floor() as i64).rem_euclid(64) as usize;
+        (t.top[c] > eye[1] as f32) as u32 as f32
+    });
+    // renderer.rs:1200 and 1631
+    let wet = setup.eye_submerged || self.sheets.lim[3] > 0.5;
+
+GLSL: what trace.comp makes of a ray begun in the tree's water (trace.comp:295, 449), which has no surface and keeps the bed's depth:
+
+    if (pc.sheetLim.w > 0.5) {
+        // from inside it: how far through the liquid, to where the ray comes up out of it or to what it met
+        float out = ...;    // the same walk, asking dir.y * t > rel
+        g.a = (g.a & ~((1023u << 12) | (0xFFu << 22) | (1u << 30))) | packClear(0.0, min(out, tEnd) / VOXEL_M, uint(pc.sheetN.z), true);
+        imageStore(gbuf, gAt, g);
+        return;             // (the depth stays the bed's)
+    }
+
+Until then, at least return when found is set without tWater, so the next tile is not drawn as a wall.
+--- findings 7
+  [title] A sheet in front of the tree's water is dropped whole
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 258
+  [detail] The comment says the tree's own water, met first, stays what it is. The test asks only whether the trace recorded any tree water. It runs after line 254 has already passed, which means the sheet's surface was the first thing met. So where a ray comes down through a sheet and then into the lake (a stream's mouth, a flood standing over the lake's level), the sheet is not drawn and the pixel is lake water from the lake's surface on, entered by a side face where it is the lake's edge (no mirror, shade.comp:97). Today that is a notch at a stream's mouth. Once tiles are released beside tiles that are not, it is a band along every such border, as wide as the water is deep divided by the tangent of the look: 57 m for 5 m of water at 5 degrees.
+  [fix] One body of water, the sheet's surface its top:
+
+    uint had = (g.a >> 12) & 1023u;
+    // the tree's own water beyond the sheet's surface: the same water, and what the trace counted of it is added
+    if (had != 0u) len += exp2(float(had - 1u) / 64.0) - 1.0;     // (clearMetres, in voxels)
+    uint word = packClear(tw, len, uint(pc.sheetN.z), top);
+
+The material in the word is the sheet's; if the two can differ keep the tree's.
+--- findings 8
+  [title] A sheet seen against the sky is not drawn
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 95
+  [detail] A sample whose ray met nothing has tSeen = 1e30 (trace.comp:449) and the pass returns. Where water stands in front of sky (the lip of a fall seen from below, the far edge of a flood on a brow, the top steps of a stream on a ridge), the pixels whose rays go through the liquid and out to the sky show sky. The shade pass already has the case of water with nothing found behind it (shade.comp:206-235).
+  [fix]     float tEnd = tSeen > 1e29 ? 1e30 : tSeen * VOXEL_M;
+    ...
+    // (a ray that went on to the sky: as much water as the sheet is deep where it came in)
+    float straight = min(tSeen - tw, 1e6);
+
+and write tw to the depth as now. shade.comp:214 reads it and resolve follows the surface. Needs the depth clamp of the finding above; without it, treat the water as too deep to see through.
+--- findings 9
+  [title] Sheets are probably drawn up to 25 cm deeper than simulated, a film shows as water, and the shore is in metre squares
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/voxels.rs
+  [line] 336-357, 398-405
+  [detail] Three things make the drawn water more than the simulated.
+(1) tops() takes the ground from quarter-metre cells: the top of the highest filled one (voxels.rs:351), averaged over the metre (398-405). A coarse cell of the scene's ground is filled if its foot is under the ground (alpine.rs:2729, y_bot < fill; source.rs:164-175 states the rule). So the ground found is 0 to 25 cm above the voxels drawn, and the surface drawn (ground + depth, voxel-sim sheet.rs:721) stands that much too high. Inferred from the rule, not measured.
+(2) Any depth above zero is published (voxel-sim sheet.rs:718), down to the 2 mm film that does not run (sheet.rs:63, 81). A centimetre takes 20 s to soak away (soak_m_s 0.0005). It is rounded to the voxel over a ground that is itself too high, so a wet hillside shows as voxel-deep water in every dip.
+(3) A dry cell has no surface (sheet.comp:173); the wet cell beside it treats it as its own height (178-179). The sheet ends in a vertical wall on the metre grid, not where its level meets the voxels of the bank as the lake's shore does.
+  [fix] (1) Measure first: a CPU test comparing tops() with the voxel-exact top of each column (sample_block with cell 1) on the benchmark hillside. If the bias is the expected 2 voxels, ask the top quarter-metre cell again at voxel size in tops() (cost to arming, now 15-19 ms a tile, to be measured).
+(2) voxel-sim sheet.rs, shots(): no surface under half a voxel; such a cell is wet ground.
+
+    let draw_from = 0.5 * crate::VOXEL_M;
+    if t.fixed[c] > NONE { return t.fixed[c]; }               // (and its bit in `held`: see the junction finding)
+    if t.depth[c] < draw_from { film |= t.depth[c] > 0.0; return NONE; }
+
+Film cells go to the atlas as a bit, sheet.comp sets a G-buffer bit for a sample whose hit lies under one, and shade.comp:313-321 (the look of rain-wet ground, already there) is applied to it.
+(3) voxel-engine sheet.rs, cells(): a dry cell beside a wet one, whose ground is not well below that one's surface, carries its level, so the level runs into the bank and the bank's own voxels cut the shore:
+
+    // (a bank: the water's level goes on under it, and the ground decides where the shore is)
+    if !h.is_finite() && ground[c] + 0.25 >= beside_level { v = beside_level; }
+--- findings 10
+  [title] The lake's cells in an armed tile are published as no surface, so a sheet meets the lake at a wall
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+  [line] 718-719
+  [detail] shots() gives NONE for a fixed cell. sheet.comp:178-179 then treats it as the wet cell's own height, so the sheet's last column stands as a step above or below the lake's level and its side does not mirror. The interpolation that makes the surface smooth from cell to cell stops at exactly the line where the two waters should be one.
+  [fix] Publish the lake's level for its cells, with a bit saying the tree holds that water:
+
+    pub struct SheetShot { ..., pub top: Arc<[f32]>, pub deep: Arc<[f32]>, /// cells whose liquid is the world's own, in the tree: a bit each
+        pub held: Arc<[u64; 64]> }
+
+The pass needs nothing more for the junction: over a held cell the trace met the tree's water at that level, tWater >= tEnd - 0.5 * VOXEL_M, and line 254 returns. Their depth (fixed - ground) is what the release rule of proposal 7 uses.
+--- findings 11
+  [title] Sends go nearest first, 48 a frame: with a lake moving, tiles beyond the nearest 200 are never sent, and a tile never sent is never shown
+  [severity] scaling
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/sheet.rs
+  [line] 181-193
+  [detail] The loop walks tiles nearest first and sends those whose version differs until 48 are staged (sheet.rs:181-188). A tile's version rises whenever a depth changes by 0.2 mm (voxel-sim sheet.rs:464, 484-486). A lake that is moving changes every tile every step, 60 times a second. At 250 frames a second that is about four frames a step, so 190-200 sends a step: the nearest 200 moving tiles take all of them every step. A tile further out keeps the cells it was first sent, and one that has never been sent is left out of the map (sheet.rs:191-193). Of a moving lake 2 km across (about 980 tiles) four fifths would be frozen or absent. Also: with more than 1,024 candidates the cut at sheet.rs:157 falls inside a ring of equal distance, in whatever order the simulation's Vec has (it swap_removes, voxel-sim sheet.rs:228), so tiles at the rim can change places from frame to frame.
+  [fix] Send by how long a tile has waited against how near it is, never-sent first:
+
+    struct Slot { key: [i64; 2], sent: u64, waited: u32, span: [f32; 2], level: Option<f32> }
+    // which go this frame: those that have waited longest for how far off they are
+    let mut due: Vec<(f32, usize)> = order.iter().copied()
+        .filter(|&i| slot_of(i).sent != tiles[i].version)
+        .map(|i| {
+            let s = slot_of(i);
+            let urgency = if s.sent == u64::MAX { f32::MAX } else { (s.waited + 1) as f32 / (1 + far(&tiles[i])) as f32 };
+            (urgency, i)
+        })
+        .collect();
+    let n = SENDS.min(due.len());
+    if n > 0 && n < due.len() { due.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0)); }
+
+waited counts frames since a tile was last sent. Sort the order by (distance, key) so the cut is stable. The lasting answer is fewer bytes for far tiles: proposal 5.
+--- findings 12
+  [title] prepare() does work in proportion to every cell, every frame
+  [severity] scaling
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/sheet.rs
+  [line] 199
+  [detail] For each tile shown, each frame, `flat` tests the span and then scans all 4,096 heights for finiteness (sheet.rs:199). For a lake at rest, exactly the case the flat path exists for, the span test passes and the scan runs: 980 tiles times 16 kB is 15.6 MB read a frame on the thread that records the frame, on the order of a millisecond or two of a 4 ms frame. Also each frame: a fresh zeroed 262 kB map and a compare against the last (167, 206), a HashSet of the keys wanted (159), a Vec of free places (166). cells() for each tile sent reads nine neighbours a cell and writes 32 kB into mapped memory (242-266): 48 of them a frame is 1.8 M reads. On the simulation's side shots() rebuilds 4,096 heights and an Arc for every tile whose version changed (voxel-sim sheet.rs:714-737): 980 a step for a moving lake.
+  [fix] What is true of a version is worked out once for that version. The simulation knows it as it steps: wet == 4096 (voxel-sim sheet.rs:108) and the span are already there.
+
+    // SheetShot / SheetTile
+    /// Every cell has liquid over it and all of them round to one voxel's level: that level.
+    pub level: Option<f32>,
+
+    // sheet.rs, prepare(): the map's word from what was last sent, never from the tile as it is now
+    let word = [(slot + 1) as f32, state.span[0], state.span[1], state.level.is_some() as u32 as f32];
+
+Keep the map between frames and rewrite only the texels that changed; when the eye's tile changes, shift it. Convert cells in the simulation's extract (rayon over the tiles changed), so the render thread only copies bytes.
+--- findings 13
+  [title] What the walk costs does not follow the water: the whole map for every ray, cells from the tile's edge, voxels at any distance, no limit on one ray
+  [severity] scaling
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 117-133, 158-180, 188-228
+  [detail] (1) With one puddle anywhere, every ray that met something walks the map from the eye to what it met or to the map's edge, a read of sheetMap a tile (sheet.comp:117-135): up to about 90 reads for a far hillside, and a group of lanes waits for its longest.
+(2) In a tile that passes the span test, the cell walk begins at the tile's edge, not where the ray comes down to the tile's highest surface (158-162): up to 127 reads a tile for a ray that meets the sheet at the far side. Shore tiles of a still pond are never flat (sheet.rs:199 wants every cell wet), so they pay this.
+(3) A cell gone into at voxel level costs 8 reads of the map and 8 of the atlas (176-180, topAt) and up to 32 steps, at any distance, though a voxel is under a pixel beyond about 78 m (0.0008 rad a pixel: main.rs:985-986).
+(4) Nothing bounds one ray. A look along a sloped stream, just above its surface, stays inside the band of line 173 (the highest of nine cells, plus a voxel) cell after cell: thousands of reads for the rays of that band, and their groups set the pass's time, the mechanism mirror.comp:6-9 describes.
+The recorded 0.18 ms for a stream over a third of the picture at a sixteenth is about 2.3 microseconds a stream ray. The same per ray over a whole picture at a quarter would be over 2 ms.
+  [fix] Proposal 3 replaces the walk for most rays. Short of that, four small changes:
+
+    // (1) nothing of any sheet stands higher than pc.sheetLim.x, and none lies outside the tiles pc.sheetBox names
+    if (dir.y >= 0.0 && eyeY > pc.sheetLim.x + VOXEL_M) return;
+    if (dir.y < 0.0) t0 = max(t0, (pc.sheetLim.x + VOXEL_M - eyeY) * inv.y);
+    // ... and the slab of the map narrowed to sheetBox, as ma / mb are found now
+
+    // (2) the cells from where the ray comes down to the tile's highest surface
+    float tIn = dir.y < 0.0 ? max(t0, (here.b + VOXEL_M - eyeY) * inv.y) : t0;
+    ivec2 c = clamp(ivec2(floor(g0 + gd * tIn)), c0, c0 + TILE - 1);   // and t = tIn
+
+    // (3) a cell further off than its voxels can be seen is one level
+    bool fineHere = t * (2.0 * pc.params.x / pc.params.w) < 1.5 * VOXEL_M;
+    // else: rel = floor(s / VOXEL_M + 0.5) * VOXEL_M - eyeY, the two tests of the voxel walk once, no h[9]
+
+    // (4) so many steps a ray and no more: after that, cells as in (3)
+    if (++steps > 192) fineHere = false;
+--- findings 14
+  [title] Water that moves with the camera at rest is averaged over about 25 samples: a second or two behind at a sixteenth
+  [severity] visual
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/resolve.comp
+  [line] 415-427
+  [detail] History is kept by geometry (resolve.comp:8-17). A surface that rises a voxel is the same surface by the test of line 138 (0.06 of the distance plus 4 voxels). With the camera at rest, motion is 0 and a fresh sample is 4% of the pixel (416, 427): 25 samples, 400 frames at a sixteenth of the image, 100 at a quarter. A flood's front crossing dry ground, or a level falling, shows as a slow cross-fade. The mirror's checks are also at their rarest then (mirrorlist.comp:149-162). Gas and sway each have their own signal for this (resolve.comp:393-396, 426, 577-604; shade.comp:158-168). Sheets have none: the renderer does not know a sheet changed (renderer.rs:1196 looks at the camera and world_dirty only).
+  [fix] A bit beside the colour, as gas has. The map says a tile runs (its version changed in the last few frames):
+
+    // sheet.comp: G-buffer bit 1 (frame.glsl:244 says [11:1] are not used)
+    const uint GBUF_RUNS = 2u;
+    if (runs) g.a |= GBUF_RUNS;
+    // shade.comp:158-167
+    float runs = float((g.a >> 1) & 1u) * 4.0;           // emit(): vec4(col, sways + throughGas + runs)
+    // resolve.comp:393
+    bool runsHere = ray.a > 3.5;
+    float rest = ray.a - (runsHere ? 4.0 : 0.0);
+    bool throughGas = rest > 1.5;
+    ...
+    // liquid that runs is not the same from one step to the next: a quarter of each sample at the least
+    if (runsHere) aMin = max(aMin, 0.25);
+
+Start with that alone (free). If pixels not traced show the pattern of the pixels as gas did (resolve.comp:584-588), hold them to their neighbours the way lines 577-604 do, keyed on a second low bit of the depth. That means trace.comp:174 and sheet.comp:264 clearing two bits, not one.
+--- findings 15
+  [title] Far off, a thin sheet is probably hidden by ground drawn in cells thicker than it is deep
+  [severity] likely-bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 254
+  [detail] The tree's ground at a distance is in cells about the size of a pixel, and a coarse cell is filled if anything is in it (source.rs:164-175; alpine.rs:2729; main.rs:1170-1171 says coarser cells stand taller than the fine ones they summarise). At 300 m a pixel is 24 cm, so the ground there is in 25 cm cells, standing up to 25 cm high; at 1.2 km, a metre. The sheet's surface is exact. Where the coarse ground's top is at or above it, the ray meets ground first and line 254 returns. A stream 10-20 cm deep would be gone, or patchy by the tree's rings of detail, from a few hundred metres, and a flood's shallows from a kilometre or so. The tree's own water does not have this: a coarse cell of it is water (META_CLEAR, svo.glsl:31-33). Inferred from the rules, not seen: three stills of a 15 cm stream from 100, 300 and 1,000 m decide it.
+  [fix] Ask the other way round at a distance: is what the ray met under a sheet, give or take what the ground's cells add? This is the far half of proposal 3.
+
+    // the ground far off is in cells as large as a pixel and stands that much taller than it is
+    float slack = max(0.5 * VOXEL_M, 1.5 * tEnd * (2.0 * pc.params.x / pc.params.w));
+    Wet w = sheetAt(dir.xz * tEnd);
+    bool under = w.top > -1e29 && dir.y * tEnd < w.top - eyeY + slack - VOXEL_M;
+    // then: tw = clamp((w.top - eyeY) * inv.y, 0.0, tEnd - VOXEL_M), len from w.deep
+--- findings 16
+  [title] Bodies, rain rings and shore foam ask the tree for water and find no sheet
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/body.frag
+  [line] 307-348
+  [detail] sheet.comp's header says a body seen through a sheet is seen through water. It is not seen at all. body.frag reads the frame's depth, which over a sheet is the sheet's surface (sheet.comp:263-264 by way of resolve). A body pixel behind that depth is discarded unless liquid stands by the body (316-317, 326), and the simulation says that only of liquid in the tree. Even then the walk that asks whether what is in front is water is through the tree (341-343), finds none and discards. A log or rubble in a stream is cut off at the waterline. In the same way: rain's rings and the flecks of foam begin on water found by a ray through the tree (landing.comp:42; psim.comp:66-70, 156, 245-255; alpine_effects.rs:127-167), so a sheet gets no rings, no whitecaps and no foam where it runs shallow, and the eye's being under water is the tree's to say (stream.rs:1104-1110).
+  [fix] One lookup, shared (proposal 8): sheet.glsl with sheetAt(), included by sheet.comp, psim.comp, landing.comp and body.frag.
+
+    // body.frag, at line 325: a sheet is not in the tree - asked of its own map
+    if (tHit > scene && pc.sheetN.x > 0.5) {
+        vec3 P = rd * (tHit * VOXEL_M);
+        Wet w = sheetAt(P.xz);
+        float over = w.top - pc.sheetMap.z - P.y;         // metres of it above the body there
+        if (w.top > -1e29 && over > 0.0) {
+            wet = over / max(-rd.y, 0.05);
+            wetMat = uint(pc.sheetN.z);
+        }
+    }
+
+with the walk through the tree only if that found nothing. BodyInst.more.z must also be set for a body whose box reaches a wet cell (scene_sim.rs:1059).
+--- findings 17
+  [title] The flat path: level taken from the lowest cell, the map's word from a newer version than the cells, sides unseen from below
+  [severity] nit
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/shaders/sheet.comp
+  [line] 139-153
+  [detail] (1) A tile is flat if its span is under half a voxel (sheet.rs:199), and the plane is the lowest height rounded (sheet.comp:142). The voxel walk rounds each column's own height (200). A tile spanning 100.02 to 100.045 m is all 100.0 on the flat path and part 100.0625 by the voxel walk: the surface pops a voxel as a settling tile crosses the threshold, and may step at the seam with a neighbour that is not flat.
+(2) The map's span and flat bit are the current version's (sheet.rs:199-200). The cells in the atlas are whatever was last sent (181-188). With sends behind, a tile is tested against a span that is not its cells'.
+(3) The side of a flat tile is looked for only by a ray going down from an eye above its level (143). The voxel walk also finds sides for rising rays. Hard to reach in practice.
+  [fix] (1) Flat means every cell wet and every cell rounding to one voxel's level; that level goes into the map. Then the flat path and the voxel walk agree exactly, except in the half cell beside a neighbour that is not flat.
+
+    let level = (t.wet == 4096).then(|| (lo / VOXEL_M + 0.5).floor()).filter(|&l| l == (hi / VOXEL_M + 0.5).floor()).map(|l| l * VOXEL_M);
+
+(2) Keep span and level in the Slot as sent and build the map from those.
+(3) Leave it, or move the side test out of the `dir.y < 0.0 && rel < 0.0` branch.
+--- findings 18
+  [title] At a tile's border the highest-surface bounds are guesses
+  [severity] nit
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/sheet.rs
+  [line] 259-261
+  [detail] The surface in a border cell is interpolated towards the next tile's cells (sheet.comp:178, topAt). The bound that decides whether a ray comes near the cell's voxels knows only the tile's own cells plus half a metre (sheet.rs:259-261), and the tile's bound in the map is its own highest surface (sheet.rs:200, sheet.comp:138). Where the next tile's cell stands more than about 1.06 m higher (a fall, a cascade steeper than 47 degrees across the border), rays over the outer half of the border cell are passed by: a crack half a cell wide. The tile-level bound fails sooner (2 voxels of rise) but only for rays that never come down to the tile's own highest surface while over it.
+  [fix] Places of 66 x 66: a tile's cells and a ring of its neighbours' edge cells (the tile's own where there is none). cells() then takes the true highest of nine everywhere, the tile's bound is the highest of those, and topAt needs no read of the map (8 reads a cell saved). When a tile is sent, the four strips of it in its neighbours' rings are sent with it: four more regions in the one cmd_copy_buffer_to_image.
+--- findings 19
+  [title] The app never tells the sheets that the world was dug
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+  [line] 216-225
+  [detail] voxel_sim::sheet::disturbed is called from one place, fluid::world_changed (fluid.rs:531-535), and that is called only by tests (tests.rs:677, 693). Change::apply, what the viewer and the headless runs use for a dig or a blast, calls physics::world_changed, soft::wake_near, gas::world_changed and fluid::disturbed or disturbed_ball. Rubble that settles and liquid the voxel flow moves are not passed on either (scene_sim.rs:298-320; viewer.rs:991-1000). So a tile's ground is never found again after the world changes under it, and a shore blown out beside the lake arms no tile: the lake cannot run out as a sheet from the app at all.
+  [fix]     // scene_sim.rs, Change::apply, after the match on self.wet
+    // (liquid that lies in sheets: the ground under it is found again, and a tile armed where the lake has a way out)
+    voxel_sim::sheet::disturbed(world, self.lo, self.hi);
+
+The same for the boxes that settling() collects (rubble become ground, voxels of liquid moved), where they are taken.
+--- findings 20
+  [title] --spring-test adds the sheet plugin twice: its figures are of a sheet stepped twice a step
+  [severity] bug
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+  [line] 538-539
+  [detail] scene_sim::settling already adds SheetPlugin (scene_sim.rs:318). spring_test calls settling and then adds it again. add_plugin has no check (app.rs:59-62) and on_step pushes another system (app.rs:71-74). So Sheeted::step runs twice in every simulation step: the spring pours twice, the liquid moves two steps of dt, and stats.step_ms is the second call's alone. The figures recorded from this test (commit 5375ac4: 193 m in three minutes at 0.21 ms a step for 3 m3/s) are of twice the spring running at twice the speed, for about twice the time stated. The headless and viewer paths add it once (main.rs:1476; scene_sim.rs:1108).
+  [fix] Delete main.rs:539 (`sim.add_plugin(SheetPlugin(SheetConfig::default()));`) and take the figures again before any budget is built on them.
+--- findings 21
+  [title] The sheet pass's time is counted as the trace's
+  [severity] nit
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/renderer.rs
+  [line] 1604-1630
+  [detail] The pass runs between stamps 13 and 14, with the sway walk and the holes past the first 16,384. read_times gives that as trace_parts[3] and inside `trace` (renderer.rs:1813-1814). The pass's own cost can only be had by difference, and a governor that reads `trace` sees water as slower rays.
+  [fix] A stamp of its own (TIMESTAMPS 15 to 16) after the sheet dispatches, and `sheet: ms(15, 14)` in PassTimes.
+
+## proposals
+--- proposals 1
+  [title] 1. (a) One water: what the pass must write so that shade, mirror and resolve cannot tell a sheet from the lake
+  [detail] The design is right: make the sample what trace.comp would have made. It is the sample that is not yet the same. In order of how much each shows:
+
+1. **Length**, as a bent ray would have had it (finding 1): len = straight * ci / ct, clamped by the sheet's depth where the ray came in (finding 2). Zero cost.
+2. **Lighting** at the surface (finding 3): the texel trace.comp:524-541 would have used. About 0.03 ms at a sixteenth with the whole picture water.
+3. **Risers** of a voxel or two are the surface (finding 4). Zero cost.
+4. **The tree's water beyond the sheet's surface** is the same body: add the lengths (finding 7). **Sky behind**: go on (finding 8).
+5. **The surface where it meets the lake and the bank**: lake cells published at their level, dry bank cells carrying the level beside them, nothing drawn under half a voxel (findings 9 and 10).
+6. **Mirror and history** on stepped water (finding 5) and a bit for water that runs (finding 13).
+7. **Under the surface**: proposal 8.
+
+What the simulation hands over has to grow for 1, 4 and 5. Today it is the surface alone (voxel-engine sheet.rs:38-52):
+
+    pub struct SheetTile {
+        pub key: [i64; 2],
+        pub version: u64,
+        pub cell_m: f32,
+        pub span: [f32; 2],
+        /// The surface over each cell, metres up (NEG_INFINITY: none) - the world's own body's where it stands over the cell.
+        pub top: Arc<[f32]>,
+        /// How deep the liquid is under it (metres).
+        pub deep: Arc<[f32]>,
+        /// Cells whose liquid is the world's own, in the tree; and cells that are only wet.
+        pub held: Arc<[u64; 64]>,
+        pub film: Arc<[u64; 64]>,
+        /// Every cell wet and all at one voxel's level: that level.
+        pub level: Option<f32>,
+        /// Its liquid changed in the last step.
+        pub runs: bool,
+    }
+
+The image keeps 8 bytes a cell if heights are counted from the tile's lowest. R16G16B16A16_UNORM over 128 m is 2 mm a step:
+
+    // r = surface, g = the highest among it and the cells about it (both from the tile's lowest surface, sheetMap.g, in 1/512 m)
+    // b = how deep (1/512 m), a = bits (1: the tree holds it, 2: only wet); r = 65535: none
+    layout(binding = 37, rgba16) uniform readonly image2D sheetTop;
+
+The level of a flat tile stays a full float in the map, so a tile at rest is exact.
+
+**Cost of all of it:** the lighting lookup, and a few instructions. **Risk:** item 2 touches the lighting cache from a third pass. The requests it adds are served the same frame; the light pass runs after it (renderer.rs:1679).
+
+**Acceptance:** the truth test of proposal 2, and a tile half given back to the tree (proposal 6) showing no seam.
+--- proposals 2
+  [title] 2. The measurements that decide, before anything larger is built
+  [detail] All headless, by the house rule: interleaved, two runs or more.
+
+**(1) Sheet truth** (CPU and GPU; no simulation needed for the picture). The same hollow as tree water and as a sheet at rest:
+
+    // voxel --sheet-truth x,y,z,r,level
+    // A: a crater dug and filled from below with the tree's water, as fluid.rs's floods are (edit.rs:681-738)
+    let (lo, hi) = edits.edit(|l| l.fill_sphere(c, r, 0));
+    let fill = edits.edit(|l| l.fill_from_below(Shape::Ball { c, r }, mat::WATER));
+    edits.edit(|l| l.raise(fill, top_vox));
+    streamer.rebuild(0, lo, hi);                       // settle, 64 frames at rest, write A.png
+    // B: the crater dry again, and SheetTiles made by hand: top = level where the crater's floor is under it
+    renderer.set_sheets(flat_tiles(&edits, c, r, level));   // settle, write B.png
+    // voxel --diff A.png B.png (main.rs:955)
+
+Nine cameras: 60, 30 and 8 degrees below the horizon, at 3, 30 and 300 m. Target: mean difference under 2/255 and no pixel of the water over 8/255. Each item of proposal 1 should take a visible piece off the difference. What is left at 30 degrees in half a metre to four metres of water is the bed's displacement, and that decides proposal 9.
+
+**(2) The lake as sheets, on the lake flight.** The scene with its water level at NEG_INFINITY (alpine.rs:1045) and flat tiles at LAKE_LEVEL_M over every tile whose ground is under it, against the scene as it is, with tools/measure/ab_time.sh. Read trace, trace_parts and shade. The slowest frames of a flight over the lake are the trace's walk through water (svo.glsl:614-620: 3.3 ms of GPU). A lake of level tiles is one plane to the pass, and its rays walk empty space to the bed. Whether that is cheaper or dearer than the tree's water cannot be told from the code, and it settles how much of a lake should ever be sheets.
+
+**(3) Mirror.** trace_parts[4] and the count of holes on the spring view, before and after the room of finding 5. If the 0.37 ms does not fall, it is the forest's, as the commit says.
+
+**(4) tops().** A CPU test: its ground against the voxel-exact top of each column on the benchmark hillside, mean and worst (finding 9).
+
+**(5) Distance.** Stills of a 15 cm stream from 100, 300 and 1,000 m (finding 14).
+
+**(6) Release.** The time from streamer.rebuild of a tile's box of lake to the last packet of it sent (StreamStats::queued_bytes), near and at 2 km. That is how many frames proposal 7 has to cover.
+
+**(7) --spring-test again**, with one plugin (finding 19).
+--- proposals 3
+  [title] 3. (b) The pass by what the ray met: two to four reads for a lake, no walk across the map
+  [detail] The pass runs after the rays, so it knows where each ray ended. For water that lies on ground that is nearly the whole answer. If the ray came down through a sheet's top, the point it met is under that sheet. Ask there first; then find the entry by backing up the ray to the surface's level. That is a few reads, however far the ray went and however large the map.
+
+    // sheet.glsl: the sheet over a point (metres from the eye: x, z). One read of the map; one of the image far off, four where voxels show.
+    struct Wet { float top; float deep; float bits; };          // top < -1e29: none
+    Wet sheetAt(vec2 xz, bool fine);                             // the interpolation and the rounding of sheet.comp:193-200, in a place of 66 x 66
+
+    // sheet.comp, main
+    float pixAngle = 2.0 * pc.params.x / pc.params.w;
+    bool fine = tEnd * pixAngle < 1.5 * VOXEL_M;                 // voxels show: within about 100 m
+    float slack = fine ? 0.0 : 1.5 * tEnd * pixAngle;            // the ground's cells far off stand that much taller (finding 14)
+    Wet w = sheetAt(dir.xz * tEnd, fine);
+    if (w.top > -1e29 && dir.y * tEnd < w.top - eyeY - 0.5 * VOXEL_M + slack) {
+        // under a sheet. Where it came in: back up the ray to the level of the surface over where it is, and again
+        float lvl = w.top - eyeY, tw = tEnd;
+        bool top = true;
+        for (int k = 0; k < 5 && dir.y < 0.0; k++) {
+            float t = clamp(lvl * inv.y, 0.0, tw);
+            Wet a = sheetAt(dir.xz * t, fine);
+            float la = a.top > -1e29 ? a.top - eyeY : -1e30;
+            if (la < lvl - 1e-3) {
+                // lower there, or dry: at t the ray was in the air - it came in by a side between t and tw
+                tw = fine ? sideBetween(t, tw) : t;              // the voxel walk of today, over that stretch only
+                top = lvl - la <= 2.5 * VOXEL_M;
+                break;
+            }
+            tw = t;
+            if (la <= lvl + 1e-3) break;                         // the same level: there
+            lvl = la;                                            // higher: it came in earlier still
+        }
+        // ... the word, the lighting texel, the depth: as now
+        return;
+    }
+    // Not under one. Near the eye a ray may still have gone through a step's corner or a fall's face:
+    // the walk of today, no further than NEAR (96 m) and only if pc.sheetLim says a sheet is that near and that high.
+
+**Why it is right.** For level water (a lake, a pond, a flat tile) the first back-step lands on the same level and ends: exact, two lookups. For water that steps down towards the eye, one back-step a tread; five cover 30 cm of water at 20 degrees on a 20 degree slope. For risers facing the eye, the side is in the short stretch between two lookups. What it does not find is a ray that passes through liquid and ends on dry ground (a corner, a fall seen from the side); that is what the bounded walk near the eye is kept for.
+
+**Level of detail falls out of it.**
+- Within about 100 m: four reads a lookup and voxel rounding.
+- Beyond: one read of the nearest cell.
+- For a tile that is one level: none, the level is in the map's texel.
+- Beyond where a tile has cells in the image at all (proposal 5): its plane from the map.
+
+**Cost (estimate, to be measured with the stamp of finding 20).** At a sixteenth there are 230,400 samples. A lake at rest over the whole picture is 2 reads of the map each. A moving lake is about 4 reads, 10 where voxels show. That is 1-2 M reads. resolve.comp:215-216 puts one read of every pixel (3.7 M, neighbouring) at 0.01-0.02 ms; allow several times that for scattered reads: 0.03 ms or less at a sixteenth, 0.1 ms or less at a quarter, plus the lighting lookup of proposal 1. Today: 0.18 ms for a third of the picture at a sixteenth. The pass no longer has a longest ray to wait for, but for the near walk, which has a limit of steps.
+
+**Risks.** Water whose bed the ray did not reach: sky (finding 8) and the tree's water beyond (finding 7) each need their own first lookup, at the lake's surface point or along the first NEAR metres. The slack far off must not turn dry banks into water: require w.deep > slack there.
+--- proposals 4
+  [title] 4. (b) What keeps the mirror cheap on water that steps and moves
+  [detail] The pass itself is the smaller part. For the stream the mirrored rays were 0.37 ms against the pass's 0.18. The lake's mirror is cheap because seven rays in ten are spared the walk by what the same water mirrored last frame (mirror.comp:35-43). That reuse is keyed on a level, and so is the history of a pixel that shows an image.
+
+1. **Room for steps:** the three tests of finding 5. No cost. Expected: the stream's mirror falls towards what a lake costs a pixel. Measure (proposal 2, item 3).
+2. **A surface that changes level in time** (a lake running out: every column's level moves a voxel every so often). After 1 a step of a voxel is inside the room, so `known` holds and the walk starts just short of what is kept (mirrorlist.comp:175-195), not from the water. Without it, every pixel whose column moved starts from the water: the regime of five times the cost.
+3. **What runs is weighed as a picture that moves** (finding 13): a quarter of each sample at the least. No cost for the bit; 0.06 ms at the very most if pixels not traced must be held to their neighbours over a whole picture of running water (resolve.comp:593-595 gives that figure for gas). Try without first.
+4. **Mirror rays do not see sheets.** A ray up off a pool does not meet the fall above it (mirror.comp:151, traceClear through the tree only). Leave it: one lookup of sheetAt where the mirrored ray ends would add water's colour to what it met, if it is ever missed.
+
+With 1-3 a moving lake costs the mirror what the lake at rest costs, plus the fresh walks where the image really changed.
+--- proposals 5
+  [title] 5. (b) What is sent, and how much of it: by distance, and only when it would show
+  [detail] A lake 2 km across is about 980 tiles. All of them at full detail, 60 times a second, is 1.9 GB/s. The cap of 48 a frame cuts that by starving the far ones (finding 11). Three things bring it to under a megabyte a frame.
+
+**(1) A version that means it would show.** The simulation raises a tile's version at 0.2 mm of change (voxel-sim sheet.rs:464). What is drawn changes when a cell crosses a voxel's rounding. Publish on that:
+
+    // voxel-sim sheet.rs, shots(): again only when some cell has moved an eighth of a voxel from what was last shown
+    let moved = (0..TILE * TILE).any(|c| (surface(c) - shown.top[c]).abs() > 0.125 * crate::VOXEL_M);
+
+A lake rocking by millimetres sends nothing. One running out sends each tile about once per 8 mm of fall.
+
+**(2) Detail by distance.** Rings, by tiles from the eye's:
+
+    ring 0, to 2 tiles (128 m, 25 tiles):  66 x 66 cells, 35 kB, every step it changed
+    ring 1, to 16 tiles (1 km):            cells in fours (18 x 18, 2.6 kB) in a second, smaller image, at 15-20 times a second at the most
+    ring 2, beyond:                        no cells: the tile's level, lowest, highest and bits in the map's texel alone (16 bytes)
+
+Ring 1 in fours is right for a lake and wrong for a stream two metres wide at 200 m. A tile whose wet cells are few, or whose span is large, keeps full cells out to where a cell is a pixel (about 1.2 km) and takes the lower rate. With the pass of proposal 3 a lookup far off is one read of whichever image the tile is in.
+
+**(3) Sends by urgency** (finding 11) under a budget of bytes, not of tiles.
+
+**Rough sum, a moving lake.** Ring 0: 25 x 35 kB x 60 = 52 MB/s. Ring 1: 950 x 2.6 kB x 20 = 49 MB/s. About 0.4 MB a frame at 250 frames a second, against 1.5 MB a frame today for a fifth of the lake.
+
+**The images.** 49 places of 66 x 66 x 8 bytes (1.7 MB) and 2,048 of 18 x 18 (5.3 MB), for 33.5 MB today. The 1,024 places stop being the limit on how much water there can be.
+
+**CPU.** With finding 12, prepare() is a sort of the tiles in reach and a copy of what is due. Measure with LV_SHEET_SAY and a timer round prepare().
+
+**The simulation is the same shape of problem and not this review's.** At the recorded 0.34 ms for 26 tiles, 980 awake tiles are about 13 ms a step, and those figures come from the doubled test of finding 19. Whoever gives the simulation coarser cells for deep, calm water should hand the renderer tiles of those cells; the rings above take them as they are.
+--- proposals 6
+  [title] 6. (b) Beyond the map, and water at rest: give it back to the tree
+  [detail] The tree draws water at rest for nothing extra and with everything right: bent rays, the look from under it, bodies, rings, foam, detail to 18 km. Sheets should be the water that is moving. When a tile has lain still and is one level, it goes back.
+
+**How.** Edits cannot do it. An Op makes every voxel of its shape the material (edit.rs:201-205), ground included, and the lake's own voxels come from the source. Standing water is better said as a level, by the tile, under the edits:
+
+    /// A source whose standing liquid is said by the tile: over each tile of `tile_vox` voxels, a height (voxels)
+    /// up to which every empty place is liquid - or that there is none. Where nothing is said, the inner source's own.
+    pub struct Levelled {
+        inner: Arc<dyn VoxelSource + Send + Sync>,
+        liquid: u8,
+        tile_vox: i64,
+        said: RwLock<HashMap<[i64; 2], Option<i64>, Keyed>>,
+    }
+    impl VoxelSource for Levelled {
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+            let mut mask = self.inner.sample_block(o, cell, mats, n);
+            for cz in 0..4i64 { for cx in 0..4i64 {
+                let Some(level) = self.level_at(o[0] + cx * cell, o[2] + cz * cell) else { continue };
+                for cy in 0..4i64 {
+                    let bit = (cx + 4 * cy + 16 * cz) as usize;
+                    if mask >> bit & 1 == 1 && mats[bit] != self.liquid { continue; }      // ground stays
+                    // (a voxel is liquid if its middle is under the level, a coarser cell if its foot is: as the scene lays its lake, alpine.rs:2805)
+                    if level.is_some_and(|top| o[1] + cy * cell < top) { mask |= 1 << bit; mats[bit] = self.liquid; } else { mask &= !(1 << bit); }
+                }
+            }}
+            mask
+        }
+        // classify: the inner's, but Mixed wherever a level that is said crosses the cube or the inner says liquid;
+        // child_mask: the inner's, with the children under a level that is said
+    }
+    // main.rs:1120
+    let levelled = Arc::new(Levelled::new(scene_src, mat::WATER, 1024));
+    let edits = Arc::new(Edited::new(levelled.clone()));
+
+**Release** of a tile: said = None; its lake cells become a sheet as deep as the level stood over the ground; streamer.rebuild(0, box).
+
+**Give back:** said = Some(top), rebuild, and the tile stays a sheet until the rebuild is in. The tree's water wins pixel by pixel as it arrives (sheet.comp:254), and with proposal 1 there is nothing to see. A half-built tile is the truth test running in the game.
+
+**Condition for giving back:** the tile at rest, one level, and no dry cell whose ground is under that level. A hollow behind a bank inside the tile would otherwise fill.
+
+**Beyond the map.**
+- Tiles of ring 2 need no place in the image, so within the map there is no limit but the map's 16,384 texels.
+- Past 4 km a second map of the same size, a texel to 512 m (to 32 km, the near tree's reach): the level, lowest and highest, and 64 bits saying which of its 64 m tiles are wet. The pass of proposal 3 asks it when the first map has nothing: is what the ray met under that level, in a wet tile? The terrain cuts the shore exactly, as it does for the lake. Two reads.
+- A stream that far off is under a pixel wide and is not drawn.
+
+**The far tree** (cells of 16 m, from 18 km: trace.comp:213 with a scale of 256) has a source of its own that no edit reaches (main.rs:1178-1181). A lake let out would stand full on the horizon. Wrap it in the same Levelled with the same table and rebuild tree 1: a handful of nodes.
+
+**Cost.** The rebuild of a tile's box, which is proposal 2 item 6. A released tile near the eye is the dear case: 64 x 64 m of water at full detail to take out.
+
+**Risk.** classify must stay conservative (source.rs:77-80), or holes.
+--- proposals 7
+  [title] 7. (c) The frames in which a released tile's water is still in the tree
+  [detail] From the release until the streamer has built the tile's box again, the trace still meets the old water. It bends at the old surface and reports the bed through it, and the sample has a clear word and the old surface's depth. Four cases, by where the sheet's surface stands against the tree's.
+
+1. **The same level** (the moment of release, and for as long as the tile has not moved a voxel): line 254 returns, the tree's water is shown. Nothing to do. It is the same picture.
+2. **The sheet higher** (a wave onto it): the merge of finding 7. One body, the sheet's surface on top, the lengths added.
+3. **The sheet lower** (it is running out): the tree's water is no longer there and the pass has to know. A bit in the map's texel, set at release and cleared when the rebuild is in:
+
+    // sheetMap.a bits: 1 one level all over, 2 what the tree still holds of it is void, 4 it runs
+    uint had = (g.a >> 12) & 1023u;
+    if (had != 0u && voidAt(dir.xz * tEnd)) {
+        // The tree's water here was let go. What the ray met through it is the bed, near enough -
+        // hadVox further on. The surface is the sheet's, lower down the same ray.
+        float hadVox = exp2(float(had - 1u) / 64.0) - 1.0;
+        float tBed = tSeen + hadVox;                              // voxels
+        Wet w = sheetAt(dir.xz * tEnd, true);
+        float tw = w.top > -1e29 && dir.y < 0.0 ? (w.top - eyeY) * inv.y / VOXEL_M : 1e30;
+        if (tw >= tBed - 0.5) {
+            // run dry: the bed, with nothing over it
+            g.a &= ~((1023u << 12) | (0xFFu << 22) | (1u << 30));
+            storeDepthOf(tBed);
+        } else {
+            tw = max(tw, tSeen);
+            g.a = (g.a & ~(...)) | packClear(tw, min(tBed - tw, w.deep / (VOXEL_M * ct)), uint(pc.sheetN.z), true);
+            storeDepthOf(tw);
+        }
+        imageStore(gbuf, gAt, g);
+        return;
+    }
+
+   The bed kept is the one seen through the old surface: a little off, for a few frames. The lighting texel is the old surface's, a few voxels above the new: the same light.
+4. **The border between a released tile and one that is not** lasts as long as one side moves. A ray in by the sheet and on into the tree's water is the merge (case 2). A ray in by the tree's water whose bent way leaves it where the next tile's water was taken out has too little length; the trace counted only the tree's part. Give such a sample the depth-based length: len = max(len, min(deepAt / ct, what the absorption allows)), from the depth published for held cells (finding 10). So the tiles beside a released one must be armed and published, held bits and depths, though nothing in them moves.
+
+**Beside the pass.**
+- The eye: stream.rs:1104 still says submerged in a void tile after the sheet has fallen below the eye. Take wet = sheets.under || (streamer.submerged(p) && !sheets.void_at(eye)).
+- History: no note_changed_box for a release. If the pass has kept the picture the same there is nothing to throw away, and a hot box would make the whole tile shimmer (resolve.comp:401). Only the four hot boxes exist anyway (frame.glsl:32).
+- The mirror: the level changed, so reuse fails for those pixels unless the room of finding 5 is in.
+- Bodies and particles ask the tree for a few frames more: accepted.
+
+**The other direction** (giving back) needs no bit: case 1 all the way.
+--- proposals 8
+  [title] 8. Under the surface, bodies, rain and foam: one lookup for everything that asks where water is
+  [detail] Everything but the eye's rays asks the tree for water: body.frag:341, psim.comp:66-70, landing.comp:42, stream.rs:1104. Each needs the same small thing, and proposal 3 already makes it. Put sheetAt() and the two bindings in shaders/sheet.glsl and include it where water is asked for.
+
+- **The eye under a sheet** (finding 6): prepare() says so; light2.w and the mirror gate follow it; the pass writes what trace.comp writes for a ray begun in water. Then shade.comp:225-231 and 346-366 are the look from under the lake, unchanged.
+- **Bodies** (finding 15): the lookup at the body's own hit point, in place of a walk through the tree. Cheaper than the walk it stands in for (body.frag:329-338 says what that walk costs).
+- **Rain and foam.** psim.comp's waterDepth and landing.comp take the higher of the tree's answer and the sheet's:
+
+    // psim.comp, waterDepth(): a sheet lying there is water too
+    Wet w = sheetAt((ro.xz * VOXEL_M) - pc.pos.xz, false);
+    if (w.top > -1e29) { surface = max(surface, w.top / VOXEL_M); deep = max(deep, w.deep / VOXEL_M); }
+
+  Rings where rain meets a flood, and the scene's shore foam (it begins on water under 0.6 m deep: alpine_effects.rs:162-167) along a stream's whole length. That is most of what makes running shallow water read as running, in the particles the scene already has.
+- **White water in voxels**, if wanted after that: the fourth channel of the image as how fast the liquid runs. shade gives a top face whose cell runs fast and shallow a hashed share of white voxels, the pattern stepped a voxel at a time along the flow every few frames. It needs the bit of finding 13 so history does not smear it. Nothing in water.glsl moves, on purpose (water.glsl:20-25); this would be the first thing that does, so it comes last and is measured against flicker (voxel --flicker).
+
+**Cost.** Two reads where a particle begins or lands and one lookup a body pixel behind water: not measurable beside what they replace. The body and particle pipelines must have bindings 37 and 38 in their sets.
+--- proposals 9
+  [title] 9. The bed along the bent ray, for the samples where it shows - only if the truth test says so
+  [detail] After proposal 1 a sheet's sample has the lake's length, light and mirror, but its bed is the point the straight ray reached: D * (tan i - tan t) further out. That is 0.9 m for 20 cm of water at 10 degrees and 1.75 m for 2 m at 30 degrees. In deep water the bed is not seen, at flat looks the mirror is most of the pixel, far off the shift is under a pixel. Between those, and along a border between a released tile and the tree's water in clear shallows, it can show as a step in the bed.
+
+**If the truth test finds it:** a list of those samples, made by the sheet pass as mirrorlist.comp makes its list, and a dispatch that walks the bent ray from the surface (64 lanes a group, as mirror.comp):
+
+    // sheet.comp: asked for where the bed shows and has moved more than two pixels
+    float shift = deepAt * (ti - tt);                       // metres along the bed
+    if (top && max(trans.r, max(trans.g, trans.b)) > 0.1 && shift > 2.0 * tw * VOXEL_M * pixAngle) list(gAt, tw);
+
+    // sheetbed.comp: trace.comp:306-315, from the surface
+    vec3 bent = refract(dir, vec3(0.0, 1.0, 0.0), eta);
+    vec3 roB = ro + (dir - bent) * tw;
+    Hit h = traceSVO(0u, pc.misc.y, roB, bent, lodK, tw, tw + deepAt / (VOXEL_M * ct) + 8.0, 1e30, 1e30);
+    if (h.valid) { /* the first two words of the G-buffer from h, as trace.comp:471-507 and 624-626; the word's length from h.t - tw */ }
+
+The walk is short. It begins at the surface and ends within the depth over cos(t) plus a margin, and a ray that finds nothing there keeps the straight ray's bed.
+
+**Cost (estimate).** trace.comp:9-17 gives 0.018 ms a turn of the longest lane and 0.021 a turn of each ray for 921,600 rays. 30,000 listed rays of about 12 turns, in groups whose longest is about 25, is about 0.02-0.03 ms at a sixteenth with a stream across the picture, and four times that at a quarter.
+
+**Not proposed: finding the sheet before the trace and stopping the tree walk at it.** That would be the trace's own water code and exactly the same picture. But it puts a read and a test in front of every ray's walk (raystart.glsl:28-30 measured that at 5% of the trace), needs the sheet found without knowing what is in front of it, and makes a third trace pipeline. The list gets the same bed for the rays where it shows and costs nothing when there is no sheet.

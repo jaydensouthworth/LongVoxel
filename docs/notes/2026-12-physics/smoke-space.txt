@@ -1,0 +1,391 @@
+SUMMARY
+Read-only. Nothing in the repository was touched, no cargo, no ./target binary. To see what the shader's rules draw, I ported gas.rs (add/step/follow/lit_of/gather), GasRenderer::prepare and gasAffine line for line to a CPU stand-in in the scratchpad and rendered one 12 m blast over a flat ground with a bowl. It is my port, not the engine: every finding below needs the engine render named under "confirm".
+
+**What the screenshot shows.** Your screenshot is a view through thick dark smoke. It has straight-edged pale blocks, cube-sized steps about 7 px wide, and a faint straight line across the picture (a 5/255 step in blue, 1.4 degrees off level, so a world edge). The stand-in reproduces that look in a single fully traced frame, so the squares are made in gasAffine, not by the sparse tracing.
+
+**Causes, in order:**
+1. **The last twentieth.** The walk stops at `through > 0.05` and lets whatever is left (0 to 5%) of the background through. Deep in a puff a step is a whole cell, so the leak is constant over a cell's outline and jumps at its edges. Taking that twentieth off (three lines) removes most of the tiles in the stand-in.
+2. **One reading per cell.** Every cube of a cell gets the density and light from the middle of the ray's chord, and after 12 cubes whole pieces up to 2.6 cells long get one sample. Beyond 24 m the cells are 4 m, beyond 96 m 16 m, so the panes are that size.
+3. **Draw order by mass.** `extract()` sorts kinds by mass and gasAffine draws the heavier kind in front. Dust starts heavier and fades faster, so about 2 s after a blast the cloud flips from pale to dark in one gas step (17% of the picture by more than 8/255 in the stand-in). This is the best candidate for "flashes".
+4. **Seams between the three grids.** The cut-off density is 0.012 / 0.003 / 0.00075 by cell size, so thin haze starts as a straight wall at the finest grid's box, and the wall jumps 4 m when you cross a 4 m line.
+5. **Lumps nailed to the world.** `rise = 0.0`, lumps are 8 to 25% translucent, and dust pools in the crater: a frozen pattern where the blast was. There is no fade near the eye, so inside a cloud the 12 cubes are the ones at arm's length.
+6. **Ghost in the resolve.** A pixel whose new sample is no longer through gas gets neither GAS_FRESH nor the clamp, so the old smoke stays. In my resolve stand-in 41% of the picture was still more than 8/255 off 280 frames after the gas had gone.
+
+**The proposal** is in `design`: one walk, nearest grid first, density and light read at each cell's entry and exit and interpolated per cube, lumps from one drifting field with soft rims, no cubes close to the eye. In the stand-in it removes the tiles and panes at 16, 33 and 60 m.
+
+**Cost.** By step counts it is 1.0 to 1.7 times today's per-ray work, so roughly 0.08 to 0.14 ms a frame for ten blasts. That is an estimate from counted steps, not a GPU timing.
+
+**Not solved or not tested:**
+- Per-frame flicker at a sixteenth is about equal to today's, slightly worse close up, because crisp cube edges fight the flat GAS_FRESH of 0.3.
+- The seam still shows with the cut-off removed; the rim blend and the fixed cube sizes per grid in `design` were not run in the stand-in.
+- The GLSL was not compiled; it mirrors the C in `new.h`.
+
+Evidence is in /tmp/claude-1000/s/403788284916/scratchpad/emu:
+- curkeep.png
+- compare_near_native.png
+- compare_60m_4s.png
+- compare_33m_5s.png
+- flip.png
+- seam_14.png
+- late_0.png
+- late_2.png
+- sources: sim.h, draw.h, new.h, emu.c, flick.c
+
+CAUSES
+ * [certain] The last twentieth: the walk stops at 5% and lets a cell-shaped remainder of the background through
+   SYMPTOM: Thick smoke drawn as large flat tiles with straight edges and dark seams between them: 1 m across within 24 m, 4 m beyond, 16 m beyond 96 m. The tiles are the bright sky or ground showing through at 0 to 5%, a different amount per cell. Tiles flash when a small change in the gas moves the step that ends the ray. This matches the screenshot: dark smoke, pale straight-edged blocks, terrain faintly visible through it.
+   EVIDENCE: crates/voxel-engine/shaders/weather.glsl:252 `for (int k = 0; k < 360 && t < t1 && through > 0.05; k++)` ends the walk with up to 5% left, and :353 `keep *= through` passes that remainder on. After GAS_DEEP cubes (:259, :282) a step is the rest of a cell plus 0.9 of a cell, taking 50 to 80% at once in thick smoke, so the remainder is anywhere from about 1 to 5% depending on which cell piece came last. In the stand-in, `keep` times 10 is a tiling of cell outlines (/tmp/claude-1000/s/403788284916/scratchpad/emu/curkeep.png). Taking the twentieth off removed most of the tile pattern (cur256.png against near3z.png in the same folder).
+   CONFIRM: A still, fully converged, so nothing temporal is involved: `./target/release/voxel --view-pos <15-30 m from the blast, smoke against sky> --yaw a --pitch b --dig-at x,y,z --dig 12 --frames <about 3 s of simulated time> --quarter --out before.png`. Look for metre tiles in the dark smoke. Rebuild with the fix and render again; the tiles should be gone. A debug output of `keep * 10` in shade.comp should show the tiling directly.
+   FIX: Point fix, replacing weather.glsl:349-355:
+```glsl
+if (first >= 0.0) {
+    // (a ray is let go with a twentieth still showing through: that twentieth
+    // is taken off every ray, so that it is not the walk's last step that says
+    // how much of the sky shows through thick smoke)
+    float left = max(through - 0.05, 0.0) / 0.95;
+    gasTook = 1.0 - (1.0 - gasTook) * left;
+    keep *= left;
+    add = add * left + aerialPerspective(mine / max(1.0 - through, 1e-3), rd, first) * (1.0 - left);
+}
+```
+The same applies to the clouds' loop (weather.glsl:408 `through > 0.03`, :434), where it matters less because clouds are bright.
+   COST: None: one max and one divide per ray that met gas.
+ * [certain] One reading of gas and light per ray per cell, and whole-cell pieces after twelve cubes
+   SYMPTOM: Smoke in panes with straight horizontal and vertical edges, sunlit grey beside sky-lit blue. A blast seen from 30 to 100 m is in the 4 m grid, so the panes are 4 m. The puff's interior is a blurred backdrop rather than cubes.
+   EVIDENCE: weather.glsl:283-295: the density and light for a cell come from one smooth read at the middle of the ray's way through it (`inCell`), and :312-313 give every cube of the cell that pair. Cubes of neighbouring cells therefore differ by a whole cell's gradient. The sun's light falls about threefold per cell in thick smoke (crates/voxel-sim/src/gas.rs:828).
+
+weather.glsl:259 and :280-282: after GAS_DEEP = 12 cubes (:135), or where `thinAbout` holds, a piece is the rest of the cell plus `0.9 * cell`, 0.9 to 2.6 cells long, with one sample of density and light. Where the pieces fall changes abruptly from ray to ray at cell outlines.
+
+`cubes` (:322) counts from the first cube over GAS_SHOWS, so the twelve are spent on the faint fringe; share is near 0 there (:320).
+
+In the stand-in: uniform light removes most of the panes at 30 m (z1.png against z1_lit1.png); panes remain with the leak fixed (z1_256.png); from 60 m the 4 m grid draws the cloud as large plates (compare_60m_4s.png, left).
+   CONFIRM: `LV_GAS_LEVELS=2` (gas.rs:1055) shows the 4 m grid alone. Render a 12 m blast from 60 m at about 4 s, at rest and converged; the panes are 4 m. `LV_GAS_LEVELS=1` from 15 m shows 1 m panes. After the redesign neither should show cell edges.
+   FIX: Structural; see `design`. In short: read density and light where the ray enters and leaves each cell (the leaving read is the next cell's entering one), interpolate between them per cube, take a veil piece between the same two reads, and decide by cubes from `max(in, out)`, which is exact for that model. Nothing is then decided per cell. A per-cube read at the cube's middle gives the same picture (mean difference 0.5/255) for 3.5 times the smooth reads.
+   COST: See `design`: 1.0 to 1.7 times today's steps per ray by the stand-in's counts.
+ * [certain] The kinds' drawing order follows which has more mass: smoke and dust swap about two seconds after a blast
+   SYMPTOM: A flash over the whole cloud: a pale dust ball becomes a dark smoke ball from one gas step to the next, about 2 s after a 12 m blast, and back again when the next blast adds more dust than smoke. At a sixteenth the swap spreads over many frames as a 4-pixel mosaic of the two pictures.
+   EVIDENCE: crates/voxel-sim/src/gas.rs:1043-1051 sorts `of_kind` by mass, most first; :1056-1062 builds `wanted` kind by kind in that order. weather.glsl:200 walks `g` from last to first and lays each grid over the ones before (:353-354), so grid 0, the heavier kind's finest, ends in front of everything.
+
+A blast lets out 1.0 r^3 of smoke and 1.2 r^3 of dust (crates/voxel-app/src/scene_sim.rs:107-109). Dust fades at 0.16/s, smoke at 0.07/s (assets/physics.ron:88-89). In the stand-in the masses cross at 2.0 s (dust 1506, smoke 1502), and the frames at 2.0 s and 2.1 s differ by more than 8/255 in 16.9% of the picture (/tmp/claude-1000/s/403788284916/scratchpad/emu/flip.png).
+   CONFIRM: CPU only: log `snap.gases[0].kind` every step after a 12 m dig; it changes at about 2 s. Or two headless frames, one just before and one just after about 2 s of simulated time from `--dig-at x,y,z --dig 12`, same camera from 30 m: pale ball, then dark ball.
+   FIX: One line at gas.rs:1051:
+```rust
+// (always in the same order: whoever draws them lays one kind over another,
+// and smoke must not jump in front of the dust because there is now more of it)
+of_kind.sort_by_key(|&(k, _)| k);
+```
+With the redesign, build `wanted` level by level (every kind's finest first) in that fixed order. The proper end state is one grid per level holding all kinds; see `design`.
+   COST: None.
+ * [likely] Seams between the three grids: a different cut-off, light and cell size each side of a box that jumps with the eye
+   SYMPTOM: A straight edge through thin haze 24 m from the eye (20 m above or below): haze beyond it, none before it. This is the faint straight line in the screenshot. The edge jumps 4 m when the eye crosses a 4 m line (16 m and 64 m for the outer grids). Thin late dust breaks into metre squares as cells cross the cut-off one by one.
+   EVIDENCE: gas.rs:921 `least = SHOWN_LEAST * 16.0 / cell`, so 0.012, 0.003 and 0.00075 for the three sizes. :958-960 writes a density byte only where `rho >= least`; everything below is zero, cell by cell. For dust, 0.012 over a 24 m look is about 20% of what is behind it (thick 0.8). The coarser grid shows the same gas from a quarter of that density, starting at the finer grid's box (weather.glsl:210-222).
+
+gas.rs:1022-1025 snaps each grid's corner to four of its cells, so the box moves in steps. gas.rs:940 works out light per grid from that grid's own cells; smoke above the finest box does not shade smoke inside it.
+
+weather.glsl:298 `if (takes > 0.002)` drops any piece under 0.2%, another per-piece cut.
+
+Stand-in, 14 s after the blast, eye 20 m off: a straight wall of haze in the pit at the finest grid's face (/tmp/claude-1000/s/403788284916/scratchpad/emu/seam_14.png). With the proposal and the cut-off removed it is softer but still visible, because a thin layer of dust averaged into 4 m cells is a different shape.
+   CONFIRM: `LV_GAS_LEVELS=1` against `=7`, 12 to 15 s after a 12 m blast, from 20 m across the crater: with 1 the haze ends at a straight face; with 7 it resumes beyond it. Then walk the camera 4 m (`--view-pos` either side of a multiple of 4 m) and difference the two stills.
+   FIX: 1. A soft cut-off in gather(), lower for the finest grid:
+```rust
+// what a cell of it hides, not its density: the same least for a look
+// through one cell of any size - and fading to it, not cut off at it
+let least = 0.004 / (of.thick * cell as f32 * VOXEL_M);
+let shown = |r: f32| r * ((r - least) / least).clamp(0.0, 1.0);
+// ... bytes[4 * i] from shown(rho[i]); lo..hi from rho >= least as now
+```
+2. weather.glsl:298 and :341: `takes > 1e-4`.
+3. Gather the grids coarsest first. Blend the outer four cells of a finer grid toward the coarser grid's values, density and light both, read between its cells at each cell's middle: weight 1 at the outermost cell, 0 four cells in. The two grids then agree at the face.
+4. In lit_of(), where a cell on the way to the sun lies outside this grid's cells (gas.rs:818-822), take the coarser grid's light there in place of 1.0.
+Items 3 and 4 were not run in the stand-in.
+   COST: On the simulation's thread only: a trilinear read for about 41,000 rim cells per finer grid, 30 times a second. Removing the cut-off entirely nearly doubled the cells a ray walks in the late view (35 against 19), which is why this keeps a least.
+ * [likely] Lumps fixed in the world, thin and translucent, beginning at the limit of visibility; none faded near the eye
+   SYMPTOM: "A frozen/smeared dither left right where the blast is": dust settles into the crater and stays for tens of seconds, drawn through a pattern of lumps that never moves. Thin smoke looks like a stipple of translucent cubes. Inside a cloud the picture is a few huge translucent squares at arm's length that smear as the camera moves.
+   EVIDENCE: weather.glsl:158 `float rise = 0.0;`: the field is a function of world position only.
+
+:128 GAS_SHOWS 0.004 and GAS_FULL 0.014 put the onset of lumps at dust density 0.02, just above the cut-off of 0.012, and full share by 0.07, so nearly all visible gas is in lumps. :323 `many = 0.1 + 2.5 * tau` with :335 `body = tau * share / many` gives each lump cube only 8 to 25% in thin gas, so several layers blend into a mush.
+
+:322 counts the 12 cubes from the first one over GAS_SHOWS with no fade by distance. With the eye in the gas they are the cubes within 1.7 to 3 m, each 100 px or more.
+
+Dust has settle 0.5 and fade 0.16 (physics.ron:89). In the stand-in it pools in the bowl and is still at density 0.74 at 14 s. The stipple is in /tmp/claude-1000/s/403788284916/scratchpad/emu/late_0.png, next to the proposal's late_2.png.
+   CONFIRM: Two stills one second apart, 10 to 20 s after a blast, looking into the crater: the lumps are in the same places in both and only their strength differs. Then put the camera inside the dust (`--view-pos` within the blast's radius, 2 s after it) with `--sixteenth --path turn:0.05`: squares hundreds of pixels across that smear.
+   FIX: In `design`: the field drifts with the gas (`pc.gasN.yzw`, integrated by the app); lump cubes hide GAS_SOLID = 0.6 each and the gas decides how many there are, never fewer than GAS_FEWEST = 0.12 of them, fainter below that; a soft rim so a cube comes and goes by degrees; no cubes nearer than 6 of their edges from the eye, all of them from 16; a budget of 32 cubes for the whole ray, fading over the last 12.
+   COST: Part of the redesign's cost.
+ * [likely] Resolve: what was seen through gas is not refreshed once the gas has gone, and crisp cubes fight a flat GAS_FRESH
+   SYMPTOM: A ghost of the smoke stays for seconds where the smoke no longer is, with the camera still. Separately, cube edges in gas shimmer a little at rest.
+   EVIDENCE: crates/voxel-engine/shaders/resolve.comp:393 takes `throughGas` from this frame's sample, and :426 raises the fresh share only then. :577-578 clamps an untraced pixel only where the samples beside it are through gas now. A pixel whose history is of gas but whose new sample is not keeps 96% of it per sample (:416, at rest), one sample in sixteen frames.
+
+In my stand-in of the resolve at a sixteenth, with the gas removed at once: after 280 frames the picture still differed from the clear view by 10.8/255 on average, and by more than 8/255 in 41% of it; after 560 frames, 5.8/255 and 32%. If the governor traces a quarter at rest this is four times quicker.
+
+Per-frame flicker with the gas present, pixels changing by more than 2/255: today's walk 0.30% from 60 m, the proposal 0.34% (0.25% against 0.69% close up). Lowering GAS_FRESH to 0.15 brought the proposal to 0.27%. Blending the gas between its 30 Hz states did not change this measure.
+
+crates/voxel-app/src/scene_sim.rs:1133-1134: bodies are placed with `snap.alpha(...)`, gases are taken as of the last step.
+   CONFIRM: `--sixteenth`, camera at rest, a smoke pot or small blast whose smoke rises out of view: difference the frames against a gas-free still of the same camera 1 s and 2 s after the smoke has left. Compare with `--quarter`.
+   FIX: This is the temporal lens's to settle. The direction: carry "was through gas" with the history (for example beside the count in outImage's alpha), raise the fresh share when either the sample or the history is through gas, and clamp an untraced pixel when its own history is. Then let the share follow how much the gas actually changed, not a flat 0.3.
+   COST: One more bit carried in the history; no extra reads if it rides with the count.
+ * [possible] Far grids: cube size chosen per grid by its nearest gas, a 4 m wave under 2 to 4 m cubes, mirrors losing gas
+   SYMPTOM: All cubes of a grid double in size at once as the gas box's nearest point crosses a distance. Far smoke is a per-cube stipple. Smoke in a lake's mirror is cut off behind the near box.
+   EVIDENCE: crates/voxel-engine/src/gas.rs:145-155: `sub` comes from `near_m`, the distance to the nearest point of the grid's box of cells with gas. It is 0 whenever the eye is inside that box, so the 4 m grid then draws 0.25 m cubes out to 96 m. It changes for the whole grid as the box breathes.
+
+weather.glsl:161: `if (vox > 0.6)` uses the 4 m wave alone, which is 2 cubes or 1 cube per wave once the cubes are 2 m or 4 m.
+
+weather.glsl:219-220: for a ray that begins outside the finer grid's box, `t1 = min(t1, h0)` drops the stretch beyond that box. Mirrored rays (shade.comp:135) begin at the water.
+   CONFIRM: Stills of the same blast with the camera at 60 m and at 130 m from the gas (either side of where `cell_px / sub` crosses 5), and one from 250 m and beyond.
+   FIX: Fixed cube sizes per grid: `sub` 4, 8 and 8, giving 0.25, 0.5 and 2 m. One field with waves of 16, 4 and 1.28 m, each faded out where the cubes are coarser than a quarter of it (in `design`). For a ray that begins outside the inner box, walk both stretches. None of this was run in the stand-in.
+   COST: Coarser cubes halve the cube steps in the outer grids.
+ * [possible] The gas itself is no finer than a metre
+   SYMPTOM: A spade's dust, a smoke pot or a 2.2 m blast is two or three cells across: a blob with no shape of its own, whatever draws it.
+   EVIDENCE: gas.rs:66 `CELLS: [i64; 2] = [16, 64]` is 1 m and 4 m only, though the comments at :5-6 and :1087-1088 speak of a quarter of a metre. :46 SHOWN_CELLS begins at 16.
+
+The smoke pot (crates/voxel-app/src/viewer.rs:365) puts 40 m^3 into about 7 cells, a density near 5.7, above SHOWN_FULL = 4.0 (gas.rs:49), so the byte saturates for its first moments.
+   CONFIRM: `M` in the viewer, or a headless smoke pot, from 5 m.
+   FIX: Out of this lens. The lumps of the redesign give small puffs their shape at 0.25 m regardless. A finer shown grid about what is looked at, or a puff's own grid for the few nearest, would be the next step.
+   COST: Not estimated.
+
+DESIGN
+Do the two point fixes first: the last twentieth (cause 1) and the fixed order of kinds (cause 3). They are a few lines and remove the worst of the squares and the flash. The redesign below is for the rest. Everything in it except the items marked "not run" was run in the stand-in (`new.h`) with these constants.
+
+## The look
+
+- A puff is small cubes on the world's lattice. Each cube takes its density and the sun's light from the same smooth field, interpolated along the ray between where it enters a cell and where it leaves. Nothing is decided per cell, so no cell edge shows at 1 m, 4 m or 16 m.
+- Which cubes are lumps comes from one world-anchored field that drifts with the gas. The gas decides how many: `tau / GAS_SOLID` of the cubes, never fewer than GAS_FEWEST. Below that they stay as many and grow fainter, so thin smoke does not end as lone specks.
+- A lump's rim is soft: a cube there is partly present and comes and goes by degrees.
+- Between the lumps is a smooth veil with the rest of the gas. Below GAS_SHOWS there is veil only.
+- No cubes nearer than 6 of their own edges from the eye; all of them from 16.
+- Grids are walked nearest first, with one transmittance and one budget of cubes for the whole ray. Whatever is behind opaque smoke is not walked.
+
+## weather.glsl
+
+Constants, replacing GAS_HAZE to GAS_DEEP_FADE:
+```glsl
+// Of what the gas would hide, the lumps' share where they have it all.
+const float GAS_BODY = 0.85;
+// What a cube of the gas would hide (an exponent) where lumps begin to show
+// and where they have their full share. Below the first: the veil alone.
+const float GAS_SHOWS = 0.006, GAS_FULL = 0.02;
+// A cube of a lump hides this much; the gas says how many of the cubes are
+// lumps - tau / GAS_SOLID of them, and never fewer than GAS_FEWEST: thinner
+// than that they are as many, and fainter.
+const float GAS_SOLID = 0.6, GAS_FEWEST = 0.12;
+// How soft a lump's rim is, of the field's range.
+const float GAS_RIM = 0.06;
+// Cubes a ray takes in all, the last GAS_DEEP_FADE of them fading into veil.
+const float GAS_DEEP = 32.0, GAS_DEEP_FADE = 12.0;
+// No cubes nearer the eye than x of their own edges; all of them from y.
+const vec2 GAS_NEAR = vec2(6.0, 16.0);
+// A ray is let go when this much still shows through - and that much is
+// taken off every ray.
+const float GAS_LEFT = 0.05;
+```
+
+The field: one for cubes of every size, each wave left out where the cubes are too coarse for it. All periods divide 64 m.
+```glsl
+float gasBillow(vec3 at, float vox) {
+    vec3 a = at * (6.2831853 / 16.0);
+    float sum = 0.16 * gasWaves(a + 1.3 * sin(a.zxy * 0.5));
+    float var = 0.0256;
+    float k4 = 1.0 - smoothstep(0.5, 1.0, vox);
+    if (k4 > 0.0) {
+        vec3 b = at * (6.2831853 / 4.0) + vec3(1.7, 4.1, 2.9);
+        sum += k4 * 0.2 * gasWaves(b + 1.2 * sin(a.yzx));
+        var += k4 * k4 * 0.04;
+        float k1 = 1.0 - smoothstep(0.16, 0.32, vox);
+        if (k1 > 0.0) {
+            vec3 c = at * (6.2831853 / 1.28) + vec3(5.3, 0.7, 3.3);
+            sum += k1 * 0.13 * gasWaves(c + 0.8 * sin(b.yzx));
+            var += k1 * k1 * 0.0169;
+        }
+    }
+    // (the waves that are left, made up to the spread of all three)
+    return 0.5 + sum * (0.287 * inversesqrt(var));
+}
+
+// How much gas (a density) and how much of the sun's light at `c`, in cells
+// of the grid in `slot`: read smoothly.
+vec2 gasRead(int slot, vec3 c, float full) {
+    vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
+                    c.y / GAS_GRID.y, c.z / GAS_GRID.z);
+    vec2 v = textureLod(gasSmooth, uvw, 0.0).rg;
+    return vec2(v.r * v.r * full, v.g);
+}
+```
+
+The walk. The box, inner-box and `lights` blocks are as now (weather.glsl:201-233).
+```glsl
+void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, inout vec3 add) {
+    gasTook = 0.0;
+    vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-9);
+    vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
+    float ahead = pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
+    vec3 skyUp = vec3(0.0);
+    float sunVeil = 0.5 + 0.8 * ahead;
+    vec3 skyFace[3];
+    vec3 sunFace = vec3(0.0);
+    bool lights = false;
+    // One measure of what still shows through, and one count of cubes, for
+    // the whole ray: the grids come nearest first (gas.rs, extract).
+    float through = 1.0;
+    vec3 mine = vec3(0.0);
+    float first = -1.0;
+    float cubes = 0.0;
+    vec3 drift = pc.gasN.yzw; // how far the lumps have drifted (m, each mod 64)
+    for (int g = 0; g < int(pc.gasN.x) && through > GAS_LEFT; g++) {
+        float cell = pc.gasLo[g].w, sub = pc.gasMore[g].x, vox = cell / sub;
+        // ... low, lo, hi, t0, t1, the inner box, `lights`: as now ...
+        if (t1 <= t0) continue;
+        vec3 g0 = -low / cell, gd = rd / cell;
+        ivec3 n0 = ivec3(pc.gasFrom[g].xyz), n1 = ivec3(pc.gasUpto[g].xyz) - 1;
+        ivec3 v0 = n0 * int(sub), v1 = (n1 + 1) * int(sub) - 1;
+        ivec3 world = ivec3(pc.gasMore[g].yzw);
+        int slot = int(pc.gasFrom[g].w);
+        vec3 colour = pc.gasColour[g].rgb;
+        float thick = pc.gasColour[g].a, full = pc.gasUpto[g].w;
+        float eps = 1e-3 * vox;
+        float t = t0 + eps;
+        int side = gasLeast(-tn);
+        // The gas and its light where the ray came into the cell it is in:
+        // what it read where it left the last one, if it has just left one.
+        vec2 vIn = vec2(0.0, 1.0);
+        float tRead = -1e9;
+        for (int k = 0; k < 200 && t < t1 && through > GAS_LEFT; k++) {
+            vec3 p = g0 + gd * t;
+            ivec3 ci = clamp(ivec3(floor(p)), n0, n1);
+            vec3 tc = ((vec3(ci) + pos) * cell + low) * inv;
+            int outC = gasLeast(tc);
+            float tEnd = min(max(tc[outC], t), t1);
+            if (texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0).b == 0.0) {
+                side = outC;
+                t = tEnd + eps;
+                continue;
+            }
+            if (tRead < t - 3.0 * eps) vIn = gasRead(slot, p, full);
+            vec2 vOut = gasRead(slot, g0 + gd * tEnd, full);
+            float tIn = t;
+            // By cubes where a cube on the ray's way through the cell would
+            // show as lumps: between the two reads the gas is no more than
+            // the more of them.
+            bool byCubes = billows && thick * max(vIn.x, vOut.x) * vox > GAS_SHOWS
+                && cubes < GAS_DEEP && tEnd > GAS_NEAR.x * vox;
+            if (!byCubes) {
+                // the veil alone, in one piece between the two reads
+                float tau = thick * 0.5 * (vIn.x + vOut.x) * (tEnd - tIn);
+                float takes = 1.0 - exp(-tau);
+                if (takes > 1e-4) {
+                    // (what a piece gives is from its near end, the more
+                    // so the thicker it is)
+                    float from = tau > 0.05 ? 1.0 / tau - (1.0 - takes) / takes : 0.5 - tau / 12.0;
+                    vec3 light = pc.sunColor.rgb * (mix(vIn.y, vOut.y, from) * sunVeil) + skyUp;
+                    mine += through * takes * colour * light;
+                    through *= 1.0 - takes;
+                    if (first < 0.0) first = t;
+                }
+                side = outC;
+            } else {
+                float span = max(tEnd - tIn, 1e-6);
+                for (int j = 0; j < 64 && t < tEnd && through > GAS_LEFT; j++) {
+                    vec3 q = g0 + gd * t;
+                    ivec3 vi = clamp(ivec3(floor(q * sub)), v0, v1);
+                    vec3 tx = ((vec3(vi) + pos) * vox + low) * inv;
+                    int out_ = gasLeast(tx);
+                    float tOut = min(max(tx[out_], t), tEnd);
+                    vec2 v = mix(vIn, vOut, clamp((0.5 * (t + tOut) - tIn) / span, 0.0, 1.0));
+                    float tau = thick * v.x * vox;
+                    float share = GAS_BODY * smoothstep(GAS_SHOWS, GAS_FULL, tau)
+                        * smoothstep(GAS_NEAR.x, GAS_NEAR.y, t / vox)
+                        * clamp((GAS_DEEP - cubes) / GAS_DEEP_FADE, 0.0, 1.0);
+                    float veil = thick * v.x * (1.0 - share) * (tOut - t);
+                    float body = 0.0;
+                    vec3 light = pc.sunColor.rgb * (v.y * sunVeil) + skyUp;
+                    if (share > 0.0) {
+                        cubes += 1.0;
+                        ivec3 w = vi + world;
+                        float u = smoothstep(0.1, 0.9, gasBillow(mod((vec3(w) + 0.5) * vox - drift, 64.0), vox));
+                        float cover = clamp(tau / GAS_SOLID, GAS_FEWEST, 1.0);
+                        float there = smoothstep(-GAS_RIM, GAS_RIM, cover * (1.0 + 2.0 * GAS_RIM) - GAS_RIM - u);
+                        if (there > 0.0) {
+                            uint h = pcgHash(uint(w.x * 73856093 ^ w.y * 19349663 ^ w.z * 83492791));
+                            body = share * tau / cover * there;
+                            // (each cube its own shade, a little; and a lump
+                            // lighter at its middle than in the folds)
+                            float shade = (0.9 + 0.2 * float((h >> 16u) & 255u) / 255.0) * (1.0 + 0.7 * (0.5 - u));
+                            light = mix(light, (pc.sunColor.rgb * (v.y * sunFace[side]) + skyFace[side]) * shade,
+                                        body / (body + veil + 1e-6));
+                        }
+                    }
+                    float takes = 1.0 - exp(-(veil + body));
+                    if (takes > 1e-4) {
+                        mine += through * takes * colour * light;
+                        through *= 1.0 - takes;
+                        if (first < 0.0) first = t;
+                    }
+                    side = out_;
+                    t = max(tx[out_], t) + eps;
+                }
+            }
+            vIn = vOut;
+            tRead = tEnd;
+            t = max(t, tEnd + eps);
+        }
+    }
+    if (first >= 0.0) {
+        float left = max(through - GAS_LEFT, 0.0) / (1.0 - GAS_LEFT);
+        gasTook = 1.0 - left;
+        keep *= left;
+        add = add * left + aerialPerspective(mine / max(1.0 - through, 1e-3), rd, first) * (1.0 - left);
+    }
+}
+```
+The shader no longer reads `gasVol`'s `a` (the most nearby). That channel could hold the distance in cells to the nearest gas, as the clouds' `b` does, so empty cells are leapt in one step.
+
+## Rust
+
+1. crates/voxel-sim/src/gas.rs, extract(): the grids nearest first, the kinds always in the same order.
+```rust
+let mut kinds_here: Vec<u32> = of_kind.iter().map(|&(k, _)| k).collect();
+kinds_here.sort_unstable();
+for level in 0..SHOWN_CELLS.len() {
+    if (levels >> level) & 1 == 1 {
+        for &k in &kinds_here {
+            wanted.push((k, level));
+        }
+    }
+}
+```
+With three or more kinds `take(MAX_SHOWN)` (gas.rs:1080) then drops the last kind's coarsest grids, not the lightest kind.
+
+2. gather(): the soft least; with the grids gathered coarsest first, the rim blend and the light taken from the coarser grid (cause 4). Not run in the stand-in.
+
+3. Drift. `renderer.rs:1267` becomes `gas_n: self.gases.n`. The viewer, which gives the simulation its wind, integrates the drift each frame and puts it in `GasParams.n[1..4]`:
+```rust
+// (how far the lumps of a puff have drifted: with the wind, and upward a
+// little, as cooled smoke goes - each way mod the 64 m the field repeats in)
+self.gas_drift = (self.gas_drift + (wind + Vec3::Y * 0.5) * dt).map(|c| c.rem_euclid(64.0));
+gases.n[1..4].copy_from_slice(&self.gas_drift.to_array());
+```
+One drift for all kinds to begin with. A drift of 1 m/s did not raise the flicker measure in the stand-in.
+
+4. crates/voxel-engine/src/gas.rs, prepare(): fixed cube sizes per grid (`sub` 4, 8, 8), not `near_m`. Not run in the stand-in.
+
+## Cost against today (0.08 ms a frame for ten blasts)
+
+Steps per ray through gas, counted in the stand-in, today then the proposal:
+
+| View | Cells | Cubes | Smooth reads | Field evaluations |
+|---|---|---|---|---|
+| 16 m, cloud fills the picture | 49.6 → 48.1 | 21.1 → 31.8 | 32.3 → 34.6 | 21.1 → 27.6 |
+| Crop of the dense part | 51.3 → 19.9 | 36.1 → 35.4 | 41.1 → 18.0 | 36.1 → 31.4 |
+| 60 m | 16.6 → 16.3 | 9.4 → 25.5 | 12.1 → 13.9 | 9.4 → 16.1 |
+| 10 s after the blast | 25.0 → 27.3 | 10.8 → 17.3 | 10.9 → 15.3 | 10.8 → 13.3 |
+
+- A field evaluation is three waves at 0.25 m cubes where today's is two.
+- My estimate is 1.0 to 1.7 times today's, about 0.08 to 0.14 ms a frame. These are counted steps, not GPU timings; measure with the ten-blast flight.
+- If it is too much: GAS_DEEP 24; the field from a baked tiling volume (one read in place of about 27 sines, its mips serving the coarser cubes), which by the same counts brings it to about today's; and one grid per level for all kinds.
+
+## One grid per level for all kinds (the follow-up)
+
+Smoke and dust of a level share a lattice. Gather them into one grid: r = what the cell hides (thick times density, summed), g = light worked out from that sum so smoke shades dust, plus a second small image with the mean colour. That is one walk where there are now two, so about half the cost, and the order of kinds stops mattering.
+
+## Open after this
+
+- The seam at 24 m stays a change of resolution from 52 px cells to 208 px cells. The rim blend makes it continuous, not invisible.
+- GAS_FRESH and the ghost (cause 6) belong to the resolve.

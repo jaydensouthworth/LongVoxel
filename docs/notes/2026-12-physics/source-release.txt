@@ -1,0 +1,441 @@
+## summary
+Read-only review; nothing was built or run. All line numbers are at commit e90f235.
+
+1. Where the lake's water comes from. In `AlpineSource` it is given at exactly three places, all comparing against `self.water_level`: `classify` (alpine.rs:2444-2457, `Solid(mat::WATER)` or `Mixed`), `sample_block` (the block's top at 2580-2583 and the cell test at 2805-2809), and `child_mask` (2923-2927 for size 16, 2973-2974 for size 64). The other uses of `water_level` describe the ground, not the water, and must not change on release: forest (1785, 1805), lakebed/sand (2087-2089), grass and sward (2646, 2692, 2765, 2791), boulders (alpine_place.rs:163).
+
+2. Memos hold no water. `COLUMNS` (alpine.rs:2118-2157), the height lattice (932-935) and the thread-locals at 873-883 keep heights, canopy, lie, snow and tree rolls only. A release that touches only those three places leaves every memo valid. `buried` (2494-2514) is ground only.
+
+3. The streamer already has the contract a release needs: change the source, then `Streamer::rebuild(tree, lo, hi)` (stream.rs:1059-1070). `touched_by` (1204-1251) queues every block, solid region, prefab link and empty slot that meets the box, and stale results are dropped (2150-2158). `SlotCache` (687-713) memoises `kept_slots` and is never invalidated, but nothing about water feeds it (AlpineSource keeps nothing; place.rs:559 has `KEEP_EMPTY_FROM = i64::MAX`).
+
+4. The far tree is a second, bare `AlpineSource` with 16 m voxels (main.rs:1178-1181, 1231-1238). It is not behind `Edited` or `Composed`, so an edit-layer design never reaches it.
+
+5. Three things outside the two designs matter:
+   - The background cache build reads the live source (main.rs:1126-1132, 1203-1209; cache.rs:421). A release during it, or a dig today, is baked into the file the next start loads.
+   - The sheet pass reaches 128 tiles (about 4 km each way) and 1024 slots (voxel-engine/src/sheet.rs:25-30). A released square beyond that is drawn with no water at all.
+   - `fluid::disturbed` wakes every liquid voxel in the box plus one voxel around it (fluid.rs:136-142). Called for a release, it would wake the unreleased neighbours' wall of water into voxel flow.
+
+6. On the user's second edit: the difference is real, not perspective. A ray entering the tree's water is bent at the surface (trace.comp:297-311); a sheet is laid in after the ray has gone straight on (sheet.comp:26-27). Where both are present the tree's water wins (sheet.comp:257-258). Water at rest being tree water again is what makes them the same thing.
+
+Recommendation: design (1), a per-square standing of the source's own water kept in `AlpineSource`, behind a defaulted `VoxelSource::release`. Store a level per square (own / released / at a height), not a bit, so a square at rest or out of the sheet pass's reach can be given back to the tree.
+
+## recommendation
+RECOMMENDED: design (1), generalised from "a set of released squares" to "how high the source's own water stands over each 64 m square": `Own`, `Released` (none), or `At(level)`, clamped to the scene's own level. Design (2) as a literal `Op` is rejected. Its workable form, a filter in `Edited`, is second best.
+
+DESIGN (1): STANDING SET IN THE SOURCE
+
+Sites that change:
+- source.rs: add `enum Standing` beside `RegionClass` (11-20) and two defaulted trait methods after `child_mask` (160-162).
+- alpine.rs: a field in `AlpineSource` (962-988) and its constructor (1014-1028); `classify` 2444-2457; `sample_block` 2543-2544, 2578-2583, 2805; `child_mask` 2893-2895, 2923-2924, 2973; the two trait methods beside `instance_at` (3018).
+- Forwarding in `Composed` (place.rs:1366-1374) and `Edited` (edit.rs:882-888).
+
+Rules. Let W be `self.water_level`, and (least, most) the lowest and highest standing over the squares a footprint meets. A footprint of more than 16 squares inside the bounds of what has been said is "unknown" = (-inf, W).
+- classify: the water branch is entered only if `y0 >= mx + WATER_MARGIN_M && y0 < most`. `Solid(WATER)` only if `y1 <= least && !shared`, else `Mixed`.
+  - Wholly released: most = -inf, so the branch is skipped and the existing air test (2458-2482) answers `Empty`, exactly as a dry world would.
+  - Straddling: least = -inf, most = W, so `Mixed`, never `Solid`.
+  - `Empty` stays sound: the air test is reached only when y0 >= most.
+- sample_block: a level per column, the maximum over the squares the cell meets. A cell is water iff it is not terrain or canopy and `(exact ? y_mid : y_bot) < water[col]`. This keeps "filled if anything in it may be", so a block with no water cell has none at any finer size. The block's `top_max` uses the block's `most`.
+- child_mask: sizes 16 and 64 are aligned and divide 1024, so one square each. Substitute that square's level for `self.water_level`. Its "exactly what classify would say" (2946-2947) stays true.
+
+Hot-path cost:
+- Dry land pays nothing: the lookup sits inside guards that are already false there (`y0 < W` above ground; `col.h_min < W`).
+- In lake volumes with nothing released: one `AtomicBool` load, the same pattern as `Edited::any` (edit.rs:764, 808).
+- With releases: one `RwLock` read plus 1-16 hash lookups per call in the water band.
+- Measure: `LV_STREAM_ONLY=1 voxel --stream-test ...` "generate" seconds with 0 and with about 1000 squares released next to the camera. If the lock shows, replace the map with a lazily allocated flat `Box<[AtomicU32]>`.
+
+Thread-safety: the set is atomics plus an `RwLock`. Each call takes the read lock once, so a block is all of one state. A release racing generation is put right by `rebuild`, as for edits.
+
+Memos: none hold water, so nothing is invalidated. Do not cache levels in `Column`.
+
+Disk cache: alpine.rs, source.rs and place.rs are in `content_fingerprint` (cache.rs:32-40), so every cached world is rebuilt once. Release state is run-time only and not part of the key. A world must never be saved while anything is released, which is why step 13 guards the background build.
+
+Far tree: each tree's source keeps its own set. The app says the same ground to tree 1 in far voxels (square = 4 voxels; `far_offset` is a multiple of 4 at depths 8-11) and calls `rebuild(1, ...)`. Far cells of 256 m and more take the maximum over their squares.
+
+Buried ground: untouched. No `Edited::near` exposure is triggered, and the bed's shell is already watertight under water (2260-2268).
+
+Sim chunk cache: `WorldVoxels::forget` over the returned box (voxels.rs:78-92; a large box takes the `retain` path). `tops` and `liquid_about` then see no liquid there by themselves (voxels.rs:225-251, 311-316).
+
+DESIGN (2): CONDITIONAL OP IN THE EDIT LAYER
+
+An `Op` that takes only liquid is not a change in the sense the rest of `EditLayer` assumes. Each of these needs a special case:
+- `touch` (edit.rs:513-538): `Cover::All` can no longer mean `Touch::All(0)`. As `Touch::Some` it makes `Edited::classify` (848-856) answer `Mixed` for every region in the box, air and ground included, so the builder subdivides all of it to 4-voxel blocks.
+- `any_near` (550-572): the box's faces count as "beside a change". Then `classify` turns `Empty` into `Mixed` (860), `child_mask` becomes `u64::MAX` (866-867), and `buried` ground is drawn along every tile boundary and under the box (929-939).
+- `taken` (428-470): reports the ground under the box as taken away, so `buried` is masked (903-912).
+- `changed` (482-493): clears `grounded` for the whole bed (890-901), so fracture would treat the bed as not ground.
+- `op_at` / `get` (335-351): report `Some(0)` for bed voxels. `Flow` uses `layer.get(p).is_none()` to mean "the world's own liquid" (fluid.rs:190).
+- `fill` (640-644): a later shape holding the box kills the op.
+- `lay_ops` (393-423): needs a per-material filter.
+- `ops_in` (297-332): with a thousand tile ops it walks whole level lists for large queries (324-326).
+
+With all of those exempted it is no longer an `Op`. It is a release set living in `Edited` that filters the inner source's answer:
+- classify: inner `Solid(liquid)` becomes `Empty` if wholly released, `Mixed` if straddling; inner `Mixed` stays `Mixed`.
+- sample_block: drop cells whose material is the liquid and whose footprint is wholly released.
+- child_mask: the inner's, untightened.
+
+That form works, keeps the cache fingerprint (edit.rs is not in it), and serves any source. It loses on five counts:
+- It never reaches the far tree (main.rs:1234).
+- It relies on "a coarse cell labelled water holds only water", which is true of alpine.rs but not promised by the trait.
+- It cannot give `Empty` where the inner says `Mixed` only because of water.
+- It can lower a level only by stripping, and can never give a level back properly.
+- It pays the layer's read lock on every call once anything is released, not only in the water band.
+
+Thread-safety is the existing `RwLock<EditLayer>`. Memos, the far tree and the sim cache behave as in (1); the far tree would need its own wrapper.
+
+REJECTED BESIDES
+
+A coarse stand-in for released water by cell size (water at 4 m cells, none at 1 m). A slot found empty is not looked at again as the camera draws away unless `kept_slots` says so (stream.rs:1555-1597), and that is switched off (place.rs:559). A streamed tree would lack water a fresh build has.
+
+### Critical Files for Implementation
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/source.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/edit.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/place.rs
+- /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+
+## steps
+--- steps 1
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/source.rs
+  [where] beside RegionClass (lines 11-20); trait VoxelSource after child_mask (lines 153-162)
+  [change] Add the type and two defaulted methods. Every other source (edit.rs tests, voxel-sim tests.rs Layers/Shore/Post/Room, PrefabSource in world.rs:849) compiles unchanged.
+
+```rust
+/// How a source's own liquid - a lake it gives of itself - stands over a
+/// square of ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Standing {
+    /// As the source has it.
+    Own,
+    /// There is none: whoever said so holds it (a simulation's sheet of
+    /// it), and draws it.
+    Released,
+    /// No higher than this (voxels up; a part of one counts): what is
+    /// given back when it has come to rest lower than it stood.
+    At(f64),
+}
+
+    /// Edge, voxels, of the squares of ground this source's own liquid
+    /// can be released in, on the world's grid of that size. 0: none.
+    fn release_square(&self) -> i64 { 0 }
+
+    /// From now on this source's own liquid over the columns `lo..=hi`
+    /// (x, z; whole squares) stands as `standing` says. Nothing else it
+    /// gives changes - the bed under a lake is the bed it was. Returns
+    /// the box of voxels that are other than they were (None: none):
+    /// to be built again (`Streamer::rebuild`) and forgotten
+    /// (`WorldVoxels::forget`), as after any change.
+    fn release(&self, _lo: [i64; 2], _hi: [i64; 2], _standing: Standing) -> Option<([i64; 3], [i64; 3])> { None }
+```
+
+Also add to the trait's docs what a streamer may assume: a source answers the same until someone is told otherwise by `rebuild`.
+--- steps 2
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+  [where] beside LAKE_LEVEL_M (990-999); struct AlpineSource (962-988); with_voxel_size (1014-1028); new helpers in impl AlpineSource near exact()/on_lattice() (1228-1245)
+  [change] Add the set and its lookups. Use a plain field, not an Arc: each tree's source keeps its own.
+
+```rust
+/// Edge of the squares the water can be released in, metres.
+pub const WATER_SQUARE_M: f64 = 64.0;
+
+/// Where the water does not stand as the scene has it: how high instead
+/// (metres; negative infinity: none), by square.
+#[derive(Default)]
+struct Waters {
+    /// (so that a world whose water is all its own pays nothing: as `Edited::any`)
+    any: AtomicBool,
+    said: RwLock<Said>,
+}
+#[derive(Default)]
+struct Said {
+    at: HashMap<[i64; 2], f64, crate::edit::Keyed>,
+    bounds: Option<([i64; 2], [i64; 2])>,
+}
+impl Said {
+    /// Lowest and highest over the squares lo..=hi.
+    fn over(&self, w: f64, lo: [i64; 2], hi: [i64; 2]) -> (f64, f64) {
+        let Some((blo, bhi)) = self.bounds else { return (w, w) };
+        if hi[0] < blo[0] || hi[1] < blo[1] || lo[0] > bhi[0] || lo[1] > bhi[1] { return (w, w); }
+        // (more squares than this are not gone through: it may be either)
+        if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) > 16 { return (f64::NEG_INFINITY, w); }
+        let (mut least, mut most) = (f64::MAX, f64::MIN);
+        for z in lo[1]..=hi[1] { for x in lo[0]..=hi[0] {
+            let l = self.at.get(&[x, z]).copied().unwrap_or(w);
+            least = least.min(l); most = most.max(l);
+        } }
+        (least, most)
+    }
+}
+
+fn square_of(&self, x_vox: i64, z_vox: i64) -> [i64; 2] {
+    if self.on_lattice() { return [x_vox >> 10, z_vox >> 10]; }
+    let (x, z) = self.metres(x_vox as f64, z_vox as f64);
+    [(x / WATER_SQUARE_M).floor() as i64, (z / WATER_SQUARE_M).floor() as i64]
+}
+#[inline]
+fn water_over(&self, ox: i64, oz: i64, size: i64) -> (f64, f64) {
+    let w = self.water_level;
+    if !self.waters.any.load(Ordering::Acquire) { return (w, w); }
+    self.waters.said.read().unwrap().over(w, self.square_of(ox, oz), self.square_of(ox + size - 1, oz + size - 1))
+}
+/// Per column of a block (the most, where a cell lies in several squares); returns the highest.
+fn water_by_column(&self, ox: i64, oz: i64, cell_vox: i64, out: &mut [f64; 16]) -> f64 {
+    let w = self.water_level;
+    if !self.waters.any.load(Ordering::Acquire) { *out = [w; 16]; return w; }
+    let (a, b) = (self.square_of(ox, oz), self.square_of(ox + 4 * cell_vox - 1, oz + 4 * cell_vox - 1));
+    let said = self.waters.said.read().unwrap(); // one look: the block is all of one state
+    if a == b { let l = said.at.get(&a).copied().unwrap_or(w); *out = [l; 16]; return l; }
+    let mut most = f64::NEG_INFINITY;
+    for i in 0..16i64 {
+        let (x, z) = (ox + (i & 3) * cell_vox, oz + (i >> 2) * cell_vox);
+        let l = said.over(w, self.square_of(x, z), self.square_of(x + cell_vox - 1, z + cell_vox - 1)).1;
+        out[i as usize] = l; most = most.max(l);
+    }
+    most
+}
+```
+
+Add `waters: Waters` to the struct and `waters: Waters::default()` to the constructor. Leave untouched every use of `self.water_level` that describes the ground: 1785, 1805, 2087-2089, 2646, 2692, 2765, 2791.
+--- steps 3
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+  [where] classify, the water branch, lines 2442-2457
+  [change] Ask the set only inside the branch that would give water, so dry land pays nothing.
+
+```rust
+if y0 >= mx + WATER_MARGIN_M && y0 < self.water_level {
+    // (how high it stands here now: `VoxelSource::release`)
+    let (least, most) = self.water_over(origin_vox[0], origin_vox[2], size_vox);
+    if y0 < most {
+        let (x1, z1) = (x0 + size_m, z0 + size_m);
+        let shared = self.carve.is_some_and(|c| x1 > c[0] && z1 > c[1] && x0 < c[2] && z0 < c[3]);
+        return if y1 <= least && !shared { RegionClass::Solid(mat::WATER) } else { RegionClass::Mixed };
+    }
+    // (none stands this high over any of it: air, as below)
+}
+```
+
+With nothing said, (least, most) = (W, W) and this is today's code path bit for bit. Wholly released falls through to the air test at 2458 and answers `Empty` (or trees). Straddling gives `Mixed`.
+--- steps 4
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+  [where] sample_block: beside `trees`/`n_trees` (2543-2544); the top of the block (2578-2583); the water cell (2805-2809)
+  [change] ```rust
+let mut water = [f64::NEG_INFINITY; 16]; // beside trees / n_trees, filled inside COLUMNS.with
+...
+let mut top_max = col.top_max;
+if col.h_min < self.water_level && y_lo < self.water_level {
+    let most = self.water_by_column(origin_vox[0], origin_vox[2], cell_vox, &mut water);
+    if col.h_min < most { top_max = top_max.max(most - 0.25); }
+}
+...
+} else if (if exact { y_mid } else { y_bot }) < water[col] {
+    // above the ground, below where the water stands
+```
+
+The added `y_lo < W` guard preserves behaviour: a block at or above W had no water cell and already returned None at 2585 unless terrain or trees reach it. A wholly released block above the bed returns None at 2585 before `with_lie`, so it is cheaper than today. Do not store levels in `Column`: its memo then needs no generation.
+--- steps 5
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+  [where] child_mask: after y0 (2893-2895); lines 2923-2924 and 2973
+  [change] ```rust
+// (a block of these sizes lies in one square of the water's)
+let water = if y0 < self.water_level {
+    self.water_over(origin_vox[0], origin_vox[2], size_vox).1
+} else { self.water_level };
+```
+
+Replace `self.water_level` with `water` at 2923-2924 (`let top = if lo < water { (hi + 0.25).max(water) } else { hi + 0.25 }`) and at 2973 (`yl < water`). Add `debug_assert!(1024 % size_vox == 0)`. The far tree is unaffected: `child_mask` returns `u64::MAX` off the lattice (2890-2892).
+--- steps 6
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/alpine.rs
+  [where] impl VoxelSource for AlpineSource, beside instance_at (3018-3049)
+  [change] ```rust
+fn release_square(&self) -> i64 {
+    let n = WATER_SQUARE_M / self.voxel_m; // 1024 near, 4 far
+    if n >= 1.0 && n.fract() == 0.0 { n as i64 } else { 0 }
+}
+
+fn release(&self, lo: [i64; 2], hi: [i64; 2], standing: Standing) -> Option<([i64; 3], [i64; 3])> {
+    let sq = self.release_square();
+    let (a, b) = (self.square_of(lo[0], lo[1]), self.square_of(hi[0], hi[1]));
+    // (whole squares only: a part of one let go is water held twice, or by no one)
+    if sq == 0 || self.square_of(lo[0] - 1, lo[1] - 1) == a || self.square_of(hi[0] + 1, hi[1] + 1) == b {
+        log::warn!("water not released: {lo:?}..{hi:?} is not whole squares of {sq}");
+        return None;
+    }
+    let (v, w) = (self.voxel_m, self.water_level);
+    let to = match standing {
+        Standing::Own => w,
+        Standing::Released => f64::NEG_INFINITY,
+        Standing::At(y) => (y * v).min(w), // (never higher than the scene has it: see risks)
+    };
+    // the ground's lowest under each square, before the lock (this thread's columns)
+    let lows: Vec<([i64; 2], [i64; 2], f64)> = ...; // (kx, kz), its corner in voxels, self.region_bounds([x, 0, z], sq).0
+    let mut said = self.waters.said.write().unwrap();
+    let mut out: Option<([i64; 3], [i64; 3])> = None;
+    for (k, o, low) in lows {
+        let was = said.at.get(&k).copied().unwrap_or(w);
+        if was == to { continue; }
+        if to == w { said.at.remove(&k); } else { said.at.insert(k, to); /* widen bounds */ }
+        let (from, top) = (was.min(to).max(low), was.max(to));
+        if from >= top { continue; } // (dry ground: none of it was water, or is)
+        let b = ([o[0], (from / v).floor() as i64, o[1]], [o[0] + sq - 1, (top / v).ceil() as i64 - 1, o[1] + sq - 1]);
+        out = Some(match out { Some(a) => (/* union */), None => b });
+    }
+    self.waters.any.store(!said.at.is_empty(), Ordering::Release);
+    out
+}
+```
+
+`region_bounds` (1733-1751) with size 1024 reads the 16 m lattice (level 3). With size 4 on the far tree it reads the 16 heights of a block. Both are conservative lows.
+--- steps 7
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/place.rs
+  [where] impl VoxelSource for Composed, beside buried/grounded (1366-1374)
+  [change] ```rust
+fn release_square(&self) -> i64 { self.base.release_square() }
+
+fn release(&self, lo: [i64; 2], hi: [i64; 2], standing: Standing) -> Option<([i64; 3], [i64; 3])> {
+    // (nothing placed is liquid of the base's: the base's to say)
+    self.base.release(lo, hi, standing)
+}
+```
+
+Nothing else changes. `kept_empty` / `kept_slots` (1272-1364) go by models and the ground, not by water, so the streamer's `SlotCache` stays right. `instance_at`'s `base.classify(..) == Empty` (1232) follows the new state on its own.
+--- steps 8
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-engine/src/edit.rs
+  [where] impl VoxelSource for Edited, beside keeps_to (882-888)
+  [change] ```rust
+fn release_square(&self) -> i64 { self.inner.release_square() }
+
+fn release(&self, lo: [i64; 2], hi: [i64; 2], standing: Standing) -> Option<([i64; 3], [i64; 3])> {
+    // (the layer's own voxels of liquid - poured, or run - are not the
+    // source's: they stay)
+    self.inner.release(lo, hi, standing)
+}
+```
+
+No change to `EditLayer`, `Op`, `touch`, `lay_ops`, `taken`, `changed` or `any_near`: a release is not an edit. The box to rebuild is the returned box as it is. Do not pass it through `Edited::reach` (825-827): no buried ground is exposed.
+--- steps 9
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/voxels.rs
+  [where] impl WorldVoxels, after forget (78-92)
+  [change] ```rust
+/// The source's own liquid over the columns `lo..=hi` stands as
+/// `standing` from now on (`VoxelSource::release`): said to the source,
+/// and what was asked of those voxels forgotten.
+pub fn release(&mut self, lo: [i64; 2], hi: [i64; 2], standing: Standing) -> Option<([i64; 3], [i64; 3])> {
+    let changed = self.source.release(lo, hi, standing)?;
+    self.forget(changed.0, changed.1);
+    Some(changed)
+}
+
+pub fn release_square(&self) -> i64 { self.source.release_square() }
+```
+
+Afterwards `build` (102-153), `tops` (311-316) and `liquid_about` (233-241) see no liquid there without further change. `forget` on a box this large takes the `retain` path (80-84).
+--- steps 10
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-sim/src/sheet.rs
+  [where] Sheeted (522-540) and Sheeted::step (639-703). The interface only; when and which tiles is the sheet side's design
+  [change] A contract for whoever writes the sheet side:
+
+- Check once that `tile_vox() % voxels.release_square() == 0` (default config: 1024 and 1024).
+- To release tile `key`, in this order:
+  1. For cells with `fixed > NONE`, set `depth = fixed - ground` and `fixed = NONE`. The tile now appears in `shots()` (706-741).
+  2. Call `voxels.release([kx*t, kz*t], [(kx+1)*t-1, (kz+1)*t-1], Standing::Released)`.
+  3. Push `(lo, hi, standing, box)` on an out-list (`released: Vec<..>`, taken by the app like `settling`'s `changed`, scene_sim.rs:298-320).
+  4. Call `physics::wake_near` and `gas::world_changed` for the box.
+- Do not call `fluid::world_changed` or `fluid::disturbed`. They wake every liquid voxel in the box plus one around it (fluid.rs:136-142), which is the unreleased neighbours' wall.
+- A tile re-armed after release reads no lake from `tops` and keeps its depth (sheet.rs:189-204).
+- Giving back is the reverse: `voxels.release(.., Standing::At(level_vox))` or `Own`, then `arm` again. `arm` zeroes depth where a body of the world's now stands (195-199).
+--- steps 11
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/scene_sim.rs
+  [where] settling (298-320); SceneSim (1098-1175)
+  [change] Carry the sheet side's out-list to the frame loop: `pub fn water_changes(&self) -> Vec<([i64; 2], [i64; 2], Standing, ([i64; 3], [i64; 3]))>`, beside `world_changes` (1173-1175), taking an `Arc<Mutex<Vec<..>>>` the sim thread fills.
+--- steps 12
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/viewer.rs
+  [where] the frame's world changes (991-1000); viewer config
+  [change] ```rust
+for (lo, hi, standing, changed) in sim.water_changes() {
+    if let Some(streamer) = &self.streamer {
+        streamer.rebuild(0, changed.0, changed.1);
+        // the far tree's own squares of the same ground (see open questions:
+        // `Released` is perhaps not to be said to it at all)
+        if let Some((far, per_m, off)) = &self.cfg.far {
+            let f = |v: i64, edge: i64| (((v + edge) as f64 * VOXEL_SIZE_M as f64) * per_m + off).round() as i64 - edge;
+            let st = match standing { Standing::At(y) => Standing::At(y * VOXEL_SIZE_M as f64 * per_m), s => s };
+            if let Some((flo, fhi)) = far.release([f(lo[0], 0), f(lo[1], 0)], [f(hi[0], 1), f(hi[1], 1)], st) {
+                streamer.rebuild(1, flo, fhi);
+            }
+        }
+    }
+    // (no renderer.note_changed_box: what is seen there has not changed -
+    // the sheet stands where the tree's water stood)
+}
+```
+
+`cfg.far` is `Option<(Arc<dyn VoxelSource + Send + Sync>, f64, f64)>`: a clone of `far_src`, `1.0 / FAR_VOXEL_M`, and `far_offset`.
+--- steps 13
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+  [where] far_src (1178-1181, moved into TreeDesc at 1234); the Deferred pushes (1126-1132, 1203-1209); after_settle (1359-1362). And crates/voxel-engine/src/cache.rs Deferred (386-395), build_in_background (419-431)
+  [change] 1. Keep `let far_for_water = far_src.clone();` before the `TreeDesc` takes it, and hand it to the viewer config.
+
+2. Guard the background cache build. It reads the live source for half a minute while the user plays. Add `pub changed: Arc<AtomicBool>` to `Deferred`. The app sets it at every `streamer.rebuild` call site (viewer.rs:434, 993, 1012, and the new one). In `build_in_background`, after `try_build_world`:
+
+```rust
+if w.changed.load(Ordering::Relaxed) {
+    log::info!("{} world not cached: the world was changed while it was built", w.kind);
+    continue;
+}
+```
+
+This also closes the same hole for digs: `Deferred.source` is `world_src`, the `Edited`, at main.rs:1130.
+--- steps 14
+  [file] /home/jayden/Documents/LongVoxel/crates/voxel-app/src/main.rs
+  [where] stream_test, after the edit tests and before the comparison (869-917); a new flag beside --edit-test (312-314)
+  [change] Add `--release-test`, with `--stream-test`. Capture `(units_per_m, offset)` of each tree before `trees` moves into the streamer (as `near_units` at 691), and use `params[i].0` as the sources.
+
+Pick squares by asking: go outward from `to` in squares, and the first for which `near.release(.., Standing::Released)` returns Some is lake. Take:
+- the nearest;
+- a 4 x 4 group, so a 256 m node is wholly released;
+- one about 1 km off;
+- one beyond 5 km, where cells are 4 m and more.
+
+For each: `streamer.rebuild(0, box)`, then the far tree's squares and `streamer.rebuild(1, far_box)`. Then:
+
+```rust
+settle("squares of the lake released", t1, before);
+```
+
+Next give one back with `Standing::Own` and one with `Standing::At(W - 3 m)`, rebuild, settle. The existing comparison (917-946) then builds both trees fresh from the sources as they now stand and must print "streamed matches a fresh build" for near and far.
+
+## risks
+ - Released squares beyond the sheet pass's reach have no water at all. The map is 128 tiles (about 4 km each way) and 1024 places (voxel-engine/src/sheet.rs:25-30); `Sheeted::most_tiles` is 1024 (voxel-sim/src/sheet.rs:578). A lake held as `Released` and seen from 6 km shows its bed. The content side can only supply the remedy: `Standing::At(level)` gives a square back to the tree. The policy that uses it (hold only what moves and is near) belongs to the sheet side.
+ - Voxel flow at a release boundary. An unreleased neighbour is a vertical wall of tree water beside empty voxels. `Flow::disturbed` (fluid.rs:136-142) wakes it on any dig or settling within a voxel of the wall, and it then pours into the released square voxel by voxel, up to `most_made` = 2 million edits (fluid.rs:54, 99). `Flow` needs to treat released squares as full.
+ - Background cache build (pre-existing, made worse). Without the step-13 guard a release, or a dig today, during `build_in_background` is saved as the pristine world. The next start loads a lake with holes and no sheets.
+ - Rebuild load of a mass release. `Kind::Rebuild` goes ahead of all other work at `f32::MAX` priority (stream.rs:2100-2103). For a 1024-voxel box `touched_by` rebuilds whole subtrees of 64 voxels and less (1221-1225). A tile at the camera's feet is every bed block under it, and a thousand tiles at once would starve refinement for seconds. Stagger releases nearest first and measure with the new `settle` line.
+ - Order at the moment of release. If the tree's water goes before the sheet tile is shown, the bed flashes: a tile is not shown until its cells have been sent (voxel-engine/src/sheet.rs:189-193, 48 tiles a frame). The other order is harmless, since the tree's water wins where both are (sheet.comp:257-258). Convert the tile first, release after.
+ - Things that still ask the tree or the chunk cache about water. `Streamer::submerged` (stream.rs:1104-1110) will not report the camera as under water in a released square. Buoyancy reads `WorldVoxels` liquid, so floating bodies sink unless the sim asks the sheet. Gas `blocked` (voxels.rs:421-447) no longer finds water in its way.
+ - The seam the user saw becomes a line in the lake. At the edge of a released square, tree water (bent rays, trace.comp:297-311) meets sheet water (not bent, sheet.comp:26-27). Release whole lakes, or make the sheet pass match.
+ - `Standing::At` off the 64 m grid costs detail. `LAKE_LEVEL_M` is on a multiple of 64 m so a lake is a few large blocks (alpine.rs:990-995). A level of 1140.3 m subdivides the top of the lake to voxels near the camera. Keep `At` for squares far from the eye, or quantise.
+ - `At` is clamped to the scene's own level. Above it, the air test in `classify` (alpine.rs:2458), `near_top_vox` / `far_top` (main.rs:1170-1173, 1228) and the blades, forest and boulders that go by `water_level` would all need to learn of it. A valley that fills stays the sheets'.
+ - Read lock in the water band once anything is released: one a call, from every generation thread. Probably small beside a sample, but unmeasured.
+ - The "unknown" rule for footprints of more than 16 squares makes any such region in the water band `Mixed` once something is released inside the set's bounds. That is harmless for the scene as it stands (`Solid(WATER)` cubes are 64 m and 256 m), but it is a rule to remember.
+ - All cached worlds are rebuilt once, because alpine.rs, source.rs and place.rs are in the fingerprint (cache.rs:32-40). Expected, but it is a forty-second start for whoever runs it first.
+ - Shore cells. `tops` calls a metre cell lake only if half its quarter-metre columns are (voxels.rs:406-408). On release the water voxels of the other cells vanish with the square unless the sheet side seeds their depth too.
+
+## tests
+ - alpine.rs unit, `nothing_said_is_the_scene`: two `AlpineSource::new(1)`, one with a square released at [0, 0], far from everything asked. Over the 1500 spots of `empty_blocks_are_empty` plus spots with ground below `LAKE_LEVEL_M`, at cells 1, 4, 16, 64 and 256: `classify`, `child_mask`, `sample_block` (mask, materials of set bits, normal) and `buried` are equal bit for bit.
+ - alpine.rs unit, `a_released_square_gives_its_bed_and_no_water`. Find a lake square and a shore square by scanning for `release(..)` returning Some. Before and after, for every block of the square from the returned box's bottom to a metre above the level, at cells 1, 4, 16, 64: `mask_after == mask_before & !water_bits`, the other cells' materials are unchanged, and no cell is `mat::WATER`. `Standing::Own` afterwards restores the first answers exactly.
+ - alpine.rs unit, `released_water_keeps_the_promises`: the bodies of `empty_blocks_are_empty` (3107-3183) and `child_mask_is_conservative` (3186-3231), run on a source with a chequerboard of squares released over a lake, spots taken in and beside it. A block sampled empty holds no voxel; a cleared child is empty.
+ - alpine.rs unit, `classify_goes_by_the_squares`. In the water band a cube wholly in a released square is `Empty`; one in an unreleased square is `Solid(mat::WATER)` as before; a 4096-voxel cube over both is `Mixed`. With `At(l)`: `Solid` below l, `Empty` above. Every `Solid` and `Empty` answer is checked against voxels sampled inside the cube.
+ - alpine.rs unit, `columns_kept_know_nothing_of_water`. On one thread: sample a lake block (fills `COLUMNS`), release, sample the same block and those above and below it, give back, sample again. The answers are those of a fresh source in each state.
+ - alpine.rs unit, `released_while_asked`. Rayon threads sample a fixed set of lake blocks while another thread flips `Released` / `Own` a thousand times. Every answer is one of the two reference answers for its block, never a mix of columns.
+ - alpine.rs unit, far source (`with_voxel_size(1, 16.0).with_origin_offset(..)` as main.rs:1178-1181). `release_square() == 4`; a misaligned box returns None; a released 64 m square has no water in its 16 m cells; a block of 64 m cells over released and unreleased squares has water only in the columns of the unreleased; a 256 m cell has water while any square under it has.
+ - edit.rs unit: a small test source with a pond that implements `release`, under `Edited`. `edits.release(..)` forwards and returns the box; `voxel(p)` of pond water becomes 0 and the bed is unchanged. A voxel of liquid set in the layer inside the square stays. A dig in the released bed still shows walls and floor (`a_pit_through_a_crust_has_walls_and_a_floor` over the released pond). `read(|l| l.size())` is unchanged by a release.
+ - place.rs / alpine_place.rs unit: `compose_all(1, true).release(..)` returns the same box as the bare ground's. `kept_slots` of nodes over the square are equal before and after, which is what the streamer's `SlotCache` assumes.
+ - voxel-sim tests.rs: give `Shore` (462-493) a released flag and `release`. `WorldVoxels::at` of a lake voxel is Liquid; after `voxels.release(..)` it is Nothing, without calling `forget` by hand. `tops` gives the lake's height before and negative infinity after. `liquid_about` is false over a wholly released box.
+ - voxel `--stream-test dx,dy,dz --edit-test --release-test` (step 14). After every stage the log must still say "near tree: streamed matches a fresh build (N nodes identical; K blocks of coarse padding ...)" and the same for "far tree", with the fresh builds made from the sources as released. The `settle` lines give regions built again, milliseconds and megabytes for a square near, a 4 x 4 group, and squares 1 km and beyond 5 km away. That is the budget for a mass release.
+ - Regression, nothing released. Before the patch, record N and K of `voxel --stream-test` (and with `--edit-test`) at fixed arguments; after the patch they must be the same numbers. With `LV_STREAM_ONLY=1`, the "generate" seconds and the "classify calls / sample calls" line (world.rs:1065-1067) must be within noise. That is the hot path while nothing is released.
+ - Measurement that decides the lock: `LV_STREAM_ONLY=1 --stream-test` towards the lake with 0 and with about 1000 squares released beside the camera. If "generate" grows by more than a few per cent, replace the map with a lazily allocated flat array of atomics.
+ - Cache guard: start with no cached world (quick start), dig or release while "building it at full detail in the background" is running (viewer.rs:1464). Expect "not cached: the world was changed while it was built", and the next start builds a world whose `LV_WORLD_HASH` output equals a clean build's.
+
+## open_questions
+ - Should `Released` be said to the far tree at all? Nothing draws sheets at its range: rays hand off to it at about 18 km (trace.comp:209-213). I would mirror only `At` and `Own` to tree 1 and leave a `Released` square there at its last given level. The sheet side's policy decides.
+ - Which squares are released, and when: a whole connected lake at once, or progressively as the draw-down reaches each tile? With fixed neighbours as an endless reservoir (voxel-sim/src/sheet.rs:24-28) a single released tile never drains. A whole large lake at 64 m is thousands of squares against `most_tiles` = 1024.
+ - Is 64 m the right square for good? It equals a sheet tile at the default 1 m cell. A config of 0.5 m cells gives 512-voxel tiles, which are not whole squares, and `release` would refuse them. Either fix the square at the smallest tile ever wanted, or let the source take its square from the sim at start.
+ - Should the release state be saved with a session? Nothing in the files read persists edits or anything else of a run. If saves come, the standing set must be saved with the sheets and re-applied before the streamer starts, never through the world cache.
+ - The y-extent of the rebuild box comes from `region_bounds`, widened by what a 16 m sampling cannot see (alpine.rs:1733-1771). Is it worth having the sim pass its tile's own lowest ground to tighten it? The `settle` line of the release test answers that: regions built again per square.
+ - `--stream-test` with `LV_TEST_ROUND_TRIP` already fails without any of this (main.rs:870-882). Until that is understood, a release test that moves the camera away and back cannot be told from that fault, so the test in step 14 releases under a settled camera only.

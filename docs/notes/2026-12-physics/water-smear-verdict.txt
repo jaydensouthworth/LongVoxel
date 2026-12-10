@@ -1,0 +1,197 @@
+CHECKED
+ * [plausible] 1. Shadows on the tree's water gated by the bed's normal
+   WHY: The code is as claimed. crates/voxel-engine/shaders/trace.comp:531-548 (cited as 524-541; commit 22a4e6d added 7 lines above it) lights a ray through tree water by a texel on the surface, facing up. shade.comp:345 still gates the scatter's sun on the bed's normal, so shade.comp:93 adds full-sun scatter inside a shadow wherever the bed has n.y <= 0.7. That is a real bug, but two parts of the argument fail.
+(a) The rule is not a leftover from "when the texel was the bed's". The surface texel came with ca2030f (2026-12-07 01:48) and the rule with b2e1286 (21:45 the same day). Whoever wrote it saw stripes with surface texels already in place, more likely cause 10's two texels per place.
+(b) The screenshot does not show it. The 10-20 px soft dark areas lie on dry rock and soil too: the diagnosis' own crop /tmp/claude-1000/s/403788284916/scratchpad/l3.png, and /tmp/claude-1000/s/403788284916/scratchpad/sk_u4.png, where one soft band runs from the pool onto the rock. They are penumbra or smoke. A hard threshold on a normal cannot make a 20 px gradient.
+In under about 1.5 m of water the scatter is under a fifth of the pixel (alpine.rs:67), so the effect is confined to deep water over steep bed. It is not the dither, smear or blur.
+   BETTER FIX: Take the one-liner (0 ms), but in the same change as cause 10's cell fix. Then render the view b2e1286 was written for (the lake's shelving shore under the storm cloud) with and without --debug 6. If stripes return, they are the two-texel stipple, not the bed.
+ * [plausible] 2. Deep water follows its mirror image even when the image is 1% of the pixel
+   WHY: Code and arithmetic check out: shade.comp:112-131 (fres 0.05 and show 0.17 at 30 degrees; trans < 0.25 past 9.2 m of water), then resolve.comp:372-373 and 529 fetch by the image's distance. The conditions are narrower than stated:
+- shade.comp:121 needs `far != 0u`, so the mirrored ray must have met something.
+- 9.2 m is along the bent ray, about 7 m of depth at 30 degrees: the middle third of a 12 m crater, or deep lake under a mirrored mountainside.
+What smears there is whatever lies on the surface (shadows, debris).
+The fix as written, `fres * show > 0.3`, is the same test as `fres > 0.3`, because show is 1 above 0.08. On deep open lake at 13-19 degrees the image is 15-30% of a pixel that has no other detail. Following the surface there brings back, fainter, the dragged skyline that resolve.comp:374-381 records.
+   BETTER FIX: Use the diagnosis' own "middle rule" from the start, at shade.comp:129:
+  bool deep = max(trans.r, max(trans.g, trans.b)) < 0.25;
+  if (fres > (deep ? 0.15 : 0.3)) code = mirrorCode(dist + image);
+Measure both variants on a lake strafe at pitch -16 with a mountain mirrored, against --no-cb. 0 ms.
+ * [confirmed] 3. A flood's raise: rays that begin inside the risen water are not bent
+   WHY: trace.comp:302 (cited as 295) is `float from = hit.t <= tStart ? 0.0 : hit.t;` and the bend at 303-320 is skipped when from is 0. traceThrough then walks from the eye (svo.glsl:463-503). raystart.glsl:150 and 195 give the 2.5 voxel + 0.4% margin, and fluid.rs:217-223 raises four voxels at a time. So the mechanism is certain.
+It lasts one round after each raise, no more. Once a block holds one sample taken after the raise, the 3x3 and 16x16 minimum (raystart.glsl:175-191) starts the rest in air. At a sixteenth that is about a sixteenth of the pool showing the unbent look for 16 frames in every 35-51. It happens only while a level rises or voxel water runs in.
+Part 1 of the fix is right and costs nothing new: today's traceThrough from 0 is the same walk.
+Part 2 (start every ray through a hot box at the box's entry) is not "0.01 ms". Every ray through the box walks the whole box for as long as it is hot, which by cause 4 is the whole flood, in a trace pass of 1.7-1.9 ms. With part 1 in place it is not needed.
+   BETTER FIX: Part 1 only. In the sway pass, re-walk with traceSway from 0 (trace.comp:217).
+ * [confirmed] 4. Hot boxes: 96 frames of 59-65% fresh sample for everything seen through a changed box
+   WHY: renderer.rs:1057-1071, resolve.comp:401 and 415-416, and viewer.rs:991-999 are as claimed. The boxes are larger than the diagnosis says. What viewer.rs passes on are already Edited::reach boxes (fluid.rs:525, rubble.rs:239 and 388; edit.rs:825-827 adds one 16-voxel chunk under and two over). A 4-voxel raise therefore heats a slab 48 or more voxels tall and 1-2 m wider than the crater, and resolve tests 16 m past the hit.
+Fix (a) is weak where it matters. The pixels that visibly boil are those whose samples differ from each other with nothing changed: voxel grain of +-25% (trace.comp:509-513), edges, foliage. |cur - h| is over 0.10 there, so they keep `moving`. It only calms flat areas.
+Fix (b) is what resolve.comp:588-591 warns against ("an edge one pixel wide flickers"), applied to everything through the box for interval+8 of every 35-51 frames.
+   BETTER FIX: Cut the heat at its source.
+1. Give the renderer the chunks changed, not their reach. At viewer.rs:998 and 1014:
+  renderer.note_changed_box(lo.map(|v| v + 16), hi.map(|v| v - 16)); // reach's inverse: the chunks the change is in
+The slab is then a third as tall. A far cell coarser than a chunk at the box's rim fades in at 4% instead; check that this is not seen.
+2. Count the heat from when the rebuilt blocks land, for one round (interval + 8 frames), not 96 frames from the request. This needs stream.rs to say which rebuild landed.
+Measure with --flicker 64 at rest on a flooding crater, before and after. 0 ms in shaders.
+ * [confirmed] 5. The mirror path assumes one level surface: holes on a rising flood or a stepped sheet
+   WHY: I traced the loop by hand through resolve.comp for a pixel on one tread whose four samples lie on the next:
+- Untraced: the level at 515-528 is the neighbours', the test at 291 fails against its own true depth, the fallback at 553-571 cannot help (its depth lies between the four), so it becomes the mean of four and a hole (605-617).
+- Traced out of turn the next frame: tPrev is now last frame's wrong estimate, so 291 fails again and it is one raw sample (430-433).
+- Repeat, at rest, for ever. Hole rays go up to HOLE_CAP.
+The same happens to water seen between blades or trunks (mirrorlist.comp:124-127 knows that pixel). The 4-voxel flood arithmetic (within about 180 m) is right.
+It needs code > 0, meaning a look under about 13 degrees with something mirrored: any stream more than about 7 m from a standing eye.
+The renders in the scratchpad do not demonstrate it. In /tmp/claude-1000/s/403788284916/scratchpad/w_still.png the mean deviation of each pattern phase from its neighbours is under 0.1/255 over the water, so there is no picture-wide lattice at that view. It has to be confirmed by the hole count.
+The proposed fix ("a sheet never asks for the mirror path") also strips level sheets, including the lake-sized sheets the user wants with the lake's look. It leaves the tree-water cases (blades, trunks) untouched.
+   BETTER FIX: An image crosses the screen differently from its surface only while the camera travels, so take the mirror path only then.
+resolve.comp:372, traced:
+  if (tImage > 0.0 && pc.tops.z > 0.0) {
+      h = fetchMirror(dir, tEst, tImage, pixCenter, res, motion);
+      // (no such water where the image was - a step, a level that rose: what the surface showed, before nothing)
+      if (h.a < 0.0) h = fetchHistory(dir, tEst, pixCenter, res, motion);
+      else { /* raise motion to the surface's, as lines 382-386 */ }
+  } else h = fetchHistory(dir, tEst, pixCenter, res, motion);
+resolve.comp:529, untraced (keep 515-528, so the pixel still gets its own depth):
+  bool travels = pc.tops.z > 0.0;
+  if (travels) h = fetchMirror(dir, tFirst, tImage, pixCenter, res, motion);
+  if (h.a < 0.0) h = fetchHistory(dir, tFirst, pixCenter, res, motion);
+  if (h.a >= 0.0 && travels) { /* the clamp of 540-544 */ }
+At rest and in a turn, fetchHistory's rule (b) (resolve.comp:140-162) accepts any surface that still covers the pixel, which is how every stepped thing on land settles, and it reads through the cubic. This also ends the clamp wearing the image while the streamer uploads (cause 8).
+Cost: 0 ms at rest (one read); a second fetch only for failures in travel.
+Confirm with --debug 2 "hole rays" at rest on a spring's stream at pitch -8, before and after.
+ * [confirmed] 6. Sheets: nothing tells the picture a sheet has moved
+   WHY: viewer.rs:1050-1056 only calls set_sheets. sheet.comp:264 clears the depth's low bit. resolve.comp:138-162 accepts the history and 416-427 gives 4% a sample at rest. 25 samples at 4, 8 or 16 frames each is 0.36, 0.71 or 1.43 s at 280 fps, as stated. A stream's front seen from a still camera fades in and drains as a ghost.
+The fix is sound in design, with two gaps:
+- A level tile (sheet.comp:139-153) reads no cell, so a pond rising as one surface is never flagged.
+- GAS_FRESH on a surface whose mirror has pixel-fine detail will flicker for the 20 frames. That is tolerable only if flags are set on voxel changes alone, which needs cause 7's dead band.
+   BETTER FIX: As proposed, plus the flag for a level tile in the map's word (voxel-engine/src/sheet.rs:200; sheet.comp:139 already reads `here.a` as bits). Do it after cause 5's change: until then a moving sheet at a flat look is holes whatever is flagged.
+ * [confirmed] 7. Sheets: puddle stipple of thin sheets, steps flipping at the rounding, risers that mirror nothing
+   WHY: Risers are confirmed and are the plainest fault in the renders there are. sheet.comp:201-210 sets top = false, so shade.comp:97 and mirrorlist.comp:81 give no sky or image. /tmp/claude-1000/s/403788284916/scratchpad/w_still.png shows them as dark stripes between bright treads (crop: /tmp/claude-1000/s/403788284916/scratchpad/sk_s1.png).
+The rest is from code only:
+- voxel-sim/src/sheet.rs:718 shows any depth > 0.
+- The ground is a mean of quarter-metre tops quantised to 4 voxels (voxels.rs:351, 398-405).
+- A tile is re-sent on 0.2 mm of change (sheet.rs:464, 484-487).
+Two problems with the fix:
+- The dead band stops the flicker in time but not the still speckle. Its cause is that a cell's ground is +-2 voxels from the real ground, and SHOW_M = 0.03 is under that error.
+- The shots() sketch recomputes every wet tile on every extract (about 1M cells at 240 tiles, 60 times a second on the simulation's thread).
+   BETTER FIX: - Do the riser line first (`top` for a riser under 2.5 voxels): 0 ms, and it removes the stripes.
+- Keep the gate `s.version != t.version` (sheet.rs:714) in front of the dead-band pass.
+- Put the margin at about 2 voxels (SHOW_M about 0.12), or have sheet.comp:254 compare with the cell's own depth sent beside its top.
+- Judge the speckle on a render of a stream's edge before and after.
+ * [plausible] 8. Reflections in motion: ripples finer than the ray gap, history from another ripple, four taps every frame
+   WHY: The facts hold: water.glsl:26-47 (fade against one pixel's reach), resolve.comp:269-304 (four taps, bilinear), 539-545 (clamp), renderer.rs:1196, and shade.comp:102 against mirror.comp:120-129. The old screenshots in /home/jayden/Pictures/Screenshots/waterbugs show the lattice at mirrored edges.
+Fix (a) makes the shape of the surface depend on the tracing rate. The governor changes rate with load, so ripples would come and go as it does, every mirror history on the lake would be void each time, and a still at a quarter would differ from a still at a sixteenth. That goes against "still at rest".
+Fix (b) fits the user's bar (follow at once, some noise allowed), but it is a 4-px picture while moving and does nothing on stepped water, where `own` fails.
+   BETTER FIX: Do the cheap things first: the mirror path only while travelling (cause 5), a finer distance code (cause 9), and the cubic in fetchMirror (see missed). Then re-measure before (b).
+If (a) is still wanted, fade against a fixed 4 px at every rate, so the water is one thing whatever the governor does, and A/B that against the lake's present look.
+ * [plausible] 9. Mirror bookkeeping: stamps that stay at the pixel, six bits of image depth, hints from another piece of water
+   WHY: All as claimed:
+- resolve.comp:345-350 reads the stamp at the pixel; shade.comp:167 writes it and nothing carries it.
+- frame.glsl:195-203 codes 8 m x 1.16^code with code >= 1, so the floor is 9.28 m and the step +-7.7%.
+- renderer.rs:304 is R16_SFLOAT.
+- mirrorlist.comp:119-131 and 161-196 take hints from another piece of water. CLEAR_TURNS is 48 (svo.glsl:253), so a walk not done is taken up from what other water left at that pixel.
+These act only while the camera travels. The 9.3 m floor bites on near water: a sheet or a shore within 9 m of path has its image followed at up to twice its true distance.
+   BETTER FIX: (a) No new image format is needed for the floor. In frame.glsl:196-202 use 1 m x 1.13^code, and 63 above 1.9 km (under 0.05 px of parallax a frame there). 0 ms.
+(b) No extra read is needed. Carry the code in bits 1-6 of the pattern ray's depth, as gas has bit 0:
+- trace.comp:174 and sheet.comp:264 clear `~127u`.
+- shade.comp ORs `uint(code) << 1` beside its gas bit (shade.comp:384-386).
+- The untraced pixel takes the code of the sample that gave its level (resolve.comp:520-523), from values it has already read.
+tNear already drops six low bits (frame.glsl:298). The depth error is 2^-17, about 0.03 voxel at 3000.
+(c) As proposed: measure with LV_NO_MIRROR_HINT=1 first.
+ * [confirmed] 10. The water's lighting texels: three samples while travelling, two texels for one place
+   WHY: trace.comp:541 and 584 (cited as 532-536 and 577) and lightcache.glsl:125-127 are as claimed. The second half matters more than the diagnosis says, because it acts at rest.
+litAt lies on the plane between two cells (trace.comp:544-549). At 18,000 voxels up a float is 0.002 voxel coarse, so floor() names the cell above or below by chance, ray by ray. Each of the two texels has its own 24 (or 3) samples. In partial shade they differ by sampling noise, and which one a pixel gets changes with the jitter. The result is a two-valued stipple finer than a voxel, on water only; land has one texel per face.
+That is a better candidate than cause 1 for the stipple in the tree's shadow in the screenshot, and for the "contours" b2e1286 chased. It also doubles near water's lighting work.
+The proposed `litAt + dir * 0.5` moves only 0.5 x |dir.y| down: 0.02 voxel at a 2-degree look, ten times the rounding and no more.
+   BETTER FIX: trace.comp:547:
+  // (the cell from half a voxel inside the water: the point lies on the face between two cells,
+  // and which of them a ray's arithmetic names is chance)
+  vec3 inside = litAt + (clearTop ? vec3(0.0, -0.5, 0.0) : dir * 0.5);
+  cellMid = (floor(inside / s) + 0.5) * s;
+`full` for near water is as proposed. It is paid from the refinement budget, so far texels refine more slowly while flying over water: look at --debug 5 in flight.
+ * [plausible] 11. One history for two layers (faint image, refracted bed)
+   WHY: shade.comp:123 and 136 mix the image in below the 0.3 threshold, and trace.comp:456 makes the surface what history follows. Both are as claimed. No fix was given to check.
+The bed half is the only mechanism listed that acts on a clear pool seen steeply from a moving camera, which is the user's crater view. By my own estimate, with 2 m of water at 20 m and 10 m/s, the bed is carried about 10% wrong, some 3 px over 16 frames at a sixteenth.
+   BETTER FIX: A design note, not verified by a render. For clear shallow tree water the bed's image lies on the eye's ray at `dist + clearMetres(word) / n`, with n from f0 as at trace.comp:313-314. By Snell's law the sine ratio is 1/n at every angle. The stamp's code could therefore say "bed at X" where the bed is most of the pixel (max(trans) > 0.5, fres < 0.15). That needs cause 9's finer code and a bit to skip the clamp of resolve.comp:539-545 for it.
+ * [refuted] 12. Untraced water that is not mirror-coded guesses its depth from the nearest of four samples
+   WHY: The guess exists (resolve.comp:495-498, 547) and is about 6% off under 6.5 degrees. The conclusion does not follow from it.
+When sameSurface fails the pixel goes to rule (b). There `slid` (resolve.comp:156-161) is the same history ray reprojected at two depths 6-10% apart, which is the parallax per frame x 0.06-0.1 x 4. It passes 1 only above about 3-4 px of parallax a frame at that depth, roughly 1,000 px/s: a fast strafe within a few tens of metres.
+"Far across a lake" the parallax is a fraction of a pixel, trust stays near 1, and there is no hole.
+Nor is it water's alone: any flat ground is guessed the same way.
+   BETTER FIX: Nothing to do for this alone. If cause 9(b) puts the code in the depth's low bits, a non-zero code already says "level top of clear matter".
+ * [confirmed] 13. No sheet is ever told of a dig
+   WHY: scene_sim.rs:216-225 calls physics, gas and fluid::disturbed or disturbed_ball. fluid::world_changed (fluid.rs:531-535) has no caller outside tests. rubble.rs:386 calls flow.disturbed alone. As the diagnosis says, this is not the reported symptom.
+The fix is worse than "to think over". Sheeted::step arms a tile that is not there whenever liquid is within 4 m of the box (voxel-sim/src/sheet.rs:650-659), with the lake's cells fixed. Every blast at the shore, which is the user's own test, would then start a sheet running from the lake into the crater beside fluid.rs's flood of the same hollow. It would also pay an arming per dig.
+   BETTER FIX: Until one of the two owns a hollow, find again only tiles already armed. Add the proposed call in Change::apply, and at voxel-sim/src/sheet.rs:651 make it `if !there { continue; }`.
+
+MISSED
+ * Near water's reflection goes soft whenever the camera moves, a pure look-around included
+   EVIDENCE: fetchMirror resamples with four bilinear taps every frame (resolve.comp:295-303). The note at 266-268 says a mirror image on rippled water "has no fine detail to lose". That is true of a far lake, not of a pool or sheet at one's feet, where the image is a sharp picture. Lines 196-200 of the same file say what bilinear every frame does to a picture.
+In a turn camDelta() is 0 (reproject.glsl:18-20), so the image moves exactly as its surface does and the mirror path buys nothing.
+After stopping, the worn history is replaced at 4% a sample: 0.36-1.43 s.
+/tmp/claude-1000/s/403788284916/scratchpad/w_turn.png beside /tmp/claude-1000/s/403788284916/scratchpad/w_still.png (rendered earlier by another agent; flags unknown) is consistent with this, not proof of it.
+   FIX: Turns are covered by the `pc.tops.z > 0.0` gate under cause 5: fetchHistory's cubic, 0 ms.
+For travel, move fetchHistory's taps (resolve.comp:205-259) into `vec4 historyTaps(vec2 pp, ivec2 hi, ivec2 nearest)` and have fetchMirror return it in place of lines 295-303. That is three more reads for mirror-coded pixels in travel only. By the file's own figure (0.01-0.02 ms a read over the whole picture) it is at most 0.02-0.05 ms with the view full of water.
+A/B fine contrast on a lake flight. If the far lake is better bilinear, choose by whether a voxel of the surface is wider than a pixel.
+ * Near the eye the ripples are smooth below the voxel: the mirror is a picture pulled about like paint
+   EVIDENCE: water.glsl:26-47 takes the slope at the exact point. A slope of +-0.03 turns the mirrored ray +-0.06 rad, about 75 px. Inside one voxel of surface 30 px wide the image is therefore a continuous warp.
+/tmp/claude-1000/s/403788284916/scratchpad/w_still.png shows the marbled swirls with the camera at rest (crops: /tmp/claude-1000/s/403788284916/scratchpad/sk_s1.png and /tmp/claude-1000/s/403788284916/scratchpad/sk_s2.png). It is a still frame, so the cause is not temporal.
+It reads as smear, it is the one thing in the frame that is not blocky, and every jittered sample of it at a sixteenth is another piece of it, which reads as dither in motion.
+   FIX: A change of look: put it behind pc.atmo.w (LV_KNOB) first. In water.glsl:
+  vec3 waterNormal(vec3 p, vec3 dir, float dist) {
+      float pixel = dist * (2.0 * pc.params.x / pc.params.w);
+      float grain = pixel / max(-dir.y, 0.02);
+      // Where a voxel of the surface is wider than a pixel it is one facet of the mirror:
+      // one slope all over it, as it is one colour.
+      bool facet = pixel < VOXEL_M;
+      vec2 at = facet ? (floor(p.xz / VOXEL_M) + 0.5) * VOXEL_M : p.xz;
+      vec2 g = rippleSlope(at, facet ? max(grain, VOXEL_M) : grain);
+      return normalize(vec3(-g.x, 1.0, -g.y));
+  }
+shade.comp:102 and mirror.comp:129 then agree on the slope whatever the jitter. The far lake is unchanged. 0 ms.
+ * Water under the last of a blast's smoke and dust is resolved as gas
+   EVIDENCE: shade.comp:380 marks a sample as seen through gas from 1.5% of veil, all or nothing. resolve.comp:426 then gives it at least 30% of every jittered sample at rest, and 577-604 clamp the untraced pixels beside it to four samples 4 px away.
+Flooded craters are looked at seconds after the blasts that made them. A pool's grainy bed and its shadows then shimmer and soften under a veil too thin to see. The user's screenshot is that scene.
+   FIX: Weigh it by how much the gas took.
+shade.comp: `throughGas = 2.0 + 0.5 * gasTook;`, and set the depth's bit only above 0.1.
+resolve.comp:393-394 and 426:
+  float rest_ = ray.a - (throughGas ? 2.0 : 0.0);
+  bool sw = rest_ > 0.75;
+  float took = throughGas ? (rest_ - (sw ? 1.0 : 0.0)) * 2.0 : 0.0;
+  ...
+  if (throughGas) aMin = max(aMin, GAS_FRESH * smoothstep(0.0, 0.3, took));
+Confirm with LV_NO_GAS_DRAW=1 (viewer.rs:1044) on the same blast and flood: if the pool calms, it is this. It belongs with the smoke work. 0 ms.
+ * Every raise of a flood makes a new plane of lighting texels
+   EVIDENCE: The surface texel's key holds its height (trace.comp:547-557). A level 4 voxels higher is all new texels. Each starts blank or from a coarser parent (trace.comp:568-583) and is lit a few samples at a time. During a flood that happens 5-8 times a second (fluid.rs:217-223), so the shadows on a rising pool are noise for some frames after every raise, with a burst of lighting requests each time. This is read from code only.
+   FIX: Seed a new surface texel from the one it rose from. In the `claimed` block at trace.comp:568, before the coarser parents:
+  if (clearT > 0.0 && !seeded) for (int k = 1; k <= 4 && !seeded; k++) {
+      uint ps = lcFind(q - ivec3(0, k, 0), lvl | (face << 5) | (tree << 8));
+      if (ps == LC_NONE) continue;
+      uvec2 pv = lcValue(ps);
+      if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
+          LC_X(slot) = pv.x;
+          LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
+          seeded = true;
+      }
+  }
+Cost: up to four lookups, at claims only. Confirm with --debug 6 on a flooding crater under trees, frames just after a raise.
+
+NOTES
+Nothing was built or run. Verdicts come from reading the code, the git history, the user's screenshot and two renders already in the scratchpad (w_still.png and w_turn.png, a spring's sheet in a meadow, made by another agent at 18:48 with unknown flags). The diagnosis says nothing was rendered; those two files are the best evidence there is and it did not use them.
+
+**The screenshot is not evidence for cause 1.** The user wrote that they "also realized" the water problem while typing; the picture was attached for the frozen debris. At 6x (/tmp/claude-1000/s/403788284916/scratchpad/sk_u4.png) the pools are smooth teal with soft penumbra that runs on across dry rock.
+
+**What I would act on first:**
+1. The mirror path. Use it only while the camera travels, with a fallback to the surface's history (the fix under cause 5); the 1 m code floor (9a); the cubic in fetchMirror. All about 0 ms, and they cover the dither, blur and holes of causes 5, 8 and 9 for both waters.
+2. Sheets: risers that mirror (7), then the moving flag (6).
+3. Floods: the re-walk of cause 3 part 1, and smaller, shorter heat (4).
+4. Lighting: the cell fix of cause 10 together with the one-liner of cause 1.
+
+Reject as written: 3 part 2, 4(b), 5's "sheets never mirror", 8(a), and 13 without the armed-only guard.
+
+**Which water the user means is not decidable from the code.** Three headless views would split it, each at --sixteenth with LV_SIM_EVERY=7, reading --flicker 64 and the --debug 2 "hole rays" count:
+- the lake's shore from eye height: at rest, `--path turn:0.05`, and a strafe;
+- a spring's stream seen at pitch -8;
+- a crater flooding.
+
+**Housekeeping.**
+- The diagnosis' trace.comp line numbers are 7 low since commit 22a4e6d; the other files match.
+- A separate review of sheets is at /tmp/claude-1000/s/403788284916/scratchpad/designs/wf_2bc_render_review.txt. It covers the unbent ray through a sheet (1.5-8 times the water at flat looks) and the bed's own texel under a sheet. Those are differences of look, not dither, and this diagnosis leaves them out.
+- My crops are the sk_*.png files in /tmp/claude-1000/s/403788284916/scratchpad.
