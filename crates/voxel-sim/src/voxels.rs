@@ -6,7 +6,7 @@
 //! whether or not anything is looking at it. What has been asked is kept,
 //! in chunks of 16³ voxels, for as long as there is room.
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 use voxel_engine::source::{RegionClass, VoxelSource};
@@ -498,7 +498,7 @@ impl WorldVoxels {
                 }
             }
         }
-        Window { base: k0.map(|k| k * CHUNK), n, chunks, any_solid, any_liquid, lying: None }
+        Window { base: k0.map(|k| k * CHUNK), n, chunks, any_solid, any_liquid, own_liquid: any_liquid, lying: None }
     }
 
     /// Is any voxel of the column over `p`, up to height `top` (voxels),
@@ -1067,35 +1067,34 @@ impl Lie {
 }
 
 impl Lying {
-    /// Of the voxel `c`, which is not solid and which the chunks say is
-    /// liquid or not (`own`): how much of a block `tall` voxels high
-    /// about its middle is in liquid (0..1), whether that is a sheet's,
-    /// and how the liquid over its cell runs.
+    /// Of a block `tall` voxels high whose middle is `y` voxels up, in
+    /// the column of the voxel `c` (which is not solid), `own` of which
+    /// (0..1) the chunks say is in liquid of the world's: how much of it
+    /// is in liquid, whether that is a sheet's, and how the liquid over
+    /// its cell runs.
     ///
-    /// The world's own liquid is there by the voxel - all of the block
-    /// or none. Of a sheet the surface is known, and the block is in it
-    /// as far as that stands up it: a voxel itself (`tall` 1) is in it
-    /// or not, the surface being drawn to the voxel; a larger block by
-    /// parts (see `physics`, where a body's weight is borne up).
+    /// Of a sheet the surface is known, and the block is in it as far
+    /// as that stands up it: a voxel itself (`tall` 1, about its own
+    /// middle) is in it or not, the surface being drawn to the voxel; a
+    /// larger block by parts (see `physics`, where a body's weight is
+    /// borne up).
     #[inline]
-    fn at(&self, c: IVec3, own: bool, tall: f32) -> (f32, bool, [f32; 2]) {
-        let all = if own { 1.0 } else { 0.0 };
+    fn at(&self, c: IVec3, y: f32, own: f32, tall: f32) -> (f32, bool, [f32; 2]) {
         let (x, z) = ((c.x - self.x0).div_euclid(self.cell), (c.z - self.z0).div_euclid(self.cell));
         if x < 0 || z < 0 || x >= self.n[0] || z >= self.n[1] {
-            return (all, false, [0.0; 2]);
+            return (own, false, [0.0; 2]);
         }
         let me = &self.cols[(x + self.n[0] * z) as usize];
         if (c.y as f32) < me.bed {
-            return (all, false, [0.0; 2]);
+            return (own, false, [0.0; 2]);
         }
-        if own && !me.gone {
-            return (1.0, false, me.run);
+        if own > 0.0 && !me.gone {
+            return (own, false, me.run);
         }
         if !me.sheet {
             return (0.0, false, me.run);
         }
-        let low = c.y as f32 + 0.5 - 0.5 * tall;
-        (((self.surface(c, x, z, me) - low) / tall).clamp(0.0, 1.0), true, me.run)
+        (((self.surface(c, x, z, me) - (y - 0.5 * tall)) / tall).clamp(0.0, 1.0), true, me.run)
     }
 
     /// The height the surface is drawn at over the column of voxel `c`,
@@ -1133,6 +1132,8 @@ pub struct Window {
     chunks: Vec<Arc<Chunk>>,
     pub any_solid: bool,
     pub any_liquid: bool,
+    /// (any in its chunks: the world's own, or put into the world)
+    own_liquid: bool,
     /// Liquid lying in sheets about it, if any has been laid over it.
     lying: Option<Box<Lying>>,
 }
@@ -1156,17 +1157,29 @@ impl Window {
     /// whether it is a sheet's.
     #[inline]
     pub fn in_liquid(&self, c: IVec3) -> Option<(u8, [f32; 2], bool)> {
-        self.immersed(c, 1.0).map(|(_, mat, run, sheet)| (mat, run, sheet))
+        self.immersed(c.as_vec3() + 0.5, 1.0).map(|(_, mat, run, sheet)| (mat, run, sheet))
     }
 
-    /// As [`Window::in_liquid`], of a block `tall` voxels high about the
-    /// middle of the cell `c`: first, how much of it is in the liquid,
-    /// 0..1 (none: `None`). In the world's own liquid it is all of it or
-    /// none, by the cell; in a sheet's, as far as the surface stands up
-    /// the block ([`Lying`]).
+    /// As [`Window::in_liquid`], of a block `tall` voxels high whose
+    /// middle is at `p` (voxels from the window's corner, anywhere in a
+    /// cell): first, how much of the block is in the liquid, 0..1 (none
+    /// of it, or its middle in something solid: `None`).
+    ///
+    /// By parts: as much of the block as the liquid's surface stands up
+    /// it. In the world's own liquid that is the voxels of its column
+    /// that are liquid, each for as much of the block as it holds; in a
+    /// sheet's, up to the surface as it is drawn ([`Lying`]). A block of
+    /// one voxel about a cell's middle is that cell: in, or out.
+    ///
+    /// (What a body's weight is borne up by, `physics`. All or nothing
+    /// by the middle voxel - as it was, for the world's own liquid - a
+    /// crate afloat had a whole layer of the points its volume is felt
+    /// at go in and out together, a sixth of its lift: it rocked on a
+    /// lake for as long as anyone looked, and never fell asleep.)
     #[inline]
-    pub fn immersed(&self, c: IVec3, tall: f32) -> Option<(f32, u8, [f32; 2], bool)> {
-        let own = match self.at(c)? {
+    pub fn immersed(&self, p: Vec3, tall: f32) -> Option<(f32, u8, [f32; 2], bool)> {
+        let c = p.floor().as_ivec3();
+        let mut mat = match self.at(c)? {
             (Chunk::Solid(_), ..) => return None,
             (Chunk::Liquid(m), ..) => *m,
             (Chunk::Empty, ..) => 0,
@@ -1177,9 +1190,30 @@ impl Window {
                 if (m.liquid[row] >> x) & 1 != 0 { m.mats[x + 16 * row] } else { 0 }
             }
         };
-        let Some(l) = &self.lying else { return (own != 0).then_some((1.0, own, [0.0; 2], false)) };
-        let (part, sheet, run) = l.at(c, own != 0, tall);
-        (part > 0.0).then(|| (part, if sheet { l.mat } else { own }, run, sheet))
+        // of the world's own: the voxels of the block's column, each for
+        // as much of the block as is in it (a block a voxel high too,
+        // wherever it is not just one voxel: a tile one voxel thick,
+        // in or out with its middle, was the last thing afloat on a
+        // lake that never lay still)
+        let mut own = 0.0;
+        if self.own_liquid {
+            let (lo, hi) = (p.y - 0.5 * tall, p.y + 0.5 * tall);
+            for y in lo.floor() as i32..=(hi.ceil() as i32 - 1) {
+                let part = hi.min(y as f32 + 1.0) - lo.max(y as f32);
+                let m = match self.at(IVec3::new(c.x, y, c.z)) {
+                    Some((Chunk::Liquid(m), ..)) => *m,
+                    Some((Chunk::Mixed(m), row, x)) if (m.liquid[row] >> x) & 1 != 0 => m.mats[x + 16 * row],
+                    _ => continue,
+                };
+                own += part / tall;
+                if mat == 0 {
+                    mat = m;
+                }
+            }
+        }
+        let Some(l) = &self.lying else { return (own > 0.0).then_some((own, mat, [0.0; 2], false)) };
+        let (part, sheet, run) = l.at(c, p.y, own, tall);
+        (part > 0.0).then(|| (part, if sheet { l.mat } else { mat }, run, sheet))
     }
 
     #[inline]

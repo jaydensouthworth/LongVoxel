@@ -227,6 +227,75 @@ fn wood_floats_and_stone_sinks() {
 }
 
 #[test]
+fn a_crate_afloat_on_the_worlds_own_water_comes_to_rest() {
+    // The crate of `wood_floats_and_stone_sinks`, looked at for longer.
+    // Its weight is borne up at 216 points, each standing for a block
+    // of it two voxels high. A point was in the water or out of it with
+    // its block's middle voxel, so a whole layer of them - a sixth of
+    // the crate's lift - went in and out together: twenty seconds on
+    // the crate was rocking still, at up to a quarter of a radian a
+    // second, and it never fell asleep. Borne up by as much of each
+    // block as is under the surface, it lies still with six tenths of
+    // it under.
+    let mut sim = sim(-64, 0);
+    let w = put(&mut sim, &wood_crate(), [0.0, 0.8, 0.0]);
+    let mut slept = None;
+    for k in 0..1800 {
+        sim.step();
+        if slept.is_none() && sim.world.get::<Sleep>(w).unwrap().asleep {
+            slept = Some(k as f32 / 60.0);
+        }
+    }
+    let (part, y) = (sim.world.get::<Soak>(w).unwrap().part, pose(&sim, w).pos.y);
+    println!("a crate let fall on a lake: asleep after {slept:?} s, {part:.3} of it under, its middle at {y:.3} m");
+    assert!(slept.is_some_and(|t| t < 20.0) && sim.world.get::<Sleep>(w).unwrap().asleep, "asleep after {slept:?} s");
+    assert!((part - 0.6).abs() < 0.02 && y > -0.25 && y < 0.05, "{part} of it under, its middle at {y} m");
+}
+
+#[test]
+fn a_thin_light_thing_afloat_lies_still() {
+    // A tile of snow, one voxel thick and four across (the scene's
+    // "tile": what a cloth is made of), let fall on a lake. All its
+    // lift comes on within its own thickness, and the lift was found
+    // where the tile lay at the start of a step and held through the
+    // step: it hopped on the water for as long as anyone looked, in it
+    // and out of it at a metre a second. Borne up as it will lie half
+    // a step on, it floats, four tenths of it under, and falls asleep.
+    //
+    // And as it will be turned half a step on: let fall askew and
+    // tumbling, and no longer hopping, it rocked where it floated at
+    // seven radians a second - the liquid rights what tips, and that
+    // too gained at every swing.
+    let mut sim = sim(-64, 0);
+    let tile = Arc::new(VoxelShape::cuboid([4, 1, 4], WOOD, 400.0));
+    let flat = put(&mut sim, &tile, [0.0, 0.5, 0.0]);
+    let askew = sim.world.spawn(
+        BodyBundle::new(tile.clone(), 0, DVec3::new(3.0, 0.9, 0.0), Quat::from_euler(glam::EulerRot::XYZ, 0.7, 1.3, 0.4))
+            .with_velocity(Vec3::ZERO, Vec3::new(3.0, 1.0, -2.0)),
+    );
+    let (mut slept, mut fastest) = ([None; 2], 0f32);
+    for k in 0..1800 {
+        sim.step();
+        for (i, e) in [flat, askew].into_iter().enumerate() {
+            let v = *sim.world.get::<Velocity>(e).unwrap();
+            if k > 600 {
+                fastest = fastest.max(v.lin.length()).max(v.ang.length() * 0.2);
+            }
+            if slept[i].is_none() && sim.world.get::<Sleep>(e).unwrap().asleep {
+                slept[i] = Some(k as f32 / 60.0);
+            }
+        }
+    }
+    for (i, e) in [flat, askew].into_iter().enumerate() {
+        let (part, y) = (sim.world.get::<Soak>(e).unwrap().part, pose(&sim, e).pos.y);
+        println!("a tile let fall on a lake{}: asleep after {:?} s, {part:.3} of it under, its middle at {:.1} mm", if i == 1 { ", tumbling" } else { "" }, slept[i], y * 1e3);
+        assert!(slept[i].is_some() && sim.world.get::<Sleep>(e).unwrap().asleep, "tile {i}: asleep after {:?} s", slept[i]);
+        assert!((part - 0.4).abs() < 0.05 && y.abs() < 0.04, "tile {i}: {part} of it under, its middle at {y} m");
+    }
+    assert!(fastest < 0.1, "from ten seconds on they go at up to {fastest} m/s (at their rims, turning)");
+}
+
+#[test]
 fn the_ground_dug_from_under_a_sleeping_body() {
     use voxel_engine::edit::Edited;
     // the same layers, with an edit layer over them

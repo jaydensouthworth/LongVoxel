@@ -845,7 +845,7 @@ fn unroll(contacts: &[Contact], bodies: &mut [Solid], borne: &mut Vec<f32>) {
 /// Lift and drag of the liquid a body is in - the world's own, in its
 /// voxels, or a sheet's laid over the window (`Window::lay`) - and the
 /// drag of the air.
-fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) {
+fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig, dt: f32) {
     b.lift = Vec3::ZERO;
     b.twist = Vec3::ZERO;
     b.drag = cfg.air_drag;
@@ -857,17 +857,32 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
         return;
     }
     let base = DVec3::new(win.base[0] as f64, win.base[1] as f64, win.base[2] as f64);
-    let org = (b.pos / VOXEL_M as f64 - base).as_vec3();
-    let rot = Mat3::from_quat(b.rot);
+    // It is borne up as it will lie half a step on, by the way it is
+    // going - not as it lies now. The lift is found once a step and
+    // held through it, and the deeper a thing is the more it is lifted:
+    // a spring, stepped forward from where it stands, that gains at
+    // every swing unless the liquid's drag takes more - which it does
+    // of a crate, and does not of a thin light thing, whose lift is all
+    // there within a voxel. (A tile of snow one voxel thick hopped on
+    // a pond for as long as anyone looked, a metre a second up and
+    // down, in the water and out of it. From half a step on, the swing
+    // neither gains nor loses by the stepping, and the drag ends it.)
+    // And as it will be turned half a step on, for the same reason:
+    // the liquid rights a thing that tips, and the same tile, kept from
+    // hopping, rocked at seven radians a second where it floated.
+    let org = ((b.pos + (b.lin * (0.5 * dt)).as_dvec3()) / VOXEL_M as f64 - base).as_vec3();
+    let rot = {
+        let w = b.ang * (0.25 * dt);
+        let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rot;
+        Mat3::from_quat(Quat::from_xyzw(b.rot.x + dq.x, b.rot.y + dq.y, b.rot.z + dq.z, b.rot.w + dq.w).normalize())
+    };
     let (mut force, mut torque, mut wet) = (Vec3::ZERO, Vec3::ZERO, 0f32);
     // Each of the points its volume is felt at stands for a block of it,
-    // so many voxels high. In the world's own liquid the block is in or
-    // out with its middle voxel; in a sheet's, whose surface is known,
-    // as much of it as is under that (`Window::immersed`). (All or
-    // nothing, a crate afloat has a layer of its points at the surface,
-    // a sixth of its lift on and off: it rocks there for as long as
-    // anyone looks, and never falls asleep - as it does on a lake's own
-    // water still.)
+    // so many voxels high, and is borne up by as much of the block as
+    // is under the liquid's surface (`Window::immersed`). (All or
+    // nothing with the block's middle voxel, a crate afloat had a layer
+    // of its points at the surface, a sixth of its lift, on and off: it
+    // rocked there for as long as anyone looked and never fell asleep.)
     let tall = sample_tall(&b.shape);
     // (how the liquid runs past it: summed over what of it is in liquid,
     // with where each part is from its middle - and how heavy the liquid is)
@@ -876,8 +891,7 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     let (mut sunk, mut sunk_at) = (0f32, Vec3::ZERO);
     for p in &b.shape.samples {
         let w = rot * *p;
-        let cell = (org + w / VOXEL_M).floor().as_ivec3();
-        let Some((share, mat, u, sheet)) = win.immersed(cell, tall) else { continue };
+        let Some((share, mat, u, sheet)) = win.immersed(org + w / VOXEL_M, tall) else { continue };
         // (a sheet whose keeper has not said what it is of: water)
         let rho = if mat == 0 { 1000.0 } else { matters.0[mat as usize].density };
         let f = -cfg.gravity * (rho * b.shape.sample_volume * share);
@@ -984,7 +998,7 @@ fn wet_part(pos: DVec3, rot: Quat, shape: &VoxelShape, win: &Window) -> f32 {
     let org = (pos / VOXEL_M as f64 - base).as_vec3();
     let rot = Mat3::from_quat(rot);
     let tall = sample_tall(shape);
-    let wet: f32 = shape.samples.iter().filter_map(|p| win.immersed((org + rot * *p / VOXEL_M).floor().as_ivec3(), tall)).map(|l| l.0).sum();
+    let wet: f32 = shape.samples.iter().filter_map(|p| win.immersed(org + rot * *p / VOXEL_M, tall)).map(|l| l.0).sum();
     wet / shape.samples.len() as f32
 }
 
@@ -1164,7 +1178,7 @@ fn step(world: &mut World) {
             sc.windows.push(None);
             continue;
         }
-        immerse(b, &win, &matters, &cfg);
+        immerse(b, &win, &matters, &cfg, dt);
         if b.part > 0.0 || win.sheeted() || was.is_some() {
             // A body going into a sheet shoulders the liquid aside: by
             // as much more of it as is in the sheet than a step ago,
