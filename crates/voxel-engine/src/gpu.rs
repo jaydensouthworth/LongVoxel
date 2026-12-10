@@ -324,7 +324,9 @@ impl Gpu {
             width,
             height,
             vk::Format::D32_SFLOAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            // (and to read from: the gases are laid over what is drawn
+            // into it - gas.rs)
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
         )
     }

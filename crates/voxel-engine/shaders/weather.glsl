@@ -77,287 +77,317 @@ float cloudWet(vec3 p) {
 
 // ---- gases ----------------------------------------------------------------
 //
-// A puff of gas, drawn as voxels: the simulation has how much of it there
-// is in each cell of a coarse grid (voxel-sim, gas.rs); what is drawn is
-// finer cubes - a quarter of a cell at most, coarser the farther off, as
-// the world's own detail is - gathered into billows: lumps of cubes a
-// metre or so across, in larger ones, with a thin veil between. Where
-// the gas is thick the billows are all of it, a mass with faces; where
-// it thins they are fewer and fainter, and part. Which cubes are of a
-// billow is by where they are in the world, smoothly from place to
-// place.
-//   (Each cube was there or not by a number of its own, at first, as
-// likely as there was gas for: thick smoke a stipple of cubes and gaps,
-// thin smoke a scatter of specks, and where a cell was taken as veil
-// beside one taken cube by cube, a straight edge - a dither, and what
-// it was said to look like.)
+// Smoke and dust (voxel-sim, gas.rs): how much there is in each cell of
+// four grids about the eye - cells of a metre, of three, nine and
+// twenty-seven -
+// every kind of gas together. Of each cell: what a metre of the gas in
+// it hides, how much of the sun reaches it - both as they are and as
+// they were a step ago - and its colour (this crate's gas.rs).
 //
-// Laid over what a ray shows, as the clouds are, sample by sample: so a
-// puff ends exactly where that sample's own ray met the world, is in
-// what the water mirrors, and is steadied from frame to frame with the
-// rest of the picture. (It was drawn onto the finished frame at first,
-// every pixel every frame, cut off at the frame's depth for the pixel -
-// which for a pixel not traced that frame is a guess from its
-// neighbours, different every frame: a puff shimmered round every tree,
-// 0.11% of the picture changing by more than 8/255 a frame at rest. With
-// each such pixel's own ray walked through the world to settle it,
-// 0.044%, and 2.3 ms of a frame for a blast's smoke among trees.)
+// They are a picture of their own, made every frame from the gas as it
+// stands (gas.comp) and laid over the finished frame (gas.frag): thick
+// gas as cubes anchored in the world, with faces, in lumps that drift
+// with it; thin gas, and the air about and between the cubes, as a veil
+// with no edges of its own. What is here is what those two read the gas
+// by - and the veil a mirror's ray is given of it (`gasAffine`), which is
+// all of it that is still laid over a traced sample: the lake's image of
+// a plume.
+//   (It was laid over every traced sample, at first, as the clouds are -
+// so as to end exactly where each sample's own ray met the world, and
+// be steadied from frame to frame with the rest of the picture. But a
+// puff is never the same from one frame to the next, and a picture
+// traced a sixteenth at a time shows each pixel as of its own last
+// sample, carried on by the depth of the ground behind the puff: the
+// smoke smeared with the background when the eye moved, stood as the
+// pattern the pixels are traced in, was left in history where the gas
+// had gone, and made what was seen through it shimmer. And before
+// that it was drawn onto the finished frame every pixel every frame, as
+// now, but cut off at the frame's depth for the pixel by a walk that
+// decided cube or veil cell by cell - 2.3 ms of a frame, and squares
+// the size of the cells. Now the walk through the cells is made for a
+// sixteenth of the pixels, reads the gas smoothly and decides nothing;
+// each pixel's own depth cuts what it found; and only where that says
+// the gas is thick are cubes looked for, a few steps of the pixel's own
+// ray.)
+//   (A grid to each kind of gas, at first, walked one after another and
+// laid over one another - the kind there was most of in front: see
+// voxel-sim's gas.rs, `GasShot`.)
 
-// The puffs' grids, side by side along x. Of each cell: r = the square
-// root of its density (of what a full byte stands for), g = how much of
-// the sun's light reaches it, b = whether it or a cell beside it holds
-// enough to be seen, a = the most (as r) that it or any cell beside it
-// holds. Read cell by cell, and smoothly from cell to cell.
-layout(binding = 29) uniform sampler3D gasVol;
+// The grids, side by side along x: the cells of grid g in the image's
+// slot g, their tints four slots on. Read smoothly from cell to cell.
 layout(binding = 30) uniform sampler3D gasSmooth;
 
 const vec3 GAS_GRID = vec3(48.0, 40.0, 48.0);
 const float GAS_SLOTS = 8.0;
-// A puff is billows - cubes that are there, in lumps - and a thin veil
-// between them. Of what the gas at a place would hide, this share is
-// the veil's where there are billows.
-const float GAS_HAZE = 0.22;
-// The billows are no fewer than this share of the cubes, however thin
-// the gas (each the fainter for it), and all of them where a cube of the
-// gas alone would hide most of what is behind it.
-const float GAS_FEWEST = 0.1;
-// What a cube of the gas would hide, as an exponent, where billows begin
-// to show and where they have their full share. Below the first there
-// is the veil alone: where a cell and all those beside it hold less, a
-// ray takes the cell in one piece and goes on.
-const float GAS_SHOWS = 0.004, GAS_FULL = 0.014;
-// A ray takes this many cubes of a puff one by one, where there are
-// billows; what lies deeper it takes a cell at a time, as veil, the
-// billows fading into that over the last few. What is seen of a puff's
-// shape is its near side; behind that the billows only add up, to much
-// what the gas spread evenly would hide - and were most of what a puff
-// cost, a ray going hundreds of cubes through one.
-const float GAS_DEEP = 12.0, GAS_DEEP_FADE = 5.0;
+const vec3 GAS_TINTS = vec3(4.0 / GAS_SLOTS, 0.0, 0.0);
+// What is drawn of a grid is what lies within this many of its cells
+// from the eye, each way: that much is in the grid wherever the eye
+// stands in the step the grid's corner moves by (four cells). From this
+// share of that on it hands over to the next coarser grid, which holds
+// the same gas: over a band, the one fading as the other comes.
+//   (Each grid was drawn to its own sides, and the coarser from where the
+// finer ended: a wall in thin smoke that jumped four metres as the eye
+// crossed a line.)
+const vec3 GAS_REACH = vec3(20.0, 16.0, 20.0);
+const float GAS_HAND = 0.8;
+// A ray is let go when this much still shows through what it has passed
+// - and that much is taken off every ray. (Let go at a twentieth with
+// the twentieth left in, what showed through thick smoke was whatever
+// the walk's last step had happened to leave: a tiling of the cells.)
+const float GAS_LEFT = 0.01;
 
-// Where the billows are: a number from 0 to 1 at each place, smooth from
-// place to place - lumps a metre or so across in larger ones of four -
-// and drifting upward. A cube is one of a billow where there is gas
-// enough for the number at its middle: the thicker the gas, the more of
-// the lumps are there, and where it thins they shrink and part and are
-// gone lump by lump. (A cube was there or not by a number of its own, at
-// first, unlike its neighbour's: thick smoke a stipple of cubes and gaps,
-// thin smoke a scatter of specks - a dither, whatever else was done to
-// it.)
-// (Waves through one another, a few to the lump: the eight numbers at the
-// corners of a lattice, blended, were sixteen hashes a cube and twice
-// what the pass cost. `at`: metres of the world, less than 64 - its
-// waves fit that; `vox`: the cube's edge - cubes as large as the small
-// lumps take the large ones alone.)
-float gasWaves(vec3 p) {
-    return dot(sin(p), cos(p.yzx));
-}
-float gasBillow(vec3 at, float vox) {
-    // (They could drift upward with the gas, by the clock in gasN.y:
-    // not until it has been looked at in motion. As it is the gas moves
-    // through them.)
-    float rise = 0.0;
-    vec3 a = (at - vec3(0.0, rise, 0.0)) * (6.2831853 / 4.0);
-    float big = gasWaves(a + 1.3 * sin(a.zxy * 0.5));
-    if (vox > 0.6) return 0.5 + 0.3 * big;
-    vec3 b = (at - vec3(0.0, rise * 1.6, 0.0)) * (6.2831853 / 1.28) + vec3(1.7, 4.1, 2.9);
-    return 0.5 + 0.2 * big + 0.13 * gasWaves(b + 0.8 * sin(a.yzx));
+// A cube of gas is there where a metre of the gas at its middle hides
+// more than the lumps ask at that place: something between these two
+// (exponents), by a field of lumps that drifts with the gas. Under the
+// first there are no cubes at all - thin smoke is veil; over the second
+// every cube is there - a mass with faces.
+const float GAS_CUBE_LO = 0.12, GAS_CUBE_HI = 0.7;
+// Where there are cubes at all they are no fewer than this share of the
+// places there are for them: the least is asked over that much of the
+// field. Smoke that thins does not end as a scatter of lone cubes - nor
+// does a ray go through cube after cube that is not there, looking for
+// the one in fifty that is.
+const float GAS_FEWEST = 0.25;
+// The gas is looked at for a cube up to half this far from the cube's
+// middle, each way (metres; four times it for the coarser cubes): the
+// depth of the billows.
+const float GAS_WARP = 2.6;
+// ... and it comes by degrees: all there once the gas hides this share
+// more than is asked.
+const float GAS_RIM = 0.2;
+// A cube is at least this many pixels across: a quarter of a metre while
+// that is so many, then half a metre, and so on up to four metres -
+// chosen for each cube by how far off its own middle is (`gasCube`).
+//   (One size to a grid, at first, by how near the nearest gas in the
+// grid was: every cube of every plume doubled in one frame when a nearer
+// puff faded out, or the eye came within 62 m.)
+const float GAS_CUBE_PX = 8.0;
+const int GAS_CUBE_SIZES = 4;
+// What a cell of a wide grid holds is the gas of a plume narrower than
+// the cell, spread through it: for whether a cube of it is there, a
+// metre of it is taken to hide this many times what the cell says - by
+// the grid, the finest first. (Judged as the cells say, a blast's smoke
+// was a mass of cubes from sixty metres and a faint blur from a hundred
+// and fifty, where its fifteen metres are two cells of nine.) What the
+// veil hides is not touched by it: that is the gas's own.
+const float GAS_CUBE_GAIN[4] = float[4](1.0, 1.25, 2.5, 5.0);
+// How the sun's light comes off a cube's face: so much whichever way the
+// face lies (x), and so much more as it faces the sun (y).
+const vec2 GAS_FACE = vec2(0.40, 0.50);
+// No cubes nearer the eye than x of their own edges; all of them from y
+// on. Inside a cloud it is fog. (A cube an arm's length off is a square
+// hundreds of pixels across, and the whole picture stepped as the eye
+// crossed one's face.)
+const vec2 GAS_NEAR = vec2(6.0, 16.0);
+
+// Where the cells of grid g are read for the place p (m from the eye).
+vec3 gasUvw(int g, vec3 p) {
+    vec3 c = (p - pc.gasLo[g].xyz) / pc.gasLo[g].w;
+    return vec3((GAS_GRID.x * float(g) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
+                c.y / GAS_GRID.y, c.z / GAS_GRID.z);
 }
 
-int gasLeast(vec3 v) {
-    return v.x <= v.y && v.x <= v.z ? 0 : (v.y <= v.z ? 1 : 2);
+bool gasHas(int g) {
+    return pc.gasUpto[g].x > pc.gasFrom[g].x;
 }
 
-// What the puffs do to what is seen along `rd` from `origin` (m), of
-// something `len` metres along it: as `cloudAffine`, and laid over what
-// that has made of it (a puff is nearer than the clouds).
-//   `billows`: with its billows, cube by cube - for the eye's own ray,
-// asked for in one place of a shader. Without, the gas is its veil
-// alone, as thick on the whole: what a mirror shows of it. (The walk
-// by cubes written into the shading pass seven times over - once for
-// every place that lays the clouds over something - made that pass
-// twice as slow for every pixel, smoke in it or not.)
-// (how much of what was behind them the puffs took, the last time they
-// were laid over something: for whoever wants to know that it was seen
-// through gas - shade.comp)
-float gasTook = 0.0;
-void gasAffine(vec3 origin, vec3 rd, float len, bool billows, inout float keep, inout vec3 add) {
-    gasTook = 0.0;
+// How far toward the end of grid g's reach the place p is: 1 at the end.
+float gasOut(int g, vec3 p) {
+    vec3 a = abs(p) / (GAS_REACH * pc.gasLo[g].w);
+    return max(a.x, max(a.y, a.z));
+}
+
+// How much of what grid g holds at p counts: all of it, but in the bands
+// where it hands over to the grid coarser than it and takes over from
+// the finer.
+float gasShare(int g, vec3 p) {
+    float w = 1.0 - smoothstep(GAS_HAND, 1.0, gasOut(g, p));
+    if (g > 0 && gasHas(g - 1)) w *= smoothstep(GAS_HAND, 1.0, gasOut(g - 1, p));
+    return w;
+}
+
+// What a read of grid g's cells says, at the moment this frame is of -
+// between the state a step ago and the last (the square roots are what
+// is blended): x = how much a metre of the gas hides (an exponent),
+// y = how much of the sun's light reaches it.
+vec2 gasNow(vec4 v, int g) {
+    float s = mix(v.b, v.r, pc.gasN.y);
+    return vec2(s * s * pc.gasUpto[g].w, mix(v.a, v.g, pc.gasN.y));
+}
+
+// The gas at the place p (m from the eye), from the finest grid that
+// reaches it - and, where that one is handing over, the next: as
+// `gasNow`, but that what a metre of it hides is as a cube of it is
+// judged by (GAS_CUBE_GAIN). `g`: the grid its colour is to be read in.
+vec2 gasAt(vec3 p, out int g) {
+    int n = int(pc.gasN.x);
+    for (g = 0; g < n; g++) {
+        float u = gasOut(g, p);
+        if (u >= 1.0 || !gasHas(g)) continue;
+        vec2 e = gasNow(textureLod(gasSmooth, gasUvw(g, p), 0.0), g) * vec2(GAS_CUBE_GAIN[g], 1.0);
+        float w = smoothstep(GAS_HAND, 1.0, u);
+        if (w > 0.0) {
+            vec2 next = vec2(0.0, e.y);
+            if (g + 1 < n && gasHas(g + 1)) {
+                next = gasNow(textureLod(gasSmooth, gasUvw(g + 1, p), 0.0), g + 1) * vec2(GAS_CUBE_GAIN[g + 1], 1.0);
+            }
+            e = mix(e, next, w);
+        }
+        return e;
+    }
+    g = 0;
+    return vec2(0.0, 1.0);
+}
+
+// What lights the gas at a place the sun reaches a share `lit` of:
+// `sun` - how the sun's light comes off it toward the eye; `sky` - the
+// sky's. (Under smoke the sky is hidden as the sun is, if less: the
+// underside of a plume is dark.)
+vec3 gasLight(float lit, float sun, vec3 sky) {
+    return pc.sunColor.rgb * (lit * sun) + sky * mix(0.6, 1.0, lit);
+}
+
+#ifdef GAS_SET
+// The field the lumps are cut from (gas.rs, `lumps`): four numbers from 0
+// to 1 at each place, smooth from place to place, the same again after
+// 64 cells each way.
+layout(set = GAS_SET, binding = 7) uniform sampler3D gasLumps;
+
+// How much there is of the cube of edge `s` whose low corner is at `c0`
+// (metres in the cubes' lattice, which is the world's; the eye is at
+// `anchor` in it): 0 - it is not there - to 1.
+//
+// A cube is there where the gas hides more than is asked: both by a
+// field of lumps - four metres across with lumps of two on them, for
+// cubes of a quarter and half a metre; four times that for the coarser
+// cubes of what is far off. The field says how much is asked at the
+// place (little in a lump, much between two), and how far to one side
+// of the cube's middle the gas is looked at: so that a plume with a
+// front as sharp as a blast's - none here, all it has a metre on - is
+// billows a metre or two deep, not a wall one cube deep in relief. The
+// lumps go with the gas - with the wind, and up or down as it goes:
+// nailed to the world, the gas went through them, and smoke that had
+// stopped billowing was a pattern that stood still.
+//   It comes by degrees - all there once the gas hides GAS_RIM more than
+// is asked - so that a cube comes and goes as the gas thickens and
+// thins, and does not blink.
+//   `e`: the gas where it was looked at (as gasAt), `at`: where that was
+// (from the eye), `g`: the grid its colour is to be read in.
+//   (One read of the field: a second, for finer lumps on these, was a
+// quarter of what a cube cost to ask about. And the field kept, not
+// worked out - gas.rs, `lumps`.)
+float gasCubeIs(vec3 c0, float s, vec3 anchor, out vec2 e, out vec3 at, out int g) {
+    vec3 mid = c0 + 0.5 * s;
+    vec3 q = mid - pc.gasMore[1].xyz;
+    bool fine = s < 0.75;
+    vec4 lump = fine ? textureLod(gasLumps, q * (1.0 / 16.0), 0.0) : textureLod(gasLumps, q * (1.0 / 64.0), 0.0).gbar;
+    at = mid - anchor + (lump.gba - 0.5) * (fine ? GAS_WARP : 4.0 * GAS_WARP);
+    e = gasAt(at, g);
+    if (e.x <= GAS_CUBE_LO) return 0.0;
+    float asks = GAS_CUBE_LO * exp2(max(lump.r - GAS_FEWEST, 0.0) * (log2(GAS_CUBE_HI / GAS_CUBE_LO) / (1.0 - GAS_FEWEST)));
+    return smoothstep(1.0, 1.0 + GAS_RIM, e.x / asks);
+}
+#endif
+
+// How far off a cube a quarter of a metre wide is GAS_CUBE_PX pixels
+// across (m).
+float gasCubeFar() {
+    return 0.125 * pc.params.w / (pc.params.x * GAS_CUBE_PX);
+}
+
+// The edge of the cubes about `dist` metres off: a quarter of a metre,
+// and twice that from each doubling of gasCubeFar() on. (By comparing,
+// here and below: with a logarithm and a power for it, four cubes asked
+// about were sixteen of those to a pixel of smoke.)
+float gasCubeNear(float dist) {
+    float r = dist / gasCubeFar();
+    return r < 1.0 ? 0.25 : r < 2.0 ? 0.5 : r < 4.0 ? 1.0 : r < 8.0 ? 2.0 : 4.0;
+}
+
+// The cube the place `q` is in (metres in the cubes' lattice, which is
+// the world's; the eye is at `anchor` in it, and `q` is `t` metres from
+// the eye): its edge, and `c0`, its low corner. Of the cubes about the
+// place - a quarter of a metre, a half, and so on to four metres
+// (GAS_CUBE_SIZES doublings) - it is the largest whose own middle is far
+// enough off for its size (`far`: gasCubeFar()), so that whoever asks
+// about any place in a cube is given that cube, and a cube is one size
+// all over. (By how far off the place itself is, where that leaves no
+// doubt: everywhere but within a cube or two of where the sizes change.)
+float gasCubeOf(vec3 q, float t, vec3 anchor, float far, out vec3 c0) {
+    float r = t / far;
+    float s = r < 1.0 ? 0.25 : r < 2.0 ? 0.5 : r < 4.0 ? 1.0 : r < 8.0 ? 2.0 : 4.0;
+    // (the nearest distance at which the size changes)
+    float turn = far * (r < 1.5 ? 1.0 : r < 3.0 ? 2.0 : r < 6.0 ? 4.0 : 8.0);
+    c0 = floor(q / s) * s;
+    if (abs(t - turn) < 2.0 * s + 0.5) {
+        s = 0.25;
+        c0 = floor(q * 4.0) * 0.25;
+        float sk = 4.0, least = 8.0 * far;
+        for (int k = GAS_CUBE_SIZES; k > 0; k--) {
+            vec3 ck = floor(q / sk) * sk;
+            vec3 mk = ck + 0.5 * sk - anchor;
+            if (dot(mk, mk) >= least * least) {
+                s = sk;
+                c0 = ck;
+                break;
+            }
+            sk *= 0.5;
+            least *= 0.5;
+        }
+    }
+    return s;
+}
+
+// The veil of the gases along `rd` from `origin` (m), over something
+// `len` metres along it: as `cloudAffine`, and laid over what that has
+// made of it. For a ray that is not the eye's own - what a mirror shows:
+// a cell at a time, and no cubes. (The eye's own rays have none of the
+// gas laid over them here: see above.)
+void gasAffine(vec3 origin, vec3 rd, float len, inout float keep, inout vec3 add) {
+    vec3 from = origin - pc.pos.xyz;
     vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-9);
-    vec3 pos = vec3(greaterThan(rd, vec3(0.0)));
+    float through = 1.0;   // how much still shows through
+    vec3 mine = vec3(0.0); // the gas's light gathered so far
+    float first = -1.0;
     // (towards the sun its thin parts are bright)
-    float ahead = pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
-    // What lights the veil, and a cube by each of the three faces the
-    // ray can come in by - before the sun's share that reaches the place.
-    // (Worked out once a ray, and only for a ray that comes to a puff's
-    // grid at all.)
-    vec3 skyUp = vec3(0.0);
-    float sunVeil = 0.5 + 0.8 * ahead;
-    vec3 skyFace[3];
-    vec3 sunFace = vec3(0.0);
-    bool lights = false;
-    // (the grids of a kind come finest first: taken the other way about,
-    // what is nearer is laid over what is further)
-    for (int g = int(pc.gasN.x) - 1; g >= 0; g--) {
-        float cell = pc.gasLo[g].w, sub = pc.gasMore[g].x, vox = cell / sub;
-        // the grid's low corner from where the ray begins, and the box
-        // of the cells to look at
-        vec3 low = pc.gasLo[g].xyz - (origin - pc.pos.xyz);
-        vec3 lo = low + pc.gasFrom[g].xyz * cell, hi = low + pc.gasUpto[g].xyz * cell;
-        vec3 ta = lo * inv, tb = hi * inv;
+    float sunVeil = 0.5 + 0.8 * pow(max(dot(rd, pc.sun.xyz), 0.0), 4.0);
+    vec3 skyUp = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
+    int n = int(pc.gasN.x);
+    for (int g = 0; g < n && through > GAS_LEFT; g++) {
+        if (!gasHas(g)) continue;
+        float cell = pc.gasLo[g].w;
+        // the cells that hold any, as far as the grid reaches
+        vec3 reach = GAS_REACH * cell;
+        vec3 lo = max(pc.gasLo[g].xyz + pc.gasFrom[g].xyz * cell, -reach);
+        vec3 hi = min(pc.gasLo[g].xyz + pc.gasUpto[g].xyz * cell, reach);
+        vec3 ta = (lo - from) * inv, tb = (hi - from) * inv;
         vec3 tn = min(ta, tb), tf = max(ta, tb);
         float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));
         float t1 = min(min(tf.x, tf.y), min(tf.z, len));
-        if (pc.gasInnerLo[g].w > 0.5) {
-            // (what a grid of finer cells shows is not walked through
-            // here: from where the ray leaves that box, if it begins in
-            // it - as the eye's rays do - or as far as where it enters)
-            vec3 shift = origin - pc.pos.xyz;
-            vec3 ha = (pc.gasInnerLo[g].xyz - shift) * inv, hb = (pc.gasInnerHi[g].xyz - shift) * inv;
-            vec3 hn = min(ha, hb), hf = max(ha, hb);
-            float h0 = max(max(hn.x, hn.y), hn.z), h1 = min(min(hf.x, hf.y), hf.z);
-            if (h1 > max(h0, 0.0)) {
-                if (h0 <= t0) t0 = max(t0, h1);
-                else t1 = min(t1, h0);
-            }
-        }
-        if (t1 <= t0) continue;
-        if (!lights) {
-            lights = true;
-            skyUp = skyAmbient(vec3(0.0, 1.0, 0.0)) * 0.8;
-            for (int a = 0; a < 3; a++) {
-                vec3 n = vec3(0.0);
-                n[a] = -sign(rd[a]);
-                skyFace[a] = skyAmbient(n) * 0.85;
-                sunFace[a] = 0.36 + 0.5 * max(dot(n, pc.sun.xyz), 0.0) + 0.8 * ahead;
-            }
-        }
-        vec3 g0 = -low / cell, gd = rd / cell; // the ray, in cells
-        ivec3 n0 = ivec3(pc.gasFrom[g].xyz), n1 = ivec3(pc.gasUpto[g].xyz) - 1;
-        ivec3 v0 = n0 * int(sub), v1 = (n1 + 1) * int(sub) - 1;
-        ivec3 world = ivec3(pc.gasMore[g].yzw);
-        int slot = int(pc.gasFrom[g].w);
-        float eps = 1e-3 * vox;
-        float t = t0 + eps;
-        float through = 1.0;   // how much still shows through
-        vec3 mine = vec3(0.0); // the puff's light gathered so far
-        float first = -1.0;
-        int side = gasLeast(-tn); // the side of a cube the ray comes in by
-        // (the cell the ray is being walked through cube by cube, if any;
-        // and how many cubes of billows it has been through)
-        ivec3 inCubes = ivec3(-1);
-        float cubes = 0.0;
-        // (how much gas, and how much of the sun's light, in the middle
-        // of the ray's way through that cell)
-        vec2 inCell = vec2(0.0);
-        for (int k = 0; k < 360 && t < t1 && through > 0.05; k++) {
-            vec3 p = g0 + gd * t;
-            ivec3 ci = clamp(ivec3(floor(p)), n0, n1);
-            vec3 tc = ((vec3(ci) + pos) * cell + low) * inv;
-            int outC = gasLeast(tc);
-            // (deep enough: what is left of the cell being walked by cubes
-            // is taken in one piece, as every cell after it)
-            if (ci == inCubes && cubes >= GAS_DEEP) inCubes = ivec3(-1);
-            if (ci != inCubes) {
-                vec4 about = texelFetch(gasVol, ivec3(int(GAS_GRID.x) * slot + ci.x, ci.y, ci.z), 0);
-                if (about.b == 0.0) {
-                    // (none in this cell or beside it: on to the next)
-                    side = outC;
-                    t = max(tc[outC], t) + eps;
-                    continue;
-                }
-                // How much there is along the ray's way through this
-                // cell. Where that is too thin for billows to show - or
-                // the ray is deep in the puff already - what the ray
-                // gathers there is taken in one piece: what the gas
-                // spread evenly would give, which is what its billows
-                // and its veil give between them. And if all the cells
-                // beside it are thin too, the piece runs on into the
-                // next by most of a cell's width. (Walked cube by cube,
-                // the veil about ten blasts was most of what the smoke
-                // cost: a ray went hundreds of cubes for a few
-                // hundredths of its light.)
-                bool thinAbout = pc.gasColour[g].a * about.a * about.a * pc.gasUpto[g].w * vox < GAS_SHOWS;
-                bool byCubes = billows && !thinAbout && cubes < GAS_DEEP;
-                // (thin all about, or deep in the puff: on into the next)
-                float tGo = min(max(tc[outC], t) + (thinAbout || cubes >= GAS_DEEP ? 0.9 * cell : 0.0), t1);
-                vec3 c = g0 + gd * (0.5 * (t + tGo));
-                vec3 uvw = vec3((GAS_GRID.x * float(slot) + clamp(c.x, 0.5, GAS_GRID.x - 0.5)) / (GAS_GRID.x * GAS_SLOTS),
-                                c.y / GAS_GRID.y, c.z / GAS_GRID.z);
-                vec2 v = textureLod(gasSmooth, uvw, 0.0).rg;
-                float rho = v.r * v.r * pc.gasUpto[g].w;
-                if (byCubes && pc.gasColour[g].a * rho * vox > GAS_SHOWS) {
-                    // (enough for billows, here or beside: by cubes -
-                    // every one of the cell with as much gas as there is
-                    // in the middle of the ray's way through it. Read
-                    // for each cube at the cube's own middle, the reads
-                    // were a third of what a puff cost.)
-                    inCubes = ci;
-                    inCell = vec2(rho, v.g);
-                } else {
-                    float takes = 1.0 - exp(-pc.gasColour[g].a * rho * (tGo - t));
-                    if (takes > 0.002) {
-                        vec3 light = pc.sunColor.rgb * (v.g * sunVeil) + skyUp;
-                        mine += through * takes * pc.gasColour[g].rgb * light;
-                        through *= 1.0 - takes;
-                        if (first < 0.0) first = t;
-                    }
-                    side = outC;
-                    t = tGo + eps;
-                    continue;
-                }
-            }
-            ivec3 vi = clamp(ivec3(floor(p * sub)), v0, v1);
-            vec3 tx = ((vec3(vi) + pos) * vox + low) * inv;
-            int out_ = gasLeast(tx);
-            float rho = inCell.x;
-            vec2 v = vec2(0.0, inCell.y);
-            // What a cube of it would hide, were the gas spread evenly -
-            // and so how much of it is in billows here, how many of the
-            // cubes those are, and whether this is one: by the number
-            // of its place in the world. What the gas hides is the same
-            // on the whole either way: the billows have it gathered.
-            float tau = pc.gasColour[g].a * rho * vox;
-            float share = (1.0 - GAS_HAZE) * smoothstep(GAS_SHOWS, GAS_FULL, tau)
-                * clamp((GAS_DEEP - cubes) / GAS_DEEP_FADE, 0.0, 1.0);
-            if (tau > GAS_SHOWS) cubes += 1.0;
-            float many = clamp(GAS_FEWEST + 2.5 * tau, GAS_FEWEST, 1.0);
-            ivec3 w = vi + world;
-            float tOut = min(max(tx[out_], t), t1);
-            // (the veil's part, by how far the ray goes through the
-            // cube; a billow's cube beside it, a thing with faces: each
-            // face lit as it lies to the sun, and each cube its own
-            // shade, a little)
-            float veil = pc.gasColour[g].a * rho * (1.0 - share) * (tOut - t);
-            float body = 0.0;
-            vec3 light = pc.sunColor.rgb * (v.g * sunVeil) + skyUp;
-            if (share > 0.0 && smoothstep(0.1, 0.9, gasBillow(mod((vec3(w) + 0.5) * vox, 64.0), vox)) < many) {
-                uint h = pcgHash(uint(w.x * 73856093 ^ w.y * 19349663 ^ w.z * 83492791));
-                body = tau * share / many;
-                float shade = 0.9 + 0.2 * float((h >> 16u) & 255u) / 255.0;
-                light = mix(light, (pc.sunColor.rgb * (v.g * sunFace[side]) + skyFace[side]) * shade,
-                            body / (body + veil + 1e-6));
-            }
-            float takes = 1.0 - exp(-(veil + body));
-            if (takes > 0.002) {
-                mine += through * takes * pc.gasColour[g].rgb * light;
+        float t = t0 + 0.5 * cell;
+        for (int k = 0; k < 72 && t < t1 && through > GAS_LEFT; k++, t += cell) {
+            vec3 p = from + rd * t;
+            vec3 uvw = gasUvw(g, p);
+            vec2 e = gasNow(textureLod(gasSmooth, uvw, 0.0), g);
+            float takes = 1.0 - exp(-e.x * gasShare(g, p) * cell);
+            if (takes > 1e-4) {
+                vec3 tint = textureLod(gasSmooth, uvw + GAS_TINTS, 0.0).rgb;
+                mine += through * takes * tint * gasLight(e.y, sunVeil, skyUp);
                 through *= 1.0 - takes;
                 if (first < 0.0) first = t;
             }
-            side = out_;
-            t = max(tx[out_], t) + eps;
         }
-        if (first >= 0.0) {
-            // (haze between the eye and the puff, as on anything)
-            float got = 1.0 - through;
-            gasTook = 1.0 - (1.0 - gasTook) * through;
-            keep *= through;
-            add = add * through + aerialPerspective(mine / max(got, 1e-3), rd, first) * got;
-        }
+    }
+    if (first >= 0.0) {
+        float left = max(through - GAS_LEFT, 0.0) / (1.0 - GAS_LEFT);
+        keep *= left;
+        // (haze between the eye and the gas, as on anything)
+        add = add * left + aerialPerspective(mine / max(1.0 - through, 1e-3), rd, first) * (1.0 - left);
     }
 }
 
 // Is there anything of this kind - a cloud, a puff of gas - to lay over
-// what the rays show?
+// what a ray shows?
 bool veils() {
     return pc.cloudN.x > 0.0 || pc.gasN.x > 0.0;
 }
@@ -376,7 +406,9 @@ bool veils() {
 // nothing more shows through: the cloud's edge is its thin cells, its
 // body what a few of them add up to, and its underside dark because the
 // sun does not reach it.
-void cloudAffine(vec3 origin, vec3 dir, float len, bool billows, out float keep, out vec3 add) {
+//   `gases`: and with the veil of the gases laid over that - for a ray
+// that is not the eye's own (see `gasAffine`).
+void cloudAffine(vec3 origin, vec3 dir, float len, bool gases, out float keep, out vec3 add) {
     keep = 1.0;
     add = vec3(0.0);
     for (int c = 0; c < int(pc.cloudN.x); c++) {
@@ -469,19 +501,19 @@ void cloudAffine(vec3 origin, vec3 dir, float len, bool billows, out float keep,
             }
         }
     }
-    if (pc.gasN.x > 0.0) gasAffine(origin, dir, len, billows, keep, add);
+    if (gases && pc.gasN.x > 0.0) gasAffine(origin, dir, len, keep, add);
 }
 
 // What is seen along `dir` from `origin`, once the clouds are in the way:
 // `col` is the radiance of what lies `len` metres along it.
-// (`billows`: see gasAffine - true in one place of a shader at most.)
-vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len, bool billows) {
+// (`gases`: see cloudAffine.)
+vec3 cloudOverFrom(vec3 col, vec3 origin, vec3 dir, float len, bool gases) {
     float keep;
     vec3 add;
-    cloudAffine(origin, dir, len, billows, keep, add);
+    cloudAffine(origin, dir, len, gases, keep, add);
     return col * keep + add;
 }
 
-vec3 cloudOver(vec3 col, vec3 dir, float len, bool billows) {
-    return cloudOverFrom(col, pc.pos.xyz, dir, len, billows);
+vec3 cloudOver(vec3 col, vec3 dir, float len, bool gases) {
+    return cloudOverFrom(col, pc.pos.xyz, dir, len, gases);
 }

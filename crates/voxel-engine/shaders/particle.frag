@@ -6,6 +6,9 @@
 
 #include "frame.glsl"
 #include "particle_common.glsl"
+// (the gases' picture of the frame: gas.comp)
+#define GAS_LAYER_SET 2
+#include "gaslayer.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
 layout(binding = 5, r32f) uniform readonly image2D tOut;
@@ -71,6 +74,14 @@ void main() {
         a = vColor.a * clamp((scene - vDist) * 8.0, 0.0, 1.0)
             * (1.0 - smoothstep(0.75, 1.0, abs(vAt.x))) * mix(1.0, 0.1, along * along);
         col *= mix(1.25, 0.8, along);
+    }
+    if (pc.gasN.x > 0.0) {
+        // What gas stands in front of it hides it. (The gas itself is in
+        // the picture already - gas.frag: drawn over it as if it were
+        // not there, a blast's sparks and rubble shone at full strength
+        // all through its smoke.)
+        vec4 dep = textureLod(gasWhere, (gl_FragCoord.xy - pp.origin) / pp.target, 0.0);
+        a *= 1.0 - dep.b * gasNearer(dep, vDist);
     }
     if (a < 0.004) discard;
     // some of its light is laid over what is behind, the rest added to it

@@ -350,8 +350,15 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 impl ParticleRenderer {
     /// `frame_layout`: the layout of the trace renderer's descriptor sets
     /// (its frame parameters, depths and tree are what the shaders read).
-    /// `format`: of the images that will be drawn to.
-    pub fn new(gpu: &mut Gpu, frame_layout: vk::DescriptorSetLayout, format: vk::Format) -> Result<Self> {
+    /// `gas_layout`: of the set the gases' picture is read through
+    /// (`GasRenderer::set_layout`): a particle is veiled by what gas is
+    /// in front of it. `format`: of the images that will be drawn to.
+    pub fn new(
+        gpu: &mut Gpu,
+        frame_layout: vk::DescriptorSetLayout,
+        gas_layout: vk::DescriptorSetLayout,
+        format: vk::Format,
+    ) -> Result<Self> {
         let draws = gpu.create_buffer(
             "particle-draws",
             (2 * MAX_DRAWS * std::mem::size_of::<DrawParams>()) as u64,
@@ -442,7 +449,7 @@ impl ParticleRenderer {
             d.update_descriptor_sets(&writes, &[]);
 
             let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(24)];
-            let layouts = [frame_layout, set_layout];
+            let layouts = [frame_layout, set_layout, gas_layout];
             let layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -904,12 +911,15 @@ impl ParticleRenderer {
     /// `frame_set` (the trace renderer's set for the frame of `parity`)
     /// holds - on the part `area` of it, where the frame is shown (all of
     /// it, or less: a frame shown in a window of another shape keeps its
-    /// own). `record_sim` has been recorded for the frame.
+    /// own). `record_sim` has been recorded for the frame. `gas_set`:
+    /// the gases' picture of the frame (`GasRenderer::set`).
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
         frame_set: vk::DescriptorSet,
+        gas_set: vk::DescriptorSet,
         parity: usize,
         target: vk::ImageView,
         area: vk::Rect2D,
@@ -923,7 +933,7 @@ impl ParticleRenderer {
         let base = (parity * MAX_DRAWS) as u32;
         let extent = area.extent;
         unsafe {
-            let sets = [frame_set, self.set];
+            let sets = [frame_set, self.set, gas_set];
             // what the compute passes wrote, the shaders here read
             let mem = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)

@@ -419,6 +419,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
         effects: m(|t| t.effects),
+        effects_parts: [m(|t| t.effects_parts[0]), m(|t| t.effects_parts[1]), m(|t| t.effects_parts[2])],
         trace_parts: [
             m(|t| t.trace_parts[0]),
             m(|t| t.trace_parts[1]),
@@ -655,8 +656,8 @@ fn blast_test(
             log::warn!("blast {}: nothing within 600 m that way", k + 1);
             continue;
         };
+        // (its dust and smoke are let out with its change: `Change::apply`)
         breaker.dig(hit, 12.0, 22.0, 240);
-        scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, 12.0);
         run(&mut sim, &breaker, 120, &format!("blast {} at {:.0},{:.0},{:.0}", k + 1, hit.x, hit.y, hit.z));
     }
     run(&mut sim, &breaker, 600, "ten seconds on");
@@ -1504,9 +1505,9 @@ fn main() -> Result<()> {
             match args.dig_at.map(|at| (at, at)).or_else(|| breaker.look(cam_pos, dir, 600.0)) {
                 Some((hit, _)) => {
                     let t = std::time::Instant::now();
+                    // (its dust and smoke - gases, in the simulation - are
+                    // let out with its change: `Change::apply`)
                     breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });
-                    // (its dust and smoke: gases, in the simulation)
-                    scene_sim::let_out(&mut sim.world, hit + Vec3::Y * 0.2, args.dig);
                     // (and throws up what the viewer's dig does - when the
                     // simulation sets off: see LV_SIM_AFTER)
                     for (name, scale) in scene_sim::dig_throws(args.dig) {
@@ -1736,7 +1737,15 @@ fn main() -> Result<()> {
             // (diagnostic: LV_NO_GAS_DRAW leaves the gases undrawn, to
             // tell what drawing them costs)
             if std::env::var_os("LV_NO_GAS_DRAW").is_none() {
-                renderer.set_gases(scene_sim::puffs(&out.0));
+                // (as far past the last step as this frame is: the gases
+                // are drawn between their last two states, as a viewer
+                // draws them)
+                let on = if frames_made > sim_after && frames_made <= sim_until {
+                    (frames_made % sim_every) as f32 / sim_every as f32
+                } else {
+                    1.0
+                };
+                renderer.set_gases(scene_sim::puffs(&out.0, on));
             }
             renderer.set_sheets(scene_sim::sheet_tiles(&out.0));
         }
@@ -2076,6 +2085,20 @@ fn main() -> Result<()> {
             totals[((totals.len() as f64 * 0.99) as usize).min(totals.len() - 1)],
             s.pyramid, s.beam, s.schedule, s.trace, s.light, s.shade, s.resolve, s.effects
         );
+        if s.effects > 0.0 {
+            // (what is drawn over the frame, part by part - and each
+            // part in the slowest hundredth of the frames by it)
+            let worst = |k: usize| {
+                let mut v: Vec<f64> = times.iter().map(|t| t.effects_parts[k]).collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)]
+            };
+            log::info!(
+                "of effects: the gases' picture {:.3} ms (p99 {:.3}), bodies {:.3}, the gases laid over the frame {:.3} (p99 {:.3}), particles {:.3}",
+                s.effects_parts[0], worst(0), s.effects_parts[1], s.effects_parts[2], worst(2),
+                (s.effects - s.effects_parts.iter().sum::<f64>()).max(0.0)
+            );
+        }
         if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
             // diagnostic: per-frame pass times, one line a frame
             let text: String = times
