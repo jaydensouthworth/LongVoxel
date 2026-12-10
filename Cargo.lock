@@ -1779,6 +1779,7 @@ dependencies = [
  "log",
  "mimalloc",
  "raw-window-handle",
+ "rayon",
  "voxel-engine",
  "voxel-sim",
  "winit",

@@ -109,6 +109,9 @@ struct Args {
     spring_test: f32,
     /// ... so many cubic metres a second (`--spring <m3/s>`).
     spring: f32,
+    /// `--sheet-bench`: no world, no GPU - what a step of the sheets
+    /// costs with a lake's worth of tiles wet and moving.
+    sheet_bench: bool,
     /// `--spring-at x,y,z`: a spring there (metres) from the first step of
     /// a run without a window, of `--spring` cubic metres a second.
     spring_at: Option<Vec3>,
@@ -195,6 +198,7 @@ fn parse_args() -> Args {
         blast_test: 0,
         spring_test: 0.0,
         spring: 3.0,
+        sheet_bench: false,
         spring_at: None,
         dig_row: 1,
         dig: 0.0,
@@ -281,6 +285,7 @@ fn parse_args() -> Args {
             "--blast-test" => a.blast_test = val().parse().unwrap(),
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
+            "--sheet-bench" => a.sheet_bench = true,
             "--spring-at" => {
                 let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
                 a.spring_at = Some(Vec3::new(v[0], v[1], v[2]));
@@ -596,6 +601,67 @@ fn spring_test(
         "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s: {}",
         if wall > seconds { "it fell behind" } else { "it kept up" }
     );
+    Ok(())
+}
+
+/// `--sheet-bench`: what a step of the sheets costs at a lake's scale. No
+/// world, no window, no GPU: a square of tiles made by hand - rolling
+/// ground, a metre of liquid over every cell of it, so that all of it is
+/// wet and all of it is running - stepped 600 times. 256 tiles (a
+/// million columns) and 1,024 (four million) on the machine's threads,
+/// and 256 on one thread alone: that last is what the kernel itself
+/// costs a cell.
+fn sheet_bench() -> Result<()> {
+    use voxel_sim::sheet::{SheetConfig, Sheets, NONE, TILE};
+    const STEPS: usize = 600;
+    let run = |side: i64, label: &str| {
+        let mut s = Sheets::new(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        let n = TILE as i64;
+        // (rolling ground under it, some 0.6 m up and down: the liquid,
+        // a metre deep over every cell at first, runs off the rises into
+        // the hollows and stays over all of it)
+        let ground = |x: i64, z: i64| {
+            let (x, z) = (x as f32, z as f32);
+            10.0 + 0.4 * (x / 37.0).sin() * (z / 53.0).cos() + 0.15 * (x / 7.3 + z / 11.1).sin()
+        };
+        for kz in 0..side {
+            for kx in 0..side {
+                let g: Vec<f32> = (0..n * n).map(|c| ground(kx * n + c % n, kz * n + c / n)).collect();
+                s.arm([kx, kz], g, vec![NONE; TILE * TILE]);
+            }
+        }
+        let cell = s.cfg.cell_m as f64;
+        for z in 0..side * n {
+            for x in 0..side * n {
+                s.pour((x as f64 + 0.5) * cell, (z as f64 + 0.5) * cell, (cell * cell) as f32);
+            }
+        }
+        let before = s.volume();
+        let (mut sum, mut worst) = (0f64, 0f64);
+        for _ in 0..STEPS {
+            let t = std::time::Instant::now();
+            s.step(1.0 / 60.0);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            sum += ms;
+            worst = worst.max(ms);
+        }
+        let wet: u64 = s.tiles().iter().map(|t| t.wet as u64).sum();
+        let cells = (side * side * n * n) as f64;
+        let threads = rayon::current_num_threads();
+        let mean = sum / STEPS as f64;
+        log::info!(
+            "{label}: {} tiles, {wet} of {cells:.0} cells wet, {} tiles stepped at the end | a step {mean:.3} ms (the dearest {worst:.2}), {:.2} ns a cell, {:.2} ns a cell a thread on {threads} | {before:.0} m3 before, {:+.4} m3 after {STEPS} steps",
+            side * side,
+            s.awake(),
+            mean * 1e6 / cells,
+            mean * 1e6 / cells * threads as f64,
+            s.volume() - before,
+        );
+    };
+    run(16, "a million columns");
+    run(32, "four million columns");
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    one.install(|| run(16, "a million columns, one thread"));
     Ok(())
 }
 
@@ -962,6 +1028,9 @@ fn main() -> Result<()> {
         }
     }
     let args = parse_args();
+    if args.sheet_bench {
+        return sheet_bench();
+    }
 
     let near_src = Arc::new(AlpineSource::new(args.seed as u64));
     let registry = voxel_engine::alpine::materials();
