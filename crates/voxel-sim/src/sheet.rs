@@ -1584,6 +1584,44 @@ impl Sheets {
         self.tile(key).map_or(0.0, |t| t.depth(c))
     }
 
+    /// How the liquid at a place runs, m/s along x and z (nothing there,
+    /// or at rest: 0).
+    pub fn run(&self, x_m: f64, z_m: f64) -> [f32; 2] {
+        let (key, c) = self.cell_of(x_m, z_m);
+        self.index.get(&key).map_or([0.0; 2], |&i| self.run_at(i, c))
+    }
+
+    /// How the liquid over the cell `c` of the tile at `i` runs, m/s
+    /// along x and z: what passes through the two faces it has each way,
+    /// halved, over a cell's width and the liquid's depth.
+    ///
+    /// Worked out when it is asked for, of the cells a body is over, and
+    /// not kept: a speed to every cell at every step would be two more
+    /// numbers a cell for a million cells that nothing floats on.
+    ///
+    /// No faster than half as fast again as a wave runs on liquid so
+    /// deep - which is what the faces themselves are held to
+    /// ([`SheetConfig::froude`]): a film a centimetre deep, with what a
+    /// deeper cell beside it sends through, has no such speed to carry
+    /// a crate by. In a tile that is not stepped nothing runs, whatever
+    /// its faces were left with.
+    fn run_at(&self, i: usize, c: usize) -> [f32; 2] {
+        let t = &self.tiles[i];
+        let d = t.d[c];
+        if !t.awake || d <= self.cfg.film_m {
+            return [0.0; 2];
+        }
+        let f = &self.flux[i];
+        let (x, z) = (c % TILE, c / TILE);
+        // (the faces on a tile's near sides are its neighbours')
+        let of = |side: usize| (self.beside[i][side] != NO).then(|| &self.flux[self.beside[i][side] as usize]);
+        let west = if x > 0 { f.qx[c - 1] } else { of(WEST).map_or(0.0, |w| w.qx[c + TILE - 1]) };
+        let south = if z > 0 { f.qz[c - TILE] } else { of(SOUTH).map_or(0.0, |s| s.qz[c + (TILE - 1) * TILE]) };
+        let most = 1.5 * (self.cfg.gravity * d).sqrt();
+        let per = 0.5 / (self.cfg.cell_m * d);
+        [((west + f.qx[c]) * per).clamp(-most, most), ((south + f.qz[c]) * per).clamp(-most, most)]
+    }
+
     /// Cubic metres of liquid in sheets (what the world's bodies hold is
     /// not counted: that is theirs).
     pub fn volume(&self) -> f64 {
@@ -2970,7 +3008,7 @@ impl Sheeted {
                                 f32::NEG_INFINITY
                             },
                             bed: up(t.ground(c)) - m as f32,
-                            run: [0.0; 2],
+                            run: self.sheets.run_at(i, c),
                             sheet: wet && !held,
                             gone,
                         };

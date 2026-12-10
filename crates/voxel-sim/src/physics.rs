@@ -443,6 +443,9 @@ pub(crate) struct Solid {
     spin_drag: f32,
     /// The share of it that is in liquid (as [`Soak::part`]).
     part: f32,
+    /// What the liquid it is in gives it of the liquid's own speed:
+    /// velocity gained a second, against `drag` (see [`immerse`]).
+    wash: Vec3,
 }
 
 impl Solid {
@@ -828,6 +831,7 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     b.drag = cfg.air_drag;
     b.spin_drag = cfg.spin_drag;
     b.part = 0.0;
+    b.wash = Vec3::ZERO;
     if !win.any_liquid {
         return;
     }
@@ -844,27 +848,93 @@ fn immerse(b: &mut Solid, win: &Window, matters: &Matters, cfg: &PhysicsConfig) 
     // anyone looks, and never falls asleep - as it does on a lake's own
     // water still.)
     let tall = sample_tall(&b.shape);
+    // (how the liquid runs past it: summed over what of it is in liquid,
+    // with where each part is from its middle - and how heavy the liquid is)
+    let (mut run, mut turn, mut lever, mut heavy) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0f32);
     for p in &b.shape.samples {
         let w = rot * *p;
         let cell = (org + w / VOXEL_M).floor().as_ivec3();
-        let Some((share, mat, _, _)) = win.immersed(cell, tall) else { continue };
+        let Some((share, mat, u, _)) = win.immersed(cell, tall) else { continue };
         // (a sheet whose keeper has not said what it is of: water)
         let rho = if mat == 0 { 1000.0 } else { matters.0[mat as usize].density };
         let f = -cfg.gravity * (rho * b.shape.sample_volume * share);
         force += f;
         torque += w.cross(f);
         wet += share;
+        heavy += rho * share;
+        if u != [0.0; 2] {
+            let u = Vec3::new(u[0], 0.0, u[1]) * share;
+            run += u;
+            turn += w.cross(u);
+            lever += w * share;
+        }
     }
     if wet == 0.0 {
         return;
     }
-    let part = wet / b.shape.samples.len() as f32;
+    let n = b.shape.samples.len() as f32;
+    let part = wet / n;
     b.part = part;
     b.lift = force * b.inv_mass;
     b.twist = b.inv_i * torque;
     // water takes most of a body's speed in a second, and of its spin
     b.drag += 2.5 * part;
     b.spin_drag += 2.5 * part;
+    // ... of its speed through the water: where the liquid runs, its
+    // drag is toward the liquid's own speed, and what is in it goes
+    // with it - as far as the liquid can carry it ([`carry`]).
+    if run != Vec3::ZERO {
+        let carry = carry(&b.shape, heavy / wet);
+        b.wash = run * (2.5 * carry / n);
+        // And where it runs faster past one end of a thing than past
+        // the other, it turns it about the upright: a log lying across
+        // a stream is brought round. (Not about the level: the liquid
+        // is known to run one way from its bed to its surface, and
+        // what is half out of it is not to be rolled over by that.)
+        let shear = turn - lever.cross(run) / wet;
+        b.twist += b.inv_i * Vec3::new(0.0, shear.y * (2.5 * carry * b.shape.mass / n), 0.0);
+    }
+}
+
+/// What a body's size is to a liquid running past it, metres: a thing
+/// heavier than the liquid by as much again and this large is taken
+/// along at half the liquid's speed.
+const CARRY_M: f32 = 0.75;
+
+/// The share of a liquid's speed that a body in it is drawn toward
+/// (`rho`: what the liquid weighs, kg/m3). All of it, for what is no
+/// heavier than the liquid: flotsam goes with a stream at the stream's
+/// own speed, a crate or a tree. For what is heavier, the less the
+/// heavier it is and the larger: by `(its weight for the liquid's - 1)
+/// x its size / CARRY_M`, over one more than that.
+///
+/// A force with the body's size in it, and not the bare rate the
+/// liquid's drag is. By the rate alone - toward the liquid's speed for
+/// everything - a pebble and a boulder of one stone begin to slide at
+/// the same stream, 1.7 m/s over them (2.5 a second of it, against
+/// what a bed holds stone under water by: 0.7 x 6 m/s2). A real
+/// stream's push is by the face a thing shows it and its hold on the
+/// bed by its weight - one over its size between them - and that is
+/// what a boulder staying means. By this reckoning a pebble of a
+/// hand's breadth still goes at 2 m/s, a stone the size of a crate at
+/// 4, a boulder of three metres at 12; and what sinks through a stream
+/// is taken along at a part of its speed until it lies.
+///
+/// (Measured, `a_stream_carries_a_crate_and_leaves_a_boulder_lying`: a
+/// stream a metre deep at 1.9 m/s, and on its bed a block of stone
+/// 0.75 m square and 0.63 high. By the rate alone it crept 1.2 m down
+/// the stream in ten seconds; with this it lies where it came down
+/// and falls asleep, while a crate afloat beside it goes 17 m.)
+///
+/// In still liquid nothing is changed by it: the drag there is what it
+/// was, for everything.
+fn carry(shape: &VoxelShape, rho: f32) -> f32 {
+    let volume = shape.samples.len() as f32 * shape.sample_volume;
+    let heavier = shape.mass / (volume * rho.max(1.0)) - 1.0;
+    if heavier <= 0.0 {
+        return 1.0;
+    }
+    1.0 / (1.0 + heavier * volume.cbrt() / CARRY_M)
 }
 
 /// How many voxels high the block is that each of a shape's sample
@@ -972,6 +1042,7 @@ fn step(world: &mut World) {
             drag: 0.0,
             spin_drag: 0.0,
             part: 0.0,
+            wash: Vec3::ZERO,
         };
         b.turned();
         // how far its fastest point goes in a step, in voxels: more than
@@ -1179,6 +1250,10 @@ fn step(world: &mut World) {
         for b in sc.bodies.iter_mut().filter(|b| !b.asleep) {
             b.lin += (cfg.gravity + b.lift) * h;
             b.ang += b.twist * h;
+            // (the liquid's drag is toward the liquid's speed: `immerse`)
+            if b.wash != Vec3::ZERO {
+                b.lin += b.wash * h;
+            }
             b.lin *= 1.0 / (1.0 + h * b.drag);
             b.ang *= 1.0 / (1.0 + h * b.spin_drag);
         }

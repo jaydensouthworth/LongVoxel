@@ -3642,6 +3642,50 @@ mod sheets {
 
     // ---- what a body feels of a sheet, and a sheet of a body ----
 
+    #[test]
+    fn the_speed_of_a_stream_is_what_passes_over_its_depth() {
+        // A channel of metre cells, eight wide, falling two centimetres
+        // a cell along x between walls, with a lake held at its foot to
+        // run into; 2 m3/s poured in at its head. Once it runs steadily,
+        // what its speed (`Sheets::run`: from what passes through the
+        // faces) carries past any place across it is what was poured.
+        let mut s = Sheets::new(held_for_ever(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() }));
+        let n = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..n {
+            for x in 0..n {
+                let (channel, foot) = ((28..36).contains(&z) && x >= 1, x >= n - 2);
+                ground.push(if !channel { 60.0 } else if foot { 5.0 } else { 20.0 - 0.02 * x as f32 });
+                fixed.push(if channel && foot { 10.0 } else { NONE });
+            }
+        }
+        s.arm([0, 0], ground, fixed);
+        for _ in 0..120 * 60 {
+            for z in 28..36 {
+                for x in 2..5 {
+                    s.pour(x as f64 + 0.5, z as f64 + 0.5, 2.0 / 60.0 / 24.0);
+                }
+            }
+            s.step(1.0 / 60.0);
+        }
+        for x in [20.5, 32.5, 50.5] {
+            let (mut through, mut deep, mut fast, mut across) = (0f32, 0f32, 0f32, 0f32);
+            for z in 28..36 {
+                let (u, d) = (s.run(x, z as f64 + 0.5), s.depth_at(x, z as f64 + 0.5));
+                through += u[0] * d;
+                deep += d / 8.0;
+                fast += u[0] / 8.0;
+                across = across.max(u[1].abs());
+            }
+            println!("at {x} m down the channel: {deep:.3} m deep, running at {fast:.2} m/s: {through:.3} m3/s past");
+            assert!((through - 2.0).abs() < 0.2, "{through} m3/s past {x} m, of 2 poured");
+            assert!(fast > 0.3 && fast < 5.0 && across < 0.05, "it runs at {fast} m/s along the channel and {across} across it");
+        }
+        // ... and where nothing runs - a pond at rest, dry ground, no tile - none
+        assert_eq!(s.run(32.5, 10.5), [0.0; 2]);
+        assert_eq!(s.run(-500.0, 10.5), [0.0; 2]);
+    }
+
     mod bodies {
         use super::super::{pose, put, run, stone_ball, wood_crate, Layers, STONE, WATER, WOOD};
         use super::{world, Tarn};
@@ -3821,8 +3865,9 @@ mod sheets {
             // and its tile no longer stepped. Then as much again is
             // poured over four metres of the other end. The wave comes
             // along the channel and the crate rides up on it - woken by
-            // nothing but the surface standing otherwise about it - and
-            // ends afloat on the pond as much higher as the pond is.
+            // nothing but the surface standing otherwise about it - is
+            // taken along by what runs under it, and ends afloat on a
+            // pond that stands a tenth of a metre higher.
             let (mut sim, _) = basin([160, -32, 320], [799, -1, 447]);
             armed(&mut sim);
             flood(&mut sim, 10..50, 20..28, 1.0);
@@ -3837,21 +3882,112 @@ mod sheets {
                 sim.world.resource::<Sheeted>().sheets.awake()
             );
             flood(&mut sim, 10..14, 20..28, 1.0);
-            let (mut high, mut woke) = (rest, None);
-            for k in 0..60 * 60 {
+            let (mut high, mut woke, mut slept) = (rest, None, None);
+            let was = pose(&sim, e).pos;
+            let mut went = 0f64;
+            for k in 0..600 * 60 {
                 sim.step();
                 high = high.max(pose(&sim, e).pos.y);
+                went = went.max((pose(&sim, e).pos.x - was.x).abs());
                 if woke.is_none() && !sim.world.get::<Sleep>(e).unwrap().asleep {
                     woke = Some(k as f32 / 60.0);
                 }
+                // (until the pond lies still again, and the crate on it)
+                if k > 600 && sim.world.resource::<Sheeted>().sheets.awake() == 0 && sim.world.get::<Sleep>(e).unwrap().asleep {
+                    slept = Some(k as f32 / 60.0);
+                    break;
+                }
             }
-            let end = pose(&sim, e).pos.y;
-            println!("a crate afloat at {rest:.3} m: woken {woke:?} s after the wave set off 28 m away, lifted to {high:.3} m at the most, afloat at {end:.3} m a minute on");
+            let (end, part) = (pose(&sim, e).pos, sim.world.get::<Soak>(e).unwrap().part);
+            let surface = sim.world.resource::<Sheeted>().sheets.surface_at(end.x, end.z).unwrap();
+            println!(
+                "a crate afloat at {rest:.3} m: woken {woke:?} s after the wave set off 28 m away, lifted to {high:.3} m at the most, taken {went:.1} m along; at rest again after {slept:?} s at {:.3} m, {part:.2} of it under a surface at {surface:.3} m",
+                end.y
+            );
             // (a wave on a metre of water runs at 3.1 m/s)
             assert!(woke.is_some_and(|t| t > 4.0 && t < 14.0), "woken after {woke:?} s");
-            assert!(high > rest + 0.12, "the wave lifted it {} m", high - rest);
-            // (32 m3 more over 320 m2: a tenth of a metre, drawn two voxels higher)
-            assert!(end - rest > 0.05 && end - rest < 0.2, "it floats {} m higher than it did", end - rest);
+            assert!(high > rest + 0.12 && went > 0.3, "the wave lifted it {} m and took it {went} m along", high - rest);
+            // (32 m3 more over 320 m2: a tenth of a metre. A cube of
+            // six tenths the water's weight does not float flat - it
+            // may lie on the pond another way up than it did: what is
+            // asked is that it is afloat, six tenths of it under)
+            assert!(slept.is_some(), "the pond never lay still again");
+            assert!((surface + 0.9).abs() < 0.02 && (part - 0.6).abs() < 0.05 && (end.y - surface as f64).abs() < 0.3, "at {} m, {part} of it under a surface at {surface} m", end.y);
+        }
+
+        /// A channel eight metres wide (z from 28 m to 36) that falls two
+        /// centimetres in every metre along x, between banks three
+        /// metres higher: stone all the way down.
+        struct Flume;
+        impl Flume {
+            fn floor(x: i64) -> i64 {
+                320 - x.div_euclid(50)
+            }
+            fn top(x: i64, z: i64) -> i64 {
+                Self::floor(x) + if (448..576).contains(&z) { 0 } else { 48 }
+            }
+        }
+        impl voxel_engine::source::VoxelSource for Flume {
+            fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+                use voxel_engine::source::RegionClass::*;
+                let (all_in, any_in) = (o[2] >= 448 && o[2] + s <= 576, o[2] < 576 && o[2] + s > 448);
+                let hi = Self::floor(o[0]) + if all_in { 0 } else { 48 };
+                let lo = Self::floor(o[0] + s - 1) + if any_in { 0 } else { 48 };
+                if o[1] + s <= lo {
+                    Solid(STONE)
+                } else if o[1] >= hi {
+                    Empty
+                } else {
+                    Mixed
+                }
+            }
+            fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+                let mut mask = 0u64;
+                for i in 0..64i64 {
+                    if o[1] + ((i >> 2) & 3) * cell < Self::top(o[0] + (i & 3) * cell, o[2] + (i >> 4) * cell) {
+                        mask |= 1 << i;
+                        mats[i as usize] = STONE;
+                    }
+                }
+                mask
+            }
+        }
+
+        #[test]
+        fn a_stream_carries_a_crate_and_leaves_a_boulder_lying() {
+            // A spring of 16 m3/s at the head of the flume: twenty
+            // seconds on it runs some 0.9 m deep at over 2 m/s. A crate
+            // let fall into it goes with it; a block of stone as large,
+            // let fall beside it, lies where it came down - the liquid's
+            // drag draws it toward a part of the stream's speed only
+            // (`physics::carry`), and the bed holds it against that.
+            let mut sim = world(Arc::new(Flume), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+            sim.world.resource_mut::<Sheeted>().spring([6.0, 21.0, 32.0], 24.0);
+            run(&mut sim, 30 * 60);
+            let v = VOXEL_M as f64;
+            let (deep, runs) = {
+                let sheeted = sim.world.resource::<Sheeted>();
+                (sheeted.sheets.depth_at(24.5, 32.5), sheeted.sheets.run(24.5, 32.5))
+            };
+            assert!(deep > 0.7 && runs[0] > 1.5 && runs[0] < 4.0 && runs[1].abs() < 0.2, "the stream is {deep} m deep and runs at {runs:?} m/s");
+            let floor = |x: f64| Flume::floor((x / v) as i64) as f64 * v;
+            let block = Arc::new(VoxelShape::cuboid([12, 10, 12], STONE, 2600.0));
+            let c = put(&mut sim, &wood_crate(), [20.0, floor(20.0) + 1.3, 31.0]);
+            let b = put(&mut sim, &block, [20.0, floor(20.0) + 0.5, 33.5]);
+            // (two seconds to come down in it)
+            run(&mut sim, 120);
+            let (c0, b0) = (pose(&sim, c).pos, pose(&sim, b).pos);
+            run(&mut sim, 10 * 60);
+            let (c1, b1) = (pose(&sim, c).pos, pose(&sim, b).pos);
+            let speed = sim.world.get::<Velocity>(c).unwrap().lin;
+            println!(
+                "a stream {deep:.2} m deep running at {:.2} m/s: in ten seconds the crate went {:.1} m down it (now at {:.2} m/s, afloat {:.2} m over the bed) and the block of stone {:.2} m",
+                runs[0], c1.x - c0.x, speed.x, c1.y - floor(c1.x), b1.x - b0.x
+            );
+            assert!(c1.x - c0.x > 12.0 && speed.x > 0.7 * runs[0], "the crate went {} m, and goes at {} m/s", c1.x - c0.x, speed.x);
+            assert!((c1.z - 32.0).abs() < 4.0 && c1.y - floor(c1.x) > 0.3, "it left the stream: at {c1:?}");
+            assert!((b1 - b0).length() < 0.3 && (b1.y - floor(b1.x) - 0.3125).abs() < 0.1, "the block went {} m, and lies at {b1:?}", (b1 - b0).length());
+            assert!(sim.world.get::<Sleep>(b).unwrap().asleep, "the block is still awake");
         }
 
         #[test]
