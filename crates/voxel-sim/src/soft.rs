@@ -434,6 +434,8 @@ fn extract(world: &mut World) {
                 cut: Cut::default(),
                 // (not looked for: taken to be)
                 wet: true,
+                // (soft things do not feel liquid lying in sheets yet)
+                sheet: false,
             });
         }
     }

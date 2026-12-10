@@ -101,7 +101,8 @@ struct Args {
     /// before the first frame.
     bodies: u32,
     /// `--blast-test <n>`: no picture - n great blasts side by side where
-    /// the camera looks, and what the simulation costs after each.
+    /// the camera looks, and what the simulation costs after each. With
+    /// `--spring-at x,y,z`: in the stream of a spring set there first.
     blast_test: u32,
     /// `--hang-test`: no picture - things that a dig may leave hanging
     /// are set up where the camera looks and undermined: each has to
@@ -119,7 +120,8 @@ struct Args {
     /// `--lake-test <seconds>`: no window and no GPU - a crater is blown
     /// through the lake's shore (`--dig <metres>`: its radius, 8 if not
     /// said) and the simulation run so long: what ran in, over how many
-    /// tiles, what it cost.
+    /// tiles, what it cost. With `--bodies <n>`: so many bodies let fall
+    /// into the crater five seconds on, and what became of them.
     lake_test: f32,
     /// `--spring-at x,y,z`: a spring there (metres) from the first step of
     /// a run without a window, of `--spring` cubic metres a second.
@@ -136,7 +138,8 @@ struct Args {
     /// what the first left lying.
     dig_then: Vec<(Vec3, f32, f32)>,
     /// Pour a ball of water this many metres across... in radius, where
-    /// the camera looks (headless).
+    /// the camera looks (headless) - as a sheet (`scene_sim::pour`). With
+    /// `--spring-test <seconds>`: that, with no GPU, in place of a spring.
     pour: f32,
     /// A jointed bridge of planks this many metres long, ten metres
     /// ahead and across the view, a little under the eye (`--bodies`
@@ -558,14 +561,18 @@ fn vec_f64(v: Vec3) -> [f64; 3] {
 /// stepped for two seconds of its own time, and what the steps cost is
 /// said - all of a step, and the physics' and the gases' share of it. A
 /// step that takes longer than the sixtieth of a second it stands for is
-/// a simulation falling behind.
+/// a simulation falling behind. With `--spring-at x,y,z` (and `--spring
+/// <m3/s>`): a spring there, let run ten seconds before the first blast.
 /// A spring where the camera looks, run for `seconds` with no window and
 /// no GPU: how far the water gets, how much ground it takes, what a step
-/// of it costs.
+/// of it costs. With `--pour <r>`, no spring: a ball of water r metres in
+/// radius let go there once, as the viewer's Y and a picture's `--pour`
+/// let one go - and at the end, whether all of it is accounted for.
 #[allow(clippy::too_many_arguments)]
 fn spring_test(
     seconds: f32,
     m3_s: f32,
+    pour: f32,
     world_src: Arc<dyn VoxelSource + Send + Sync>,
     edits: Arc<voxel_engine::edit::Edited>,
     registry: &MaterialRegistry,
@@ -586,8 +593,15 @@ fn spring_test(
     let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 800.0) else {
         anyhow::bail!("nothing within 800 m of where the camera looks");
     };
-    log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
-    sim.world.resource_mut::<Sheeted>().spring([hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
+    let poured = if pour > 0.0 {
+        let m3 = scene_sim::pour(&mut sim.world, hit + Vec3::Y * (pour + 0.3), pour);
+        log::info!("a ball of water of {pour} m ({m3:.2} m3) poured at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
+        m3
+    } else {
+        log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
+        sim.world.resource_mut::<Sheeted>().spring([hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
+        0.0
+    };
     let began = std::time::Instant::now();
     let steps = (seconds * 60.0) as u32;
     let (mut worst_step, mut worst_arm, mut sum_step, mut waited) = (0f32, 0f32, 0f32, 0f32);
@@ -637,6 +651,22 @@ fn spring_test(
         waited / 1e3,
         if wall - waited / 1e3 > seconds { "it fell behind" } else { "it kept up" }
     );
+    if pour > 0.0 {
+        // a poured ball: is all of it somewhere - lying in sheets, drunk
+        // by the ground, gone into a lake - and none of it voxels?
+        let sheeted = sim.world.resource::<Sheeted>();
+        let s = &sheeted.sheets;
+        let flow = sim.world.has_resource::<voxel_sim::fluid::Flow>().then(|| sim.world.resource::<voxel_sim::fluid::Flow>());
+        let lying = s.volume() - s.released + s.returned;
+        let into_lakes = s.taken - s.soaked - s.given;
+        log::info!(
+            "of the {poured:.2} m3 poured ({:.2} taken in by the sheets): {lying:.2} m3 lie in sheets, {:.2} the ground has drunk, {into_lakes:.2} has gone into the world's own water; off the books by {:.4} m3; voxels of liquid made or looked at by the liquid that runs a voxel at a time: {}",
+            s.poured, s.soaked, s.volume() - s.books(),
+            flow.map_or("none".to_string(), |f| format!("{} made, {} looked at", f.made(), f.awake())),
+        );
+        anyhow::ensure!((s.poured - poured).abs() < 1e-3 * poured.max(1.0), "{:.3} m3 of the {poured:.3} poured came to lie", s.poured);
+        anyhow::ensure!((lying + s.soaked + into_lakes - poured).abs() < 0.01 * poured.max(1.0), "the poured water is not all accounted for");
+    }
     Ok(())
 }
 
@@ -820,9 +850,14 @@ fn sheet_bench() -> Result<()> {
 /// viewer's X does it. Then the simulation is stepped for `seconds`, and
 /// what the lake did is said: how much ran in as a sheet, over how many
 /// tiles, where its surface stands in the crater, and what the steps cost.
+/// And whose the crater's water is: it fails if any of it is there
+/// twice - voxels let out of the lake, or a shape flooded, where the
+/// sheets have the liquid too.
+#[allow(clippy::too_many_arguments)]
 fn lake_test(
     seconds: f32,
     radius: f32,
+    bodies: u32,
     heights: &AlpineSource,
     world_src: Arc<dyn VoxelSource + Send + Sync>,
     edits: Arc<voxel_engine::edit::Edited>,
@@ -887,6 +922,7 @@ fn lake_test(
     let began = std::time::Instant::now();
     let steps = (seconds * 60.0) as u32;
     let (mut sum_sheet, mut worst_sheet, mut sum_all, mut worst_all, mut late, mut waited) = (0f32, 0f32, 0f32, 0f32, 0u32, 0f32);
+    let (mut phys_sum, mut phys_worst) = (0f32, 0f32);
     let (mut most_tiles, mut most_awake, mut most_wet) = (0u32, 0u32, 0u32);
     // (the most tiles of the lake that were the simulation's at once, how
     // far from the crater the furthest of them was, and the dearest step
@@ -906,9 +942,21 @@ fn lake_test(
         for change in breaker.fallen(false) {
             change.apply(&mut sim.world);
         }
+        // (`--bodies <n>`: five seconds after the blast, with the lake
+        // running in, so many bodies of every kind there is are let
+        // fall into the crater - crates, logs and planks that float,
+        // stones and boulders that sink: what bodies in a sheet cost)
+        if bodies > 0 && k == 300 {
+            scene_sim::drop_heap(&mut sim.world, bodies, glam::DVec3::new(x, level + 3.0, z));
+        }
         sim.step();
         let st = sim.world.resource::<Sheeted>().stats;
         let ms = t.elapsed().as_secs_f32() * 1e3 - st.wait_ms;
+        {
+            let p = sim.world.resource::<voxel_sim::physics::PhysStats>();
+            phys_sum += p.step_ms;
+            phys_worst = phys_worst.max(p.step_ms);
+        }
         if by_clock {
             let due = std::time::Duration::from_secs_f64(k as f64 / 60.0);
             if let Some(left) = due.checked_sub(began.elapsed()) {
@@ -956,7 +1004,7 @@ fn lake_test(
                 k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, s.volume() - s.released + s.returned, s.given, s.taken, s.released, s.returned, s.written_off, at((x, z)), at(inland),
                 sum_sheet / k as f32, worst_sheet, sum_all / k as f32, worst_all,
                 st.asked, st.asked_cells, st.arm_ms_all / st.asked.max(1) as f32, st.arm_ms,
-                flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling", f.made(), f.floods())),
+                flow.map_or(String::new(), |f| format!(" | a voxel at a time: {} voxels made, {} hollows filling, {} looked at still; {} times room was left to the sheets, {} voxels handed to them", f.made(), f.floods(), f.awake(), f.stood, f.handed)),
             );
             // (what is still stepped, once it is few: why is it not at rest?)
             if std::env::var_os("LV_SHEET_SAY").is_some() && st.awake > 0 && st.awake <= 4 {
@@ -984,6 +1032,82 @@ fn lake_test(
         sim.world.resource::<Sheeted>().sheets.taken_tiles(),
         sim.world.resource::<Sheeted>().sheets.dug_tiles(),
     );
+    // One water, one owner: is any of the crater's water there twice -
+    // as voxels let out of the lake a voxel at a time, or a shape
+    // flooded, where the sheets have it too? (Before the two were told
+    // of each other: 2,097,152 voxels - all that may ever be made - and
+    // the same 4,070 m3 again in the sheets.)
+    let once = if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
+        let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
+        let sheeted = sim.world.resource::<Sheeted>();
+        let twice = flow.twice(&mut sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>(), &sheeted);
+        let s = &sheeted.sheets;
+        let v3 = (voxel_sim::VOXEL_M as f64).powi(3);
+        log::info!(
+            "the crater's water: {:.0} m3 in sheets over what the lake had there, at {} of the lake's level over its middle; {:.2} m3 in {} voxels let out of the lake a voxel at a time, {twice} of them where the sheets have the liquid too; {} hollows flooded as shapes; {:.2} m3 in {} loose voxels handed to the sheets; room left to the sheets {} times",
+            s.volume() - s.released + s.returned,
+            s.surface_at(x, z).map_or("none".to_string(), |h| format!("{:+.2} m", h as f64 - level)),
+            flow.made() as f64 * v3, flow.made(), flow.flooded(), flow.handed as f64 * v3, flow.handed, flow.stood,
+        );
+        twice == 0 && flow.flooded() == 0
+    } else {
+        true
+    };
+    anyhow::ensure!(once, "water was made twice in the crater");
+    if bodies > 0 {
+        // the bodies let fall into the crater: where they are now, and
+        // what they cost
+        let (poses, sleeps, soaks) = (
+            sim.world.read::<voxel_sim::physics::Pose>(),
+            sim.world.read::<voxel_sim::physics::Sleep>(),
+            sim.world.read::<voxel_sim::physics::Soak>(),
+        );
+        let sheeted = sim.world.resource::<Sheeted>();
+        let (mut afloat, mut sunk, mut dry, mut asleep, mut in_sheet) = (0, 0, 0, 0, 0);
+        for (e, _) in poses.iter() {
+            let soak = soaks.get(e).copied().unwrap_or_default();
+            asleep += sleeps.get(e).is_some_and(|s| s.asleep) as u32;
+            in_sheet += soak.sheet as u32;
+            // (under: all of it in liquid; afloat: some of it)
+            if soak.part > 0.98 {
+                sunk += 1;
+            } else if soak.part > 0.05 {
+                afloat += 1;
+            } else {
+                dry += 1;
+            }
+        }
+        // (and which of them are awake still, by kind)
+        let mut awake: Vec<String> = Vec::new();
+        // (LV_BODIES_SAY: each one that is awake, where and how it goes -
+        // a tile of snow hopping on the water, as it was, shows here)
+        if std::env::var_os("LV_BODIES_SAY").is_some() {
+            let vels = sim.world.read::<voxel_sim::physics::Velocity>();
+            for (e, pose) in poses.iter() {
+                if sleeps.get(e).is_some_and(|s| !s.asleep) {
+                    log::info!(
+                        "      awake: at {:.2},{:.3},{:.2} (the liquid's surface there: {:?}), going {:?}, {:?}",
+                        pose.pos.x, pose.pos.y, pose.pos.z, sheeted.sheets.surface_at(pose.pos.x, pose.pos.z), vels.get(e), soaks.get(e),
+                    );
+                }
+            }
+        }
+        {
+            let kinds = sim.world.read::<voxel_sim::physics::RigidBody>();
+            let mut names: Vec<(&String, &u32)> = library.by_name.iter().collect();
+            names.sort();
+            for (name, &model) in names {
+                let n = kinds.iter().filter(|(e, b)| b.model == model && sleeps.get(*e).is_some_and(|s| !s.asleep)).count();
+                if n > 0 {
+                    awake.push(format!("{n} {name}"));
+                }
+            }
+        }
+        log::info!(
+            "{} bodies are left of the {bodies} let fall into the crater and what the blast broke: {afloat} afloat, {sunk} under water, {dry} dry; {asleep} asleep (awake still: {}), {in_sheet} with a sheet's liquid about them; water shouldered aside {} times | the bodies' step {:.3} ms (the dearest {phys_worst:.1})",
+            poses.len(), if awake.is_empty() { "none".to_string() } else { awake.join(", ") }, sheeted.sheets.shoulders, phys_sum / steps.max(1) as f32,
+        );
+    }
     if by_clock {
         log::info!(
             "{steps} steps by the clock ({seconds:.0} s), never waiting for ground: {late} of them took longer than the sixtieth of a second they stand for"
@@ -1282,10 +1406,25 @@ fn blast_test(
     cam_pos: Vec3,
     yaw_deg: f32,
     pitch_deg: f32,
+    spring: Option<(Vec3, f32)>,
 ) -> Result<()> {
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
     let _settled = scene_sim::settling(&mut sim, edits.clone());
     let breaker = scene_sim::Breaker::new(&mut sim, edits.clone(), registry, library.models.len())?;
+    // (`--spring-at x,y,z` with it: a spring there, of `--spring` cubic
+    // metres a second, let run for ten seconds before the first blast -
+    // set uphill of where the camera looks, the blasts go off in its
+    // stream: what the bodies cost that feel the sheet, and the craters
+    // whose ground the sheet has to learn again. Those ten seconds are
+    // not counted.)
+    if let Some((at, m3_s)) = spring {
+        scene_sim::spring(&mut sim.world, at, m3_s);
+        for _ in 0..600 {
+            sim.step();
+        }
+        let st = sim.world.resource::<voxel_sim::sheet::Sheeted>().stats;
+        log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}, ten seconds on: {} tiles, {} cells wet", at.x, at.y, at.z, st.tiles, st.wet_cells);
+    }
     let began = std::time::Instant::now();
     let mut steps_all = 0u32;
     // (the most bodies there were at once - what is drawn - and of them
@@ -1298,6 +1437,7 @@ fn blast_test(
     // (every piece that broke off and was made a body, and every whole
     // thing: each is to be written into the world in the end)
     let (mut pieces_all, mut wholes_all) = (0usize, 0usize);
+    let (mut all_ms, mut phys_all, mut sheet_all, mut sheet_most, mut sheeted_most) = (0f32, 0f32, 0f32, 0f32, 0usize);
     let mut run = |sim: &mut voxel_sim::app::Sim, breaker: &scene_sim::Breaker, steps: u32, what: &str| {
         let (mut worst, mut total, mut late, mut phys_most, mut gas_most) = (0f32, 0f32, 0u32, 0f32, 0f32);
         // (the grids of gas that are shown: what making them took at
@@ -1355,6 +1495,16 @@ fn blast_test(
                 shown_all += g.shown_ms;
                 shown_was = g.shown_ms;
             }
+            // (all the run through: the bodies' share and the sheets',
+            // and the most bodies that had a sheet's liquid about them)
+            all_ms += ms;
+            phys_all += sim.world.resource::<voxel_sim::physics::PhysStats>().step_ms;
+            if sim.world.has_resource::<voxel_sim::sheet::Sheeted>() {
+                let st = sim.world.resource::<voxel_sim::sheet::Sheeted>().stats;
+                sheet_all += st.step_ms;
+                sheet_most = sheet_most.max(st.step_ms);
+            }
+            sheeted_most = sheeted_most.max(sim.world.read::<voxel_sim::physics::Soak>().iter().filter(|(_, s)| s.sheet).count());
         }
         steps_all += steps;
         pieces_all += landed;
@@ -1533,6 +1683,19 @@ fn blast_test(
     log::info!(
         "at most {bodies_most} bodies at once, {wholes_most} of them things come down whole; {late_timed} steps of {steps_timed} took longer than a sixtieth of a second"
     );
+    {
+        // (what the liquid cost: all of a step, the bodies' share of it,
+        // the sheets' - and how many bodies had a sheet about them)
+        let n = steps_all.max(1) as f32;
+        let sheets = sim.world.has_resource::<voxel_sim::sheet::Sheeted>().then(|| {
+            let s = sim.world.resource::<voxel_sim::sheet::Sheeted>();
+            format!(
+                "; the sheets {:.3} ms a step (the dearest {sheet_most:.1}): {} tiles, {} cells wet, ground asked for {} times off the thread; at most {sheeted_most} bodies at once had a sheet's liquid about them; water shouldered aside {} times",
+                sheet_all / n, s.stats.tiles, s.stats.wet_cells, s.stats.asked, s.sheets.shoulders
+            )
+        });
+        log::info!("a step {:.2} ms all told, the bodies {:.2} ms of it{}", all_ms / n, phys_all / n, sheets.unwrap_or_default());
+    }
     log::info!(
         "{steps_timed} steps ({:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground under liquid and {:.1} s for digs' threads: {}",
         steps_timed as f32 / 60.0,
@@ -2747,17 +2910,17 @@ fn main() -> Result<()> {
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
     }
     if args.spring_test > 0.0 {
-        return spring_test(args.spring_test, args.spring, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+        return spring_test(args.spring_test, args.spring, args.pour, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
     }
     if args.blast_test > 0 {
-        return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
+        return blast_test(args.blast_test, world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg, args.spring_at.map(|at| (at, args.spring)));
     }
     if args.hang_test {
         return hang_test(world_src, edits, &registry, cam_pos, args.yaw_deg, args.pitch_deg);
     }
     if args.lake_test > 0.0 {
         let radius = if args.dig > 0.0 { args.dig } else { 8.0 };
-        return lake_test(args.lake_test, radius, &near_src, world_src, edits, &registry, cam_pos);
+        return lake_test(args.lake_test, radius, args.bodies, &near_src, world_src, edits, &registry, cam_pos);
     }
 
     let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
@@ -3008,11 +3171,10 @@ fn main() -> Result<()> {
             let (sp, cp) = args.pitch_deg.to_radians().sin_cos();
             match breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 200.0) {
                 Some((_, before)) => {
-                    let change = breaker.fill(before + Vec3::Y * (args.pour + 0.3), args.pour, voxel_engine::alpine::mat::WATER);
-                    streamer.rebuild(0, change.lo, change.hi);
-                    renderer.note_changed_box(change.lo, change.hi);
-                    log::info!("poured {:.1} m of water at {:.1},{:.1},{:.1}", args.pour, before.x, before.y, before.z);
-                    change.apply(&mut sim.world);
+                    // (as a sheet: no voxel of the world is made water
+                    // for it, and nothing is to be built again)
+                    let m3 = scene_sim::pour(&mut sim.world, before + Vec3::Y * (args.pour + 0.3), args.pour);
+                    log::info!("poured a ball of {:.1} m of water ({m3:.1} m3) at {:.1},{:.1},{:.1}", args.pour, before.x, before.y, before.z);
                 }
                 None => log::warn!("--pour: nothing within 200 m of where the camera looks"),
             }

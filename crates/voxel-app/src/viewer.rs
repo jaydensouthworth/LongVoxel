@@ -425,12 +425,19 @@ impl App {
                         }
                         return;
                     }
-                    let change = match code {
-                        KeyCode::KeyY => {
-                            sim.breaker.fill(before + Vec3::Y * 0.6, 0.5, voxel_engine::alpine::mat::WATER)
-                        }
-                        _ => sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK),
-                    };
+                    if code == KeyCode::KeyY {
+                        // (Water in the open is a sheet's: nothing of it
+                        // is put into the world's voxels, and there is
+                        // nothing for the streamer to build again. A
+                        // ball of a metre - four cubic metres: the half
+                        // metre it used to be, lying a voxel deep where
+                        // it fell, is as a sheet a film on the ground
+                        // within a second.)
+                        sim.pour(before + Vec3::Y * 1.1, 1.0);
+                        log::info!("a ball of water poured at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
+                        return;
+                    }
+                    let change = sim.breaker.fill(before, 0.6, voxel_engine::alpine::mat::ROCK);
                     let (lo, hi, _) = sim.change(change);
                     if let Some(streamer) = &self.streamer {
                         streamer.rebuild(0, lo, hi);
