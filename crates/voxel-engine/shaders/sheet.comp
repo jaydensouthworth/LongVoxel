@@ -136,7 +136,7 @@ void main() {
         // (between the tile's lowest surface and its highest: a ray that
         // stays over the highest has nothing of it to meet)
         if (here.r > 0.5 && min(dir.y * t0, dir.y * t1) <= here.b - eyeY + VOXEL_M) {
-            if (here.a > 0.5) {
+            if ((int(here.a) & 1) != 0) {
                 // One level surface all over - a lake at rest: where the
                 // ray comes down through it, if that is over this tile.
                 float rel = floor(here.g / VOXEL_M + 0.5) * VOXEL_M - eyeY;

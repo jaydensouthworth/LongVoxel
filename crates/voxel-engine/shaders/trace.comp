@@ -287,6 +287,13 @@ void main() {
     float clearLen = 0.0;
     uint clearMat = 0u;
     bool clearTop = false;
+    // (Tried here, 2026-12-09: asking the map of the sheets' tiles, of a
+    // ray that has met liquid, whether the simulation has taken that
+    // tile's liquid as its own - and going through it unbent, as through
+    // air, if so. Nine lines, not run unless there are sheets: with none
+    // the benchmark flight's trace was 1.74 -> 1.80 ms, three pairs of
+    // three. What the simulation has taken is put right after the rays
+    // instead - sheet.comp - which costs nothing when nothing is taken.)
     if (hit.valid && hit.clear) {
         // Water (or the like): on through it, to what lies behind. From
         // where it was met - unless the ray began inside it (the camera
