@@ -42,6 +42,10 @@ const BODIES_MOST: usize = 2400;
 /// (`rubble::Fallen`): none is taken away.
 const WHOLES_MOST: usize = 96;
 
+/// The most pieces of what blasts broke that are bodies at once: the
+/// slots there are for their models (`Breaker::new`).
+const PIECES_MOST: usize = 416;
+
 /// Where the scene's physical definitions are read from (the working
 /// directory's; the copy compiled in, if there is none).
 const DEFS: &str = "assets/physics.ron";
@@ -475,7 +479,13 @@ impl Breaker {
     /// them).
     pub fn new(sim: &mut Sim, edits: Arc<Edited>, registry: &MaterialRegistry, statics: usize) -> Result<Self> {
         let defs = PhysicsDefs::load(std::path::Path::new(DEFS))?;
-        let slots = Arc::new(voxel_sim::rubble::Slots::new(statics as u32, (voxel_engine::bodies::MAX_MODELS - statics).min(512)));
+        // (416 slots: with the trees that are down, as many bodies at
+        // once as there were when a piece's slot was taken from it two
+        // blasts on - 408 in a run of thirty blasts - and what the
+        // simulation's steps were measured with. With 512, and every
+        // piece keeping its slot until it lies, there were 520 at once,
+        // and thirty blasts took a quarter longer to step.)
+        let slots = Arc::new(voxel_sim::rubble::Slots::new(statics as u32, (voxel_engine::bodies::MAX_MODELS - statics).min(PIECES_MOST)));
         sim.world.insert_resource(slots.clone());
         sim.on_step(voxel_sim::app::StepSet::After, voxel_sim::rubble::sweep_slots);
         let (settled, stranded) = if sim.world.has_resource::<voxel_sim::rubble::Settling>() {

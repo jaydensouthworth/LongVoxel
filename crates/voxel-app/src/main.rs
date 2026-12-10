@@ -1073,7 +1073,7 @@ fn blast_test(
             census.written[0],
             census.written[1],
             breaker.slots().free(),
-            512,
+            breaker.slots().len(),
         );
         // What the searches left: asked again of every blast's rim, with
         // nothing taken to stand for being large - a thing that is not
