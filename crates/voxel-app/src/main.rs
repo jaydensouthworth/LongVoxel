@@ -2705,6 +2705,38 @@ fn main() -> Result<()> {
                     breaker.slots().free(),
                 );
             }
+            // (LV_PROBE=x,y,z,r: what stands within r metres of there
+            // that is not the ground - each column of it: where, from
+            // how high to how high, of what material, and whether it
+            // was put there since the world was made)
+            if let Some(v) = std::env::var("LV_PROBE").ok().map(|v| v.split(',').filter_map(|c| c.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 4) {
+                let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
+                let mut r = voxel_sim::fracture::Reader::over(&edits, &phase);
+                let c = [v[0], v[1], v[2]].map(|m| (m / VOXEL_SIZE_M as f64) as i64);
+                let n = (v[3] / VOXEL_SIZE_M as f64) as i64;
+                let mut said = 0;
+                for dz in (-n..=n).step_by(2) {
+                    for dx in (-n..=n).step_by(2) {
+                        let mut runs: Vec<(i64, i64, u8, bool)> = Vec::new();
+                        for dy in -n..=n {
+                            let p = [c[0] + dx, c[1] + dy, c[2] + dz];
+                            let (m, ground) = r.at(p);
+                            if m == 0 || ground || phase[m as usize] != voxel_sim::voxels::Phase::Solid {
+                                continue;
+                            }
+                            let edited = r.edited(p);
+                            match runs.last_mut() {
+                                Some(run) if run.1 == dy - 1 && run.2 == m && run.3 == edited => run.1 = dy,
+                                _ => runs.push((dy, dy, m, edited)),
+                            }
+                        }
+                        if !runs.is_empty() && said < 60 {
+                            said += 1;
+                            log::info!("probe: at {dx},{dz} voxels from there: {:?} (from, to, material, put there since)", runs);
+                        }
+                    }
+                }
+            }
             if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
                 let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
                 if flow.steps > 0 {

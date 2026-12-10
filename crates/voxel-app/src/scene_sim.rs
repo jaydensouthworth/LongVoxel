@@ -999,7 +999,24 @@ impl DigJob {
                 .filter(|of| block > 0 && fallen.whole.len() < WHOLE_MOST && most[of] == i && thing.solid.len() >= WHOLE_LEAST)
                 .and_then(|of| whole_of(&prefabs, block, &matters, &albedo, thing, of, centre, c, r));
             match whole {
-                Some(w) => fallen.whole.push(w),
+                Some(w) => {
+                    if std::env::var_os("LV_SAY_LOOSE").is_some() {
+                        let (lo, hi) = thing.bounds().unwrap_or(([0; 3], [0; 3]));
+                        log::info!(
+                            "  comes down whole: prefab {} from {:.1},{:.1},{:.1} m, {} solid voxels between {:.1} and {:.1} m up (cut below {:.1} m of its model), left hanging: {}",
+                            w.prefab,
+                            w.pos.x,
+                            w.pos.y,
+                            w.pos.z,
+                            thing.solid.len(),
+                            lo[1] as f32 * VOXEL_M,
+                            (hi[1] + 1) as f32 * VOXEL_M,
+                            w.cut.below * VOXEL_M,
+                            thing.hung
+                        );
+                    }
+                    fallen.whole.push(w)
+                }
                 None => in_pieces.push(thing),
             }
         }
@@ -1119,6 +1136,41 @@ impl DigJob {
     }
 }
 
+/// How high the highest solid voxel of the prefab `prefab` is, voxels
+/// from its corner (found once for each, from the top down).
+fn model_top(prefabs: &[Arc<dyn voxel_engine::source::Prefab>], prefab: u32, block: i64, matters: &Matters) -> i64 {
+    static TOPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, i64>>> = std::sync::OnceLock::new();
+    let tops = TOPS.get_or_init(Default::default);
+    if let Some(&top) = tops.lock().unwrap().get(&prefab) {
+        return top;
+    }
+    let Some(model) = prefabs.get(prefab as usize) else { return 0 };
+    let dims = model.dims().map(|d| d as i64 * block);
+    let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+    let mut top = 0;
+    'down: for by in (0..dims[1] / 4).rev() {
+        let mut high = -1;
+        for bz in 0..dims[2] / 4 {
+            for bx in 0..dims[0] / 4 {
+                let mut mask = model.sample_block([bx * 4, by * 4, bz * 4], 1, &mut mats, &mut normal);
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as i64;
+                    mask &= mask - 1;
+                    if matters.0[mats[bit as usize] as usize].phase == Phase::Solid {
+                        high = high.max(by * 4 + ((bit >> 2) & 3));
+                    }
+                }
+            }
+        }
+        if high >= 0 {
+            top = high;
+            break 'down;
+        }
+    }
+    tops.lock().unwrap().insert(prefab, top);
+    top
+}
+
 /// `thing`, which a dig (middle `c`, radius `r`, voxels; `centre`,
 /// metres) has cut loose and which is what is left of one of the
 /// world's prefabs (`stood`: which, and where: `fracture::Loose::of`),
@@ -1162,6 +1214,15 @@ fn whole_of(
         colour = [colour[0] + a[0], colour[1] + a[1], colour[2] + a[2]];
     }
     if outside * 20 > n {
+        return None;
+    }
+    // It is drawn, and written when it lies, as its whole model but for
+    // the ball that cut it and what is under the cut (`Cut`): so it has
+    // to be all of its model that is over the cut. A tree an earlier
+    // blast took the top of, or the stump one left, is not - it would
+    // come down with its top grown again - and comes down in pieces.
+    let highest = own.iter().map(|v| v.0[1] as i64).max()?;
+    if highest + 24 < model_top(prefabs, prefab, block, matters) {
         return None;
     }
     let enough = (WHOLE_CELL * WHOLE_CELL * WHOLE_CELL / 10) as u8;

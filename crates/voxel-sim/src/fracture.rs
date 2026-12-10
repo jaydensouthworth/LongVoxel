@@ -700,6 +700,10 @@ fn over(borne: &[[i64; 2]], mid: [f64; 2]) -> bool {
 /// needles are its own model's, and its neighbour's - whose crown
 /// touches its own - are not taken with it; with a lump of the ground go
 /// the ground's own (the grass on it) and what was put there since.
+/// And of a prefab, only what is no lower than half a metre under the
+/// lowest of the thing: with the top of a tree cut through half way up
+/// went the needles of the stump it left, two and a half metres down -
+/// out of the world, and on no body: the stump stood bare.
 fn hung(r: &mut Reader, thing: &[(Cell, u8)], seen: &mut HashSet<Cell, Keyed>, most: usize, kind: Kind) -> (Vec<Cell>, u8) {
     let phase = r.phase;
     let Some(&(first, _)) = thing.first() else { return (Vec::new(), 0) };
@@ -708,6 +712,7 @@ fn hung(r: &mut Reader, thing: &[(Cell, u8)], seen: &mut HashSet<Cell, Keyed>, m
         blo = [0, 1, 2].map(|a| blo[a].min(c[a]));
         bhi = [0, 1, 2].map(|a| bhi[a].max(c[a]));
     }
+    let floor = if matches!(kind, Kind::Placed(Some(_))) { blo[1] - 8 } else { i64::MIN };
     let mut slight: Vec<Cell> = Vec::new();
     let mut slight_of = 0u8;
     let mut i = 0;
@@ -724,7 +729,7 @@ fn hung(r: &mut Reader, thing: &[(Cell, u8)], seen: &mut HashSet<Cell, Keyed>, m
         // (corner to corner too: a spray of needles joined to its bough
         // by a corner was left hanging in the air)
         for n in around(c) {
-            if (0..3).any(|a| n[a] < blo[a] - SLIGHT_REACH || n[a] > bhi[a] + SLIGHT_REACH) || seen.contains(&n) {
+            if (0..3).any(|a| n[a] < blo[a] - SLIGHT_REACH || n[a] > bhi[a] + SLIGHT_REACH) || n[1] < floor || seen.contains(&n) {
                 continue;
             }
             let (nm, ng) = r.at(n);
