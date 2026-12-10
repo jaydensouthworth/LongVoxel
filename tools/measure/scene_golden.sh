@@ -1,0 +1,107 @@
+#!/bin/sh
+# usage: scene_golden.sh <label>
+#        scene_golden.sh --compare <label> <label>
+# What must not move while the test scene is taken out of main.rs and made
+# a scene like any other (docs/design/scene-and-entities.md, step 0). One
+# block of text that is the same for the same engine, and beside it the
+# numbers that are not (times, and counts that go with how threads fall).
+#
+#   <scratch>/golden_<label>.txt          the block: diff it against
+#                                         tools/measure/scene_golden.txt
+#   <scratch>/golden_<label>_varies.txt   times and loose counts: a band,
+#                                         not a value
+#   <scratch>/golden_<label>/*.png        the stills, to be compared with
+#                                         `voxel --diff a.png b.png <tol>`
+#
+# Run from the repository root inside `nix develop`, after
+# `cargo build --release`, with ImageMagick on the path (part 4):
+#   nix develop -c nix shell nixpkgs#imagemagick -c sh tools/measure/scene_golden.sh a
+# No window. About a quarter of an hour. It builds the world four times
+# over (part 2) and leaves the cache holding the default world's files, as
+# it found them. It will not start while a viewer is open: the two do not
+# fit on the card together.
+S=${LV_SCRATCH:-/tmp/longvoxel-measure}; T=$(dirname "$0")
+if [ "$1" = "--compare" ]; then
+  # scene_golden.sh --compare <label> <label>: two runs set side by side.
+  # The blocks must be the same text. The stills are never the same
+  # picture twice - the same binary run twice: 0.02-0.05/255 in the mean,
+  # 0.002-0.04% of pixels beyond 8/255 - so what is asked of them is a
+  # mean under 0.1/255 and under 0.1% beyond 8. The times: the flights
+  # that do not stream came within 0.02 ms of themselves; the turn, which
+  # does, within 0.2.
+  a=$S/golden_$2; b=$S/golden_$3
+  if diff $a.txt $b.txt; then echo "the blocks are the same"; else echo "THE BLOCKS DIFFER"; fi
+  for f in still_plain still_all flight; do
+    echo -n "$f: "; ./target/release/voxel --diff $a/$f.png $b/$f.png 8 2>&1 | sed -E 's/^.*\.png: //' | tail -1
+  done
+  grep -E '^forest, cells|^flight|^ +[^ ]+ (flight40|groundwalk|groundstrafe|turn3)' ${a}_varies.txt | sed "s/^/  $2: /"
+  grep -E '^forest, cells|^flight|^ +[^ ]+ (flight40|groundwalk|groundstrafe|turn3)' ${b}_varies.txt | sed "s/^/  $3: /"
+  exit 0
+fi
+L=${1:?usage: scene_golden.sh <label> | --compare <label> <label>}
+D=$S/golden_$L; mkdir -p "$D"
+G=$S/golden_$L.txt; V=$S/golden_${L}_varies.txt
+B=./target/release/voxel
+if pgrep -x voxel -a | grep -qE -- '--view( |$)|--bench|--fullscreen'; then
+  echo "a viewer is open: not started" >&2; exit 2
+fi
+: > "$G"; : > "$V"
+say() { echo "$@" | tee -a "$G"; }
+# (a log line without its stamp and source)
+bare() { sed -E 's/^\[[^]]*\] //'; }
+
+say "== 1. the cached world, loaded"
+$B --frames 2 --no-sim --out $D/plain.png 2>&1 | grep -E 'loaded cached (near|far) world' | bare \
+  | sed -E 's/ in [0-9.]+ s$//' | tee -a "$G"
+
+say "== 2. the world, built afresh (LV_WORLD_HASH)"
+for f in --no-placed --scene-forest --no-forest ""; do
+  say "   ${f:-default}"
+  LV_WORLD_HASH=1 $B $f --frames 1 --no-sim --out $D/hash.png 2>&1 | grep -E 'world: nodes [0-9a-f]+' | bare | tee -a "$G"
+done
+
+say "== 3. stills at the spawn (still_plain.png, still_all.png beside the block)"
+$B --no-stream --no-effects --frames 96 --out $D/still_plain.png 2>&1 | grep -iE 'rror|panic' | cut -c1-200 | tee -a "$G"
+$B --no-stream --frames 300 --out $D/still_all.png 2>&1 | grep -iE 'rror|panic' | cut -c1-200 | tee -a "$G"
+sha256sum $D/still_plain.png $D/still_all.png | sed -E "s# .*/# #" | tee -a "$V"
+
+say "== 4. the streamer against a fresh build, with edits; the forest against its voxels"
+$B --stream-test 300,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|rror|panic' | bare \
+  | sed -E 's/ \(.*$//' | tee -a "$G"
+# (a mean colour of these moves by 1/255 from one run to the next: the
+# other file)
+if command -v magick >/dev/null; then
+  LV_SCRATCH=$D sh $T/lod_truth.sh forest --view-pos 30128,0,30788 --agl 80 --yaw 225 --pitch -38 >> "$V"
+  say "   lod_truth.sh forest: $(grep -c '^forest, cells' "$V") sizes of cell, in the other file"
+else
+  say "   (no ImageMagick: lod_truth.sh not run)"
+fi
+
+say "== 5. the simulation's tests"
+# (how many pieces a blast makes goes with when its dig's thread lands:
+# the counts are in the other file, and here what must hold of them)
+$B --blast-test 12 --pitch -33 2>&1 | grep -E 'written into the world|kept up|fell behind|FAILED' | bare > $D/blast.txt
+cat $D/blast.txt | cut -c1-400 >> "$V"
+sed -nE 's/^written into the world: [0-9]+ pieces \(([0-9]+) moving, ([0-9]+) with nothing under them[^;]*; ([0-9]+) hang now\) and [0-9]+ things come down whole \(([0-9]+) moving, ([0-9]+) with nothing[^;]*; ([0-9]+) hang now\).*/   blast-test: pieces moving \1, unheld \2, hanging \3; whole things moving \4, unheld \5, hanging \6/p' $D/blast.txt | tee -a "$G"
+grep -oE 'it kept up|it fell behind' $D/blast.txt | sed 's/^/   blast-test: /' | tee -a "$G"
+$B --hang-test --pitch -33 2>&1 | grep -E '^.*(ok:|FAILED)' | bare | cut -c1-240 | tee -a "$G"
+$B --lake-test 240 --dig 12 2>&1 | grep -E ' 240 s:|kept up|fell behind|FAILED' | bare > $D/lake.txt
+cut -c1-400 $D/lake.txt >> "$V"
+sed -nE 's/^ *240 s: ([0-9]+) tiles \(([0-9]+) stepped, ([0-9]+) of the lake taken.*/   lake-test at 240 s: \1 tiles, \2 stepped, \3 of the lake taken/p' $D/lake.txt | tee -a "$G"
+grep -oE 'it kept up|it fell behind' $D/lake.txt | sed 's/^/   lake-test: /' | tee -a "$G"
+$B --spring-test 120 --spring 400 --pitch -28 2>&1 | grep -E ' 120 s:|kept up|fell behind|FAILED' | bare > $D/spring.txt
+cut -c1-400 $D/spring.txt >> "$V"
+sed -nE 's/^ *120 s: ([0-9]+) tiles .* ([0-9]+) m3 lying over what any lake had.*/   spring-test at 120 s: \1 tiles, \2 m3 lying/p' $D/spring.txt | tee -a "$G"
+grep -oE 'it kept up|it fell behind' $D/spring.txt | sed 's/^/   spring-test: /' | tee -a "$G"
+
+say "== 6. the benchmark flight (its last frame: flight.png; its times: the other file)"
+$B --frames 1000 --path bench:40 --no-stream --quarter --no-effects --out $D/flight.png 2>&1 | grep -E 'frame\(s\)' | grep -oE 'steady.*' | sed 's/^/flight, a quarter: /' >> "$V"
+LV_SCRATCH=$D sh $T/ab_time.sh $B $L >> "$V"
+
+say "== 7. cargo test --workspace"
+cargo test --release --offline --workspace 2>&1 | grep -E '^test result|FAILED|panicked' | sed -E 's/; finished in [0-9.]+s//' | tee -a "$G"
+
+say "== 8. the streamer's round trip, as it stands (TODO.md: not known which is wrong)"
+LV_TEST_ROUND_TRIP=1 $B --stream-test 300,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|round trip|FAILED|differ' | bare \
+  | sed -E 's/ \(.*$//' | cut -c1-200 | tee -a "$G"
+echo "block: $G   times and loose counts: $V   stills: $D"

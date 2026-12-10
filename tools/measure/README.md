@@ -89,3 +89,16 @@ second. (Run from an assistant's tool call, the benchmark meets that
 call's running timer once a second: two or three frames of 4-6 ms, half
 the slowest hundredth. 251 fps with them, 296 without, in the run this
 was written for.)
+- `scene_golden.sh <label>` - everything that must not move while the test
+  scene is made a scene like any other (`docs/design/scene-and-entities.md`,
+  step 0): the world's hashes for its four makings, the streamer against a
+  fresh build, the simulation's tests, the unit tests, and the streamer's
+  round trip as it stands - one block of text, to be the same as
+  `scene_golden.txt` here; beside it the stills and the times.
+  `scene_golden.sh --compare <label> <label>` sets two runs side by side.
+  The same binary run twice (2026-12-10): the blocks the same; the stills
+  0.02-0.05/255 from themselves in the mean with 0.002-0.04% of pixels
+  beyond 8/255; a mean colour of `lod_truth.sh` 1/255 off; the flights that
+  do not stream within 0.02 ms of themselves (2.74-2.76 ms), the turn
+  within 0.2. About seventeen minutes a run, and it builds the world four
+  times.

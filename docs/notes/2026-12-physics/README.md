@@ -20,3 +20,5 @@ built on. Where a cross-check exists it is beside the thing it checks.
 | `c1-smoke.txt` | The smoke rewrite's first build and its review |
 | `water-smear.txt`, `water-smear-verdict.txt` | Dither, smear and blur on water (mostly the lake's own), and the cross-check |
 | `midair-round1.txt` | The first round on debris frozen in mid-air, and its review |
+| `midair-round2.txt` | The second round on debris (merged 003cbc7), and its review: what is still open |
+| `a2-meets-physics.txt` | Bodies and the water that lies in sheets (merged 4cd6deb): the report and its review |

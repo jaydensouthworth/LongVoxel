@@ -1,0 +1,43 @@
+== 1. the cached world, loaded
+loaded cached near world (63594009 nodes)
+loaded cached far world (43452725 nodes)
+== 2. the world, built afresh (LV_WORLD_HASH)
+   --no-placed
+near world: nodes 4b83639d31a49475, materials 3bad9c6f3f801885, normals d6b675223ae25249
+far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+   --scene-forest
+near world: nodes 9addf7baa9d638ab, materials df76652fc17718bc, normals b2ef14335a754e84
+far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+   --no-forest
+near world: nodes 1acf4f43f5595927, materials 8059034a56c1c873, normals 138d622f99369418
+far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+   default
+near world: nodes 9844edc8a49ab277, materials 045f3c4f8bcc3eb3, normals efa2ffd36bcdad99
+far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+== 3. stills at the spawn (still_plain.png, still_all.png beside the block)
+== 4. the streamer against a fresh build, with edits; the forest against its voxels
+near tree: streamed matches a fresh build
+far tree: streamed matches a fresh build
+   lod_truth.sh forest: 4 sizes of cell, in the other file
+== 5. the simulation's tests
+   blast-test: pieces moving 0, unheld 0, hanging 1; whole things moving 0, unheld 0, hanging 0
+   blast-test: it kept up
+ok: a lump of the ground cut round (41370 solid voxels of it): a dig beside it brought it down in 127 pieces, and 0 voxels of it are left where it hung
+ok: a standing tree, the ground it stands on cut round and a dig made beside that: 1 came down whole; of 791 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
+ok: a standing tree, cut through at its foot: 1 came down whole; of 2327 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
+ok: a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in 91 pieces, and 0 voxels of the post are left where it stood
+ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving, [0, 0] with nothing under them, [0, 0] hang now; 0 bodies are left (0 awake)
+   lake-test at 240 s: 237 tiles, 0 stepped, 8 of the lake taken
+   lake-test: it kept up
+   spring-test at 120 s: 89 tiles, 48108 m3 lying
+   spring-test: it kept up
+== 6. the benchmark flight (its last frame: flight.png; its times: the other file)
+== 7. cargo test --workspace
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 33 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
+test result: ok. 144 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+== 8. the streamer's round trip, as it stands (TODO.md: not known which is wrong)
+near tree: streamed differs from fresh build: meta differs at [610304, 41984, 786432] size 1024: 007c8083 vs 807c8083; masks 0000000100010013 vs 0001000100130113; streamed [807c8083/137f37ff37ff7fff 8
+far tree: streamed differs from fresh build: meta differs at [127232, 0, 210688] size 256: 005d716e vs 80637272; masks 00ff00ff00ff00ff vs 01ff01ff03ff03ff; streamed [493a6e5b/ffffffffffffffff 493a6e5
