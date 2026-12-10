@@ -33,11 +33,16 @@ ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving
    spring-test: it kept up
 == 6. the benchmark flight (its last frame: flight.png; its times: the other file)
 == 7. cargo test --workspace
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 36 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 144 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 == 8. the streamer's round trip, as it stands (TODO.md: not known which is wrong)
 near tree: streamed differs from fresh build: meta differs at [610304, 41984, 786432] size 1024: 007c8083 vs 807c8083; masks 0000000100010013 vs 0001000100130113; streamed [807c8083/137f37ff37ff7fff 8
 far tree: streamed differs from fresh build: meta differs at [127232, 0, 210688] size 256: 005d716e vs 80637272; masks 00ff00ff00ff00ff vs 01ff01ff03ff03ff; streamed [493a6e5b/ffffffffffffffff 493a6e5
+== 9. a second scene, the yard: built afresh, and streamed (its still: yard.png)
+near world: nodes e39508ad0b0cf59d, materials af63bd4c8601b7df, normals 24efb84e6dc0348f
+near tree: streamed matches a fresh build

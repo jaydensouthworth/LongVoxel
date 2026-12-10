@@ -15,15 +15,30 @@ Reviews and designs referred to below are in `docs/notes/2026-12-physics/`.
 
 In the user's order. The design for the first item is
 `docs/design/scene-and-entities.md` (proposed 2026-12-10; sixteen steps, each
-with its check; nothing built). **A scene has no size** (the user, the same
+with its check). **A scene has no size** (the user, the same
 day: no 65 km limit; a massive generated map with hand-made places in it is
 the ordinary case): the design's section "The world has no edge" and its
 step 4b, which makes the detailed and far trees windows that follow the
 camera. The readings of the code it stands on, the
 three designs it was joined from and their judgements are under
-`docs/notes/2026-12-scene/`. Its step 0 waits for the physics work in flight
-to land, since every step after it touches `main.rs`, `viewer.rs` or
-`scene_sim.rs`.
+`docs/notes/2026-12-scene/`.
+
+Steps 0 to 2 are done (each has an "As done" under it in the design): the
+block that must not move (`tools/measure/scene_golden.sh`); an edit seen
+at every cell size; and the alpine scene opened from
+`assets/scenes/alpine/alpine.scene.ron` through a registry
+(`crates/voxel-scene`), every part of it still made by its own code
+(`voxel-app/src/alpine_content.rs`), with a second scene of nothing but
+the engine's own beside it (`--scene yard`). Step 3 is next: the
+simulation built by the scene. What it will meet first: the physics file's
+materials are the alpine scene's by name (the yard runs with a warning for
+each it has not), and `mat::WATER` and `mat::ROCK` are still written as
+constants in `main.rs` and `viewer.rs`.
+
+One line of the golden block is not a value: the blast test's count of
+pieces left hanging is 0 or 1 from run to run with one binary
+(2026-12-10: three and three, old and new turn about). It is in the block
+as step 0 found it, 1.
 
 1. **Scene format and entity model.** A scene saved and loaded: edits, placed
    things, simulation entities. One entity model for the engine (the ECS is
