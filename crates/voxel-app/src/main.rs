@@ -2727,6 +2727,7 @@ fn main() -> Result<()> {
     let mut code = Registry::core();
     alpine_content::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
+    alpine_content::physics_from(&project.root);
     let scene = Scene::read(&scene_file, &code, &overrides(&args)?)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());

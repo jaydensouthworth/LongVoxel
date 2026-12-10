@@ -1,9 +1,10 @@
 // The physical side of the test scene: how the simulation runs, what the
 // scene's materials are to a body that meets them, and the bodies there
-// are to spawn. Compiled into voxel-sim (`data`), and handed to the
-// scene from there by the test scene's own code when it is opened
-// (voxel-app, alpine_content.rs): a change here is a build away, until
-// these tables are rows of the scene's own files.
+// are to spawn. Read from here each time the test scene is opened (by
+// the scene's own code: voxel-app, alpine_content.rs), so a change is a
+// start away; a copy is compiled into voxel-sim (`data`) for a binary
+// run where there is no project. Until these tables are rows of the
+// scene's own files.
 (
     // Steps a second, and the sub-steps each is solved in.
     tick_hz: 60.0,

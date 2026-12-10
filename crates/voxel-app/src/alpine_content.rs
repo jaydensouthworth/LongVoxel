@@ -68,6 +68,19 @@ impl Default for StackAsk {
     }
 }
 
+/// Where the scene's physical definitions are read from when the scene is
+/// made (`physics_from`): the project's own file, if whoever opens the
+/// scene has said where the project is.
+static PHYSICS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The scene's physical definitions are the project's `assets/physics.ron`
+/// from now on: read each time the scene is made, so that a change to the
+/// file is a start away and not a build. (Said once, before the scene is
+/// read; a maker is plain code and is told nothing of the project.)
+pub fn physics_from(project_root: &std::path::Path) {
+    let _ = PHYSICS.set(project_root.join("assets/physics.ron"));
+}
+
 pub fn register(reg: &mut Registry) {
     reg.pack(
         "alpine",
@@ -176,12 +189,18 @@ fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
     // it has been here: a second after it comes to rest, eight pieces a
     // step.
     //
-    // (The copy of the file compiled into voxel-sim, where every run
-    // until now read the file itself from the directory it was started
-    // in and fell back on this copy anywhere else. A change to the file
-    // is a build away until its tables are rows of the scene's own
-    // files, read whenever the scene is opened.)
-    let physics = PhysicsDefs::parse(voxel_sim::data::BUILTIN)?;
+    // (The project's file, where the project has been said -
+    // `physics_from` - and the copy of it compiled into voxel-sim where
+    // it has not, or where the file is not to be found: as every run
+    // read it before scenes were files, from the directory it was started
+    // in. Until its tables are rows of the scene's own files.)
+    let physics = match PHYSICS.get() {
+        Some(file) if file.is_file() => PhysicsDefs::parse(
+            &std::fs::read_to_string(file).map_err(|e| anyhow!("{}: {e}", file.display()))?,
+        )
+        .map_err(|e| anyhow!("{}: {e}", file.display()))?,
+        _ => PhysicsDefs::parse(voxel_sim::data::BUILTIN)?,
+    };
     layer.define(sim::TABLE, "physics", &sim::Physics { tick_hz: physics.tick_hz, substeps: physics.substeps, gravity: physics.gravity })?;
     layer.define(sim::TABLE, "soft", &sim::Soft {})?;
     layer.define(sim::TABLE, "gases", &sim::Gases { steps_hz: physics.gas_steps_hz })?;
