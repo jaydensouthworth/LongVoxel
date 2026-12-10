@@ -101,7 +101,8 @@ pub struct PassTimes {
     /// The parts of `trace`, for diagnosis: the list of holes; what runs
     /// beside the rays; the walk of the pattern's rays; the holes' rays
     /// and the walks of tiles that sway; the rays water mirrors (and the
-    /// copy of what was seen too coarse).
+    /// copy of what was seen too coarse). (`sheet` lies between the last
+    /// two.)
     pub trace_parts: [f64; 5],
     /// Liquid lying in sheets laid into what the rays found (sheet.comp):
     /// a part of `trace` too, and nothing with no sheet in the world. (It

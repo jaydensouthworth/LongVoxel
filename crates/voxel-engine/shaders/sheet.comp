@@ -27,8 +27,10 @@
 // 0.57 with a quarter - and no limit to one ray's steps, with the group
 // waiting for its longest.) What that leaves out is a ray that went
 // through liquid and came out of it again - through the corner of a step,
-// the face of a fall - or ended in no ground at all: those are walked
-// for, near the eye only and for so many steps (`nearWalk`).
+// the far edge of a pool - or ended in no ground at all. Near the eye
+// only: of one that met ground, two looks back along it; of one that
+// rose into the sky, a walk of its first metres, for so many steps
+// (`nearWalk`). See `main`.
 //
 // The sample, as the lake's is:
 // - How far it went through the liquid is what a ray bent at the surface
@@ -310,6 +312,8 @@ void main() {
     bool top = false;    // ... through a face that looks up, or a step of one
     Wet came = Wet(-1e30, 0.0, 0.0, 0.0, 0.0, 0u); // the sheet where it came in
     float endDeep = 0.0; // ... and how deep it lies where the ray ended
+    bool endDrawn = false; // (there is a surface to draw over where it ended)
+    bool endRuns = false;  // (... and the sheet there is changing)
     bool inside = false; // the eye is in the liquid: not drawn
     float wet = 0.0;     // not under a surface: how wet what it met is
     // (as its voxels stand while a voxel where the ray ended is two thirds
@@ -322,6 +326,8 @@ void main() {
         if (w.top > -1e29) {
             bool drawn = w.deep >= sheetThin(w);
             endDeep = w.lies;
+            endDrawn = drawn;
+            endRuns = (w.bits & SHEET_RUNS) != 0u;
             // (Under it by anything at all: the voxels of the bed begin
             // where the surface's do, and a voxel's top is at the surface
             // or a whole voxel under it. Far off the ground is in cells
@@ -415,7 +421,7 @@ void main() {
                 came = at;
                 walked = true;
             }
-        } else if (tEnd < NEAR && dir.y < -1e-4) {
+        } else if (tEnd < NEAR && dir.y < -1e-4 && !endDrawn) {
             // One that met ground is not walked. What shows of liquid such
             // a ray went through is the far edge of a thin layer of it,
             // seen from above - the ray in by the layer's top and out by
@@ -425,6 +431,12 @@ void main() {
             // its edge. So two looks back along the ray: where it was half
             // a voxel over where it ended, and a voxel and a half. Under a
             // surface at either, it came down through that surface.
+            // (Only of a ray that ended past the liquid's edge. One that
+            // ended on ground standing up to the surface in the midst of
+            // it has as often come through the corner of the step above:
+            // every riser of a shallow run over a slope drawn as a line of
+            // water a pixel high, there in one sample of the pixel and not
+            // in the next - the stripes again, and flickering.)
             // (The walk of every such ray's last metres, which finds the
             // corners of taller steps too, was 0.2 ms of a frame with a
             // sixteenth of the image traced, in a meadow with pools in it
@@ -454,6 +466,11 @@ void main() {
                 g.a = (g.a & ~GBUF_WET) | (uint(wet * 7.0 + 0.5) << 1);
                 imageStore(gbuf, gAt, g);
             }
+        }
+        // (ground a sheet that is changing lies on, or has just left: for
+        // the pixels beside this one, as below)
+        if (endRuns && !sky && pp.list == 0u) {
+            imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(tSeen) | 1u)));
         }
         return;
     }
@@ -577,12 +594,18 @@ void main() {
         }
     }
 
-    // (liquid that is changing says so: resolve.comp)
-    uint runs = (came.bits & SHEET_RUNS) != 0u ? GBUF_RUNS : 0u;
+    // Liquid that is changing says so (shade.comp, resolve.comp): the sample,
+    // for its own pixel - and, by the lowest bit of its depth, for the
+    // pixels beside it that are not traced this frame, as a sample seen
+    // through gas does: each of those showed the sheet as of its own last
+    // sample, up to sixteen frames ago, and the edge of a stream that was
+    // finding its way stood in the picture as the pattern the pixels are
+    // traced in - voxels drawn in a stipple of water and of ground.
+    uint runs = (came.bits & SHEET_RUNS) != 0u || endRuns ? GBUF_RUNS : 0u;
     g.b = light;
     g.a = (g.a & ~(GBUF_LIGHT_INLINE | GBUF_WET | GBUF_RUNS | (1023u << 12) | (0xFFu << 22) | (1u << 30)))
         | settled | word | runs;
     imageStore(gbuf, gAt, g);
     if (pp.list != 0u) imageStore(tImg, ivec2(pix), vec4(tw));
-    else imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(tw) & ~1u)));
+    else imageStore(tRay, gAt, vec4(uintBitsToFloat((floatBitsToUint(tw) & ~1u) | (runs != 0u ? 1u : 0u))));
 }

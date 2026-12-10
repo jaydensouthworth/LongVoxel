@@ -161,12 +161,9 @@ float sways = 0.0;
 // sixteen that kept its history as a thing at rest does showed what the
 // puff had been - see resolve.comp, `throughGas`.)
 float throughGas = 0.0;
-// (... and whether it is seen through liquid lying in a sheet that is
-// changing - the G-buffer's GBUF_RUNS: 4 more. See resolve.comp, `runs`.)
-float runs = 0.0;
 void emit(vec3 col, float code) {
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas + runs));
-    else imageStore(rayColor, gAt, vec4(col, sways + throughGas + runs));
+    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + throughGas));
+    else imageStore(rayColor, gAt, vec4(col, sways + throughGas));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
 }
 
@@ -192,7 +189,9 @@ void main() {
     uvec4 g = imageLoad(gbuf, gAt);
     uint kind = g.r >> 30;
     sways = float(g.a & GBUF_SWAYS);
-    runs = (g.a & GBUF_RUNS) != 0u ? 4.0 : 0.0;
+    // (liquid lying in a sheet that is changing - sheet.comp - is to the
+    // resolve what gas is: never the same from one frame to the next)
+    if ((g.a & GBUF_RUNS) != 0u) throughGas = 2.0;
     vec3 dir = pixelRay(pix);
     vec3 a = vec3(float(g.r & 1023u), float((g.r >> 10) & 1023u),
                   float((g.r >> 20) & 1023u)) * (1.0 / 1023.0);

@@ -584,11 +584,13 @@ struct Shown {
 }
 
 /// What is shown of a cell is held until the liquid has moved this far
-/// from it (metres: an eighth of a voxel). What is drawn of a surface is
+/// from it (metres: a quarter of a voxel). What is drawn of a surface is
 /// the nearest voxel to it, and one that stood at the middle between two
-/// was drawn a voxel up and a voxel down by turns, as a millimetre of
-/// slosh took it: a stream in steady flow flickered.
-const SHOWN_HOLD_M: f32 = 0.125 * crate::VOXEL_M;
+/// would be drawn a voxel up and a voxel down by turns, as a millimetre
+/// of slosh took it. (An eighth of a voxel, and five sixteenths: the
+/// picture of a stream finding its way down a meadow flickered the same
+/// at each. What changes in that is the stream.)
+const SHOWN_HOLD_M: f32 = 0.25 * crate::VOXEL_M;
 /// Liquid running down a slope thinner than this is not drawn as a
 /// surface (metres: a voxel and a quarter): a film, the ground under it
 /// wet. (`voxel_engine`'s sheet.glsl has the same, and why.)

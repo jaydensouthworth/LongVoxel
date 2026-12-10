@@ -130,6 +130,17 @@ void main() {
             sofar = imageLoad(mirrorFar, c).r;
             float tp = imageLoad(tPrev, c).r;
             // (it showed the surface, by its level: resolve.comp, fetchMirror)
+            // (Tried, 2026-12-09: two and a half voxels of room here and
+            // there while liquid lies in sheets, whose surface goes down a
+            // slope a voxel at a time - so that what a tread mirrored
+            // would serve the tread beside it. A stream's mirrored rays
+            // took 0.27 ms of the frame before and after, and the picture
+            // flickered the same; and the lake beside it, whose pixels
+            // were given the same room, was no longer the same picture
+            // (0.70/255 from itself in the mean, for 0.30 between two
+            // runs). What does help stepped water is in resolve.comp,
+            // where a pixel not traced takes its level from the samples
+            // about it.)
             bool known = tp < 1e29
                 && abs(prevRay(floor(was) + 0.5, vec2(res)).y * tp - v0.y) <= 0.5 + 0.0006 * (dist + tp);
             if (sofar > 0.0) {

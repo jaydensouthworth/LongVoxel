@@ -1271,8 +1271,18 @@ fn sheet_truth(
     let mut made = 0u64;
     let mut seen = Vec::new();
     let mut shoot = |renderer: &mut HeadlessRenderer, gpu_world: &mut GpuWorld, camera: Camera| -> Result<Vec<u8>> {
-        let (mut at_rest, mut all) = (0u32, 0u32);
-        while at_rest < frames && all < 8000 {
+        // (Until the tree has stood still for so many frames - however
+        // many that takes. A limit of eight thousand frames in all was
+        // met once, on a machine busy with other work: the picture was of
+        // the bowl before it was dug, 68/255 from the other. Two minutes
+        // by the clock, and said if they run out.)
+        let mut at_rest = 0u32;
+        let began = std::time::Instant::now();
+        while at_rest < frames {
+            if began.elapsed().as_secs() > 120 {
+                log::warn!("a picture taken with the tree still changing after two minutes: its figures are not to be trusted");
+                break;
+            }
             streamer.set_camera(vec_f64(camera.pos));
             streamer.set_view(vec_f64(camera.basis().z_axis));
             made += 1;
@@ -1298,7 +1308,6 @@ fn sheet_truth(
             let still = writes.is_empty() && streamer.settled();
             renderer.render_streamed(gpu, gpu_world, &writes, &setup)?;
             at_rest = if still { at_rest + 1 } else { 0 };
-            all += 1;
         }
         renderer.read_pixels(gpu)
     };
@@ -1310,7 +1319,7 @@ fn sheet_truth(
     // of the difference is the pictures' own noise.)
     let same = std::env::var_os("LV_TRUTH_SAME").is_some();
     let began = std::time::Instant::now();
-    let mut fill_tree = |renderer: &mut HeadlessRenderer| {
+    let fill_tree = |renderer: &mut HeadlessRenderer| {
         let fill = edits.edit(|l| l.fill_from_below(ball, voxel_engine::alpine::mat::WATER));
         if let Some((flo, fhi)) = edits.edit(|l| l.raise(fill, level_vox - 1)) {
             let (lo, hi) = Edited::reach(flo, fhi);
