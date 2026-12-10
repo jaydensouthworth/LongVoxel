@@ -74,8 +74,8 @@ impl Sim {
     }
 
     /// Run after every step: systems here write down what the rest of
-    /// the application is shown (see `runner::Snapshot`). Nothing in
-    /// them changes the simulation.
+    /// the application is shown (`voxel-sim`'s `runner::Snapshot`).
+    /// Nothing in them changes the simulation.
     pub fn on_extract(&mut self, system: impl FnMut(&mut World) + Send + 'static) -> &mut Self {
         self.extract.push(Box::new(system));
         self
