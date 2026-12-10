@@ -72,11 +72,12 @@ sheets in by what the ray met (`shaders/sheet.comp`, `sheet.glsl`); a sheet's
 sample made to read as the lake's; thin films as wet ground; `--sheet-truth`,
 `--sheet-bench`, `--lake-test`, `--spring-test`.
 
-In flight when paused (see the end of this file for how each landed):
-- a taken lake drawn where the simulation has it; banks and films as the
-  renderer expects; water above the eye mirroring (`water/lake-in-motion`);
-- bodies floating on and carried by sheets; the voxel-at-a-time liquid
-  standing down where sheets are (`water/meets-physics`).
+Also on `main` since (merged 2026-12-10): bodies floating on and carried by
+sheets, shouldering water aside as they go in; the voxel-at-a-time liquid
+standing down in the open, where sheets are (`water/meets-physics`).
+
+**Not merged**: a taken lake drawn where the simulation has it
+(`water/lake-in-motion`). See the end of this file.
 
 Open:
 - **Bodies, particles, rain rings and foam on sheets.** They ask the tree for
@@ -104,9 +105,23 @@ Open:
   a pool follow the bed's slope, not the tree (`shade.comp`, `sunOnWater`);
   near the eye the mirror is a smooth warp, the one thing in the frame that
   is not blocky (`water.glsl`: a facet a voxel); the reflection goes soft
-  whenever the camera moves (`resolve.comp`, `fetchMirror`); a weave on any
-  water that mirrors a busy scene while turning at a sixteenth; every raise
-  of a flood a new plane of lighting texels.
+  whenever the camera moves (`resolve.comp`, `fetchMirror`) - flying at 40
+  m/s over the lake the water is 5.5-10/255 from the settled picture, and
+  tracing again every pixel whose image is a guess halves that for 0.3 ms of
+  the benchmark flight (tried and dropped, 780e41b); every raise of a flood a
+  new plane of lighting texels. (After a turn the image is right at once
+  since 780e41b: what is kept of a mirrored ray is read where it is fresh.)
+- **A crater under the lake, seen through the water**: straight seams across
+  it (a line through its middle, a square notch), and a pale lump that
+  stands in it for the first seconds (`--view-pos 29781.7,1156.5,30121.2
+  --yaw 183 --pitch -22 --dig-at 29762,1151,30119 --dig 8`). Not looked
+  into.
+- **What floats stays a body for good** (the review of `water/meets-physics`):
+  wood from blasts by a lake fills the 416 slots. Also from that review: a
+  floating piece that touches a bank is still written into the world there;
+  water dug into from the side gives nothing a voxel at a time; a passage
+  narrower than a cell ends in a wall of water; a body asleep on the bed is
+  woken by every change of level; the pick ray goes through a sheet.
 - **No way to show it off.** Viewer keys for a large spring or a wave; a
   tour stop.
 
@@ -156,11 +171,24 @@ Done and on `main`: nothing is written into the world while moving or with
 nothing under it; felled trees are cheap bodies and all come to rest; what a
 dig leaves hanging comes down (`rubble.rs`, `fracture.rs`).
 
-In flight when paused: the second round (`fix/midair-freeze`): the first
-review's nine findings, pieces that vanish when their slots are reused, a
-felled tree at rest leaning on its own boughs.
+Also on `main` since (merged 2026-12-10), the second round
+(`fix/midair-freeze`): each thing a dig cuts loose falls by itself; a tree
+on its cut end goes over; a stump keeps its needles; a crater's roof comes
+down; rubble slides off ground too steep to lie on; a pole does not hang; a
+piece keeps the slot of its model until it is ground again (416 slots).
 
 Open:
+- **`--blast-test 12 --pitch -33` fails its last check**, the same way every
+  run: of about 1,300 pieces written into the world one hangs at the end,
+  over a crater a later blast made under it. (Nothing is written moving or
+  unsupported, and 34 s of blasts take 11.6 s.)
+- **From the second review** (`midair-round2.txt`): a later blast strips the
+  needles off trees already written; a tree written with nothing under it
+  can break up as late as 42 s on; a written tree stays on the bottom when
+  its crater floods; bodies that tremble are timed out, not cured; a lump
+  blinks as it is written; one search for what hangs at a time; walls a
+  voxel thin are left standing; what was written is remembered without
+  limit; the blast test passes when the simulation falls behind.
 - **Bodies as drawn**: no shadow on one another, not in the water's mirror,
   edges not anti-aliased, shaded at half resolution while moving (unseen by
   the user).
@@ -176,4 +204,36 @@ Open:
 
 ## How the four in-flight pieces landed
 
-(Filled in as each is merged.)
+The session that ran them crashed on the night of 2026-12-09 with three
+still at work. Each branch's commits were intact; what its agents had not
+yet committed is still in its worktree, uncommitted and unjudged.
+
+- **Smoke as its own layer** (`smoke/own-layer`): merged before the crash,
+  6741543. See "Smoke and dust".
+- **Debris, round two** (`fix/midair-freeze`, to b4706e8): merged, 003cbc7.
+  Reviewed twice; its last fix round was cut short. Uncommitted in
+  `.claude/worktrees/wf_ac4268e9-e6b-1`: about 1,700 lines in `main.rs`,
+  `scene_sim.rs`, `fracture.rs`, `rubble.rs`, `tests.rs`.
+- **Bodies and sheets** (`water/meets-physics`, to 6a5f9bf): merged, 4cd6deb.
+  Reviewed once; its fix round was cut short. Uncommitted in
+  `.claude/worktrees/wf_8089cea9-352-1`: `fluid.rs` (about 990 lines),
+  `main.rs`, `sheet.rs`, `tests.rs`. Where it met debris round two - a thing
+  written where it floats - its answer stands (not written until it lies on
+  the bed) and the other's test was rewritten to it
+  (`what_floats_is_not_written_until_the_water_has_gone`).
+- **The lake drawn in motion** (`water/lake-in-motion`, to 4390e4b): **not
+  merged.** Its build was not finished and nobody reviewed it. Tried on
+  2026-12-10 over 4cd6deb:
+  - it merges with four conflicts (`scene_sim.rs`: main's `pour` and
+    `puffs(snap, on)`; `frame.glsl`: main's gas lines, its `sheetN`;
+    `renderer.rs`: its new timestamp has to be 19 and `TIMESTAMPS` 20, since
+    16-18 are the effects' parts now);
+  - 149 + 34 unit tests pass; the benchmark flight costs what it did (2.75
+    ms at a quarter, 1.64 at a sixteenth, three pairs); the turn test of
+    780e41b is unchanged;
+  - a dig in the lake (the command under "Water") does show the lake moving,
+    but from 9 s on a pale ragged patch spreads over the far lake where its
+    tiles have been taken - the mirror's image is lost there - and the lump
+    in the crater is drawn larger, as pale steps. Main has neither.
+  - Uncommitted in `.claude/worktrees/wf_94dc7fe3-f6c-1`: about 120 lines in
+    `sheet.comp`, `sheet.rs`, `headless.rs`, `main.rs`.

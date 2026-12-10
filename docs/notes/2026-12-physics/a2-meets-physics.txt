@@ -1,0 +1,449 @@
+=== ENGINEER REPORT (commit 6a5f9bf0d5027d1a437c2fd1b19a9b34d4492005)
+
+## summary
+All six steps are built, each as its own commit with tests, and the acceptance list passes: 114 voxel-sim tests (19 new), every CPU run keeps up, and the stream test with edits still matches a fresh build. Nothing was rendered, pushed, or written to main.
+
+**One thing you did not ask for:** main moved from fbae6bf to 46a5c85 while I worked (the sheet pass draws its surface by a new rule; a tile's ground is asked of the voxels). I merged it into the branch (78bcef3, no conflicts) so that bodies float on the surface main now draws, and re-ran everything on the merged tree. Main has moved again since; as far as `git diff --stat` shows that is `docs/notes/2026-12-scene` only, and it is not merged.
+
+**1. What a body feels of a sheet (2e0d35d, 87671d3)**
+- `Sheeted::over` lays a small overlay over each body's window (`Window::lay`): surface, bed and run per cell under the body plus one all round. Nothing is copied into chunks, and nothing is made for a body with no sheet near.
+- The surface is `sheet.glsl`'s `sheetAt` as main has it: four cell middles weighed, only cells that have a surface, rounded to the voxel.
+- Over a taken or dug-into cell the tree's own water is masked: only the column counts.
+- A new `Soak` component (kept apart from `Sleep`, which is rebuilt at every wake) lets a sleeping body be asked twice a second whether the liquid about it has changed. A sheet changes no voxel, so nothing else would wake it.
+
+**2. The push of moving water (a992ca8)**
+- `Sheets::run` derives a velocity from face fluxes on demand, only for cells under bodies.
+- The liquid's drag now pulls toward the liquid's speed. **Decision: a force with the body's size in it, not a bare rate** (`physics::carry`): what floats is drawn to all of the stream's speed; what is heavier to less, by how much heavier and how large.
+- Why: by the rate alone a pebble and a boulder start sliding at the same stream. Measured in a 1 m deep, 1.9 m/s stream: a 0.75 m stone block crept 1.2 m in 10 s by the rate alone and lies still with the size in; a crate beside it goes 17 m.
+- Still water is unchanged.
+
+**3. One water, one owner (946f13b)**
+- fluid.rs asks `Sheeted::place` before putting a voxel anywhere; the rule is in `fluid::whose` (details under ownership).
+- Between a dig and its ground being known, voxels are put off, not decided on stale ground.
+- Y and `--pour` now pour a sheet (`Sheeted::pour_ball`, `scene_sim::pour`) with no voxels written.
+- Decided: voxel liquid already at rest in the open when a sheet arrives is left until something stirs it, then poured in. Nothing the app does makes any now.
+- The design note's cause for the doubled crater was not quite right: on the lake-test shore `disturbed_ball` never flooded (its coarse look misses the shallows). The 2,097,152 voxels came from lake voxels woken by settling rubble.
+
+**4. A body going in (7948cc3)**
+- `Sheets::shoulder` moves the body's volume from its cell to the four beside, volume kept.
+- Done once per entry, while the body goes down faster than 0.25 m/s. Shouldering on every change of immersion (two variants tried) drove the bobbing it came from: a 6 m pond rocked ±22 cm and never slept.
+
+**5. What comes to rest in or on water (b1ab231)**
+- A piece or felled tree in liquid with nothing of the world within two voxels under it is not written and not woken; it is looked at again 4 s on. Once its water is gone it comes down and is written on the bed.
+- What has sunk is written as before; `sheet::disturbed` was already called there and re-finds only the cells covered.
+
+**6. Cost, and two faults it exposed (7cbf0ac, c0bf6ac)**
+- New options: `--blast-test --spring-at`, `--lake-test --bodies`, `--spring-test --pour`. `--lake-test` now fails if water is there twice.
+- Floating bodies never slept, on the lake before this stage too. Lift was all-or-nothing per sample point; it is now by parts for both liquids (`Window::immersed`).
+- Thin light bodies hopped and rocked for good (a snow tile at 1.4 m/s) because lift was found once a step where the body stood; `immerse` now takes it half a step ahead, in position and turn.
+- Result: all 49 bodies thrown into the crater end asleep, where 32–36 did.
+
+## numbers
+The machine was shared throughout (load 6–45), so wall times move by half between runs; the quickest of each is the fairest. "Old" is main at fbae6bf unless said. Logs: /tmp/claude-1000/s/403788284916/scratchpad/a2/cost, /tmp/claude-1000/s/403788284916/scratchpad/a2/cost3 and /tmp/claude-1000/s/403788284916/scratchpad/a2/final.
+
+**`cargo test --release --offline -p voxel-sim`** (tip 6a5f9bf): 114 passed, 0 failed, 1 ignored (95 passed before).
+
+**`--lake-test 480 --dig 12`**
+| | wall | mean step, all sim | dearest | voxels made by fluid.rs |
+|---|---|---|---|---|
+| old | 9.7, 17.3, 9.8 s | 0.28 ms | 37 ms | 2,097,152 |
+| branch before merge | 5.6, 5.7, 5.4 s | 0.13 ms | 12 ms | 0 |
+| main 46a5c85 | 12.1 s | 0.32 ms | 37 ms | 2,097,152 |
+| merged branch | 8.4 s (load 29) | 0.18 ms | 25 ms | 0 |
+
+- Sheets hold the same water either way: 4,072 m3 before the merge, 4,487 after (main's lower ground); main alone 4,491.
+- No shape flooded; surface at the lake's level.
+- `--dig 30`: 18,831 m3 in sheets; 6,391 voxels (1.6 m3) in holes of still-held water, none where the sheets have it too.
+- Eight tiles stay taken at the end on the merged tree, exactly as on main alone (already in TODO.md).
+
+**`--lake-test 480 --dig 12 --bodies 48`** (merged): 10.6 s; bodies' step 0.076 ms mean, 12.7 ms dearest; 49 bodies, all asleep, 25 afloat, 24 under water; water shouldered 1,030 times. Tiles stepped and taken exactly as without bodies. Before the two float fixes: 13–17 never slept, bodies' step 0.20–0.47 ms.
+
+**`LV_BY_CLOCK=1 --lake-test 60 --dig 12 --bodies 48`** (one run, load 13–18): 83 of 3,600 steps late; 0 voxels made; no shape.
+
+**`--blast-test 12 --pitch -33`** (34 s of sim time)
+| | wall | mean step | bodies' share |
+|---|---|---|---|
+| old | 6.7, 10.3, 10.3, 7.8, 8.2 s | | |
+| main 46a5c85 | 6.9, 6.7 s | | |
+| branch, dry | 6.7, 8.5, 9.1, 9.0, 17.3, 10.1, 7.4 s | 3.2–4.9 ms | 1.0–1.9 ms |
+| branch, `--spring-at 30115,1344,30800 --spring 400` | 7.5, 9.0, 9.9, 7.6, 12.3, 9.1, 7.9 s | 3.6–4.8 ms | 1.4–2.2 ms |
+
+- With the spring: 18,200–18,400 cells wet under the blasts, 381–384 bodies at once in sheet water, sheets 0.07 ms a step, ground re-asked 390–442 times off-thread.
+- Keeps up in every run. I cannot separate dry-branch from old within this noise.
+
+**`--spring-test 120 --spring 400 --pitch -28`**
+- Before merge: 47,944 m3, 38 tiles, 522 m, identical on old and branch.
+- Merged: 48,108 m3, 89 tiles, 1,151 m, identical on main 46a5c85 and branch.
+- Kept up (1.9–4.8 s).
+
+**`--spring-test 60 --pour 3 --pitch -28`** (merged): 113.10 m3 poured; 104.69 lying, 8.41 drunk; books exact; 0 voxels made.
+
+**`--sheet-bench`** (merged vs main 46a5c85): 1M columns 0.32–0.33 ms (0.34–1.24); 4M 1.52–1.59 ms (1.49–2.85); one thread 2.33–2.37 ns a cell (2.56). `Sheets::step` is untouched.
+
+**`--hang-test --pitch -33`**: passes (496 pieces, 2 whole, none moving or hanging).
+
+**`--stream-test 60,10,-45 --edit-test --no-sim`**: near tree matches (63,163,361 nodes), far tree matches (43,451,772). Run after step 3 and again on the merged tree.
+
+**From the tests**
+- Stream check: 2 m3/s poured passes each section at 1.99–2.00 m3/s.
+- Stone into a 16 m pond: 17 cm dip, 29 mm ring at 3 m, under 1e-6 m3 made or lost.
+- Crate on the lake's own water: asleep after 7.3 s with 0.603 under.
+- Poured 2 m ball on a 30% slope: runs 10.3 m in 10 s with 33.51 of 33.51 m3 there.
+
+## ownership
+With no `Sheeted` in the simulation, all of fluid.rs behaves as before. With one:
+
+**`Flow::step`, a voxel of the world's own liquid**
+- Lets liquid out only into a place that is Flow's:
+  - under the body's level over a cell where the body is still held (a hole in the lake or its bed, which the sheet takes for full);
+  - over a cell whose ground is no lower than the body's surface (a spade's pit in a bank above the lake: no sheet of that body can lie there);
+  - more than a quarter metre under a cell's ground with something solid over it in its own voxel column (passage, cave, under a ledge).
+- Stands down for any other room: at or above a cell's ground, or lower but open to the sky where the body stands over the cell's ground.
+- Stands down entirely when its own cell has been taken or dug into: there it is a column of the sheets'. Asked only once the voxel has room, so no tile is requested for voxels with nowhere to go.
+
+**`Flow::step`, a voxel that ran out of a body (fed)**
+- Lets liquid out by the same rule.
+- In the open over a cell with no body of the world's: removed from the world and poured into the sheet.
+- Over a cell whose body was taken since: left alone, lets nothing out (the column already has it).
+
+**`Flow::step`, a loose voxel**
+- At or above a cell's ground (to a quarter metre under it), or above the level over a held cell: removed and poured into the sheet, all its volume. Onto a held cell that is the lake's gain.
+- Lower: stays a voxel and runs by the old rules.
+
+**Waiting**
+- From the moment the sheets are told of a change until the ground has come (`Place::Coming`), or where no tile is (one is asked for), the voxel is put off.
+- Re-checked every fourth step for two seconds, then once a second.
+- After 75 re-checks (about a minute) it is treated as if there were no sheets.
+
+**`Flow::disturbed_ball`**
+- Wakes the rim as before.
+- Starts no `Flood` when the ball's top is over the liquid's surface.
+- Still floods a ball wholly under the surface (a bubble in a lake, a cave under its shore).
+
+**Unchanged**: `Flow::disturbed`, `Flow::flood`, `Flow::head`, `look`, `wake`, `fluid::world_changed`, `fluid::disturbed`.
+
+**Only passing the sheets through**: the `flow` system and the free `fluid::disturbed_ball`.
+
+**New**: `Flow::twice`, `Flow::flooded`, counters `handed` and `stood`.
+
+**Arming** (`Grounds::tops`) already took only the source's own liquid for a body; no change was needed.
+
+**To physics**
+- Over a held cell the tree's voxels are the water.
+- Over a taken or dug-into cell only the column is; the tree's liquid from the bed up is masked.
+- Elsewhere a sheet's column and any voxel liquid count as one liquid.
+
+## touched_shared
+**physics.rs**
+- New: `Soak` (component: `part`, `sheet`, `lain`, `sunk`, `owed`, `plunged`), `carry`, `sample_tall`, `wet_part`, `lies_in`, `lies_among`.
+- New constants: `WAKE_PART`, `SHOULDER_M3`, `SHOULDER_PART`, `SHOULDER_MOST`, `SHOULDER_SPEED`, `CARRY_M`.
+- `PhysicsPlugin::build`: registers `Soak`.
+- `Solid`: fields `part`, `wash`, `sunk`, `sunk_at`.
+- `Scratch`: field `shoulders`.
+- `immerse`: rewritten. Takes `dt`; lift by parts via `Window::immersed`, taken half a step ahead; wash; shear turn; sunk volume.
+- `step`:
+  - the two handles at the top (`soaks`, `sheets`);
+  - the four new fields where each `Solid` is made;
+  - `looked` and the loop that makes the windows (overlay, wake of sleeping bodies, `Soak`, shouldering), plus the block right after it that applies the shoulderings;
+  - one added `if` before the line that applies drag.
+  - Contacts, solving and the sleep bookkeeping at the end are untouched.
+- `lies`: now a one-line wrapper over `lies_among`. Its body moved there unchanged, plus three lines that lay the overlay.
+- `extract`: sets `BodyPose::sheet`.
+
+**rubble.rs**
+- New constant `AFLOAT_AGAIN_S`; one paragraph in the module doc.
+- `settle`: `lies` becomes `lies_in`; one new branch before the refusal (afloat: `asleep_s` set back, `continue`).
+- `settle_fallen`: in the done loop, a `floats` value and one new branch before the refusal; in the ask loop, `lies` becomes `lies_in` and one new early `continue` for a tree afloat touching nothing.
+- `Census`, `undersides`, `lying`, `Fallen`, `wake`, `stays`, `slow`: untouched.
+
+**scene_sim.rs**
+- New free function `pour` and method `SceneSim::pour`.
+- `Change::apply`, `Breaker`, `DigJob`, `settling`, `instances`: untouched (`sheet_tiles` is main's version from the merge).
+
+**voxels.rs**
+- New: `WorldVoxels::solid_over`, `Lying`, `Lie`, `Window::lay`, `Window::sheeted`, `Window::in_liquid`, `Window::immersed`.
+- `WorldVoxels::window`: two new fields in the constructor.
+- `Window`: fields `own_liquid`, `lying`.
+- `Window::liquid`, `Window::material`: answer for the overlay when one is laid; as before otherwise.
+- `Grounds` and `tops`: untouched (main's change to `tops_left` came in by the merge).
+
+**fracture.rs**: untouched.
+
+**Outside the four files**
+- `runner.rs`: `BodyPose::sheet`.
+- `soft.rs`: that field set false.
+- `viewer.rs`: the Y key in `change_world`.
+- `main.rs`: `spring_test`, `lake_test`, `blast_test`, the `--pour` path.
+
+## for_the_renderer
+- **Which bodies:** `BodyPose::sheet` (runner.rs) is true when a sheet's liquid was about the body, or the world's liquid there has been taken. It is not yet passed on by `scene_sim::instances`; `BodyInstance::spare[2]` is free for it.
+- **What to do with it:** for those bodies body.frag must not decide what is under water by walking the tree. A sheet is not in the tree, and over a taken tile the tree's water is gone. It should take the sheet pass's surface for that pixel, or test the ray against the surface the way `sheetAt` does. Until then a floating crate is cut at the waterline and a sunk stone is not drawn.
+- **The surface physics uses** (`Lying::surface`, voxels.rs): at the voxel column's middle, the four cells whose middles lie about it, weighed; only cells with a surface count; a held cell counts at the body's level; rounded to the voxel. That is `sheetAt` with `fine` set, on `SheetShot::top`.
+- **Banks:** if the pass comes to draw a dry bank up to the level beside it, tell me the rule or apply it in `Sheeted::over`; today no cell is a bank.
+- **Taken tiles:** physics treats the tree's water as gone over every taken or dug-into cell at once. `SheetShot::taken` says it later (only once a cell would be drawn a voxel off). The gap is under a voxel of level.
+- **`Sleep::wet` / `BodyPose::wet`** is true for sheet water too, and stays true over a taken lake that has run dry (the chunks still hold the liquid).
+- **Crater water** is now only what the sheet pass draws; fluid.rs writes no water voxels there.
+
+## tests
+ - a_window_answers_for_a_sheet_as_it_is_drawn: a body's window against SheetShot::top taken as sheetAt takes it, voxel for voxel over 8 m square
+ - a_crate_floats_on_a_pond_of_sheet_water_where_its_surface_is_drawn_and_a_stone_sinks_in_it: also checks Sleep::wet, Soak, BodyPose::sheet, volume kept, and that pond, crate and stone all come to rest
+ - a_crate_asleep_on_the_floor_of_a_pit_floats_when_a_sheet_comes_in
+ - a_wave_passing_under_a_floating_crate_lifts_it: woken 7 s after the wave sets off 28 m away, lifted 0.69 m, carried 2.2 m, afloat again with 0.60 under
+ - a_log_on_a_lake_that_is_taken_and_runs_out_comes_to_lie_on_its_bed: the tarn, afloat at 17.9 m, lying at 9.25 m ten minutes after the cut
+ - the_speed_of_a_stream_is_what_passes_over_its_depth: Sheets alone
+ - a_stream_carries_a_crate_and_leaves_a_boulder_lying: fails by the bare rate (the block creeps 1.2 m)
+ - a_crater_at_a_lakes_shore_is_filled_once: no shape, no liquid voxel in the open hollow, sheet at the lake's level; 6,076 voxels under the lip the ball leaves round its rim
+ - a_ball_wholly_under_a_lakes_surface_is_still_flooded_as_a_shape
+ - what_a_sheet_cannot_hold_still_fills_a_voxel_at_a_time: passage and shaft, pit in the bed, spade's pit in the bank
+ - a_hollow_under_a_ledge_fills_a_voxel_at_a_time_and_the_sheet_lies_on_the_ledge
+ - loose_water_in_the_open_is_poured_into_the_sheets_and_all_of_it_is_there
+ - a_ball_of_water_poured_on_a_hillside_runs_as_a_sheet_and_all_of_it_is_there
+ - what_is_shouldered_aside_goes_to_the_cells_beside_and_none_is_made: Sheets alone
+ - a_stone_dropped_in_a_pond_sends_a_ring_out_and_a_crate_riding_on_it_lets_it_sleep: this is the riding-crate-tile-sleeps test
+ - a_piece_afloat_is_not_written_into_the_world_and_one_that_has_sunk_is: fails with the old rule; also checks the sheet's ground is re-found in at most 16 cells and no tile is re-armed
+ - a_felled_tree_afloat_is_not_written_until_its_water_has_gone: fails with the old rule
+ - a_crate_afloat_on_the_worlds_own_water_comes_to_rest: new behaviour on tree water
+ - a_thin_light_thing_afloat_lies_still: fails without the half-step lead (hops at 1.45 m/s), and with only the positional half (the tumbling tile never sleeps)
+ - Existing tests changed only at two call sites: flow.step(voxels, None) and flow.disturbed_ball(.., None)
+
+## unverified
+ - Nothing was rendered. How a floating or sunk body, a splash ring, or a crater filled only by a sheet looks is unseen.
+ - The Y key (viewer.rs) and the headless-render --pour path (main.rs) compile but were not run. scene_sim::pour was exercised only through --spring-test --pour and a unit test.
+ - No quiet-machine timings. Load was 6 to 45 throughout; I can say everything keeps up, not that the dry blast test costs the same as before to better than about 30%.
+ - By the clock: one 60 s run only.
+ - The drawn-surface agreement is tested against a Rust restatement of sheetAt, not against the shader running. Two known differences, both under a voxel: the pass reads heights kept to 4 mm, and takes one level for every cell of a level tile.
+ - Banks are not handled in Sheeted::over. The simulation marks no cell as a bank today; when water/lake-in-motion makes it do so, over() must say the same or bodies and picture will differ at shores.
+ - The carry rule: only the one flume case was measured. The start-of-motion speeds quoted in the code comment for a pebble (2 m/s), a crate-sized stone (4) and a 3 m boulder (12) are computed, not measured. CARRY_M = 0.75 m was chosen by reasoning.
+ - The shouldering thresholds (0.25 m/s, 0.01 m3 or 4% of the body, 0.5 m3 at once) were chosen by reasoning and two tests. A body is shouldered from one cell, its centroid's, however long it is.
+ - A pond rocks for about two minutes after anything falls in (135 s for a crate in a 16 m pond). That is the sheets' own damping; I did not change it.
+ - The one-minute fallback for a waiting voxel (treat as if there were no sheets) was never reached in any run. If ground truly never comes (tile cap), that voxel can be let out where a sheet later fills too.
+ - Fed voxels keep the head they were made with. In a hole of a lake that is later taken and falls, they stand at the old level.
+ - Main at 46a5c85 was built in my worktree once for the baseline numbers. Main's later commits were not merged or checked beyond git diff --stat.
+ - scripts/lod_truth.sh was not run. I changed no source, placement or streamer code; the stream test with edits passes.
+ - voxel-engine's own unit tests were not run (I changed nothing in that crate).
+ - The lift taken half a step ahead applies to every body in any liquid. Existing tests pass, but I did not look for other behaviour it might change, such as how fast things sink.
+
+## look_changes
+ - Crates, logs, felled trees and rubble dropped into a spring's stream, a pond of spring water or a flooded crater now float or sink in it; before they fell through to the ground dry. With the present renderer the part under a sheet's surface is not drawn.
+ - Flotsam goes with a stream at the stream's speed; stone on the bed mostly stays.
+ - In a strong torrent (400 m3/s) debris is carried and stays as bodies: ten seconds after twelve blasts about 80 bodies were still moving, where a dry hillside has 1 or 2.
+ - A crater at the lake's shore no longer fills with voxel water from fluid.rs. Its water is only the sheet's, so it looks however the sheet pass makes it look.
+ - Something falling fast into sheet water makes a dip and a ring. Falling into the lake while it is still held makes none.
+ - Y pours a 1 m ball (4.2 m3) that appears as a sheet where it lands, runs downhill and soaks away. No ball of voxels appears, and it was 0.5 m before. --pour likewise.
+ - Things floating on the lake or on a sheet now come to rest instead of rocking for ever; thin light things (the cloth's snow tiles) no longer hop on the water.
+ - A floating log or piece is never frozen into the water as world voxels; it stays a body while afloat, and is written when it lies on the bed.
+ - On a lake that has been taken and lowered, floating things go down with it; on a drained pond they lie on the bed.
+ - A spade's pit dug beside the lake in a bank above the water still fills a voxel at a time. Wider pits and craters fill as sheets.
+ - A cave or undercut beside sheet water stays dry unless the lake's own voxels touch it.
+
+=== REVIEW verdict: needs-change
+
+FINDING 1 [likely-bug] A floating piece that touches a bank is still written where it floats
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/rubble.rs:701 (settle), with undersides() at :183-213; the same test for trees at :461 (settle_fallen)
+  SCENARIO: A piece of bark or snow (620 and 400 kg/m3, both float) drifts on a crater's sheet or down a stream until the bank stops it, and falls asleep there. `undersides` counts world solid "straight down or a voxel aside", so the bank's voxel diagonally under the piece's edge gives gap = 0. Then `afloat && !(under.is_empty() || gap < 2)` is false, the piece falls through to the old rule (`afloat` counts as held) and is written at the waterline. When the pond drains or the taken lake falls it hangs on the bank. `lies.over` cannot tell either: for rubble it reaches 0.5 x radius + 2 voxels sideways, which covers a wall contact on a small piece. The test `a_piece_afloat_is_not_written...` puts the wood 1.25 m from any wall, so it does not see this. From reading; not reproduced.
+  FIX: In `settle`, for a thing in liquid only what is straight under it holds it:
+```rust
+let (under, gap) = undersides(&put, &phase, &mut |p| win.solid(at(p)));
+// (afloat: a bank beside it does not bear it - only the bed under it)
+let on_bed = under.iter().any(|p| (1..=2).any(|k| win.solid(at([p[0], p[1] - k, p[2]]))));
+drop(win);
+if afloat && !under.is_empty() && !on_bed {
+    if let Some(mut r) = world.get_mut::<Rubble>(e) { r.asleep_s = after - AFLOAT_AGAIN_S; }
+    continue;
+}
+```
+For trees, have `lying()` return the same straight-down gap in `Lain` and use it for `floats` at :461. Add a test: the wood piece of the existing test let fall 2 voxels from the pit's wall.
+
+FINDING 2 [likely-bug] Lake water that has been dug into gives nothing a voxel at a time: a spadeful at the waterline can leave its bank half dry
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/fluid.rs:574-587 (own voxel, `Some(Place::Open { .. }) => { stood; to = None }`); test at crates/voxel-sim/src/tests.rs:3957
+  SCENARIO: F (a 0.6 m ball) aimed at the waterline takes some water with it. Every lake cell it touches becomes "dug into" (`Place::Open { body: true }`), and from then on the world's own voxels over those cells let nothing out. The part of the ball in the bank lies in a cell whose ground stays above the lake (under half the cell is dug), so no sheet can lie there; by `whose` it is fluid.rs's (rule 2), but the only water beside it stands over dug-into cells. Result: sheet water at the lake's level in one cell, a dry notch under that level in the next. Three related cases from the same lines:
+- `Open { body: false }` stands down too: lake voxels in a shore cell that is mostly bank (no body there to the sheets) never give.
+- A voxel that stood down because its tile was taken is not asked again when the tile is held again, so a passage dug in those minutes stays dry for good (8 tiles stay taken on the real scene).
+- The test `what_a_sheet_cannot_hold_still_fills_a_voxel_at_a_time` digs boxes that remove no lake water, which the viewer's ball digs at the waterline always do.
+From reading; not reproduced.
+  FIX: Smallest change, at :576-580:
+```rust
+None | Some(Place::Held { .. }) | Some(Place::Shut) | Some(Place::Open { body: false, .. }) => {}
+Some(Place::Open { body: true, .. }) => {
+    // the column the body became stands in for it: it gives what a field of
+    // heights cannot hold, out of itself, while it stands over this voxel
+    let (x, z) = ((c[0] as f64 + 0.5) * v as f64, (c[2] as f64 + 0.5) * v as f64);
+    if all.and_then(|s| s.sheets.surface_at(x, z)).is_some_and(|top| top >= (c[1] + 1) as f32 * v) {
+        drains.push([c[0].div_euclid(per), c[2].div_euclid(per)]); // `to` stays
+    } else {
+        self.stood += 1;
+        to = None;
+    }
+}
+```
+After the loop, beside the pours: `sheets.sheets.pour(x, z, -voxel)` for each drained cell (only where the column has that much), so nothing is made. The fed voxel's head must then be the column's surface, not the world's level. Add a test with `Shape::Ball` at the waterline.
+
+FINDING 3 [design] A passage or a cut narrower than a cell ends in a wall of water: nothing is handed to the sheet at its mouth
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/fluid.rs:521-525 (`Whose::Sheets => self.stood += 1`), rule in `whose` at :190-200
+  SCENARIO: A tunnel or a trench that only clips its cells (F digs, 1.2 m across on a 1 m grid, run diagonally) from the held lake to a hollow whose floor is under the lake's level. In the cells whose ground stays above the level the voxels run through (rule 2, or under a roof). At the first cell whose ground is lower, the room is the sheets', so the voxel stands down. No held cell is beside that cell in the height field, so the sheets have no source either. The hollow stays dry with a vertical face of water at the mouth. On main the voxels ran on (slowly, and doubled). The design note lists this under risks ("no longer floods the land beyond it"); the engineer's report does not tell the user, and its list of look changes says only that pits "still fill". From reading; not reproduced.
+  FIX: Hand over at the mouth, from voxels that ran out of the body only. The design note rejected a hand-over because every sloping shore cell looks like a trench; a fed voxel exists only where this module made one, so the shore gives none.
+```rust
+// beside `pours`:
+let mut spills: HashMap<[i64; 2], (u32, i64)> = HashMap::new();
+// in `room`:
+Whose::Sheets => {
+    self.stood += 1;
+    if !own {
+        spills.entry([n[0].div_euclid(per), n[2].div_euclid(per)]).or_insert((0, h)).0 += 1;
+        // (and keep c looked at while it spills: next.insert(c))
+    }
+}
+// after the loop, where the pours are made:
+for (at, (n, h)) in spills {
+    let (x, z) = ((at[0] as f64 + 0.5) * cell, (at[1] as f64 + 0.5) * cell);
+    let n = n.min((self.most_made - self.made) as u32);
+    // (only while the sheet there stands under the body's surface)
+    if n > 0 && sheets.sheets.surface_at(x, z).is_none_or(|top| top < (h + 1) as f32 * crate::VOXEL_M) {
+        sheets.sheets.pour(x, z, n as f32 * voxel);
+        self.made += n as usize;
+        self.handed += n as u64;
+    }
+}
+```
+If this is put off, say so to the user in the look changes.
+
+FINDING 4 [likely-bug] A body asleep on the bed is woken by every voxel of level change, though nothing can move it
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/physics.rs:1175 (`b.wake = (part - was.part).abs() > WAKE_PART`), WAKE_PART at :287
+  SCENARIO: A stone piece half a metre high lies half under in a stream or at the waterline of a lake that waves. Each time the drawn surface about it moves one voxel its wet share changes by 0.125, over the 0.06 limit, and it is woken (asked twice a second). It is heavier than the water and on the bed, so it goes nowhere, but it stays awake at least 0.5 s and `Rubble::asleep_s` starts again from 0. While the level keeps moving it is never asleep for the 1 s that writing needs, and stays a body. Consistent with the engineer's logs, though they do not prove it (the bodies may be carried instead): blasts in the spring's stream leave 59 bodies, 50 awake, ten seconds on, against 3-4 dry; 433 pieces written against 570; 1,721 taken away unwritten against 1,633. My lake runs: 10-12 bodies awake ten seconds on, against 2 on main.
+  FIX: Wake only what the liquid can move: what floats, or what a stream runs past.
+```rust
+// wet_part also returns the fastest run among the samples in liquid
+let (part, run) = wet_part(b.pos, b.rot, &b.shape, &win);
+...
+_ => {
+    let changed = (part - was.map_or(0.0, |s| s.part)).abs() > WAKE_PART;
+    let volume = b.shape.samples.len() as f32 * b.shape.sample_volume;
+    // (as heavy as water, where the sheets have not said what they are of)
+    let floats = b.shape.mass < 1000.0 * volume;
+    // (heavier than the liquid and lying: a stream of a metre a second and more may take it)
+    b.wake = changed && (floats || run > 1.0);
+}
+```
+Check with LV_BODIES_SAY in `--blast-test 12 --pitch -33 --spring-at 30115,1344,30800 --spring 400`: of the bodies awake ten seconds on, how many are going anywhere.
+
+FINDING 5 [cost] What floats stays a body for good: felled trees afloat hold the 96 places and are drawn every frame
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/rubble.rs:466-473, :581-586, :701-708; budget at crates/voxel-app/src/scene_sim.rs:37 (WHOLES_MOST = 96) and :337-345
+  SCENARIO: Blasts along the forested lake shore. Trees that come down in the water float (bark, 620 kg/m3) and are now never written. That is right for hanging, but nothing ends it. scene_sim.rs:27 gives the price: 74 trees drawn as bodies are 0.27 ms of a frame, against a 4 ms frame at the 250 fps target. Past 96, every tree a later blast fells anywhere "is not made a body - gone in the blast". Floating pieces go only when their model slot is used again. Before this stage a tree afloat was written a second after it lay still. A tree afloat that touches the bank with gap >= 2 also has `lying()` worked out on a thread every 5 s for as long as it floats. The engineer's report names the look, not the budget.
+  FIX: Give floating an end that cannot hang: after a minute afloat and asleep a thing is waterlogged, sinks, and is written on the bed by the existing path.
+```rust
+// rubble.rs, where a piece or tree is found afloat with nothing under it:
+r.afloat_s += AFLOAT_AGAIN_S;
+if r.afloat_s >= 60.0 {
+    if let Some(mut b) = world.get_mut::<RigidBody>(e) {
+        b.shape = Arc::new(shape.soaked(1100.0)); // mass and inertia scaled to 1,100 kg/m3
+    }
+    wake(world, e);
+}
+```
+(`VoxelShape::soaked` is new, written as `let_go` is.) Or count floaters apart from WHOLES_MOST and tell the user the cost.
+
+FINDING 6 [design] The pick ray goes through a sheet: X, F, R, T and Y aimed at a flooded crater land on its floor
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-app/src/scene_sim.rs:492 (Breaker::look reads the edit layer only); callers crates/voxel-app/src/viewer.rs:395 and crates/voxel-app/src/main.rs (blast_test, spring_test, --pour)
+  SCENARIO: Before this stage a crater at the shore filled with voxel water from fluid.rs, and the ray stopped at its surface. Now crater water is only a sheet, for good in dug-into cells, and `look` does not see it. A second blast aimed at the water goes off on the crater's floor, and Y pours at the bottom. In my lake runs blast 2 hit at 29757,1144,30291, 8 m under the lake's level and inside crater 1 (two seconds after blast 1, so main does the same there; on the branch it stays so after the crater has filled). Such a ball has its middle under the surface. `disturbed_ball` then starts no Flood (its top is over the surface), and what it hollows under water still held fills a voxel at a time, under the 2,097,152 lifetime cap. Not in the engineer's look changes.
+  FIX: For whoever owns Breaker (the other engineer's file): stop the ray at the sheets too, from the last snapshot's tiles.
+```rust
+pub fn look_wet(&self, sheets: &[SheetShot], from: Vec3, dir: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
+    let solid = self.look(from, dir, reach);
+    let far = solid.map_or(reach, |(p, _)| (p - from).length());
+    let mut t = 0.0;
+    while t < far {
+        let p = from + dir * t;
+        // top_at: the cell's `top` in the tile of `sheets` over x, z (NONE: no sheet)
+        if top_at(sheets, p.x, p.z).is_some_and(|top| p.y < top) {
+            return Some((p, from + dir * (t - VOXEL_M).max(0.0)));
+        }
+        t += 0.25;
+    }
+    solid
+}
+```
+Until then, add it to what the user is told.
+
+FINDING 7 [nit] --lake-test's "made twice" check asks the same rule it is checking
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-app/src/main.rs:1023-1037 (`once = twice == 0 && flow.flooded() == 0`); crates/voxel-sim/src/fluid.rs:262-271 (Flow::twice calls `whose`); crates/voxel-sim/src/tests.rs:3925 (`made < 10_000` where 6,076 are expected)
+  SCENARIO: If `whose` wrongly called an open place fluid.rs's, voxels would be made there and `twice` would count none of them, because it asks `whose` again. main's 2,097,152 voxels would pass the run so long as no shape flooded. In the unit test `open == 0` is an independent check and is good; `made < 10_000` leaves room for the 1,500-voxel fault its own comment describes.
+  FIX: Add a check that does not go through the rule:
+```rust
+// what fluid.rs made must be little beside what the sheets hold there
+let sheet_m3 = s.volume() - s.released + s.returned;
+anyhow::ensure!(
+    flow.made() as f64 * v3 <= 0.01 * sheet_m3.max(1.0),
+    "{} voxels were let out of the lake beside {sheet_m3:.0} m3 in sheets", flow.made()
+);
+```
+(--dig 12: 0 of 4,488 m3; --dig 30: 1.6 of 18,831 m3; main: 512 of 4,491 m3 fails.) In the unit test: `made < 6_500`.
+
+FINDING 8 [nit] Flow::step no longer has a bound on what it looks at in a step
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/fluid.rs:457-461 (the only cap is `over.len() >= self.most`, on voxels changed)
+  SCENARIO: On main every woken rim voxel changed something, so a step stopped after 4,096 of them. Now most stand down and change nothing, so every awake voxel is fully looked at in one step: `look`, `head` (a walk up its column to the surface, the first time for each column) and `whose` up to five times, and again every fourth step while its ground is coming. A 12 m ball in water deeper than its radius wakes some hundreds of thousands of rim voxels in over 100,000 columns. Not measured by anyone. My lake runs were at a shallow shore and showed no step dearer than main's, and the engineer's crater left room to the sheets 154 times in all.
+  FIX: ```rust
+let mut looked = 0usize;
+...
+let (phase, m) = look(&over, voxels, c);
+if phase != Phase::Liquid { ... continue; }
+// (no more looked at in a step than eight times what may be changed in one)
+if looked >= 8 * self.most {
+    next.insert(c);
+    continue;
+}
+looked += 1;
+```
+Then measure a blast in open water over 12 m deep, by the clock.
+
+FINDING 9 [nit] WAIT_MOST counts looks, not time
+  WHERE: /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/fluid.rs:477, :596, :614
+  SCENARIO: The comment says a voxel waits "a minute, at the least" before it is dealt with as if there were no sheets. The count goes up at every look, and a waiting voxel is also looked at whenever a neighbour changes (`wake`) or rubble settles by it (`Flow::disturbed`). Beside a passage that is filling it reaches 75 in 2.5 s. If its tile is still queued behind the lake's 231 (twelve seconds of the ground threads), it then lets liquid out into a hollow the sheets fill as well. Never reached in any run so far.
+  FIX: Keep the call it was first put off in, not a count:
+```rust
+waiting: HashMap<Cell, u64>, // the call it was first put off in
+...
+let since = *self.waiting.entry(c).or_insert(self.calls);
+let sheets = if self.calls - since >= 60 * 30 { None } else { all }; // a minute at 30 steps a second
+```
+
+## pictures judged
+
+## notes
+**What I ran** (in the engineer's worktree, no file changed there):
+- `cargo test --release --offline -p voxel-sim`: 114 passed, 0 failed, 1 ignored.
+- `cargo build --release --offline` was a no-op, so the binary is the tip's (6a5f9bf).
+- Twelve 12 m blasts along the lake's edge (`--blast-test 12 --pos 29704,1252,30324 --pitch -60`), main's binary (46a5c85, the engineer's `voxel-main2`) and the branch's turn about, two runs each, load 15-20:
+
+| | steps late of 2,040 | wall for 34 s | liquid at the end |
+|---|---|---|---|
+| main | 926, 1,095 | 30.7 s, 42.3 s (fell behind once) | still on the move |
+| branch | 47, 48 | 11.9 s, 12.7 s | at rest |
+
+On the branch the sheets cost 0.36-0.53 ms a step with all 239 lake tiles taken. At the lake the branch keeps up where main does not. Logs: /tmp/claude-1000/s/403788284916/scratchpad/a2review (ab_main_1.log, ab_main_2.log, ab_new_1.log, ab_new_2.log).
+
+**One thing I did that I should not have.** `--pos` changes what world is generated. My first run built a near and a far world for that position (63 s) and, by the cache's keep-two rule, dropped two cached worlds from the shared cache in the main checkout.
+- Dropped: `.cache/near_36ab95f2f31e99ca.lvw` and `.cache/far_ea410d1e56848831.lvw`. No log in the scratchpad made them, so they were someone else's second world; whoever used them rebuilds in about a minute.
+- Written in their place: `near_22be368404d3bc50.lvw` (541 MB) and `far_4a4d789c8912b817.lvw` (353 MB).
+- The default pair (`near_001ee2c55c605ce9`, `far_f0c7f585487adce6`) is intact and in use by the others.
+- I saw it only after the build, stopped the next run, and deleted nothing. The four runs in the table then loaded the pair already there, with a guard that kills a run if it starts to generate; none did.
+- My two files are the lead's or the user's to remove, or the next other position will rotate them out.
+
+**Not verified.**
+- All nine findings are from reading the code; I was not allowed to add tests, so none is reproduced by a failing run. Findings 1-3 and 6 each have a concrete geometry a test can be written for.
+- Nothing was rendered.
+- Not run: a blast in open water deeper than its radius, anything by the clock, `--stream-test`. The engineer's stream log does say both trees match.
+
+**What I could not fault.**
+- The overlay and surface rule: `Lying::surface` against `sheet.glsl` `sheetAt`, and the test's restatement of it.
+- The masking of taken and dug-into cells.
+- `run_at`'s faces across tile borders (the same faces `depths` reads).
+- `shoulder`'s books.
+- The order in a step: physics reads the sheets of the step before; rubble, flow and sheets run in that order after it.
+- The RefCell borrows on the new paths.
+- The cost claims.
+
+**Smaller things, no finding.**
+- /home/jayden/Documents/LongVoxel/.claude/worktrees/wf_8089cea9-352-1/crates/voxel-sim/src/sheet.rs:3216 and :3232: over a taken tile the tree's water is still felt in cells the sheets give no body (a shore cell that is mostly bank, a cliff cell half over deep water), and anywhere more than a metre under a cell's ground (a bed steeper than 45 degrees). A log on a drained lake can float there in water nobody draws.
+- The negative branch of `Sheets::shoulder` is never called by physics; only its unit test uses it.
+- `debug_assert!(took, ...)` in `Flow::step` is compiled out of `cargo test --release`.
+- The bank rule in `Sheeted::over` is still open, as the engineer says.
