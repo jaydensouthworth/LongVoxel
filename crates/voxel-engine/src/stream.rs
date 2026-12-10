@@ -22,16 +22,26 @@
 //! that links them in, and a patch never reuses the blocks it is replacing.
 //! The renderer copies queued writes at the top of a frame, so every frame
 //! sees a complete tree.
+//!
+//! A tree is a *window* on a world that has no edge
+//! (docs/design/scene-and-entities.md, "The world has no edge"): it has a
+//! corner, a whole number of shift cells - a sixteenth of the root a side -
+//! and the streamer can move it (`Worker::shift`). Everything in here goes
+//! on thinking in the tree's own coordinates, the root's corner at zero;
+//! the corner is added where a source is asked ([`Windowed`]) and taken off
+//! where a caller says a place of the world (`Streamer::rebuild`,
+//! `clearance_vox`, `submerged`).
 
 use crate::material::MaterialRegistry;
 use crate::source::VoxelSource;
+use crate::window::Windowed;
 use crate::world::{
     aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
-    oct_encode, sample_cut, subdivide, submerged, BNode, BuildParams, GpuNode, PrefabTable,
+    oct_encode, sample_cut, subdivide, submerged, top_mean, BNode, BuildParams, GpuNode, PrefabTable,
     META_HOMOG, META_LEAF, META_SWAY, RES_EXACT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Coarsen only once a node's cells are this much smaller than a pixel, so
@@ -49,10 +59,15 @@ pub struct TreeDesc {
     pub root: u32,
     /// The root covers `4^depth` tree units per axis.
     pub depth: u32,
+    /// What is in the tree, asked in the tree's own coordinates as it is
+    /// handed to the streamer. (The streamer keeps it behind a
+    /// [`Windowed`], and asks it that much further on for every shift
+    /// cell it has moved the tree since.)
     pub source: Arc<dyn VoxelSource + Send + Sync>,
     /// Tree units per meter (16 for 6.25 cm voxels).
     pub units_per_m: f64,
-    /// Tree coordinates of the world origin.
+    /// Tree coordinates of the world origin. (As the tree is handed
+    /// over; a tree the streamer has moved has it less its corner.)
     pub offset: [f64; 3],
     /// Shared subtrees this tree links to (see `PrefabTable`).
     pub prefabs: Option<Arc<PrefabTable>>,
@@ -83,6 +98,15 @@ pub struct Packet {
     pub blob: Vec<u8>,
     /// (offset in `blob`, destination byte offset, length)
     pub regions: [Vec<(u32, u64, u32)>; 3],
+    /// Some: this packet is a shift, all of it and nothing else
+    /// (`Streamer::shift`) - the top of one tree written again for a
+    /// window that has moved. With it, the corner of every tree as it
+    /// is once the packet has been applied, each in its own tree's
+    /// units, in the order of `StreamInit::trees`. Whoever applies the
+    /// packet takes the corners with it: a tree drawn from these bytes
+    /// with the corner it had before is the world a shift cell out of
+    /// place.
+    pub corners: Option<Vec<[i64; 3]>>,
 }
 
 /// Largest packet: a frame takes whole packets, so this is the grain of
@@ -103,6 +127,9 @@ struct Packer {
     /// reused for the same size. A hash of their starts is all they need.
     mats: HashMap<u64, (u32, u32)>,
     done: Vec<Packet>,
+    /// All of it is to be one packet, whatever its size (a shift: see
+    /// `Packet::corners`).
+    whole: bool,
 }
 
 impl Packer {
@@ -113,7 +140,7 @@ impl Packer {
             Target::Normals => 2,
         };
         let (lo, n) = (w.offset, w.data.len() as u64);
-        if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() {
+        if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() && !self.whole {
             self.close();
         }
         if t == 1 {
@@ -175,6 +202,7 @@ impl Packer {
         let mut p = Packet {
             blob: std::mem::take(&mut self.blob),
             regions: Default::default(),
+            corners: None,
         };
         for t in 0..3 {
             p.regions[t] = std::mem::take(&mut self.spans[t])
@@ -313,6 +341,9 @@ struct NodeAlloc {
     shift: u32,
     /// The end of the highest block ever given out.
     top: u32,
+    /// Units in use now: what the tree was built with and what has been
+    /// given out since, less what has come back.
+    used: usize,
 }
 
 impl NodeAlloc {
@@ -324,6 +355,7 @@ impl NodeAlloc {
             by_run: std::array::from_fn(|_| PageSet::new(pages)),
             shift,
             top: used,
+            used: used as usize,
         };
         // what the tree was built with, and what lies beyond the buffer
         a.set(0, used as usize, true);
@@ -462,6 +494,7 @@ impl NodeAlloc {
         // (what is left of the page's runs: the one taken from is shorter)
         self.note(page, if len == longest { second.max(len - n) } else { longest });
         self.top = self.top.max((at + n) as u32);
+        self.used += n;
         Some(at as u32)
     }
 
@@ -506,6 +539,7 @@ impl NodeAlloc {
             return;
         }
         self.set(off as usize, n, false);
+        self.used = self.used.saturating_sub(n);
         let (mut at, end) = (off as usize, off as usize + n);
         while at < end {
             // (a block of the tree as it was built may lie across pages)
@@ -547,6 +581,8 @@ struct MatAlloc {
     units: NodeAlloc,
     /// Bytes in use in each unit.
     live: Vec<u8>,
+    /// Bytes in use in all: leaves' materials, to the byte.
+    bytes: usize,
 }
 
 impl MatAlloc {
@@ -563,6 +599,7 @@ impl MatAlloc {
             // (pages of 1024 units: 64 kB)
             units: NodeAlloc::new(used.div_ceil(MAT_UNIT) as u32, n_units as u32, 10),
             live,
+            bytes: used,
         }
     }
 
@@ -578,11 +615,13 @@ impl MatAlloc {
         let at = self.units.alloc(k, hint / MAT_UNIT as u32)? as usize;
         self.live[at..at + k].fill(MAT_UNIT as u8);
         self.live[at + k - 1] = (n - (k - 1) * MAT_UNIT) as u8;
+        self.bytes += n;
         Some((at * MAT_UNIT) as u32)
     }
 
     /// Give back `n` bytes at `off`: a leaf's, or a whole run's.
     fn free(&mut self, off: u32, n: usize) {
+        self.bytes = self.bytes.saturating_sub(n);
         let (mut at, end) = (off as usize, off as usize + n);
         // units emptied, in a row: (the first, how many)
         let mut emptied = (0usize, 0usize);
@@ -817,6 +856,11 @@ pub struct StreamStats {
     pub queued_bytes: AtomicUsize,
     pub nodes_top: AtomicUsize,
     pub mats_top: AtomicUsize,
+    /// Nodes and material bytes in use: what the trees were built with
+    /// and what has been taken since, less what has been given back.
+    /// (As of the last batch taken in or window moved.)
+    pub nodes_used: AtomicUsize,
+    pub mats_used: AtomicUsize,
     pub out_of_space: AtomicU64,
     pub passes: AtomicU64,
     /// How far behind the tree is where it is worst: the largest sampled
@@ -833,6 +877,17 @@ pub struct StreamStats {
     pub gen_us: AtomicU64,
     pub apply_us: AtomicU64,
     pub pack_us: AtomicU64,
+    /// Windows moved (`Streamer::shift`, or a tree following the camera).
+    pub shifts: AtomicU64,
+    /// What those took of the streamer's thread, microseconds: in all,
+    /// and the longest of them.
+    pub shift_us: AtomicU64,
+    pub shift_worst_us: AtomicU64,
+    /// Regions they queued to be built again from the source: the slab
+    /// that entered, and what could not be carried.
+    pub shift_queued: AtomicU64,
+    /// Bytes of their packets.
+    pub shift_bytes: AtomicU64,
 }
 
 struct Shared {
@@ -848,8 +903,21 @@ struct Shared {
     /// `Streamer::set_seen`), as the renderer packs them.
     seen: Mutex<Vec<[u32; 2]>>,
     /// Boxes of a tree's voxels whose content has changed since the
-    /// worker last looked (`Streamer::rebuild`): the tree, both corners.
+    /// worker last looked (`Streamer::rebuild`): the tree, both corners
+    /// - as they were said, in the world's coordinates: the worker turns
+    /// them into the tree's with the corner the tree has when it takes
+    /// them, which the caller cannot know.
     edits: Mutex<Vec<(u8, [i64; 3], [i64; 3])>>,
+    /// Each tree's corner (its own units): how far its window has been
+    /// moved since it was handed over. Changed only while `nodes` is
+    /// held for writing, so whoever holds `nodes` reads the corner of
+    /// the tree it sees.
+    corners: Vec<[AtomicI64; 3]>,
+    /// Shifts asked for and not yet made (`Streamer::shift`): the tree,
+    /// and how many shift cells on each axis.
+    shifts: Mutex<VecDeque<(u8, [i32; 3])>>,
+    /// The trees whose windows follow the camera (`Streamer::follow`).
+    follow: Vec<AtomicBool>,
     /// Bumped by every camera update / stamped by every plan: the tree is
     /// only settled for the camera position the worker has actually seen.
     cam_gen: AtomicU64,
@@ -863,6 +931,12 @@ struct Shared {
     idle: AtomicBool,
     stats: StreamStats,
     near_root_size: u64,
+}
+
+impl Shared {
+    fn corner(&self, tree: usize) -> [i64; 3] {
+        [0, 1, 2].map(|a| self.corners[tree][a].load(Ordering::Relaxed))
+    }
 }
 
 pub struct Streamer {
@@ -895,6 +969,16 @@ pub struct StreamInit {
 impl Streamer {
     pub fn new(init: StreamInit) -> Self {
         let near_root_size = init.trees[0].size() as u64;
+        // Each tree's content goes behind a window with its corner where
+        // the tree was built: nothing has moved, and it answers as the
+        // content itself does. From here on the trees' sources are these.
+        let content: Vec<Arc<dyn VoxelSource + Send + Sync>> = init.trees.iter().map(|t| t.source.clone()).collect();
+        let offsets: Vec<[f64; 3]> = init.trees.iter().map(|t| t.offset).collect();
+        let trees: Vec<TreeDesc> = init
+            .trees
+            .into_iter()
+            .map(|t| TreeDesc { source: Arc::new(Windowed::new(t.source.clone(), [0; 3])), ..t })
+            .collect();
         let mut nodes = init.nodes;
         let used = nodes.len() as u32;
         nodes.resize(init.node_cap as usize, bytemuck::Zeroable::zeroed());
@@ -908,6 +992,9 @@ impl Streamer {
             view: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             edits: Mutex::new(Vec::new()),
+            corners: trees.iter().map(|_| Default::default()).collect(),
+            shifts: Mutex::new(VecDeque::new()),
+            follow: trees.iter().map(|_| AtomicBool::new(false)).collect(),
             cam_gen: AtomicU64::new(0),
             planned_gen: AtomicU64::new(u64::MAX),
             queue: Mutex::new(VecDeque::new()),
@@ -918,8 +1005,7 @@ impl Streamer {
             stats: StreamStats::default(),
             near_root_size,
         });
-        let links = init
-            .trees
+        let links = trees
             .iter()
             .find_map(|t| t.prefabs.as_ref().map(|p| p.nodes.clone()))
             .unwrap_or(0..0);
@@ -932,7 +1018,10 @@ impl Streamer {
             mat_alloc: MatAlloc::new(init.mats_used, init.mat_cap),
             lists: Default::default(),
             mats_per_node: init.mat_cap as f64 / init.node_cap as f64,
-            trees: Arc::new(init.trees),
+            corners: vec![[0; 3]; trees.len()],
+            content,
+            offsets,
+            trees: Arc::new(trees),
             registry: Arc::new(init.registry),
             flying: Default::default(),
             sends: 0,
@@ -954,6 +1043,8 @@ impl Streamer {
             since_scan: 0,
             plan_all: false,
             checked_all: false,
+            shifted: false,
+            shift_refused: None,
             last_walk: std::time::Instant::now(),
             pack_tx: None,
         };
@@ -968,7 +1059,8 @@ impl Streamer {
         }
     }
 
-    /// Tell the streamer where the camera is (meters), every frame. Never
+    /// Tell the streamer where the camera is (meters, in the world:
+    /// wherever the trees' windows have been moved to), every frame. Never
     /// blocks. Its velocity is taken from successive calls: detail is
     /// prepared for where the camera is about to be (see `LOOKAHEAD_S`).
     pub fn set_camera(&self, pos_m: [f64; 3]) {
@@ -1083,11 +1175,17 @@ impl Streamer {
     }
 
     /// The source of tree `tree` now gives other content than it did for
-    /// the voxels `lo..=hi` (of that tree's own): what the tree holds of
-    /// them is built again, ahead of all other work, at whatever detail
-    /// each part of it is at. To be called after the source has changed -
-    /// anything built in between may be of either world, and is put right
-    /// by this.
+    /// the voxels `lo..=hi`: what the tree holds of them is built again,
+    /// ahead of all other work, at whatever detail each part of it is at.
+    /// To be called after the source has changed - anything built in
+    /// between may be of either world, and is put right by this.
+    ///
+    /// The voxels are said as the tree's source is asked about them: in
+    /// the coordinates the tree was handed over with, which for the
+    /// detailed tree are the world's. Where the tree's window is now is
+    /// the streamer's to know (a box outside it is no part of the tree,
+    /// and nothing is done for it: it is built from the source as it
+    /// then is when the window comes to hold it).
     pub fn rebuild(&self, tree: usize, lo: [i64; 3], hi: [i64; 3]) {
         self.shared.edits.lock().unwrap().push((tree as u8, lo, hi));
         // (not settled until a plan has seen it)
@@ -1108,13 +1206,58 @@ impl Streamer {
         &self.shared.stats
     }
 
-    /// Empty distance around `p` (near-tree voxels); see [`clearance`].
+    /// Move tree `tree`'s window `by` whole shift cells on each axis (a
+    /// shift cell: a sixteenth of the root a side) - see `Worker::shift`
+    /// for what that does to the tree. Done by the streamer's thread
+    /// between two batches, like everything else it does once it has
+    /// been told the camera; the streamer is not `settled` again until
+    /// it has been done and what it asked to be built is in the tree.
+    ///
+    /// For tests, and for whoever places a window by its own rule: a
+    /// tree that is to keep the camera in its middle is told so once
+    /// (`follow`).
+    pub fn shift(&self, tree: usize, by: [i32; 3]) {
+        assert!(tree < self.shared.follow.len(), "the streamer has no tree {tree}");
+        self.shared.shifts.lock().unwrap().push_back((tree as u8, by));
+        // (not settled until it has been made: as for `rebuild`)
+        self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        self.shared.idle.store(false, Ordering::Relaxed);
+    }
+
+    /// Let tree `tree`'s window follow the camera, or hold it where it
+    /// is: when the camera is more than `FOLLOW_PAST` of a shift cell
+    /// from the middle of the window on an axis, the streamer moves the
+    /// window to have it in the middle cell again.
+    ///
+    /// Off until asked for, for every tree. Whoever draws a tree must
+    /// take its corner with the bytes (`Packet::corners`); a renderer
+    /// that does not, and is given a window that moves, draws the world
+    /// a shift cell out of place. And a tree whose content is bounded
+    /// smaller than its window has nothing to follow the camera for:
+    /// that is its scene's to know, and to leave this off.
+    pub fn follow(&self, tree: usize, on: bool) {
+        self.shared.follow[tree].store(on, Ordering::Relaxed);
+        self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        self.shared.idle.store(false, Ordering::Relaxed);
+    }
+
+    /// Where tree `tree`'s window is: its corner, in the tree's units,
+    /// counted from where the tree was handed over - as the streamer's
+    /// own copy of the tree has it now. (What has been drained and drawn
+    /// has the corner of the last shift among the packets applied.)
+    pub fn corner(&self, tree: usize) -> [i64; 3] {
+        self.shared.corner(tree)
+    }
+
+    /// Empty distance around `p` (voxels of the world, as the detailed
+    /// tree's content is asked about them); see [`clearance`]. Zero
+    /// outside the tree's window.
     /// Never waits for the streamer: if it is in the middle of changing
     /// the tree, the last answer is reused, shrunk by how far `p` moved.
     pub fn clearance_vox(&self, p: [f64; 3]) -> f32 {
         let mut last = self.last_clearance.lock().unwrap();
         let value = match self.shared.nodes.try_read() {
-            Ok(nodes) => clearance(&nodes, 0, self.shared.near_root_size, p),
+            Ok(nodes) => clearance(&nodes, 0, self.shared.near_root_size, self.in_window(p)),
             Err(_) => {
                 let moved = (0..3).map(|a| (p[a] - last.0[a]).powi(2)).sum::<f64>().sqrt();
                 (last.1 - moved as f32).max(0.0)
@@ -1124,15 +1267,24 @@ impl Streamer {
         value
     }
 
-    /// Is `p` (near-tree voxels) under water - inside transparent matter?
+    /// Is `p` (voxels of the world, as for `clearance_vox`) under water -
+    /// inside transparent matter?
     /// Like [`clearance_vox`](Self::clearance_vox), never waits: with the
     /// tree busy, the last answer stands.
     pub fn submerged(&self, p: [f64; 3]) -> bool {
         if let Ok(nodes) = self.shared.nodes.try_read() {
-            let v = submerged(&nodes, 0, self.shared.near_root_size, p);
+            let v = submerged(&nodes, 0, self.shared.near_root_size, self.in_window(p));
             self.shared.submerged.store(v, Ordering::Relaxed);
         }
         self.shared.submerged.load(Ordering::Relaxed)
+    }
+
+    /// A place of the world (voxels of the detailed tree) in that tree's
+    /// own coordinates. To be asked while `nodes` is held: the corner
+    /// changes only with the tree it is the corner of.
+    fn in_window(&self, p: [f64; 3]) -> [f64; 3] {
+        let c = self.shared.corner(0);
+        [0, 1, 2].map(|a| p[a] - c[a] as f64)
     }
 
     /// Run `f` over the current node array (tests, diagnostics).
@@ -1187,6 +1339,63 @@ fn sampled_cell(n: &GpuNode, size: i64) -> Option<i64> {
     } else {
         None
     }
+}
+
+/// What an interior node's record says of all it holds - colour, class,
+/// normal - made of its children's records as the builder makes it of the
+/// children themselves (`world::assemble`): the mean of what its columns
+/// show from above, the transparent material if most of it is that, the
+/// sum of the normals. For a node whose children have been set under it
+/// by something other than a build (`Worker::shift`). `kids` and
+/// `normals`: the children there are, in the order of `mask`'s bits.
+///
+/// (From the records, the colours are as their 24 bits kept them, where
+/// the builder had them whole: the last bit of each may differ from what
+/// a build writes. No ray takes a node of the top two levels whole, and
+/// `compare_trees` holds an interior node to its kind alone.)
+fn summed(kids: &[GpuNode], normals: &[u16], mask: u64) -> (u32, u16) {
+    let (mut acc, mut nsum) = ([0f32; 3], [0f32; 3]);
+    let (mut foliage, mut clear, mut clear_mat) = (0u32, 0u32, 0u8);
+    let mut shown = [None::<[f32; 3]>; 64];
+    let mut left = mask;
+    for (k, n) in kids.iter().zip(normals) {
+        let bit = left.trailing_zeros() as usize;
+        left &= left - 1;
+        // (bit 24: mostly foliage; bit 25: mostly transparent, and then
+        // the colour's low byte, or a solid block's `base`, is the
+        // material that is - see world.rs)
+        let class = (k.meta >> 24) & 3;
+        if class & 2 != 0 {
+            clear += 1;
+            let m = if k.meta & META_HOMOG != 0 { k.base as u8 } else { k.meta as u8 };
+            if m != 0 || clear_mat == 0 {
+                clear_mat = m;
+            }
+        } else {
+            let a = meta_avg(k.meta);
+            for c in 0..3 {
+                acc[c] += a[c];
+            }
+            shown[bit] = Some(a);
+        }
+        let d = oct_decode(*n);
+        for c in 0..3 {
+            nsum[c] += d[c];
+        }
+        foliage += class & 1;
+    }
+    let n = kids.len() as f32;
+    let mostly_clear = clear as f32 * 2.0 > n;
+    let opaque = (n - clear as f32).max(1.0);
+    let avg = if mostly_clear {
+        let v = clear_mat as f32 / 255.0;
+        [v * v, 0.0, 0.0]
+    } else {
+        top_mean(mask, |bit| shown[bit]).unwrap_or(acc.map(|a| a / opaque))
+    };
+    let class = (foliage as f32 * 2.0 > n) as u8 | (mostly_clear as u8) << 1;
+    let len = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2]).sqrt().max(1e-6);
+    (meta_of(avg, 0, class, 0), oct_encode(nsum.map(|v| v / len)))
 }
 
 /// Path from a tree's root to the node covering exactly `(origin, size)`:
@@ -1708,7 +1917,18 @@ struct Worker {
     /// The material buffer's size against the node buffer's: where to
     /// look for room for the materials of a node that had none near it.
     mats_per_node: f64,
+    /// The trees as they stand: each one's source its content behind a
+    /// window at its corner, its offset that of the world's origin from
+    /// where the window is now. Made anew by a shift, whole - the
+    /// generation threads hold the one they were sent off with.
     trees: Arc<Vec<TreeDesc>>,
+    /// Each tree's corner (its own units), ...
+    corners: Vec<[i64; 3]>,
+    /// ... its content as it was handed over, asked in the coordinates
+    /// it was handed over with, ...
+    content: Vec<Arc<dyn VoxelSource + Send + Sync>>,
+    /// ... and its offset then.
+    offsets: Vec<[f64; 3]>,
     registry: Arc<MaterialRegistry>,
     gen_angle: f64,
     hysteresis: f64,
@@ -1784,11 +2004,36 @@ struct Worker {
     /// as a check on the incremental planning.
     plan_all: bool,
     checked_all: bool,
+    /// A window has moved since the last plan: the plan from scratch
+    /// that follows finds again what was dropped with the tree's old
+    /// coordinates, and none of that is the incremental planning's
+    /// miss (`StreamStats::replanned`).
+    shifted: bool,
+    /// When a window that follows the camera could last not be moved
+    /// (no room for the top of its tree written again): not tried again
+    /// at once.
+    shift_refused: Option<std::time::Instant>,
     /// When the trees were last walked for a camera that had moved.
     last_walk: std::time::Instant,
-    /// To the thread that packs writes into GPU packets (see `run`).
-    pack_tx: Option<std::sync::mpsc::Sender<Vec<Write>>>,
+    /// To the thread that packs writes into GPU packets (see `run`):
+    /// writes in the order they were applied, and - for a shift's, which
+    /// are to be one packet - the trees' corners once they are.
+    pack_tx: Option<std::sync::mpsc::Sender<(Vec<Write>, Option<Vec<[i64; 3]>>)>>,
 }
+
+/// How far from the middle of its window, in shift cells, the camera goes
+/// on an axis before a window that follows it is moved: half a cell, and
+/// a sixteenth.
+///
+/// (Half a cell is the design's rule, and by itself has a camera that
+/// stands at the line move the window with every step it takes across
+/// it: moved one cell at half a cell out, the camera is half a cell out
+/// on the other side. Each move is a slab of the tree given up, one built
+/// and a plan of everything from scratch. With the sixteenth it has to
+/// come back an eighth of a cell - 512 m, for the detailed tree - before
+/// the window comes back with it. The camera is then never nearer the
+/// window's edge than 30.5 km where half a cell alone keeps it 30.7.)
+const FOLLOW_PAST: f64 = 0.5 + 1.0 / 16.0;
 
 /// The camera moves this far (metres) before the trees are walked again
 /// for it, or keeps still this long: a walk costs the same however little
@@ -1866,19 +2111,36 @@ impl Worker {
         // What a pass changed is packed for the render thread on a thread
         // of its own, in the order it was applied: a tenth of this
         // thread's time at speed, and nothing here waits for it.
-        let (pack_tx, pack_rx) = std::sync::mpsc::channel::<Vec<Write>>();
+        let (pack_tx, pack_rx) = std::sync::mpsc::channel::<(Vec<Write>, Option<Vec<[i64; 3]>>)>();
         self.pack_tx = Some(pack_tx);
         let packer_shared = self.shared.clone();
         let packer = std::thread::Builder::new()
             .name("lod-pack".into())
             .spawn(move || {
-                for writes in pack_rx {
+                for (writes, corners) in pack_rx {
                     let t0 = std::time::Instant::now();
-                    let mut packer = Packer::default();
+                    let mut packer = Packer { whole: corners.is_some(), ..Default::default() };
                     for w in &writes {
                         packer.push(w);
                     }
                     packer.close();
+                    if let Some(corners) = corners {
+                        // A shift: one packet, with the corners the trees
+                        // have once it is applied. (Its writes are blocks
+                        // newly taken and the root's record that links
+                        // them; a record written again - a child made one
+                        // block - lies inside a block written before it
+                        // and takes its bytes' place. So nothing has
+                        // closed a packet before the last. If that is
+                        // ever not so, the tree is whole only after the
+                        // last of them, and the corners are that one's.)
+                        if packer.done.len() != 1 {
+                            log::error!("a shift's writes came to {} packets, not one", packer.done.len());
+                        }
+                        if let Some(last) = packer.done.last_mut() {
+                            last.corners = Some(corners);
+                        }
+                    }
                     let bytes: usize = packer.done.iter().map(|p| p.blob.len()).sum();
                     let st = &packer_shared.stats;
                     st.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -1888,6 +2150,7 @@ impl Worker {
                 }
             })
             .expect("spawn pack thread");
+        self.say_room();
         // the batch being generated, if any
         // (with it: what it was cut for - where the camera was - and its
         // tasks' keys, which leave `flying` when it has been taken in)
@@ -1937,6 +2200,28 @@ impl Worker {
             }
             if self.shared.stats.queued_bytes.load(Ordering::Relaxed) > QUEUE_HIGH_WATER {
                 std::thread::sleep(nap);
+                continue;
+            }
+            // A window to move? Then nothing may be in flight: a batch is
+            // made of regions by their place in a tree, and its results
+            // would land a shift cell from where they were cut. The one
+            // being generated is waited for and taken in first - into the
+            // tree as it was sent off for - and the window is moved
+            // between that and the next.
+            if let Some((tree, by)) = self.shift_wanted(eye) {
+                if let Some((rx, built_for, keys, id)) = landing.take() {
+                    if let Ok(results) = rx.recv() {
+                        self.land(results, cam, built_for, id);
+                    }
+                    for k in &keys {
+                        self.flying.remove(k);
+                    }
+                }
+                // (no batch is out that was made of the world as it was
+                // before a change to it)
+                self.edit_boxes.clear();
+                self.shift(tree, by, cam);
+                self.shared.idle.store(false, Ordering::Relaxed);
                 continue;
             }
             let t0 = std::time::Instant::now();
@@ -2179,6 +2464,11 @@ impl Worker {
         let mut keys = Vec::new();
         for &(tree, lo, hi) in edits {
             let Some(desc) = self.trees.get(tree as usize) else { continue };
+            // (said in the world's coordinates: the tree's are those less
+            // its corner, as it is now. A shift between this and the
+            // builds it queues carries them with the tree: `shift`.)
+            let c = self.corners[tree as usize];
+            let (lo, hi) = ([0, 1, 2].map(|a| lo[a] - c[a]), [0, 1, 2].map(|a| hi[a] - c[a]));
             self.edit_boxes.push((self.sends, tree, lo, hi));
             keys.clear();
             touched_by(&nodes, &self.links, desc.root, desc.size(), lo, hi, &mut keys);
@@ -2194,6 +2484,404 @@ impl Worker {
         }
         // (nothing else is to be planned for it: what the tree wants of
         // these regions at this distance the builds themselves decide)
+    }
+
+    /// The window to move now, if there is one: a shift that was asked
+    /// for (`Streamer::shift`), else a tree that follows the camera and
+    /// has it more than `FOLLOW_PAST` of a shift cell from the middle of
+    /// its window - by as many whole cells as put it in the middle cell
+    /// again (one, for a camera that flies; all of them at once for one
+    /// that has jumped).
+    fn shift_wanted(&mut self, eye: [f64; 3]) -> Option<(usize, [i32; 3])> {
+        if let Some((tree, by)) = self.shared.shifts.lock().unwrap().pop_front() {
+            return Some((tree as usize, by));
+        }
+        if self.shift_refused.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return None;
+        }
+        for (ti, tree) in self.trees.iter().enumerate() {
+            if tree.depth < 2 || !self.shared.follow[ti].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (size, cell) = (tree.size() as f64, (tree.size() / 16) as f64);
+            let at = tree.anchor(eye);
+            let by = [0, 1, 2].map(|a| {
+                let off = (at[a] - size * 0.5) / cell;
+                if off.abs() > FOLLOW_PAST { off.round().clamp(-1e9, 1e9) as i32 } else { 0 }
+            });
+            if by != [0; 3] {
+                return Some((ti, by));
+            }
+        }
+        None
+    }
+
+    /// Move tree `ti`'s window `by` whole shift cells on each axis: the
+    /// tree holds the same world as before, `by` cells further on.
+    /// Nothing may be in flight (`run` sees to it). False, and nothing
+    /// done, if there was no room for it.
+    ///
+    /// A shift cell is a sixteenth of the root a side, which is the
+    /// third level of the tree: the root's children's children, 4,096
+    /// slots. Below that level a subtree does not know where it is - a
+    /// node is a mask and the address of its children, and they follow
+    /// it - so moving the window moves nothing but which slot of the
+    /// top each third-level subtree hangs in:
+    ///
+    /// - The root and its children are written again. Each third-level
+    ///   record that stays (16 bytes and its normal) is copied to the
+    ///   slot `by` cells back from where it was, into blocks newly
+    ///   taken; what hangs below it is where it was, untouched and not
+    ///   sent to the GPU again. The root keeps its address: who draws
+    ///   the tree finds it where it always was.
+    /// - What has no slot to go to has left the window: its nodes and
+    ///   materials are given back.
+    /// - What has come into the window, a slab `by` cells thick, is not
+    ///   in the tree until it has been built: each of its third-level
+    ///   slots is queued to be built from the source by the rule a fresh
+    ///   build goes by, as a region whose content has changed is
+    ///   (`Kind::Rebuild`), the nearest the camera first. So is
+    ///   everything a second-level child held that was no interior node
+    ///   - one block: a material through and through - since there are
+    ///   no third-level records of it to carry. (Splitting such a block
+    ///   into 64 of itself would do for the first kind and not for one
+    ///   that was sampled; in a tree whose window is refined far below
+    ///   its third level neither is met but in a world made for it, and
+    ///   one path that is right for both is the one a change takes.)
+    /// - The writes are one packet, which carries the trees' corners:
+    ///   the bytes are the tree at the new corner and at no other.
+    ///
+    /// What the planner holds by a block's place is of the tree as it
+    /// lay, and goes: what waits to be refined or made coarse, what was
+    /// to be looked at again, what rays met too coarse, the sources'
+    /// answers about empty slots. The next plan is of everything, from
+    /// scratch, and finds all of that again (half a second of this
+    /// thread for the detailed tree, once in four kilometres of travel;
+    /// moving the keys instead is a saving for later).
+    ///
+    /// Three things are not found again by any plan, because the tree
+    /// does not show them, and so are carried - each a region's place,
+    /// moved `by` cells, or dropped where that is out of the window:
+    /// regions still to be built again for a change to the world or for
+    /// an earlier shift (a camera that jumps moves a window twice before
+    /// anything is built); empty slots still to be looked into because
+    /// something came up against their faces or their last content
+    /// vanished (`Kind::Probe`); and the slots a coarsening emptied
+    /// (`emptied`) - without those a camera that crossed a cell's line
+    /// and came back would find a peak without its top, as it did
+    /// before they were kept. A place of the tree's top two levels is
+    /// carried as the shift cells it covers, built again with the slab.
+    fn shift(&mut self, ti: usize, by: [i32; 3], cam: [f64; 3]) -> bool {
+        let t0 = std::time::Instant::now();
+        let (root, size, depth) = {
+            let t = &self.trees[ti];
+            (t.root, t.size(), t.depth)
+        };
+        if depth < 2 || by == [0; 3] {
+            return false;
+        }
+        let cell = size / 16;
+        let by = by.map(|b| b as i64);
+        let shared = self.shared.clone();
+        let mut nodes = shared.nodes.write().unwrap();
+        let links = self.links.clone();
+        // a third-level slot by its place in the top (cells from the corner)
+        let slot = |c: [i64; 3]| (c[0] + 16 * c[1] + 256 * c[2]) as usize;
+        let cell_of = |i: usize| [(i & 15) as i64, ((i >> 4) & 15) as i64, (i >> 8) as i64];
+        let inside = |c: [i64; 3]| c.iter().all(|v| (0..16).contains(v));
+        // the 64 third-level slots of second-level slot `b`, in bit order
+        let cells_of = |b: usize| {
+            let c2 = [(b & 3) as i64 * 4, ((b >> 2) & 3) as i64 * 4, (b >> 4) as i64 * 4];
+            (0..64usize).map(move |k| [c2[0] + (k & 3) as i64, c2[1] + ((k >> 2) & 3) as i64, c2[2] + (k >> 4) as i64])
+        };
+
+        // What the top holds now. For each third-level slot: where its
+        // record is, if it has one; or that it is part of a block larger
+        // than itself, which has no record to carry.
+        let old_root = nodes[root as usize];
+        let mut have: Vec<Option<u32>> = vec![None; 4096];
+        let mut in_block = vec![false; 4096];
+        // (the top's own blocks, to give back: the root's children and
+        // theirs - and what goes with what cannot be carried)
+        let mut old_top: Vec<(u32, usize)> = Vec::new();
+        let (mut gone_nodes, mut gone_mats) = (Vec::new(), Vec::new());
+        if is_inner(&old_root) && !is_link(&old_root, &links) {
+            let rmask = mask_of(&old_root);
+            old_top.push((old_root.base, rmask.count_ones() as usize));
+            for b in (0..64usize).filter(|b| rmask >> b & 1 == 1) {
+                let i2 = old_root.base + (rmask & ((1u64 << b) - 1)).count_ones();
+                let n2 = nodes[i2 as usize];
+                if is_inner(&n2) && !is_link(&n2, &links) {
+                    let m2 = mask_of(&n2);
+                    old_top.push((n2.base, m2.count_ones() as usize));
+                    for (k, c) in cells_of(b).enumerate().filter(|(k, _)| m2 >> k & 1 == 1) {
+                        have[slot(c)] = Some(n2.base + (m2 & ((1u64 << k) - 1)).count_ones());
+                    }
+                } else {
+                    for c in cells_of(b) {
+                        in_block[slot(c)] = true;
+                    }
+                    Self::collect(&nodes, &links, i2, &mut gone_nodes, &mut gone_mats);
+                }
+            }
+        } else {
+            // (a tree that is one block)
+            in_block.fill(true);
+            Self::collect(&nodes, &links, root, &mut gone_nodes, &mut gone_mats);
+        }
+        // The top as it will be. For each third-level slot: the record
+        // that comes to it, if one does; and whether it is to be built
+        // again - it has come into the window, or was part of a block.
+        let mut carried: Vec<Option<u32>> = vec![None; 4096];
+        let mut again = vec![false; 4096];
+        for i in 0..4096 {
+            let c = cell_of(i);
+            let from = [c[0] + by[0], c[1] + by[1], c[2] + by[2]];
+            if !inside(from) || in_block[slot(from)] {
+                again[i] = true;
+            } else {
+                carried[i] = have[slot(from)];
+            }
+        }
+        // Room for it first, before anything is given back: a block is
+        // never written where the one it replaces lies (see the module's
+        // notes - though this is one packet, and would survive it).
+        // Each block as near as may be to where its records hung.
+        struct Second {
+            bit: usize,
+            base: u32,
+            mask: u64,
+            from: Vec<u32>,
+        }
+        let mut seconds: Vec<Second> = Vec::new();
+        let mut taken: Vec<(u32, usize)> = Vec::new();
+        let mut room = true;
+        for b in 0..64usize {
+            let (mut mask, mut from) = (0u64, Vec::new());
+            for (k, c) in cells_of(b).enumerate() {
+                if let Some(i) = carried[slot(c)] {
+                    mask |= 1u64 << k;
+                    from.push(i);
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let Some(base) = self.node_alloc.alloc(from.len(), from[0]) else {
+                room = false;
+                break;
+            };
+            taken.push((base, from.len()));
+            seconds.push(Second { bit: b, base, mask, from });
+        }
+        let mut root_base = 0;
+        if room && !seconds.is_empty() {
+            match self.node_alloc.alloc(seconds.len(), if old_top.is_empty() { root } else { old_root.base }) {
+                Some(base) => {
+                    taken.push((base, seconds.len()));
+                    root_base = base;
+                }
+                None => room = false,
+            }
+        }
+        if !room {
+            for (o, n) in taken {
+                self.node_alloc.free(o, n);
+            }
+            shared.stats.out_of_space.fetch_add(1, Ordering::Relaxed);
+            self.shift_refused = Some(std::time::Instant::now());
+            log::warn!("no room to move tree {ti}'s window: left where it is");
+            return false;
+        }
+        let mut writes = Vec::new();
+        let mut rmask = 0u64;
+        for (rank, s) in seconds.iter().enumerate() {
+            let (base, n) = (s.base as usize, s.from.len());
+            for (i, &f) in s.from.iter().enumerate() {
+                nodes[base + i] = nodes[f as usize];
+                self.normals[base + i] = self.normals[f as usize];
+            }
+            let (meta, normal) = summed(&nodes[base..base + n], &self.normals[base..base + n], s.mask);
+            let at = root_base as usize + rank;
+            nodes[at] = GpuNode { mask: [s.mask as u32, (s.mask >> 32) as u32], base: s.base, meta };
+            self.normals[at] = normal;
+            rmask |= 1u64 << s.bit;
+            self.push_block(&nodes, s.base, n, &mut writes);
+        }
+        if seconds.is_empty() {
+            // (nothing stays: a root with no children, as when the last
+            // of them is made coarse to nothing - `apply`)
+            nodes[root as usize] = GpuNode { mask: [0, 0], base: 0, meta: old_root.meta & 0x00FF_FFFF };
+        } else {
+            let (b, n) = (root_base as usize, seconds.len());
+            let (meta, normal) = summed(&nodes[b..b + n], &self.normals[b..b + n], rmask);
+            nodes[root as usize] = GpuNode { mask: [rmask as u32, (rmask >> 32) as u32], base: root_base, meta };
+            self.normals[root as usize] = normal;
+            self.push_block(&nodes, root_base, n, &mut writes);
+        }
+        // the link: the root, where it always was
+        self.push_block(&nodes, root, 1, &mut writes);
+        // What has left: everything below the records with no slot to go
+        // to. (Their own 16 bytes were in the old top's blocks.)
+        for i in 0..4096 {
+            let c = cell_of(i);
+            if let (Some(idx), false) = (have[i], inside([c[0] - by[0], c[1] - by[1], c[2] - by[2]])) {
+                Self::collect(&nodes, &links, idx, &mut gone_nodes, &mut gone_mats);
+            }
+        }
+        for (o, n) in old_top.into_iter().chain(gone_nodes) {
+            self.node_alloc.free(o, n);
+        }
+        for (o, n) in gone_mats {
+            self.mat_alloc.free(o, n);
+        }
+        // The tree is at its new corner from here: its source is asked
+        // that much further on, and the world's origin is that much
+        // further back.
+        let corner = [0, 1, 2].map(|a| self.corners[ti][a] + by[a] * cell);
+        self.corners[ti] = corner;
+        for a in 0..3 {
+            shared.corners[ti][a].store(corner[a], Ordering::Relaxed);
+        }
+        self.trees = Arc::new(
+            self.trees
+                .iter()
+                .enumerate()
+                .map(|(i, t)| TreeDesc {
+                    root: t.root,
+                    depth: t.depth,
+                    source: if i == ti { Arc::new(Windowed::new(self.content[i].clone(), corner)) } else { t.source.clone() },
+                    units_per_m: t.units_per_m,
+                    offset: if i == ti { [0, 1, 2].map(|a| self.offsets[i][a] - corner[a] as f64) } else { t.offset },
+                    prefabs: t.prefabs.clone(),
+                })
+                .collect(),
+        );
+        // (A second-level child whose 64 records have all come to it
+        // solid is one solid block, as the builder has it and as the
+        // streamer makes it wherever something lands: `merge_up` looks,
+        // and does nothing for any other.)
+        for s in seconds.iter().filter(|s| s.mask == u64::MAX) {
+            let c = cells_of(s.bit).next().unwrap();
+            let key = Key { tree: ti as u8, origin: c.map(|v| v * cell), size: cell };
+            self.merge_up(&mut nodes, key, cam, &mut writes);
+        }
+
+        // The planner's books. Other trees' are as good as they were.
+        let t = ti as u8;
+        let moved = |o: [i64; 3], s: i64| {
+            let n = [0, 1, 2].map(|a| o[a] - by[a] * cell);
+            (0..3).all(|a| n[a] >= 0 && n[a] + s <= size).then_some(n)
+        };
+        let mut owed: Vec<Task> = Vec::new();
+        self.pending.retain(|k, task| {
+            if k.tree == t && matches!(task.kind, Kind::Probe | Kind::Rebuild) {
+                owed.push(*task);
+            }
+            k.tree != t
+        });
+        self.pending_coarsen.retain(|k, _| k.tree != t);
+        self.shortlist.retain(|k| k.tree != t);
+        self.fresh.retain(|k| k.tree != t);
+        self.recheck.retain(|k| k.tree != t);
+        self.recheck_moved.retain(|(k, _)| k.tree != t);
+        self.rebuild.retain(|k| k.tree != t);
+        self.slots = SlotCache::new();
+        // (what rays met too coarse, they met in the tree as it lay -
+        // and so will those still to come from frames drawn before this
+        // packet is: they name the wrong blocks, for an order of work)
+        self.seen = Arc::new([KeySet::default(), KeySet::default()]);
+        shared.seen.lock().unwrap().clear();
+        // (LV_SHIFT_FORGETS: the slots a coarsening emptied dropped with
+        // the rest, to see what they are kept for)
+        let forgets = std::env::var_os("LV_SHIFT_FORGETS").is_some();
+        for (k, m) in std::mem::take(&mut self.emptied) {
+            if k.tree != t {
+                self.emptied.insert(k, m);
+            } else if let Some(origin) = moved(k.origin, k.size).filter(|_| k.size <= cell && !forgets) {
+                self.emptied.insert(Key { tree: t, origin, size: k.size }, m);
+            }
+        }
+        for task in owed {
+            let k = task.key;
+            if k.size < cell {
+                if let Some(origin) = moved(k.origin, k.size) {
+                    let key = Key { tree: t, origin, size: k.size };
+                    self.pending.insert(key, Task { key, ..task });
+                    self.fresh.push(key);
+                }
+                continue;
+            }
+            // a shift cell or more: the cells of it that stay
+            let (c0, n) = (k.origin.map(|o| o.div_euclid(cell)), k.size / cell);
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        let c = [c0[0] + x - by[0], c0[1] + y - by[1], c0[2] + z - by[2]];
+                        if inside(c) {
+                            again[slot(c)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        // What is to be built: each such slot of a second-level child
+        // that is there, by itself; where there is no child (nothing
+        // came to it) or it is one block, the child's whole place - a
+        // region to build is a node of the tree or exactly an empty
+        // slot of one (`select`). Ahead of all other work but a change
+        // to the world, the nearest first.
+        let anchor = self.trees[ti].anchor(cam);
+        let rnode = nodes[root as usize];
+        let rmask = mask_of(&rnode);
+        let mut queued = 0u64;
+        let mut queue = |origin: [i64; 3], size: i64, pending: &mut KeyMap, fresh: &mut Vec<Key>| {
+            let key = Key { tree: t, origin, size };
+            let prio = (1e30 / (1.0 + aabb_dist(&anchor, origin, size))) as f32;
+            pending.insert(key, Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0 });
+            fresh.push(key);
+            queued += 1;
+        };
+        for b in 0..64usize {
+            let wanted: Vec<[i64; 3]> = cells_of(b).filter(|&c| again[slot(c)]).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let there = rmask >> b & 1 == 1
+                && is_inner(&nodes[(rnode.base + (rmask & ((1u64 << b) - 1)).count_ones()) as usize]);
+            if there {
+                for c in wanted {
+                    queue(c.map(|v| v * cell), cell, &mut self.pending, &mut self.fresh);
+                }
+            } else {
+                let c = cells_of(b).next().unwrap();
+                queue(c.map(|v| v * cell), cell * 4, &mut self.pending, &mut self.fresh);
+            }
+        }
+        drop(nodes);
+        self.plan_all = true;
+        self.checked_all = false;
+        self.shifted = true;
+        self.shift_refused = None;
+
+        let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
+        self.shared.packing.fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = &self.pack_tx {
+            let _ = tx.send((writes, Some(self.corners.clone())));
+        }
+        self.say_room();
+        let us = t0.elapsed().as_micros() as u64;
+        let st = &self.shared.stats;
+        st.shifts.fetch_add(1, Ordering::Relaxed);
+        st.shift_us.fetch_add(us, Ordering::Relaxed);
+        st.shift_worst_us.fetch_max(us, Ordering::Relaxed);
+        st.shift_queued.fetch_add(queued, Ordering::Relaxed);
+        st.shift_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        log::debug!(
+            "tree {ti}'s window moved {by:?} cells to {corner:?} in {:.2} ms: {queued} regions to build, {bytes} bytes",
+            us as f64 / 1e3
+        );
+        true
     }
 
     /// Take a generated batch into the tree, and queue what that changed
@@ -2392,19 +3080,21 @@ impl Worker {
         if !writes.is_empty() {
             self.shared.packing.fetch_add(1, Ordering::Relaxed);
             if let Some(tx) = &self.pack_tx {
-                let _ = tx.send(writes);
+                let _ = tx.send((writes, None));
             }
         }
-        self.shared
-            .stats
-            .nodes_top
-            .store(self.node_alloc.top as usize, Ordering::Relaxed);
-        self.shared
-            .stats
-            .mats_top
-            .store(self.mat_alloc.top(), Ordering::Relaxed);
+        self.say_room();
         self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
         self.flying.clear();
+    }
+
+    /// Tell the counters how much of the buffers is in use.
+    fn say_room(&self) {
+        let st = &self.shared.stats;
+        st.nodes_top.store(self.node_alloc.top as usize, Ordering::Relaxed);
+        st.mats_top.store(self.mat_alloc.top(), Ordering::Relaxed);
+        st.nodes_used.store(self.node_alloc.used, Ordering::Relaxed);
+        st.mats_used.store(self.mat_alloc.bytes, Ordering::Relaxed);
     }
 
     /// Find blocks whose LOD decision changed since the last plan.
@@ -2596,7 +3286,10 @@ impl Worker {
                 self.fresh.push(t.key);
             }
         }
-        if all {
+        // (the plan after a window has moved finds again what was
+        // dropped with the tree's old coordinates: `shift`)
+        let owed = std::mem::take(&mut self.shifted);
+        if all && !owed {
             // what a plan from scratch finds that was not already waiting,
             // the incremental planning had lost
             self.shared.stats.replanned.fetch_add(new as u64, Ordering::Relaxed);
@@ -3321,6 +4014,7 @@ impl Worker {
                         let po = t.key.origin.map(|o| o.div_euclid(ps) * ps);
                         let c = [0, 1, 2].map(|a| (t.key.origin[a] - po[a]) / t.key.size);
                         if self.emptied.len() >= EMPTIED_MOST {
+                            log::debug!("the emptied slots of {} nodes forgotten: no more are kept", self.emptied.len());
                             self.emptied.clear();
                         }
                         *self.emptied.entry(Key { tree: t.key.tree, origin: po, size: ps }).or_insert(0) |=
@@ -3555,5 +4249,671 @@ mod alloc_tests {
         assert!(!held(&a, 10));
         a.free(64 * 1_000, 20);
         assert!(!held(&a, 1_000));
+    }
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::*;
+    use crate::edit::Edited;
+    use crate::material::Material;
+    use crate::source::RegionClass;
+    use crate::world::{build_world, compare_trees, empty_when_refined, leaf_bytes, World};
+
+    const STONE: u8 = 1;
+    const WATER: u8 = 2;
+    const DEPTH: u32 = 6;
+    /// The tree's root, its shift cell, and voxels to the metre.
+    const ROOT: i64 = 4096;
+    const CELL: i64 = ROOT / 16;
+    const UNITS: f64 = 16.0;
+    /// A voxel is a pixel at 100 voxels: cells of 4 from 400, of 16 from 1600.
+    const ANGLE: f64 = 0.01;
+
+    /// Rolling ground, solid all the way down, with water standing in
+    /// its hollows: the same world wherever it is asked about, and one
+    /// that fills the top of a tree with every kind of node - sky that
+    /// is no node at all, ground that is one block a quarter of the root
+    /// wide, and the surface between them.
+    ///
+    /// (One material of ground. With snow above a line - two opaque
+    /// materials, one over the other, in ground the source calls solid -
+    /// a streamed tree and a fresh one differ with no shift at all, by
+    /// `compare_trees`: near the camera a block of 64 solid parts, stone
+    /// the source called solid and snow that was sampled, is made one
+    /// block of the commoner, as the builder makes it there; from further
+    /// off the streamed tree still has that one block where a build has
+    /// the parts, and the comparison allows that only where no part is
+    /// one the source called solid something else. The alpine ground is
+    /// a shell and is never called solid. Found here, 2026-12-10, and
+    /// left: it is not a shift's.)
+    struct Hills;
+
+    impl Hills {
+        const LOW: f64 = 2100.0 - 150.0 - 70.0;
+        const HIGH: f64 = 2100.0 + 150.0 + 70.0;
+        /// Water stands to here wherever the ground is lower.
+        const SEA: i64 = 1990;
+
+        /// The highest and lowest the two waves stand over the columns
+        /// `x..x + n` and `z..z + n`.
+        fn waves(x: i64, z: i64, n: i64) -> ((f64, f64), (f64, f64)) {
+            let over = |from: i64, period: f64| {
+                (from..from + n).map(|v| (v as f64 / period).sin()).fold((f64::MIN, f64::MAX), |(hi, lo), s| (hi.max(s), lo.min(s)))
+            };
+            (over(x, 140.0), over(z, 95.0))
+        }
+
+        fn height(wx: f64, wz: f64) -> f64 {
+            2100.0 + 150.0 * wx + 70.0 * wz
+        }
+    }
+
+    impl VoxelSource for Hills {
+        fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+            // (the waves' own bounds for a large region: a look at every
+            // column of it is no quicker than building it)
+            let (low, high) = if s > 64 {
+                (Self::LOW, Self::HIGH)
+            } else {
+                let ((xh, xl), (zh, zl)) = Self::waves(o[0], o[2], s);
+                (Self::height(xl, zl), Self::height(xh, zh))
+            };
+            let top = o[1] + s - 1;
+            if (top as f64) < low {
+                RegionClass::Solid(STONE)
+            } else if (o[1] as f64) < high {
+                RegionClass::Mixed
+            } else if top < Self::SEA {
+                RegionClass::Solid(WATER)
+            } else if o[1] >= Self::SEA {
+                RegionClass::Empty
+            } else {
+                RegionClass::Mixed
+            }
+        }
+
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _normal: &mut [f32; 3]) -> u64 {
+            // a cell is ground if any voxel of it is - it is under the
+            // highest the ground stands over it - and else water, if it
+            // is under the water's level
+            let xs: [f64; 4] = std::array::from_fn(|i| Self::waves(o[0] + i as i64 * cell, 0, cell).0 .0);
+            let zs: [f64; 4] = std::array::from_fn(|k| Self::waves(0, o[2] + k as i64 * cell, cell).1 .0);
+            let mut mask = 0u64;
+            for bit in 0..64usize {
+                let (i, j, k) = (bit & 3, (bit >> 2) & 3, bit >> 4);
+                let y = o[1] + j as i64 * cell;
+                if (y as f64) < Self::height(xs[i], zs[k]) {
+                    mask |= 1u64 << bit;
+                    mats[bit] = STONE;
+                } else if y < Self::SEA {
+                    mask |= 1u64 << bit;
+                    mats[bit] = WATER;
+                }
+            }
+            mask
+        }
+    }
+
+    fn registry() -> MaterialRegistry {
+        let mut reg = MaterialRegistry::new();
+        reg.set(STONE, "stone", Material::solid([0.4, 0.38, 0.35], 0.1, 0.1));
+        reg.set(WATER, "water", Material::clear([0.02, 0.05, 0.06], [0.4, 0.1, 0.05], 0.02));
+        reg
+    }
+
+    /// The tree's anchor for a camera (metres), with its window at
+    /// `corner`: as `TreeDesc::anchor` has it after the shifts.
+    fn anchor(cam: [f64; 3], corner: [i64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|a| cam[a] * UNITS + (0.0 - corner[a] as f64))
+    }
+
+    fn fresh(content: &Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3], corner: [i64; 3]) -> World {
+        build_world(
+            &Windowed::new(content.clone(), corner),
+            &BuildParams { depth: DEPTH, anchor_vox: anchor(cam, corner), gen_angle: ANGLE, prefabs: None },
+            &registry(),
+        )
+    }
+
+    /// The buffers as whoever draws the tree has them: what the world
+    /// was built as, and every packet since, applied in order.
+    struct Drawn {
+        nodes: Vec<u8>,
+        mats: Vec<u8>,
+        normals: Vec<u8>,
+        /// The corners the last shift's packet said.
+        corners: Vec<[i64; 3]>,
+        shifts: usize,
+    }
+
+    impl Drawn {
+        fn of(world: &World, node_cap: u32, mat_cap: u32) -> Self {
+            let mut nodes: Vec<u8> = bytemuck::cast_slice(&world.nodes).to_vec();
+            nodes.resize(node_cap as usize * 16, 0);
+            let mut mats: Vec<u8> = bytemuck::cast_slice(&world.materials_packed).to_vec();
+            mats.resize(mat_cap as usize, 0);
+            let mut normals: Vec<u8> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+            normals.resize(node_cap as usize * 2, 0);
+            Self { nodes, mats, normals, corners: vec![[0; 3]], shifts: 0 }
+        }
+
+        fn apply(&mut self, p: &Packet) {
+            for (t, list) in p.regions.iter().enumerate() {
+                let buf = match t {
+                    0 => &mut self.nodes,
+                    1 => &mut self.mats,
+                    _ => &mut self.normals,
+                };
+                for &(src, dst, len) in list {
+                    let (src, dst, len) = (src as usize, dst as usize, len as usize);
+                    buf[dst..dst + len].copy_from_slice(&p.blob[src..src + len]);
+                }
+            }
+            if let Some(c) = &p.corners {
+                self.corners = c.clone();
+                self.shifts += 1;
+            }
+        }
+
+        fn node(&self, i: u32) -> GpuNode {
+            bytemuck::pod_read_unaligned(&self.nodes[i as usize * 16..i as usize * 16 + 16])
+        }
+
+        fn normal(&self, i: u32) -> u16 {
+            u16::from_le_bytes([self.normals[i as usize * 2], self.normals[i as usize * 2 + 1]])
+        }
+    }
+
+    /// One node of a tree, by its place: everything a tree is, with no
+    /// word of where in the buffers it lies. An interior node by its
+    /// mask alone (what its record says of its colour is a summary, and
+    /// of when it was written: `summed`); a block by all it holds - a
+    /// leaf's materials, byte for byte.
+    #[derive(PartialEq, Eq, Debug, Clone)]
+    struct Placed {
+        origin: [i64; 3],
+        size: i64,
+        mask: u64,
+        /// (a block's: its meta, its normal, its material or materials)
+        block: Option<(u32, u16, Vec<u8>)>,
+    }
+
+    /// A tree by its places.
+    struct Layout {
+        /// Node by node, in the order of their places.
+        placed: Vec<Placed>,
+        /// Records below the root, and the leaves' material bytes.
+        records: usize,
+        bytes: usize,
+    }
+
+    /// The tree drawn from `root`.
+    fn laid_out(d: &Drawn, root: u32, root_size: i64) -> Layout {
+        let mut out = Vec::new();
+        let (mut records, mut bytes) = (0usize, 0usize);
+        let mut stack = vec![(root, [0i64; 3], root_size)];
+        while let Some((idx, origin, size)) = stack.pop() {
+            let n = d.node(idx);
+            let mask = mask_of(&n);
+            if !is_inner(&n) {
+                let payload = if n.meta & META_LEAF != 0 {
+                    let len = leaf_bytes(mask, n.meta);
+                    bytes += len;
+                    d.mats[n.base as usize..n.base as usize + len].to_vec()
+                } else {
+                    vec![n.base as u8]
+                };
+                out.push(Placed { origin, size, mask, block: Some((n.meta, d.normal(idx), payload)) });
+                continue;
+            }
+            out.push(Placed { origin, size, mask, block: None });
+            records += mask.count_ones() as usize;
+            let cell = size / 4;
+            // (pushed last first, to come off the stack in the order of the bits)
+            for bit in (0..64i64).rev().filter(|b| mask >> b & 1 == 1) {
+                let child = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
+                stack.push((child, [origin[0] + (bit & 3) * cell, origin[1] + ((bit >> 2) & 3) * cell, origin[2] + (bit >> 4) * cell], cell));
+            }
+        }
+        Layout { placed: out, records, bytes }
+    }
+
+    struct Rig {
+        content: Arc<dyn VoxelSource + Send + Sync>,
+        streamer: Streamer,
+        drawn: Drawn,
+        cam: [f64; 3],
+    }
+
+    impl Rig {
+        /// A tree built for `cam` (metres) and handed to a streamer that
+        /// keeps exactly what a build makes (no hysteresis).
+        fn new(content: Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3]) -> Self {
+            let world = fresh(&content, cam, [0; 3]);
+            let (node_cap, mat_cap) = (world.nodes.len() as u32 * 8 + 4096, world.material_count as u32 * 8 + (1 << 16));
+            let drawn = Drawn::of(&world, node_cap, mat_cap);
+            let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+            let streamer = Streamer::new(StreamInit {
+                nodes: world.nodes,
+                normals,
+                mats_used: world.material_count as u32,
+                node_cap,
+                mat_cap,
+                trees: vec![TreeDesc {
+                    root: 0,
+                    depth: DEPTH,
+                    source: content.clone(),
+                    units_per_m: UNITS,
+                    offset: [0.0; 3],
+                    prefabs: None,
+                }],
+                registry: registry(),
+                gen_angle: ANGLE,
+                built_for: cam,
+                hysteresis: Some(1.0),
+            });
+            let mut rig = Self { content, streamer, drawn, cam };
+            rig.settle();
+            rig
+        }
+
+        /// Say the camera, as a viewer does every frame, and take what
+        /// the streamer sends, until it has no more to do.
+        ///
+        /// ... for a camera that is at rest, which the streamer takes one
+        /// to be once it has been said in the same place for a twentieth
+        /// of a second (`set_camera`): until then it prepares for where
+        /// the camera's last velocity would carry it - here, where a step
+        /// is 80 voxels in 6 ms, the full 64 m ahead, which is a quarter
+        /// of this tree. A world this small it can settle for *that*
+        /// camera inside the twentieth, and did, one run in eight: the
+        /// tree was then finer ahead than a build at the camera. So no
+        /// sooner than a tenth of a second.
+        fn settle(&mut self) {
+            let t0 = std::time::Instant::now();
+            loop {
+                self.frame();
+                if self.streamer.settled() && t0.elapsed().as_millis() > 100 {
+                    break;
+                }
+                assert!(t0.elapsed().as_secs() < 300, "the streamer did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        fn frame(&mut self) {
+            self.streamer.set_camera(self.cam);
+            for p in self.streamer.drain(usize::MAX) {
+                self.drawn.apply(&p);
+            }
+        }
+
+        fn corner(&self) -> [i64; 3] {
+            self.streamer.corner(0)
+        }
+
+        /// With the camera at rest nothing is refined or made coarse,
+        /// and what is built is built because a shift asked for it: no
+        /// slot had to be found by what came up against its faces. (A
+        /// region a shift forgot to have built is found so, in ground
+        /// that is all of a piece, and the tree comes right without it.)
+        fn only_shifted(&self) {
+            let st = self.streamer.stats();
+            let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+            assert_eq!((n(&st.refined), n(&st.coarsened), n(&st.probed)), (0, 0, 0), "refined, made coarse, found by a probe");
+            assert!(n(&st.rebuilt) > 0);
+        }
+
+        /// The settled tree is right, in every way there is to ask:
+        /// - what was sent to be drawn is the streamer's own tree, record
+        ///   for record, and says the corner it has;
+        /// - it is the tree a fresh build makes at that corner: by
+        ///   `compare_trees`, as `--stream-test` asks it, and (`exactly`)
+        ///   node for node and material for material by place - which a
+        ///   tree that has only been shifted is, and one that has been
+        ///   refined and made coarse again need not be;
+        /// - nothing has been lost of the buffers: the nodes and material
+        ///   bytes in use are those the tree holds, to the last one.
+        ///
+        /// Gives back the tree by its places.
+        fn check(&mut self, exactly: bool) -> Vec<Placed> {
+            let corner = self.corner();
+            assert_eq!(self.drawn.corners, vec![corner], "the corner the packets said");
+            let Layout { placed, records, bytes } = laid_out(&self.drawn, 0, ROOT);
+            // (every record that can be reached, as the streamer has it)
+            self.streamer.with_nodes(|nodes| {
+                let mut stack = vec![0u32];
+                while let Some(i) = stack.pop() {
+                    let (a, b) = (nodes[i as usize], self.drawn.node(i));
+                    assert_eq!((a.mask, a.base, a.meta), (b.mask, b.base, b.meta), "record {i} as drawn");
+                    if is_inner(&a) {
+                        stack.extend((0..mask_of(&a).count_ones()).map(|k| a.base + k));
+                    }
+                }
+            });
+            let world = fresh(&self.content, self.cam, corner);
+            let src = Windowed::new(self.content.clone(), corner);
+            let reg = registry();
+            let mut padding = |origin: [i64; 3], size: i64| empty_when_refined(&src, &reg, origin, size, 4);
+            let compared =
+                self.streamer.with_nodes(|n| compare_trees(n, 0, None, &world.nodes, 0, None, ROOT, &mut padding));
+            assert!(compared.is_ok(), "at corner {corner:?}: {}", compared.unwrap_err());
+            if exactly {
+                let built = Drawn::of(&world, world.nodes.len() as u32, world.material_count as u32);
+                let want = laid_out(&built, 0, ROOT);
+                for (a, b) in placed.iter().zip(&want.placed) {
+                    assert_eq!(a, b, "at corner {corner:?}, the streamed tree and the fresh one");
+                }
+                assert_eq!(placed.len(), want.placed.len());
+            }
+            let st = self.streamer.stats();
+            assert_eq!(st.nodes_used.load(Ordering::Relaxed), 1 + records, "nodes in use against records in the tree");
+            assert_eq!(st.mats_used.load(Ordering::Relaxed), bytes, "material bytes in use against the leaves'");
+            assert_eq!(st.out_of_space.load(Ordering::Relaxed), 0);
+            placed
+        }
+    }
+
+    /// Over the middle of the first window, some way above the ground.
+    fn start() -> [f64; 3] {
+        [2090.0 / UNITS, 2300.0 / UNITS, 2010.0 / UNITS]
+    }
+
+    /// A shift writes the top of a tree from its children's records,
+    /// where a build has the children themselves: what `summed` makes of
+    /// the records is what the build wrote - kind and class, the
+    /// transparent material where there is one, the normal, and the
+    /// colour to the last bit of each part (a record keeps eight of the
+    /// root of each). Asked of every interior node of a tree as built,
+    /// which is some thousands of them of every mix.
+    #[test]
+    fn a_nodes_record_is_summed_from_its_childrens_as_a_build_writes_it() {
+        let world = fresh(&(Arc::new(Hills) as Arc<dyn VoxelSource + Send + Sync>), start(), [0; 3]);
+        let normals: &[u16] = bytemuck::cast_slice(&world.normals_packed);
+        let (mut inner, mut clear) = (0, 0);
+        for (i, n) in world.nodes.iter().enumerate().filter(|(_, n)| is_inner(n)) {
+            let (base, count) = (n.base as usize, mask_of(n).count_ones() as usize);
+            let (meta, normal) = summed(&world.nodes[base..base + count], &normals[base..base + count], mask_of(n));
+            let close = (0..3).all(|c| ((meta >> (8 * c)) & 0xFF).abs_diff((n.meta >> (8 * c)) & 0xFF) <= 1);
+            assert!((meta ^ n.meta) & 0xFF00_0000 == 0 && close, "node {i}: {meta:08x} summed, {:08x} built", n.meta);
+            assert_eq!(normal, normals[i], "node {i}");
+            if n.meta & 0x0200_0000 != 0 {
+                // (mostly transparent: its colour's low byte is the material)
+                assert_eq!((meta & 0xFF, n.meta & 0xFF), (WATER as u32, WATER as u32), "node {i}");
+                clear += 1;
+            }
+            inner += 1;
+        }
+        assert!(inner > 1000 && clear > 10, "{inner} interior nodes, {clear} of them mostly water");
+    }
+
+    #[test]
+    fn a_window_shifted_is_a_fresh_build_there_and_the_same_tree_back() {
+        let mut rig = Rig::new(Arc::new(Hills), start());
+        let began = rig.check(true);
+        // (the top of this tree is the mix the shift has to deal with)
+        let kinds = rig.streamer.with_nodes(|n| {
+            let root = n[0];
+            let seconds = &n[root.base as usize..root.base as usize + mask_of(&root).count_ones() as usize];
+            (mask_of(&root).count_ones(), seconds.iter().filter(|s| !is_inner(s)).count())
+        });
+        assert!(kinds.0 < 64 && kinds.1 > 0 && (kinds.1 as u32) < kinds.0, "empty slots, blocks and interior nodes among the root's children: {kinds:?}");
+        let mut shifts = 0;
+        for axis in 0..3 {
+            for way in [1, -1] {
+                let mut by = [0; 3];
+                by[axis] = way;
+                rig.streamer.shift(0, by);
+                rig.settle();
+                shifts += 1;
+                assert_eq!(rig.corner(), by.map(|b| b as i64 * CELL));
+                assert_eq!(rig.drawn.shifts, shifts, "one packet a shift");
+                let there = rig.check(true);
+                assert_ne!(there, began, "a tree a cell further on is another tree");
+                rig.streamer.shift(0, by.map(|b| -b));
+                rig.settle();
+                shifts += 1;
+                assert_eq!(rig.corner(), [0; 3]);
+                assert_eq!(rig.drawn.shifts, shifts);
+                let back = rig.check(true);
+                assert_eq!(back.len(), began.len());
+                for (a, b) in back.iter().zip(&began) {
+                    assert_eq!(a, b, "there and back along axis {axis}, {way}: the tree it started as");
+                }
+            }
+        }
+        let st = rig.streamer.stats();
+        assert_eq!(st.shifts.load(Ordering::Relaxed), 12);
+        assert!(st.shift_queued.load(Ordering::Relaxed) >= 12 * 16);
+        rig.only_shifted();
+    }
+
+    #[test]
+    fn a_window_shifted_many_cells_at_once_or_right_away() {
+        let mut rig = Rig::new(Arc::new(Hills), start());
+        // on all three axes at once, and more than one cell
+        rig.streamer.shift(0, [2, -1, 3]);
+        rig.settle();
+        assert_eq!(rig.corner(), [2 * CELL, -CELL, 3 * CELL]);
+        rig.check(true);
+        // two, with nothing built between them: what the first asked to
+        // be built is carried by the second, or has left with it
+        rig.streamer.pause(true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        rig.streamer.shift(0, [-3, 0, 1]);
+        rig.streamer.shift(0, [1, 2, -5]);
+        rig.streamer.pause(false);
+        rig.settle();
+        assert_eq!(rig.corner(), [0, CELL, -CELL]);
+        rig.check(true);
+        // right out of what it held: nothing stays, everything is built
+        rig.streamer.shift(0, [40, 0, -16]);
+        rig.settle();
+        assert_eq!(rig.corner(), [40 * CELL, CELL, -17 * CELL]);
+        rig.check(true);
+        assert_eq!(rig.drawn.shifts, 4);
+        rig.only_shifted();
+    }
+
+    #[test]
+    fn a_window_follows_the_camera() {
+        let mut rig = Rig::new(Arc::new(Hills), start());
+        // Until it is told to, a window stays where it is.
+        assert_eq!(rig.corner(), [0; 3]);
+        rig.streamer.follow(0, true);
+        rig.settle();
+        // (The camera is 252 voxels above the middle of the window, which
+        // is nearly a cell: the window comes up one. On the other axes it
+        // is in the middle cell already.)
+        assert_eq!(rig.corner(), [0, CELL, 0]);
+        rig.check(true);
+        // A straight flight of thirty cells, a third of a cell at a time
+        // and not waited for: batches are in flight when a window comes
+        // to be moved. Up a little as it goes, to cross cells that way.
+        let from = rig.cam;
+        let step = [CELL as f64 * 0.31 / UNITS, CELL as f64 * 0.02 / UNITS, -CELL as f64 * 0.17 / UNITS];
+        for i in 1..=100 {
+            rig.cam = [0, 1, 2].map(|a| from[a] + step[a] * i as f64);
+            for _ in 0..3 {
+                rig.frame();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // (a few times on the way, at rest: the tree is right there too)
+            if i % 25 == 0 {
+                rig.settle();
+                rig.check(false);
+            }
+        }
+        rig.settle();
+        let corner = rig.corner();
+        // the camera is in the middle cell of the window, on every axis
+        let at = anchor(rig.cam, corner);
+        for a in 0..3 {
+            assert!((at[a] - ROOT as f64 / 2.0).abs() <= CELL as f64 * FOLLOW_PAST, "axis {a}: {at:?} in a window at {corner:?}");
+        }
+        assert_eq!(corner, [31 * CELL, 3 * CELL, -17 * CELL]);
+        // (how many moves that was goes with how the threads fell: one
+        // for each cell crossed, if the streamer saw the camera in each)
+        assert!(rig.streamer.stats().shifts.load(Ordering::Relaxed) >= 2);
+        rig.check(false);
+        // ... and held where it is when told to: the camera goes back,
+        // and the window does not
+        rig.streamer.follow(0, false);
+        rig.cam = from;
+        rig.settle();
+        assert_eq!(rig.corner(), corner);
+        rig.check(false);
+        // then let go again, it is where the camera is, by one move
+        let before = rig.drawn.shifts;
+        rig.streamer.follow(0, true);
+        rig.settle();
+        assert_eq!(rig.corner(), [0, CELL, 0]);
+        assert_eq!(rig.drawn.shifts, before + 1);
+        rig.check(false);
+    }
+
+    #[test]
+    fn places_of_the_world_are_said_in_the_worlds_coordinates() {
+        let edits = Arc::new(Edited::new(Arc::new(Hills)));
+        let mut rig = Rig::new(edits.clone(), start());
+        let eye = rig.cam.map(|m| m * UNITS);
+        // a few voxels put in the air, with the streamer told where:
+        // (in the air beside the camera; far off in the window; and
+        // where the window is not yet, a cell past its edge)
+        let put = |at: [i64; 3]| {
+            edits.edit(|layer| {
+                for d in 0..3 {
+                    layer.set([at[0] + d, at[1], at[2]], STONE);
+                }
+            });
+            Edited::reach(at, [at[0] + 2, at[1], at[2]])
+        };
+        let (near, far, beyond) = (
+            [eye[0] as i64 + 40, 2400, eye[2] as i64 - 30],
+            [eye[0] as i64 + 1500, 2500, eye[2] as i64 + 700],
+            [ROOT + CELL / 2, 2500, eye[2] as i64],
+        );
+        let middle = |at: [i64; 3]| [at[0] as f64 + 1.5, at[1] as f64 + 0.5, at[2] as f64 + 0.5];
+        assert!(rig.streamer.clearance_vox(middle(near)) > 0.0);
+        for at in [near, far, beyond] {
+            let (lo, hi) = put(at);
+            rig.streamer.rebuild(0, lo, hi);
+        }
+        rig.settle();
+        rig.check(false);
+        assert_eq!(rig.streamer.clearance_vox(middle(near)), 0.0, "the voxels beside the camera are in the tree");
+        assert_eq!(rig.streamer.clearance_vox(middle(far)), 0.0, "... and those far off, in a cell of it");
+        let open = rig.streamer.clearance_vox(eye);
+        assert!(open > 4.0, "the camera is in the open: {open}");
+        // (the deepest of a hollow, thirty voxels under its water)
+        let pool = [660.5, 1960.5, 448.5];
+        assert!(rig.streamer.submerged(pool) && !rig.streamer.submerged(eye));
+        // The window moved two cells on: the same places of the world
+        // are asked about by the same numbers, and what was beyond the
+        // window is in it, as the source has it now.
+        rig.streamer.shift(0, [2, 0, -1]);
+        rig.settle();
+        rig.check(false);
+        assert_eq!(rig.streamer.clearance_vox(middle(near)), 0.0);
+        assert_eq!(rig.streamer.clearance_vox(middle(far)), 0.0);
+        assert_eq!(rig.streamer.clearance_vox(middle(beyond)), 0.0, "what the window came to hold");
+        assert_eq!(rig.streamer.clearance_vox(eye), open);
+        assert!(rig.streamer.submerged(pool) && !rig.streamer.submerged(eye));
+        // A change said with the window where it now is, and one said
+        // in the same breath as a shift: built again where the tree has
+        // them after it.
+        let more = [eye[0] as i64 - 60, 2380, eye[2] as i64 + 20];
+        let (lo, hi) = put(more);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.settle();
+        assert_eq!(rig.streamer.clearance_vox(middle(more)), 0.0);
+        rig.check(false);
+        let last = [eye[0] as i64 + 25, 2420, eye[2] as i64 + 90];
+        rig.streamer.pause(true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (lo, hi) = put(last);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.streamer.shift(0, [-1, 1, 0]);
+        rig.streamer.pause(false);
+        rig.settle();
+        assert_eq!(rig.corner(), [CELL, CELL, -CELL]);
+        assert_eq!(rig.streamer.clearance_vox(middle(last)), 0.0, "a change still waiting when the window moved");
+        rig.check(false);
+    }
+
+    /// The hills, with one voxel of stone in the air that shows in cells
+    /// of four voxels and finer and in none coarser: what no source
+    /// promises never to have (`Worker::emptied`) - a peak's last rock,
+    /// in a block that has nothing in cells of sixteen.
+    struct Speck {
+        at: [i64; 3],
+    }
+
+    impl VoxelSource for Speck {
+        fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+            if (0..3).all(|a| (o[a]..o[a] + s).contains(&self.at[a])) {
+                RegionClass::Mixed
+            } else {
+                Hills.classify(o, s)
+            }
+        }
+
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
+            let mut mask = Hills.sample_block(o, cell, mats, normal);
+            if cell <= 4 && (0..3).all(|a| (o[a]..o[a] + 4 * cell).contains(&self.at[a])) {
+                let c = [0, 1, 2].map(|a| ((self.at[a] - o[a]) / cell) as usize);
+                let bit = c[0] + 4 * c[1] + 16 * c[2];
+                mask |= 1u64 << bit;
+                mats[bit] = STONE;
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn what_was_made_coarse_to_nothing_is_looked_into_again_across_a_shift() {
+        let cam = start();
+        // The speck: 1,350 voxels east of the camera, where a block of 64
+        // is still built of its parts (cells of 16 begin at 1,600) - in
+        // the air over ground that comes nowhere near its block or the
+        // blocks about it, so that nothing ever comes up against a face
+        // of an empty slot there, in a third-level node that has ground
+        // in it and so stays whatever becomes of the speck.
+        let (x, y) = (2090 + 1350, 2290);
+        let z = (0..40)
+            .map(|k| 2010 + (k - 20) * 16)
+            .find(|&z| {
+                let about = Hills::waves(x - 96, z - 96, 192);
+                let node = Hills::waves(x.div_euclid(CELL) * CELL, z.div_euclid(CELL) * CELL, CELL);
+                Hills::height(about.0 .0, about.1 .0) < 2150.0 && Hills::height(node.0 .0, node.1 .0) > 2060.0
+            })
+            .expect("a place for the speck");
+        let at = [x, y, z];
+        let mut rig = Rig::new(Arc::new(Speck { at }), cam);
+        let speck = [at[0] as f64 + 0.5, at[1] as f64 + 0.5, at[2] as f64 + 0.5];
+        let shows = |rig: &Rig| rig.streamer.clearance_vox(speck) == 0.0;
+        rig.check(true);
+        assert!(shows(&rig), "the speck is in the tree as built");
+        // The camera goes 450 voxels west: the speck's block is made
+        // coarse, to nothing. A build from there has nothing either.
+        rig.cam = [cam[0] - 450.0 / UNITS, cam[1], cam[2]];
+        rig.settle();
+        rig.check(false);
+        assert!(!shows(&rig), "... and out of it from further off");
+        // The window moves a cell while the camera is there, and the
+        // camera comes back: the speck is in the tree again, as a build
+        // has it. (With the emptied slots dropped at a shift like the
+        // rest of the planner's books, as this step was first written
+        // down, it is not - `LV_SHIFT_FORGETS=1` drops them, and this
+        // test then fails where it asks for the speck. Nothing but the
+        // memory of that slot leads back into it.)
+        rig.streamer.shift(0, [-1, 0, 0]);
+        rig.settle();
+        rig.check(false);
+        rig.cam = cam;
+        rig.settle();
+        assert!(shows(&rig), "the speck, when the camera is back");
+        rig.check(false);
     }
 }

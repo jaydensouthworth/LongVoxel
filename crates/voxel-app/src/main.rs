@@ -166,6 +166,8 @@ struct Args {
     vista: bool,
     stream_test: Option<Vec3>,
     edit_test: bool,
+    /// `--shift-test`: see `shift_test`.
+    shift_test: bool,
     /// `--sheet-truth x,z[,r[,dip[,under]]]`: see `sheet_truth`.
     sheet_truth: Option<Vec<f32>>,
 }
@@ -251,6 +253,7 @@ fn parse_args() -> Args {
         vista: false,
         stream_test: None,
         edit_test: false,
+        shift_test: false,
         sheet_truth: None,
     };
     let vec3 = |s: String| {
@@ -370,6 +373,7 @@ fn parse_args() -> Args {
             "--stream-test" => a.stream_test = Some(vec3(val())),
             // (with --stream-test: then change the world, and compare again)
             "--edit-test" => a.edit_test = true,
+            "--shift-test" => a.shift_test = true,
             "--sheet-truth" => a.sheet_truth = Some(val().split(',').map(|s| s.parse().unwrap()).collect()),
             other => panic!("unknown flag {other}"),
         }
@@ -2129,6 +2133,367 @@ fn stream_test(
     Ok(())
 }
 
+/// `voxel --shift-test`: no GPU. The trees as windows on a world with no
+/// edge, moved by the streamer (docs/design/scene-and-entities.md, step
+/// 4b, part A; `Streamer::shift`, `Streamer::follow`).
+///
+/// First, with the camera at rest where the world was built for: the
+/// detailed tree's window is moved one shift cell (4,096 m) along each
+/// axis and back, in turn, and after each of the six moves the settled
+/// tree is compared with one built afresh at that corner - the same
+/// content behind a `Windowed`, the anchor in the moved tree's
+/// coordinates - as `--stream-test` compares. Then the far tree's, a
+/// cell (262 km) east and back.
+///
+/// Then both trees are let follow the camera, and it is flown 200 km in
+/// a straight line, 500 m at a time: a step every 40 ms and not waited
+/// for, so that windows come to be moved with batches in flight, and
+/// every twentieth step (10 km) waited for until the streamer has
+/// settled. Where it ends both trees are compared with fresh builds at
+/// the corners they have come to, and the nodes and materials in use
+/// with what those builds hold.
+///
+/// (LV_SHIFT_KM, LV_SHIFT_DIR="x,y,z", LV_SHIFT_STEP_MS,
+/// LV_SHIFT_SETTLE_EVERY and LV_SHIFT_FOLLOW: another flight.
+/// LV_SHIFT_ONLY=flight or =forced: one part of it.)
+///
+/// LV_SHIFT_ONLY=round: neither, but a round trip with a shift in the
+/// middle of it - the camera six kilometres from the spawn, where
+/// `--stream-test 6000,0,0 --edit-test` found a peak that lost its top
+/// when the camera went 300 m off and came back (stream.rs, `emptied`);
+/// off those 300 m, the detailed window moved a cell while it is there,
+/// back, and the tree compared with a fresh build. (It matches - and
+/// matches as well with LV_SHIFT_FORGETS, which has the streamer drop
+/// what it knew of slots made coarse to nothing when it moves a window:
+/// this scene's round trip is not where that shows. A unit test in
+/// stream.rs is, with a speck in the air that nothing else leads to.)
+fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, gen_angle: f64, from: Vec3) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use voxel_engine::window::Windowed;
+    use voxel_engine::world::{leaf_bytes, GpuNode, PrefabTable, META_HOMOG, META_LEAF};
+    // Each tree as it is handed over: what a fresh build of it at a
+    // corner is to be given.
+    struct Kept {
+        name: &'static str,
+        content: Arc<dyn VoxelSource + Send + Sync>,
+        depth: u32,
+        units_per_m: f64,
+        offset: [f64; 3],
+        root: u32,
+        prefabs: Option<Arc<PrefabTable>>,
+    }
+    let kept: Vec<Kept> = trees
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Kept {
+            name: if i == 0 { "near" } else { "far" },
+            content: t.source.clone(),
+            depth: t.depth,
+            units_per_m: t.units_per_m,
+            offset: t.offset,
+            root: t.root,
+            prefabs: t.prefabs.clone(),
+        })
+        .collect();
+    // What a tree holds: its root and every record below it (a prefab's
+    // own are not its), and its leaves' material bytes.
+    fn holds(nodes: &[GpuNode], root: u32, prefabs: Option<&PrefabTable>) -> (usize, usize) {
+        let (mut records, mut bytes) = (1usize, 0usize);
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            let n = &nodes[i as usize];
+            let mask = n.mask[0] as u64 | ((n.mask[1] as u64) << 32);
+            if n.meta & META_LEAF != 0 {
+                bytes += leaf_bytes(mask, n.meta);
+            } else if n.meta & META_HOMOG == 0 && !prefabs.is_some_and(|p| p.is_link(n)) {
+                records += mask.count_ones() as usize;
+                stack.extend((0..mask.count_ones()).map(|k| n.base + k));
+            }
+        }
+        (records, bytes)
+    }
+    // (the far tree is not moved in the first part, nor does the camera
+    // move: what it holds then is what it was built with)
+    let far_holds = kept.get(1).map_or((0, 0), |t| holds(&world.nodes, t.root, None));
+    let built = (world.nodes.len(), world.material_count);
+    let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);
+    let mat_cap = (world.material_count as f64 * 1.5) as u32 + (64 << 20);
+    let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
+    let streamer = Streamer::new(StreamInit {
+        nodes: world.nodes,
+        normals,
+        mats_used: world.material_count as u32,
+        node_cap,
+        mat_cap,
+        trees,
+        registry: registry.clone(),
+        gen_angle,
+        built_for: vec_f64(from),
+        hysteresis: Some(1.0),
+    });
+    // (the rest of the world as it was built - its materials, a gigabyte
+    // - is of no use here, and a fresh build wants the room)
+    drop((world.materials_packed, world.normals_packed));
+    let st = streamer.stats();
+    let only = std::env::var("LV_SHIFT_ONLY").unwrap_or_default();
+    let mut ok = true;
+
+    // Say the camera and take what the streamer sends, as a viewer does
+    // each frame; of the packets, those that are shifts: their size, and
+    // the corners they say. (Said every time round: see `stream_test`.)
+    let shift_packets: std::cell::RefCell<Vec<(usize, Vec<[i64; 3]>)>> = Default::default();
+    let frame = |cam: [f64; 3]| {
+        streamer.set_camera(cam);
+        for p in streamer.drain(usize::MAX) {
+            if let Some(corners) = &p.corners {
+                shift_packets.borrow_mut().push((p.blob.len(), corners.clone()));
+            }
+        }
+    };
+    // (Settled, for a camera at rest: the streamer takes it to be at rest
+    // once it has been said in one place for a twentieth of a second,
+    // and until then prepares for where its last velocity would carry it
+    // - a tree settled inside that time is that camera's. So no sooner
+    // than a tenth of a second.)
+    let settle = |cam: [f64; 3]| {
+        let t0 = std::time::Instant::now();
+        let mut last = std::time::Instant::now();
+        loop {
+            frame(cam);
+            if streamer.settled() && t0.elapsed().as_millis() > 100 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if last.elapsed().as_secs_f32() > 5.0 {
+                last = std::time::Instant::now();
+                log::info!(
+                    "  {:.0}s: {} refined, {} coarsened, {} built again, {} pending",
+                    t0.elapsed().as_secs_f32(),
+                    st.refined.load(Relaxed),
+                    st.coarsened.load(Relaxed),
+                    st.rebuilt.load(Relaxed),
+                    st.pending.load(Relaxed)
+                );
+            }
+        }
+        t0.elapsed().as_secs_f64()
+    };
+    // Tree `i`, settled for `cam`, against one built afresh at the corner
+    // it has: whether they match, and what the fresh one holds (nodes,
+    // material bytes).
+    let compare = |i: usize, cam: [f64; 3]| -> (bool, usize, usize) {
+        let t = &kept[i];
+        let corner = streamer.corner(i);
+        let size = 4i64.pow(t.depth);
+        let src = Windowed::new(t.content.clone(), corner);
+        let params = BuildParams {
+            depth: t.depth,
+            // (as `TreeDesc::anchor` has it for a tree that has moved)
+            anchor_vox: [0, 1, 2].map(|a| cam[a] * t.units_per_m + (t.offset[a] - corner[a] as f64)),
+            gen_angle,
+            prefabs: None,
+        };
+        log::info!("building the {} tree fresh at corner {corner:?} ...", t.name);
+        let fresh = build_world(&src, &params, registry);
+        let mut padding = |origin: [i64; 3], size: i64| empty_when_refined(&src, registry, origin, size, 4);
+        let same = streamer.with_nodes(|n| {
+            compare_trees(n, t.root, t.prefabs.as_deref(), &fresh.nodes, 0, fresh.prefabs.as_deref(), size, &mut padding)
+        });
+        let same = match same {
+            Ok((n, skipped)) => {
+                log::info!(
+                    "{} tree at corner {corner:?}: shifted matches a fresh build ({n} nodes identical; {skipped} blocks of coarse padding the streamer had already resolved to empty)",
+                    t.name
+                );
+                true
+            }
+            Err(e) => {
+                log::error!("{} tree at corner {corner:?}: shifted differs from a fresh build: {e}", t.name);
+                false
+            }
+        };
+        (same, fresh.nodes.len(), fresh.material_count)
+    };
+    let in_use = |what: &str, fresh: (usize, usize)| {
+        let (nodes, mats) = (st.nodes_used.load(Relaxed), st.mats_used.load(Relaxed));
+        log::info!(
+            "{what}: {nodes} nodes and {mats} material bytes in use; the fresh builds hold {} and {} ({:+.3}% and {:+.3}%)",
+            fresh.0,
+            fresh.1,
+            (nodes as f64 / fresh.0 as f64 - 1.0) * 100.0,
+            (mats as f64 / fresh.1 as f64 - 1.0) * 100.0
+        );
+    };
+
+    let eye = vec_f64(from);
+    settle(eye);
+    log::info!(
+        "settled where it was built for: {} nodes and {} material bytes in use, of {} and {} built; {} refined, {} coarsened, {} probes found content",
+        st.nodes_used.load(Relaxed),
+        st.mats_used.load(Relaxed),
+        built.0,
+        built.1,
+        st.refined.load(Relaxed),
+        st.coarsened.load(Relaxed),
+        st.probed.load(Relaxed)
+    );
+    if only == "round" {
+        let there = [eye[0] + 6000.0, eye[1], eye[2]];
+        let off = [there[0] + 300.0, there[1] + 40.0, there[2] - 200.0];
+        let took = settle(there);
+        log::info!("six kilometres on, settled in {took:.1} s; then 300 m off ...");
+        settle(off);
+        let coarsened = st.coarsened.load(Relaxed);
+        streamer.shift(0, [1, 0, 0]);
+        settle(off);
+        log::info!("... the near window moved a cell there (corner {:?}); and back", streamer.corner(0));
+        settle(there);
+        log::info!("back: {} blocks made coarse since the shift, {} probes found content in all", st.coarsened.load(Relaxed) - coarsened, st.probed.load(Relaxed));
+        let (same, ..) = compare(0, there);
+        anyhow::ensure!(same, "shift test failed");
+        return Ok(());
+    }
+    if only != "flight" {
+        // (what the tree that is not being moved holds: as it was built)
+        let near_holds = (built.0 - far_holds.0, built.1 - far_holds.1);
+        let mut moves: Vec<(usize, [i32; 3])> = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].map(|by| (0, by)).to_vec();
+        if kept.len() > 1 {
+            moves.extend([(1, [1, 0, 0]), (1, [-1, 0, 0])]);
+        }
+        for (tree, by) in moves {
+            let before = (st.shift_us.load(Relaxed), st.shift_queued.load(Relaxed), st.rebuilt.load(Relaxed), st.shifts.load(Relaxed));
+            let planned = st.plan_us.load(Relaxed);
+            shift_packets.borrow_mut().clear();
+            streamer.shift(tree, by);
+            let took = settle(eye);
+            let packets = shift_packets.borrow().clone();
+            let corners: Vec<[i64; 3]> = (0..kept.len()).map(|i| streamer.corner(i)).collect();
+            // (the planning: two plans of both trees from scratch - the
+            // one a shift is followed by, and the one the streamer makes
+            // of everything before it calls itself settled)
+            log::info!(
+                "the {} window moved {by:?} cells to {:?}: {:.2} ms of the streamer's thread, {} regions queued to build, a packet of {} bytes; settled {took:.2} s after, {} regions built, {:.0} ms of planning",
+                kept[tree].name,
+                corners[tree],
+                (st.shift_us.load(Relaxed) - before.0) as f64 / 1e3,
+                st.shift_queued.load(Relaxed) - before.1,
+                packets.first().map_or(0, |p| p.0),
+                st.rebuilt.load(Relaxed) - before.2,
+                (st.plan_us.load(Relaxed) - planned) as f64 / 1e3
+            );
+            if st.shifts.load(Relaxed) - before.3 != 1 || packets.len() != 1 || packets[0].1 != corners {
+                log::error!("a shift is to be one packet that says the corners {corners:?}: {} made, packets {packets:?}", st.shifts.load(Relaxed) - before.3);
+                ok = false;
+            }
+            let (same, nodes, mats) = compare(tree, eye);
+            ok &= same;
+            let other = if tree == 0 { far_holds } else { near_holds };
+            in_use("after it", (nodes + other.0, mats + other.1));
+        }
+    }
+    if only == "forced" {
+        anyhow::ensure!(ok, "shift test failed");
+        return Ok(());
+    }
+
+    // The windows follow the camera from here.
+    let env = |name: &str, or: f64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let km = env("LV_SHIFT_KM", 200.0);
+    let dir = std::env::var("LV_SHIFT_DIR")
+        .ok()
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect::<Vec<f64>>())
+        .filter(|v| v.len() == 3)
+        .map_or([0.8, 0.0, 0.6], |v| {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / len, v[1] / len, v[2] / len]
+        });
+    let step_wait = std::time::Duration::from_millis(env("LV_SHIFT_STEP_MS", 40.0) as u64);
+    let settle_every = env("LV_SHIFT_SETTLE_EVERY", 20.0) as u32;
+    let before = (st.shifts.load(Relaxed), st.shift_us.load(Relaxed), st.shift_queued.load(Relaxed), st.shift_bytes.load(Relaxed));
+    // (LV_SHIFT_FOLLOW="0", "1" or "none": only that tree's window
+    // follows, or neither - the same flight with a window held still)
+    let follows = std::env::var("LV_SHIFT_FOLLOW").ok();
+    for i in 0..kept.len() {
+        streamer.follow(i, follows.as_deref().is_none_or(|f| f.split(',').any(|t| t.trim().parse() == Ok(i))));
+    }
+    let took = settle(eye);
+    let corners = || (0..kept.len()).map(|i| streamer.corner(i)).collect::<Vec<[i64; 3]>>();
+    log::info!(
+        "following: the windows put about the camera in {took:.2} s, {} moves ({:.2} ms of the streamer's thread, {} regions queued to build): the trees' corners {:?}",
+        st.shifts.load(Relaxed) - before.0,
+        (st.shift_us.load(Relaxed) - before.1) as f64 / 1e3,
+        st.shift_queued.load(Relaxed) - before.2,
+        corners(),
+    );
+    let before = (st.shifts.load(Relaxed), st.shift_us.load(Relaxed), st.shift_queued.load(Relaxed), st.shift_bytes.load(Relaxed));
+    // (the longest move of the flight, not of what went before it)
+    st.shift_worst_us.store(0, Relaxed);
+    shift_packets.borrow_mut().clear();
+    let steps = (km * 1000.0 / 500.0).round() as u32;
+    let at = |i: u32| [0, 1, 2].map(|a| eye[a] + dir[a] * 500.0 * i as f64);
+    log::info!("flying {km:.0} km along {dir:?} in {steps} steps of 500 m, one every {step_wait:?}, settled at every {settle_every}th ...");
+    let t_flight = std::time::Instant::now();
+    let mut settling = 0.0;
+    for i in 1..=steps {
+        let cam = at(i);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < step_wait {
+            frame(cam);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if i % settle_every == 0 || i == steps {
+            settling += settle(cam);
+            log::info!(
+                "  {:.0} km: the trees' corners {:?}; {} moves so far; {} nodes in use, {} out-of-space",
+                i as f64 * 0.5,
+                corners(),
+                st.shifts.load(Relaxed) - before.0,
+                st.nodes_used.load(Relaxed),
+                st.out_of_space.load(Relaxed)
+            );
+        }
+    }
+    let end = at(steps);
+    let moves = st.shifts.load(Relaxed) - before.0;
+    log::info!(
+        "flown in {:.1} s ({settling:.1} s of it waiting to be settled): {moves} moves of the windows, {:.2} ms of the streamer's thread each in the mean and {:.2} ms the longest, {} regions queued to build, {} bytes of packets ({} a move)",
+        t_flight.elapsed().as_secs_f64(),
+        (st.shift_us.load(Relaxed) - before.1) as f64 / 1e3 / moves.max(1) as f64,
+        st.shift_worst_us.load(Relaxed) as f64 / 1e3,
+        st.shift_queued.load(Relaxed) - before.2,
+        st.shift_bytes.load(Relaxed) - before.3,
+        (st.shift_bytes.load(Relaxed) - before.3) / moves.max(1),
+    );
+    {
+        // (every shift's packet seen, in order, and the last says where
+        // the trees are)
+        let packets = shift_packets.borrow();
+        let corners = corners();
+        if packets.len() as u64 != moves || packets.last().is_some_and(|p| p.1 != corners) {
+            log::error!("{} shift packets for {moves} moves, the last saying {:?} where the trees are at {corners:?}", packets.len(), packets.last().map(|p| &p.1));
+            ok = false;
+        }
+    }
+    let mut fresh = (0, 0);
+    for i in 0..kept.len() {
+        let (same, nodes, mats) = compare(i, end);
+        ok &= same;
+        fresh = (fresh.0 + nodes, fresh.1 + mats);
+    }
+    in_use(&format!("after {km:.0} km"), fresh);
+    log::info!(
+        "in all: {} refined, {} coarsened, {} built again, {} probes found content, {} out-of-space, {} missed by incremental planning",
+        st.refined.load(Relaxed),
+        st.coarsened.load(Relaxed),
+        st.rebuilt.load(Relaxed),
+        st.probed.load(Relaxed),
+        st.out_of_space.load(Relaxed),
+        st.replanned.load(Relaxed)
+    );
+    anyhow::ensure!(ok, "shift test failed");
+    Ok(())
+}
+
 /// `LV_TOPS_CHECK=1 voxel --sheet-truth x,z`: no picture and no GPU - the
 /// ground a tile of a sheet is armed with (`WorldVoxels::tops`) against
 /// the voxels themselves, over the 32 m square at x,z: how much higher
@@ -2915,6 +3280,9 @@ fn main() -> Result<()> {
         // (--edit-test: what it builds, it builds of the rock the viewer builds with)
         let edits = if args.edit_test { Some((edits, build_with.ok_or_else(|| anyhow::anyhow!("--edit-test: {no_build}"))?)) } else { None };
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, edits);
+    }
+    if args.shift_test {
+        return shift_test(world, trees, &registry, gen_angle, pos);
     }
     if args.spring_test > 0.0 {
         return spring_test(args.spring_test, args.spring, args.pour, &scene, cam_pos, args.yaw_deg, args.pitch_deg);
