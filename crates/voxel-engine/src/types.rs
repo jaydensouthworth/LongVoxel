@@ -93,7 +93,8 @@ pub struct SheetParams {
     /// xyz = a tile's low corner from the eye (m), at its lowest surface;
     /// w = its place in the image
     pub lo: [[f32; 4]; 32],
-    /// x = its highest surface from the eye (m)
+    /// x = its highest surface from the eye (m); y, z = the places of the
+    /// tiles beside it along x and along z (see `SheetRenderer::prepare`)
     pub hi: [[f32; 4]; 32],
 }
 

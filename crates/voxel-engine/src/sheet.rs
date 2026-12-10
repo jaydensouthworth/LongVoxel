@@ -21,7 +21,7 @@ pub const SHEET_TILE: u32 = 64;
 pub const SHEET_ACROSS: u32 = 8;
 pub const SHEET_DOWN: u32 = 4;
 pub const SHEET_SLOTS: usize = (SHEET_ACROSS * SHEET_DOWN) as usize;
-const SLOT_BYTES: usize = (SHEET_TILE * SHEET_TILE * 4) as usize;
+const SLOT_BYTES: usize = (SHEET_TILE * SHEET_TILE * 8) as usize;
 /// What the image holds where there is no sheet over a cell.
 const NONE: f32 = -1e30;
 
@@ -82,7 +82,7 @@ impl SheetRenderer {
                 .image(image)
                 .subresource_range(range)];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b));
-            let none = vk::ClearColorValue { float32: [NONE, 0.0, 0.0, 0.0] };
+            let none = vk::ClearColorValue { float32: [NONE, NONE, 0.0, 0.0] };
             d.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &none, &[range]);
         })?;
         Ok(Self { image, staging, slots: [None; SHEET_SLOTS], sends: [Vec::new(), Vec::new()] })
@@ -118,6 +118,7 @@ impl SheetRenderer {
             }
         }
         let mut n = 0;
+        let mut shown: Vec<(usize, [i64; 2], usize)> = Vec::new();
         for &i in &order {
             let t = &tiles[i];
             if t.top.len() != (SHEET_TILE * SHEET_TILE) as usize || !(t.span[1] >= t.span[0]) {
@@ -133,9 +134,33 @@ impl SheetRenderer {
             if self.slots[slot] != Some((t.key, t.version)) {
                 let Some(to) = self.staging[parity].mapped_slice_mut() else { continue };
                 let to = &mut to[slot * SLOT_BYTES..(slot + 1) * SLOT_BYTES];
-                for (c, &h) in t.top.iter().enumerate() {
+                // (beside each cell's surface, the highest among it and the
+                // cells about it: what the pass that draws it goes by to
+                // tell whether a ray comes near the cell's voxels at all.
+                // At the tile's edge the cells beyond are another tile's:
+                // half a metre is allowed for them.)
+                let n = SHEET_TILE as i64;
+                for c in 0..(n * n) as usize {
+                    let h = t.top[c];
+                    let (x, z) = (c as i64 % n, c as i64 / n);
+                    let mut most = h;
+                    for dz in -1..=1i64 {
+                        for dx in -1..=1i64 {
+                            let (ax, az) = (x + dx, z + dz);
+                            if ax >= 0 && az >= 0 && ax < n && az < n {
+                                let v = t.top[(ax + n * az) as usize];
+                                if v.is_finite() {
+                                    most = most.max(v);
+                                }
+                            }
+                        }
+                    }
+                    if x == 0 || z == 0 || x == n - 1 || z == n - 1 {
+                        most += 0.5;
+                    }
                     let v = if h.is_finite() { h } else { NONE };
-                    to[c * 4..c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    to[c * 8..c * 8 + 4].copy_from_slice(&v.to_le_bytes());
+                    to[c * 8 + 4..c * 8 + 8].copy_from_slice(&(if h.is_finite() { most } else { NONE }).to_le_bytes());
                 }
                 self.sends[parity].push(slot);
                 self.slots[slot] = Some((t.key, t.version));
@@ -149,8 +174,19 @@ impl SheetRenderer {
                 slot as f32,
             ];
             out.hi[n] = [(t.span[1] as f64 - eye[1]) as f32, 0.0, 0.0, 0.0];
+            shown.push((n, t.key, slot));
             out.n = [0.0, t.cell_m, material as f32, 0.0];
             n += 1;
+        }
+        // (the places of the tiles beside each, for a look past its edge:
+        // one more than the place, the -x side's times 64 with the +x
+        // side's; and so for z. 0: not shown.)
+        for &(i, key, _) in &shown {
+            let place = |dx: i64, dz: i64| {
+                shown.iter().find(|s| s.1 == [key[0] + dx, key[1] + dz]).map_or(0, |s| s.2 as u32 + 1)
+            };
+            out.hi[i][1] = (place(-1, 0) * 64 + place(1, 0)) as f32;
+            out.hi[i][2] = (place(0, -1) * 64 + place(0, 1)) as f32;
         }
         out.n[0] = n as f32;
         out

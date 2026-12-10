@@ -41,7 +41,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 gasInnerHi[8];// ... and its opposite corner
     vec4 sheetN;      // liquid lying in sheets (sheet.comp): x = how many tiles, y = a cell's edge (m), z = its material
     vec4 sheetLo[32]; // xyz = a tile's low corner from the eye (m), at its lowest surface; w = its place in the image
-    vec4 sheetHi[32]; // x = its highest surface from the eye (m)
+    vec4 sheetHi[32]; // x = its highest surface from the eye (m); y, z = the places of the tiles beside it along x and along z (sheet.comp, topAt)
 } pc;
 
 const float VOXEL_M = 0.0625;

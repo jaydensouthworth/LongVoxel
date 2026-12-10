@@ -326,7 +326,7 @@ impl TraceRenderer {
                 "sheet-top",
                 crate::sheet::SHEET_TILE * crate::sheet::SHEET_ACROSS,
                 crate::sheet::SHEET_TILE * crate::sheet::SHEET_DOWN,
-                vk::Format::R32_SFLOAT,
+                vk::Format::R32G32_SFLOAT,
                 t_usage,
             )?;
             let beam_grid = (width / 8 + 1, height / 8 + 1);
