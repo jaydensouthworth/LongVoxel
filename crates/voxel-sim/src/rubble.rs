@@ -22,6 +22,11 @@
 //! asked how it lies when it would be written ([`crate::physics::lies`]),
 //! and its voxels, as they would be written, what is under them
 //! ([`undersides`]); one that fails either is woken and left a body.
+//! Liquid is not the world under it: a thing afloat is left a body too,
+//! asleep, until its water is gone and it lies on the bed
+//! (`AFLOAT_AGAIN_S`) - while one that has sunk is written where it
+//! lies, under whatever stands over it, and liquid lying there in
+//! sheets has the ground under it found again.
 //! And nothing is written where a change to the world is afoot that the
 //! simulation has not been told of (`Edited::afoot`): what it knows of
 //! the ground there may be the ground as it was before a dig took it.
@@ -106,6 +111,16 @@ impl Fallen {
 const LIE_SLIP: f32 = 0.5 * VOXEL_M;
 const LIE_TURN: f32 = VOXEL_M;
 const LIE_SPEED: f32 = 0.1;
+
+/// A thing found afloat - asleep or still, borne by liquid, with nothing
+/// of the world under it - is not written into the world where it
+/// floats: the liquid may run out, and what was written would hang
+/// where the surface was. (It was written: `afloat` stood for "held".
+/// On a lake that nothing could lower that was a log frozen into the
+/// water; a sheet, or a lake the sheets have taken, falls.) It stays a
+/// body, asleep, and is looked at again so many seconds on - when its
+/// water has gone it lies on the bed, and is written there.
+const AFLOAT_AGAIN_S: f32 = 4.0;
 
 fn stays(at: &Pose, now: &Pose, radius: f32) -> bool {
     (now.pos - at.pos).length() as f32 <= LIE_SLIP && now.rot.angle_between(at.rot) * radius <= LIE_TURN
@@ -441,10 +456,21 @@ fn settle_fallen(world: &mut World) {
             }
         };
         let held = lain.under.is_empty() || lain.gap < 2 || afloat;
+        // (afloat, with nothing of the world under it as it would be
+        // written: not written - `AFLOAT_AGAIN_S`)
+        let floats = afloat && !(lain.under.is_empty() || lain.gap < 2);
         // (a dig begun about it since: worked out again when the
         // simulation has been told what the dig took)
         let (lo, hi) = reach_of(&lain.pose, radius);
         let afoot = edits.afoot(lo, hi);
+        if lies && floats && !afoot {
+            // (it lies still where it floats: left a body, asleep or
+            // not as it was, and worked out again in a while)
+            if let Some(mut f) = world.get_mut::<Fallen>(e) {
+                (f.stage, f.still_s) = (0, -AFLOAT_AGAIN_S);
+            }
+            continue;
+        }
         if !(lies && held) || afoot {
             if let Some(mut f) = world.get_mut::<Fallen>(e) {
                 (f.stage, f.still_s, f.at) = (0, 0.0, None);
@@ -548,8 +574,16 @@ fn settle_fallen(world: &mut World) {
         if edits.afoot(lo, hi) {
             continue;
         }
-        let lies = crate::physics::lies(&mut world.resource_mut::<WorldVoxels>(), &pose, &shape);
+        // (as the simulation's world has it, liquid lying in sheets and
+        // all: `physics::lies_in`)
+        let lies = crate::physics::lies_in(world, &pose, &shape);
         let Some(mut f) = world.get_mut::<Fallen>(e) else { continue };
+        if lies.wet > 0.25 && !(lies.points > 0 && lies.over) {
+            // (afloat, and touching nothing that could hold it: not
+            // worked out at all - `AFLOAT_AGAIN_S`)
+            f.still_s = -AFLOAT_AGAIN_S;
+            continue;
+        }
         if lies.held() {
             (f.stage, f.at, f.afloat) = (1, Some(pose), lies.wet > 0.25);
             begin.push((e, f.prefab, pose, shape.com, cut));
@@ -612,7 +646,9 @@ fn settle(world: &mut World) {
         // Asleep is not yet at rest on the world: a body is put to sleep
         // for being slow, and what it slept on - another body - may have
         // gone since without a word to it.
-        let lies = crate::physics::lies(&mut world.resource_mut::<WorldVoxels>(), &pose, &shape);
+        // (as the simulation's world has it, liquid lying in sheets and
+        // all: `physics::lies_in`)
+        let lies = crate::physics::lies_in(world, &pose, &shape);
         let afloat = lies.wet > 0.25;
         // The world's voxels the piece lies over: each is asked which
         // cell of the piece its middle is in (not the other way about,
@@ -662,6 +698,14 @@ fn settle(world: &mut World) {
         }
         let (under, gap) = undersides(&put, &phase, &mut |p| win.solid(at(p)));
         drop(win);
+        if afloat && !(under.is_empty() || gap < 2) {
+            // (afloat, with nothing of the world under it: it is not
+            // written, nor woken - `AFLOAT_AGAIN_S`)
+            if let Some(mut r) = world.get_mut::<Rubble>(e) {
+                r.asleep_s = after - AFLOAT_AGAIN_S;
+            }
+            continue;
+        }
         if !lies.held() || !(under.is_empty() || gap < 2 || afloat) {
             // (nothing of the world's under it: it is woken, to fall or
             // to lie on what is there, and looked at again when it has

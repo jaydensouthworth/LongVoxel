@@ -4321,6 +4321,140 @@ mod sheets {
             assert!((sheeted.sheets.volume() - still).abs() < 1e-3, "{} m3 of {still}", sheeted.sheets.volume());
         }
 
+        #[test]
+        fn a_piece_afloat_is_not_written_into_the_world_and_one_that_has_sunk_is() {
+            // The pond, and two pieces of rubble let fall into it: one
+            // of wood, one of stone. The stone sinks, lies on the bed,
+            // and is ground again a second later - under the sheet,
+            // whose ground is found again under the cells it lies in
+            // and no others: the water over it is lifted by as much,
+            // and none is made or lost. The wood floats, and is left a
+            // body however long it lies still: written where it
+            // floated (as it was - liquid counted as what held it) it
+            // would hang there when the water went. Then the pond is
+            // baled out: the wood comes down with the water, lies on
+            // the bed, and is written there.
+            use crate::rubble::{Census, Rubble, RubblePlugin, Settling};
+            let (mut sim, edits) = basin([320, -32, 320], [415, -1, 415]);
+            sim.add_plugin(RubblePlugin(Settling { edits: edits.clone(), after_s: 1.0, most: 4, changed: Default::default(), writing: Default::default() }));
+            armed(&mut sim);
+            flood(&mut sim, 20..26, 20..26, 1.5);
+            run(&mut sim, 30);
+            let piece = |sim: &mut crate::app::Sim, mat: u8, density: f32, at: [f64; 3]| {
+                let e = put(sim, &Arc::new(VoxelShape::cuboid([8, 6, 8], mat, density)), at);
+                sim.world.insert(e, Rubble::default());
+                e
+            };
+            let (asked, armed_tiles) = {
+                let st = sim.world.resource::<Sheeted>().stats;
+                (st.asked_cells, st.armed)
+            };
+            let stone = piece(&mut sim, STONE, 2600.0, [24.5, 0.3, 23.5]);
+            let wood = piece(&mut sim, WOOD, 600.0, [21.5, 0.3, 22.5]);
+            // (the pond rocks for a couple of minutes after them)
+            assert!(rest(&mut sim, &[wood], 300.0).is_some(), "the pond and the piece afloat on it never came to rest");
+            run(&mut sim, 20 * 60);
+            let count = |mat: u8, y: std::ops::Range<i64>| {
+                let mut n = 0;
+                for z in 320..416 {
+                    for yy in y.clone() {
+                        for x in 320..416 {
+                            n += (edits.voxel([x, yy, z]) == mat) as u32;
+                        }
+                    }
+                }
+                n
+            };
+            // the stone: ground again, on the bed
+            assert!(!sim.world.is_alive(stone), "the stone is a body still");
+            let (low, high) = (count(STONE, -32..-24), count(STONE, -24..16));
+            assert!((low as i64 - 384).abs() < 80 && high == 0, "{low} voxels of the stone on the bed, {high} higher: it had 384");
+            // the wood: a body, afloat, and no voxel of it in the world
+            let y = pose(&sim, wood).pos.y;
+            assert!(sim.world.is_alive(wood) && sim.world.get::<Sleep>(wood).unwrap().asleep && y > -0.75 && y < -0.5, "the wood: alive {}, at {y} m", sim.world.is_alive(wood));
+            assert_eq!(count(WOOD, -32..16), 0, "voxels of the piece afloat written into the world");
+            {
+                let census = sim.world.resource::<Census>();
+                assert!(census.written == [1, 0] && census.refused == [0, 0], "{} written, {} refused and woken", census.written[0], census.refused[0]);
+                let sheeted = sim.world.resource::<Sheeted>();
+                let st = sheeted.stats;
+                // (the bed under the stone: found again, of the nine
+                // cells about it - not of the tile)
+                let g = sheeted.sheets.tile([0, 0]).unwrap().ground(24 + crate::sheet::TILE * 23);
+                assert!(g > -1.99 && g < -1.6, "the sheet's ground under the stone is at {g} m: the bed is at -2, the stone 0.375 high over a quarter of the cell");
+                assert!(st.armed == armed_tiles && st.asked_cells - asked <= 16, "{} cells of ground asked for again, {} tiles armed since", st.asked_cells - asked, st.armed - armed_tiles);
+                assert!((sheeted.sheets.volume() - 54.0).abs() < 1e-3, "{} m3 of 54", sheeted.sheets.volume());
+            }
+            // the pond is baled out, to five centimetres
+            flood(&mut sim, 20..26, 20..26, -1.45);
+            run(&mut sim, 30 * 60);
+            assert!(!sim.world.is_alive(wood), "the wood is a body still, at {:?}", sim.world.get::<Pose>(wood).map(|p| p.pos));
+            let (low, high) = (count(WOOD, -32..-20), count(WOOD, -20..16));
+            assert!((low as i64 - 384).abs() < 80 && high == 0, "{low} voxels of the wood on the bed, {high} higher: it had 384");
+        }
+
+        #[test]
+        fn a_felled_tree_afloat_is_not_written_until_its_water_has_gone() {
+            // The same of a thing come down whole: a tree's trunk, six
+            // metres of it, let fall along a pond twelve metres long.
+            // It floats, and lies still on the water - and is not
+            // worked out and written into the world there, as it was
+            // (liquid that bore it up counted as holding it). Baled out,
+            // the pond lets it down on to its bed, and there it is
+            // written.
+            use super::super::{post_phases, settling_sim, Pine, Stand};
+            use crate::rubble::{Census, Fallen};
+            let edits = Arc::new(Edited::new(Arc::new(Stand)));
+            edits.edit(|l| l.fill(Shape::Box { lo: [320, -32, 320], hi: [511, -1, 415] }, 0));
+            let mut sim = settling_sim(&edits, post_phases());
+            sim.world.resource_mut::<WorldVoxels>().edits = Some(edits.clone());
+            sim.add_plugin(crate::sheet::SheetPlugin(SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() }));
+            flood(&mut sim, 20..32, 20..26, 1.5);
+            run(&mut sim, 30);
+            let own: Vec<([i32; 3], u8)> = (0..96).flat_map(|y| (14..18).flat_map(move |z| (14..18).map(move |x| ([x, y, z], WOOD)))).collect();
+            let cells = VoxelShape::of_cells(
+                [8, 24, 8],
+                4.0 * VOXEL_M,
+                |x, y, z| if Pine::at([x as i64 * 4 + 2, y as i64 * 4, z as i64 * 4 + 2]) == WOOD { WOOD } else { 0 },
+                |_| 600.0,
+            )
+            .unwrap();
+            let tree = Arc::new(cells.as_felled(&VoxelShape::points_along(&own, 1, 12), 0.5));
+            let e = sim.world.spawn(BodyBundle::new(tree.clone(), 0, glam::DVec3::new(26.0, -0.3, 23.0), glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)));
+            sim.world.insert(e, Fallen::of(0));
+            let trunk = |y: std::ops::Range<i64>| {
+                let mut n = 0;
+                for z in 320..416 {
+                    for yy in y.clone() {
+                        for x in 320..512 {
+                            n += (edits.voxel([x, yy, z]) == WOOD) as u32;
+                        }
+                    }
+                }
+                n
+            };
+            // (what is worked out of it is a thread's: a step waits for it)
+            let steps = |sim: &mut crate::app::Sim, n: u32| {
+                for _ in 0..n {
+                    sim.step();
+                    while sim.world.get::<Fallen>(e).is_some_and(|f| f.stage == 1) {
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        sim.step();
+                    }
+                }
+            };
+            steps(&mut sim, 240 * 60);
+            let (y, part) = (pose(&sim, e).pos.y, sim.world.get::<Soak>(e).map_or(0.0, |s| s.part));
+            assert!(sim.world.is_alive(e) && y > -0.75 && y < -0.4 && (part - 0.6).abs() < 0.1, "the trunk: alive {}, at {y} m, {part} of it under", sim.world.is_alive(e));
+            assert!(sim.world.resource::<Census>().written == [0, 0] && trunk(-32..16) == 0, "written afloat: {} voxels of it in the world", trunk(-32..16));
+            assert!(sim.world.resource::<Sheeted>().sheets.awake() == 0, "the pond is stepped still, four minutes on");
+            flood(&mut sim, 20..32, 20..26, -1.45);
+            steps(&mut sim, 30 * 60);
+            assert!(!sim.world.is_alive(e), "the trunk is a body still, at {:?}", sim.world.get::<Pose>(e).map(|p| p.pos));
+            let (low, high) = (trunk(-32..-24), trunk(-24..16));
+            assert!(low > 1000 && high == 0 && sim.world.resource::<Census>().written == [0, 1], "{low} voxels of the trunk on the bed, {high} higher (it has 1,536)");
+        }
+
         /// A channel eight metres wide (z from 28 m to 36) that falls two
         /// centimetres in every metre along x, between banks three
         /// metres higher: stone all the way down.
