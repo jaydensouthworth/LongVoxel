@@ -4220,15 +4220,14 @@ mod sheets {
             let s = put(&mut sim, &stone_ball(), [24.5, 0.8, 23.0]);
             // (Both go in with a splash - a body going into a sheet
             // shoulders the water aside - and so small a pond rocks for
-            // two minutes: until it lies still, and the crate on it.
-            // Not asked of the stone: a ball of voxels that the rocking
-            // water has rolled on to the edge between two of its facets
-            // goes on tilting there under water, a hair faster than
-            // what is put to sleep - 0.07 m/s, with the pond long at
-            // rest. That is how it lies on the floor, not the water's
-            // doing.)
-            let rested = rest(&mut sim, &[w], 300.0);
-            assert!(rested.is_some(), "the pond and the crate never came to rest");
+            // two minutes: until it lies still, and both of them. The
+            // stone too: rolled by the rocking water on to the edge
+            // between two of its facets, a ball of voxels went on
+            // tilting there at 0.07 m/s, a hair over what is put to
+            // sleep, with the pond long at rest - until a body was borne
+            // up as it will be turned half a step on, `immerse`.)
+            let rested = rest(&mut sim, &[w, s], 300.0);
+            assert!(rested.is_some(), "the pond, the crate and the stone never came to rest");
             // the surface stands half a metre under the ground; six
             // tenths of the crate under it: its middle 7.5 cm lower
             let y = pose(&sim, w).pos.y;
@@ -4251,13 +4250,8 @@ mod sheets {
             }
             let lies = crate::physics::lies_in(&sim.world, &pose(&sim, w), &wood_crate());
             assert!(lies.points == 0 && lies.wet > 0.4, "it lies on nothing but the water: {lies:?}");
-            // (That the crate comes to rest at all: on the world's own
-            // water one afloat rocks for as long as it is looked at -
-            // there a layer of the points its volume is felt at is in or
-            // out, all of it. A sheet's surface is known, and bears each
-            // up by as much of it as is under.)
-            assert!(sim.world.get::<Sleep>(w).unwrap().asleep);
-            println!("a crate and a stone let fall into a pond six metres square: the pond and the crate at rest after {rested:?} s");
+            assert!(sim.world.get::<Sleep>(w).unwrap().asleep && sim.world.get::<Sleep>(s).unwrap().asleep);
+            println!("a crate and a stone let fall into a pond six metres square: the pond and both of them at rest after {rested:?} s");
         }
 
         #[test]
