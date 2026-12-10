@@ -22,7 +22,7 @@
 
 use crate::scene_sim::{self, Breaker, Change, Simulated, Undrawn};
 use anyhow::Result;
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use std::sync::Arc;
 use voxel_engine::bodies::BodyInstance;
 use voxel_engine::gas::GasPuff;
@@ -167,8 +167,8 @@ struct Held {
     /// what has broken off the world (by slot).
     models: Vec<Arc<VoxelShape>>,
     /// Where the eye was when a simulation on its own thread was last
-    /// told.
-    eye: Vec3,
+    /// told (metres of the world).
+    eye: DVec3,
 }
 
 enum Stepped {
@@ -248,7 +248,7 @@ impl Live {
                 Stepped::Apart(handle)
             }
         };
-        self.sim = Some(Held { run, library, breaker, settled, models, eye: Vec3::splat(f32::MAX) });
+        self.sim = Some(Held { run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
     }
 
     /// The streamer, to ask (how much room the camera has, whether it
@@ -349,7 +349,7 @@ impl Live {
                     self.land(true, renderer, landed)?;
                     if let Some(Held { run: Stepped::Here(sim), .. }) = &mut self.sim {
                         // (the gases are shown about the eye)
-                        let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        let eye = camera.pos.to_array().map(|c| c / voxel_sim::VOXEL_M as f64);
                         sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
                     }
                     self.step(renderer);
@@ -369,7 +369,7 @@ impl Live {
                     let cam = camera.pos;
                     if cam.distance(*eye) > 1.0 {
                         *eye = cam;
-                        let at = [cam.x, cam.y, cam.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        let at = cam.to_array().map(|c| c / voxel_sim::VOXEL_M as f64);
                         handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
                     }
                 }
@@ -387,8 +387,7 @@ impl Live {
     /// the streamer has ready is copied in at the top of the frame.
     fn stream<R: Picture>(&mut self, camera: &Camera, renderer: &mut R) -> Vec<Packet> {
         if self.options.streaming {
-            let p = camera.pos;
-            self.streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
+            self.streamer.set_camera(camera.pos.to_array());
             let f = camera.basis().z_axis;
             self.streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
             // what the rays met that was too coarse (every fourth
@@ -405,7 +404,7 @@ impl Live {
     /// What the frame shows of the simulation: its bodies seen from
     /// `cam`, its gases, its sheets, and what its last step cost. `on`:
     /// see [`Pace::Here`].
-    fn lists(&mut self, cam: Vec3, on: f32) {
+    fn lists(&mut self, cam: DVec3, on: f32) {
         let Some(held) = &self.sim else { return };
         // (the step that is shown, how far between its two poses each
         // body is, and how far past it the gases are)
@@ -582,7 +581,7 @@ mod tests {
             built_for: at,
             hysteresis: None,
         });
-        let camera = Camera { pos: Vec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
+        let camera = Camera { pos: Vec3::from(scene.anchor()).as_dvec3(), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
         (scene, Live::new(streamer, Options { streaming: true, seen: true, quiet_settle }), camera)
     }
 

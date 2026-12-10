@@ -1159,13 +1159,13 @@ impl TraceRenderer {
     fn frame_params(&self, setup: &FrameSetup, ts: bool) -> FrameParams {
         let b = setup.camera.basis();
         let cam = [
-            setup.camera.pos.extend(0.0).to_array(),
+            setup.camera.pos.as_vec3().extend(0.0).to_array(),
             b.x_axis.extend(0.0).to_array(),
             b.y_axis.extend(0.0).to_array(),
             b.z_axis.extend(0.0).to_array(),
         ];
         let prev = self.prev_cam.unwrap_or(cam);
-        let sky = sky_terms(&self.env, setup.camera.pos.y);
+        let sky = sky_terms(&self.env, setup.camera.pos.y as f32);
         let beam = if setup.beam {
             [self.beam_grid.0 as f32, self.beam_grid.1 as f32]
         } else {
@@ -1247,7 +1247,7 @@ impl TraceRenderer {
                 let known = mode != 0 && self.prev_mode.0 == mode && self.prev_mode.1 >= 8;
                 n[3] = if known && self.mirror_hints { 1.0 } else { 0.0 };
                 if let Some(w) = self.wind {
-                    let (x, z) = (setup.camera.pos.x, setup.camera.pos.z);
+                    let (x, z) = (setup.camera.pos.x as f32, setup.camera.pos.z as f32);
                     let mut s = 1.0;
                     for zone in &self.wind_zones.1[..self.wind_zones.0] {
                         let d = ((x - zone[0]).powi(2) + (z - zone[1]).powi(2)).sqrt();
@@ -1334,7 +1334,7 @@ impl TraceRenderer {
         let parity = (self.frame_index & 1) as usize;
         let b = setup.camera.basis();
         let pose = [
-            setup.camera.pos.extend(0.0).to_array(),
+            setup.camera.pos.as_vec3().extend(0.0).to_array(),
             b.x_axis.extend(0.0).to_array(),
             b.y_axis.extend(0.0).to_array(),
             b.z_axis.extend(0.0).to_array(),

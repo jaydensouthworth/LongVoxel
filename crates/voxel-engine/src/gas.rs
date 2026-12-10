@@ -213,9 +213,8 @@ pub struct GasView {
 impl GasView {
     pub fn of(camera: &crate::types::Camera, aspect: f32) -> Self {
         let m = camera.basis();
-        let p = camera.pos;
         Self {
-            eye: [p.x as f64, p.y as f64, p.z as f64],
+            eye: camera.pos.to_array(),
             right: m.x_axis.to_array(),
             up: m.y_axis.to_array(),
             forward: m.z_axis.to_array(),

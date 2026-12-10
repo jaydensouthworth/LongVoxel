@@ -521,16 +521,23 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
     let step = speed / 250.0 * frame as f32;
     let b = base.basis();
     let mut cam = base;
+    // (How far it has moved is worked out in f32, as it was when the
+    // camera was one, and added to where it started in f64: within the
+    // window the world was built in that is the place it was - an f32
+    // sum, rounded as the renderer rounds it - and a thousand kilometres
+    // out it is still a smooth flight, where the sum of two f32 went in
+    // steps of 6 cm.)
+    let mut moved = Vec3::ZERO;
     match name {
-        "strafe" => cam.pos += b.x_axis * step,
+        "strafe" => moved = b.x_axis * step,
         // walking sideways and standing still by turns, 300 frames of
         // each: what it costs to come to rest
         "stopgo" => {
             let walked = (frame / 600) * 300 + (frame % 600).min(300);
-            cam.pos += b.x_axis * (speed / 250.0 * walked as f32);
+            moved = b.x_axis * (speed / 250.0 * walked as f32);
         }
-        "forward" => cam.pos += b.z_axis * step,
-        "rise" => cam.pos += Vec3::Y * step,
+        "forward" => moved = b.z_axis * step,
+        "rise" => moved = Vec3::Y * step,
         "pan" => cam.yaw += 0.3f32.to_radians() * frame as f32,
         // a whip of the mouse: `speed` degrees a frame
         "turn" => cam.yaw += speed.to_radians() * frame as f32,
@@ -544,18 +551,19 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
             let f = frame as f32;
             cam.yaw += 0.6 * (f * 0.05).sin();
             cam.pitch += 0.12 * (f * 0.037).sin();
-            cam.pos += Vec3::Y * step + b.x_axis * step * 0.5;
+            moved = Vec3::Y * step + b.x_axis * step * 0.5;
         }
         "fly" => {
             // forward flight with a slow turn and a gentle weave
             let f = frame as f32;
             cam.yaw += 0.08f32.to_radians() * f;
             cam.pitch += 0.02f32.to_radians() * (f * 0.05).sin();
-            cam.pos += b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
+            moved = b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
                 + Vec3::Y * (f * 0.02).sin() * 0.8;
         }
         other => panic!("unknown path {other} (strafe|stopgo|forward|rise|pan|turn|turnstop|sweep|fly)[:speed]"),
     }
+    cam.pos += moved.as_dvec3();
     cam
 }
 
@@ -2872,7 +2880,7 @@ fn sheet_truth(
             }
             let to = aim - pos;
             let pitch = to.y.atan2((to.x * to.x + to.z * to.z).sqrt());
-            cams.push((dist, down, Camera { pos, yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
+            cams.push((dist, down, Camera { pos: pos.as_dvec3(), yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
         }
     }
     let only: Option<Vec<usize>> =
@@ -2895,7 +2903,7 @@ fn sheet_truth(
                 log::warn!("a picture taken with the tree still changing after two minutes: its figures are not to be trusted");
                 break;
             }
-            streamer.set_camera(vec_f64(camera.pos));
+            streamer.set_camera(camera.pos.to_array());
             streamer.set_view(vec_f64(camera.basis().z_axis));
             made += 1;
             if made % 4 == 0 {
@@ -2913,8 +2921,8 @@ fn sheet_truth(
                 eighth: args.eighth,
                 sixteenth: args.sixteenth,
                 temporal_start: !args.no_ts,
-                eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-                clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+                clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
                 time_s: made as f64 / 250.0,
             };
             let still = writes.is_empty() && streamer.settled();
@@ -2937,8 +2945,8 @@ fn sheet_truth(
                     eighth: args.eighth,
                     sixteenth: args.sixteenth,
                     temporal_start: !args.no_ts,
-                    eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-                    clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                    eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+                    clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
                     time_s: made as f64 / 250.0,
                 };
                 renderer.render_streamed(gpu, gpu_world, &writes, &setup)?;
@@ -3009,8 +3017,8 @@ fn sheet_truth(
                 if dir.y >= -1e-4 {
                     continue;
                 }
-                let t = (level as f32 - cam.pos.y) / dir.y;
-                let p = cam.pos + dir * t;
+                let t = (level as f32 - cam.pos.y as f32) / dir.y;
+                let p = cam.pos.as_vec3() + dir * t;
                 if ((p.x as f64 - x).powi(2) + (p.z as f64 - z).powi(2)).sqrt() > reach {
                     continue;
                 }
@@ -3440,7 +3448,7 @@ fn main() -> Result<()> {
                 sheet_liquid,
                 env,
                 light_budget: args.light_budget,
-                spawn: cam_pos,
+                spawn: cam_pos.as_dvec3(),
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
             },
@@ -3698,33 +3706,27 @@ fn main() -> Result<()> {
     }
 
     let cam = Camera {
-        pos: cam_pos,
+        pos: cam_pos.as_dvec3(),
         yaw: args.yaw_deg.to_radians(),
         pitch: args.pitch_deg.to_radians(),
         fov_y,
     };
     // diagnostic: LV_REPLAY=file renders the exact cameras a viewer run
-    // recorded (hex f32 bits: pos xyz, yaw, pitch, clearance per line)
+    // recorded (hex bits: pos xyz in f64, then yaw, pitch and clearance
+    // in f32, per line)
     let replay: Vec<(Camera, f32)> = std::env::var("LV_REPLAY")
         .ok()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|t| {
             t.lines()
                 .filter_map(|l| {
-                    let v: Vec<f32> = l
-                        .split_whitespace()
-                        .filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits))
-                        .collect();
-                    (v.len() == 6).then(|| {
-                        (
-                            Camera {
-                                pos: Vec3::new(v[0], v[1], v[2]),
-                                yaw: v[3],
-                                pitch: v[4],
-                                fov_y,
-                            },
-                            v[5],
-                        )
+                    let words: Vec<&str> = l.split_whitespace().collect();
+                    let at: Vec<f64> =
+                        words.iter().take(3).filter_map(|h| u64::from_str_radix(h, 16).ok().map(f64::from_bits)).collect();
+                    let v: Vec<f32> =
+                        words.iter().skip(3).filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits)).collect();
+                    (at.len() == 3 && v.len() == 3).then(|| {
+                        (Camera { pos: glam::DVec3::new(at[0], at[1], at[2]), yaw: v[0], pitch: v[1], fov_y }, v[2])
                     })
                 })
                 .collect()
@@ -3741,8 +3743,8 @@ fn main() -> Result<()> {
                 eighth: args.eighth,
         sixteenth: args.sixteenth,
         temporal_start: !args.no_ts,
-        eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-        clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+        eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+        clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
         // (a frame is 1/250 s: the same run draws the same particles)
         time_s: {
             frames_set_up.set(frames_set_up.get() + 1);
@@ -3924,15 +3926,20 @@ fn main() -> Result<()> {
                     camera.yaw = cam.yaw + 0.45 * (t * 0.17).sin();
                     let (sy, cy) = camera.yaw.sin_cos();
                     let heading = Vec3::new(cy, 0.0, sy);
-                    camera.pos += heading * speed * step;
-                    let q = camera.pos;
+                    // (Each frame's place is the last one's and a step,
+                    // rounded to f32 as it was when the camera was one:
+                    // the flight this is measured against is that one,
+                    // frame for frame.)
+                    let mut at = camera.pos.as_vec3();
+                    at += heading * speed * step;
+                    let q = at;
                     let mut g = height(q.x as f64, q.z as f64, 1.0, "--path bench")?;
                     for ahead in [40.0f32, 90.0, 160.0] {
                         let a = q + heading * ahead;
                         g = g.max(height(a.x as f64, a.z as f64, 1.0, "--path bench")?);
                     }
-                    camera.pos.y +=
-                        (g as f32 + args.bench_agl - camera.pos.y) * (step * 1.5).min(1.0);
+                    at.y += (g as f32 + args.bench_agl - at.y) * (step * 1.5).min(1.0);
+                    camera.pos = at.as_dvec3();
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);
@@ -3999,7 +4006,7 @@ fn main() -> Result<()> {
         if args.path.is_some() && streaming {
             // how far behind the LOD ran while the camera moved
             let secs = t_path.elapsed().as_secs_f32();
-            let moved = (camera.pos - cam.pos).length();
+            let moved = (camera.pos - cam.pos).length() as f32;
             let mut w = worst_px[worst_px.len() / 4..].to_vec();
             w.sort_by(|a, b| a.partial_cmp(b).unwrap());
             log::info!(

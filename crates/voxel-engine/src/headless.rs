@@ -210,12 +210,11 @@ impl HeadlessRenderer {
     }
 
     fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
-        let p = setup.camera.pos;
         let draws = self.particles.prepare(
             self.inner.next_parity(),
             &self.effects,
             &setup.camera,
-            [p.x as f64, p.y as f64, p.z as f64],
+            setup.camera.pos.to_array(),
             self.inner.width as f32 / self.inner.height as f32,
             setup.time_s,
             self.inner.wind_speed(),
@@ -231,9 +230,8 @@ impl HeadlessRenderer {
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
         let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let eye = setup.camera.pos;
-        let body_count =
-            self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
+        let eye = setup.camera.pos.to_array();
+        let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
@@ -242,7 +240,7 @@ impl HeadlessRenderer {
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
         self.overlaid = over.any(gas_parity);
-        let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
+        let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
         let inner = &mut self.inner;
@@ -286,9 +284,8 @@ impl HeadlessRenderer {
     ) -> Result<PassTimes> {
         let draws = self.draws(setup)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let eye = setup.camera.pos;
-        let body_count =
-            self.bodies.upload(self.inner.next_parity(), [eye.x as f64, eye.y as f64, eye.z as f64], &self.body_list);
+        let eye = setup.camera.pos.to_array();
+        let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
@@ -297,7 +294,7 @@ impl HeadlessRenderer {
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
         self.overlaid = over.any(gas_parity);
-        let sheets = self.sheet.prepare(gas_parity, [eye.x as f64, eye.y as f64, eye.z as f64], &self.sheet_list, self.sheet_material);
+        let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
         let inner = &mut self.inner;

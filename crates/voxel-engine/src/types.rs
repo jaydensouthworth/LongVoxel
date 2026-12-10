@@ -1,7 +1,7 @@
 //! Shared CPU↔GPU types. Layouts must match `shaders/frame.glsl`.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Vec3};
+use glam::{DVec3, Mat3, Vec3};
 
 /// Per-frame uniform block (std140, 32 vec4).
 #[repr(C)]
@@ -135,7 +135,12 @@ pub struct CloudParams {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
-    pub pos: Vec3,
+    /// Where it is: metres of the world, which has no edge - not of a
+    /// tree's window. In f64: an f32 is 4 mm coarse 32 km from the
+    /// origin and 6 cm coarse at a thousand. The renderer makes the
+    /// window's own f32 camera of it each frame, from the corner the
+    /// tree it draws has (`TraceRenderer::eye`).
+    pub pos: DVec3,
     pub yaw: f32,   // radians, 0 = +X, counterclockwise around +Y
     pub pitch: f32, // radians, positive = up
     pub fov_y: f32, // radians
