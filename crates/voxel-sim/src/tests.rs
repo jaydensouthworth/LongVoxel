@@ -525,7 +525,7 @@ fn settle(voxels: &mut WorldVoxels, flow: &mut Flow, most: u32) -> u32 {
         if flow.awake() == 0 {
             return i;
         }
-        flow.step(voxels);
+        flow.step(voxels, None);
     }
     most
 }
@@ -566,7 +566,7 @@ fn a_crater_in_a_lakes_shore_fills_as_one_shape() {
     let (c, r) = ([30.0, 40.0, 0.0], 64.0);
     let (lo, hi) = edits.edit(|l| l.fill(Shape::Ball { c, r }, 0));
     voxels.forget(lo, hi);
-    flow.disturbed_ball(&mut voxels, c, r);
+    flow.disturbed_ball(&mut voxels, c, r, None);
     assert_eq!(flow.floods(), 1, "the lake stands at its rim: it fills as a shape");
     // it rises, and is not there at once
     let mut seconds = 0.0;
@@ -3684,6 +3684,278 @@ mod sheets {
         // ... and where nothing runs - a pond at rest, dry ground, no tile - none
         assert_eq!(s.run(32.5, 10.5), [0.0; 2]);
         assert_eq!(s.run(-500.0, 10.5), [0.0; 2]);
+    }
+
+    // ---- one water, one owner: the sheets, and the liquid that runs a voxel at a time ----
+
+    mod owners {
+        use super::super::{liquid_in, matters, phases, run, Layers, Shore, WATER};
+        use super::world;
+        use crate::fluid::{Flow, FlowPlugin};
+        use crate::physics::{PhysicsConfig, PhysicsPlugin};
+        use crate::sheet::{SheetConfig, SheetPlugin, Sheeted, TILE};
+        use crate::voxels::WorldVoxels;
+        use crate::VOXEL_M;
+        use std::sync::Arc;
+        use voxel_engine::edit::{Edited, Shape};
+        use voxel_engine::source::VoxelSource;
+
+        /// A simulation of `source` under an edit layer, with bodies,
+        /// the liquid that runs a voxel at a time and the sheets - as
+        /// the application has them. The world's bodies are a sea's:
+        /// held, and taken tile by tile (`sea_cfg`).
+        fn both(source: Arc<dyn VoxelSource + Send + Sync>) -> (crate::app::Sim, Arc<Edited>) {
+            let edits = Arc::new(Edited::new(source));
+            let mut sim = crate::app::Sim::new(60.0);
+            sim.add_plugin(PhysicsPlugin { config: PhysicsConfig::default(), matters: matters(), voxels: WorldVoxels::new(edits.clone(), phases()) });
+            sim.world.resource_mut::<WorldVoxels>().edits = Some(edits.clone());
+            sim.add_plugin(FlowPlugin(Flow::new(edits.clone())));
+            sim.add_plugin(SheetPlugin(super::sea_cfg()));
+            (sim, edits)
+        }
+
+        /// Take the voxels `lo..=hi` out of the world, and tell the
+        /// simulation as the application does.
+        fn dig(sim: &mut crate::app::Sim, edits: &Edited, lo: [i64; 3], hi: [i64; 3]) {
+            edits.edit(|l| {
+                l.fill(Shape::Box { lo, hi }, 0);
+            });
+            crate::fluid::world_changed(&mut sim.world, lo, hi);
+        }
+
+        fn wet(sim: &crate::app::Sim, lo: [i64; 3], hi: [i64; 3]) -> usize {
+            liquid_in(&mut sim.world.resource_mut::<WorldVoxels>(), lo, hi)
+        }
+
+        fn twice(sim: &crate::app::Sim) -> usize {
+            sim.world.resource::<Flow>().twice(&mut sim.world.resource_mut::<WorldVoxels>(), &sim.world.resource::<Sheeted>())
+        }
+
+        #[test]
+        fn a_crater_at_a_lakes_shore_is_filled_once() {
+            // A lake 2.5 m deep beside land that stands 1.25 m over it,
+            // and a ball of four metres blown out of the shore, its
+            // middle at the water's level: told as the application
+            // tells it (`scene_sim::Change::apply`). It was filled
+            // twice - a shape of the world's own liquid rising in it
+            // from below, with what ran in over the rim a voxel at a
+            // time, and the sheets filling the same hollow from the
+            // lake's tiles. Now the sheets alone do.
+            let (mut sim, edits) = both(Arc::new(Shore { bed: 0, water: 40, land: 60 }));
+            run(&mut sim, 30);
+            let (c, r) = ([30.0, 40.0, 500.0], 64.0);
+            let (lo, hi) = edits.edit(|l| l.fill(Shape::Ball { c, r }, 0));
+            let (lo, hi) = Edited::reach(lo, hi);
+            crate::physics::world_changed(&mut sim.world, lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+            crate::fluid::disturbed_ball(&sim.world, c, r);
+            let mut worst = 0f64;
+            for _ in 0..120 * 60 {
+                sim.step();
+                let sheeted = sim.world.resource::<Sheeted>();
+                worst = worst.max((sheeted.sheets.volume() - sheeted.sheets.books()).abs());
+            }
+            // what there is to fill: the ball under the water's level,
+            // where the land was (x from 0)
+            let hollow = {
+                let ball = Shape::Ball { c, r };
+                let mut n = 0u32;
+                for z in 436..=564 {
+                    for y in -24..40 {
+                        for x in 0..=94 {
+                            n += ball.holds([x, y, z]) as u32;
+                        }
+                    }
+                }
+                n as f64 * (VOXEL_M as f64).powi(3)
+            };
+            let made = sim.world.resource::<Flow>().made();
+            let inland = wet(&sim, [0, -30, 430], [100, 70, 570]);
+            // (... of them in the open hollow: all of it but the ring
+            // under the rim's lip, three voxels wide)
+            let open = wet(&sim, [0, -30, 462], [68, 70, 538]);
+            let (flooded, stood, looked) = {
+                let flow = sim.world.resource::<Flow>();
+                (flow.flooded(), flow.stood, flow.awake())
+            };
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            // (the sheet over the land's side of the crater: by cells)
+            let mut lying = 0f64;
+            for cz in 26..36 {
+                for cx in 0..6 {
+                    lying += s.depth_at(cx as f64 + 0.5, cz as f64 + 0.5) as f64;
+                }
+            }
+            let top = s.surface_at(2.5, 31.5).unwrap_or(f32::NAN);
+            println!(
+                "a crater of 4 m at a lake's shore, two minutes on: {hollow:.1} m3 of it under the lake's level where the land was, {lying:.1} m3 lying there in sheets, standing at {top:.3} m (the lake at 2.5); {made} voxels let out of the lake a voxel at a time, {inland} voxels of liquid in the world there and {open} of them in the open hollow, {flooded} shapes flooded; room left to the sheets {stood} times; {} tiles stepped, {worst:.4} m3 off the books at the worst",
+                s.awake()
+            );
+            // No shape, and no voxel of liquid in the open hollow. What
+            // is let out a voxel at a time is what a sheet cannot hold:
+            // the ball's middle is at the water's level and the land
+            // stands 1.25 m over that, so round the crater's rim the
+            // ball has left a lip of land with a ring under it, three
+            // voxels wide and under the lake's level - under the ground.
+            // That fills from the lake as any such place does (6,076
+            // voxels: 1.5 m3 of the crater's 111). And what the ball
+            // left of the lake under it - the world's liquid still,
+            // with a surface where it was cut - lets nothing out: over
+            // those cells it is a column of the sheets'. (It ran on
+            // into the crater's floor from there: 1,500 voxels more.)
+            assert!(flooded == 0 && open == 0 && made < 10_000, "{flooded} shapes flooded, {made} voxels made, {open} voxels of liquid in the open hollow");
+            assert!(stood > 100 && looked == 0, "room was left to the sheets {stood} times; {looked} voxels are looked at still");
+            assert!((top - 2.5).abs() < 0.03, "the crater's water stands at {top} m");
+            assert!((lying - hollow).abs() < 0.15 * hollow, "{lying} m3 lies in a hollow of {hollow}");
+            assert!(worst < 0.05, "{worst} m3 off the books");
+            assert_eq!(twice(&sim), 0);
+        }
+
+        #[test]
+        fn a_ball_wholly_under_a_lakes_surface_is_still_flooded_as_a_shape() {
+            // (`a_crater_in_a_lakes_shore_fills_as_one_shape` is the
+            // same with no sheets at all, and floods as it did.) With
+            // sheets, the crater open to the sky is theirs; a bubble
+            // blown in the lake, twelve metres down and six across, has
+            // the world's water over it and is nothing a sheet can know
+            // of: it fills from below as a shape.
+            let sheeted = Sheeted::new(SheetConfig::default());
+            let edits = Arc::new(Edited::new(Arc::new(Shore { bed: 0, water: 200, land: 220 })));
+            let mut voxels = WorldVoxels::new(edits.clone(), phases());
+            for (c, r, shapes) in [([30.0, 200.0, 0.0], 64.0, 0), ([-100.0, 60.0, 0.0], 48.0, 1)] {
+                let mut flow = Flow::new(edits.clone());
+                let (lo, hi) = edits.edit(|l| l.fill(Shape::Ball { c, r }, 0));
+                voxels.forget(lo, hi);
+                flow.disturbed_ball(&mut voxels, c, r, Some(&sheeted));
+                assert_eq!(flow.flooded(), shapes, "a ball of {r} voxels at {c:?}");
+                // (and with no sheets, both)
+                let mut flow = Flow::new(edits.clone());
+                flow.disturbed_ball(&mut voxels, c, r, None);
+                assert_eq!(flow.flooded(), 1);
+            }
+        }
+
+        #[test]
+        fn what_a_sheet_cannot_hold_still_fills_a_voxel_at_a_time() {
+            // A lake half a metre deep beside land a quarter of a metre
+            // over it, and three places no field of heights can hold:
+            // a passage under the land with a shaft up from its end, a
+            // pit in the lake's bed, and a pit a spade's width across
+            // dug down through the bank at the water's edge. Each fills
+            // to the lake's level as it did before there were sheets -
+            // and the sheets have none of it.
+            let (mut sim, edits) = both(Arc::new(Shore { bed: 0, water: 8, land: 12 }));
+            dig(&mut sim, &edits, [0, 0, 500], [7, 1, 501]);
+            dig(&mut sim, &edits, [6, 2, 500], [7, 11, 501]);
+            dig(&mut sim, &edits, [-9, -5, 540], [-6, -1, 543]);
+            dig(&mut sim, &edits, [0, 2, 580], [5, 11, 585]);
+            run(&mut sim, 20 * 60);
+            assert_eq!(wet(&sim, [0, 0, 500], [7, 1, 501]), 8 * 2 * 2, "the passage");
+            assert_eq!((wet(&sim, [6, 2, 500], [7, 7, 501]), wet(&sim, [6, 8, 500], [7, 11, 501])), (2 * 6 * 2, 0), "the shaft, to the lake's level and over it");
+            assert_eq!(wet(&sim, [-9, -5, 540], [-6, -1, 543]), 4 * 5 * 4, "the pit in the bed");
+            assert_eq!((wet(&sim, [0, 2, 580], [5, 7, 585]), wet(&sim, [0, 8, 580], [5, 11, 585])), (6 * 6 * 6, 0), "the spade's pit, to the lake's level and over it");
+            let flow = sim.world.resource::<Flow>();
+            assert_eq!((flow.made(), flow.awake(), flow.flooded()), (32 + 24 + 80 + 216, 0, 0));
+            let sheeted = sim.world.resource::<Sheeted>();
+            assert!(sheeted.sheets.volume() < 1e-3 && sheeted.sheets.given < 1e-3, "{} m3 in sheets, {} given by the lake", sheeted.sheets.volume(), sheeted.sheets.given);
+            drop((flow, sheeted));
+            assert_eq!(twice(&sim), 0);
+        }
+
+        #[test]
+        fn a_hollow_under_a_ledge_fills_a_voxel_at_a_time_and_the_sheet_lies_on_the_ledge() {
+            // The lake 2.5 m deep, land 1.25 m over it. A shelf four
+            // metres square is cut into the land a metre under the
+            // lake's level, and under the shelf - a slab a metre thick -
+            // a hollow half a metre high, open to the lake. The water
+            // over the shelf is in the open: a sheet, and no voxel of
+            // it. The hollow under the slab is under the ground: no
+            // sheet can know of it, and it fills from the lake a voxel
+            // at a time.
+            let (mut sim, edits) = both(Arc::new(Shore { bed: 0, water: 40, land: 60 }));
+            dig(&mut sim, &edits, [0, 24, 480], [63, 59, 543]);
+            dig(&mut sim, &edits, [0, 0, 480], [63, 7, 543]);
+            run(&mut sim, 60 * 60);
+            assert_eq!(wet(&sim, [0, 0, 480], [63, 7, 543]), 64 * 8 * 64, "the hollow under the slab");
+            assert_eq!(wet(&sim, [0, 24, 480], [63, 59, 543]), 0, "voxels of liquid over the shelf");
+            let flow = sim.world.resource::<Flow>();
+            assert!(flow.made() == 64 * 8 * 64 && flow.stood > 0 && flow.awake() == 0, "{} voxels made, room left to the sheets {} times, {} looked at still", flow.made(), flow.stood, flow.awake());
+            let sheeted = sim.world.resource::<Sheeted>();
+            let (top, deep) = (sheeted.sheets.surface_at(2.5, 32.5).unwrap_or(f32::NAN), sheeted.sheets.depth_at(2.5, 32.5));
+            assert!((top - 2.5).abs() < 0.03 && (deep - 1.0).abs() < 0.03, "over the shelf the sheet stands at {top} m, {deep} m deep");
+            drop((flow, sheeted));
+            assert_eq!(twice(&sim), 0);
+        }
+
+        #[test]
+        fn loose_water_in_the_open_is_poured_into_the_sheets_and_all_of_it_is_there() {
+            // Water put into the world as voxels over open ground - a
+            // block of it a metre up, and a ball of half a metre: told
+            // of, it is the sheets'. Every voxel is taken out of the
+            // world and its volume poured into the sheet over the cell
+            // it was over.
+            let (mut sim, edits) = both(Arc::new(Layers { ground: 0, water: 0 }));
+            let (lo, hi) = edits.edit(|l| {
+                for z in 320..324 {
+                    for y in 16..20 {
+                        for x in 320..324 {
+                            l.set([x, y, z], WATER);
+                        }
+                    }
+                }
+                ([320, 16, 320], [323, 19, 323])
+            });
+            crate::fluid::world_changed(&mut sim.world, lo, hi);
+            let (lo, hi) = edits.edit(|l| l.fill_sphere([400.5, 12.0, 400.5], 8.0, WATER));
+            crate::fluid::world_changed(&mut sim.world, lo, hi);
+            let voxels = wet(&sim, [300, 0, 300], [420, 40, 420]);
+            assert!(voxels > 64 + 2000, "{voxels} voxels of water put there");
+            run(&mut sim, 120);
+            assert_eq!(wet(&sim, [200, -8, 200], [520, 60, 520]), 0, "voxels of liquid left in the world");
+            let flow = sim.world.resource::<Flow>();
+            assert_eq!((flow.handed, flow.awake(), flow.made()), (voxels as u64, 0, 0));
+            let sheeted = sim.world.resource::<Sheeted>();
+            let all = voxels as f64 * (VOXEL_M as f64).powi(3);
+            assert!((sheeted.sheets.volume() - all).abs() < 1e-5 && (sheeted.sheets.poured - all).abs() < 1e-5, "{} m3 in sheets ({} poured) of {all}", sheeted.sheets.volume(), sheeted.sheets.poured);
+            // (where it was: about the block, and about the ball)
+            assert!(sheeted.sheets.depth_at(20.2, 20.2) > 0.0 && sheeted.sheets.depth_at(25.03, 25.03) > 0.0);
+        }
+
+        #[test]
+        fn a_ball_of_water_poured_on_a_hillside_runs_as_a_sheet_and_all_of_it_is_there() {
+            // What the application's pouring does (`Sheeted::pour_ball`):
+            // a ball of two metres let go on a hillside that falls three
+            // in ten. No voxel of the world is made liquid; the ball's
+            // 33.5 m3 lie in sheets from the first step that has the
+            // ground, and run down the hill.
+            let mut sim = world(Arc::new(super::super::Hill { rise: 30 }), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+            let v = VOXEL_M as f64;
+            let at = [40.0, 640.0 * 0.3 * v + 2.3, 30.0];
+            let all = sim.world.resource_mut::<Sheeted>().pour_ball(at, 2.0);
+            assert!((all - 4.0 / 3.0 * std::f64::consts::PI * 8.0).abs() < 1e-9);
+            let mid = |sim: &crate::app::Sim| {
+                let sheeted = sim.world.resource::<Sheeted>();
+                let (mut x, mut n) = (0f64, 0f64);
+                for t in sheeted.sheets.tiles() {
+                    for c in (0..TILE * TILE).filter(|&c| t.depth(c) > 0.0) {
+                        x += (t.key[0] as f64 * TILE as f64 + (c % TILE) as f64 + 0.5) * t.depth(c) as f64;
+                        n += t.depth(c) as f64;
+                    }
+                }
+                (x / n.max(1e-9), n)
+            };
+            run(&mut sim, 8);
+            let (x0, lying) = mid(&sim);
+            assert!((lying - all).abs() < 1e-3 && (x0 - 40.0).abs() < 0.5, "{lying} m3 lying about {x0} m, of {all} poured at 40");
+            run(&mut sim, 10 * 60);
+            let (x1, lying) = mid(&sim);
+            let sheeted = sim.world.resource::<Sheeted>();
+            println!("a ball of {all:.1} m3 poured on a hillside: ten seconds on its middle has run {:.1} m down it, over {} cells; {lying:.2} m3 lie in sheets", x0 - x1, sheeted.stats.wet_cells);
+            assert!(x0 - x1 > 8.0, "it ran {} m down the hill", x0 - x1);
+            assert!((lying - all).abs() < 0.01 && (sheeted.sheets.poured - all).abs() < 1e-3, "{lying} m3 of {all}");
+            assert_eq!(wet(&sim, [0, 0, 300], [1100, 400, 660]), 0, "voxels of liquid in the world");
+        }
     }
 
     mod bodies {

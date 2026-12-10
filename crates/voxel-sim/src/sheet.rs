@@ -47,9 +47,19 @@
 //! is the simulation's for good. See [`Sheets::step`] for the rule and
 //! its numbers.
 //!
-//! This module is the liquid alone - cells, heights, a step. Where the
-//! ground's heights come from, and who draws the sheet and floats on it,
-//! is others' to say.
+//! [`Sheets`] is the liquid alone - cells, heights, a step. [`Sheeted`]
+//! joins it to a simulation's world: where the ground's heights come
+//! from, and what the rest of the simulation has of it -
+//!
+//! - **a body** is borne up by a sheet, slowed by it and taken along
+//!   with it: the sheets lay what lies about a body over the body's
+//!   window of the world ([`Sheeted::over`]; `physics`, where a body is
+//!   immersed), at the surface that is drawn;
+//! - **liquid in the open is the sheets' and no one else's**: the
+//!   liquid that runs a voxel at a time asks whose a place is before it
+//!   puts a voxel there ([`Sheeted::place`]; `fluid`), keeps what is
+//!   under the ground, and pours into the sheets what it finds loose in
+//!   the open.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -2305,6 +2315,39 @@ impl Armed {
     }
 }
 
+/// An asking for ground that is out: of which tile and which cells of
+/// it (`lo` up to `hi`), made in what step, and whether only to learn
+/// if the world has liquid there.
+struct Asked {
+    key: [i64; 2],
+    step: u64,
+    probe: bool,
+    lo: [usize; 2],
+    hi: [usize; 2],
+}
+
+/// Whose a place over the ground is, of liquid that could be a sheet's
+/// or could be voxels of the world ([`Sheeted::place`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// No tile is there, and none is on its way.
+    Unknown,
+    /// The ground there is being found - a tile asked for, or cells of
+    /// one asked for again since the world changed over them: not to
+    /// be said until it has come.
+    Coming,
+    /// A cell nothing gets over (ground the tile has as a wall).
+    Shut,
+    /// A cell the world's own body is held over: its ground, and the
+    /// level the body stands at, metres up.
+    Held { ground: f32, level: f32 },
+    /// A cell a sheet lies on or may: its ground, metres up. `body`:
+    /// the world gives a body over it, which has been taken there or
+    /// dug into - the world's own liquid over the cell is a column of
+    /// the sheets'.
+    Open { ground: f32, body: bool },
+}
+
 /// The sheets of a simulation's world: tiles armed from the world's own
 /// voxels as liquid comes to them, stepped with the rest, and shown.
 ///
@@ -2348,7 +2391,7 @@ pub struct Sheeted {
     asking: BTreeMap<[i64; 2], u64>,
     /// (every ask that is out: of which tile, made in what step, and
     /// whether only to learn if the world has liquid there)
-    out: Vec<([i64; 2], u64, bool)>,
+    out: Vec<Asked>,
     /// What has come and is not yet due, or waits on a whole tile asked
     /// before it.
     come: Vec<Armed>,
@@ -2559,7 +2602,7 @@ impl Sheeted {
     /// liquid beside it, and stayed dry against the lake.
     fn ask(&mut self, grounds: &Grounds, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], y_hi: i64, y_lo: i64, probe: bool) {
         let (tx, grounds, cell, t, asked) = (self.tx.clone(), grounds.clone(), self.cell_vox, self.tile_vox(), self.steps);
-        self.out.push((key, asked, probe));
+        self.out.push(Asked { key, step: asked, probe, lo, hi });
         let more = if probe { 3 } else { 0 };
         let n = [hi[0] - lo[0] + 2 * more, hi[1] - lo[1] + 2 * more];
         self.stats.asked += 1;
@@ -2577,7 +2620,7 @@ impl Sheeted {
     fn take_in(&mut self) -> f32 {
         let mut waited = 0.0;
         let got = |this: &mut Self, a: Armed| {
-            if let Some(i) = this.out.iter().position(|&o| o == (a.key, a.asked, a.probe)) {
+            if let Some(i) = this.out.iter().position(|o| (o.key, o.step, o.probe, o.lo, o.hi) == (a.key, a.asked, a.probe, a.lo, a.hi)) {
                 this.out.swap_remove(i);
             }
             this.come.push(a);
@@ -2586,9 +2629,9 @@ impl Sheeted {
             got(self, a);
         }
         let due = |this: &Self, asked: u64| !this.waits || asked + this.arm_after <= this.steps;
-        if self.waits && self.out.iter().any(|o| due(self, o.1)) {
+        if self.waits && self.out.iter().any(|o| due(self, o.step)) {
             let began = std::time::Instant::now();
-            while self.out.iter().any(|o| due(self, o.1)) {
+            while self.out.iter().any(|o| due(self, o.step)) {
                 let Ok(a) = self.rx.recv() else { break };
                 got(self, a);
             }
@@ -2609,7 +2652,7 @@ impl Sheeted {
             // later came back before a larger one asked earlier, which
             // then laid its older ground over it - and that stayed
             // until something else was dug there.)
-            let early = early || (!a.probe && self.out.iter().any(|&(key, asked, probe)| !probe && key == a.key && asked < a.asked));
+            let early = early || (!a.probe && self.out.iter().any(|o| !o.probe && o.key == a.key && o.step < a.asked));
             if !due(self, a.asked) || early {
                 i += 1;
                 continue;
@@ -2674,6 +2717,97 @@ impl Sheeted {
     pub fn pour(&mut self, at: [f64; 3], m3: f32) {
         self.want_at(at);
         self.pours.push((at, m3));
+    }
+
+    /// Pour a ball of liquid `radius` metres across the half, let go with
+    /// its middle at `centre` (metres): over each cell of ground under
+    /// it as much as the ball has over that cell, once, when the ground
+    /// is there - all of the ball, to the cubic centimetre. Returns how
+    /// much that is, cubic metres.
+    ///
+    /// What a bucket, or a game, pours on the ground: it lies there as
+    /// the ball's own heap for a step and runs off as a sheet. (It used
+    /// to be put into the world as voxels and run a voxel at a time -
+    /// `crate::fluid` - which is not what liquid in the open is any
+    /// more.)
+    pub fn pour_ball(&mut self, centre: [f64; 3], radius: f64) -> f64 {
+        let cell = self.sheets.cfg.cell_m as f64;
+        let (cx, cz) = ((centre[0] / cell).floor() as i64, (centre[2] / cell).floor() as i64);
+        let reach = (radius / cell).ceil() as i64 + 1;
+        // (how high the ball stands over each cell: at sixteen places of it)
+        let mut over: Vec<([f64; 2], f64)> = Vec::new();
+        for z in cz - reach..=cz + reach {
+            for x in cx - reach..=cx + reach {
+                let mut high = 0.0;
+                for k in 0..16 {
+                    let at = [(x as f64 + (0.125 + 0.25 * (k % 4) as f64)) * cell, (z as f64 + (0.125 + 0.25 * (k / 4) as f64)) * cell];
+                    let d2 = (at[0] - centre[0]).powi(2) + (at[1] - centre[2]).powi(2);
+                    high += 2.0 * (radius * radius - d2).max(0.0).sqrt() / 16.0;
+                }
+                if high > 0.0 {
+                    over.push(([(x as f64 + 0.5) * cell, (z as f64 + 0.5) * cell], high));
+                }
+            }
+        }
+        // (a ball smaller than a cell may stand over none of those places)
+        if over.is_empty() {
+            over.push(([centre[0], centre[2]], 1.0));
+        }
+        let all = 4.0 / 3.0 * std::f64::consts::PI * radius.max(0.0).powi(3);
+        let sum: f64 = over.iter().map(|o| o.1).sum();
+        for (at, high) in over {
+            self.pour([at[0], centre[1], at[1]], (all * high / sum) as f32);
+        }
+        all
+    }
+
+    /// Whose the ground under the voxel column `x`, `z` is, as the
+    /// sheets have it now. For the liquid that runs a voxel at a time
+    /// (`crate::fluid`) to ask before it puts a voxel anywhere, or
+    /// moves one: over ground a sheet can lie on, liquid in the open is
+    /// the sheets' and no one else's.
+    ///
+    /// [`Place::Coming`] while the ground there is on its way - and
+    /// from the moment the sheets are told the world has changed there
+    /// ([`disturbed`]), before they have so much as asked: between a
+    /// dig and the ground under it being known again are some steps,
+    /// and what is said of the place in them would be said of the
+    /// ground as it was. (A crater's floor taken for "under the
+    /// ground", for the three steps it takes to learn it is a crater:
+    /// the lake let in there a voxel at a time, and the sheet after it.)
+    pub fn place(&self, x: i64, z: i64) -> Place {
+        let (m, n) = (self.cell_vox, TILE as i64);
+        if self.disturbed.iter().any(|(lo, hi)| x >= lo[0] - m && x <= hi[0] + m && z >= lo[2] - m && z <= hi[2] + m) {
+            return Place::Coming;
+        }
+        let (cx, cz) = (x.div_euclid(m), z.div_euclid(m));
+        let key = [cx.div_euclid(n), cz.div_euclid(n)];
+        let cell = [cx.rem_euclid(n) as usize, cz.rem_euclid(n) as usize];
+        let within = |lo: &[usize; 2], hi: &[usize; 2]| cell[0] >= lo[0] && cell[0] < hi[0] && cell[1] >= lo[1] && cell[1] < hi[1];
+        if self.out.iter().any(|o| !o.probe && o.key == key && within(&o.lo, &o.hi))
+            || self.come.iter().any(|a| !a.probe && a.key == key && within(&a.lo, &a.hi))
+        {
+            return Place::Coming;
+        }
+        let Some(t) = self.sheets.tile(key) else {
+            let coming = self.asking.contains_key(&key) || self.wanted.iter().any(|w| w.0 == key);
+            return if coming { Place::Coming } else { Place::Unknown };
+        };
+        let c = cell[0] + TILE * cell[1];
+        if t.g[c] >= 0.5 * WALL {
+            Place::Shut
+        } else if t.is_held(c) {
+            Place::Held { ground: t.ground(c), level: t.body[c] + t.base }
+        } else {
+            Place::Open { ground: t.ground(c), body: t.body[c] > NONE }
+        }
+    }
+
+    /// Have the tile the voxel `p` is over asked for, if it is not
+    /// there (its ground looked for about that height).
+    pub fn want_about(&mut self, p: [i64; 3]) {
+        let t = self.tile_vox();
+        self.want([p[0].div_euclid(t), p[2].div_euclid(t)], Some((p[1] + 256, p[1] - 768)));
     }
 
     fn want_at(&mut self, at: [f64; 3]) {

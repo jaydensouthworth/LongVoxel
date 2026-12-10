@@ -19,11 +19,29 @@
 //! Only voxels that may move are looked at: a liquid at rest costs
 //! nothing, however much of it there is.
 //!
+//! **One water, one owner.** Where a simulation has liquid that lies in
+//! sheets ([`crate::sheet`]), liquid in the open over the ground is the
+//! sheets' and no one else's, and this keeps what a field of heights
+//! cannot hold: liquid under the ground - a passage, a cave, the space
+//! under an overhang - and a hole in a body of the world's that is
+//! still held, which to a sheet is full. Each of the ways liquid is
+//! made or moved here stands down accordingly ([`Flow::step`],
+//! [`Flow::disturbed_ball`]): no voxel of a body is let out into the
+//! open, no hollow open to the sky is flooded as a shape, and a loose
+//! voxel that finds itself in the open - poured there, or its roof
+//! gone - is poured into the sheet, all of it. (Before, a crater at a
+//! lake's shore was filled twice: with voxels from here, two million
+//! of them, and by the sheets, in the same hollow.) With no sheets,
+//! all of it is as it was.
+//!
 //! Not yet: a body cut off from its source (dammed) goes on behaving as
-//! one, and loose liquid does not find its level through a pipe.
+//! one, and loose liquid does not find its level through a pipe. Nor
+//! does a sheet run into a cave: what is under the ground beside a
+//! sheet's water stays dry unless a body of the world's stands at it.
 
 use crate::app::{Plugin, Sim, StepSet, Time};
 use crate::ecs::World;
+use crate::sheet::{Place, Sheeted};
 use crate::voxels::{Phase, WorldVoxels, CHUNK};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -73,6 +91,101 @@ pub struct Flow {
     floods: Vec<Flood>,
     pub flood_from: f64,
     pub flood_blocks_s: f64,
+    /// Voxels that cannot be dealt with until the sheets know the
+    /// ground they are over ([`Place::Coming`]), and how many times
+    /// each has been looked at and put off: they are looked at again
+    /// every fourth step, and no step is spent on them between.
+    waiting: HashMap<Cell, u16>,
+    calls: u64,
+    /// Voxels of loose liquid found in the open and poured into the
+    /// sheets; and how many times a voxel of a body had room beside or
+    /// under it that was the sheets', and let nothing out.
+    pub handed: u64,
+    pub stood: u64,
+}
+
+/// Whose a place is ([`whose`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Whose {
+    /// This module's: under the ground, a hole in a held body, a hollow
+    /// in the ground no sheet can lie in.
+    Ours,
+    /// In the open over ground a sheet can lie on.
+    Sheets,
+    /// Not to be said until the sheets have the ground there.
+    Wait,
+}
+
+/// Looked at and put off this many times (five seconds), a voxel is
+/// dealt with as if there were no sheets: no ground is coming for it
+/// (no more tiles may be kept: `Sheeted::most_tiles`).
+const WAIT_MOST: u16 = 40;
+
+/// How far under a cell's ground (voxels) a place may be and still be
+/// taken for on it: the ground is right to a quarter of a metre
+/// (`Grounds::tops`).
+const UNDER: i64 = 4;
+
+/// Whose is the place `n` - of a loose voxel of liquid that lies there
+/// (`head`: none), or of one that a body whose surface stands at voxel
+/// height `head` would let out into it, or has? (`wants`: places no
+/// tile is armed under, for the sheets to be asked for one.)
+///
+/// By the ground the sheets have under it.
+///
+/// - Over a cell the world's own body is held over, anything under the
+///   body's level is this module's: the bed, the body itself - and a
+///   hole in it, which the sheet takes for full.
+/// - Over a cell whose ground stands no lower than the surface of the
+///   body that would let liquid out there, the place is this module's:
+///   no sheet of that body lies on such a cell or can come to, so what
+///   is put there is put there once. (A pit a spade dug beside a lake,
+///   narrower than a cell of ground, in a bank that stands over the
+///   lake: the cell's ground is the bank's.)
+/// - Over any other cell, what is at the cell's ground or above it is
+///   the sheets'.
+/// - What is lower is in a hollow of the ground, or under it. A voxel
+///   that lies there stays a voxel: a sheet's column begins at the
+///   cell's ground. And a body lets liquid out into it only if
+///   something solid stands over the place in its own column: it is
+///   under the ground - a passage, an overhang.
+///
+/// (Lower than the cell's ground alone will not do for "under the
+/// ground": a cell's ground is one height for a square metre, and on
+/// the wall of a crater half of every cell is lower than that, open to
+/// the sky, and under a sheet as soon as the sheet has risen over the
+/// cell. The lake let in there a voxel at a time was the same water
+/// made twice, in a band down every crater's wall.)
+fn whose(sheets: Option<&Sheeted>, voxels: &mut WorldVoxels, n: Cell, head: Option<i64>, wants: &mut Vec<Cell>) -> Whose {
+    let Some(sheets) = sheets else { return Whose::Ours };
+    let v = crate::VOXEL_M;
+    match sheets.place(n[0], n[2]) {
+        Place::Shut => Whose::Ours,
+        Place::Coming => Whose::Wait,
+        Place::Unknown => {
+            wants.push(n);
+            Whose::Wait
+        }
+        Place::Held { level, .. } => {
+            if (n[1] as f32 + 0.5) * v < level {
+                Whose::Ours
+            } else {
+                Whose::Sheets
+            }
+        }
+        Place::Open { ground, .. } => {
+            let g = (ground / v).floor() as i64;
+            match head {
+                // (the body's surface is no higher than the cell's
+                // ground: none of it lies there as a sheet, or will)
+                Some(h) if (h + 1) as f32 * v <= ground => Whose::Ours,
+                _ if n[1] >= g - UNDER => Whose::Sheets,
+                None => Whose::Ours,
+                Some(_) if voxels.solid_over(n, g + UNDER) => Whose::Ours,
+                Some(_) => Whose::Sheets,
+            }
+        }
+    }
 }
 
 /// A hollow filling from below with the world's own liquid.
@@ -108,12 +221,38 @@ impl Flow {
             floods: Vec::new(),
             flood_from: 48.0,
             flood_blocks_s: 40_000.0,
+            waiting: HashMap::new(),
+            calls: 0,
+            handed: 0,
+            stood: 0,
         }
     }
 
-    /// Voxels of liquid being looked at.
+    /// Voxels of liquid being looked at (with those put off until the
+    /// sheets know their ground).
     pub fn awake(&self) -> usize {
-        self.awake.len()
+        self.awake.len() + self.waiting.len()
+    }
+
+    /// Of the voxels made from the world's bodies that are there still,
+    /// how many lie where the sheets have the liquid too - in the open
+    /// over ground a sheet can lie on: made twice. (None, by the rule;
+    /// for a test and a run to say so. Looks at every one of them.)
+    ///
+    /// Not counted: what was let out into a hole in a body while the
+    /// body was held, over a cell where it has been taken since. That
+    /// is the world's body's own water by then, as the rest of it over
+    /// that cell is - a column of the sheets', and gone from the world
+    /// to whoever asks the sheets.
+    pub fn twice(&self, voxels: &mut WorldVoxels, sheets: &Sheeted) -> usize {
+        let mut wants = Vec::new();
+        self.fed
+            .iter()
+            .filter(|(&c, &h)| {
+                matches!(sheets.place(c[0], c[2]), Place::Open { body: false, .. })
+                    && whose(Some(sheets), voxels, c, Some(h), &mut wants) == Whose::Sheets
+            })
+            .count()
     }
 
     /// Voxels of liquid made from the world's bodies so far.
@@ -152,7 +291,16 @@ impl Flow {
     /// itself up to a level that rises to the liquid's surface
     /// ([`Flow::floods`]). The liquid at the rim runs in as it would
     /// anyway, over the edge, and the level comes up to meet it.
-    pub fn disturbed_ball(&mut self, voxels: &mut WorldVoxels, c: [f64; 3], r: f64) {
+    ///
+    /// `sheets`: the liquid that lies in sheets, where the simulation
+    /// has it. Then a ball that stands out over the liquid's surface -
+    /// a crater open to the sky - is the sheets' to fill, in over the
+    /// rim, and no shape is made of it: both used to fill it, each with
+    /// a craterful of its own. Only a ball wholly under the surface is
+    /// flooded as a shape still - a bubble blown in a lake, a cave
+    /// under its shore: with the world's liquid over it or the ground,
+    /// no sheet can know of it.
+    pub fn disturbed_ball(&mut self, voxels: &mut WorldVoxels, c: [f64; 3], r: f64, sheets: Option<&Sheeted>) {
         use voxel_engine::edit::{Cover, Shape};
         self.heads.clear();
         let (inner, outer) = (Shape::Ball { c, r }, Shape::Ball { c, r: r + 2.0 });
@@ -194,6 +342,9 @@ impl Flow {
                 .copied()
         });
         let Some(surface) = own else { return };
+        if sheets.is_some() && c[1] + r > surface[1] as f64 + 1.0 {
+            return;
+        }
         let mat = voxels.at(surface).1;
         let bottom = inner.bounds().0[1];
         let fill = self.edits.edit(|layer| layer.fill_from_below(inner, mat));
@@ -203,6 +354,11 @@ impl Flow {
     /// Hollows still filling.
     pub fn floods(&self) -> usize {
         self.floods.iter().filter(|f| f.top < f.head).count()
+    }
+
+    /// Hollows flooded as shapes so far, filled or filling.
+    pub fn flooded(&self) -> usize {
+        self.floods.len()
     }
 
     /// The hollows that are filling fill for `dt` seconds more. Returns
@@ -240,7 +396,27 @@ impl Flow {
 
     /// One step: every voxel awake does what it can. Returns the boxes of
     /// voxels changed (as they are, not yet `Edited::reach`).
-    pub fn step(&mut self, voxels: &mut WorldVoxels) -> Vec<(Cell, Cell)> {
+    ///
+    /// `sheets`: the liquid that lies in sheets, where the simulation
+    /// has it. Then every place a voxel would be put, and every loose
+    /// voxel, is asked about first ([`whose`]):
+    ///
+    /// - a voxel of a body lets liquid out only into places that are
+    ///   this module's - under the ground, or a hole in a held body;
+    ///   room that is the sheets' it leaves to them (the lake's own
+    ///   cells beside it give to a sheet, or are a sheet themselves);
+    /// - a loose voxel in the open, or one that has run out of a body
+    ///   and finds itself there, is taken out of the world and poured
+    ///   into the sheet over its cell: all of its volume, at once;
+    /// - where the sheets do not yet know the ground - a tile on its
+    ///   way, cells being found again after a dig - nothing is done
+    ///   with the voxel until they do: it is put off, and looked at
+    ///   again every fourth step. Where no tile is, one is asked for.
+    pub fn step(&mut self, voxels: &mut WorldVoxels, mut sheets: Option<&mut Sheeted>) -> Vec<(Cell, Cell)> {
+        self.calls += 1;
+        if !self.waiting.is_empty() && self.calls % 4 == 0 {
+            self.awake.extend(self.waiting.keys().copied());
+        }
         if self.awake.is_empty() {
             return Vec::new();
         }
@@ -252,7 +428,13 @@ impl Flow {
         // this step's changes: what a voxel is made (0: nothing)
         let mut over: HashMap<Cell, u8> = HashMap::new();
         let mut next: HashSet<Cell> = HashSet::new();
+        // (places the sheets are to be asked for a tile under; and the
+        // voxels poured into them, by the cell of ground they are over)
+        let mut wants: Vec<Cell> = Vec::new();
+        let mut pours: HashMap<[i64; 2], u32> = HashMap::new();
+        let per = sheets.as_deref().map_or(1, |s| s.cell_vox);
         let edits = self.edits.clone();
+        let all: Option<&Sheeted> = sheets.as_deref();
         edits.read(|layer| {
             for c in cells {
                 if over.len() >= self.most {
@@ -269,8 +451,14 @@ impl Flow {
                 let (phase, m) = look(&over, voxels, c);
                 if phase != Phase::Liquid {
                     self.fed.remove(&c);
+                    self.waiting.remove(&c);
                     continue;
                 }
+                // (one that has been put off too often is dealt with as
+                // if there were no sheets: `WAIT_MOST`)
+                let sheets = if self.waiting.get(&c).is_some_and(|&n| n >= WAIT_MOST) { None } else { all };
+                // (what is to be done with it cannot be said yet)
+                let mut wait = false;
                 let below = [c[0], c[1] - 1, c[2]];
                 let turn = self.roll() as usize;
                 match self.head(&over, voxels, layer, c) {
@@ -282,11 +470,44 @@ impl Flow {
                         // behind it, wherever there is room); over it, to
                         // its head, where it is shut in.
                         let own = !self.fed.contains_key(&c);
+                        // (What has run out of a body and lies in the
+                        // open: the sheets'. The roof it ran in under
+                        // has been taken off.)
+                        let mine = if own { Whose::Ours } else { whose(sheets, voxels, c, Some(h), &mut wants) };
+                        // (... unless it lies where the world gives a
+                        // body, in a cell that has been taken since it
+                        // was let out into a hole there: then the
+                        // column the body became has it already, as it
+                        // has the world's own liquid about it. Poured
+                        // in, it was counted twice: 0.5 m3 of the
+                        // 18,800 a 30 m crater draws. It is let be, and
+                        // lets nothing out - see below.)
+                        let taken = !own && matches!(sheets.map(|s| s.place(c[0], c[2])), Some(Place::Open { body: true, .. }));
+                        if mine == Whose::Sheets && taken {
+                            self.stood += 1;
+                            self.waiting.remove(&c);
+                            continue;
+                        }
+                        if mine == Whose::Sheets {
+                            *pours.entry([c[0].div_euclid(per), c[2].div_euclid(per)]).or_insert(0) += 1;
+                            over.insert(c, 0);
+                            wake(&mut next, c);
+                            self.waiting.remove(&c);
+                            continue;
+                        }
+                        wait |= mine == Whose::Wait;
                         let (under, _) = look(&over, voxels, below);
                         let mut to = None;
-                        if self.made < self.most_made {
+                        // (room there is, and whose it is: this module's
+                        // to fill - or the sheets', or not yet known)
+                        let mut room = |voxels: &mut WorldVoxels, n: Cell, to: &mut Option<Cell>, wait: &mut bool| match whose(sheets, voxels, n, Some(h), &mut wants) {
+                            Whose::Ours => *to = Some(n),
+                            Whose::Sheets => self.stood += 1,
+                            Whose::Wait => *wait = true,
+                        };
+                        if self.made < self.most_made && !wait {
                             if under == Phase::Nothing {
-                                to = Some(below);
+                                room(voxels, below, &mut to, &mut wait);
                             } else {
                                 let mut open = false;
                                 for k in 0..4 {
@@ -303,13 +524,46 @@ impl Flow {
                                     let under_n = [n[0], n[1] - 1, n[2]];
                                     let borne = !over.contains_key(&under_n) && voxels.at(under_n).0 != Phase::Nothing;
                                     if borne || own || under == Phase::Solid {
-                                        to = Some(n);
-                                        break;
+                                        room(voxels, n, &mut to, &mut wait);
+                                        if to.is_some() {
+                                            break;
+                                        }
                                     }
                                 }
                                 let above = [c[0], c[1] + 1, c[2]];
                                 if !open && c[1] < h && look(&over, voxels, above).0 == Phase::Nothing {
-                                    to = Some(above);
+                                    room(voxels, above, &mut to, &mut wait);
+                                }
+                            }
+                        }
+                        // The world's own liquid is a body of this
+                        // module's only while the sheets hold it. Over
+                        // a cell where it has been taken, or dug into,
+                        // it is a column of theirs, and lets nothing
+                        // out a voxel at a time. (What a blast leaves
+                        // of a lake under its ball is the world's
+                        // liquid still, with a surface where the ball
+                        // cut it: it ran on down into the crater from
+                        // there, beside the sheet that is the same
+                        // water. Asked only of a voxel that has room
+                        // to let liquid into: most that are woken have
+                        // none, and no tile is asked for on their
+                        // account.)
+                        if taken && to.is_some() {
+                            self.stood += 1;
+                            to = None;
+                        }
+                        if own && to.is_some() {
+                            match sheets.map(|s| s.place(c[0], c[2])) {
+                                None | Some(Place::Held { .. }) | Some(Place::Shut) => {}
+                                Some(Place::Open { .. }) => {
+                                    self.stood += 1;
+                                    to = None;
+                                }
+                                Some(Place::Coming) => (to, wait) = (None, true),
+                                Some(Place::Unknown) => {
+                                    wants.push(c);
+                                    (to, wait) = (None, true);
                                 }
                             }
                         }
@@ -320,9 +574,33 @@ impl Flow {
                             wake(&mut next, n);
                             next.insert(c);
                         }
+                        if wait && to.is_none() {
+                            *self.waiting.entry(c).or_insert(0) += 1;
+                        } else {
+                            self.waiting.remove(&c);
+                        }
                     }
                     None => {
-                        // Loose. Where it has come to a body, it joins
+                        // Loose. In the open it is the sheets': poured
+                        // into the sheet over its cell, and gone from
+                        // the world's voxels.
+                        match whose(sheets, voxels, c, None, &mut wants) {
+                            Whose::Sheets => {
+                                *pours.entry([c[0].div_euclid(per), c[2].div_euclid(per)]).or_insert(0) += 1;
+                                over.insert(c, 0);
+                                wake(&mut next, c);
+                                self.waiting.remove(&c);
+                                continue;
+                            }
+                            Whose::Wait => {
+                                *self.waiting.entry(c).or_insert(0) += 1;
+                                continue;
+                            }
+                            Whose::Ours => {
+                                self.waiting.remove(&c);
+                            }
+                        }
+                        // Where it has come to a body, it joins
                         // it - or, lying on top of one that stands lower,
                         // is taken up by it.
                         let mut joined = false;
@@ -398,6 +676,19 @@ impl Flow {
                 }
             }
         });
+        if let Some(sheets) = sheets.as_deref_mut() {
+            // (asked for once a tile, whatever was asked in it)
+            for p in wants {
+                sheets.want_about(p);
+            }
+            // (a voxel's worth each, onto the middle of the cell)
+            let (cell, voxel) = (sheets.sheets.cfg.cell_m as f64, crate::VOXEL_M.powi(3));
+            for (at, n) in pours {
+                self.handed += n as u64;
+                let took = sheets.sheets.pour((at[0] as f64 + 0.5) * cell, (at[1] as f64 + 0.5) * cell, n as f32 * voxel);
+                debug_assert!(took, "the sheets said the cell {at:?} was theirs, and have no ground there");
+            }
+        }
         self.awake = next;
         if over.is_empty() {
             return Vec::new();
@@ -501,6 +792,9 @@ fn flow(world: &mut World) {
     {
         let mut flow = world.resource_mut::<Flow>();
         let mut voxels = world.resource_mut::<WorldVoxels>();
+        // (liquid that lies in sheets, if the simulation has it: what is
+        // in the open is theirs - see `Flow::step`)
+        let mut sheets = world.has_resource::<Sheeted>().then(|| world.resource_mut::<Sheeted>());
         flow.due += dt * flow.hz;
         // (two at the most: a simulation that has fallen behind does not
         // make it up in liquid)
@@ -509,7 +803,7 @@ fn flow(world: &mut World) {
                 break;
             }
             flow.due -= 1.0;
-            boxes.extend(flow.step(&mut voxels));
+            boxes.extend(flow.step(&mut voxels, sheets.as_deref_mut()));
         }
         flow.due = flow.due.min(1.0);
         boxes.extend(flow.flood(&mut voxels, dt));
@@ -539,7 +833,8 @@ pub fn disturbed_ball(world: &World, c: [f64; 3], r: f64) {
     if world.has_resource::<Flow>() {
         let mut flow = world.resource_mut::<Flow>();
         let mut voxels = world.resource_mut::<WorldVoxels>();
-        flow.disturbed_ball(&mut voxels, c, r);
+        let sheets = world.has_resource::<Sheeted>().then(|| world.resource::<Sheeted>());
+        flow.disturbed_ball(&mut voxels, c, r, sheets.as_deref());
     }
 }
 

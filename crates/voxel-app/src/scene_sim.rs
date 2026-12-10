@@ -210,6 +210,18 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
     world.resource_mut::<voxel_sim::sheet::Sheeted>().spring([at.x as f64, at.y as f64, at.z as f64], m3_s);
 }
 
+/// A ball of water `radius` metres let go with its middle at `at`: it
+/// lies where it comes down as a sheet, and runs. Returns how much that
+/// is, cubic metres. (No voxel of the world is made water for it: liquid
+/// in the open is the sheets' - `voxel_sim::fluid`. It used to be put
+/// into the edit layer as a ball of voxels, and run a voxel at a time.)
+pub fn pour(world: &mut World, at: Vec3, radius: f32) -> f64 {
+    if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
+        return 0.0;
+    }
+    world.resource_mut::<voxel_sim::sheet::Sheeted>().pour_ball([at.x as f64, at.y as f64, at.z as f64], radius as f64)
+}
+
 pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
     let v = voxel_sim::VOXEL_M as f64;
     snap.gases
@@ -1420,6 +1432,13 @@ impl SceneSim {
     /// A spring at `at`: `m3_s` cubic metres of water a second from now on.
     pub fn spring(&self, at: Vec3, m3_s: f32) {
         self.handle.send(move |world| spring(world, at, m3_s));
+    }
+
+    /// A ball of water `radius` metres let go at `at` ([`pour`]).
+    pub fn pour(&self, at: Vec3, radius: f32) {
+        self.handle.send(move |world| {
+            pour(world, at, radius);
+        });
     }
 
     /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
