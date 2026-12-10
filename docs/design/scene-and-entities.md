@@ -1029,6 +1029,8 @@ Exact counts of voxels put in per chunk, and per index level counts of chunks th
 - The golden block is unchanged.
 - --lake-test and --spring-test step times are inside the noise band, with the liquid moving its 4,096 voxels a step.
 
+**As done (2026-12-10).** The fix is as written. The check is not: a test that settles the streamer in one place and then moves it meets the round trip's fault (TODO.md) whatever the edit layer does, so the camera is not moved. `--stream-test --edit-test` puts a piece of wall in the air six kilometres from the camera, tells the streamer, and asks the streamed tree whether the wall is a cell of it: "nothing within 193 voxels of it" on the binary before, a cell after. A second piece is put where the camera is going before it goes, and is in both trees when it has come. Three unit tests in edit.rs hold the counts (a voxel is a cell at every size; one taken over by a shape is counted out; the same layer answers the same however it came to be). The state written out and read back waits for step 11, which writes it. The golden block moved by one line, the engine's test count. `--lake-test` and `--blast-test` take what they took, old and new binary interleaved twice.
+
 ### Step 2: The alpine scene opens from a file, through a registry
 
 New crate voxel-scene: Layer, Stack, Stage, Registry, Scene::read and build_voxels, core:flat and core:box.

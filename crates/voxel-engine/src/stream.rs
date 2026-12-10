@@ -2450,8 +2450,19 @@ impl Worker {
         });
         drop(nodes);
         let mut new = 0usize;
+        let say = all && std::env::var_os("LV_PLAN_SAYS").is_some();
         for t in found.into_iter().chain(more.into_iter().flatten()) {
             new += 1;
+            if say {
+                let tree = &self.trees[t.key.tree as usize];
+                let d = aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size);
+                log::info!(
+                    "a plan from scratch: {:?} tree {} at {:?} size {}, {:.1} units off; its cells {} or {} want it within {:.1} or {:.1}",
+                    t.kind, t.key.tree, t.key.origin, t.key.size, d,
+                    t.key.size / 4, t.key.size / 16,
+                    (t.key.size / 4) as f64 / self.gen_angle, (t.key.size / 16) as f64 / self.gen_angle,
+                );
+            }
             if t.kind == Kind::Coarsen {
                 self.pending.remove(&t.key);
                 self.pending_coarsen.insert(t.key, t);

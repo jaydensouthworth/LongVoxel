@@ -56,9 +56,20 @@ to land, since every step after it touches `main.rs`, `viewer.rs` or
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made
   detail arrive later at speed.
-- **Streamer round trip.** `LV_TEST_ROUND_TRIP=1` (away 300 m and back):
-  the streamed tree differs from a fresh build. Not known whether the
-  streamer or the comparison is wrong.
+- **Streamer round trip.** After a full plan somewhere else, the streamed
+  tree is not a fresh build's. The short way to it (2026-12-10):
+  `LV_TEST_TWO_STEP=1 voxel --stream-test 300,0,0 --no-sim` - the streamer
+  is given the camera its tree was built for, settles (which plans the whole
+  tree once, at rest), and is then moved: one block of the near tree some
+  20 km off and one of the far tree's differ, and in both the streamed tree
+  is the FINER one (an inner node where the fresh build has a leaf).
+  `--stream-test` alone, which moves first and plans everything afterwards,
+  passes at 60 m, 300 m and 6 km. `LV_PLAN_SAYS=1` prints what a plan from
+  scratch asks for that was not waiting: at the spawn, five blocks of the
+  lake 1.2 km off, which is not the block that ends up different. Not
+  known: what makes that block finer, and whether the builder or the
+  planner has it right. Step 4b of the scene design moves the trees and
+  will have to know.
 - **Far forest** about 8/255 darker than its voxels at 1-4 m cells.
 - **The user has not signed off** on: smoke, moving bodies shaded at half
   resolution, simulated water, felled trees and debris in motion.

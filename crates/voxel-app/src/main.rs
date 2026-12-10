@@ -1751,6 +1751,71 @@ fn stream_test(
         built_for: vec_f64(from),
         hysteresis: Some(1.0),
     });
+    // (--edit-test) Before the camera goes: a few voxels put in the air
+    // where it is going, forty metres over the ground there - a piece of
+    // a wall, with nothing of the world's in its cell - and the streamer
+    // told. From here they are in a cell of whatever size the tree has
+    // that far off; when the camera has come they must be in the tree as
+    // a fresh build has them. (With `--stream-test 6000,0,0` that cell
+    // is of four metres. Cells larger than a chunk took no note of
+    // voxels changed one by one: the cell was empty, a streamer looks
+    // again only into cells that have something, and the wall was never
+    // in the tree again - `edit::EditLayer::put`.)
+    if let Some(edits) = &edits {
+        let (vx, vz) = (((to.x as f64 + 12.0) * near_units) as i64, ((to.z as f64 + 5.0) * near_units) as i64);
+        let top = ((to.y as f64 + 4000.0) * near_units) as i64;
+        let ground = (0..top).rev().step_by(4).find(|&y| edits.voxel([vx, y, vz]) != 0).unwrap_or(0);
+        let wall = [vx, ground + (40.0 * near_units) as i64, vz];
+        let stone = voxel_engine::alpine::mat::ROCK;
+        edits.edit(|layer| {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    layer.set([wall[0] + dx, wall[1] + dy, wall[2]], stone);
+                }
+            }
+        });
+        let (lo, hi) = voxel_engine::edit::Edited::reach(wall, [wall[0] + 2, wall[1] + 2, wall[2]]);
+        // (Told, and not waited for: the streamer has no camera yet and
+        // settles for none, and what it is told of it builds again
+        // before anything else. Nor is it given the camera the tree was
+        // built for first, to settle there: settled at one place and
+        // then sent six kilometres, its tree is not a fresh build's - a
+        // block twenty kilometres off, and one of the far tree's -
+        // which is the round trip's fault (LV_TEST_ROUND_TRIP, below)
+        // found a shorter way, and none of this case's.)
+        streamer.rebuild(0, lo, hi);
+        log::info!(
+            "a piece of wall put in the air at {:.0},{:.0},{:.0}, {:.0} m from the camera, before it goes there",
+            wall[0] as f64 / near_units,
+            wall[1] as f64 / near_units,
+            wall[2] as f64 / near_units,
+            delta.length()
+        );
+    }
+    // (LV_TEST_TWO_STEP: the streamer is first given the camera its tree
+    // was built for, and let settle there. NOT PART OF THE TEST AS RUN:
+    // with it, after `--stream-test 6000,0,0`, the streamed trees are not
+    // the fresh build's - the round trip's fault, below, by a shorter
+    // way.)
+    if std::env::var_os("LV_TEST_TWO_STEP").is_some() {
+        streamer.set_camera(vec_f64(from));
+        loop {
+            streamer.drain(usize::MAX);
+            if streamer.settled() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = streamer.stats();
+        log::info!(
+            "settled where it was built for: {} refined, {} coarsened, {} probes found content, {} missed by incremental planning",
+            st.refined.load(Relaxed),
+            st.coarsened.load(Relaxed),
+            st.probed.load(Relaxed),
+            st.replanned.load(Relaxed)
+        );
+    }
     log::info!("streaming from {from:?} to {to:?} ...");
     let t0 = std::time::Instant::now();
     streamer.set_camera(vec_f64(to));
@@ -1803,6 +1868,8 @@ fn stream_test(
     // it, a crater blown a few hundred metres off where the tree is
     // coarse, a tree cut through - and the streamer told. What it makes
     // of that must again be what a fresh build of the changed world is.
+    // (how far from anything the tree has the far wall of the edits: 0, in a cell)
+    let mut far_wall: Option<f32> = None;
     if let Some(edits) = &edits {
         let vox = |m: [f64; 3]| m.map(|c| c * near_units);
         let eye = vec_f64(to);
@@ -1897,6 +1964,32 @@ fn stream_test(
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         settle("... and taken away again a layer at a time", t1, before);
+        // And a piece of a wall put in the air six kilometres from the
+        // camera, where the tree is in cells of four metres and more: it
+        // is a cell of the tree there, as soon as the streamer has been
+        // told. (`edit::EditLayer::put`. Cells larger than a chunk took
+        // no note of voxels changed one by one: this said "nothing within
+        // 96 voxels of it", and the wall was in the tree at no distance
+        // again once the tree about it had been made coarse - a streamer
+        // looks again only into cells that have something.)
+        let before = streamer.stats().rebuilt.load(Relaxed);
+        let t1 = std::time::Instant::now();
+        let (vx, vz) = (((eye[0] + 6000.0) * near_units) as i64, ((eye[2] + 40.0) * near_units) as i64);
+        let top = ((eye[1] + 4000.0) * near_units) as i64;
+        let under = (0..top).rev().step_by(4).find(|&y| edits.voxel([vx, y, vz]) != 0).unwrap_or(0);
+        let wall = [vx, under + (40.0 * near_units) as i64, vz];
+        edits.edit(|layer| {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    layer.set([wall[0] + dx, wall[1] + dy, wall[2]], stone);
+                }
+            }
+        });
+        let (lo, hi) = voxel_engine::edit::Edited::reach(wall, [wall[0] + 2, wall[1] + 2, wall[2]]);
+        streamer.rebuild(0, lo, hi);
+        settle("a piece of wall put in the air six kilometres off", t1, before);
+        let clear = streamer.clearance_vox([wall[0] as f64 + 1.5, wall[1] as f64 + 1.5, wall[2] as f64 + 0.5]);
+        far_wall = Some(clear);
         // (LV_TEST_ROUND_TRIP) And a place changed many times over while
         // its detail is still coming in - liquid rising in a pit as the
         // camera arrives: the camera goes off 300 m and comes back, and
@@ -1973,6 +2066,14 @@ fn stream_test(
                 log::error!("{name} tree: streamed differs from fresh build: {e}");
             }
         }
+    }
+    match far_wall {
+        Some(clear) if clear > 0.0 => {
+            log::error!("the wall six kilometres off is no cell of the streamed tree: nothing within {clear} voxels of it");
+            ok = false;
+        }
+        Some(_) => log::info!("the wall six kilometres off is a cell of the streamed tree"),
+        None => {}
     }
     anyhow::ensure!(ok, "stream test failed");
     Ok(())

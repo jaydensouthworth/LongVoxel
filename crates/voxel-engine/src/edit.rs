@@ -168,6 +168,9 @@ struct EditChunk {
     one: u8,
     /// What each is, `x + 16 (y + 16 z)`, once they differ.
     mats: Option<Box<[u8; 4096]>>,
+    /// How many of the changed voxels are something (not taken away):
+    /// see [`EditLayer::put`].
+    put: u16,
 }
 
 impl EditChunk {
@@ -228,6 +231,21 @@ pub struct EditLayer {
     /// By level: the blocks of 16 * 4^level voxels that hold a changed
     /// voxel.
     index: [HashSet<[i64; 3], Keyed>; LEVELS],
+    /// By level: for each block of 16 * 4^level voxels, how many chunks
+    /// in it hold a voxel that was put in one by one - made something,
+    /// where a shape or the world beneath may have nothing. A cell of
+    /// any size that holds one is a cell with something in it
+    /// (`Edited::sample_block`): a wall built in the air is there from
+    /// as far as its cell is drawn, and the streamer, which looks again
+    /// only into cells that have something, finds it when the camera
+    /// comes. (Cells larger than a chunk took no note of voxels changed
+    /// one by one: such a wall, once the tree about it had been made
+    /// coarse, was not in the tree at any distance again.)
+    ///
+    /// Counted, not noted: where water has run through, or rubble has
+    /// been dug away again, nothing is left of it - the same layer is
+    /// the same world, however it came to be.
+    put: [HashMap<[i64; 3], u32, Keyed>; LEVELS],
     ops: Vec<Op>,
     /// By level: the shapes no larger than that level's blocks (and
     /// larger than the level's below), by the blocks they are in.
@@ -265,13 +283,78 @@ impl EditLayer {
     }
 
     /// Make the voxel at `p` be `mat` (0: nothing).
+    /// The chunk `key` has come to hold a voxel that was put in, or has
+    /// lost its last: every block it is in is told.
+    fn put_crossed(&mut self, key: [i64; 3], has: bool) {
+        let mut k = key;
+        for level in self.put.iter_mut() {
+            if has {
+                *level.entry(k).or_insert(0) += 1;
+            } else {
+                match level.get_mut(&k) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        level.remove(&k);
+                    }
+                }
+            }
+            k = k.map(|v| v.div_euclid(4));
+        }
+    }
+
+    /// What a voxel put in one by one somewhere in the cube at `origin`
+    /// is made of, if there is one (`size`: 16 * 4^n voxels, the cube
+    /// aligned to it): of those in it, the first by where it is - the
+    /// lowest block of each smaller size in z, then y, then x, and in its
+    /// chunk the first voxel likewise. (By where, and not by when it was
+    /// put: the same layer answers the same.)
+    pub fn put_in(&self, origin: [i64; 3], size: i64) -> Option<u8> {
+        let mut l = level_of(size)?;
+        let mut k = origin.map(|v| v.div_euclid(size));
+        if !self.put[l].contains_key(&k) {
+            return None;
+        }
+        while l > 0 {
+            l -= 1;
+            let base = k.map(|v| v * 4);
+            let mut found = None;
+            'find: for z in 0..4 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let c = [base[0] + x, base[1] + y, base[2] + z];
+                        if self.put[l].contains_key(&c) {
+                            found = Some(c);
+                            break 'find;
+                        }
+                    }
+                }
+            }
+            k = found?;
+        }
+        let chunk = self.chunks.get(&k)?;
+        for (row, &bits) in chunk.set.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let x = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let m = chunk.mat(x + 16 * row);
+                if m != 0 {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
     pub fn set(&mut self, p: [i64; 3], mat: u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));
         let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
         let chunk = self
             .chunks
             .entry(key)
-            .or_insert_with(|| Box::new(EditChunk { set: [0; 256], one: mat, mats: None }));
+            .or_insert_with(|| Box::new(EditChunk { set: [0; 256], one: mat, mats: None, put: 0 }));
+        let at = l[0] + 16 * (l[1] + 16 * l[2]);
+        let was_put = (chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0 && chunk.mat(at) != 0;
         if chunk.mats.is_none() && chunk.one != mat {
             if chunk.any() {
                 chunk.mats = Some(Box::new([chunk.one; 4096]));
@@ -281,7 +364,13 @@ impl EditLayer {
         }
         chunk.set[l[1] + 16 * l[2]] |= 1 << l[0];
         if let Some(m) = chunk.mats.as_mut() {
-            m[l[0] + 16 * (l[1] + 16 * l[2])] = mat;
+            m[at] = mat;
+        }
+        let had = chunk.put > 0;
+        chunk.put = chunk.put + (mat != 0) as u16 - was_put as u16;
+        let has = chunk.put > 0;
+        if had != has {
+            self.put_crossed(key, has);
         }
         let mut k = key;
         for level in self.index.iter_mut() {
@@ -599,11 +688,14 @@ impl EditLayer {
             match shape.cover(o, o.map(|v| v + CHUNK - 1)) {
                 Cover::None => continue,
                 Cover::All => {
-                    self.chunks.remove(&key);
+                    if self.chunks.remove(&key).is_some_and(|c| c.put > 0) {
+                        self.put_crossed(key, false);
+                    }
                     gone = true;
                 }
                 Cover::Some => {
                     let chunk = self.chunks.get_mut(&key).unwrap();
+                    let had = chunk.put > 0;
                     for z in 0..16 {
                         for y in 0..16 {
                             let mut row = chunk.set[y + 16 * z];
@@ -611,12 +703,17 @@ impl EditLayer {
                                 let x = row.trailing_zeros() as usize;
                                 row &= row - 1;
                                 if shape.holds([o[0] + x as i64, o[1] + y as i64, o[2] + z as i64]) {
+                                    chunk.put -= (chunk.mat(x + 16 * (y + 16 * z)) != 0) as u16;
                                     chunk.set[y + 16 * z] &= !(1 << x);
                                 }
                             }
                         }
                     }
-                    if !chunk.any() {
+                    let (has, any) = (chunk.put > 0, chunk.any());
+                    if had && !has {
+                        self.put_crossed(key, false);
+                    }
+                    if !any {
                         self.chunks.remove(&key);
                         gone = true;
                     }
@@ -709,6 +806,7 @@ impl EditLayer {
                     continue;
                 }
                 let chunk = self.chunks.get_mut(&key).unwrap();
+                let had = chunk.put > 0;
                 for z in 0..16usize {
                     for y in 0..16usize {
                         let wy = o[1] + y as i64;
@@ -721,10 +819,14 @@ impl EditLayer {
                             row &= row - 1;
                             let m = chunk.mat(x + 16 * (y + 16 * z));
                             if (m == 0 || m == mat) && shape.holds([o[0] + x as i64, wy, o[2] + z as i64]) {
+                                chunk.put -= (m != 0) as u16;
                                 chunk.set[y + 16 * z] &= !(1 << x);
                             }
                         }
                     }
+                }
+                if had && chunk.put == 0 {
+                    self.put_crossed(key, false);
                 }
                 // (a block with nothing left set stays noted as changed:
                 // no harm, it is looked into and found as the shapes
@@ -1004,10 +1106,18 @@ impl VoxelSource for Edited {
                     mats[bit as usize] = which;
                 }
             }
-            // (voxels changed one by one are nothing to a cell larger
-            // than a chunk: a change that small is nothing at the
-            // distance such a cell is drawn from. A shape is laid over
-            // cells of every size, above.)
+            // (A cell larger than a chunk: voxels taken away one by one
+            // are nothing to it - a change that small is nothing at the
+            // distance such a cell is drawn from, and what stood there
+            // stands in the cell yet. A voxel put in is a cell with
+            // something in it at every size: `EditLayer::put`. A shape is
+            // laid over cells of every size, above.)
+            else if (mask >> bit) & 1 == 0 {
+                if let Some(m) = layer.put_in(o, cell_vox) {
+                    mask |= 1u64 << bit;
+                    mats[bit as usize] = m;
+                }
+            }
         }
         mask
     }
@@ -1369,5 +1479,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the cell of `cell` voxels that holds `at` is, in the block
+    /// of 64 such cells it is asked about with: its material, or nothing.
+    fn cell_at(w: &Edited, at: [i64; 3], cell: i64) -> Option<u8> {
+        let block = 4 * cell;
+        let o = at.map(|v| v.div_euclid(block) * block);
+        let (mut mats, mut n) = ([0u8; 64], [0f32; 3]);
+        let m = w.sample_block(o, cell, &mut mats, &mut n);
+        let c = [0, 1, 2].map(|a| (at[a] - o[a]).div_euclid(cell));
+        let bit = (c[0] + 4 * c[1] + 16 * c[2]) as usize;
+        ((m >> bit) & 1 == 1).then(|| mats[bit])
+    }
+
+    /// A voxel put in by itself is a cell with something in it at every
+    /// size of cell - and when it has been taken away again, nothing is
+    /// left of it at any. (Cells larger than a chunk took no note of
+    /// voxels changed one by one: a wall built in the air was no cell of
+    /// four metres, and a streamer that had once made the tree coarse
+    /// about it never looked there again.)
+    #[test]
+    fn a_voxel_put_in_the_air_is_a_cell_at_every_size() {
+        let w = world();
+        // three voxels of a wall, forty metres up, far from anything else
+        let at = [5000i64, 640, -3000];
+        w.edit(|l| (0..3).for_each(|x| l.set([at[0] + x, at[1], at[2]], 9)));
+        for cell in [1i64, 4, 16, 64, 256, 1024, 4096, 16384] {
+            assert_eq!(cell_at(&w, at, cell), Some(9), "cells of {cell} voxels");
+            let block = 4 * cell;
+            assert_eq!(w.classify(at.map(|v| v.div_euclid(block) * block), block), RegionClass::Mixed);
+        }
+        // a cell beside it is as empty as it was
+        assert_eq!(cell_at(&w, [at[0] + 300, at[1], at[2]], 64), None);
+        // one of the three taken away: the others are there still
+        w.edit(|l| l.set(at, 0));
+        assert_eq!((cell_at(&w, at, 1), cell_at(&w, at, 64), cell_at(&w, at, 4096)), (None, Some(9), Some(9)));
+        // all of them: nothing, at any size
+        w.edit(|l| (1..3).for_each(|x| l.set([at[0] + x, at[1], at[2]], 0)));
+        for cell in [1i64, 4, 16, 64, 256, 1024, 4096, 16384] {
+            assert_eq!(cell_at(&w, at, cell), None, "cells of {cell} voxels, the wall gone");
+        }
+        assert!(w.read(|l| l.put.iter().all(|level| level.is_empty())));
+    }
+
+    /// Voxels put in that a shape made since has taken for its own are
+    /// counted out with the rest of what is forgotten of them.
+    #[test]
+    fn what_a_shape_takes_over_is_no_longer_counted_as_put_in() {
+        let w = world();
+        let at = [5000i64, 640, -3000];
+        w.edit(|l| {
+            l.set(at, 9);
+            l.set([at[0] + 200, at[1], at[2]], 7);
+        });
+        // a hollow about the first far larger than is kept voxel by voxel
+        w.edit(|l| l.fill_sphere(at.map(|v| v as f64), 60.0, 0));
+        assert!(w.read(|l| l.size().2) >= 1, "it is kept as a shape");
+        assert_eq!(cell_at(&w, at, 64), None);
+        assert_eq!(cell_at(&w, [at[0] + 200, at[1], at[2]], 64), Some(7), "the one outside it stands");
+        assert_eq!(cell_at(&w, at, 1024), None, "the cell of 64 m about the hollow holds nothing put in");
+        assert_eq!(cell_at(&w, at, 4096), Some(7), "... and the one they share holds the one that stands");
+        w.edit(|l| l.set([at[0] + 200, at[1], at[2]], 0));
+        assert!(w.read(|l| l.put.iter().all(|level| level.is_empty())));
+    }
+
+    /// The same layer answers the same, however it came to be: what a
+    /// large cell is said to hold goes by where the voxels in it are,
+    /// not by the order they were put in, nor by what was once there.
+    #[test]
+    fn what_a_large_cell_holds_goes_by_where_and_not_by_when() {
+        let (p1, p2, p3) = ([5000i64, 640, -3000], [5040i64, 700, -2990], [5020i64, 650, -2995]);
+        let a = world();
+        a.edit(|l| {
+            l.set(p1, 9);
+            l.set(p2, 7);
+        });
+        let b = world();
+        b.edit(|l| {
+            l.set(p2, 7);
+            l.set(p3, 4); // (water, say, that has since run on)
+            l.set(p1, 9);
+            l.set(p3, 0);
+        });
+        for cell in [64i64, 256, 1024, 4096] {
+            assert_eq!(cell_at(&a, p1, cell), cell_at(&b, p1, cell), "cells of {cell} voxels");
+            assert!(cell_at(&a, p1, cell).is_some());
+        }
+        let counts = |w: &Edited| {
+            w.read(|l| {
+                l.put
+                    .iter()
+                    .map(|level| {
+                        let mut all: Vec<_> = level.iter().map(|(k, n)| (*k, *n)).collect();
+                        all.sort_unstable();
+                        all
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(counts(&a), counts(&b));
     }
 }
