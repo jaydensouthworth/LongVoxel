@@ -1,0 +1,4 @@
+// The alpine test scene. Every part of it is still made by its own code (voxel-app, alpine_content.rs),
+// asked for here by name; each becomes rows of this folder in its turn (docs/design/scene-and-entities.md).
+(format: 1, name: "alpine", role: Scene, needs: ["alpine"],
+ layers: [Made(by: "alpine:scene", with: (seed: 1337, depth: 10))])

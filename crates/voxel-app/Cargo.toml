@@ -11,6 +11,9 @@ path = "src/main.rs"
 [dependencies]
 voxel-engine = { path = "../voxel-engine" }
 voxel-sim = { path = "../voxel-sim" }
+voxel-scene = { path = "../voxel-scene" }
+# (for the parameters of the test scene's registered code: alpine_content.rs)
+serde = { version = "1", features = ["derive"] }
 ash.workspace = true
 gpu-allocator.workspace = true
 bytemuck.workspace = true

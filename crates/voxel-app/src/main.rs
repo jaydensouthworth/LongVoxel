@@ -1,5 +1,6 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
+mod alpine_content;
 mod governor;
 mod scene_sim;
 mod viewer;
@@ -14,26 +15,26 @@ use anyhow::Result;
 use glam::Vec3;
 use std::sync::Arc;
 use voxel_engine::alpine::AlpineSource;
-use voxel_engine::atmosphere::Environment;
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::{GpuWorld, UPLOAD_SEGMENT};
 use voxel_engine::headless::{save_png, HeadlessRenderer};
 use voxel_engine::material::MaterialRegistry;
-use voxel_engine::renderer::{PassTimes, WorldInfo};
+use voxel_engine::renderer::PassTimes;
 use voxel_engine::source::VoxelSource;
 use voxel_engine::stream::{StreamInit, Streamer, TreeDesc};
 use voxel_engine::types::{Camera, FrameSetup};
 use voxel_engine::world::{build_world, compare_trees, empty_when_refined, BuildParams, World};
 use voxel_engine::VOXEL_SIZE_M;
-
-const FAR_VOXEL_M: f64 = 16.0;
-const FAR_DEPTH: u32 = 9;
+use voxel_scene::{OpenOptions, Overrides, Project, Registry, Scene};
 
 struct Args {
     width: u32,
     height: u32,
     out: std::path::PathBuf,
     frames: u32,
+    /// `--scene <name|path>`: the scene to open - one of the project's by
+    /// its name, or a scene file.
+    scene: String,
     pos: Option<Vec3>,
     /// Camera position, when not the point the world was built around
     /// (the streamer brings the detail there).
@@ -42,8 +43,13 @@ struct Args {
     agl: Option<f32>,
     yaw_deg: f32,
     pitch_deg: f32,
-    depth: u32,
-    seed: i32,
+    /// Was the way the camera looks said (`--yaw`, `--pitch`, `--vista`)?
+    /// If not, it looks as the scene's start view does.
+    yaw_said: bool,
+    pitch_said: bool,
+    /// `--depth`, `--seed`: the alpine scene's, where said.
+    depth: Option<u32>,
+    seed: Option<i32>,
     lod_bias: f32,
     debug: f32,
     beam: bool,
@@ -75,10 +81,12 @@ struct Args {
     bench_secs: f32,
     yaw_sweep: bool,
     probe: bool,
-    sun_az: f32,
-    sun_el: f32,
+    /// `--sun-az`, `--sun-el`, `--haze`, `--exposure`: over the scene's
+    /// own, where said.
+    sun_az: Option<f32>,
+    sun_el: Option<f32>,
     haze: Option<f32>,
-    exposure: f32,
+    exposure: Option<f32>,
     light_budget: u32,
     no_ts: bool,
     path: Option<String>,
@@ -168,13 +176,19 @@ fn parse_args() -> Args {
         height: 1440,
         out: "out.png".into(),
         frames: 48,
+        scene: "alpine".into(),
         pos: None,
         view_pos: None,
         agl: None,
+        // (stand-ins until the scene is read: unless `--yaw` or `--pitch`
+        // says otherwise the camera looks as the scene's start view does -
+        // the alpine scene's, these two)
         yaw_deg: 180.0,
         pitch_deg: -6.0,
-        depth: 10,
-        seed: 1337,
+        yaw_said: false,
+        pitch_said: false,
+        depth: None,
+        seed: None,
         lod_bias: 1.0,
         debug: 0.0,
         beam: false,
@@ -197,10 +211,10 @@ fn parse_args() -> Args {
         bench_secs: 0.0,
         yaw_sweep: false,
         probe: false,
-        sun_az: 125.0,
-        sun_el: 34.0,
+        sun_az: None,
+        sun_el: None,
         haze: None,
-        exposure: 1.0,
+        exposure: None,
         light_budget: 1 << 17,
         no_ts: false,
         path: None,
@@ -251,13 +265,20 @@ fn parse_args() -> Args {
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
             "--frames" => a.frames = val().parse().unwrap(),
+            "--scene" => a.scene = val(),
             "--pos" => a.pos = Some(vec3(val())),
             "--view-pos" => a.view_pos = Some(vec3(val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
-            "--yaw" => a.yaw_deg = val().parse().unwrap(),
-            "--pitch" => a.pitch_deg = val().parse().unwrap(),
-            "--depth" => a.depth = val().parse().unwrap(),
-            "--seed" => a.seed = val().parse().unwrap(),
+            "--yaw" => {
+                a.yaw_deg = val().parse().unwrap();
+                a.yaw_said = true;
+            }
+            "--pitch" => {
+                a.pitch_deg = val().parse().unwrap();
+                a.pitch_said = true;
+            }
+            "--depth" => a.depth = Some(val().parse().unwrap()),
+            "--seed" => a.seed = Some(val().parse().unwrap()),
             "--lod-bias" => a.lod_bias = val().parse().unwrap(),
             "--debug" => a.debug = val().parse().unwrap(),
             "--beam" => a.beam = true,
@@ -288,10 +309,10 @@ fn parse_args() -> Args {
             "--quick-start" => a.quick_start = Some(true),
             "--full-start" => a.quick_start = Some(false),
             "--exit-after" => a.exit_after_s = val().parse().unwrap(),
-            "--sun-az" => a.sun_az = val().parse().unwrap(),
-            "--sun-el" => a.sun_el = val().parse().unwrap(),
+            "--sun-az" => a.sun_az = Some(val().parse().unwrap()),
+            "--sun-el" => a.sun_el = Some(val().parse().unwrap()),
             "--haze" => a.haze = Some(val().parse().unwrap()),
-            "--exposure" => a.exposure = val().parse().unwrap(),
+            "--exposure" => a.exposure = Some(val().parse().unwrap()),
             "--light-budget" => a.light_budget = val().parse().unwrap(),
             "--no-ts" => a.no_ts = true,
             "--path" => a.path = Some(val()),
@@ -343,6 +364,7 @@ fn parse_args() -> Args {
                 a.vista = true;
                 a.yaw_deg = 225.0;
                 a.pitch_deg = -6.0;
+                (a.yaw_said, a.pitch_said) = (true, true);
                 a.bench_agl = VISTA_AGL_M;
             }
             "--stream-test" => a.stream_test = Some(vec3(val())),
@@ -355,86 +377,61 @@ fn parse_args() -> Args {
     a
 }
 
-/// A world from the disk cache, if it is there. `asked`: everything the
-/// build is asked for, as text (what tells this world from another of its
-/// kind).
-fn load_cached(asked: &str, what: &str) -> Option<World> {
-    if std::env::var_os("LV_WORLD_HASH").is_some() {
-        return None; // (diagnostic: build afresh, and say what was built)
+/// The scene asked for (`--scene`): one of a project's by its name, or a
+/// scene file. The project is the folder that holds `project.ron`: for a
+/// file, the one it is in; for a name, the one this program is in - or,
+/// run from somewhere a copy of it was put, the one it is run in.
+fn find_scene(asked: &str) -> Result<(Project, std::path::PathBuf)> {
+    let as_file = std::path::Path::new(asked);
+    if as_file.extension().is_some() || as_file.components().count() > 1 {
+        anyhow::ensure!(as_file.is_file(), "--scene {asked}: no such file");
+        return Ok((Project::find(as_file)?, as_file.to_path_buf()));
     }
-    let file = voxel_engine::cache::slot_path(what, asked);
-    let key = voxel_engine::cache::content_key(asked);
-    let t = std::time::Instant::now();
-    let w = voxel_engine::cache::load(&file, key).ok()?;
-    log::info!(
-        "loaded cached {what} world ({} nodes) in {:.1} s",
-        w.nodes.len(),
-        t.elapsed().as_secs_f32()
-    );
-    Some(w)
+    let project = std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|exe| Project::find(&exe))
+        .or_else(|_| Project::find(&std::env::current_dir()?))?;
+    let file = project.scene(asked);
+    anyhow::ensure!(file.is_file(), "--scene {asked}: the project at {} has no {}", project.root.display(), file.display());
+    Ok((project, file))
 }
 
-/// Load a world from the disk cache, or build and cache it.
-fn cached_world(
-    asked: &str,
-    what: &str,
-    source: &dyn VoxelSource,
-    params: &BuildParams,
-    registry: &MaterialRegistry,
-) -> World {
-    let file = voxel_engine::cache::slot_path(what, asked);
-    let key = voxel_engine::cache::content_key(asked);
-    let t = std::time::Instant::now();
-    match load_cached(asked, what) {
-        Some(w) => w,
-        None => {
-            log::info!("generating {what} world...");
-            let w = match voxel_engine::world::try_build_world(source, params, registry) {
-                Ok(w) => w,
-                Err(e) => {
-                    // (given up before the machine ran out of memory)
-                    log::error!("{what} world not built: {e}");
-                    std::process::exit(2);
-                }
-            };
-            let built = t.elapsed().as_secs_f32();
-            if std::env::var_os("LV_WORLD_HASH").is_some() {
-                // (diagnostic: a number that is the same for the same
-                // world, whatever built it - for a change to a generator
-                // that is meant to change nothing)
-                let fnv = |bytes: &[u8]| {
-                    bytes.chunks(8).fold(0xcbf29ce484222325u64, |h, c| {
-                        let mut b = [0u8; 8];
-                        b[..c.len()].copy_from_slice(c);
-                        (h ^ u64::from_le_bytes(b)).wrapping_mul(0x100000001b3)
-                    })
-                };
-                log::info!(
-                    "{what} world: nodes {:016x}, materials {:016x}, normals {:016x}",
-                    fnv(bytemuck::cast_slice(&w.nodes)),
-                    fnv(bytemuck::cast_slice(&w.materials_packed)),
-                    fnv(bytemuck::cast_slice(&w.normals_packed))
-                );
-            }
-            match voxel_engine::cache::save(&w, &file, key) {
-                Ok(bytes) => log::info!(
-                    "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",
-                    file.display(),
-                    bytes as f64 / 1e6,
-                    t.elapsed().as_secs_f32() - built
-                ),
-                Err(e) => log::warn!("{what} world cache save failed: {e}"),
-            }
-            let (old, bytes) = voxel_engine::cache::legacy_files();
-            if old > 0 {
-                log::info!(
-                    "{old} cache files of the old layout ({:.0} GB) are no longer read: `rm .cache/world_*.bin` frees them",
-                    bytes as f64 / 1e9
-                );
-            }
-            w
-        }
+/// What the command line says over the scene's own files.
+fn overrides(args: &Args) -> Result<Overrides> {
+    let mut over = Overrides {
+        // (--pos: the world is built around it, and the camera starts there)
+        anchor: args.pos.map(|p| p.to_array()),
+        no_far: args.no_far,
+        ..Default::default()
+    };
+    // The alpine scene's own flags: the layer its maker makes, made as
+    // they ask. (Said of a scene that has no such layer, they are noted
+    // and do nothing.)
+    if args.seed.is_some() || args.depth.is_some() || args.no_placed || args.scene_forest || args.no_forest {
+        over.replace.push((
+            alpine_content::MAKER.into(),
+            alpine_content::made(args.seed, args.depth, args.no_placed, args.scene_forest, args.no_forest)?,
+        ));
     }
+    // The sun, the air and the exposure, on whichever entity of the scene
+    // carries each. (As Rust writes a float it reads back the same.)
+    let mut set = |carrier: &str, kind: &str, field: &str, value: Option<f32>| {
+        if let Some(v) = value {
+            over.set.push((carrier.into(), kind.into(), field.into(), format!("{v:?}")));
+        }
+    };
+    set("?Sun", "Sun", "azimuth_deg", args.sun_az);
+    set("?Sun", "Sun", "elevation_deg", args.sun_el);
+    set("?Air", "Air", "haze", args.haze);
+    set("?Spawn", "View", "exposure", args.exposure);
+    Ok(over)
+}
+
+/// The alpine scene's own source, for the tests and switches that are
+/// that scene's: they ask it of its forest and its lake, which no other
+/// scene has.
+fn alpine_of<'a>(src: &'a Option<Arc<AlpineSource>>, what: &str) -> Result<&'a AlpineSource> {
+    src.as_deref().ok_or_else(|| anyhow::anyhow!("{what} is the alpine scene's own: this scene is not made of its ground"))
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -2673,14 +2670,26 @@ fn main() -> Result<()> {
         return sheet_bench();
     }
 
-    let near_src = Arc::new(AlpineSource::new(args.seed as u64));
-    let registry = voxel_engine::alpine::materials();
-    let size_vox = 4i64.pow(args.depth);
+    // The scene, opened from its file. What its layers may name is what
+    // is registered here: the engine's own, and the alpine test scene's
+    // code, which still makes every part of that scene (alpine_content.rs).
+    let mut code = Registry::core();
+    alpine_content::register(&mut code);
+    let (project, scene_file) = find_scene(&args.scene)?;
+    let scene = Scene::read(&scene_file, &code, &overrides(&args)?)?;
+    for note in scene.notes() {
+        log::warn!("{}: {note}", scene_file.display());
+    }
+    // (the alpine scene's own source, for what is that scene's alone)
+    let near_src = scene.content::<AlpineSource>();
+    let registry = scene.materials().clone();
+    let size_vox = 4i64.pow(scene.frame().depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
 
     if args.probe {
         // grid of ground height / forest density around world center,
         // for choosing camera and tour positions
+        let near_src = alpine_of(&near_src, "--probe")?;
         let c = world_m as f64 * 0.5;
         for dz in (-16..=16).step_by(2) {
             let mut row = String::new();
@@ -2695,36 +2704,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let fov_y = 60f32.to_radians();
+    // The ground under a place, as the scene's generator says it (how
+    // finely it is asked is part of the question).
+    let ground = scene.terrain()?;
+    let height = |x: f64, z: f64, step_m: f64, what: &str| -> Result<f64> {
+        let ground = ground.as_ref().ok_or_else(|| anyhow::anyhow!("{what}: this scene's ground says nothing of its height"))?;
+        Ok(ground.height_m(x, z, step_m))
+    };
+
+    let fov_y = scene.start().fov_deg.to_radians();
     let pix_angle = 2.0 * (fov_y * 0.5).tan() / args.height as f32;
-    let pos = args.pos.unwrap_or_else(|| {
-        // spawn above the most forested spot near world center: the test
-        // scene must start where the stress content is
-        let c = world_m as f64 * 0.5;
-        let mut best = (c, c, f64::MIN);
-        for dz in -14..=14 {
-            for dx in -14..=14 {
-                let (x, z) = (c + dx as f64 * 220.0, c + dz as f64 * 220.0);
-                let h = near_src.height_m(x, z, 2.0).0;
-                let d = near_src.forest_density(x, z, h);
-                let score = d * 3.0 - (h - 1350.0).abs() / 1500.0;
-                if score > best.2 {
-                    best = (x, z, score);
-                }
-            }
-        }
-        let y = near_src.height_m(best.0, best.1, 0.1).0 as f32 + 24.0;
-        log::info!("auto spawn: {:.0},{:.0},{:.0}", best.0, y, best.1);
-        Vec3::new(best.0 as f32, y, best.1 as f32)
-    });
-    // what the scene has besides voxels: placed from its spawn point
+    // where the world is built around: --pos, or where the scene starts
+    // (for the alpine scene, a place its maker looks for: above the most
+    // forested spot near the world's centre)
+    let pos = Vec3::from(scene.anchor());
+    // what the scene has besides voxels
     let effects = if args.no_effects {
         voxel_engine::effects::Effects::default()
     } else {
-        voxel_engine::alpine_effects::alpine_effects(
-            &near_src,
-            [pos.x as f64, pos.y as f64, pos.z as f64],
-        )
+        scene.effects().clone()
     };
     // (--gen-bias: the size on screen, in pixels, of the voxels the
     // world is generated down to around its build point. SMALLER IS
@@ -2738,12 +2736,20 @@ fn main() -> Result<()> {
         );
     }
     let gen_angle = (pix_angle * args.gen_bias) as f64;
-    // the scene's guided tour, and (--tour-stop) one stop of it to stand at
-    let tour = voxel_engine::alpine_effects::alpine_tour(
-        &near_src,
-        [pos.x as f64, pos.y as f64, pos.z as f64],
-    );
+    // the scene's guided tour, if it has one, and (--tour-stop) one stop
+    // of it to stand at
+    let tour = scene
+        .content::<Vec<voxel_engine::alpine_effects::TourStop>>()
+        .map(|tour| (*tour).clone())
+        .unwrap_or_default();
     let mut args = args;
+    // (the camera looks as the scene's start view does, unless told)
+    if !args.yaw_said {
+        args.yaw_deg = scene.start().yaw_deg;
+    }
+    if !args.pitch_said {
+        args.pitch_deg = scene.start().pitch_deg;
+    }
     if let Some(stop) = args.tour_stop.and_then(|n| tour.get(n.wrapping_sub(1))) {
         log::info!(
             "tour stop: {} (--view-pos {:.1},{:.1},{:.1} --yaw {:.1} --pitch {:.1})",
@@ -2758,10 +2764,10 @@ fn main() -> Result<()> {
     let cam_pos = {
         let mut p = args.view_pos.unwrap_or(pos);
         if let Some(agl) = args.agl {
-            p.y = near_src.height_m(p.x as f64, p.z as f64, 0.1).0 as f32 + agl;
+            p.y = height(p.x as f64, p.z as f64, 0.1, "--agl")? as f32 + agl;
         }
         if args.vista {
-            p.y = near_src.height_m(p.x as f64, p.z as f64, 0.1).0 as f32 + VISTA_AGL_M;
+            p.y = height(p.x as f64, p.z as f64, 0.1, "--vista")? as f32 + VISTA_AGL_M;
         }
         p
     };
@@ -2779,189 +2785,29 @@ fn main() -> Result<()> {
         && !args.no_stream
         && args.stream_test.is_none()
         && args.quick_start.unwrap_or(args.view && args.bench_secs <= 0.0);
-    let quick_angle = gen_angle * args.quick_bias as f64;
-    // (what a quick start has yet to build, and how much room each tree
-    // will want once it is all there)
-    let mut deferred: Vec<voxel_engine::cache::Deferred> = Vec::new();
-    // The same scene four times coarser has 1/12.5 of the nodes and
-    // materials, twice coarser 1/3.5 (2026-12-08): about the square of
-    // it, as for anything that is mostly a surface. A little over, here:
-    // too little room and the streamer goes without detail (it says so).
-    let quick_growth = (args.quick_bias as f64).powf(1.85) * 1.05;
-    let near_asked = |angle: f64| {
-        format!(
-            "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
-            args.seed, args.depth, angle, pos.x, pos.y, pos.z,
-            if args.no_placed {
-                "|scene alone"
-            } else if args.scene_forest {
-                "|scene forest"
-            } else if args.no_forest {
-                "|placed, no forest"
-            } else {
-                "|placed"
-            }
-        )
-    };
-    let near_params = |angle: f64| BuildParams {
-        depth: args.depth,
-        anchor_vox: [
-            (pos.x / VOXEL_SIZE_M) as f64,
-            (pos.y / VOXEL_SIZE_M) as f64,
-            (pos.z / VOXEL_SIZE_M) as f64,
-        ],
-        gen_angle: angle,
-        prefabs: None,
-    };
-    // The near world: the scene's ground alone, with everything that
-    // stands on it - its forest, its boulders - placed through the
-    // engine's placement layer, which makes every coarser view of them.
-    // (`--scene-forest`: the forest as the scene's own source draws it,
-    // stand-ins and all, to compare; `--no-placed`: that, and nothing
-    // placed. The far tree, beyond the near one's 32 km, is still the
-    // scene's own.)
-    let scene_src: Arc<dyn VoxelSource + Send + Sync> = if args.no_placed {
-        near_src.clone()
-    } else if !args.scene_forest {
-        Arc::new(voxel_engine::alpine_place::compose_all(args.seed as u64, !args.no_forest))
-    } else {
-        Arc::new(voxel_engine::alpine_place::compose(near_src.clone()))
-    };
+    // The scene's trees, from the cache or built (voxel-scene, scene.rs):
+    // the near one of its voxel stack, and the far one if its world has
+    // one and `--no-far` does not say otherwise. (For the alpine scene
+    // the stack is its ground with everything that stands on it placed
+    // through the engine's placement layer - or, by `--scene-forest` and
+    // `--no-placed`, as its own source draws it: alpine_content.rs.)
+    let t_world = std::time::Instant::now();
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: project.cache_dir.clone(),
+        gen_angle,
+        quick: may_quick.then_some(args.quick_bias as f64),
+    })?;
     // ... and over all of it the voxels that have been changed since:
     // what is dug, built or broken in the world. The tree, the simulation
     // and everything else that reads the world read it through this.
-    let edits = Arc::new(voxel_engine::edit::Edited::new(scene_src));
+    let edits = scene.voxels()?;
     let world_src: Arc<dyn VoxelSource + Send + Sync> = edits.clone();
-    let t_world = std::time::Instant::now();
-    let mut world = match load_cached(&near_asked(gen_angle), "near") {
-        Some(w) => w,
-        None if may_quick => {
-            deferred.push(voxel_engine::cache::Deferred {
-                kind: "near",
-                asked: near_asked(gen_angle),
-                instead_of: Some(near_asked(quick_angle)),
-                source: world_src.clone(),
-                params: near_params(gen_angle),
-            });
-            cached_world(
-                &near_asked(quick_angle),
-                "near",
-                world_src.as_ref(),
-                &near_params(quick_angle),
-                &registry,
-            )
-        }
-        None => cached_world(
-            &near_asked(gen_angle),
-            "near",
-            world_src.as_ref(),
-            &near_params(gen_angle),
-            &registry,
-        ),
-    };
-    // (nodes and material bytes each tree will come to)
-    let grown = |quick: bool| if quick { quick_growth } else { 1.0 };
-    let mut room = [
-        world.nodes.len() as f64 * grown(!deferred.is_empty()),
-        world.material_count as f64 * grown(!deferred.is_empty()),
-    ];
+    // (what a quick start has yet to build - `deferred` - and how much
+    // room each tree will want once it is all there)
+    let (mut world, trees, far_root, world_info, room, deferred) =
+        (built.world, built.trees, built.far_root, built.info, built.room, built.deferred);
     // (the near world's prefabs: a body can be one of them)
     let near_prefabs = world.prefabs.clone();
-    let mut trees = vec![TreeDesc {
-        root: 0,
-        depth: args.depth,
-        source: world_src.clone(),
-        units_per_m: 1.0 / VOXEL_SIZE_M as f64,
-        offset: [0.0; 3],
-        prefabs: world.prefabs.clone(),
-    }];
-
-    // Far field: the same terrain at 16 m voxels over 4194 km, the near
-    // world centred inside it; rays continue there once the near tree has
-    // nothing finer to offer.
-    let far_offset: f64 = (4_194_304.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
-    // Content never rises above these: coarser cells stand taller than the
-    // fine ones they summarise, so leave room for the streamer coarsening.
-    let near_top_vox = world.top_vox() as f32 + 2048.0;
-    let mut far_top = 0.0;
-    let mut far_root = None;
-    let far = if args.no_far {
-        [0.0; 4]
-    } else {
-        let far_src = Arc::new(
-            AlpineSource::with_voxel_size(args.seed as u64, FAR_VOXEL_M)
-                .with_origin_offset(-far_offset * FAR_VOXEL_M, -far_offset * FAR_VOXEL_M),
-        );
-        let far_asked = |angle: f64| {
-            format!(
-                "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-                args.seed, angle, pos.x, pos.y, pos.z, far_offset
-            )
-        };
-        let far_params = |angle: f64| BuildParams {
-            depth: FAR_DEPTH,
-            anchor_vox: [
-                pos.x as f64 / FAR_VOXEL_M + far_offset,
-                pos.y as f64 / FAR_VOXEL_M,
-                pos.z as f64 / FAR_VOXEL_M + far_offset,
-            ],
-            gen_angle: angle,
-            prefabs: None,
-        };
-        let mut far_quick = false;
-        let far_world = match load_cached(&far_asked(gen_angle), "far") {
-            Some(w) => w,
-            None if may_quick => {
-                far_quick = true;
-                deferred.push(voxel_engine::cache::Deferred {
-                    kind: "far",
-                    asked: far_asked(gen_angle),
-                    instead_of: Some(far_asked(quick_angle)),
-                    source: far_src.clone(),
-                    params: far_params(gen_angle),
-                });
-                cached_world(
-                    &far_asked(quick_angle),
-                    "far",
-                    far_src.as_ref(),
-                    &far_params(quick_angle),
-                    &registry,
-                )
-            }
-            None => cached_world(
-                &far_asked(gen_angle),
-                "far",
-                far_src.as_ref(),
-                &far_params(gen_angle),
-                &registry,
-            ),
-        };
-        room[0] += far_world.nodes.len() as f64 * grown(far_quick);
-        room[1] += far_world.material_count as f64 * grown(far_quick);
-        far_top = far_world.top_vox() as f32 + 64.0;
-        let idx = voxel_engine::world::append_world(&mut world, &far_world);
-        far_root = Some(idx);
-        trees.push(TreeDesc {
-            root: idx,
-            depth: FAR_DEPTH,
-            source: far_src,
-            units_per_m: 1.0 / FAR_VOXEL_M,
-            offset: [far_offset, 0.0, far_offset],
-            prefabs: None,
-        });
-        [
-            f32::from_bits(idx),
-            far_offset as f32,
-            (FAR_VOXEL_M / VOXEL_SIZE_M as f64) as f32,
-            1.0,
-        ]
-    };
-    let world_info = WorldInfo {
-        root_size_vox: world.root_size_vox as f32,
-        far,
-        near_top_vox,
-        far_top,
-    };
 
     if let Ok(spec) = std::env::var("LV_REGION") {
         // diagnostic: what does a region hold at each resolution?
@@ -3005,7 +2851,7 @@ fn main() -> Result<()> {
     }
 
     if let (Some(spec), true) = (&args.sheet_truth, std::env::var_os("LV_TOPS_CHECK").is_some()) {
-        return tops_check(spec[0] as f64, spec[1] as f64, world_src, &registry, &near_src);
+        return tops_check(spec[0] as f64, spec[1] as f64, world_src, &registry, alpine_of(&near_src, "LV_TOPS_CHECK")?);
     }
     if let Some(delta) = args.stream_test {
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, args.edit_test.then_some(edits));
@@ -3021,14 +2867,12 @@ fn main() -> Result<()> {
     }
     if args.lake_test > 0.0 {
         let radius = if args.dig > 0.0 { args.dig } else { 8.0 };
-        return lake_test(args.lake_test, radius, args.bodies, &near_src, world_src, edits, &registry, cam_pos);
+        return lake_test(args.lake_test, radius, args.bodies, alpine_of(&near_src, "--lake-test")?, world_src, edits, &registry, cam_pos);
     }
 
-    let mut env = Environment::with_sun_angles(args.sun_az, args.sun_el);
-    if let Some(h) = args.haze {
-        env.haze = h;
-    }
-    env.exposure = args.exposure;
+    // (the scene's sun and air, with what `--sun-az`, `--sun-el`, `--haze`
+    // and `--exposure` said over them)
+    let env = scene.env();
     // (the wind the simulation's gases drift on: the scene's, at a walk -
     // or a light air from the west if it has none)
     let scene_wind = match &effects.wind {
@@ -3147,9 +2991,11 @@ fn main() -> Result<()> {
                 exit_after_s: args.exit_after_s,
                 world: world_info,
                 streaming,
-                ground: {
-                    let src = near_src.clone();
-                    Arc::new(move |x, z| src.height_m(x, z, 1.0).0)
+                ground: match ground.clone() {
+                    Some(ground) => Arc::new(move |x, z| ground.height_m(x, z, 1.0)),
+                    // (a scene whose ground says nothing of its height:
+                    // what flies over it flies as over a plain at 0 m)
+                    None => Arc::new(|_, _| 0.0),
                 },
                 bench_speed: args.bench_speed,
                 bench_agl: args.bench_agl,
@@ -3190,6 +3036,7 @@ fn main() -> Result<()> {
     // simulation in the run.)
     if let Some(over) = std::env::var("LV_SHEET_PLANE").ok().and_then(|v| v.parse::<f64>().ok()) {
         use voxel_engine::sheet::{SheetTile, SHEET_TILE};
+        let near_src = alpine_of(&near_src, "LV_SHEET_PLANE")?;
         let lake = near_src.water_level();
         let v = VOXEL_SIZE_M as f64;
         let level = (((lake + over) / v).round() * v) as f32;
@@ -3238,7 +3085,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(spec) = &args.sheet_truth {
-        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, &near_src, fov_y, world_src.clone(), &registry)?;
+        sheet_truth(spec, &args, &gpu, &mut gpu_world, &mut renderer, &streamer, &edits, alpine_of(&near_src, "--sheet-truth")?, fov_y, world_src.clone(), &registry)?;
         drop(streamer);
         renderer.destroy(&mut gpu);
         gpu_world.destroy(&mut gpu);
@@ -3676,10 +3523,10 @@ fn main() -> Result<()> {
                     let heading = Vec3::new(cy, 0.0, sy);
                     camera.pos += heading * speed * step;
                     let q = camera.pos;
-                    let mut g = near_src.height_m(q.x as f64, q.z as f64, 1.0).0;
+                    let mut g = height(q.x as f64, q.z as f64, 1.0, "--path bench")?;
                     for ahead in [40.0f32, 90.0, 160.0] {
                         let a = q + heading * ahead;
-                        g = g.max(near_src.height_m(a.x as f64, a.z as f64, 1.0).0);
+                        g = g.max(height(a.x as f64, a.z as f64, 1.0, "--path bench")?);
                     }
                     camera.pos.y +=
                         (g as f32 + args.bench_agl - camera.pos.y) * (step * 1.5).min(1.0);
