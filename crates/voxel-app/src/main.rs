@@ -533,10 +533,13 @@ fn spring_test(
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<()> {
-    use voxel_sim::sheet::{SheetConfig, SheetPlugin, Sheeted};
+    use voxel_sim::sheet::Sheeted;
     let (mut sim, library) = scene_sim::build(world_src, registry)?;
+    // (the sheets come with `settling`. Added here a second time as well,
+    // every step of the simulation was two of the sheets' and a spring
+    // poured twice: the figures of e90f235 - 96,000 m3 in two minutes of
+    // a 400 m3/s spring - were of water running at twice its speed.)
     let _settled = scene_sim::settling(&mut sim, edits.clone());
-    sim.add_plugin(SheetPlugin(SheetConfig::default()));
     let breaker = scene_sim::Breaker::new(edits.clone(), registry, library.models.len())?;
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
@@ -1804,6 +1807,21 @@ fn main() -> Result<()> {
             let (n, ms) = v.split_once(':')?;
             Some((n.parse().ok()?, ms.parse().ok()?))
         });
+        // (diagnostic, LV_SEQ=<prefix>:<every>[:<from>]: a picture every
+        // so many frames from frame `from` on, as <prefix>_<frame>.png -
+        // what moves in a picture is judged from a run of them, not from
+        // its last frame; LV_SEQ_CROP=x,y,w,h keeps that much of each)
+        let seq: Option<(String, u32, u32)> = std::env::var("LV_SEQ").ok().and_then(|v| {
+            let mut it = v.split(':');
+            let prefix = it.next()?.to_string();
+            let every: u32 = it.next()?.parse().ok()?;
+            let from: u32 = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+            Some((prefix, every.max(1), from))
+        });
+        let seq_crop: Option<[u32; 4]> = std::env::var("LV_SEQ_CROP").ok().and_then(|v| {
+            let n: Vec<u32> = v.split(',').filter_map(|c| c.parse().ok()).collect();
+            (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]])
+        });
         for i in 0..args.frames.max(1) {
             if let Some(p) = &args.path {
                 if let Some(speed) = p.strip_prefix("bench:") {
@@ -1846,6 +1864,24 @@ fn main() -> Result<()> {
             }
             times.push(frame(&mut renderer, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
+            if let Some((prefix, every, from)) = &seq {
+                if i >= *from && (i - *from) % *every == 0 {
+                    let px = renderer.read_pixels(&gpu)?;
+                    let name = format!("{prefix}_{i:05}.png");
+                    match seq_crop {
+                        Some([x, y, w, h]) => {
+                            let (w, h) = (w.min(args.width - x.min(args.width)), h.min(args.height - y.min(args.height)));
+                            let mut part = Vec::with_capacity((w * h * 4) as usize);
+                            for row in y..y + h {
+                                let a = ((row * args.width + x) * 4) as usize;
+                                part.extend_from_slice(&px[a..a + (w * 4) as usize]);
+                            }
+                            save_png(std::path::Path::new(&name), w, h, &part)?;
+                        }
+                        None => save_png(std::path::Path::new(&name), args.width, args.height, &px)?,
+                    }
+                }
+            }
             wall = std::time::Instant::now();
             if args.debug == 2.0 {
                 // what the rays did, over the second half of the run
