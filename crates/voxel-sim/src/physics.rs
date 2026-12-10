@@ -1860,6 +1860,8 @@ fn extract(world: &mut World) {
         let (Some(pose), Some(prev), Some(sleep)) = (poses.get(e), prevs.get(e), sleeps.get(e)) else { continue };
         snap.bodies.push(BodyPose {
             id: e.index,
+            // (no body is a scene's thing yet: `BodyPose::scene`)
+            scene: 0,
             model: body.model,
             prev: prev.0,
             cur: *pose,

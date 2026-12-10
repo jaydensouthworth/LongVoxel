@@ -1788,6 +1788,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "voxel-ecs"
+version = "0.1.0"
+
+[[package]]
 name = "voxel-engine"
 version = "0.1.0"
 dependencies = [
@@ -1828,6 +1832,7 @@ dependencies = [
  "rayon",
  "ron",
  "serde",
+ "voxel-ecs",
  "voxel-engine",
 ]
 

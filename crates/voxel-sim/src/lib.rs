@@ -37,10 +37,16 @@
 //! interface and material table; the engine does not know this crate
 //! exists. An application joins the two (it hands the renderer the poses
 //! this crate publishes).
+//!
+//! The ECS and the fixed step are a crate of their own, `voxel-ecs`,
+//! which knows nothing of voxels: a scene keeps a world of its own in the
+//! same store. They are handed on here under the names they had when
+//! they were this crate's, so `voxel_sim::ecs::World` and
+//! `voxel_sim::app::Sim` are what they were.
 
-pub mod app;
+pub use voxel_ecs::{app, ecs};
+
 pub mod data;
-pub mod ecs;
 pub mod fluid;
 pub mod fracture;
 pub mod gas;

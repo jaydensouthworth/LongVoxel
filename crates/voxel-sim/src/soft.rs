@@ -425,6 +425,8 @@ fn extract(world: &mut World) {
         for (k, piece) in body.pieces.iter().enumerate() {
             out.0.bodies.push(BodyPose {
                 id: 0x2000_0000 | (e.index << 11) | (k as u32 & 0x7FF),
+                // (no soft thing is a scene's thing yet: `BodyPose::scene`)
+                scene: 0,
                 model: body.model,
                 prev: piece.prev,
                 cur: piece.cur,

@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 rayon.workspace = true
+# (the store the simulation keeps its world in, and the frame its systems
+# run in: handed on as `voxel_sim::ecs` and `voxel_sim::app`, lib.rs)
+voxel-ecs = { path = "../voxel-ecs" }
 voxel-engine = { path = "../voxel-engine" }
 glam.workspace = true
 log.workspace = true

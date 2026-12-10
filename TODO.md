@@ -56,6 +56,22 @@ Put aside by step 4:
   frame's lists to its own body, gas and sheet renderers (the viewer's
   beside its swapchain, a picture's inside `HeadlessRenderer`).
 
+Step 5 is done: the entity store and the frame of a simulation are a
+crate of their own (`crates/voxel-ecs`, on the standard library alone;
+`voxel_sim::ecs` and `voxel_sim::app` are still their names from
+outside), a thing has an id that is not its entity
+(`voxel_ecs::id`: `World::spawn_id`, `World::by_id`), and what the
+simulation publishes of a body has room for one (`BodyPose::scene`).
+
+Put aside by step 5:
+- Every body says `scene: 0`: none is made from a scene's entity until
+  step 8, which has the bodies' extract read the `Id` they carry (and
+  says what the pieces of a soft thing say).
+- `IdMint` begins at one every time: a save read in has to begin the
+  count past the session ids it holds (step 13).
+- `World::kinds_of` gives the kinds as Rust names them; what a scene
+  calls them is the registry's to map (step 6).
+
 Seen while step 4 was measured, and not explained (2026-12-10; the
 numbers are under the step's check 3):
 - One streaming benchmark flight of the new binary took 2.77 ms where
@@ -86,7 +102,8 @@ that go with how threads fall.
 
 1. **Scene format and entity model.** A scene saved and loaded: edits, placed
    things, simulation entities. One entity model for the engine (the ECS is
-   inside `voxel-sim` today): cameras, lights, emitters, placed assets as
+   `voxel-ecs`, and the simulation's world the only one in it as yet):
+   cameras, lights, emitters, placed assets as
    entities, so that an editor has something to list and select. First
    deliverable: the alpine test scene as an engine scene like any other, not
    a scene wired into `main.rs`, `viewer.rs` and `scene_sim.rs`.
