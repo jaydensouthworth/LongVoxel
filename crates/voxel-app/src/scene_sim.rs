@@ -147,9 +147,7 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
     if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
         return;
     }
-    let voxels = world.resource::<voxel_sim::voxels::WorldVoxels>();
-    let mut sheeted = world.resource_mut::<voxel_sim::sheet::Sheeted>();
-    sheeted.spring(&voxels, [at.x as f64, at.y as f64, at.z as f64], m3_s);
+    world.resource_mut::<voxel_sim::sheet::Sheeted>().spring([at.x as f64, at.y as f64, at.z as f64], m3_s);
 }
 
 pub fn puffs(snap: &Snapshot) -> Vec<GasPuff> {
@@ -297,6 +295,9 @@ impl Change {
 /// of each.
 pub fn settling(sim: &mut Sim, edits: Arc<Edited>) -> Arc<std::sync::Mutex<Vec<([i64; 3], [i64; 3])>>> {
     let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // (liquid put into the world is not liquid the world gives: what
+    // looks for lakes under a sheet is told which layer to ask)
+    sim.world.resource_mut::<voxel_sim::voxels::WorldVoxels>().edits = Some(edits.clone());
     sim.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
         edits: edits.clone(),
         // (a piece is ground again a second after it comes to rest, and

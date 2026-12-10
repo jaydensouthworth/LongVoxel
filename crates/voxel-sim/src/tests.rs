@@ -1808,6 +1808,468 @@ mod sheets {
         assert!((top - 10.0).abs() < 0.05, "the pit's water stands at {top} m, the lake at 10");
     }
 
+    /// A hillside rising a voxel for every voxel along x, drawn as a
+    /// source may draw its ground: a skin three cells thick, whatever the
+    /// cells' size, with nothing drawn under it - and said to be earth
+    /// all the same (`buried`).
+    struct Hill;
+    impl Hill {
+        fn top(x: i64) -> i64 {
+            x
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Hill {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            use voxel_engine::source::RegionClass::*;
+            let (lo, hi) = (Self::top(o[0]), Self::top(o[0] + s - 1));
+            if o[1] >= hi || o[1] + s <= lo - 3 * (s / 4) {
+                Empty
+            } else {
+                Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64i64 {
+                let (x, y) = (o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell);
+                let top = Self::top(x);
+                if y < top && y >= top - 3 * cell {
+                    mask |= 1 << i;
+                    mats[i as usize] = super::STONE;
+                }
+            }
+            mask
+        }
+        fn buried(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64i64 {
+                if o[1] + ((i >> 2) & 3) * cell < Self::top(o[0] + (i & 3) * cell) {
+                    mask |= 1 << i;
+                    mats[i as usize] = super::STONE;
+                }
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn ground_above_or_below_where_it_was_looked_for_is_found_and_no_pit_is_made_up() {
+        let voxels = crate::voxels::WorldVoxels::new(std::sync::Arc::new(Hill), super::phases());
+        let v = crate::VOXEL_M;
+        // A tile of metre cells up the hillside: its ground climbs 64 m
+        // across it. Looked for between 12.5 m up and 37.5 m down - as for
+        // a tile armed beside a spring low on the slope - most of it is
+        // above that: begun inside the hill, where the source draws
+        // nothing, the look downward found nothing, and the bottom of
+        // the band was given for ground (37.5 m down under every such cell).
+        let (ground, _) = voxels.tops(0, 0, TILE, 16, 200, -600);
+        for (cx, cz) in [(0usize, 0usize), (5, 9), (13, 40), (14, 3), (20, 20), (40, 63), (63, 31)] {
+            let want = (cx as f32 * 16.0 + 8.0) * v;
+            let got = ground[cx + TILE * cz];
+            assert!((got - want).abs() < 0.6, "ground at cell {cx},{cz}: {got} m for {want}");
+        }
+        // ... and looked for wholly above it, it is followed down
+        let (ground, _) = voxels.tops(0, 0, TILE, 16, 3000, 2600);
+        for cx in [0usize, 17, 63] {
+            let want = (cx as f32 * 16.0 + 8.0) * v;
+            assert!((ground[cx + TILE * 7] - want).abs() < 0.6, "ground at cell {cx}: {} m for {want}", ground[cx + TILE * 7]);
+        }
+    }
+
+    /// Level stone below 0. On it a trunk half a metre square and eight
+    /// metres tall, and from the trunk a bough a quarter of a metre thick
+    /// three metres up, running off along x.
+    struct Wooded;
+    impl Wooded {
+        fn at(p: [i64; 3]) -> u8 {
+            let [x, y, z] = p;
+            if y < 0 {
+                super::STONE
+            } else if (16..24).contains(&z) && ((16..24).contains(&x) && y < 128 || (24..80).contains(&x) && (48..52).contains(&y)) {
+                super::WOOD
+            } else {
+                0
+            }
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Wooded {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            use voxel_engine::source::RegionClass::*;
+            if o[1] + s <= 0 {
+                Solid(super::STONE)
+            } else if o[1] >= 128 || o[2] >= 24 || o[2] + s <= 16 || o[0] >= 80 || o[0] + s <= 16 {
+                if o[1] >= 0 { Empty } else { Mixed }
+            } else {
+                Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            let mut mask = 0u64;
+            for i in 0..64i64 {
+                // (a cell is filled if anything in it is: as a source's cells are)
+                let c = [o[0] + (i & 3) * cell, o[1] + ((i >> 2) & 3) * cell, o[2] + (i >> 4) * cell];
+                let mut m = 0;
+                for dy in 0..cell {
+                    m = m.max(Self::at([c[0], c[1] + dy, c[2]]));
+                }
+                if m != 0 {
+                    mask |= 1 << i;
+                    mats[i as usize] = m;
+                }
+            }
+            mask
+        }
+    }
+
+    #[test]
+    fn a_trunk_in_a_cell_and_a_bough_over_it_are_not_its_ground() {
+        let voxels = crate::voxels::WorldVoxels::new(std::sync::Arc::new(Wooded), super::phases());
+        let (ground, _) = voxels.tops(0, 0, 8, 16, 256, -64);
+        // The cell the trunk stands in: four of its sixteen quarter-metre
+        // columns are trunk, eight metres up. Their mean with the rest
+        // was two metres of ground that is not there - a dry square a
+        // metre across round every tree a stream runs past.
+        assert!(ground[1 + 8].abs() < 0.05, "the ground round the trunk is at {} m", ground[1 + 8]);
+        // The cells the bough passes over, three metres up: it covers
+        // half of each, and was their ground from above.
+        for cx in 2..5 {
+            assert!(ground[cx + 8].abs() < 0.05, "the ground under the bough (cell {cx}) is at {} m", ground[cx + 8]);
+        }
+        // (and where neither is, as it was)
+        assert!(ground[6 + 8 * 5].abs() < 0.05);
+    }
+
+    #[test]
+    fn water_that_was_poured_is_not_taken_for_a_lake() {
+        use voxel_engine::edit::Edited;
+        // Dry level stone, and water poured on it: a puddle two metres
+        // square and one voxel deep. Read through the edit layer, a
+        // quarter-metre cell with one voxel of water in it is water: the
+        // puddle was found as a body of the world's a quarter of a metre
+        // high, standing at that however much ran out of it.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 0 })));
+        edits.edit(|l| {
+            for z in 32..64 {
+                for x in 32..64 {
+                    l.set([x, 0, z], super::WATER);
+                }
+            }
+        });
+        let mut voxels = crate::voxels::WorldVoxels::new(edits.clone(), super::phases());
+        voxels.edits = Some(edits.clone());
+        let (ground, lake) = voxels.tops(0, 0, 8, 16, 128, -128);
+        for cz in 2..4 {
+            for cx in 2..4 {
+                assert!(lake[cx + 8 * cz] == NONE, "the puddle (cell {cx},{cz}) is a lake standing at {} m", lake[cx + 8 * cz]);
+                assert!(ground[cx + 8 * cz].abs() < 0.01, "the ground under it is at {} m", ground[cx + 8 * cz]);
+            }
+        }
+        // A lake the world gives is one still, where the layer has
+        // changed things beside it and under it; and where its water
+        // has been taken out, there is none.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 16 })));
+        edits.edit(|l| {
+            // (a pit in its bed)
+            for z in 32..48 {
+                for x in 32..48 {
+                    for y in -8..0 {
+                        l.set([x, y, z], 0);
+                    }
+                }
+            }
+            // (and a box of it taken away, bed and all the water over it)
+            for z in 80..96 {
+                for x in 80..96 {
+                    for y in 0..16 {
+                        l.set([x, y, z], 0);
+                    }
+                }
+            }
+        });
+        let mut voxels = crate::voxels::WorldVoxels::new(edits.clone(), super::phases());
+        voxels.edits = Some(edits.clone());
+        let (ground, lake) = voxels.tops(0, 0, 8, 16, 128, -128);
+        assert!((lake[0] - 1.0).abs() < 1e-6 && (lake[2 + 8 * 2] - 1.0).abs() < 1e-6, "the lake stands at {} and {} m", lake[0], lake[2 + 8 * 2]);
+        assert!((ground[2 + 8 * 2] + 0.5).abs() < 0.01, "the pit's floor is at {} m", ground[2 + 8 * 2]);
+        assert!(lake[5 + 8 * 5] == NONE && ground[5 + 8 * 5].abs() < 0.01, "where the water was taken out: {} m of it over ground at {}", lake[5 + 8 * 5], ground[5 + 8 * 5]);
+    }
+
+    #[test]
+    fn liquid_is_not_lost_into_a_tile_that_is_not_stepped() {
+        // Three tiles in a row. The first is shut in by walls, with a lake
+        // in it that runs for ever down a channel into a lower one: that
+        // tile is never at rest. The second and third are a gentle slope
+        // away from it with a film of water on the second, creeping: too
+        // slowly to count as moving, so the second goes to sleep - and is
+        // stepped all the same, beside the first - and the third is not
+        // stepped at all. What crept over the border between them was
+        // taken from the second and given to nobody.
+        let mut s = Sheets::new(quiet());
+        let n = TILE as i64;
+        let (mut ground, mut fixed) = (Vec::new(), Vec::new());
+        for z in 0..n {
+            for x in 0..n {
+                let wall = x == 0 || z == 0 || x == n - 1 || z == n - 1;
+                let (high, low) = (x < 20, x >= 44);
+                ground.push(if wall { 60.0 } else if high { 25.0 } else if low { 20.0 } else if (28..36).contains(&z) { 29.0 - 0.1 * (x - 20) as f32 } else { 40.0 });
+                fixed.push(if wall { NONE } else if high { 30.0 } else if low { 24.0 } else { NONE });
+            }
+        }
+        s.arm([0, 0], ground, fixed);
+        let slope = |x: i64, z: i64| if z == 0 || z == 63 || x == 191 { 60.0 } else { 40.0 - x as f32 * 0.01 };
+        land(&mut s, [1, 0], slope);
+        land(&mut s, [2, 0], slope);
+        for z in 1..63 {
+            for x in 64..128 {
+                s.pour(x as f64 * 0.5 + 0.25, z as f64 * 0.5 + 0.25, 0.003 * 0.25);
+            }
+        }
+        let film = s.volume();
+        let mut least_awake = usize::MAX;
+        for _ in 0..120 * 60 {
+            s.step(1.0 / 60.0);
+            least_awake = least_awake.min(s.awake());
+        }
+        // (the first tile was never at rest; the film has crept into the third)
+        assert!(least_awake >= 1 && s.given > 100.0, "{least_awake} tiles stepped at the least, {} m3 through the channel", s.given);
+        assert!(s.tile([2, 0]).unwrap().wet > 0, "none of the film has come over into the third tile");
+        // what lies is what was poured and what the lake has given, less what it has taken back
+        let books = film + s.given - s.taken;
+        assert!((s.volume() - books).abs() < 2e-3, "{} m3 lying, {books} by the books: {} m3 made or lost", s.volume(), s.volume() - books);
+    }
+
+    /// A gully running down along x: its floor falls a voxel in every
+    /// eight, and its sides rise a voxel in every two from the line
+    /// z = 512. Stone all the way down. With a gate, nothing can be asked
+    /// of it until the gate is opened (whoever asks, waits).
+    struct Gully {
+        gate: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    }
+    impl Gully {
+        fn top(x: i64, z: i64) -> i64 {
+            4000 - x.div_euclid(8) + (z - 512).abs() / 2
+        }
+        fn wait(&self) {
+            if let Some(g) = &self.gate {
+                let mut open = g.0.lock().unwrap();
+                while !*open {
+                    open = g.1.wait(open).unwrap();
+                }
+            }
+        }
+    }
+    impl voxel_engine::source::VoxelSource for Gully {
+        fn classify(&self, o: [i64; 3], s: i64) -> voxel_engine::source::RegionClass {
+            use voxel_engine::source::RegionClass::*;
+            self.wait();
+            let near = 512i64.clamp(o[2], o[2] + s - 1);
+            let far = if (o[2] - 512).abs() > (o[2] + s - 1 - 512).abs() { o[2] } else { o[2] + s - 1 };
+            let (lo, hi) = (Self::top(o[0] + s - 1, near), Self::top(o[0], far));
+            if o[1] + s <= lo {
+                Solid(super::STONE)
+            } else if o[1] >= hi {
+                Empty
+            } else {
+                Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], _n: &mut [f32; 3]) -> u64 {
+            self.wait();
+            let mut mask = 0u64;
+            for i in 0..64i64 {
+                if o[1] + ((i >> 2) & 3) * cell < Self::top(o[0] + (i & 3) * cell, o[2] + (i >> 4) * cell) {
+                    mask |= 1 << i;
+                    mats[i as usize] = super::STONE;
+                }
+            }
+            mask
+        }
+    }
+
+    /// A simulation of `source` with nothing in it but the sheets.
+    fn world(source: std::sync::Arc<dyn voxel_engine::source::VoxelSource + Send + Sync>, cfg: SheetConfig) -> crate::app::Sim {
+        let mut sim = crate::app::Sim::new(60.0);
+        sim.add_plugin(crate::physics::PhysicsPlugin {
+            config: crate::physics::PhysicsConfig::default(),
+            matters: super::matters(),
+            voxels: crate::voxels::WorldVoxels::new(source, super::phases()),
+        });
+        sim.add_plugin(crate::sheet::SheetPlugin(cfg));
+        sim
+    }
+
+    use crate::sheet::Sheeted;
+
+    #[test]
+    fn a_step_does_not_wait_for_the_ground_of_a_tile() {
+        // The world is shut: whoever asks it anything waits until the
+        // gate is opened. A simulation that runs by the clock pours water
+        // where no tile is. Its steps go on - the ground is being asked
+        // for on another thread, and the pouring waits for it - where a
+        // step used to find the ground itself, 15 to 25 ms of the test
+        // scene's hillside a tile: here it would never have come back.
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut sim = world(std::sync::Arc::new(Gully { gate: Some(gate.clone()) }), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.insert_resource(crate::runner::RealTime);
+        let v = crate::VOXEL_M as f64;
+        sim.world.resource_mut::<Sheeted>().pour([20.0, 3990.0 * v, 32.0], 30.0);
+        // (were a step to wait, the gate is opened three seconds on, so that the test ends)
+        let opener = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                *gate.0.lock().unwrap() = true;
+                gate.1.notify_all();
+            })
+        };
+        let began = std::time::Instant::now();
+        for _ in 0..30 {
+            sim.step();
+        }
+        let took = began.elapsed().as_secs_f32();
+        {
+            let sheeted = sim.world.resource::<Sheeted>();
+            assert!(took < 1.0, "thirty steps took {took} s with the world shut");
+            assert!(sheeted.sheets.tiles().is_empty() && sheeted.stats.asked == 1, "{} tiles, asked {} times", sheeted.sheets.tiles().len(), sheeted.stats.asked);
+        }
+        // the gate opens: the ground comes, and the water is poured on it
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let mut steps = 0;
+        while sim.world.resource::<Sheeted>().sheets.volume() < 29.9 && steps < 2000 {
+            sim.step();
+            steps += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        assert!((sheeted.sheets.volume() - 30.0).abs() < 1e-3, "{} m3 of 30 lying after {steps} more steps", sheeted.sheets.volume());
+        opener.join().unwrap();
+    }
+
+    #[test]
+    fn tiles_a_stream_has_left_are_let_go_and_the_furthest_first_when_there_are_too_many() {
+        // Water let go at the head of the gully runs down it, tile after
+        // tile, and what it leaves behind as a film the ground drinks. No
+        // more than three tiles may be kept. Tiles were never let go: at
+        // the third the water stopped as at a wall, and every tile it
+        // had touched was kept for good.
+        let mut sim = world(std::sync::Arc::new(Gully { gate: None }), SheetConfig::default());
+        let v = crate::VOXEL_M as f64;
+        {
+            let mut sheeted = sim.world.resource_mut::<Sheeted>();
+            sheeted.most_tiles = 3;
+            sheeted.pour([8.0, 4000.0 * v, 32.0], 300.0);
+        }
+        let (mut most, mut furthest) = (0, 0);
+        for k in 0..300 * 60 {
+            sim.step();
+            let sheeted = sim.world.resource::<Sheeted>();
+            most = most.max(sheeted.sheets.tiles().len());
+            furthest = furthest.max(sheeted.sheets.tiles().iter().filter(|t| t.wet > 0).map(|t| t.key[0]).max().unwrap_or(0));
+            if k % 3600 == 3599 {
+                println!("{} s: {:?}, {:.1} m3 lying, {:.1} drunk", (k + 1) / 60, sheeted.sheets.tiles().iter().map(|t| (t.key[0], t.wet, t.is_awake())).collect::<Vec<_>>(), sheeted.sheets.volume(), sheeted.sheets.soaked);
+            }
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        assert!(most <= 3, "{most} tiles at once");
+        // (the tile uphill of where it was poured and the first three of
+        // the gully were all there could have been, and the water would
+        // have stood at the second's far edge)
+        assert!(furthest >= 4, "the water got no further than tile {furthest}");
+        assert!(sheeted.stats.dropped >= 3, "{} tiles let go", sheeted.stats.dropped);
+        // (nothing was lost with them: a tile is let go dry)
+        let s = &sheeted.sheets;
+        assert!(s.lost < 1e-6 && (s.volume() + s.soaked - 300.0).abs() < 0.05, "{} m3 lying, {} drunk, {} lost", s.volume(), s.soaked, s.lost);
+        // ... and a tile left dry with none wet beside it goes without being asked to
+        let mut sim = world(std::sync::Arc::new(super::Layers { ground: 0, water: 0 }), SheetConfig::default());
+        sim.world.resource_mut::<Sheeted>().pour([20.0, 0.0, 20.0], 0.2);
+        let mut had = 0;
+        for _ in 0..90 * 60 {
+            sim.step();
+            had = had.max(sim.world.resource::<Sheeted>().sheets.tiles().len());
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        assert!(had >= 1 && sheeted.sheets.tiles().is_empty(), "{} tiles kept of {had} (the water was all drunk: {} m3)", sheeted.sheets.tiles().len(), sheeted.sheets.soaked);
+    }
+
+    #[test]
+    fn a_dig_has_the_ground_found_again_under_what_it_changed_once_a_tile() {
+        use voxel_engine::edit::Edited;
+        // Level stone four metres up, a pool poured on it. Then eight
+        // pits dug close together in one step. The ground is asked for
+        // again once, of the cells about the pits - not eight times of
+        // all the tile, which is what every box told of used to cost.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 64, water: 0 })));
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        sim.world.resource_mut::<Sheeted>().pour([32.5, 4.0, 32.5], 20.0);
+        for _ in 0..120 {
+            sim.step();
+        }
+        let before = sim.world.resource::<Sheeted>().stats;
+        assert!(before.asked == 1 && before.asked_cells == (TILE * TILE) as u64 && before.armed == 1, "{before:?}");
+        assert!(sim.world.resource::<Sheeted>().sheets.tile([0, 0]).unwrap().wet > 20);
+        // eight pits a metre square and a metre deep, in two rows
+        for k in 0..8i64 {
+            let (x0, z0) = (464 + 32 * (k % 4), 480 + 32 * (k / 4));
+            let (lo, hi) = ([x0, 48, z0], [x0 + 15, 63, z0 + 15]);
+            edits.edit(|l| {
+                for z in lo[2]..=hi[2] {
+                    for y in lo[1]..=hi[1] {
+                        for x in lo[0]..=hi[0] {
+                            l.set([x, y, z], 0);
+                        }
+                    }
+                }
+            });
+            sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+            crate::sheet::disturbed(&sim.world, lo, hi);
+        }
+        for _ in 0..8 {
+            sim.step();
+        }
+        let after = sim.world.resource::<Sheeted>().stats;
+        assert!(after.asked == 2 && after.armed == 1, "ground asked for {} times, {} tiles armed", after.asked, after.armed);
+        // (the pits lie within 7 by 3 cells: with one more all round, 45)
+        assert!(after.asked_cells - before.asked_cells <= 45, "{} cells asked about again", after.asked_cells - before.asked_cells);
+        for _ in 0..600 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let t = sheeted.sheets.tile([0, 0]).unwrap();
+        // a pit's floor is three metres up now, and the pool has run into it
+        let pit = 29 + TILE * 30;
+        assert!((t.ground(pit) - 3.0).abs() < 0.01 && (t.ground(28 + TILE * 29) - 4.0).abs() < 0.01, "a pit's floor at {} m, the ground beside it at {}", t.ground(pit), t.ground(28 + TILE * 29));
+        assert!(t.depth(pit) > 0.5, "{} m of water in the pit", t.depth(pit));
+        assert!((sheeted.sheets.volume() - 20.0).abs() < 1e-3, "{} m3 of 20", sheeted.sheets.volume());
+    }
+
+    #[test]
+    fn a_puddle_under_a_sheet_gives_nothing() {
+        use voxel_engine::edit::Edited;
+        // (see `water_that_was_poured_is_not_taken_for_a_lake`: the
+        // puddle armed as a lake let water out for as long as it was
+        // looked at)
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 0 })));
+        edits.edit(|l| {
+            for z in 32..64 {
+                for x in 32..64 {
+                    l.set([x, 0, z], super::WATER);
+                }
+            }
+        });
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        sim.world.resource_mut::<Sheeted>().pour([20.5, 0.0, 20.5], 1.0);
+        for _ in 0..600 {
+            sim.step();
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let t = sheeted.sheets.tile([0, 0]).unwrap();
+        assert!((0..TILE * TILE).all(|c| !t.is_held(c)), "the puddle is held as a body of the world's");
+        assert!(sheeted.sheets.given == 0.0 && (sheeted.sheets.volume() - 1.0).abs() < 1e-4, "{} m3 given, {} lying", sheeted.sheets.given, sheeted.sheets.volume());
+    }
+
     #[test]
     fn a_film_on_a_hillside_is_drunk_by_the_ground() {
         let mut s = Sheets::new(SheetConfig { cell_m: 0.5, ..SheetConfig::default() });

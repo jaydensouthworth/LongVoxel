@@ -931,30 +931,85 @@ fn depths(i: usize, t: &mut Tile, flux: &[Flux], beside: &[[u32; 4]], stepped: &
 use crate::app::{Plugin, Sim, StepSet, Time};
 use crate::ecs::World;
 use crate::runner::SnapshotOut;
-use crate::voxels::WorldVoxels;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use crate::voxels::{Grounds, WorldVoxels};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{mpsc, Arc};
+
+/// The ground of some cells of a tile, come back from the thread that
+/// asked the world for it.
+struct Armed {
+    key: [i64; 2],
+    /// Which cells: from `lo` up to `hi` (x, z).
+    lo: [usize; 2],
+    hi: [usize; 2],
+    ground: Vec<f32>,
+    body: Vec<f32>,
+    /// The step it was asked in, and how long the asking took.
+    asked: u64,
+    ms: f32,
+}
+
+impl Armed {
+    fn whole(&self) -> bool {
+        self.lo == [0, 0] && self.hi == [TILE, TILE]
+    }
+}
 
 /// The sheets of a simulation's world: tiles armed from the world's own
 /// voxels as liquid comes to them, stepped with the rest, and shown.
+///
+/// **A tile's ground is never found on the simulation's thread.** It is
+/// some thousands of questions to the world - 15 to 25 ms a tile of the
+/// test scene's hillside, more than a step has - and was asked for where
+/// it was wanted, two tiles a step: a flood front opening tiles held
+/// every body and every gas in the world to half speed. Now it is asked
+/// for on threads of its own (few: the simulation's step wants the
+/// machine's), ahead of the liquid ([`StepNote::wants`]), and what has
+/// come is taken at the start of a step. Until a tile's ground has come
+/// the liquid stops at its edge as at a wall, as it always did.
 pub struct Sheeted {
     pub sheets: Sheets,
     /// A cell's edge in voxels (a multiple of 4).
     pub cell_vox: i64,
-    /// No more tiles than this are kept (a sheet that would run further
-    /// stops at the last tile's edge, as at a wall).
+    /// No more tiles than this are kept: past it, a tile is armed only
+    /// in place of a dry one - the furthest dry one from it - and with no
+    /// dry one, a sheet that would run further stops at the last tile's
+    /// edge, as at a wall.
     pub most_tiles: usize,
-    /// Tiles armed in a step at the most: finding a tile's ground is some
-    /// thousands of questions to the world.
-    pub arm_at_once: usize,
-    wanted: VecDeque<[i64; 2]>,
+    /// Does a step wait for ground that is due and has not come? Not on
+    /// the simulation's own thread, which runs by the clock
+    /// ([`crate::runner::RealTime`]): there ground is taken when it has
+    /// come. A run that is not by the clock - a test, a run of pictures
+    /// with no window - takes it exactly [`Sheeted::arm_after`] steps
+    /// after it was asked, waiting if it must: so such a run is the same
+    /// every time, and sees its ground as late as a run by the clock
+    /// would (three steps are 50 ms).
+    pub waits: bool,
+    pub arm_after: u64,
+    armers: Arc<rayon::ThreadPool>,
+    tx: mpsc::Sender<Armed>,
+    rx: mpsc::Receiver<Armed>,
+    /// Whole tiles asked for and not in yet, and the step each ask of
+    /// any kind was made in.
+    asking: BTreeMap<[i64; 2], u64>,
+    out: Vec<u64>,
+    /// What has come and is not yet due, or waits on a whole tile asked
+    /// before it.
+    come: Vec<Armed>,
+    /// Tiles to be asked for, and between what heights (voxels) if no
+    /// tile beside them says.
+    wanted: VecDeque<([i64; 2], Option<(i64, i64)>)>,
     /// Boxes of the world's voxels changed from outside since the last step.
     disturbed: Vec<([i64; 3], [i64; 3])>,
     /// Springs: where liquid comes out of the ground (metres: x, y, z),
-    /// and how much of it a second.
-    pub springs: Vec<([f64; 3], f32)>,
+    /// how much of it a second, and what of it is yet to be poured (its
+    /// tile's ground has not come).
+    pub springs: Vec<([f64; 3], f32, f32)>,
+    /// Liquid to be poured once, when its tile is there.
+    pours: Vec<([f64; 3], f32)>,
     shown: HashMap<[i64; 2], SheetShot>,
     pub stats: SheetStats,
+    steps: u64,
 }
 
 /// A tile of a sheet, as it is shown: the height of the liquid's surface
@@ -979,27 +1034,57 @@ pub struct SheetStats {
     pub tiles: u32,
     pub awake: u32,
     pub wet_cells: u32,
-    /// Milliseconds the last step's liquid took, and the arming of tiles
-    /// in it.
+    /// Milliseconds of the simulation's thread the last step's liquid
+    /// took (taking in ground that had come, pouring, the step itself),
+    /// and - where a step waits for ground ([`Sheeted::waits`]) - how
+    /// long it waited.
     pub step_ms: f32,
+    pub wait_ms: f32,
+    /// The longest any asking for ground has taken, on its own threads
+    /// (milliseconds), and all of them together.
     pub arm_ms: f32,
+    pub arm_ms_all: f32,
+    /// How many times ground has been asked for, of how many cells in
+    /// all, and how many tiles have been armed and let go.
+    pub asked: u64,
+    pub asked_cells: u64,
     pub armed: u64,
+    pub dropped: u64,
 }
 
 impl Sheeted {
     pub fn new(cfg: SheetConfig) -> Self {
         let cell_vox = ((cfg.cell_m / crate::VOXEL_M / 4.0).round() as i64).max(1) * 4;
         let cfg = SheetConfig { cell_m: cell_vox as f32 * crate::VOXEL_M, ..cfg };
+        let (tx, rx) = mpsc::channel();
+        // (a quarter of the machine's threads, four at the most: ground
+        // is asked for while the simulation steps, and the step's own
+        // passes want the rest)
+        let threads = std::env::var("LV_SHEET_ARMERS").ok().and_then(|v| v.parse().ok()).unwrap_or((std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(1, 4));
+        let armers = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("sheet-ground-{i}"))
+            .build()
+            .expect("threads to ask for ground on");
         Self {
             sheets: Sheets::new(cfg),
             cell_vox,
             most_tiles: 1024,
-            arm_at_once: 2,
+            waits: true,
+            arm_after: 3,
+            armers: Arc::new(armers),
+            tx,
+            rx,
+            asking: BTreeMap::new(),
+            out: Vec::new(),
+            come: Vec::new(),
             wanted: VecDeque::new(),
             disturbed: Vec::new(),
             springs: Vec::new(),
+            pours: Vec::new(),
             shown: HashMap::new(),
             stats: SheetStats::default(),
+            steps: 0,
         }
     }
 
@@ -1007,18 +1092,74 @@ impl Sheeted {
         self.cell_vox * TILE as i64
     }
 
-    /// Arm (or arm again) the tile `key` from the world, looking for its
-    /// ground between two heights (voxels).
-    fn arm_from(&mut self, voxels: &WorldVoxels, key: [i64; 2], y_hi: i64, y_lo: i64) {
-        let t = self.tile_vox();
-        let (ground, lake) = voxels.tops(key[0] * t, key[1] * t, TILE, self.cell_vox, y_hi, y_lo);
-        self.sheets.arm(key, ground, lake);
-        self.stats.armed += 1;
+    /// Ask the world, on another thread, for the ground under the cells
+    /// `lo..hi` of the tile `key`, looking between two heights (voxels).
+    fn ask(&mut self, grounds: &Grounds, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], y_hi: i64, y_lo: i64) {
+        let (tx, grounds, cell, t, asked) = (self.tx.clone(), grounds.clone(), self.cell_vox, self.tile_vox(), self.steps);
+        self.out.push(asked);
+        self.stats.asked += 1;
+        self.stats.asked_cells += ((hi[0] - lo[0]) * (hi[1] - lo[1])) as u64;
+        self.armers.spawn(move || {
+            let began = std::time::Instant::now();
+            let (x0, z0) = (key[0] * t + lo[0] as i64 * cell, key[1] * t + lo[1] as i64 * cell);
+            let (ground, body) = grounds.tops(x0, z0, [hi[0] - lo[0], hi[1] - lo[1]], cell, y_hi, y_lo);
+            let _ = tx.send(Armed { key, lo, hi, ground, body, asked, ms: began.elapsed().as_secs_f32() * 1e3 });
+        });
+    }
+
+    /// Take in the ground that has come (and is due). Returns how long
+    /// was waited for any, milliseconds.
+    fn take_in(&mut self) -> f32 {
+        let mut waited = 0.0;
+        let got = |this: &mut Self, a: Armed| {
+            if let Some(i) = this.out.iter().position(|&s| s == a.asked) {
+                this.out.swap_remove(i);
+            }
+            this.come.push(a);
+        };
+        while let Ok(a) = self.rx.try_recv() {
+            got(self, a);
+        }
+        let due = |this: &Self, asked: u64| !this.waits || asked + this.arm_after <= this.steps;
+        if self.waits && self.out.iter().any(|&s| due(self, s)) {
+            let began = std::time::Instant::now();
+            while self.out.iter().any(|&s| due(self, s)) {
+                let Ok(a) = self.rx.recv() else { break };
+                got(self, a);
+            }
+            waited = began.elapsed().as_secs_f32() * 1e3;
+        }
+        // in the order they were asked: a whole tile before what was
+        // asked of a part of it since
+        self.come.sort_by_key(|a| (a.asked, !a.whole(), a.key, a.lo));
+        let mut i = 0;
+        while i < self.come.len() {
+            let a = &self.come[i];
+            // (a part of a tile whose whole has been asked for and has
+            // not come waits for it)
+            let early = !a.whole() && self.asking.get(&a.key).is_some_and(|&s| s <= a.asked);
+            if !due(self, a.asked) || early {
+                i += 1;
+                continue;
+            }
+            let a = self.come.remove(i);
+            self.stats.arm_ms = self.stats.arm_ms.max(a.ms);
+            self.stats.arm_ms_all += a.ms;
+            if a.whole() {
+                self.asking.remove(&a.key);
+                self.stats.armed += 1;
+            } else if !self.sheets.has(a.key) {
+                continue; // (let go since)
+            }
+            self.sheets.arm_part(a.key, a.lo, a.hi, &a.ground, &a.body);
+        }
+        waited
     }
 
     /// The heights between which the ground of a tile is to be looked
     /// for, by the tiles there are beside it: a little above the highest
-    /// surface among them, well below their lowest ground.
+    /// surface among them, well below their lowest ground. (Only where
+    /// to begin: see [`Grounds::tops`].)
     fn band_about(&self, key: [i64; 2]) -> Option<(i64, i64)> {
         let (mut hi, mut lo) = (f32::MIN, f32::MAX);
         for dz in -1..=1 {
@@ -1034,89 +1175,218 @@ impl Sheeted {
     }
 
     /// Have liquid come out of the ground at a place (metres), so much a
-    /// second, from now on. Its tile is armed if it is not.
-    pub fn spring(&mut self, voxels: &WorldVoxels, at: [f64; 3], m3_s: f32) {
-        let (key, _) = self.sheets.cell_of(at[0], at[2]);
-        if !self.sheets.has(key) {
-            let y = (at[1] / crate::VOXEL_M as f64) as i64;
-            self.arm_from(voxels, key, y + 256, y - 768);
-        }
-        self.springs.push((at, m3_s));
+    /// second, from now on. Its tile is asked for if it is not there.
+    pub fn spring(&mut self, at: [f64; 3], m3_s: f32) {
+        self.want_at(at);
+        self.springs.push((at, m3_s, 0.0));
     }
 
-    /// Pour so much at a place, once (as [`Self::spring`]).
-    pub fn pour(&mut self, voxels: &WorldVoxels, at: [f64; 3], m3: f32) -> bool {
+    /// Pour so much at a place, once (when its tile is there).
+    pub fn pour(&mut self, at: [f64; 3], m3: f32) {
+        self.want_at(at);
+        self.pours.push((at, m3));
+    }
+
+    fn want_at(&mut self, at: [f64; 3]) {
         let (key, _) = self.sheets.cell_of(at[0], at[2]);
         if !self.sheets.has(key) {
             let y = (at[1] / crate::VOXEL_M as f64) as i64;
-            self.arm_from(voxels, key, y + 256, y - 768);
+            self.want(key, Some((y + 256, y - 768)));
         }
-        self.sheets.pour(at[0], at[2], m3)
+    }
+
+    fn want(&mut self, key: [i64; 2], band: Option<(i64, i64)>) {
+        if !self.sheets.has(key) && !self.asking.contains_key(&key) && !self.wanted.iter().any(|w| w.0 == key) {
+            self.wanted.push_back((key, band));
+        }
+    }
+
+    /// Is there a spring in a tile, or liquid waiting to be poured there?
+    fn fed(&self, key: [i64; 2]) -> bool {
+        let in_it = |at: &[f64; 3]| self.sheets.cell_of(at[0], at[2]).0 == key;
+        self.springs.iter().any(|s| in_it(&s.0)) || self.pours.iter().any(|p| in_it(&p.0))
+    }
+
+    /// A tile that may be let go: nothing lies on it, nothing moves in
+    /// it, nothing is poured into it.
+    fn idle(&self, t: &Tile) -> bool {
+        t.wet == 0 && !t.is_awake() && !self.fed(t.key)
+    }
+
+    /// The world has changed under or beside tiles: the ground of the
+    /// cells that changed is asked for again, once a tile however many
+    /// boxes of it changed (a blast's rubble settling is eight boxes a
+    /// step, and each used to be a whole tile's ground found again).
+    /// Beside liquid where no tile is yet - a pit dug at a lake's shore -
+    /// one is asked for.
+    fn changed(&mut self, voxels: &WorldVoxels, grounds: &Grounds) {
+        if self.disturbed.is_empty() {
+            return;
+        }
+        let (m, n) = (self.cell_vox, TILE as i64);
+        // by tile: the cells changed (and one more all round), and
+        // between what heights
+        let mut folded: BTreeMap<[i64; 2], ([i64; 2], [i64; 2], i64, i64)> = BTreeMap::new();
+        for (lo, hi) in std::mem::take(&mut self.disturbed) {
+            let (c0, c1) = ([lo[0].div_euclid(m) - 1, lo[2].div_euclid(m) - 1], [hi[0].div_euclid(m) + 1, hi[2].div_euclid(m) + 1]);
+            for kz in c0[1].div_euclid(n)..=c1[1].div_euclid(n) {
+                for kx in c0[0].div_euclid(n)..=c1[0].div_euclid(n) {
+                    let a = [(c0[0] - kx * n).max(0), (c0[1] - kz * n).max(0)];
+                    let b = [(c1[0] - kx * n).min(n - 1), (c1[1] - kz * n).min(n - 1)];
+                    let f = folded.entry([kx, kz]).or_insert((a, b, lo[1], hi[1]));
+                    *f = ([f.0[0].min(a[0]), f.0[1].min(a[1])], [f.1[0].max(b[0]), f.1[1].max(b[1])], f.2.min(lo[1]), f.3.max(hi[1]));
+                }
+            }
+        }
+        for (key, (a, b, y0, y1)) in folded {
+            let (lo, hi) = ([a[0] as usize, a[1] as usize], [b[0] as usize + 1, b[1] as usize + 1]);
+            // (from over what stands there now, to under it)
+            let band = self.sheets.tile(key).map(|t| {
+                let (mut top, mut low) = (y1, y0);
+                for z in lo[1]..hi[1] {
+                    for x in lo[0]..hi[0] {
+                        let c = x + TILE * z;
+                        if t.ground(c) < 0.5 * WALL {
+                            let v = crate::VOXEL_M;
+                            top = top.max((t.surface(c).unwrap_or(t.ground(c)) / v) as i64);
+                            low = low.min((t.ground(c) / v) as i64);
+                        }
+                    }
+                }
+                (top + 64, low - 64)
+            });
+            if let Some((top, low)) = band {
+                self.ask(grounds, key, lo, hi, top, low);
+            } else if self.asking.contains_key(&key) {
+                // (its ground is on its way, and may have been read
+                // before the change: these cells again, after it)
+                self.ask(grounds, key, lo, hi, y1 + 256, y0 - 512);
+            } else {
+                let t = self.tile_vox();
+                let (wlo, whi) = ([key[0] * t + a[0] * m - 64, y0 - 64, key[1] * t + a[1] * m - 64], [key[0] * t + (b[0] + 1) * m + 64, y1 + 64, key[1] * t + (b[1] + 1) * m + 64]);
+                let beside = SIDES.iter().any(|d| self.sheets.tile([key[0] + d[0], key[1] + d[1]]).is_some_and(|t| t.wet > 0));
+                if beside || voxels.liquid_about(wlo, whi) {
+                    self.want(key, Some((y1 + 256, y0 - 512)));
+                }
+            }
+        }
+    }
+
+    /// Ask for the tiles liquid has come near the edge of. Where no more
+    /// may be kept, in place of a dry one: the furthest from the tile
+    /// wanted.
+    fn arm_wanted(&mut self, grounds: &Grounds) {
+        // (no more asked for at once than a few steps' worth of threads)
+        while self.asking.len() < 16 {
+            let Some((key, band)) = self.wanted.pop_front() else { break };
+            if self.sheets.has(key) || self.asking.contains_key(&key) {
+                continue;
+            }
+            if self.sheets.tiles().len() + self.asking.len() >= self.most_tiles {
+                let far = self
+                    .sheets
+                    .tiles()
+                    .iter()
+                    .filter(|t| self.idle(t))
+                    .max_by_key(|t| ((t.key[0] - key[0]).pow(2) + (t.key[1] - key[1]).pow(2), t.key))
+                    .map(|t| t.key);
+                let Some(far) = far else {
+                    // (none to give up: asked again when there is)
+                    self.wanted.push_front((key, band));
+                    break;
+                };
+                self.let_go(far);
+            }
+            let Some((y_hi, y_lo)) = self.band_about(key).or(band) else { continue };
+            self.asking.insert(key, self.steps);
+            self.ask(grounds, key, [0, 0], [TILE, TILE], y_hi, y_lo);
+        }
+    }
+
+    fn let_go(&mut self, key: [i64; 2]) {
+        self.sheets.drop_tile(key);
+        self.shown.remove(&key);
+        self.stats.dropped += 1;
+    }
+
+    /// Tiles nothing lies on, nothing moves in and no liquid lies beside
+    /// are let go: every tile a stream ever touched used to be kept, 112
+    /// KB each, until at the most there may be the water stopped.
+    fn let_dry_go(&mut self) {
+        let idle: Vec<[i64; 2]> = self
+            .sheets
+            .tiles()
+            .iter()
+            .filter(|t| {
+                self.idle(t) && !SIDES.iter().any(|d| self.sheets.tile([t.key[0] + d[0], t.key[1] + d[1]]).is_some_and(|n| n.wet > 0))
+            })
+            .map(|t| t.key)
+            .collect();
+        for key in idle {
+            self.let_go(key);
+        }
     }
 
     fn step(&mut self, voxels: &WorldVoxels, dt: f32) {
         let began = std::time::Instant::now();
-        // The world has changed under or beside a tile: its ground is
-        // found again. (Beside liquid where no tile is yet - a pit dug at
-        // a lake's shore: one is armed.)
-        let t = self.tile_vox();
-        for (lo, hi) in std::mem::take(&mut self.disturbed) {
-            let m = self.cell_vox;
-            for kz in (lo[2] - m).div_euclid(t)..=(hi[2] + m).div_euclid(t) {
-                for kx in (lo[0] - m).div_euclid(t)..=(hi[0] + m).div_euclid(t) {
-                    let key = [kx, kz];
-                    let there = self.sheets.has(key);
-                    if !there && (self.sheets.tiles().len() >= self.most_tiles || !voxels.liquid_about(lo.map(|v| v - 64), hi.map(|v| v + 64)))
-                    {
-                        continue;
-                    }
-                    let (mut y_hi, mut y_lo) = (hi[1] + 256, lo[1] - 512);
-                    if let Some((a, b)) = self.band_about(key) {
-                        (y_hi, y_lo) = (y_hi.max(a), y_lo.min(b));
-                    }
-                    self.arm_from(voxels, key, y_hi, y_lo);
-                }
-            }
+        self.steps += 1;
+        let waited = self.take_in();
+        if !self.disturbed.is_empty() || !self.wanted.is_empty() {
+            let grounds = voxels.grounds();
+            self.changed(voxels, &grounds);
+            self.arm_wanted(&grounds);
         }
-        // ... and the tiles liquid has come to the edge of
-        for _ in 0..self.arm_at_once {
-            let Some(key) = self.wanted.pop_front() else { break };
-            if self.sheets.has(key) || self.sheets.tiles().len() >= self.most_tiles {
-                continue;
-            }
-            if let Some((y_hi, y_lo)) = self.band_about(key) {
-                self.arm_from(voxels, key, y_hi, y_lo);
-            }
-        }
-        let armed = began.elapsed().as_secs_f32() * 1e3;
         // (A spring comes out of the ground over as much of it as its
         // water needs - a square some metres across for a river's worth:
         // all of it out of one cell stood there as a column twenty metres
         // high.)
         for i in 0..self.springs.len() {
-            let (at, rate) = self.springs[i];
+            let (at, rate, owed) = self.springs[i];
+            let owed = owed + rate * dt;
+            if !self.sheets.has(self.sheets.cell_of(at[0], at[2]).0) {
+                // (its ground has not come: what it gives meanwhile is kept for it)
+                self.springs[i].2 = owed;
+                continue;
+            }
             let cell = self.sheets.cfg.cell_m as f64;
             let half = ((rate as f64).sqrt() * 0.5 / cell).floor().clamp(0.0, 24.0) as i64;
-            let each = rate * dt / ((2 * half + 1) * (2 * half + 1)) as f32;
+            let each = owed / ((2 * half + 1) * (2 * half + 1)) as f32;
+            // (what finds no ground to be poured on - the square reaches
+            // into a tile that is not there yet - is kept for the next step)
+            let mut kept = 0.0;
             for dz in -half..=half {
                 for dx in -half..=half {
-                    self.sheets.pour(at[0] + dx as f64 * cell, at[2] + dz as f64 * cell, each);
+                    if !self.sheets.pour(at[0] + dx as f64 * cell, at[2] + dz as f64 * cell, each) {
+                        kept += each;
+                    }
                 }
+            }
+            self.springs[i].2 = kept;
+        }
+        let mut i = 0;
+        while i < self.pours.len() {
+            let (at, m3) = self.pours[i];
+            if self.sheets.has(self.sheets.cell_of(at[0], at[2]).0) {
+                self.sheets.pour(at[0], at[2], m3);
+                self.pours.swap_remove(i);
+            } else {
+                i += 1;
             }
         }
         let note = self.sheets.step(dt);
         for key in note.wants {
-            if !self.wanted.contains(&key) {
-                self.wanted.push_back(key);
-            }
+            self.want(key, None);
+        }
+        if self.steps % 32 == 0 {
+            self.let_dry_go();
         }
         self.stats = SheetStats {
             tiles: self.sheets.tiles().len() as u32,
             awake: self.sheets.awake() as u32,
             wet_cells: self.sheets.tiles().iter().map(|t| t.wet).sum(),
-            arm_ms: armed,
-            step_ms: began.elapsed().as_secs_f32() * 1e3 - armed,
-            armed: self.stats.armed,
+            step_ms: began.elapsed().as_secs_f32() * 1e3 - waited,
+            wait_ms: waited,
+            ..self.stats
         };
     }
 
@@ -1164,10 +1434,16 @@ pub struct SheetPlugin(pub SheetConfig);
 
 impl Plugin for SheetPlugin {
     fn build(self, sim: &mut Sim) {
+        // (added twice, every step was two of the sheets': once is enough)
+        if sim.world.has_resource::<Sheeted>() {
+            return;
+        }
         sim.world.insert_resource(Sheeted::new(self.0));
         sim.on_step(StepSet::After, |world: &mut World| {
             let dt = world.resource::<Time>().dt;
+            let by_the_clock = world.has_resource::<crate::runner::RealTime>();
             let mut sheeted = world.resource_mut::<Sheeted>();
+            sheeted.waits &= !by_the_clock;
             let voxels = world.resource::<WorldVoxels>();
             sheeted.step(&voxels, dt);
         });
@@ -1179,7 +1455,8 @@ impl Plugin for SheetPlugin {
 }
 
 /// The world's voxels `lo..=hi` have been changed from outside the
-/// simulation: the ground under the sheets there is found again.
+/// simulation - dug, built on, a piece of rubble become ground: the
+/// ground under the sheets there is found again.
 pub fn disturbed(world: &World, lo: [i64; 3], hi: [i64; 3]) {
     if world.has_resource::<Sheeted>() {
         world.resource_mut::<Sheeted>().disturbed.push((lo, hi));

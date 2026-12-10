@@ -552,20 +552,17 @@ fn spring_test(
         anyhow::bail!("nothing within 800 m of where the camera looks");
     };
     log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
-    {
-        let voxels = sim.world.resource::<voxel_sim::voxels::WorldVoxels>();
-        let mut sheeted = sim.world.resource_mut::<Sheeted>();
-        sheeted.spring(&voxels, [hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
-    }
+    sim.world.resource_mut::<Sheeted>().spring([hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
     let began = std::time::Instant::now();
     let steps = (seconds * 60.0) as u32;
-    let (mut worst_step, mut worst_arm, mut sum_step) = (0f32, 0f32, 0f32);
+    let (mut worst_step, mut worst_arm, mut sum_step, mut waited) = (0f32, 0f32, 0f32, 0f32);
     for k in 1..=steps {
         sim.step();
         let st = sim.world.resource::<Sheeted>().stats;
         worst_step = worst_step.max(st.step_ms);
         worst_arm = worst_arm.max(st.arm_ms);
         sum_step += st.step_ms;
+        waited += st.wait_ms;
         if k % 600 == 0 || k == steps {
             let sheeted = sim.world.resource::<Sheeted>();
             let s = &sheeted.sheets;
@@ -590,16 +587,20 @@ fn spring_test(
             }
             log::info!("      (the middle of what is a voxel deep: {:.0},{:.0})", mid.0 / mid.2.max(1.0), mid.1 / mid.2.max(1.0));
             log::info!(
-                "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms, the dearest arming {:.1} ms",
+                "{:>4.0} s: {} tiles ({} stepped), {} cells wet ({} a voxel deep or more, the deepest {:.2} m), {:.0} m3 lying, {:.0} m3 gone into the lake or the ground; the sheet reaches {:.0} m from the spring, down to {:.0} m (the spring is at {:.0}) | a step {:.2} ms, the dearest {:.1} ms | ground asked for {} times off the thread: {:.1} ms each, the dearest {:.1} ms; {} tiles let go",
                 k as f32 / 60.0, st.tiles, st.awake, st.wet_cells, voxel_deep, deepest, s.volume(), s.taken, far, low, hit.y,
-                sum_step / k as f32, worst_step, worst_arm,
+                sum_step / k as f32, worst_step, st.asked, st.arm_ms_all / st.asked.max(1) as f32, worst_arm, st.dropped,
             );
         }
     }
+    // (A run with no clock takes a tile's ground three steps after it
+    // asked, waiting for it if it must - `Sheeted::waits`: the waiting
+    // is no work of the simulation's thread, and is said apart.)
     let wall = began.elapsed().as_secs_f32();
     log::info!(
-        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s: {}",
-        if wall > seconds { "it fell behind" } else { "it kept up" }
+        "{steps} steps ({seconds:.0} s of the simulation's time) took {wall:.1} s, {:.1} s of it waiting for ground: {}",
+        waited / 1e3,
+        if wall - waited / 1e3 > seconds { "it fell behind" } else { "it kept up" }
     );
     Ok(())
 }
