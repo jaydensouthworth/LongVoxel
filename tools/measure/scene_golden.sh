@@ -79,10 +79,12 @@ fi
 
 say "== 5. the simulation's tests"
 # (how many pieces a blast makes goes with when its dig's thread lands:
-# the counts are in the other file, and here what must hold of them)
+# the counts are in the other file, and here what must hold of them. How
+# many pieces hang at the end is with the counts: none or one, of some
+# 1,300, from one run to the next of the same binary - TODO.md.)
 $B --blast-test 12 --pitch -33 2>&1 | grep -E 'written into the world|kept up|fell behind|FAILED' | bare > $D/blast.txt
 cat $D/blast.txt | cut -c1-400 >> "$V"
-sed -nE 's/^written into the world: [0-9]+ pieces \(([0-9]+) moving, ([0-9]+) with nothing under them[^;]*; ([0-9]+) hang now\) and [0-9]+ things come down whole \(([0-9]+) moving, ([0-9]+) with nothing[^;]*; ([0-9]+) hang now\).*/   blast-test: pieces moving \1, unheld \2, hanging \3; whole things moving \4, unheld \5, hanging \6/p' $D/blast.txt | tee -a "$G"
+sed -nE 's/^written into the world: [0-9]+ pieces \(([0-9]+) moving, ([0-9]+) with nothing under them[^;]*; ([0-9]+) hang now\) and [0-9]+ things come down whole \(([0-9]+) moving, ([0-9]+) with nothing[^;]*; ([0-9]+) hang now\).*/   blast-test: pieces moving \1, unheld \2; whole things moving \4, unheld \5, hanging \6/p' $D/blast.txt | tee -a "$G"
 grep -oE 'it kept up|it fell behind' $D/blast.txt | sed 's/^/   blast-test: /' | tee -a "$G"
 $B --hang-test --pitch -33 2>&1 | grep -E '^.*(ok:|FAILED)' | bare | cut -c1-240 | tee -a "$G"
 $B --lake-test 240 --dig 12 2>&1 | grep -E ' 240 s:|kept up|fell behind|FAILED' | bare > $D/lake.txt
@@ -101,7 +103,7 @@ LV_SCRATCH=$D sh $T/ab_time.sh $B $L >> "$V"
 say "== 7. cargo test --workspace"
 cargo test --release --offline --workspace 2>&1 | grep -E '^test result|FAILED|panicked' | sed -E 's/; finished in [0-9.]+s//' | tee -a "$G"
 
-say "== 8. the streamer six kilometres on, as it stands (TODO.md: a block made coarse to nothing is not brought back)"
+say "== 8. the streamer six kilometres on, as it stands"
 $B --stream-test 6000,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|wall six|FAILED|panic' | bare \
   | sed -E 's/ \([0-9]+ nodes.*$//; s/(size [0-9]+).*/\1/' | cut -c1-200 | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"

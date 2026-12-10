@@ -56,30 +56,25 @@ to land, since every step after it touches `main.rs`, `viewer.rs` or
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made
   detail arrive later at speed.
-- **A block made coarse to nothing is not brought back.** `voxel
-  --stream-test 6000,0,0 --edit-test --no-sim` fails, the same way every
-  run: the streamed near tree lacks a block of a peak about 20 km from the
-  camera (64 m of it, and a 16 m cell of the far tree's). The test takes the
-  camera 300 m off and back. Out there the block was made coarse, and in
-  cells of 16 m the source has nothing in it, so its slot came back empty;
-  the planner looks only at what is there, and a probe of an empty slot is
-  set off only by new content at a neighbour's face - so when the camera
-  returns the block is not asked for, though in cells of 4 m there is rock.
-  The same test passes at 60 m and 300 m from the spawn. Either the slot is
-  remembered as one that was something (as `kept_empty` blocks are), or a
-  block is not made coarse when coarse is nothing. `LV_WATCH="tree,x,y,z"`
-  prints every task sent off for a block.
-- **The streamer learns that the camera has stopped only by being told the
-  same place again** (`Streamer::set_camera`): it takes a velocity from one
-  report to the next and prepares for where the camera is about to be. A
-  viewer reports every frame. A caller that reports twice in half a second
-  and then no more is prepared for, tens of metres ahead, for good. This
-  was "the streamer's round trip" (2026-12-09/10): the test's own doing,
-  and it reports every time round now.
-- **At rest a plan from scratch asks for five blocks the builder left
-  coarse** (slabs of the lake 1.2 km from the spawn; `LV_PLAN_SAYS=1`): the
-  builder and the planner do not quite agree. Ten blocks refined, once, and
-  the trees still compare equal.
+- **A merged block that straddles an LOD boundary is asked for at every
+  plan from scratch.** Uniform children (a slab of lake) are merged into one
+  block "as exact as its coarsest part" (`world.rs`, and the streamer's own
+  merge); the planner asks of the block by its nearest point; where a
+  boundary crosses the block the two cannot both be satisfied, and each time
+  the camera rests the same five to seven slabs 1.2 km from the spawn are
+  refined and merge back (`LV_PLAN_SAYS=1`; the streamer's "missed by
+  incremental planning" is these). No picture is wrong for it. The cure is
+  to merge only children known alike. It is in `world.rs`, which moves the
+  world's hashes: **to be done as soon as step 2 of the scene work has
+  merged** (its checks stand on today's hashes), with the golden block made
+  again for it.
+- (Fixed 2026-12-10, for the record: "the streamer's round trip" was the
+  test saying the camera once - the streamer now takes a camera it has not
+  heard from for a quarter of a second to be standing still; and a block
+  made coarse to nothing, which was not brought back when the camera
+  returned, is remembered and looked into again. `--stream-test` with
+  `--edit-test` settles before it moves, goes off and comes back, and
+  passes 60 m, 300 m and 6 km from the spawn.)
 - **Far forest** about 8/255 darker than its voxels at 1-4 m cells.
 - **The user has not signed off** on: smoke, moving bodies shaded at half
   resolution, simulated water, felled trees and debris in motion.
@@ -199,9 +194,9 @@ down; rubble slides off ground too steep to lie on; a pole does not hang; a
 piece keeps the slot of its model until it is ground again (416 slots).
 
 Open:
-- **`--blast-test 12 --pitch -33` fails its last check**, the same way every
-  run: of about 1,300 pieces written into the world one hangs at the end,
-  over a crater a later blast made under it. (Nothing is written moving or
+- **`--blast-test 12 --pitch -33` fails its last check** in most runs (four
+  of six on one binary, 2026-12-10): of about 1,300 pieces written into the
+  world one hangs at the end, over a crater a later blast made under it. (Nothing is written moving or
   unsupported, and 34 s of blasts take 11.6 s.)
 - **From the second review** (`midair-round2.txt`): a later blast strips the
   needles off trees already written; a tree written with nothing under it

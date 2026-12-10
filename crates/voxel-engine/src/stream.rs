@@ -619,6 +619,28 @@ struct Motion {
     /// The velocity the worker last heard of (it is told of changes, not
     /// of every wobble).
     reported: [f64; 3],
+    /// When the camera was last said at all, moved or not.
+    heard: Option<std::time::Instant>,
+}
+
+/// A camera that has not been said for this long is taken to be standing
+/// where it was last said: nothing is prepared for where its last
+/// velocity would have carried it.
+///
+/// (The streamer learned that a camera had stopped only by being told the
+/// same place twice. A viewer says the camera every frame; a caller that
+/// said it twice in half a second and then no more - a test, a game that
+/// has paused - was prepared for, tens of metres ahead, for good, and the
+/// tree that settled was that camera's. Sixty frames a second is a
+/// sixtieth between reports, and a frame that takes a quarter of a second
+/// has other troubles.)
+const HEARD_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl Motion {
+    /// The velocity to go by now.
+    fn felt(&self) -> [f64; 3] {
+        if self.heard.is_some_and(|t| t.elapsed() > HEARD_WITHIN) { [0.0; 3] } else { self.reported }
+    }
 }
 
 /// Detail is prepared for where the camera will be this many seconds from
@@ -677,6 +699,8 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 type KeyMap = HashMap<Key, Task, std::hash::BuildHasherDefault<KeyHasher>>;
+/// Slots of nodes (the node's key; a bit a slot, x + 4y + 16z).
+type SlotMap = HashMap<Key, u64, std::hash::BuildHasherDefault<KeyHasher>>;
 type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 
 /// What the source has said of nodes' empty slots
@@ -917,6 +941,7 @@ impl Streamer {
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             pending: KeyMap::default(),
             pending_coarsen: KeyMap::default(),
+            emptied: SlotMap::default(),
             slots: SlotCache::new(),
             recheck: Vec::new(),
             recheck_moved: Vec::new(),
@@ -971,6 +996,7 @@ impl Streamer {
             if m.last.map(|(p, _)| p) != Some(pos_m) {
                 m.last = Some((pos_m, now));
             }
+            m.heard = Some(now);
             let still = vel == [0.0; 3];
             if (0..3).any(|i| (vel[i] - m.reported[i]).abs() > 0.5) || (still && m.reported != vel) {
                 m.reported = vel;
@@ -1314,6 +1340,8 @@ struct PlanCtx<'a> {
     /// blocks still too coarse on screen.)
     flying: &'a KeyMap,
     pending_coarsen: &'a KeyMap,
+    /// Slots a coarsening emptied (`Worker::emptied`).
+    emptied: &'a SlotMap,
     /// The trees' sources: asked what an empty slot may hold after all.
     trees: &'a [TreeDesc],
     slots: &'a SlotCache,
@@ -1336,6 +1364,11 @@ fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
         })
         .collect()
 }
+
+/// The most nodes whose emptied slots are remembered (`Worker::emptied`):
+/// past that they are all forgotten, and found again as they were before
+/// there was any memory of them - by what comes up against their faces.
+const EMPTIED_MOST: usize = 1 << 18;
 
 /// (diagnostic) The block LV_WATCH names, if it names one.
 fn watched() -> Option<(u8, [i64; 3])> {
@@ -1571,11 +1604,15 @@ impl PlanCtx<'_> {
         // fresh tree would have it - a probe - and is there if that
         // finds anything. (A block of voxels is what it is: nothing
         // slighter than a voxel.)
-        if cell >= 16 && ccell >= self.keeps[tree] as f64 && ccell <= self.keeps_to[tree] as f64 {
+        // ... and for the slots a coarsening emptied, whatever their size
+        // (`Worker::emptied`).
+        let keeps = cell >= 16 && ccell >= self.keeps[tree] as f64 && ccell <= self.keeps_to[tree] as f64;
+        let gone = if self.emptied.is_empty() { 0 } else { self.emptied.get(&own).copied().unwrap_or(0) & !mask };
+        if keeps || gone != 0 {
             // (which of them are near enough to matter, first: that is
             // arithmetic; then the source is asked once, of them all)
             let mut near_enough = 0u64;
-            let mut absent = !mask;
+            let mut absent = if keeps { !mask } else { gone };
             while absent != 0 {
                 let bit = absent.trailing_zeros() as usize;
                 absent &= absent - 1;
@@ -1602,11 +1639,12 @@ impl PlanCtx<'_> {
                 }
                 near_enough |= 1u64 << bit;
             }
-            let mut slight = if near_enough != 0 {
+            let mut slight = if near_enough != 0 && keeps {
                 self.slots.get(own, || self.trees[tree].source.kept_slots(origin, size)) & near_enough
             } else {
                 0
             };
+            slight |= gone & near_enough;
             while slight != 0 {
                 let bit = slight.trailing_zeros() as usize;
                 slight &= slight - 1;
@@ -1690,6 +1728,28 @@ struct Worker {
     /// of it, none of it urgent, and the urgent work must not have to wade
     /// through it every pass.
     pending_coarsen: KeyMap,
+    /// The slots that came back empty from being made coarse, and not
+    /// because the source keeps what is in them out of cells that size
+    /// (`VoxelSource::kept_empty`, which is asked each time): a block
+    /// that had something in cells of four metres and has nothing in
+    /// cells of sixteen - a peak's last rock, a surface that crosses a
+    /// block by a hand's breadth. No source can promise there are none.
+    /// Such a slot is looked into again when the camera is near enough
+    /// for finer cells than emptied it, as the slots a source keeps are.
+    ///
+    /// (It was not. The planner looks at what is there, and an empty slot
+    /// was probed only when a neighbour's new content came up against its
+    /// face. A camera that drew off 300 m and came back found the block
+    /// gone - made coarse to nothing out there - and its neighbours, which
+    /// had stayed as fine as they were, had nothing new to show: the peak
+    /// stood without its top, 20 km off, until something else changed.
+    /// `--stream-test 6000,0,0 --edit-test`.)
+    ///
+    /// Kept with the node until the streamer has no more room for them
+    /// than it likes (`EMPTIED_MOST`); one that outlives its node is of
+    /// no account - it is asked of again only if the node is there again,
+    /// and then says what is still true of the place.
+    emptied: SlotMap,
     slots: SlotCache,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
@@ -1862,7 +1922,7 @@ impl Worker {
                 continue;
             };
             // everything below works for where the camera is about to be
-            let v = self.shared.motion.lock().unwrap().reported;
+            let v = self.shared.motion.lock().unwrap().felt();
             let travelling = v.iter().map(|a| a * a).sum::<f64>() > 4.0; // (2 m/s)
             let cam = {
                 let ahead = [0, 1, 2].map(|i| v[i] * lookahead);
@@ -2360,6 +2420,7 @@ impl Worker {
             pending: &self.pending,
             flying: &self.flying,
             pending_coarsen: &self.pending_coarsen,
+            emptied: &self.emptied,
             trees: &self.trees,
             slots: &self.slots,
             keeps: self.trees.iter().map(|t| t.source.keeps_from()).collect(),
@@ -2688,7 +2749,7 @@ impl Worker {
         }
         let met = self.seen.clone();
         // how the camera moves (metres a second)
-        let vel = shared.motion.lock().unwrap().reported;
+        let vel = shared.motion.lock().unwrap().felt();
         // None: no longer needed. Otherwise the pixels its cells span on
         // screen now, if it is in view (else 0).
         let rescore = |t: &mut Task| -> Option<f32> {
@@ -3222,6 +3283,22 @@ impl Worker {
                 self.push_block(nodes, idx, 1, writes);
             }
             None => {
+                // (made coarse, and nothing: remembered, unless the source
+                // says it keeps what is there out of cells this size - it
+                // will say so again when it is asked)
+                if t.kind == Kind::Coarsen && path.len() > 1 {
+                    let tree = &self.trees[t.key.tree as usize];
+                    if !tree.source.kept_empty(t.key.origin, t.key.size) {
+                        let ps = t.key.size * 4;
+                        let po = t.key.origin.map(|o| o.div_euclid(ps) * ps);
+                        let c = [0, 1, 2].map(|a| (t.key.origin[a] - po[a]) / t.key.size);
+                        if self.emptied.len() >= EMPTIED_MOST {
+                            self.emptied.clear();
+                        }
+                        *self.emptied.entry(Key { tree: t.key.tree, origin: po, size: ps }).or_insert(0) |=
+                            1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+                    }
+                }
                 // nothing there at this resolution: unlink from the parent,
                 // and any ancestor that empties with it
                 let mut level = path.len() - 1;

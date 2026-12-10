@@ -20,7 +20,7 @@ near tree: streamed matches a fresh build
 far tree: streamed matches a fresh build
    lod_truth.sh forest: 4 sizes of cell, in the other file
 == 5. the simulation's tests
-   blast-test: pieces moving 0, unheld 0, hanging 1; whole things moving 0, unheld 0, hanging 0
+   blast-test: pieces moving 0, unheld 0; whole things moving 0, unheld 0, hanging 0
    blast-test: it kept up
 ok: a lump of the ground cut round (41370 solid voxels of it): a dig beside it brought it down in 127 pieces, and 0 voxels of it are left where it hung
 ok: a standing tree, the ground it stands on cut round and a dig made beside that: 1 came down whole; of 791 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
@@ -38,7 +38,7 @@ test result: ok. 36 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
 test result: ok. 144 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-== 8. the streamer six kilometres on, as it stands (TODO.md: a block made coarse to nothing is not brought back)
-near tree: streamed differs from fresh build: streamed tree lacks real content at [361472, 64512, 723968] size 1024
-far tree: streamed differs from fresh build: streamed tree lacks real content at [131792, 208, 135904] size 16
+== 8. the streamer six kilometres on, as it stands
+near tree: streamed matches a fresh build
+far tree: streamed matches a fresh build
 the wall six kilometres off is a cell of the streamed tree
