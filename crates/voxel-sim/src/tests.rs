@@ -1980,7 +1980,11 @@ mod sheets {
         }
         // A lake the world gives is one still, where the layer has
         // changed things beside it and under it; and where its water
-        // has been taken out, there is none.
+        // has been taken out it stands at its level all the same - the
+        // level is the world's - with none of it left there (see
+        // `a_lake_dug_into_keeps_its_level_and_what_is_left_of_it_is_said`;
+        // this used to ask for no lake there at all, which made a
+        // crater in a lake a body with a step in it).
         let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 16 })));
         edits.edit(|l| {
             // (a pit in its bed)
@@ -2002,10 +2006,10 @@ mod sheets {
         });
         let mut voxels = crate::voxels::WorldVoxels::new(edits.clone(), super::phases());
         voxels.edits = Some(edits.clone());
-        let (ground, lake) = voxels.tops(0, 0, 8, 16, 128, -128);
+        let (ground, lake, left) = voxels.grounds().tops_left(0, 0, [8, 8], 16, 128, -128);
         assert!((lake[0] - 1.0).abs() < 1e-6 && (lake[2 + 8 * 2] - 1.0).abs() < 1e-6, "the lake stands at {} and {} m", lake[0], lake[2 + 8 * 2]);
-        assert!((ground[2 + 8 * 2] + 0.5).abs() < 0.01, "the pit's floor is at {} m", ground[2 + 8 * 2]);
-        assert!(lake[5 + 8 * 5] == NONE && ground[5 + 8 * 5].abs() < 0.01, "where the water was taken out: {} m of it over ground at {}", lake[5 + 8 * 5], ground[5 + 8 * 5]);
+        assert!((ground[2 + 8 * 2] + 0.5).abs() < 0.01 && left[2 + 8 * 2] == lake[2 + 8 * 2], "the pit's floor is at {} m, and {} m of the lake left over it", ground[2 + 8 * 2], left[2 + 8 * 2]);
+        assert!(lake[5 + 8 * 5] == 1.0 && left[5 + 8 * 5].abs() < 0.01 && ground[5 + 8 * 5].abs() < 0.01, "where the water was taken out: the lake at {} m, {} left of it over ground at {}", lake[5 + 8 * 5], left[5 + 8 * 5], ground[5 + 8 * 5]);
     }
 
     #[test]
@@ -2808,5 +2812,91 @@ mod sheets {
         // ... and the tile, dry and still, is no longer stepped
         run(&mut s, 5.0);
         assert_eq!(s.awake(), 0);
+    }
+
+    // ---- what a review of all this found ----
+
+    #[test]
+    fn a_lake_dug_into_keeps_its_level_and_what_is_left_of_it_is_said() {
+        use voxel_engine::edit::Edited;
+        // A sea ten metres deep, and a ball of air twelve metres across
+        // cut from its surface - what a blast leaves: the edit layer
+        // takes the lake's water out with the rest. The lake's level was
+        // read off what the layer had left: under the ball it "stood"
+        // where the ball's cut began, four metres up at the middle - a
+        // body with a bowl in it, held there for ever.
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 160 })));
+        edits.edit(|l| l.fill_sphere([512.0, 160.0, 512.0], 96.0, 0));
+        let mut voxels = crate::voxels::WorldVoxels::new(edits.clone(), super::phases());
+        voxels.edits = Some(edits.clone());
+        let (ground, lake) = voxels.tops(0, 0, 64, 16, 256, -128);
+        for c in 0..TILE * TILE {
+            assert!(ground[c].abs() < 0.01, "the bed under cell {},{} is at {} m", c % TILE, c / TILE, ground[c]);
+            assert!((lake[c] - 10.0).abs() < 1e-6, "the sea stands at {} m over cell {},{}", lake[c], c % TILE, c / TILE);
+        }
+        // ... and what is left of it is said apart: four metres at the
+        // middle of the ball, all of it away from it, between the two
+        // under its rim (from five metres out to six the ball is 3.3 m
+        // deep to nothing)
+        let (_, lake, left) = voxels.grounds().tops_left(0, 0, [TILE, TILE], 16, 256, -128);
+        let at = |x: usize, z: usize| left[x + TILE * z];
+        assert!((at(32, 32) - 4.0).abs() < 0.26, "{} m left at the middle", at(32, 32));
+        assert!(at(37, 32) > 7.0 && at(37, 32) < 9.0 && at(35, 32) < at(37, 32), "{} m left three metres out, {} five", at(35, 32), at(37, 32));
+        assert!(at(2, 2) == lake[2 + TILE * 2] && at(40, 32) == 10.0, "{} and {} m left where nothing was cut", at(2, 2), at(40, 32));
+        // (nothing is left where the bed itself is dug out, water and all)
+        edits.edit(|l| l.fill(voxel_engine::edit::Shape::Box { lo: [64, -64, 64], hi: [127, 400, 127] }, 0));
+        let (ground, lake, left) = voxels.grounds().tops_left(0, 0, [TILE, TILE], 16, 256, -128);
+        let c = 5 + TILE * 5;
+        assert!((ground[c] + 4.0).abs() < 0.01 && lake[c] == 10.0 && (left[c] - ground[c]).abs() < 1e-3, "a shaft through the sea and its bed: ground {} m, the sea at {}, {} left", ground[c], lake[c], left[c]);
+    }
+
+    #[test]
+    fn a_blast_in_open_water_makes_a_wave_and_the_hole_fills() {
+        use voxel_engine::edit::Edited;
+        // The same ball, cut while the simulation looks on and told as
+        // the application tells it. The cells under it are columns of
+        // what is left; the sea round them, held at its level, is open
+        // water to them: it runs in, its tiles are taken, and a minute
+        // on the surface over the hole is the sea's again. (It was a
+        // bowl of held cells, lower in the middle: nothing beside them
+        // was a column, so nothing ran, no tile was taken, and the tile
+        // was let go half a second later - the sea made no wave.)
+        let edits = std::sync::Arc::new(Edited::new(std::sync::Arc::new(super::Layers { ground: 0, water: 160 })));
+        let mut sim = world(edits.clone(), SheetConfig { soak_m_s: 0.0, ..SheetConfig::default() });
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().edits = Some(edits.clone());
+        for _ in 0..60 {
+            sim.step();
+        }
+        assert!(sim.world.resource::<Sheeted>().sheets.tiles().is_empty());
+        let (lo, hi) = edits.edit(|l| l.fill_sphere([512.0, 160.0, 512.0], 96.0, 0));
+        sim.world.resource_mut::<crate::voxels::WorldVoxels>().forget(lo, hi);
+        crate::sheet::disturbed(&sim.world, lo, hi);
+        let (mut worst, mut most, mut low) = (0f64, 0usize, f32::MAX);
+        for k in 0..60 * 60 {
+            sim.step();
+            let sheeted = sim.world.resource::<Sheeted>();
+            let s = &sheeted.sheets;
+            worst = worst.max((s.volume() - s.books()).abs());
+            most = most.max(s.taken_tiles());
+            if let Some(h) = s.surface_at(32.5, 32.5) {
+                low = low.min(h);
+            }
+            if k == 59 {
+                assert!(s.taken_tiles() >= 1 && s.dug_tiles() == 1, "a second on, {} tiles of the sea are taken and {} dug into", s.taken_tiles(), s.dug_tiles());
+                let t = s.tile([0, 0]).unwrap();
+                assert!(t.is_cut(32 + TILE * 32) && !t.is_held(32 + TILE * 32) && !t.is_cut(2 + TILE * 2));
+            }
+        }
+        let sheeted = sim.world.resource::<Sheeted>();
+        let s = &sheeted.sheets;
+        let mid = s.surface_at(32.5, 32.5).unwrap();
+        println!("a 6 m ball cut from a sea: its floor stood at {low:.2} m, a minute on at {mid:.3}; {most} tiles taken at the most, {} now, {} armed; {:.0} m3 given by the sea, {worst:.4} m3 off the books at the worst", s.taken_tiles(), s.tiles().len(), s.given - s.taken);
+        assert!(low < 6.0, "the hole was never seen: the lowest the surface stood over it was {low} m");
+        assert!((mid - 10.0).abs() < 0.02, "a minute on the surface over the hole stands at {mid} m, the sea at 10");
+        assert!(worst < 0.05, "{worst} m3 off the books at the worst");
+        // (the cells dug into are columns still, and are for good: the
+        // world has no water there; the tile is not let go)
+        let t = s.tile([0, 0]).unwrap();
+        assert!(t.is_cut(32 + TILE * 32) && t.dug() && (t.depth(32 + TILE * 32) - 10.0).abs() < 0.02);
     }
 }

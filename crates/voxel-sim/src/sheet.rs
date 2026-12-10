@@ -189,6 +189,13 @@ pub struct Tile {
     /// A bit a cell (a word a row, bit x): the world's body there is
     /// held - it stands at its own level whatever passes.
     held: [u64; TILE],
+    /// A bit a cell: the world's body over it has been **dug into** -
+    /// something has taken out of the world some of the liquid the world
+    /// gave there (a blast's ball of air in a lake). What is left of it
+    /// is a column from then on, and is never held again: the world no
+    /// longer has its water there for anyone to hold. `body` keeps the
+    /// world's level for it all the same. See [`Sheets::arm_cut`].
+    cut: [u64; TILE],
     /// By rows, a bit to each eight cells along the row: a sheet's
     /// column there has liquid; and a held cell there has a neighbour
     /// that is not held, and may give to it or take from it.
@@ -205,6 +212,7 @@ pub struct Tile {
     /// many of those it is held; whether any lie on each of its edges.
     body_n: u32,
     held_n: u32,
+    cut_n: u32,
     edge_body: [bool; 4],
     /// What its held cells have given to columns, less what they have
     /// taken, less what a trickle would have (cubic metres); and for how
@@ -264,6 +272,12 @@ impl Tile {
         (self.held[i / TILE] >> (i % TILE)) & 1 != 0
     }
 
+    /// Has the world's body over this cell been dug into (see `Tile::cut`)?
+    #[inline]
+    pub fn is_cut(&self, i: usize) -> bool {
+        (self.cut[i / TILE] >> (i % TILE)) & 1 != 0
+    }
+
     /// The level of the body the world gives over a cell, if it gives one.
     #[inline]
     pub fn body(&self, i: usize) -> Option<f32> {
@@ -287,6 +301,17 @@ impl Tile {
         self.body_n > self.held_n
     }
 
+    /// ... and may any of that be held again: has it cells taken that
+    /// have not been dug into? (Those that have are columns for good.)
+    pub fn loose(&self) -> bool {
+        self.body_n > self.held_n + self.cut_n
+    }
+
+    /// Has the world's body been dug into over any cell of it?
+    pub fn dug(&self) -> bool {
+        self.cut_n > 0
+    }
+
     /// How many of its cells the world's body is held over.
     pub fn held_cells(&self) -> u32 {
         self.held_n
@@ -306,6 +331,7 @@ impl Tile {
             }
         }
         self.held_n = self.held.iter().map(|m| m.count_ones()).sum();
+        self.cut_n = self.cut.iter().map(|m| m.count_ones()).sum();
     }
 
     /// Does every cell of the body that has been taken stand within
@@ -314,10 +340,15 @@ impl Tile {
     /// a few centimetres under the level what is left of a wave creeps
     /// back as a film, long after everything is asleep, and a tile's
     /// worth of lake was kept for a cupful out of place.)
+    /// Cells dug into are passed over - they are never held again,
+    /// whatever lies beside them - unless `only`: a tile with one is not
+    /// the world's to draw as it stands, and is not let go.
     fn as_given(&self, within: f32, only: bool) -> bool {
         (0..CELLS).all(|c| {
             if self.is_held(c) {
                 true
+            } else if self.is_cut(c) {
+                !only
             } else if self.body[c] > NONE {
                 self.body[c] - self.g[c] < 0.05 || (self.d[c] > 0.0 && (self.h[c] - self.body[c]).abs() <= within)
             } else {
@@ -565,20 +596,26 @@ impl Sheets {
         let mut out = String::new();
         for t in self.tiles.iter().filter(|t| t.taken()) {
             let off: Vec<usize> = (0..CELLS)
-                .filter(|&c| !t.is_held(c) && t.body[c] > NONE && t.body[c] - t.g[c] >= 0.05 && !(t.d[c] > 0.0 && (t.h[c] - t.body[c]).abs() <= self.cfg.hold_dh_m))
+                .filter(|&c| !t.is_held(c) && !t.is_cut(c) && t.body[c] > NONE && t.body[c] - t.g[c] >= 0.05 && !(t.d[c] > 0.0 && (t.h[c] - t.body[c]).abs() <= self.cfg.hold_dh_m))
                 .collect();
             out += &format!(
-                "\n        {:?}: awake {} (asleep {} steps), body {} held {}, {} cells off the level{}",
-                t.key, t.awake, self.steps.saturating_sub(t.slept), t.body_n, t.held_n, off.len(),
+                "\n        {:?}: awake {} (asleep {} steps), body {} held {} dug into {}, {} cells off the level{}",
+                t.key, t.awake, self.steps.saturating_sub(t.slept), t.body_n, t.held_n, t.cut_n, off.len(),
                 off.first().map_or(String::new(), |&c| format!(": {},{} stands {:+.4} m off, {:.3} m deep", c % TILE, c / TILE, t.h[c] - t.body[c], t.d[c]))
             );
         }
         out
     }
 
-    /// How many tiles have any of the world's body taken in them.
+    /// How many tiles have any of the world's body taken in them that
+    /// may be held again ([`Tile::loose`]).
     pub fn taken_tiles(&self) -> usize {
-        self.tiles.iter().filter(|t| t.taken()).count()
+        self.tiles.iter().filter(|t| t.loose()).count()
+    }
+
+    /// How many tiles the world's body has been dug into in ([`Tile::dug`]).
+    pub fn dug_tiles(&self) -> usize {
+        self.tiles.iter().filter(|t| t.dug()).count()
     }
 
     /// The tile a place is in, and the cell of it (metres along x and z).
@@ -625,8 +662,23 @@ impl Sheets {
     /// within z: what a dig changed, and no more. A tile that is not
     /// there is made, all walls but for those cells.
     pub fn arm_part(&mut self, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], ground: &[f32], fixed: &[f32]) {
+        self.arm_cut(key, lo, hi, ground, fixed, fixed);
+    }
+
+    /// As [`Sheets::arm_part`], where the world may no longer have all
+    /// of the body it gives: `left` is how high what it still has of it
+    /// stands over each cell (`fixed` itself where nothing has been
+    /// taken out of it; see `Grounds::tops_left`). A cell with less left
+    /// than the world gave has been **dug into**: it is a column of what
+    /// is left from now on (counted as released), and is never held -
+    /// the cells round it, held at the body's level, are open water to
+    /// it, and run into the hole as into any other; the tiles are taken
+    /// as far as that goes, and the lake has its wave. Where such a cell
+    /// was a column already - its tile taken before the dig - it keeps
+    /// what it had, and falls in.
+    pub fn arm_cut(&mut self, key: [i64; 2], lo: [usize; 2], hi: [usize; 2], ground: &[f32], fixed: &[f32], left: &[f32]) {
         let (nx, nz) = (hi[0] - lo[0], hi[1] - lo[1]);
-        assert!(hi[0] <= TILE && hi[1] <= TILE && ground.len() == nx * nz && fixed.len() == nx * nz);
+        assert!(hi[0] <= TILE && hi[1] <= TILE && ground.len() == nx * nz && fixed.len() == nx * nz && left.len() == nx * nz);
         let area = self.area();
         let i = match self.index.get(&key) {
             Some(&i) => i,
@@ -644,6 +696,7 @@ impl Sheets {
                     h: vec![WALL; CELLS].into_boxed_slice(),
                     body: vec![NONE; CELLS].into_boxed_slice(),
                     held: [0; TILE],
+                    cut: [0; TILE],
                     wet8: [0; TILE],
                     rim8: [0; TILE],
                     version: 0,
@@ -652,6 +705,7 @@ impl Sheets {
                     wet: 0,
                     body_n: 0,
                     held_n: 0,
+                    cut_n: 0,
                     edge_body: [false; 4],
                     lent: 0.0,
                     strain_s: 0.0,
@@ -675,18 +729,35 @@ impl Sheets {
         let t = &mut self.tiles[i];
         // (where the body has been taken it is the simulation's: the
         // world's word that a body stands there holds nothing again)
-        let loose = t.taken();
-        let mut drowned = 0f64;
+        let loose = t.loose();
+        let (mut drowned, mut freed) = (0f64, 0f64);
         for z in 0..nz {
             for x in 0..nx {
                 let (c, from) = ((lo[0] + x) + TILE * (lo[1] + z), x + nx * z);
                 let g = if ground[from] < 0.5 * WALL { ground[from] - t.base } else { WALL };
                 // (a body stands over a cell where its surface is over the ground)
                 let level = if fixed[from] > NONE && fixed[from] - t.base > g { fixed[from] - t.base } else { NONE };
-                let was_held = t.is_held(c);
+                let (was_held, was_body) = (t.is_held(c), t.body[c] > NONE);
+                // (dug into: the world has less of it left there than it
+                // gave - by a millimetre and more; once so, always)
+                let cut = level > NONE && (t.is_cut(c) || left[from] - t.base < level - 1e-3);
                 t.g[c] = g;
                 t.body[c] = level;
-                if level > NONE && (was_held || !loose) {
+                if cut {
+                    // What the world still has there becomes a column -
+                    // unless the cell was one already: then the liquid
+                    // was the simulation's, and no dig takes it away.
+                    let mut d = if was_held { 0.0 } else { t.d[c] };
+                    if was_held || !was_body {
+                        let still = fmax(fmin(left[from] - t.base, level) - g, 0.0);
+                        d += still;
+                        freed += still as f64;
+                    }
+                    t.held[c / TILE] &= !(1 << (c % TILE));
+                    t.cut[c / TILE] |= 1 << (c % TILE);
+                    t.d[c] = d;
+                    t.h[c] = g + d;
+                } else if level > NONE && (was_held || !loose) {
                     if !was_held {
                         drowned += t.d[c] as f64;
                     }
@@ -703,6 +774,7 @@ impl Sheets {
             }
         }
         self.taken += drowned * area;
+        self.released += freed * area;
         t.version += 1;
         t.mark_wet();
         t.count();
@@ -890,7 +962,7 @@ impl Sheets {
         let t = &mut self.tiles[i];
         let (mut was, mut stands) = (0f64, 0f64);
         for c in 0..CELLS {
-            if t.body[c] > NONE && !t.is_held(c) {
+            if t.body[c] > NONE && !t.is_held(c) && !t.is_cut(c) {
                 was += t.d[c] as f64 + t.carry[c] as f64;
                 t.carry[c] = 0.0;
                 t.held[c / TILE] |= 1 << (c % TILE);
@@ -1005,7 +1077,8 @@ impl Sheets {
     pub fn drop_tile(&mut self, key: [i64; 2]) {
         let Some(i) = self.index.remove(&key) else { return };
         let t = &self.tiles[i];
-        let of_body = (0..CELLS).filter(|&c| t.body[c] > NONE).map(|c| t.depth(c) as f64).sum::<f64>() * self.area();
+        // (not what lay where the body was dug into: the world has none there)
+        let of_body = (0..CELLS).filter(|&c| t.body[c] > NONE && !t.is_cut(c)).map(|c| t.depth(c) as f64).sum::<f64>() * self.area();
         self.returned += of_body;
         self.lost += (0..CELLS).map(|c| t.depth(c) as f64).sum::<f64>() * self.area() - of_body;
         self.tiles.swap_remove(i);
@@ -1281,7 +1354,7 @@ impl Sheets {
         if self.steps % 32 == 0 {
             for i in 0..self.tiles.len() {
                 let t = &self.tiles[i];
-                if t.taken() && self.calm(t) && t.as_given(cfg.hold_dh_m, false) {
+                if t.loose() && self.calm(t) && t.as_given(cfg.hold_dh_m, false) {
                     let quiet = self.beside[i].iter().all(|&j| j == NO || !self.tiles[j as usize].awake);
                     if quiet {
                         self.give_back(i);
@@ -1580,6 +1653,9 @@ struct Armed {
     hi: [usize; 2],
     ground: Vec<f32>,
     body: Vec<f32>,
+    /// How high what the world still has of its body stands (`body`
+    /// itself where nothing has been dug out of it).
+    left: Vec<f32>,
     /// The step it was asked in, and how long the asking took.
     asked: u64,
     ms: f32,
@@ -1803,8 +1879,8 @@ impl Sheeted {
         self.armers.spawn(move || {
             let began = std::time::Instant::now();
             let (x0, z0) = (key[0] * t + lo[0] as i64 * cell, key[1] * t + lo[1] as i64 * cell);
-            let (ground, body) = grounds.tops(x0, z0, [hi[0] - lo[0], hi[1] - lo[1]], cell, y_hi, y_lo);
-            let _ = tx.send(Armed { key, lo, hi, ground, body, asked, ms: began.elapsed().as_secs_f32() * 1e3, probe });
+            let (ground, body, left) = grounds.tops_left(x0, z0, [hi[0] - lo[0], hi[1] - lo[1]], cell, y_hi, y_lo);
+            let _ = tx.send(Armed { key, lo, hi, ground, body, left, asked, ms: began.elapsed().as_secs_f32() * 1e3, probe });
         });
     }
 
@@ -1869,7 +1945,7 @@ impl Sheeted {
             } else if !self.sheets.has(a.key) {
                 continue; // (let go since)
             }
-            self.sheets.arm_part(a.key, a.lo, a.hi, &a.ground, &a.body);
+            self.sheets.arm_cut(a.key, a.lo, a.hi, &a.ground, &a.body, &a.left);
         }
         waited
     }
@@ -2188,11 +2264,13 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     // would any cell of it be drawn a voxel off, or dry? (Once it has,
     // it is the simulation's to show until all of it is back within an
     // eighth of a voxel: not on and off as a cell hovers at the half.)
+    // (Not the cells dug into: the world has no water there to be
+    // treated as gone, and what stands in them is drawn as any sheet.)
     let mut departed = false;
-    if t.taken() {
+    if t.loose() {
         let slack = if was.is_some_and(|w| w.taken) { 0.125 * v } else { f32::MAX };
         for c in 0..CELLS {
-            if let (Some(body), false) = (t.body(c), t.is_held(c)) {
+            if let (Some(body), false) = (t.body(c), t.is_held(c) || t.is_cut(c)) {
                 let d = t.d[c];
                 if body - t.ground(c) >= 0.5 * v && (d <= 0.0 || voxel(t.ground(c) + d) != voxel(body) || (t.ground(c) + d - body).abs() > slack) {
                     departed = true;
@@ -2205,7 +2283,7 @@ fn picture(t: &Tile, was: Option<&SheetShot>, cell_m: f32) -> Option<Option<Shee
     // depth under it, whether it is the world's own where the world has
     // it, and whether it is only a film
     let show = |c: usize| -> (f32, f32, bool, bool) {
-        if let (Some(level), true) = (t.body(c), t.is_held(c) || !departed) {
+        if let (Some(level), true) = (t.body(c), t.is_held(c) || (!departed && !t.is_cut(c))) {
             (level, level - t.ground(c), true, false)
         } else if t.d[c] > 0.0 {
             (t.ground(c) + t.d[c], t.d[c], false, t.d[c] < 0.5 * v)

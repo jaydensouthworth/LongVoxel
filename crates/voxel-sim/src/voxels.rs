@@ -523,7 +523,12 @@ const THICK: u8 = 3;
 /// quarter-metre columns (voxels; `i64::MIN`: not found yet).
 struct Shaft {
     ground: [i64; 256],
+    /// Where the world's own liquid stands, as the world's source gives
+    /// it - whatever has been dug out of it since.
     liquid: [i64; 256],
+    /// ... and the top of what is still there of it, read through the
+    /// edit layer (`i64::MIN`: none of it is).
+    still: [i64; 256],
     /// A run of solid cells met and not yet known for ground: where it
     /// began, how many cells of it so far.
     run_top: [i64; 256],
@@ -606,6 +611,28 @@ impl Grounds {
     /// a spring without end. Where the layer has changed anything, the
     /// source under it is asked whether the liquid is its own.
     pub fn tops(&self, x0: i64, z0: i64, n: [usize; 2], cell: i64, y_hi: i64, y_lo: i64) -> (Vec<f32>, Vec<f32>) {
+        let (ground, liquid, _) = self.tops_left(x0, z0, n, cell, y_hi, y_lo);
+        (ground, liquid)
+    }
+
+    /// [`Grounds::tops`], and with them how high what is **left** of the
+    /// world's body stands over each cell: its own level where nothing
+    /// has been taken out of it, lower where something has (the ground,
+    /// where none is left) - a blast's ball of air cut out of a lake.
+    ///
+    /// The two were one, and the one was read off what the edit layer
+    /// had left: a cell under the rim of a crater in a lake was given a
+    /// body standing where the crater's cut began - 2.75 m under the
+    /// lake beside it, a quarter of a metre under it one cell on (`voxel
+    /// --lake-test 480 --dig 12`, the tiles 464,473 and 463,473). Held
+    /// there, it stood at that for ever: a step in the lake that no
+    /// flow could level, and tiles never as the world gave them and so
+    /// never given back. And a blast in open water left a bowl of held
+    /// cells with nothing beside them to run: no wave. So where the
+    /// layer has changed a block the world's own source is asked how
+    /// high its liquid stands there (the level: the lake's), and the
+    /// layer what of that it still has (what is left).
+    pub fn tops_left(&self, x0: i64, z0: i64, n: [usize; 2], cell: i64, y_hi: i64, y_lo: i64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         use rayon::prelude::*;
         assert!(cell % 4 == 0 && cell > 0);
         let per = (cell / 4) as usize; // quarter-metre columns to a cell's edge
@@ -619,6 +646,7 @@ impl Grounds {
         // the quarter-metre columns of the rectangle itself, then its cells
         let mut g = vec![i64::MIN; fx * fz];
         let mut l = vec![i64::MIN; fx * fz];
+        let mut lf = vec![i64::MIN; fx * fz];
         for (bx, bz, shaft) in found {
             for c in 0..256usize {
                 let (x, z) = (bx * BIG + 4 * (c & 15) as i64 - x0, bz * BIG + 4 * (c >> 4) as i64 - z0);
@@ -628,21 +656,31 @@ impl Grounds {
                 let i = (x / 4) as usize + fx * (z / 4) as usize;
                 g[i] = shaft.ground[c];
                 l[i] = shaft.liquid[c];
+                lf[i] = shaft.still[c];
             }
         }
         let v = crate::VOXEL_M as f64;
         let mut ground = Vec::with_capacity(n[0] * n[1]);
         let mut liquid = Vec::with_capacity(n[0] * n[1]);
+        let mut left = Vec::with_capacity(n[0] * n[1]);
         let mut tops: Vec<i64> = Vec::with_capacity(per * per);
         for cz in 0..n[1] {
             for cx in 0..n[0] {
                 let mut level = i64::MIN;
+                // (has any column of the cell less of the body than the
+                // world gave it, and how deep what they have left is,
+                // summed: voxels)
+                let (mut cut, mut stands) = (false, 0i64);
                 tops.clear();
                 for dz in 0..per {
                     for dx in 0..per {
                         let i = (cx * per + dx) + fx * (cz * per + dz);
                         tops.push(g[i]);
                         level = level.max(l[i]);
+                        if l[i] > g[i] {
+                            cut |= lf[i] < l[i];
+                            stands += (lf[i] - g[i]).max(0);
+                        }
                     }
                 }
                 tops.sort_unstable();
@@ -656,9 +694,18 @@ impl Grounds {
                 // so no cell beside one stands lower than the body and dry)
                 let level = if level == i64::MIN { f64::NEG_INFINITY } else { level as f64 * v };
                 liquid.push(if level > height { level as f32 } else { f32::NEG_INFINITY });
+                // (what is left: the level itself where nothing is gone -
+                // to the last bit, so that it can be told from less)
+                left.push(if level <= height {
+                    f32::NEG_INFINITY
+                } else if cut {
+                    (height + stands as f64 / (per * per) as f64 * v).min(level - 0.01) as f32
+                } else {
+                    level as f32
+                });
             }
         }
-        (ground, liquid)
+        (ground, liquid, left)
     }
 
     /// One four-metre column of the world, looked through from the top
@@ -667,6 +714,7 @@ impl Grounds {
         let mut s = Box::new(Shaft {
             ground: [i64::MIN; 256],
             liquid: [i64::MIN; 256],
+            still: [i64::MIN; 256],
             run_top: [i64::MIN; 256],
             run_len: [0; 256],
             left: 256,
@@ -688,6 +736,14 @@ impl Grounds {
             // (has anything been put into this block or taken out of it?
             // If not, the liquid in it is the world's without asking)
             let mut changed: Option<bool> = None;
+            // (Where it has, the world's own source is asked where its
+            // liquid stands in the block before the block is gone down
+            // through as it now is: a ball of air cut out of a lake is
+            // empty to the layer, and the lake's level is not to be
+            // read off the water under the ball.)
+            if self.edits.is_some() && self.changed(o, &mut changed) {
+                self.own(&mut s, o);
+            }
             let class = match self.source.classify(o, BIG) {
                 // (all one liquid - but whose? Where the block has been
                 // changed it is looked into a metre at a time)
@@ -762,7 +818,7 @@ impl Grounds {
                                             break;
                                         }
                                     }
-                                    if phase == Phase::Liquid && s.liquid[c] == i64::MIN {
+                                    if phase == Phase::Liquid && s.still[c] == i64::MIN {
                                         let mine = !self.changed(o, &mut changed) || {
                                             let (mask, mats) = own.get_or_insert_with(|| {
                                                 let inner = self.edits.as_ref().unwrap().inner();
@@ -771,8 +827,15 @@ impl Grounds {
                                             });
                                             (*mask >> bit) & 1 != 0 && self.phase[mats[bit] as usize] == Phase::Liquid
                                         };
+                                        // (the world's own, and still
+                                        // there: the top of what is left
+                                        // of it - and its level, if
+                                        // nothing above it was the world's)
                                         if mine {
-                                            s.liquid[c] = top;
+                                            s.still[c] = top;
+                                            if s.liquid[c] == i64::MIN {
+                                                s.liquid[c] = top;
+                                            }
                                         }
                                     }
                                 }
@@ -808,13 +871,86 @@ impl Grounds {
         }
         match self.phase[mat as usize] {
             Phase::Solid => s.solid(c, top, cells),
+            // (a whole region of liquid is only ever come down on here
+            // where the layer has changed nothing: the world's, all of it)
             Phase::Liquid => {
                 s.ends(c, false);
                 if s.liquid[c] == i64::MIN {
                     s.liquid[c] = top;
                 }
+                if s.still[c] == i64::MIN {
+                    s.still[c] = top;
+                }
             }
             Phase::Nothing => s.ends(c, false),
+        }
+    }
+
+    /// In the block at `o`, which the edit layer has changed: where the
+    /// liquid of the world's own source stands in each column that has
+    /// not yet come to its ground or to any of it - the level of the
+    /// body the world gives there, whatever the layer has since taken
+    /// out of it. (A few questions to the source under the layer, of the
+    /// blocks that hold liquid; only ever where something was changed.)
+    fn own(&self, s: &mut Shaft, o: [i64; 3]) {
+        let wants = |s: &Shaft, c: usize| s.ground[c] == i64::MIN && s.liquid[c] == i64::MIN;
+        if !(0..256).any(|c| wants(s, c)) {
+            return;
+        }
+        let inner = self.edits.as_ref().unwrap().inner();
+        match inner.classify(o, BIG) {
+            RegionClass::Empty => return,
+            RegionClass::Solid(m) => {
+                if self.phase[m as usize] == Phase::Liquid {
+                    for c in (0..256).filter(|&c| wants(s, c)).collect::<Vec<_>>() {
+                        s.liquid[c] = o[1] + BIG;
+                    }
+                }
+                return;
+            }
+            RegionClass::Mixed => {}
+        }
+        let (mut mats, mut normal) = ([0u8; 64], [0f32; 3]);
+        for my in (0..4i64).rev() {
+            for mz in 0..4i64 {
+                for mx in 0..4i64 {
+                    let within = move |c: usize| (c & 15) as i64 / 4 == mx && (c >> 4) as i64 / 4 == mz;
+                    if !(0..256).any(|c| within(c) && wants(s, c)) {
+                        continue;
+                    }
+                    let m = [o[0] + 16 * mx, o[1] + 16 * my, o[2] + 16 * mz];
+                    match inner.classify(m, 16) {
+                        RegionClass::Empty => {}
+                        RegionClass::Solid(mat) => {
+                            if self.phase[mat as usize] == Phase::Liquid {
+                                for c in (0..256).filter(|&c| within(c)) {
+                                    if wants(s, c) {
+                                        s.liquid[c] = m[1] + 16;
+                                    }
+                                }
+                            }
+                        }
+                        RegionClass::Mixed => {
+                            let mask = inner.sample_block(m, 4, &mut mats, &mut normal);
+                            for cz in 0..4usize {
+                                for cx in 0..4usize {
+                                    let c = (mx as usize * 4 + cx) + 16 * (mz as usize * 4 + cz);
+                                    if !wants(s, c) {
+                                        continue;
+                                    }
+                                    for cy in (0..4usize).rev() {
+                                        let bit = cx + 4 * cy + 16 * cz;
+                                        if (mask >> bit) & 1 != 0 && self.phase[mats[bit] as usize] == Phase::Liquid {
+                                            s.liquid[c] = m[1] + 4 * (cy as i64 + 1);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

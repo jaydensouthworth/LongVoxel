@@ -833,7 +833,7 @@ fn lake_test(
         let (taken, far) = {
             let s = &sim.world.resource::<Sheeted>().sheets;
             let tile_m = s.tile_m();
-            let far = s.tiles().iter().filter(|t| t.taken()).map(|t| {
+            let far = s.tiles().iter().filter(|t| t.loose()).map(|t| {
                 // (to the nearest point of the tile)
                 let (dx, dz) = (
                     (t.key[0] as f64 * tile_m - x).max(x - (t.key[0] + 1) as f64 * tile_m).max(0.0),
