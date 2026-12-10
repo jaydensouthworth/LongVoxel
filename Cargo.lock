@@ -1810,10 +1810,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "glam",
  "log",
  "ron",
  "serde",
  "voxel-engine",
+ "voxel-sim",
 ]
 
 [[package]]

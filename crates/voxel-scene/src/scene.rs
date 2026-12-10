@@ -1,14 +1,18 @@
 //! An opened scene: its files read and composed, and from that the things
 //! the engine takes - a material table, an environment, a place to start,
-//! the source of its voxels and the trees built of them.
+//! the source of its voxels and the trees built of them, and its
+//! simulation.
 //!
 //! Everything here is on the CPU. [`Scene::read`] touches no voxel;
-//! [`Scene::build_voxels`] loads the world from the cache or builds it.
+//! [`Scene::build_voxels`] loads the world from the cache or builds it;
+//! [`Scene::simulation`] makes a simulation of the scene's voxels (of
+//! their source: it needs no tree).
 
 use crate::file::Record;
 use crate::key::KeyHasher;
-use crate::kinds::{environment, material_id, Air, Spawn, Sun, Transform, View, WorldDef};
+use crate::kinds::{environment, material_id, Air, Spawn, Sun, Transform, View, WorldDef, SHEET_LIQUID};
 use crate::registry::{content_of, pack_of, Build, Generator, Ground, Registry, TagAsk, Terrain, Tree};
+use crate::sim::{Asked, Simulation};
 use crate::stack::{Note, Overrides, Stack, Stage};
 use anyhow::{anyhow, ensure, Context as _, Result};
 use ron::value::RawValue;
@@ -74,6 +78,10 @@ struct Near {
 pub struct Scene {
     stage: Stage,
     world: WorldDef,
+    /// What it says of its simulation.
+    sim: Asked,
+    /// The byte of the material each of its `role` rows names.
+    roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
     effects: Effects,
     content: Vec<Arc<dyn Any + Send + Sync>>,
@@ -235,9 +243,14 @@ impl Scene {
         let view: View = stage.part(spawn)?.unwrap_or_default();
         let (yaw_deg, pitch_deg) = place.rot.yaw_pitch();
         let start = Start { at: place.at, yaw_deg, pitch_deg, fov_deg: view.fov_deg };
+        // what it says of its simulation, and the parts its materials play
+        let sim = Asked::of(&stage, reg, &materials, stack.built.physics)?;
+        let roles = crate::sim::roles(&stage, &materials)?;
 
         Ok(Scene {
             world,
+            sim,
+            roles,
             materials,
             effects: stack.built.effects.unwrap_or_default(),
             content: stack.built.content,
@@ -281,6 +294,35 @@ impl Scene {
     /// The byte of the material of this name.
     pub fn material(&self, name: &str) -> Option<u8> {
         material_id(&self.materials, name)
+    }
+
+    /// The byte of the material that plays this part in the scene, if the
+    /// scene gives the part to one (its `role` rows): "sheet-liquid" is
+    /// what the liquid that lies in sheets is.
+    pub fn role(&self, name: &str) -> Option<u8> {
+        self.roles.iter().find(|(role, _)| role == name).map(|(_, id)| *id)
+    }
+
+    /// Does the scene name a simulation at all (has it `sim` rows)?
+    pub fn simulates(&self) -> bool {
+        self.sim.any()
+    }
+
+    /// The parts of its simulation, in the order they are added.
+    pub fn sim_parts(&self) -> Vec<&str> {
+        self.sim.parts()
+    }
+
+    /// The scene's simulation: the parts its `sim` table names, of the
+    /// scene's own voxels ([`Scene::voxels`]) and materials, with the
+    /// kinds of body it has to spawn and the place the boxes of world it
+    /// changes are left. Not yet stepped, and nothing in it but the
+    /// world. All of it from the scene as it was read when it was opened;
+    /// each call makes another, of the same world.
+    pub fn simulation(&self) -> Result<Simulation> {
+        self.sim
+            .build(&self.materials, &self.voxels()?, self.role(SHEET_LIQUID))
+            .with_context(|| format!("the simulation of the scene \"{}\"", self.name()))
     }
 
     /// Sun and air, with the start view's exposure.
@@ -694,6 +736,12 @@ mod tests {
             ("vary: 0.30, drift: 0.30", "vary: 0.10, drift: 0.0"),
             ("    entities: [", "    entities: [\n        (id: \"air\", name: \"air\", parts: { \"Air\": (haze: 0.0001) }),"),
             ("    entities: [", "    extra: { \"viewer\": (build: \"stone\") },\n    entities: ["),
+            // ... nor anything of the simulation: what a material is to a
+            // body, a kind of body, how a part runs, which part a material plays
+            ("matter: Solid(density: 700.0, friction: 0.55, restitution: 0.10)", "matter: Solid(density: 900.0)"),
+            ("shape: Box(12, 12, 12)", "shape: Ball(6.0)"),
+            ("\"rubble\": ()", "\"rubble\": (after_s: 3.0)"),
+            ("\"sheet-liquid\": (material: \"water\")", "\"sheet-liquid\": (material: \"oak\")"),
         ];
         for (from, to) in still {
             let same = yard_with(swap(from, to), &fixed).unwrap();
@@ -762,7 +810,8 @@ mod tests {
                 set("?Air", "Air", "haze", "1e-5"),
                 set("moon", "Sun", "azimuth_deg", "1.0"),
             ],
-            hide: vec![("material".into(), "oak".into()), ("layer".into(), "forest".into())],
+            // (a material, and with it the kind of body that is made of it)
+            hide: vec![("material".into(), "oak".into()), ("body".into(), "yard:crate".into()), ("layer".into(), "forest".into())],
             ..Default::default()
         };
         let scene = yard_with(as_it_is, &over).unwrap();
@@ -792,6 +841,9 @@ mod tests {
         // the ground hidden: a scene with no voxels is none
         let bare = Overrides { hide: vec![("layer".into(), "ground".into())], ..Default::default() };
         assert!(said(yard_with(as_it_is, &bare)).contains("this scene has 0"));
+        // a material hidden that a kind of body is made of: the body is of nothing
+        let no_oak = Overrides { hide: vec![("material".into(), "oak".into())], ..Default::default() };
+        assert!(said(yard_with(as_it_is, &no_oak)).contains("body \"yard:crate\" is of the material \"oak\", which this scene has not"));
         // where the world is built around, when it is said
         let moved = Overrides { anchor: Some([10.0, 40.0, 20.0]), ..Default::default() };
         assert_eq!(yard_with(as_it_is, &moved).unwrap().anchor(), [10.0, 40.0, 20.0]);
@@ -845,7 +897,14 @@ mod tests {
         layer.define("world", "main", &WorldDef { depth: ask.depth, ..WorldDef::default() })?;
         let mut table = MaterialRegistry::new();
         table.set(5, "chalk", Material::solid([0.9, 0.9, 0.85], 0.1, 0.1));
-        Ok(MadeLayer { layer, built: Prebuilt { materials: Some(table), effects: None, content: vec![Arc::new(ask.depth), Arc::new(build.anchor)] } })
+        // (its physical side as a file of the simulation's own data has one)
+        let physics = voxel_sim::data::PhysicsDefs::parse(
+            r#"(tick_hz: 240.0, materials: { "chalk": (density: 2400.0, friction: 0.9) }, bodies: { "brick": (shape: Box(4, 2, 2), material: "chalk") })"#,
+        )?;
+        Ok(MadeLayer {
+            layer,
+            built: Prebuilt { materials: Some(table), effects: None, physics: Some(physics), content: vec![Arc::new(ask.depth), Arc::new(build.anchor)] },
+        })
     }
 
     /// A layer made by registered code when the scene is opened, what it
@@ -892,8 +951,201 @@ mod tests {
         // a table handed over whole, and rows of materials beside it: one or the other
         let both = open(r#", "material": { "turf": (id: 1, look: Solid(albedo: (0.1, 0.2, 0.1))) }"#, &Overrides::default());
         assert!(said(both).contains("one or the other"));
+
+        // Its physical side handed over whole, and rows beside it: the
+        // kinds of body are both's, what a material is to a body is as
+        // handed over by its name - and how the simulation runs is its
+        // `sim` rows' alone, whatever rate was handed over.
+        let scene = open(r#", "sim": { "physics": () }, "body": { "ball": (shape: Ball(3.0), material: "chalk") }"#, &Overrides::default()).unwrap();
+        let Simulation { sim, library, .. } = scene.simulation().unwrap();
+        let mut names: Vec<&str> = library.by_name.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["ball", "brick"]);
+        let chalk = sim.world.resource::<voxel_sim::physics::Matters>().0[5];
+        assert_eq!((chalk.density, chalk.friction), (2400.0, 0.9));
+        assert_eq!(sim.world.resource::<voxel_sim::app::Time>().dt.to_bits(), (1.0f32 / 60.0).to_bits());
+        // (a kind of body said twice is said by a row and by the maker)
+        let twice = open(r#", "sim": { "physics": () }, "body": { "brick": (shape: Ball(3.0), material: "chalk") }"#, &Overrides::default());
+        assert!(said(twice).contains("body \"brick\" is a row of the scene, and is in what its maker handed over whole as well"));
         let unknown = Layer::parse(&data("made.scene.ron"), r#"(format: 1, name: "made", role: Scene, layers: [Made(by: "test:moon", with: ())])"#).unwrap();
         let e = Stack::open_layer(unknown, &reg, &Overrides::default()).err().unwrap();
         assert!(e.to_string().contains("made by \"test:moon\", which is not registered"), "{e}");
+    }
+
+    fn failed(sim: Result<Simulation>) -> String {
+        format!("{:#}", sim.err().expect("an error"))
+    }
+
+    /// The yard's simulation, all of it from its file: the parts its
+    /// table names and no others, its own kind of body of its own
+    /// materials - and a crate of it let fall comes to rest on the turf.
+    #[test]
+    fn the_yards_simulation_is_its_files() {
+        use voxel_sim::app::Time;
+        use voxel_sim::data::BodyLibrary;
+        use voxel_sim::physics::{Matters, PhysicsConfig, Pose, Sleep};
+        use voxel_sim::voxels::{Phase, WorldVoxels};
+        let reg = Registry::core();
+        let scene = Scene::read(&yard_file(), &reg, &Overrides::default()).unwrap();
+        assert!(scene.simulates());
+        assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
+        assert_eq!((scene.role("sheet-liquid"), scene.role("lava")), (Some(4), None));
+
+        let Simulation { mut sim, library, settled } = scene.simulation().unwrap();
+        let world = &sim.world;
+        // the parts named are there, with the engine's own numbers ...
+        assert_eq!(world.resource::<Time>().dt.to_bits(), (1.0f32 / 60.0).to_bits());
+        let config = *world.resource::<PhysicsConfig>();
+        assert_eq!((config.gravity.to_array(), config.substeps), ([0.0, -9.81, 0.0], 4));
+        let rubble = world.resource::<voxel_sim::rubble::Settling>();
+        assert_eq!((rubble.after_s, rubble.most), (1.0, 8));
+        assert!(Arc::ptr_eq(&rubble.changed, &settled) && Arc::ptr_eq(&rubble.edits, &scene.voxels().unwrap()));
+        let flow = world.resource::<voxel_sim::fluid::Flow>();
+        assert_eq!((flow.hz, flow.most, flow.most_made), (30.0, 4096, 1 << 21));
+        assert!(Arc::ptr_eq(&flow.changed, &settled));
+        // (the sheets are of the material the scene gives that part to)
+        assert_eq!(world.resource::<voxel_sim::sheet::Sheeted>().material, 4);
+        // ... and the ones not named are not
+        assert!(!world.has_resource::<voxel_sim::gas::GasKinds>());
+        drop((rubble, flow));
+
+        // what each material is to a body: as its row says, and where a
+        // row says nothing, as its look has it
+        let matters = world.resource::<Matters>().clone();
+        let is = |id: usize| (matters.0[id].phase, matters.0[id].density, matters.0[id].friction, matters.0[id].restitution);
+        assert_eq!(is(1), (Phase::Solid, 1400.0, 0.65, 0.02));
+        assert_eq!(is(2), (Phase::Solid, 2600.0, 0.80, 0.08));
+        assert_eq!(is(3), (Phase::Solid, 700.0, 0.55, 0.10));
+        assert_eq!((matters.0[4].phase, matters.0[4].density), (Phase::Liquid, 1000.0));
+        assert_eq!(world.resource::<WorldVoxels>().phases()[..5], [Phase::Solid, Phase::Solid, Phase::Solid, Phase::Solid, Phase::Liquid]);
+        assert!(world.resource::<WorldVoxels>().edits.is_some());
+
+        // its one kind of body: a crate of oak, three quarters of a metre
+        // each way, of oak's weight
+        let names: Vec<&String> = library.by_name.keys().collect();
+        assert_eq!(names, ["yard:crate"]);
+        let shape = &library.models[library.by_name["yard:crate"] as usize];
+        assert_eq!((shape.dims, shape.mats.iter().all(|&m| m == 3)), ([12, 12, 12], true));
+        assert!((shape.mass - 700.0 * 0.75f32.powi(3)).abs() < 0.5, "{}", shape.mass);
+        assert_eq!(world.resource::<BodyLibrary>().models.len(), 1);
+
+        // Let fall from a metre over the turf, it lies on it: its middle
+        // half its height over the ground's top at 32 m, and asleep.
+        let body = library.body("yard:crate", glam::DVec3::new(505.0, 33.4, 510.0), glam::Quat::IDENTITY).unwrap();
+        let fallen = sim.world.spawn(body);
+        for _ in 0..360 {
+            sim.step();
+        }
+        let (at, asleep) = (sim.world.read::<Pose>().get(fallen).unwrap().pos, sim.world.read::<Sleep>().get(fallen).unwrap().asleep);
+        assert!((at.y - 32.375).abs() < 0.02 && (at.x - 505.0).abs() < 0.05 && (at.z - 510.0).abs() < 0.05, "{at:?}");
+        assert!(asleep, "it has not come to rest");
+        // (nothing of the world was changed by that)
+        assert!(settled.lock().unwrap().is_empty());
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    struct Tides {
+        every_s: f32,
+    }
+
+    /// A game's own part of a simulation: it leaves its mark and how
+    /// many of the engine's were there before it.
+    fn tides(row: &Tides, sim: &mut voxel_sim::app::Sim, build: &crate::SimBuild) -> Result<()> {
+        let before = [
+            sim.world.has_resource::<voxel_sim::physics::Matters>(),
+            sim.world.has_resource::<voxel_sim::rubble::Settling>(),
+            sim.world.has_resource::<voxel_sim::fluid::Flow>(),
+            sim.world.has_resource::<voxel_sim::sheet::Sheeted>(),
+        ];
+        sim.world.insert_resource((row.every_s, before, build.sheet_liquid, build.library.models.len()));
+        Ok(())
+    }
+
+    /// The parts of a simulation are added in the engine's order however
+    /// a file names them, a game's own among them by its number; and what
+    /// a `sim` table may not say.
+    #[test]
+    fn a_simulations_parts_are_added_in_the_engines_order() {
+        let mut reg = Registry::core();
+        reg.subsystem::<Tides>("test:tides", 35, tides);
+        let open = |change: &dyn Fn(&str) -> String, over: &Overrides| {
+            let file = yard_file();
+            let changed = change(&std::fs::read_to_string(&file).unwrap());
+            Scene::of(Stack::open_layer(Layer::parse(&file, &changed)?, &reg, over)?, &reg, over)
+        };
+        let none = Overrides::default();
+        let table = "\"sim\": { \"physics\": (), \"rubble\": (), \"liquids\": (), \"sheets\": () }";
+        let with = |rows: &'static str| move |text: &str| swap(table, rows)(text);
+
+        // written backwards, with a game's part first: the engine's order
+        let scene = open(
+            &with("\"sim\": { \"test:tides\": (every_s: 44700.0), \"sheets\": (), \"liquids\": (most_a_step: 64), \"rubble\": (), \"physics\": (tick_hz: 120.0, gravity: (0.0, -1.62, 0.0)) }"),
+            &none,
+        )
+        .unwrap();
+        assert_eq!(scene.sim_parts(), ["physics", "rubble", "test:tides", "liquids", "sheets"]);
+        let sim = scene.simulation().unwrap().sim;
+        // (after the rubble, before the liquids; and handed what the scene has)
+        type Mark = (f32, [bool; 4], Option<u8>, usize);
+        assert_eq!(*sim.world.resource::<Mark>(), (44700.0, [true, true, false, false], Some(4), 1));
+        // a row's numbers are the part's; the ones it leaves out, the engine's
+        assert_eq!(sim.world.resource::<voxel_sim::app::Time>().dt.to_bits(), (1.0f32 / 120.0).to_bits());
+        let config = *sim.world.resource::<voxel_sim::physics::PhysicsConfig>();
+        assert_eq!((config.gravity.to_array(), config.substeps), ([0.0, -1.62, 0.0], 4));
+        let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
+        assert_eq!((flow.hz, flow.most, flow.most_made), (30.0, 64, 1 << 21));
+        drop(flow);
+
+        // a part put out of use by whoever opens the scene is not added
+        let still = Overrides { hide: vec![("sim".into(), "liquids".into())], ..Default::default() };
+        let scene = open(&as_it_is, &still).unwrap();
+        assert_eq!(scene.sim_parts(), ["physics", "rubble", "sheets"]);
+        assert!(!scene.simulation().unwrap().sim.world.has_resource::<voxel_sim::fluid::Flow>());
+
+        // gases and soft things, of no kinds: the parts are there with nothing to step
+        let scene = open(&with("\"sim\": { \"physics\": (), \"soft\": (), \"gases\": (steps_hz: 20.0) }"), &none).unwrap();
+        assert_eq!(scene.sim_parts(), ["physics", "soft", "gases"]);
+        assert!(scene.simulation().unwrap().sim.world.resource::<voxel_sim::gas::GasKinds>().names.is_empty());
+
+        // no table: a scene that is only looked at
+        let scene = open(&with("\"nothing\": {}"), &none).unwrap();
+        assert!(!scene.simulates());
+        assert!(failed(scene.simulation()).contains("it names no part of a simulation"));
+        // a part nobody registered, a number the part has not: found when the scene is opened
+        assert!(said(open(&with("\"sim\": { \"physics\": (), \"weather\": () }"), &none)).contains("sim \"weather\": no such part of a simulation is registered (there are: gases, liquids, physics, rubble, sheets, soft, test:tides)"));
+        assert!(said(open(&with("\"sim\": { \"physics\": (tick: 60.0) }"), &none)).contains("sim \"physics\""));
+        // every part but the first is of a world that bodies meet
+        let scene = open(&with("\"sim\": { \"sheets\": () }"), &none).unwrap();
+        assert!(failed(scene.simulation()).contains("sim \"sheets\": it is a part of a simulation that has \"physics\""));
+        // a part a material plays, given to one the scene has not; a body of one
+        assert!(said(open(&swap("\"sheet-liquid\": (material: \"water\")", "\"sheet-liquid\": (material: \"brine\")"), &none)).contains("role \"sheet-liquid\" is given to the material \"brine\""));
+        assert!(said(open(&swap("material: \"oak\")", "material: \"pine\")"), &none)).contains("body \"yard:crate\" is of the material \"pine\""));
+        // with no role said, the sheets are of the first liquid the materials have
+        let scene = open(&swap("\"role\": { \"sheet-liquid\": (material: \"water\") },", ""), &none).unwrap();
+        assert_eq!(scene.role("sheet-liquid"), None);
+        assert_eq!(scene.simulation().unwrap().sim.world.resource::<voxel_sim::sheet::Sheeted>().material, 4);
+    }
+
+    /// The wind the gases drift on, against main()'s lines as they were.
+    #[test]
+    fn the_gases_wind_is_as_it_was_reckoned() {
+        use voxel_engine::effects::Wind;
+        let was = |wind: Option<&Wind>| match wind {
+            Some(w) => {
+                let len = (w.direction[0] * w.direction[0] + w.direction[1] * w.direction[1]).sqrt().max(1e-6);
+                let speed = (0.6 * w.strength).clamp(0.2, 3.0);
+                [w.direction[0] / len * speed, 0.0, w.direction[1] / len * speed]
+            }
+            None => [0.4, 0.0, 0.1],
+        };
+        let blowing = |direction: [f32; 2], strength: f32| Wind { direction, strength, gust_m: 9.0, speed_m_s: 3.2, reach_m: 14.0 };
+        for wind in [blowing([0.8, 0.6], 1.25), blowing([-3.0, 0.5], 0.1), blowing([0.0, 0.0], 2.0), blowing([0.3, -0.9], 40.0)] {
+            assert_eq!(crate::sim::gas_wind(Some(&wind)).map(f32::to_bits), was(Some(&wind)).map(f32::to_bits), "{wind:?}");
+        }
+        assert_eq!(crate::sim::gas_wind(None), [0.4, 0.0, 0.1]);
+        // the test scene's breeze up its valley, at a walk
+        let breeze = crate::sim::gas_wind(Some(&blowing([0.8, 0.6], 1.25)));
+        assert!((breeze[0] - 0.6).abs() < 1e-6 && breeze[1] == 0.0 && (breeze[2] - 0.45).abs() < 1e-6, "{breeze:?}");
     }
 }

@@ -12,16 +12,25 @@
                             bounds: Some(((0.0, 0.0, 0.0), (1024.0, 1024.0, 1024.0)))) },
         // id: the byte a voxel of it is.
         // look: Solid | Foliage | Hard (albedo; vary: from voxel to voxel; drift: over metres) | Clear (scatter, absorb, f0).
+        // matter: what it is to a body - Solid(density kg/m3, friction, restitution) | Liquid(density) | Nothing.
+        //   Left out: a liquid as heavy as water if it is clear, nothing if it sways, else Solid(1500, 0.6, 0.05).
         "material": {
-            "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05), vary: 0.30, drift: 0.30)),
-            "stone": (id: 2, look: Hard(albedo: (0.30, 0.29, 0.27), vary: 0.20, drift: 0.20)),
-            "oak":   (id: 3, look: Hard(albedo: (0.20, 0.13, 0.07), vary: 0.30, drift: 0.10)),
+            "turf":  (id: 1, look: Foliage(albedo: (0.11, 0.18, 0.05), vary: 0.30, drift: 0.30), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+            "stone": (id: 2, look: Hard(albedo: (0.30, 0.29, 0.27), vary: 0.20, drift: 0.20), matter: Solid(density: 2600.0, friction: 0.80, restitution: 0.08)),
+            "oak":   (id: 3, look: Hard(albedo: (0.20, 0.13, 0.07), vary: 0.30, drift: 0.10), matter: Solid(density: 700.0, friction: 0.55, restitution: 0.10)),
             "water": (id: 4, look: Clear(scatter: (0.03, 0.12, 0.13), absorb: (1.0, 0.2, 0.15), f0: 0.02)),
         },
+        // The kinds of body there are to spawn. Shapes in voxels: Box(x, y, z), Ball(radius).
+        "body": { "yard:crate": (shape: Box(12, 12, 12), material: "oak") },
         "layer": {
             // turf half a metre deep over stone, its top at 32 m
             "ground": (is: Generator(kind: "core:flat", with: (top_m: 32.0, surface: "turf", depth_m: 0.5, under: "stone"))),
         },
+        // The simulation: its parts are switched on by being named, each with its own numbers
+        // (left out: the engine's); the engine keeps their order. No gases here, and nothing soft.
+        "sim": { "physics": (), "rubble": (), "liquids": (), "sheets": () },
+        // what the liquid that lies in sheets is
+        "role": { "sheet-liquid": (material: "water") },
     },
     entities: [
         (id: "sun", name: "sun", parts: { "Sun": (azimuth_deg: 220.0, elevation_deg: 28.0) }),

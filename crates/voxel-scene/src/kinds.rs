@@ -2,10 +2,13 @@
 //! takes each for.
 //!
 //! Only the ones the first scenes are opened with: the world's frame, a
-//! layer of its voxels, a material; a sun, the air, a place and a turn,
-//! a view, and the mark of where a session starts. Each engine struct is
-//! made from its kind by a literal that names every field, so one added
-//! to the engine does not compile until its kind has said what it is.
+//! layer of its voxels, a material (how it looks, and what it is to a
+//! body), a kind of body, a part a material plays; a sun, the air, a
+//! place and a turn, a view, and the mark of where a session starts.
+//! (The rows of a simulation's parts are with the parts: `sim.rs`.) Each
+//! engine struct is made from its kind by a literal that names every
+//! field, so one added to the engine does not compile until its kind has
+//! said what it is.
 
 use crate::file::{Fields, Table};
 use crate::Part;
@@ -83,6 +86,77 @@ pub struct MaterialDef {
     /// Moves in the wind: a blade of grass, a flower's head.
     #[serde(default)]
     pub sways: bool,
+    /// What it is to a body that meets it. Left out: a liquid as heavy as
+    /// water if it is clear, nothing at all if it sways, and otherwise
+    /// solid, of middling weight (the simulation's own rule: voxel-sim,
+    /// `PhysicsDefs::matters`).
+    #[serde(default, deserialize_with = "said", serialize_with = "as_said", skip_serializing_if = "Option::is_none")]
+    pub matter: Option<Matter>,
+}
+
+/// A field that is written bare where it is written (`matter: Nothing`,
+/// not `matter: Some(Nothing)`), and is none where it is left out.
+fn said<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn as_said<S: serde::Serializer, T: Serialize>(value: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    // (one that is none is not written at all: `skip_serializing_if`)
+    value.as_ref().expect("a field that is none is left out").serialize(s)
+}
+
+/// What a material is to a body: `density` kg/m3, `friction` from 0 (ice)
+/// to 1 (rubber), `restitution` how much of the speed of a blow comes
+/// back. A number left out is the simulation's own for a thing of that
+/// sort.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Matter {
+    /// Stops it.
+    Solid {
+        #[serde(default = "Matter::middling_density")]
+        density: f32,
+        #[serde(default = "Matter::middling_friction")]
+        friction: f32,
+        #[serde(default = "Matter::middling_restitution")]
+        restitution: f32,
+    },
+    /// Lets it in, bears it up and slows it.
+    Liquid {
+        #[serde(default = "Matter::waters_density")]
+        density: f32,
+    },
+    /// Is not there for it: a blade of grass, the needles of a tree.
+    Nothing,
+}
+
+impl Matter {
+    fn middling_density() -> f32 {
+        voxel_sim::physics::Matter::default().density
+    }
+
+    fn middling_friction() -> f32 {
+        voxel_sim::physics::Matter::default().friction
+    }
+
+    fn middling_restitution() -> f32 {
+        voxel_sim::physics::Matter::default().restitution
+    }
+
+    fn waters_density() -> f32 {
+        1000.0
+    }
+
+    /// As the simulation has it. (Every field is named: one added to the
+    /// simulation's is asked of this kind by the compiler.)
+    pub fn matter(&self) -> voxel_sim::physics::Matter {
+        use voxel_sim::voxels::Phase;
+        let own = voxel_sim::physics::Matter::default();
+        match *self {
+            Matter::Solid { density, friction, restitution } => voxel_sim::physics::Matter { phase: Phase::Solid, density, friction, restitution },
+            Matter::Liquid { density } => voxel_sim::physics::Matter { phase: Phase::Liquid, density, friction: own.friction, restitution: own.restitution },
+            Matter::Nothing => voxel_sim::physics::Matter { phase: Phase::Nothing, density: own.density, friction: own.friction, restitution: own.restitution },
+        }
+    }
 }
 
 /// `vary`: brightness from voxel to voxel; `drift`: tint over metres;
@@ -172,6 +246,59 @@ pub fn material_table(rows: &Table<Fields>) -> Result<MaterialRegistry> {
 pub fn material_id(table: &MaterialRegistry, name: &str) -> Option<u8> {
     (1..table.len()).map(|i| i as u8).find(|&i| table.name(i) == name)
 }
+
+/// A kind of body there is to spawn: a shape of one material. (What a
+/// crate is, not a crate standing somewhere.)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BodyDef {
+    pub shape: Shape,
+    /// One of the scene's materials, by name.
+    pub material: String,
+}
+
+/// In voxels.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// A full box: x, y, z.
+    Box(u32, u32, u32),
+    /// A ball of this radius.
+    Ball(f32),
+}
+
+impl Part for BodyDef {
+    const NAME: &'static str = "body";
+}
+
+impl BodyDef {
+    /// As the simulation reads one.
+    pub fn def(&self) -> voxel_sim::data::BodyDef {
+        voxel_sim::data::BodyDef {
+            shape: match self.shape {
+                Shape::Box(x, y, z) => voxel_sim::data::ShapeDef::Box(x, y, z),
+                Shape::Ball(radius) => voxel_sim::data::ShapeDef::Ball(radius),
+            },
+            material: self.material.clone(),
+        }
+    }
+}
+
+/// A part a material plays in the scene, said by the scene and not found
+/// by looking: "sheet-liquid" is what the liquid that lies in sheets is.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleDef {
+    /// One of the scene's materials, by name.
+    pub material: String,
+}
+
+impl Part for RoleDef {
+    const NAME: &'static str = "role";
+}
+
+/// The role of the liquid that lies in sheets: what a pour, a spring and
+/// a lake let out are made of.
+pub const SHEET_LIQUID: &str = "sheet-liquid";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -326,8 +453,39 @@ mod tests {
         // (the two that have no default: a layer and a material say what they are)
         let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
         assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
-        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false };
+        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false, matter: None };
         assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
+        // (what it is to a body is written bare, and left out is not said)
+        assert!(Fields::of(&water).unwrap().get("matter").is_none());
+        let oak = MaterialDef { matter: Some(Matter::Solid { density: 700.0, friction: 0.55, restitution: 0.1 }), ..water.clone() };
+        assert_eq!(Fields::of(&oak).unwrap().get("matter").unwrap().get_ron(), "Solid(density:700.0,friction:0.55,restitution:0.1)");
+        assert_eq!(Fields::of(&oak).unwrap().to::<MaterialDef>().unwrap(), oak);
+        let a_crate = BodyDef { shape: Shape::Box(12, 12, 12), material: "oak".into() };
+        assert_eq!(Fields::of(&a_crate).unwrap().to::<BodyDef>().unwrap(), a_crate);
+        let role = RoleDef { material: "water".into() };
+        assert_eq!(Fields::of(&role).unwrap().to::<RoleDef>().unwrap(), role);
+    }
+
+    /// What a material is to a body, as a file says it and as the
+    /// simulation has it: a number left out is the simulation's own.
+    #[test]
+    fn what_a_material_is_to_a_body() {
+        use voxel_sim::voxels::Phase;
+        let read = |text: &str| ron::from_str::<Fields>(text).unwrap().to::<MaterialDef>().unwrap().matter.map(|m| m.matter());
+        let look = "look: Solid(albedo: (0.2, 0.2, 0.2))";
+        assert!(read(&format!("(id: 1, {look})")).is_none());
+        let own = voxel_sim::physics::Matter::default();
+        let stone = read(&format!("(id: 1, {look}, matter: Solid(density: 2600.0, friction: 0.8, restitution: 0.08))")).unwrap();
+        assert_eq!((stone.phase, stone.density, stone.friction, stone.restitution), (Phase::Solid, 2600.0, 0.8, 0.08));
+        let light = read(&format!("(id: 1, {look}, matter: Solid(density: 300.0))")).unwrap();
+        assert_eq!((light.phase, light.density, light.friction, light.restitution), (Phase::Solid, 300.0, own.friction, own.restitution));
+        let oil = read(&format!("(id: 1, {look}, matter: Liquid(density: 900.0))")).unwrap();
+        assert_eq!((oil.phase, oil.density), (Phase::Liquid, 900.0));
+        assert_eq!(read(&format!("(id: 1, {look}, matter: Liquid())")).unwrap().density, 1000.0);
+        let leaf = read(&format!("(id: 1, {look}, matter: Nothing)")).unwrap();
+        assert_eq!((leaf.phase, leaf.density), (Phase::Nothing, own.density));
+        // (written as an Option it is not read: there is one way to say it)
+        assert!(ron::from_str::<Fields>(&format!("(id: 1, {look}, matter: Some(Nothing))")).unwrap().to::<MaterialDef>().is_err());
     }
 
     #[test]

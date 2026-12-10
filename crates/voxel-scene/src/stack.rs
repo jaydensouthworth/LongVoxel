@@ -133,8 +133,14 @@ impl Stack {
                         "{}: two makers each hand over the scene's effects whole",
                         layer.path.display()
                     );
+                    ensure!(
+                        !(self.built.physics.is_some() && built.physics.is_some()),
+                        "{}: two makers each hand over the scene's physical side whole",
+                        layer.path.display()
+                    );
                     self.built.materials = self.built.materials.take().or(built.materials);
                     self.built.effects = self.built.effects.take().or(built.effects);
+                    self.built.physics = self.built.physics.take().or(built.physics);
                     self.built.content.extend(built.content);
                     made.layer
                 }
@@ -343,6 +349,18 @@ impl Stage {
     fn check(&mut self, reg: &Registry) -> Result<()> {
         let mut unknown: Vec<String> = Vec::new();
         for (kind, rows) in self.defs.iter() {
+            // (the one table whose rows are not all of one kind: each is
+            // read as the subsystem of its name reads it)
+            if kind == crate::sim::TABLE {
+                for (name, fields) in rows.iter() {
+                    let subsystem = reg.subsystems.get(name).ok_or_else(|| {
+                        let known: Vec<&str> = reg.subsystems.keys().copied().collect();
+                        anyhow!("{kind} \"{name}\": no such part of a simulation is registered (there are: {})", known.join(", "))
+                    })?;
+                    (subsystem.check)(fields).map_err(|e| anyhow!("{kind} \"{name}\": {e}"))?;
+                }
+                continue;
+            }
             match reg.defs.get(kind) {
                 Some(known) => {
                     for (name, fields) in rows.iter() {
