@@ -81,22 +81,40 @@ impl GpuWorld {
         let raw = [self.nodes.raw, self.mats.raw, self.normals.raw];
         let mut cursor = 0u64;
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
+        // (where the regions of the command being gathered write: start -> end)
+        let mut written: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for p in packets {
             let len = p.blob.len() as u64;
             anyhow::ensure!(cursor + len <= UPLOAD_SEGMENT, "world upload exceeds its segment");
             let base = seg_base + cursor;
             staging[base as usize..(base + len) as usize].copy_from_slice(&p.blob);
-            // a packet's regions do not overlap: one command per target
+            // One command per target - and another wherever a region
+            // writes where one before it in the packet wrote: within a
+            // command the order of two writes to one place is not said,
+            // and the later is the one meant. (A packet's regions were
+            // taken not to overlap. A crater blown at a lake's shore -
+            // the dig, the lumps it left hanging and the liquid let into
+            // it, all built again in one pass of the streamer - sent
+            // packets that wrote some nodes twice: said by the
+            // validation layer, VUID-vkCmdCopyBuffer-pRegions-12482, not
+            // seen as a wrong picture.)
             for (t, list) in p.regions.iter().enumerate() {
                 if list.is_empty() {
                     continue;
                 }
                 regions.clear();
-                regions.extend(list.iter().map(|&(src, dst, size)| vk::BufferCopy {
-                    src_offset: base + src as u64,
-                    dst_offset: dst,
-                    size: size as u64,
-                }));
+                written.clear();
+                for &(src, dst, size) in list {
+                    let end = dst + size as u64;
+                    let over = written.range(..end).next_back().is_some_and(|(_, &e)| e > dst);
+                    if over {
+                        unsafe { d.cmd_copy_buffer(cb, staging_raw, raw[t], &regions) };
+                        regions.clear();
+                        written.clear();
+                    }
+                    written.insert(dst, end);
+                    regions.push(vk::BufferCopy { src_offset: base + src as u64, dst_offset: dst, size: size as u64 });
+                }
                 unsafe { d.cmd_copy_buffer(cb, staging_raw, raw[t], &regions) };
             }
             cursor += len;
