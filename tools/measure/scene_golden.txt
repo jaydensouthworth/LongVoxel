@@ -33,7 +33,7 @@ ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving
    spring-test: it kept up
 == 6. the benchmark flight (its last frame: flight.png; its times: the other file)
 == 7. cargo test --workspace
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 36 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
 test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 144 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
