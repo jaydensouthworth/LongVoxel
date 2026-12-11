@@ -493,7 +493,7 @@ impl Stack {
         self.before_play.map(|_| self.session_number)
     }
 
-    fn file_layer_count(&self) -> usize {
+    pub(crate) fn file_layer_count(&self) -> usize {
         self.layers.len() - if self.playing() { 2 } else { 0 }
     }
 
@@ -913,8 +913,13 @@ impl Stage {
         let LayerIs::Generator { kind, with } = layer.is else {
             bail!("the first voxel layer \"{name}\" must be the ground generator");
         };
+        let mut has_edits = false;
         for (name, layer) in rows {
-            ensure!(matches!(layer.is, LayerIs::Placed { .. }), "a second generator in layer \"{name}\"");
+            match layer.is {
+                LayerIs::Edits { .. } => has_edits = true,
+                LayerIs::Placed { .. } => ensure!(!has_edits, "placement layer {name:?} must precede edits"),
+                LayerIs::Generator { .. } => bail!("a second generator in layer {name:?}"),
+            }
         }
         Ok((name, kind, with))
     }

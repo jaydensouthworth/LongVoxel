@@ -835,6 +835,25 @@ fn poured_water_falls_and_lies_a_voxel_deep() {
 }
 
 #[test]
+fn authored_water_feeds_a_new_hole_only_when_the_pond_is_standing() {
+    use voxel_engine::edit::{EditLayer, SessionVoxels, Shape};
+    for standing in [false, true] {
+        let ground = Arc::new(Shore { bed: 0, water: 0, land: 12 });
+        let mut pond = EditLayer::default();
+        pond.fill(Shape::Box { lo: [40, 8, 40], hi: [43, 11, 43] }, WATER);
+        let layers = SessionVoxels::from_layers(ground, vec![(pond, false, standing)]);
+        layers.begin();
+        let edits = layers.edits();
+        let mut voxels = WorldVoxels::new(edits.clone(), phases());
+        let mut flow = Flow::new(edits.clone());
+        set_box(&edits, &mut voxels, &mut flow, [44, 8, 40], [47, 11, 43], 0);
+        assert!(settle(&mut voxels, &mut flow, 2000) < 2000);
+        assert_eq!(liquid_in(&mut voxels, [40,8,40], [47,11,43]), if standing { 128 } else { 64 });
+        assert_eq!(flow.made() != 0, standing);
+    }
+}
+
+#[test]
 fn poured_water_runs_into_a_pit_and_stays_what_it_was() {
     let (edits, mut voxels, mut flow) = shore(0, 0, 12);
     // a pit 6 x 6 and 4 deep, and 100 voxels of water let go over its rim

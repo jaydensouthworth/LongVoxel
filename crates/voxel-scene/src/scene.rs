@@ -19,6 +19,7 @@
 //! change costs ([`Scene::drain`]).
 
 use crate::change::Target;
+use crate::edit_store::{GroundStamp, StoredLayer};
 use crate::file::{Fields, IdText, Record};
 use crate::key::KeyHasher;
 use crate::kinds::{environment, material_id, Air, Spawn, Sun, Tour, TourStop, View, WorldDef};
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use voxel_ecs::id::Id;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::cache::Deferred;
-use voxel_engine::edit::{Edited, SessionVoxels};
+use voxel_engine::edit::{EditLayer, Edited, SessionVoxels};
 use voxel_engine::effects::Effects;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::renderer::WorldInfo;
@@ -88,24 +89,44 @@ pub struct Built {
 /// The detailed tree's source: the generator's, and over it the voxels
 /// changed since.
 struct Near {
+    stamp: OnceCell<GroundStamp>,
     ground: Ground,
     voxels: Arc<SessionVoxels>,
 }
 
 impl Near {
-    fn make(generator: &Generator, with: &RawValue, world: &WorldDef, build: &Build, stage: &Stage, reg: &Registry, playing: bool) -> Result<Self> {
+    fn make(generator: &Generator, with: &RawValue, world: &WorldDef, build: &Build, stage: &Stage, reg: &Registry, playing: bool, layers: Vec<(EditLayer, bool, bool)>) -> Result<Self> {
         let tree = Tree { voxel_m: world.voxel_m, origin_m: [0.0; 3], far: false };
         let ground = (generator.make)(with, &tree, build)?;
         let ground = stage.place_ground(ground, reg, build, world.place_seed)?;
-        let voxels = Arc::new(SessionVoxels::new(ground.source.clone()));
+        let voxels = Arc::new(SessionVoxels::from_layers(ground.source.clone(), layers));
         if playing {
             voxels.begin();
         }
-        Ok(Self { ground, voxels })
+        Ok(Self { ground, voxels, stamp: OnceCell::new() })
     }
+
+    fn stamp(&self, stage: &Stage, reg: &Registry) -> Result<&GroundStamp> {
+        if self.stamp.get().is_none() {
+            let _ = self.stamp.set(GroundStamp::of(stage, reg, self.ground.source.as_ref())?);
+        }
+        Ok(self.stamp.get().unwrap())
+    }
+
+}
+
+struct DetachedEdits {
+    store: crate::edit_store::EditStore,
+    edits: EditLayer,
+    materials: MaterialRegistry,
+    stamp: GroundStamp,
 }
 
 pub struct Scene {
+    stores: Vec<StoredLayer>,
+    /// Unsaved edits belonging to a layer removed from the stack. An undo
+    /// can reattach them, and an explicit Save can write them to that layer.
+    detached_edits: std::collections::BTreeMap<PathBuf, DetachedEdits>,
     pub(crate) session_state: crate::session::Session,
     /// What its files may name: kept, to compose its layers again when
     /// one of them is changed.
@@ -388,7 +409,10 @@ impl Scene {
     pub fn of(stack: Stack, reg: &Registry, over: &Overrides) -> Result<Scene> {
         let stage = stack.compose(reg)?;
         let made = Self::derive(&stage, &stack, reg)?;
+        let stores = StoredLayer::open(&stack, &stage)?;
         Ok(Scene {
+            stores,
+            detached_edits: Default::default(),
             session_state: Default::default(),
             reg: reg.clone(),
             entities: made.entities,
@@ -502,15 +526,52 @@ impl Scene {
         // An edit preview can be rebuilt before we commit anything. A
         // running game can have additional attached systems and live bodies.
         let mut replacement_near = None;
+        let mut replacement_stores = if reopen { Some(StoredLayer::open(&self.stack, &stage)?) } else { None };
+        let mut detached = Vec::new();
+        if let (Some(stores), Some(old)) = (&mut replacement_stores, self.near.get()) {
+            for (slot, source) in self.stores.iter().zip(old.voxels.authored_layers()) {
+                if stores.iter().any(|s| s.store.same_file(&slot.store)) || slot.saved_revision == Some(source.revision()) { continue; }
+                let edits = source.read(|layer| crate::edit_store::remap(layer, &self.materials, &self.materials))?;
+                detached.push((slot.store.path().to_owned(), DetachedEdits {
+                    store: slot.store.clone(), edits, materials: self.materials.clone(),
+                    stamp: old.stamp(&self.stage, &self.reg)?.clone(),
+                }));
+            }
+            // Unsaved edits survive a generator rebuild. Match authored
+            // sources by backing store and remap material IDs by name.
+            let mut layers = Vec::with_capacity(stores.len());
+            for slot in stores {
+                let existing = self.stores.iter().position(|s| s.store.same_file(&slot.store));
+                let layer = match existing {
+                    Some(i) => {
+                        slot.store = self.stores[i].store.clone();
+                        let source = old.voxels.authored_layers().nth(i).unwrap();
+                        source.read(|layer| {
+                            if self.stores[i].saved_revision != Some(source.revision()) { slot.saved_revision = None; }
+                            crate::edit_store::remap(layer, &self.materials, &made.materials)
+                        })?
+                    }
+                    None => if let Some(saved) = self.detached_edits.get(slot.store.path()) {
+                        slot.store = saved.store.clone();
+                        slot.saved_revision = None;
+                        crate::edit_store::remap(&saved.edits, &saved.materials, &made.materials)?
+                    } else { slot.store.load(&made.materials)? },
+                };
+                layers.push((layer, slot.ground, slot.standing));
+            }
+            let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };
+            replacement_near = Some(Near::make(&made.generator, &made.generator_with, &made.world, &build, &stage, &self.reg, false, layers)?);
+        }
         if resimulate && (self.session_state.active() || (!self.playing() && self.session_state.preview)) {
             ensure!(!self.playing(), "stop play to rebuild the simulation with these definitions");
             let preview = if made.sim.any() {
                 let voxels = if reopen {
                     let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };
-                    let near = Near::make(&made.generator, &made.generator_with, &made.world, &build, &stage, &self.reg, false)?;
-                    let voxels = near.voxels.edits();
-                    replacement_near = Some(near);
-                    voxels
+                    if replacement_near.is_none() {
+                        let layers = Self::load_edits(replacement_stores.as_ref().unwrap(), &made.materials)?;
+                        replacement_near = Some(Near::make(&made.generator, &made.generator_with, &made.world, &build, &stage, &self.reg, false, layers)?);
+                    }
+                    replacement_near.as_ref().unwrap().voxels.edits()
                 } else {
                     self.voxels()?
                 };
@@ -544,6 +605,9 @@ impl Scene {
             // of the rows as they are. Whoever holds the old one, or
             // trees built of it, is told by `drain`.)
             self.near = replacement_near.map(OnceCell::from).unwrap_or_default();
+            self.stores = replacement_stores.unwrap();
+            for s in &self.stores { self.detached_edits.remove(s.store.path()); }
+            self.detached_edits.extend(detached);
         }
         self.touched.extend(costs);
         Ok(())
@@ -732,7 +796,25 @@ impl Scene {
     /// writer's one spelling (`write.rs`); the files written. A layer
     /// nothing has changed is not touched.
     pub fn save(&mut self) -> Result<Vec<PathBuf>> {
-        self.stack.save(&self.reg)
+        let mut written = Vec::new();
+        if let Some(near) = self.near.get() {
+            for (source, slot) in near.voxels.authored_layers().zip(&mut self.stores) {
+                if slot.saved_revision == Some(source.revision()) { continue; }
+                let (revision, shapes, regions) = source.read(|edits| {
+                    (source.revision(), edits.stored_shapes(), edits.stored_regions())
+                });
+                // Compression and I/O run after releasing the streaming source.
+                written.extend(slot.store.save(shapes, regions, near.stamp(&self.stage, &self.reg)?, &self.materials)?);
+                slot.saved_revision = Some(revision);
+            }
+        }
+        while let Some(mut entry) = self.detached_edits.first_entry() {
+            let held = entry.get_mut();
+            written.extend(held.store.save(held.edits.stored_shapes(), held.edits.stored_regions(), &held.stamp, &held.materials)?);
+            entry.remove();
+        }
+        written.extend(self.stack.save(&self.reg)?);
+        Ok(written)
     }
 
     /// Write one layer of the stack to its file whether or not it has
@@ -899,10 +981,17 @@ impl Scene {
         Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.stack.built.content }
     }
 
+    fn load_edits(stores: &[StoredLayer], materials: &MaterialRegistry) -> Result<Vec<(EditLayer, bool, bool)>> {
+        stores.iter().map(|s| Ok((s.store.load(materials)?, s.ground, s.standing))).collect()
+    }
+
     /// The detailed tree's source, made when first asked for.
     fn near(&self) -> Result<&Near> {
         if self.near.get().is_none() {
-            let near = Near::make(&self.generator, &self.generator_with, &self.world, &self.build(), &self.stage, &self.reg, self.stack.playing())?;
+            let near = Near::make(&self.generator, &self.generator_with, &self.world, &self.build(), &self.stage, &self.reg, self.stack.playing(), Self::load_edits(&self.stores, &self.materials)?)?;
+            for slot in self.stores.iter().filter(|s| s.store.exists()) {
+                if let Some(note) = slot.store.ground_note(near.stamp(&self.stage, &self.reg)?) { log::warn!("{note}"); }
+            }
             let _ = self.near.set(near);
         }
         Ok(self.near.get().expect("just set"))
@@ -917,6 +1006,14 @@ impl Scene {
     /// handle for the life of their session.
     pub fn voxels(&self) -> Result<Arc<Edited>> {
         Ok(self.near()?.voxels.edits())
+    }
+
+    /// Change a named authored edit layer in edit mode. During play,
+    /// gameplay and tools write to the session through `voxels()`.
+    pub fn edit_layer(&self, name: &str) -> Result<Arc<Edited>> {
+        ensure!(!self.playing(), "authored edit layers can be changed in edit mode");
+        let i = self.stores.iter().position(|s| s.name == name).with_context(|| format!("no edit layer {name:?}"))?;
+        Ok(self.near()?.voxels.authored_layers().nth(i).unwrap().clone())
     }
 
     /// A read handle that follows Play and Stop. Custom streamers can

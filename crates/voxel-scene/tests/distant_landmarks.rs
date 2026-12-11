@@ -29,8 +29,12 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
     let layer = Layer::parse(Path::new("landmark.scene.ron"), text).unwrap();
     let scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
     if !towers { return scene; }
-    let edits = scene.voxels().unwrap();
-    edits.edit(|edit| {
+    add_towers(&scene);
+    scene
+}
+
+fn add_towers(scene: &Scene) {
+    scene.voxels().unwrap().edit(|edit| {
         for sign in [-1, 1] {
             let centre = [sign * DISTANCE_M, HEIGHT_M, Z_M].map(|m| m * 16);
             let half_extent = [256 * 16, 512 * 16, 256 * 16];
@@ -41,7 +45,6 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
             edit.set(centre, 0);
         }
     });
-    scene
 }
 
 // Decode the packed buffers uploaded to the GPU, including the material
@@ -125,6 +128,52 @@ fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
     }
     std::fs::remove_dir_all(cache).unwrap();
 
+}
+
+/// A real close and reopen. Only the RON and region packs carry the
+/// towers, their material names and the single-voxel apertures across.
+#[test]
+fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
+    use voxel_scene::SimMode;
+    let dir = std::env::temp_dir().join(format!("lv-saved-landmarks-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let root = dir.join("test.scene.ron");
+    let anchor = [0.0, HEIGHT_M as f32, Z_M as f32];
+    let base = authored_scene(anchor, false);
+    let reg = Registry::core();
+    std::fs::write(&root, base.stack().layers()[0].text(Some(&reg))).unwrap();
+    let read = |x: f32| Scene::read(&root, &reg, &Overrides {
+        anchor: Some([x, anchor[1], anchor[2]]), ..Default::default()
+    }).unwrap();
+    let opts = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
+    let mut scene = read(0.0);
+    add_towers(&scene);
+    let files = scene.save().unwrap();
+    assert_eq!(files.iter().filter(|p| p.extension().is_some_and(|e| e == "lvr")).count(), 2);
+    let index = dir.join("test.edits/shapes.ron");
+    let saved = std::fs::read(&index).unwrap();
+    assert!(scene.save().unwrap().is_empty());
+    scene.session(SimMode::Stepped).unwrap();
+    scene.voxels().unwrap().edit(|l| l.fill(Shape::Box { lo: [-4096; 3], hi: [4096; 3] }, STONE));
+    assert!(scene.save().unwrap().is_empty(), "a play session has no authored writes");
+    assert_eq!(std::fs::read(&index).unwrap(), saved);
+    drop(scene);
+    let mut scene = read(0.0);
+    let built = scene.build_voxels(&opts).unwrap();
+    assert!(scene.save().unwrap().is_empty(), "same logical data produces the same bytes");
+    for sign in [-1, 1] {
+        let x = (sign * DISTANCE_M) as f64;
+        assert_eq!(material_at(&built, 1, [x + 8.0, HEIGHT_M as f64 + 8.0, Z_M as f64]), Some(STONE));
+        let local = read(x as f32).build_voxels(&opts).unwrap();
+        assert_eq!(material_at(&local, 0, [x, HEIGHT_M as f64, Z_M as f64]), None);
+        assert_eq!(material_at(&local, 0, [x+0.0625, HEIGHT_M as f64, Z_M as f64]), Some(STONE));
+    }
+    // The packs bind through material names if registration slots change.
+    let text = std::fs::read_to_string(&root).unwrap().replace("id: 2", "id: 7");
+    std::fs::write(&root, text).unwrap();
+    let recoloured = read(0.0).build_voxels(&opts).unwrap();
+    assert_eq!(material_at(&recoloured, 1, [DISTANCE_M as f64, HEIGHT_M as f64, Z_M as f64]), Some(7));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Edits delivered after opening the scene must appear in the actual

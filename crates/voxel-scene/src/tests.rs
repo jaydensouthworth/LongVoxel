@@ -1313,7 +1313,10 @@ fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
     scene.set(start, &View { fov_deg: 40.0, ..edited }).unwrap();
     assert_eq!(scene.start().fov_deg, 40.0);
     let saved = scene.save().unwrap();
-    assert_eq!(saved, [scratch.0.join("yard.scene.ron")]);
+    assert_eq!(saved.len(), 3);
+    assert!(saved.contains(&scratch.0.join("yard.scene.ron")));
+    assert!(saved.contains(&scratch.0.join("yard.edits/shapes.ron")));
+    assert_eq!(saved.iter().filter(|p| p.extension().is_some_and(|ext| ext == "lvr")).count(), 1);
     assert_eq!(scratch.read("yard.scene.ron"), authored);
     let actor = scene.spawn(Record::new("", "play guest")).unwrap();
     assert!(actor.session() && scene.typed::<Transform>(actor).is_none());
