@@ -73,7 +73,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
     bool oct = false;      // ... which is being walked as 2x2x2 octants
     uint nodeIdx = rootIdx;
-    Node node = nodes[nodeIdx];
+    Node node = readNode(nodeIdx);
 #ifdef SVO_GROUP_STACK
 #define ANCESTOR(level) groupStack[level][gl_LocalInvocationIndex]
 #else
@@ -99,7 +99,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             e = rootExp;
             oct = false;
             nodeIdx = rootIdx;
-            node = nodes[nodeIdx];
+            node = readNode(nodeIdx);
         }
         int ae = e + int(oct); // the cells being walked are 2^ae voxels
         bool occupied;
@@ -161,7 +161,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             Node under;
             if (into) {
                 below = node.base + popBelow(node.mask, bit);
-                under = nodes[below];
+                under = readNode(below);
                 ivec3 c3 = ((ip >> (e - 2)) & 3) + ahead;
                 uint xy = AHEAD_X[c3.x] & AHEAD_Y[c3.y];
                 if ((under.meta & META_HOMOG) == 0u
@@ -186,7 +186,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 node = under;
 #else
                 nodeIdx = node.base + popBelow(node.mask, bit);
-                node = nodes[nodeIdx];
+                node = readNode(nodeIdx);
 #endif
                 e -= 2;
                 oct = cV * 0.5 <= F;
@@ -233,7 +233,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 uint mi = node.base + popBelow(node.mask, bit);
 #ifdef SVO_WALK_SWAY
                 // (its materials are in the order of the leaf as stored)
-                if ((node.meta & META_SWAYED) != 0u) mi = node.base + popBelow(nodes[nodeIdx].mask, bit);
+                if ((node.meta & META_SWAYED) != 0u) mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
 #endif
                 h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                 uint fl = materials[h.matId].flags;
@@ -264,7 +264,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 // if it is a hit, 0.2 ms; and such a block not gone into
                 // but passed at its parent's level, 0.15.)
                 uint childIdx = node.base + popBelow(node.mask, bit);
-                uint cm = nodes[childIdx].meta;
+                uint cm = readNode(childIdx).meta;
                 h.color = metaColor(cm);
                 h.foliage = ((cm >> 24) & 1u) != 0u;
                 h.clear = (cm & META_CLEAR) != 0u;
@@ -298,7 +298,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             e = de;
             oct = false;
             nodeIdx = ANCESTOR(e >> 1);
-            node = nodes[nodeIdx];
+            node = readNode(nodeIdx);
         }
     }
     h.iters = 0xFFFFFFFFu;

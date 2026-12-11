@@ -98,6 +98,7 @@ layout(local_size_x = 64) in;
 #define SVO_SWAY
 #endif
 #define SVO_GROUP_STACK
+#define TRACE_VECTOR_NODES
 #include "svo.glsl"
 #include "lightcache.glsl"
 
