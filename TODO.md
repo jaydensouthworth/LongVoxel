@@ -220,9 +220,10 @@ that go with how threads fall.
    The mouse can drag an axis handle. The private-window test moved the post
    by 0.2673 m along Y, then verified single-step undo, redo and cancellation.
    Handle tests cover projection at 500 km, letterboxing, display scaling and
-   occlusion by a voxel, a placed model and a simulated body. General HUD
-   and debug drawing, rotation and scale handles and the fullscreen
-   250 fps frame-time check with UI visible remain open.
+   occlusion by a voxel, a placed model and a simulated body. Two fixed-quarter
+   native 1440p Alpine flights with the inspector open measured 232 and 201 fps
+   at the 1% low. A selected-object drag still needs its fullscreen timing check.
+   General HUD and debug drawing and rotation and scale handles remain open.
 
 **Characters and gameplay queries.** F6 switches the viewer to a walking
 character with gravity, jumping and sliding along walls. Its swept box
@@ -260,7 +261,13 @@ settings remain open.
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** On the RTX 2080 Super
+- **250 fps 1% low at 1440p at the best picture.** The fixed-quarter
+  Alpine flights on `9e8e0af` measured 234/235 fps in play and 232/201 fps
+  with the inspector open. Across the four runs, 84 of the 137 slowest
+  paired wall intervals spent at least 0.5 ms inside the presentation call
+  after the GPU fence signalled. All four missed the 4.00 ms wall p99.
+  [Frame and GPU timings](tools/measure/README.md#fullscreen-editor-and-play-frame-times).
+  On the RTX 2080 Super
   and Ryzen 7 9800X3D, four alternating fullscreen flights of the file-backed
   Alpine build (`e6b9ad9`, streaming and simulation enabled, 12 s) gave
   **304 / 304 fps** 1% lows with the default governor and **223 / 213 fps**
