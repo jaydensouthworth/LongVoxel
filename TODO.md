@@ -133,6 +133,13 @@ that go with how threads fall.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Alpine's instance blocks are 1 m and its
    current placements are axis-aligned.
+   Check sight distance independently of travel distance. In clear air, a
+   kilometre-wide authored landmark with an unobstructed view should change
+   the rendered skyline from at least 200 km away, in both positive and
+   negative world coordinates. Compare against the same view without it.
+   Approach it, check fine detail, edit it, leave, reopen the scene and
+   verify the edited skyline again. Cover voxel edits and placed models.
+   The six-kilometre wall test below exercises detailed-tree LOD only.
 3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
    provide a direct mesh path for low-poly characters. Generate coarse
    levels by averaging and measure storage for imported assets. The present
