@@ -1772,8 +1772,12 @@ impl App {
         let result = result.and_then(|changed| {
             if changed {
                 self.editor.invalidate_handles();
-                if self.scene.drain().contains(&voxel_scene::Cost::Sim) {
-                    if let Some(live) = &mut self.live {
+                let costs = self.scene.drain();
+                if let Some(live) = &mut self.live {
+                    if costs.contains(&voxel_scene::Cost::Reupload) {
+                        live.animation.actors.sync_instances(&self.scene)?;
+                    }
+                    if costs.contains(&voxel_scene::Cost::Sim) {
                         live.sync_scene(&self.scene)?;
                     }
                 }
@@ -1797,6 +1801,7 @@ impl App {
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
         if let Some(changed) = self.editor.field_click(&mut self.scene, shown) { return Ok(changed); }
+        if let Some(changed) = self.editor.entity_action_click(&mut self.scene, shown)? { return Ok(changed); }
         if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
             return Ok(changed);

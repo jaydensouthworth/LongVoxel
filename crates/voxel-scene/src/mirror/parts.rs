@@ -124,13 +124,24 @@ pub fn register(reg: &mut Registry) {
             say(RefTo::Def { kind: "soft", name: &soft.kind });
         }
     });
-    part::<Joint>(reg).refs = Some(|f, say| {
+    let joint = part::<Joint>(reg);
+    joint.refs = Some(|f, say| {
         if let Ok(joint) = f.to::<Joint>() {
             say(RefTo::Entity(&joint.a.0));
             if let Some(b) = &joint.b {
                 say(RefTo::Entity(&b.0));
             }
         }
+    });
+    joint.remap_entities = Some(|fields, ids| {
+        let joint = fields.to::<Joint>()?;
+        if let Some(id) = ids.get(&joint.a) {
+            fields.set("a", crate::file::raw_of(id)?);
+        }
+        if let Some(id) = joint.b.as_ref().and_then(|b| ids.get(b)) {
+            fields.set("b", crate::file::raw_of(&Some(id))?);
+        }
+        Ok(())
     });
     part::<Spring>(reg);
     part::<GasSource>(reg).refs = Some(|f, say| {

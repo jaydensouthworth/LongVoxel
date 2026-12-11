@@ -18,6 +18,30 @@ fn load(text: &str) -> Result<Animations> {
 }
 
 #[test]
+fn duplicate_delete_and_undo_update_actors_with_the_same_compiled_models() -> Result<()> {
+    let reg = Registry::core();
+    let over = Overrides::default();
+    let layer = Layer::parse(Path::new("walker.scene.ron"), FILE)?;
+    let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over)?, &reg, &over)?;
+    let mut a = scene.animations()?;
+    let original = scene.id("worker").unwrap();
+    let (change, copy) = scene.duplicate_branch(original)?;
+    scene.apply(change)?;
+    a.sync_instances(&scene)?;
+    assert_eq!(a.actors.len(), 2);
+    assert!(a.actors.iter().any(|actor| actor.id == copy));
+    let undo = scene.apply(scene.delete_branch(original)?)?;
+    scene.apply(scene.delete_branch(copy)?)?;
+    a.sync_instances(&scene)?;
+    assert!(a.actors.is_empty());
+    scene.apply(undo)?;
+    a.sync_instances(&scene)?;
+    assert_eq!(a.actors[0].id, original);
+    assert_eq!(a.models().count(), 11);
+    Ok(())
+}
+
+#[test]
 fn hierarchy_rotates_about_joint_interpolates_and_wraps_in_either_direction() -> Result<()> {
     let a = load(FILE)?;
     assert_eq!(a.actors.len(), 1);

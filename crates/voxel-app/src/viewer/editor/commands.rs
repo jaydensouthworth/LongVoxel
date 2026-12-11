@@ -12,6 +12,8 @@ use winit::keyboard::{KeyCode, ModifiersState};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
     Translate(DVec3),
+    Duplicate,
+    Delete,
     Undo,
     Redo,
     Save,
@@ -24,12 +26,14 @@ impl Command {
         }
         if mods.control_key() {
             return match (code, mods.shift_key()) {
+                (KeyCode::KeyD, false) => Some(Self::Duplicate),
                 (KeyCode::KeyS, false) => Some(Self::Save),
                 (KeyCode::KeyZ, false) => Some(Self::Undo),
                 (KeyCode::KeyZ, true) | (KeyCode::KeyY, false) => Some(Self::Redo),
                 _ => None,
             };
         }
+        if code == KeyCode::Delete && mods.is_empty() { return Some(Self::Delete); }
         let axis = match code {
             KeyCode::ArrowRight => DVec3::X,
             KeyCode::ArrowLeft => -DVec3::X,
@@ -92,18 +96,44 @@ fn translate(scene: &Scene, selected: Id, delta: DVec3) -> Result<Change> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SelectionChange {
+    before: Option<Id>,
+    after: Option<Id>,
+}
+
+struct Entry {
+    change: Change,
+    selection: Option<SelectionChange>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    undo: Vec<Entry>,
+    redo: Vec<Entry>,
 }
 
 impl Editor {
     pub(super) fn apply_edit(&mut self, scene: &mut Scene, change: Change) -> Result<()> {
+        self.apply_entry(scene, change, None)
+    }
+
+    fn apply_entry(&mut self, scene: &mut Scene, change: Change, selection: Option<SelectionChange>) -> Result<()> {
         let inverse = scene.apply(change)?;
-        self.history.undo.push(inverse);
+        self.history.undo.push(Entry { change: inverse, selection });
         self.history.redo.clear();
         self.status(None);
+        Ok(())
+    }
+
+    fn restore_selection(&mut self, scene: &Scene, id: Option<Id>) -> Result<()> {
+        self.close_browser();
+        self.selected = None;
+        self.picture = None;
+        self.invalidate_handles();
+        if let Some(row) = id.and_then(|id| scene.id_text(id)).and_then(|id| scene.stage().row(&id.0)) {
+            self.select_row(scene, None, row)?;
+        }
         Ok(())
     }
 
@@ -118,6 +148,19 @@ impl Editor {
                 };
                 self.apply_edit(scene, translate(scene, id, delta)?)?;
             }
+            Command::Duplicate | Command::Delete => {
+                let Some(id) = self.selected_id() else { return Ok(false) };
+                let (change, after) = if command == Command::Duplicate {
+                    let (change, copy) = scene.duplicate_branch(id)?;
+                    (change, Some(copy))
+                } else {
+                    let parent = scene.id_text(id).and_then(|s| scene.stage().entity(&s.0))
+                        .and_then(|record| record.parent.as_ref()).and_then(|s| scene.id(&s.0));
+                    (scene.delete_branch(id)?, parent)
+                };
+                self.apply_entry(scene, change, Some(SelectionChange { before: Some(id), after }))?;
+                self.restore_selection(scene, after)?;
+            }
             Command::Undo | Command::Redo => {
                 let (pending, other) = if command == Command::Undo {
                     (&mut self.history.undo, &mut self.history.redo)
@@ -127,9 +170,13 @@ impl Editor {
                 let Some(next) = pending.last() else {
                     return Ok(false);
                 };
-                let inverse = scene.apply(next.clone())?;
+                let inverse = scene.apply(next.change.clone())?;
+                let selection = next.selection;
                 pending.pop();
-                other.push(inverse);
+                other.push(Entry { change: inverse, selection });
+                if let Some(focus) = selection {
+                    self.restore_selection(scene, if command == Command::Undo { focus.before } else { focus.after })?;
+                }
                 self.refresh_asset_layers(scene)?;
                 self.status(None);
             }
@@ -228,9 +275,39 @@ impl Editor {
         self.refresh(scene, None)
     }
 
+    fn entity_actions_y(&self) -> Option<f64> {
+        if !self.active || self.graphics.is_some() || self.drag.is_some() || self.palette.is_some() {
+            return None;
+        }
+        let selected = self.selected.as_ref()?;
+        match &self.browser {
+            Some(browser) if browser.shows_entity_actions() => Some(243.),
+            Some(_) => None,
+            None => Some(if selected.placed() { 221. } else { 201. }),
+        }
+    }
+
+    pub fn entity_action_click(&mut self, scene: &mut Scene, shown: ash::vk::Rect2D) -> Result<Option<bool>> {
+        let (Some(y), Some(cursor), Some(picture)) = (self.entity_actions_y(), self.cursor, self.picture.as_ref()) else {
+            return Ok(None);
+        };
+        let rect = picture.rect(super::area(shown));
+        let x = (cursor[0] - f64::from(rect.x)) / picture.scale;
+        let h = (cursor[1] - f64::from(rect.y)) / picture.scale;
+        if !rect.holds(cursor) || !(y - 4. .. y + 18.).contains(&h) { return Ok(None); }
+        let command = if (10. .. 167.).contains(&x) { Command::Duplicate }
+            else if (180. .. 330.).contains(&x) { Command::Delete }
+            else { return Ok(None) };
+        self.command(scene, command).map(Some)
+    }
+
     pub fn key(&mut self, scene: &mut Scene, code: KeyCode, mods: ModifiersState) -> Result<bool> {
         if self.drag.is_some() {
             return Ok(false);
+        }
+        let command = Command::key(code, mods, scene.frame().voxel_m);
+        if let Some(cmd @ (Command::Duplicate | Command::Delete)) = command {
+            return if self.entity_actions_y().is_some() { self.command(scene, cmd) } else { Ok(false) };
         }
         if self.browse_key(scene, code, mods) { return Ok(false); }
         if let Some(changed) = self.asset_key(scene, code, mods)? {
@@ -248,7 +325,7 @@ impl Editor {
                 return Ok(false);
             }
         }
-        match Command::key(code, mods, scene.frame().voxel_m) {
+        match command {
             Some(command) => self.command(scene, command),
             None => Ok(false),
         }
@@ -356,6 +433,98 @@ mod tests {
         assert!(!e.key(&mut scene, KeyCode::ArrowRight, none)?);
         close(pos(&scene), initial - DVec3::Y);
         std::fs::remove_file(file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_and_delete_layered_branches_restore_selection_and_saved_ids() -> Result<()> {
+        let project = std::env::temp_dir().join(format!("lv-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&project)?;
+        let lower = project.join("studio.layer.ron");
+        let weak = include_bytes!("../../../tests/data/camera-preview.layer.ron");
+        std::fs::write(&lower, weak)?;
+        let file = project.join("scene.ron");
+        std::fs::write(&file, r#"(format:1, name:"editing", role:Scene,
+            layers:[File("studio.layer.ron")],
+            entities:[(id:"local",parent:Some("mount"),parts:{"Light":(radius_m:6.0)})],
+            over:(entities:{
+                "mount":(name:Some("Tower"),parts:{"Transform":(at:(-2000000.125,9.1,2000000.375))}),
+                "mark":(parent:Some(Some("mount")),parts:{"Transform":(at:(3,0,0))}),
+            }))"#)?;
+        let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+        let mut scene = open()?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        let ctrl = ModifiersState::CONTROL;
+        let plain = ModifiersState::empty();
+        let root = scene.id("mount").unwrap();
+        e.select_row(&scene, None, scene.stage().row("mount").unwrap())?;
+        e.key(&mut scene, KeyCode::KeyA, plain)?;
+        assert!(e.palette.is_some());
+        assert!(!e.key(&mut scene, KeyCode::Delete, plain)?);
+        assert!(!e.key(&mut scene, KeyCode::KeyD, ctrl)?);
+        e.cancel_assets();
+        e.key(&mut scene, KeyCode::KeyH, plain)?;
+        assert!(e.id_input(&scene, None, KeyCode::KeyF, None, ctrl)?);
+        assert!(e.id_input(&scene, None, KeyCode::Delete, None, plain)?);
+        assert!(e.id_input(&scene, None, KeyCode::KeyD, Some("d"), ctrl)?);
+        assert!(e.history.undo.is_empty());
+        e.close_browser();
+        assert!(e.key(&mut scene, KeyCode::KeyD, ctrl)?);
+        let copy = e.selected_id().unwrap();
+        assert_ne!(copy, root);
+        let text = scene.id_text(copy).unwrap().0.clone();
+        let child_ids = |s: &Scene, parent: &str| {
+            s.stage().child_rows(s.stage().row(parent)).iter()
+                .map(|&row| (s.stage().entities()[row].name.clone(), s.stage().id(row)))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let cloned = child_ids(&scene, &text);
+        assert_eq!(cloned.len(), 3);
+        assert_ne!(cloned["mark"], scene.id("mark").unwrap());
+        assert_eq!(scene.placed_bounds(cloned["mark"])?, scene.placed_bounds(scene.id("mark").unwrap())?);
+        assert_eq!(scene.stage().entity(&text).unwrap().name, "Tower copy");
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(e.selected_id(), Some(root));
+        assert!(scene.id(&text).is_none());
+        assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        assert_eq!(e.selected_id(), Some(copy));
+        assert_eq!(child_ids(&scene, &text), cloned);
+        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        assert_eq!(child_ids(&open()?, &text), cloned);
+        assert!(e.key(&mut scene, KeyCode::Delete, plain)?);
+        assert!(e.selected_id().is_none() && scene.id(&text).is_none());
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(e.selected_id(), Some(copy));
+        assert_eq!(child_ids(&scene, &text), cloned);
+        e.select_row(&scene, None, scene.stage().row("mount").unwrap())?;
+        assert!(e.key(&mut scene, KeyCode::Delete, plain)?);
+        assert!(!scene.stage().in_use(scene.stage().row("mark").unwrap()));
+        assert!(scene.stage().in_use(scene.stage().row(&text).unwrap()));
+        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        let reopened = open()?;
+        assert!(!reopened.stage().in_use(reopened.stage().row("local").unwrap()));
+        assert_eq!(child_ids(&reopened, &text), cloned);
+        // The inverse always writes to its original layer, even after switching targets.
+        scene.set_target(0)?;
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(e.selected_id(), Some(root));
+        assert!(scene.stage().in_use(scene.stage().row("mark").unwrap()));
+        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        assert_eq!(std::fs::read(&lower)?, weak);
+        scene.set_target(1)?;
+        // A locally owned parent can acquire an inherited child via a stronger reparent.
+        // Removing that parent row outright would orphan the child in the composed scene.
+        scene.apply(Change::Reparent {
+            id: voxel_scene::IdText("mark".into()),
+            parent: Some(voxel_scene::IdText("local".into())),
+        })?;
+        let local = scene.id("local").unwrap();
+        let revert = scene.apply(scene.delete_branch(local)?)?;
+        assert!(scene.id("local").is_some() && !scene.stage().in_use(scene.stage().row("mark").unwrap()));
+        scene.apply(revert)?;
+        assert!(scene.stage().in_use(scene.stage().row("mark").unwrap()));
+        std::fs::remove_dir_all(project)?;
         Ok(())
     }
 }
