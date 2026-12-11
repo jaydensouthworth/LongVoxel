@@ -126,7 +126,7 @@ impl Placements for PlacementList {
 mod list;
 mod lvm;
 mod transform;
-pub use list::{ListLayer, VoxelBox};
+pub use list::{FarListLayer, ListLayer, VoxelBox};
 
 #[cfg(test)]
 mod model_tests;
