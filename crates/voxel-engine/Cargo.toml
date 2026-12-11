@@ -12,7 +12,6 @@ bytemuck.workspace = true
 anyhow.workspace = true
 log.workspace = true
 png.workspace = true
-fastnoise-lite.workspace = true
 rayon.workspace = true
 flate2 = "1"
 

@@ -2,8 +2,8 @@
 //! materials, not part of the engine. (Kept apart from `alpine.rs` so that
 //! changing it does not make a new world.)
 
-use crate::alpine::AlpineSource;
-use crate::effects::{
+use crate::terrain::AlpineSource;
+use voxel_engine::effects::{
     Cloud, Collide, Effects, EmitShape, Emitter, ParticleEffect, ParticleKind, ParticleZone, Snap,
     Splash, Wind, WindZone,
 };

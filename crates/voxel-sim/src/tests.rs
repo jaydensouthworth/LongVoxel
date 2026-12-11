@@ -435,7 +435,10 @@ fn a_blast_throws_what_lies_near_and_leaves_what_lies_far() {
 fn the_scene_file_is_read() {
     let defs = PhysicsDefs::parse(BUILTIN).unwrap();
     assert!(defs.bodies.len() >= 4);
-    let reg = voxel_engine::alpine::materials();
+    let mut reg = voxel_engine::material::MaterialRegistry::new();
+    for name in defs.materials.keys() {
+        reg.add(name, voxel_engine::material::Material::solid([0.5; 3], 0.0, 0.0));
+    }
     let matters = defs.matters(&reg);
     let named = |n: &str| matters.0[(1..reg.len()).find(|&i| reg.name(i as u8) == n).unwrap()];
     assert_eq!(named("water").phase, Phase::Liquid);
@@ -444,9 +447,6 @@ fn the_scene_file_is_read() {
     assert_eq!(named("grass-blade").phase, Phase::Nothing);
     assert_eq!(named("spruce").phase, Phase::Nothing);
     assert_eq!(named("rock").density, 2700.0);
-    for name in defs.materials.keys() {
-        assert!((1..reg.len()).any(|i| reg.name(i as u8) == name), "no material {name}");
-    }
     let lib = defs.library(&reg, &matters);
     assert_eq!(lib.models.len(), defs.bodies.len());
     assert!(lib.body("crate", DVec3::ZERO, Quat::IDENTITY).is_some());

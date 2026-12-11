@@ -6,9 +6,9 @@
 //! one lies, how it meets the ground, and what a slope strewn with them
 //! looks like from across the valley are the engine's business.
 
-use crate::alpine::{mat, tree_prefabs, AlpineSource, INST_VOX, TREE_GRID_M};
-use crate::place::{chance_of, Composed, Placement, Placements, Scatter, Stand, VoxelModel};
-use crate::source::Prefab;
+use crate::terrain::{mat, tree_prefabs, AlpineSource, INST_VOX, TREE_GRID_M};
+use voxel_engine::place::{chance_of, Composed, Placement, Placements, Scatter, Stand, VoxelModel};
+use voxel_engine::source::Prefab;
 use std::sync::Arc;
 
 /// A boulder: a few lumps run together, mossed over on top. `which`

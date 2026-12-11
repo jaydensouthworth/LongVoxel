@@ -1,7 +1,8 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
-mod alpine_author;
-mod alpine_content;
+use alpine::{author::Flight, AlpineSource, VISTA_AGL_M};
+#[cfg(test)]
+mod alpine_test;
 mod emitter_test;
 mod governor;
 mod live;
@@ -19,7 +20,6 @@ use anyhow::Result;
 use glam::Vec3;
 use live::{Live, Pace, Run, Who};
 use std::sync::Arc;
-use voxel_engine::alpine::AlpineSource;
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::{GpuWorld, UPLOAD_SEGMENT};
 use voxel_engine::headless::{save_png, HeadlessRenderer};
@@ -477,13 +477,6 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         copy: m(|t| t.copy),
     }
 }
-
-/// How high over the ground `--vista` (and the viewer's V key) puts the
-/// camera. From a valley floor the mountains around it are all there is
-/// to see - 15 miles from the spawn point; from here the ranges go on to
-/// the horizon, and the farthest ground on screen is well over a
-/// thousand miles away.
-const VISTA_AGL_M: f32 = 4600.0;
 
 /// Compare two PNGs of the same size; logs how far apart they are.
 /// Returns true when every channel of every pixel is within `tolerance`.
@@ -2951,7 +2944,7 @@ fn sheet_truth(
     let same = std::env::var_os("LV_TRUTH_SAME").is_some();
     let began = std::time::Instant::now();
     let fill_tree = |live: &mut Live, renderer: &mut HeadlessRenderer| {
-        let fill = edits.edit(|l| l.fill_from_below(ball, voxel_engine::alpine::mat::WATER));
+        let fill = edits.edit(|l| l.fill_from_below(ball, alpine::terrain::mat::WATER));
         if let Some((flo, fhi)) = edits.edit(|l| l.raise(fill, level_vox - 1)) {
             let (lo, hi) = Edited::reach(flo, fhi);
             live.changed(lo, hi, Who::Hand, Some(renderer));
@@ -3086,8 +3079,8 @@ fn main() -> Result<()> {
         anyhow::ensure!(argv.as_slice() == ["alpine"], "usage: voxel --author alpine");
         let (_, root) = find_scene("alpine")?;
         let mut reg = Registry::core();
-        alpine_content::register(&mut reg);
-        return alpine_content::write_setting(&root, &reg);
+        alpine::register(&mut reg);
+        return alpine::write_setting(&root, &reg);
     }
     let args = parse_args();
     if args.sheet_bench {
@@ -3098,17 +3091,17 @@ fn main() -> Result<()> {
     // is registered here: the engine's own, and the alpine test scene's
     // generator and authoring code.
     let mut code = Registry::core();
-    alpine_content::register(&mut code);
+    alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
-    alpine_content::physics_from(&project.root);
-    let variant = alpine_content::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
+    alpine::physics_from(&project.root);
+    let variant = alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
         no_forest: args.no_forest, scene_forest: args.scene_forest };
-    let scene = alpine_content::open(&scene_file, &code, overrides(&args)?, variant)?;
+    let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
     }
     // (the alpine scene's own source, for what is that scene's alone)
-    let near_src = alpine_content::source(&scene)?;
+    let near_src = alpine::source(&scene)?;
     let registry = scene.materials().clone();
     let tools = viewer_tools::ViewerTools::read(&scene)?;
     let sheet_liquid = scene.role(voxel_scene::kinds::SHEET_LIQUID).unwrap_or(0);
@@ -3170,7 +3163,7 @@ fn main() -> Result<()> {
     let tour = scene.tour()?;
     let vista = if args.vista { scene.view("vista")? } else { None };
     let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
-    let mut flight = scene.stage().part::<alpine_author::Flight>(spawns[0].0)?.unwrap_or_default();
+    let mut flight = scene.stage().part::<Flight>(spawns[0].0)?.unwrap_or_default();
     if let Some(speed) = args.bench_speed {
         flight.speed_m_s = speed;
     }

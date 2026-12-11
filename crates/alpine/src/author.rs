@@ -4,8 +4,8 @@
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use voxel_engine::alpine::{AlpineSource, LAKE_LEVEL_M};
-use voxel_engine::alpine_effects::{alpine_tour, RAIN_FROM_SPAWN_M, RAIN_RADIUS_M};
+use crate::terrain::{AlpineSource, LAKE_LEVEL_M};
+use crate::effects::{alpine_tour, RAIN_FROM_SPAWN_M, RAIN_RADIUS_M};
 use voxel_engine::VOXEL_SIZE_M;
 use voxel_scene::effects::{Cloud, Emitter, ParticleZone, Wind, WindZone};
 use voxel_scene::kinds::{Air, Rot, Spawn, Sun, Tour, Transform, View};
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn default_author_reproduces_the_checked_in_setting() {
         let mut reg = Registry::core();
-        crate::alpine_content::register(&mut reg);
+        crate::content::register(&mut reg);
         assert_eq!(
             author(1337, 10, None).unwrap().text(Some(&reg)),
             include_str!("../../../assets/scenes/alpine/setting.layer.ron")
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn diagnostics_filter_the_current_entities_and_preserve_the_files() {
         let mut reg = Registry::core();
-        crate::alpine_content::register(&mut reg);
+        crate::content::register(&mut reg);
         let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let path = project.scene("alpine");
         let mut over = Overrides::default();

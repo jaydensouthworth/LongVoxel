@@ -9,6 +9,7 @@ name = "voxel"
 path = "src/main.rs"
 
 [dependencies]
+alpine = { path = "../alpine" }
 voxel-engine = { path = "../voxel-engine" }
 voxel-sim = { path = "../voxel-sim" }
 voxel-scene = { path = "../voxel-scene" }

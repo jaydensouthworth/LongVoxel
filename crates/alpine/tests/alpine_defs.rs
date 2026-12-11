@@ -29,7 +29,7 @@ fn kinds<P: Part, T>(layer: &Layer, convert: fn(&P) -> T) -> BTreeMap<String, T>
 fn alpine_material_ids_and_gpu_bytes_match_the_generator() {
     let materials = layer("scenes/alpine/materials.defs.ron");
     let actual = material_table(materials.defs.get("material").unwrap()).unwrap();
-    let expected = voxel_engine::alpine::materials();
+    let expected = alpine::terrain::materials();
     assert_eq!(actual.gpu_bytes(), expected.gpu_bytes());
     for id in 0..expected.len() {
         assert_eq!(actual.name(id as u8), expected.name(id as u8));
@@ -79,5 +79,9 @@ fn alpine_physics_definitions_match_the_source_file() {
         gases: kinds(&library, GasDef::kind),
     };
     let expected = PhysicsDefs::parse(BUILTIN).unwrap();
+    let registry = alpine::terrain::materials();
+    for name in expected.materials.keys() {
+        assert!((1..registry.len()).any(|id| registry.name(id as u8) == name), "no material {name}");
+    }
     assert_eq!(format!("{actual:#?}"), format!("{expected:#?}"));
 }
