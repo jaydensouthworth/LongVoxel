@@ -53,13 +53,12 @@ struct Assets {
 }
 
 pub(crate) struct Plan {
-    moved_only: bool,
+    names: Option<Vec<String>>,
     assets: Assets,
     instances: BTreeMap<u64, Instance>,
 }
 
-/// A procedure-only stack can retain an empty Hand without adding a source
-/// wrapper. On a mixed stack each list lies in the same order as its scene row.
+/// List and procedural overlays in the order used to resolve ownership.
 enum PickLayer {
     List(usize),
     Rule(Arc<Composed>),
@@ -67,11 +66,33 @@ enum PickLayer {
 
 pub(crate) struct Hand {
     pick_order: Vec<PickLayer>,
-    pub layers: Vec<(String, Arc<ListLayer>)>,
+    pub layers: Vec<Arc<ListLayer>>,
+    names: Vec<String>,
     assets: Assets,
     slots: HashMap<(usize, Variant), u32>,
     unused_slots: Vec<Vec<u32>>,
     instances: BTreeMap<u64, Instance>,
+}
+
+/// A sole manual list over the procedural rules can bind the already-connected
+/// source. Other changes to the voxel stack retain the full rebuild boundary.
+pub(crate) fn toggles_first_list(old: &Stage, new: &Stage) -> bool {
+    let (Some(was), Some(is)) = (old.defs.get(LayerDef::NAME), new.defs.get(LayerDef::NAME)) else { return false };
+    let (small, large) = if was.len() < is.len() { (was, is) } else { (is, was) };
+    if large.len() != small.len() + 1 { return false; }
+    let mut found = None;
+    for (name, fields) in large.iter() {
+        let Ok(layer) = fields.to::<LayerDef>() else { return false };
+        match layer.is {
+            LayerIs::Placed { by: PlacementBy::List, models } => {
+                if found.is_some() || !models.is_empty() { return false; }
+                found = Some(name);
+            }
+            LayerIs::Placed { by: PlacementBy::Rule { .. }, .. } if found.is_some() => return false,
+            _ => {}
+        }
+    }
+    found.is_some_and(|list| small.iter().eq(large.iter().filter(|(name, _)| *name != list)))
 }
 
 impl Hand {
@@ -86,19 +107,28 @@ impl Hand {
         let mut hand = Self {
             pick_order: vec![],
             layers: vec![],
+            names: vec![],
             assets: Default::default(),
             slots: Default::default(),
             unused_slots: vec![],
             instances: Default::default(),
         };
         let rows = stage.defs_of::<LayerDef>()?;
-        let Some(first) = rows.iter().position(|(_, l)| matches!(l.is, LayerIs::Placed { by: PlacementBy::List, .. })) else {
-            return Ok((hand, procedural));
+        let first = rows.iter().position(|(_, l)| matches!(l.is, LayerIs::Placed { by: PlacementBy::List, .. }));
+        let base_block = procedural.instance_block();
+        let compatible = block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0
+            && (base_block == 0 || base_block == block);
+        if first.is_none() && !compatible { return Ok((hand, procedural)); }
+        ensure!(compatible, "list placement block {block} must match the base and be a power of four of at least 16 voxels");
+        let Some(first) = first else {
+            // Keep one live, initially unnamed list over the last procedural rule.
+            // Streamers, physics readers and far projections can retain it before an editor opens.
+            let list = Arc::new(ListLayer::new(procedural, block, seed));
+            hand.layers.push(list.clone());
+            hand.unused_slots.push(Vec::new());
+            hand.pick_order.push(PickLayer::List(0));
+            return Ok((hand, list));
         };
-        ensure!(
-            block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0,
-            "list placement block {block} must be a power of four of at least 16 voxels"
-        );
         let interleaved = rows[first..].iter().any(|(_, l)| matches!(l.is, LayerIs::Placed { by: PlacementBy::Rule { .. }, .. }));
         let mut live = if interleaved { terrain } else { procedural };
         let mut rule = 0;
@@ -115,7 +145,7 @@ impl Hand {
                     let list = Arc::new(ListLayer::new(live, block, seed));
                     live = list.clone();
                     hand.pick_order.push(PickLayer::List(hand.layers.len()));
-                    hand.layers.push((name.into(), list));
+                    hand.layers.push(list);
                     hand.unused_slots.push(Vec::new());
                 }
                 _ => {}
@@ -142,6 +172,16 @@ impl Hand {
             Some(rows) => Box::new(rows.iter().copied()),
             None => Box::new(0..stage.entities.len()),
         };
+        let names = if moved.is_none() {
+            let rows = stage.defs_of::<LayerDef>()?;
+            let names: Vec<_> = rows.into_iter().filter_map(|(name, l)| match l.is {
+                LayerIs::Placed { by: PlacementBy::List, .. } => Some(name.to_owned()),
+                _ => None,
+            }).collect();
+            ensure!(names.len() <= self.layers.len(), "no live source for the new placement layer");
+            Some(names)
+        } else { None };
+        let layers = names.as_deref().unwrap_or(&self.names);
         let mut assets = Assets::default();
         let mut instances = BTreeMap::new();
         let mut named = HashMap::new();
@@ -155,10 +195,7 @@ impl Hand {
             if hidden_layer(stage, &part.layer) {
                 continue;
             }
-            let layer = self
-                .layers
-                .iter()
-                .position(|(name, _)| *name == part.layer)
+            let layer = layers.iter().position(|name| *name == part.layer)
                 .with_context(|| format!("Placed {:?} names missing list layer {:?}", entity.id.0, part.layer))?;
             let pose = stage.placed(row);
             let anchor = pose.at.map(|m| m / voxel_m);
@@ -234,16 +271,18 @@ impl Hand {
             }
             instances.insert(stage.id(row).0, Instance { layer, variant, corner, bounds: VoxelBox { lo: corner, hi } });
         }
-        Ok(Plan { moved_only: moved.is_some(), assets, instances })
+        Ok(Plan { names, assets, instances })
     }
 
     /// The plan has already checked slots, coordinates, model blocks, and IDs.
     pub fn publish(&mut self, plan: Plan) -> Vec<VoxelBox> {
+        let full = plan.names.is_some();
+        if let Some(names) = plan.names { self.names = names; }
         let mut changed = Vec::new();
         self.assets.original.extend(plan.assets.original);
         self.assets.turned.extend(plan.assets.turned);
         let mut remove = Vec::new();
-        if !plan.moved_only {
+        if full {
             remove.extend(self.instances.keys().copied().filter(|id| !plan.instances.contains_key(id)));
         }
         for (&id, next) in &plan.instances {
@@ -254,13 +293,13 @@ impl Hand {
         let mut released = HashSet::new();
         for id in remove {
             let before = self.instances.remove(&id).expect("existing list entity");
-            changed.push(self.layers[before.layer].1.remove(id).expect("existing list entity"));
+            changed.push(self.layers[before.layer].remove(id).expect("existing list entity"));
             self.release_slot(before.layer, before.variant, &mut released);
         }
         for (id, next) in plan.instances {
             let before = self.instances.get(&id);
             if Some(&next) == before { continue; }
-            let list = &self.layers[next.layer].1;
+            let list = &self.layers[next.layer];
             let key = (next.layer, next.variant.clone());
             let slot = *self.slots.entry(key).or_insert_with(|| {
                 let model = self.assets.turned[&next.variant].clone();
@@ -289,7 +328,7 @@ impl Hand {
             }
         }
         // Moving a pose cannot change its original asset.
-        if !plan.moved_only {
+        if full {
             let originals: HashSet<_> = self.slots.keys().map(|(_,v)| &v.asset).collect();
             self.assets.original.retain(|asset, _| originals.contains(asset));
         }
@@ -299,7 +338,7 @@ impl Hand {
     fn release_slot(&mut self, layer: usize, variant: Variant, released: &mut HashSet<Variant>) {
         let key = (layer, variant);
         let slot = self.slots[&key];
-        if !self.layers[layer].1.uses_model(slot) {
+        if !self.layers[layer].uses_model(slot) {
             self.slots.remove(&key);
             self.unused_slots[layer].push(slot);
             released.insert(key.1);
@@ -316,13 +355,13 @@ impl Hand {
                 PickLayer::Rule(rule) if rule.placement_at(voxel).is_some() => return None,
                 PickLayer::Rule(_) => {}
                 PickLayer::List(i) => {
-                    let (name, layer) = &self.layers[*i];
+                    let layer = &self.layers[*i];
                     if let Some((id, _)) = layer.entity_at(voxel) {
                         let item = &self.instances[&id];
                         return Some(PlacedHit {
                             id: Id(id),
                             model: item.variant.asset.name.to_string(),
-                            layer: name.clone(),
+                            layer: self.names[*i].clone(),
                             corner: item.corner,
                         });
                     }

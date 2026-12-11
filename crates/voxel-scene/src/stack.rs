@@ -19,7 +19,7 @@
 
 use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, Record, Role, Spot, Table};
 use crate::key::KeyHasher;
-use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, Transform, WorldDef};
+use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, PlacementBy, Transform, WorldDef};
 use crate::place::{hash_of, Place, PlaceHead, PlaceIndex};
 use crate::registry::{pack_of, Build, Cost, Kind, Prebuilt, RefTo, Registry};
 use crate::world::WorldTransform;
@@ -972,7 +972,10 @@ impl Stage {
         for (name, layer) in rows {
             match layer.is {
                 LayerIs::Edits { .. } => has_edits = true,
-                LayerIs::Placed { .. } => ensure!(!has_edits, "placement layer {name:?} must precede edits"),
+                // A tool can append a manual list to a scene whose painted layers already exist.
+                // Their authored voxel overrides still apply above every placed model.
+                LayerIs::Placed { by: PlacementBy::List, .. } => {}
+                LayerIs::Placed { by: PlacementBy::Rule { .. }, .. } => ensure!(!has_edits, "procedural placement layer {name:?} must precede edits"),
                 LayerIs::Generator { .. } => bail!("a second generator in layer {name:?}"),
             }
         }
