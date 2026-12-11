@@ -22,7 +22,7 @@ use crate::change::Target;
 use crate::edit_store::{GroundStamp, StoredLayer};
 use crate::file::{Fields, IdText, Record};
 use crate::key::KeyHasher;
-use crate::kinds::{environment, material_id, Air, Spawn, Sun, Tour, TourStop, View, WorldDef};
+use crate::kinds::{environment, material_id, Air, Spawn, Sun, Tour, TourStop, Transform, View, WorldDef};
 use crate::place::Place;
 use crate::registry::{content_of, Build, Cost, Generator, Ground, Registry, Terrain, Tree};
 use crate::sim::{Asked, Simulation};
@@ -813,6 +813,38 @@ impl Scene {
     /// Original voxel grid of an authored placement, before its world rotation and scale.
     pub fn placed_model_grid(&self, id: Id) -> Result<Option<voxel_engine::source::PrefabGrid>> {
         Ok(self.near()?.hand.source_grid(id))
+    }
+
+    /// Capture raster inputs for an expensive proposed transform without publishing it.
+    pub fn prepare_model_pose(&self, id: Id, local: &Transform) -> Result<Option<crate::ModelPoseJob>> {
+        let row = self.row_of(id).context("pose target is missing")?;
+        let Some(near) = self.near.get() else { return Ok(None) };
+        near.hand.pose_job(&self.stage, row, local, self.world.voxel_m, &self.hand_targets, self.inspection_revision)
+    }
+
+    pub(crate) fn capture_pose_models(&self, id: Id) -> crate::hand::PoseModels {
+        self.near.get().and_then(|near| self.row_of(id).map(|r| {
+            near.hand.current_models(&self.stage, r, &self.hand_targets)
+        })).unwrap_or_default()
+    }
+
+    pub(crate) fn with_pose_models<T>(&mut self, mut models: crate::hand::PoseModels,
+                                      apply: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if let Some(near) = self.near.get_mut() { near.hand.swap_pose_models(&mut models); }
+        let result = apply(self);
+        if let Some(near) = self.near.get_mut() { near.hand.swap_pose_models(&mut models); }
+        result
+    }
+
+    /// Publish a completed worker result through the ordinary transactional scene update.
+    /// A stale result leaves the scene untouched.
+    pub fn apply_model_pose(&mut self, pose: crate::PreparedModelPose) -> Result<bool> {
+        if self.inspection_revision != pose.revision
+            || !self.near.get().is_some_and(|near| near.hand.matches_pose_sources(&pose.models)) {
+            return Ok(false);
+        }
+        self.with_pose_models(pose.models, |scene| scene.set(pose.id, &pose.local))?;
+        Ok(true)
     }
 
     /// Occupied placement grid bounds in absolute metres, including the rotated model's pivot.

@@ -53,11 +53,40 @@ pub struct TransformPreview {
     id: Id,
     before: Option<Fields>,
     had_transform: bool,
+    models: crate::hand::PoseModels,
+}
+
+/// Reuses the most recent viewport pose's dense grids during undo or redo.
+pub struct TransformHistory {
+    id: Id,
+    models: crate::hand::PoseModels,
+}
+
+impl TransformHistory {
+    fn bounded(id: Id, mut models: crate::hand::PoseModels) -> Self {
+        // Dense history is optional. The authored change always remains available.
+        if models.raster_bytes() > 32 * 1024 * 1024 { models = Default::default(); }
+        Self { id, models }
+    }
+
+    pub fn apply(&self, scene: &mut Scene, change: Change) -> Result<(Change, Self)> {
+        let current = Self::bounded(self.id, scene.capture_pose_models(self.id));
+        let inverse = scene.with_pose_models(self.models.clone(), |scene| scene.apply(change))?;
+        Ok((inverse, current))
+    }
 }
 
 impl TransformPreview {
+    pub fn into_history(self) -> TransformHistory {
+        TransformHistory::bounded(self.id, self.models)
+    }
+
     /// Return this entity to the current authored layers and its prior live opinion.
     pub fn restore(&self, scene: &mut Scene) -> Result<()> {
+        scene.with_pose_models(self.models.clone(), |scene| self.restore_fields(scene))
+    }
+
+    fn restore_fields(&self, scene: &mut Scene) -> Result<()> {
         let Some(row) = scene.row_of(self.id) else { return Ok(()) };
         let name = scene.stage.entities[row].id.0.clone();
         let live = &mut scene.stack.live.over.entities;
@@ -110,7 +139,7 @@ impl Scene {
         let name = self.id_text(id).context("preview entity is missing")?;
         let before = self.stack.live.over.entities.get(&name.0)
             .and_then(|r| r.parts.get(Transform::NAME)).cloned();
-        Ok(TransformPreview { id, before, had_transform: self.typed::<Transform>(id).is_some() })
+        Ok(TransformPreview { id, before, had_transform: self.typed::<Transform>(id).is_some(), models: self.capture_pose_models(id) })
     }
 
     fn refresh_transform(&mut self, row: usize, fields: Fields) -> Result<()> {

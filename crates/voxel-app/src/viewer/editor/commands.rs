@@ -156,6 +156,7 @@ struct SelectionChange {
 struct Entry {
     change: Change,
     selection: Option<SelectionChange>,
+    pose: Option<voxel_scene::change::TransformHistory>,
 }
 
 #[derive(Default)]
@@ -171,12 +172,14 @@ impl Editor {
 
     fn apply_entry(&mut self, scene: &mut Scene, change: Change, selection: Option<SelectionChange>) -> Result<()> {
         let inverse = scene.apply(change)?;
-        self.remember_inverse(inverse, selection);
+        self.remember_inverse(Entry { change: inverse, selection, pose: None });
         Ok(())
     }
 
-    fn remember_inverse(&mut self, change: Change, selection: Option<SelectionChange>) {
-        self.history.undo.push(Entry { change, selection });
+    fn remember_inverse(&mut self, entry: Entry) {
+        // Only the newest undo/redo operation retains an extra dense pose.
+        if let Some(previous) = self.history.undo.last_mut() { previous.pose = None; }
+        self.history.undo.push(entry);
         self.history.redo.clear();
         self.status(None);
     }
@@ -230,10 +233,17 @@ impl Editor {
                 let Some(next) = pending.last() else {
                     return Ok(false);
                 };
-                let inverse = scene.apply(next.change.clone())?;
+                let (inverse, pose) = match &next.pose {
+                    Some(pose) => {
+                        let (change, reverse) = pose.apply(scene, next.change.clone())?;
+                        (change, Some(reverse))
+                    }
+                    None => (scene.apply(next.change.clone())?, None),
+                };
                 let selection = next.selection;
                 pending.pop();
-                other.push(Entry { change: inverse, selection });
+                if let Some(previous) = other.last_mut() { previous.pose = None; }
+                other.push(Entry { change: inverse, selection, pose });
                 if let Some(focus) = selection {
                     self.restore_selection(scene, if command == Command::Undo { focus.before } else { focus.after })?;
                 }
@@ -258,20 +268,8 @@ impl Editor {
         let field = match tool { Tool::Move => "at", Tool::Rotate => "rot", Tool::Scale => "scale" };
         let preview = self.drag_preview.as_ref().context("no displayed pose")?;
         let inverse = preview.before.commit_field(scene, field)?;
-        self.drag_preview = None;
-        self.remember_inverse(inverse, None);
-        self.refresh(scene, None)
-    }
-
-    pub(super) fn commit_pose(
-        &mut self,
-        scene: &mut Scene,
-        id: Id,
-        tool: Tool,
-        world: voxel_scene::WorldTransform,
-    ) -> Result<()> {
-        let change = pose_change(scene, id, tool, world)?;
-        self.apply_edit(scene, change)?;
+        let pose = self.drag_preview.take().unwrap().before.into_history();
+        self.remember_inverse(Entry { change: inverse, selection: None, pose: Some(pose) });
         self.refresh(scene, None)
     }
 

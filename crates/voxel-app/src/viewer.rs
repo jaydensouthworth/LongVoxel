@@ -228,6 +228,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
+        deferred_input: Default::default(),
         speed: 40.0,
         last_frame: Instant::now(),
         dts: Vec::with_capacity(4096),
@@ -318,6 +319,7 @@ struct App {
     modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
+    deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
     last_frame: Instant,
     dts: Vec<f32>,
@@ -1964,14 +1966,15 @@ impl Drop for App {
     fn drop(&mut self) { self.cleanup(); }
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_none() && self.error.is_none() {
-            if let Err(error) = self.open_window(el) { self.error = Some(error); el.exit(); }
+impl App {
+    fn replay_editor_input(&mut self, el: &ActiveEventLoop) {
+        while !self.editor.releasing_drag && !el.exiting() {
+            let Some(earlier) = self.deferred_input.pop_front() else { break };
+            self.handle_window_event(el, earlier);
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn handle_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         match event {
             WindowEvent::DroppedFile(path) if self.editor.active => {
@@ -2284,6 +2287,32 @@ impl ApplicationHandler for App {
         }
     }
 
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none() && self.error.is_none() {
+            if let Err(error) = self.open_window(el) { self.error = Some(error); el.exit(); }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Preserve input order across an outstanding mouse release. In
+        // particular an immediate Save or Undo must see the final mouse pose.
+        // Redraws continue polling the worker and presenting the last scene.
+        self.replay_editor_input(el);
+        if el.exiting() { return; }
+        if self.editor.releasing_drag && !matches!(event, WindowEvent::RedrawRequested) {
+            if matches!(event, WindowEvent::CursorMoved { .. })
+                && matches!(self.deferred_input.back(), Some(WindowEvent::CursorMoved { .. })) {
+                self.deferred_input.pop_back();
+            }
+            self.deferred_input.push_back(event);
+            return;
+        }
+        self.handle_window_event(el, event);
+    }
+
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if self.locked {
@@ -2491,10 +2520,21 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
+        // A minimized or occluded window may receive no redraw. Complete the
+        // released gesture before processing subsequent keys, saves and close.
+        if self.editor.releasing_drag || (!self.editor.active && self.editor.needs_pose_poll()) {
+            self.sync_drag_preview();
+        }
+        self.replay_editor_input(el);
+        if el.exiting() { return; }
         if let Some(w) = &self.window {
             let size = w.inner_size();
             if size.width == 0 || size.height == 0 {
-                el.set_control_flow(ControlFlow::Wait);
+                if self.editor.needs_pose_poll() {
+                    el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(8)));
+                } else {
+                    el.set_control_flow(ControlFlow::Wait);
+                }
             } else {
                 el.set_control_flow(ControlFlow::Poll);
                 w.request_redraw();

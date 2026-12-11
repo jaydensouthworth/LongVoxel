@@ -1,6 +1,7 @@
 //! Picking, preview and release for the viewport transform controls.
 use super::{area, ray, Camera, Editor, Live, Rect, Scene};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use ash::vk;
 use glam::{DVec2, DVec3, Quat, Vec3};
 use voxel_engine::source::PrefabGrid;
@@ -292,6 +293,12 @@ pub(super) struct PosePreview {
     pose: WorldTransform,
 }
 
+pub(super) struct PendingPose {
+    serial: u64,
+    pose: WorldTransform,
+    result: Receiver<Result<voxel_scene::PreparedModelPose>>,
+}
+
 impl Drag {
     pub(super) fn pose(self) -> WorldTransform {
         let mut pose = self.initial;
@@ -443,6 +450,7 @@ impl Editor {
             return Ok(false);
         };
         let Some(initial_bounds) = self.selected.as_ref().and_then(|s| s.bounds) else { return Ok(false) };
+        self.drag_serial = self.drag_serial.wrapping_add(1);
         self.drag = Some(Drag {
             view: View::new(cam, area(shown)),
             grip,
@@ -465,6 +473,7 @@ impl Editor {
     }
 
     pub fn move_pointer(&mut self, pos: [f64; 2]) {
+        if self.releasing_drag { return; }
         self.cursor = Some(pos);
         let Some(drag) = &mut self.drag else {
             return;
@@ -507,6 +516,7 @@ impl Editor {
     }
 
     pub fn cancel_drag(&mut self) -> bool {
+        self.releasing_drag = false;
         if self.drag.take().is_none() {
             return false;
         }
@@ -517,26 +527,97 @@ impl Editor {
     /// Apply at most one pointer pose per draw, through the same live scene
     /// that feeds the near/far streamers, children, emitters and picker.
     pub fn sync_drag_preview(&mut self, scene: &mut Scene) -> Result<bool> {
-        let Some(drag) = self.drag else { return self.restore_drag_preview(scene) };
-        let pose = drag.pose();
-        if pose == drag.initial { return self.restore_drag_preview(scene); }
-        if self.drag_preview.as_ref().is_some_and(|preview| preview.pose == pose) {
-            return Ok(false);
+        let Some(drag) = self.drag else {
+            self.discard_obsolete_pose();
+            return self.restore_drag_preview(scene);
+        };
+        let desired = drag.pose();
+        if desired == drag.initial || self.selected_id() != Some(drag.id) {
+            if self.pose_job.as_ref().is_some_and(|job| job.serial == self.drag_serial) {
+                self.drag_serial = self.drag_serial.wrapping_add(1);
+            }
+            self.discard_obsolete_pose();
+            let changed = self.restore_drag_preview(scene)?;
+            if self.releasing_drag { self.cancel_drag(); }
+            return Ok(changed);
         }
-        let local = super::commands::local_pose(scene, drag.id, drag.tool, pose)?;
-        if let Some(preview) = &mut self.drag_preview {
-            scene.set(drag.id, &local)?;
-            preview.pose = pose;
-        } else {
-            let before = scene.begin_transform_preview(drag.id)?;
-            scene.set(drag.id, &local)?;
-            self.drag_preview = Some(PosePreview { before, pose });
+        let mut changed = false;
+        if let Some(pending) = &self.pose_job {
+            match pending.result.try_recv() {
+                Ok(result) => {
+                    let completed = self.pose_job.take().unwrap();
+                    if completed.serial == self.drag_serial && (!self.releasing_drag || completed.pose == desired) {
+                        match result {
+                            Ok(prepared) => {
+                                let before = self.capture_drag_start(scene, drag.id)?;
+                                if scene.apply_model_pose(prepared)? {
+                                    self.record_displayed_pose(before, completed.pose);
+                                    changed = true;
+                                }
+                            }
+                            Err(e) if completed.pose == desired => return Err(e),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pose_job = None;
+                    return Err(anyhow!("model transform worker stopped"));
+                }
+            }
         }
+        if self.drag_preview.as_ref().is_some_and(|p| p.pose == desired) {
+            if self.releasing_drag {
+                self.finish_displayed_drag(scene, drag.tool)?;
+                return Ok(true);
+            }
+            return Ok(changed);
+        }
+        if self.pose_job.is_some() { return Ok(changed); }
+        let local = super::commands::local_pose(scene, drag.id, drag.tool, desired)?;
+        if let Some(job) = scene.prepare_model_pose(drag.id, &local)? {
+            let (send, result) = mpsc::channel();
+            rayon::spawn_fifo(move || { let _ = send.send(job.rasterize()); });
+            self.pose_job = Some(PendingPose { serial: self.drag_serial, pose: desired, result });
+            return Ok(changed);
+        }
+        let before = self.capture_drag_start(scene, drag.id)?;
+        scene.set(drag.id, &local)?;
+        self.record_displayed_pose(before, desired);
+        if self.releasing_drag { self.finish_displayed_drag(scene, drag.tool)?; }
         Ok(true)
+    }
+
+    fn capture_drag_start(&self, scene: &Scene, id: Id) -> Result<Option<voxel_scene::change::TransformPreview>> {
+        self.drag_preview.is_none().then(|| scene.begin_transform_preview(id)).transpose()
+    }
+
+    fn record_displayed_pose(&mut self, before: Option<voxel_scene::change::TransformPreview>, pose: WorldTransform) {
+        if let Some(before) = before {
+            self.drag_preview = Some(PosePreview { before, pose });
+        } else if let Some(preview) = &mut self.drag_preview {
+            preview.pose = pose;
+        }
+    }
+
+    fn finish_displayed_drag(&mut self, scene: &mut Scene, tool: Tool) -> Result<()> {
+        self.cancel_drag();
+        self.commit_displayed_pose(scene, tool)
     }
 
     pub fn has_cancelled_drag_preview(&self) -> bool {
         self.drag.is_none() && self.drag_preview.is_some()
+    }
+
+    fn discard_obsolete_pose(&mut self) {
+        if self.pose_job.as_ref().is_some_and(|job| !matches!(job.result.try_recv(), Err(TryRecvError::Empty))) {
+            self.pose_job = None;
+        }
+    }
+
+    pub fn needs_pose_poll(&self) -> bool {
+        self.pose_job.is_some() || self.has_cancelled_drag_preview()
     }
 
     fn restore_drag_preview(&mut self, scene: &mut Scene) -> Result<bool> {
@@ -547,23 +628,11 @@ impl Editor {
     }
 
     pub fn release_drag(&mut self, scene: &mut Scene) -> Result<bool> {
-        let drag = self.drag.take();
-        if let Some(drag) = drag {
-            if self.selected_id() == Some(drag.id) && self.drag_preview.as_ref().is_some_and(|p| p.pose == drag.pose()) {
-                self.picture = None;
-                self.commit_displayed_pose(scene, drag.tool)?;
-                return Ok(true);
-            }
-        }
-        let restored = self.restore_drag_preview(scene)?;
-        let Some(drag) = drag else { return Ok(restored) };
-        self.picture = None;
-        let pose = drag.pose();
-        if self.selected_id() == Some(drag.id) && pose != drag.initial {
-            self.commit_pose(scene, drag.id, drag.tool, pose)?;
-            return Ok(true);
-        }
-        Ok(restored)
+        if self.drag.is_none() { return self.restore_drag_preview(scene); }
+        self.releasing_drag = true;
+        let result = self.sync_drag_preview(scene);
+        if result.is_err() { self.cancel_drag(); }
+        result
     }
 
     pub(super) fn drawn_grips(&self, view: Rect, panel: Rect, scale: f64) -> [Option<Grip>; 3] {
@@ -1000,3 +1069,6 @@ mod tests {
         assert!(view.project(DVec3::NEG_X).is_none());
     }
 }
+
+#[cfg(test)]
+mod large_pose;

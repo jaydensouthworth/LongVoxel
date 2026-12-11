@@ -54,7 +54,7 @@ mod tests;
 pub mod text;
 mod voxel_layers;
 mod hand;
-pub use hand::PlacedHit;
+pub use hand::{ModelPoseJob, PlacedHit, PreparedModelPose};
 pub mod world;
 pub mod write;
 

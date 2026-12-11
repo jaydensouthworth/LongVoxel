@@ -9,6 +9,10 @@ use voxel_ecs::id::Id;
 use voxel_engine::place::{AxisRotation, Composed, ListLayer, Placement, VoxelBox, VoxelModel};
 use voxel_engine::source::VoxelSource;
 
+mod pose;
+pub use pose::{ModelPoseJob, PreparedModelPose};
+pub(crate) use pose::PoseModels;
+
 type Source = Arc<dyn VoxelSource + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +73,7 @@ pub(crate) struct Hand {
     pub layers: Vec<Arc<ListLayer>>,
     names: Vec<String>,
     assets: Assets,
+    prepared: PoseModels,
     slots: HashMap<(usize, Variant), u32>,
     unused_slots: Vec<Vec<u32>>,
     instances: BTreeMap<u64, Instance>,
@@ -109,6 +114,7 @@ impl Hand {
             layers: vec![],
             names: vec![],
             assets: Default::default(),
+            prepared: Default::default(),
             slots: Default::default(),
             unused_slots: vec![],
             instances: Default::default(),
@@ -208,14 +214,6 @@ impl Hand {
                 "invalid transform on Placed {:?}",
                 entity.id.0
             );
-            let mut q = pose.rot.normalize();
-            if q.w < 0. {
-                q = -q;
-            }
-            let phase = anchor.map(|v| v.rem_euclid(1.) % 1.);
-            let turn = AxisRotation::from_quat(q)
-                .map(Turn::Axis)
-                .unwrap_or_else(|| Turn::Free { quat: q.to_array().map(f32::to_bits), phase: phase.map(f64::to_bits) });
             let asset = match named.get(&part.model) {
                 Some(key) => key,
                 None => {
@@ -228,13 +226,15 @@ impl Hand {
                     named.entry(part.model).or_insert(key)
                 }
             };
-            let variant = Variant { asset: asset.clone(), turn, scale: pose.scale.to_bits() };
+            let (variant, q, phase) = Variant::at(asset, pose, anchor);
             let model = match self.assets.turned.get(&variant).or_else(|| assets.turned.get(&variant)) {
                 Some(model) => model,
                 None => {
                     let base = self.assets.original.get(asset).unwrap_or_else(|| &assets.original[asset]);
                     let model = if variant.turn == Turn::Axis(AxisRotation::IDENTITY) && pose.scale == 1. {
                         base.clone()
+                    } else if let Some((_, model)) = self.prepared.0.get(&variant).filter(|(source, _)| Arc::ptr_eq(source, base)) {
+                        model.clone()
                     } else {
                         Arc::new(base.transformed(q, pose.scale, phase)?)
                     };
