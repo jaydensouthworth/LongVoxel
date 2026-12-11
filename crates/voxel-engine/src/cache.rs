@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 
 pub const FORMAT: u64 = 0x4C56_5758_0009;
 
+// v8 uses only packed material leaves. Its header, records and compressed pieces
+// are otherwise identical, so callers with a v8 file and its key can still read it.
+fn can_read(format: u64) -> bool {
+    matches!(format, 0x4C56_5758_0008 | FORMAT)
+}
+
 /// Files kept per kind of tree: the last sets of build parameters used.
 pub const KEEP: usize = 2;
 /// Nodes, and words of the other arrays, to a piece (each piece is
@@ -179,7 +185,7 @@ pub fn geometry_shape(path: &Path, key: u64) -> Result<[u64; 2]> {
     let mut header = [0; 56];
     std::fs::File::open(path)?.read_exact(&mut header)?;
     let mut c = Cursor { bytes: &header, at: 0 };
-    anyhow::ensure!(c.u64()? == FORMAT && c.u64()? == key, "another world or cache layout");
+    anyhow::ensure!(can_read(c.u64()?) && c.u64()? == key, "another world or cache layout");
     let _root = c.u64()?;
     let nodes = c.u64()?;
     let material_words = c.u64()?;
@@ -198,7 +204,7 @@ pub fn load(path: &Path, key: u64) -> Result<World> {
     let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
     file.read_to_end(&mut bytes)?;
     let mut c = Cursor { bytes: &bytes, at: 0 };
-    anyhow::ensure!(c.u64()? == FORMAT, "not a world cache of this layout");
+    anyhow::ensure!(can_read(c.u64()?), "not a world cache of this layout");
     anyhow::ensure!(c.u64()? == key, "another world's cache");
     let root_size_vox = c.u64()?;
     let n_nodes = c.u64()? as usize;
@@ -275,6 +281,27 @@ pub fn load(path: &Path, key: u64) -> Result<World> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_v8_packed_leaf_by_its_original_key() {
+        let directory = std::env::temp_dir().join(format!("lv-cache-v8-leaf-{}", std::process::id()));
+        let file = directory.join("near_1.lvw");
+        let world = World {
+            nodes: vec![GpuNode { mask: [3, 0], base: 0, meta: crate::world::META_LEAF }],
+            materials_packed: vec![0x0000_ba22], normals_packed: vec![0],
+            material_count: 2, root_size_vox: 4, prefabs: None,
+        };
+        save(&world, &file, 1).unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[..8].copy_from_slice(&0x4C56_5758_0008u64.to_le_bytes());
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(geometry_shape(&file, 1).unwrap(), [2, 4]);
+        let old = load(&file, 1).unwrap();
+        assert!(!old.nodes[0].has_direct_material());
+        assert_eq!(old.materials_packed, world.materials_packed);
+        assert!(load(&file, 2).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn a_node_piece_comes_back_as_it_went() {
