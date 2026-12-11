@@ -72,16 +72,18 @@ in slices of 0.3-0.5 ms). To fly the viewer's benchmark track headless:
 `voxel --path bench:40@300 --frames 3600` (40 m/s at 300 frames a second;
 `bench:16.7` covers the same distance on another track).
 
-`own_frame.py <LV_DUMP_TIMES file> <another> [...]`: the engine's own frame
-apart from whatever else uses the GPU - runs of exactly the same frames
-(headless, `--no-stream`), and of each frame the quickest. The benchmark
+`own_frame.py <LV_DUMP_TIMES file> <another> [...]` compares matching
+frame numbers from fixed headless runs with `--no-stream`. Column six is
+the GPU pass total. Later columns break down trace and liquid work.
+Picking each frame's quickest observed GPU total gives an optimistic
+estimate. Use all frames of each wall-clock capture for the FPS target.
+The benchmark
 flight at a quarter of the image a frame, three runs: each has a slowest
 hundredth of 3.44 ms and 2.4% of its frames half a millisecond over the
 median; not one frame is slow in all three; the quickest of each frame
 has a median of 2.72 ms and a slowest hundredth of 2.90 (2.14 and 2.25 at
-an eighth). A frame slow in one run and not in the next was not slow for
-anything the engine did - but "the same frames" needs the streamer off:
-with it on, the frames that differ between two runs prove nothing.
+an eighth). Timing differences alone cannot isolate the cause of a slow
+frame. Streaming can also change the work between runs.
 
 `without_tick.py <LV_DUMP_CLOCK file>`: the slowest frame in a hundred of a
 windowed run, with and without whatever on the desktop redraws once a
@@ -222,9 +224,10 @@ The awake fence wait and GPU pass timings overlap.
 
 Check the 250 fps floor across recorded flights with
 `python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
-It reads the wall-clock captures written by `LV_DUMP_CLOCK`, prints each
-run's p99 and 1% low, and exits with status 1 if any flight misses the
-floor. Invalid or missing captures produce status 2.
+It reads the wall-clock captures written by `LV_DUMP_CLOCK` or the
+`interval_ms` column in `LV_DUMP_LATENCY`, prints each run's p99 and 1%
+low, and exits with status 1 if any flight misses the floor. Invalid or
+missing captures produce status 2.
 
 The same command on `6a6c072` includes the painted-material preservation,
 emissive lighting and editor inspector. The inspector was closed during
