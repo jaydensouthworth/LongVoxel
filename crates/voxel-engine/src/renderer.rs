@@ -4,7 +4,7 @@
 //!
 //! Bindings (one layout, one set per frame parity):
 //!  0 colour out (rgba16f)   1 nodes             2 material bytes
-//!  3 beam depths            4 node normals      5 depth out
+//!  3 empty radius            4 node normals      5 depth out
 //!  6 colour history         7 depth history     8 G-buffer (rgba32ui)
 //!  9 material table        10 lighting cache   11 shaded colour of each
 //! 12 frame uniforms        13 lighting requests    pattern ray (rgba16f)
@@ -195,6 +195,7 @@ impl PassTimes {
 pub struct TraceRenderer {
     pub width: u32,
     pub height: u32,
+    /// Workgroups needed for the optional per-frame empty-radius query.
     pub beam_grid: (u32, u32),
     color: [Image; 2],
     t_img: [Image; 2],
@@ -445,11 +446,11 @@ impl TraceRenderer {
                 vk::Format::R32G32B32A32_SFLOAT,
                 t_usage,
             )?;
-            let beam_grid = (width / 8 + 1, height / 8 + 1);
+            let beam_grid = (1, 1);
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let beam_buf = gpu.create_buffer(
-                "beam-t",
-                (beam_grid.0 as u64) * (beam_grid.1 as u64) * 4,
+                "beam-empty-radius",
+                4,
                 storage,
                 MemoryLocation::GpuOnly,
             )?;
@@ -854,7 +855,7 @@ impl TraceRenderer {
             };
             use crate::shaders;
             let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
-            let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (8, 8))?;
+            let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (64, 1))?;
             let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (32, 32))?;
             let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
             let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
@@ -1553,7 +1554,11 @@ impl TraceRenderer {
             zone[0] = (middle[0] - near_m.x) as f32;
             zone[1] = (middle[1] - near_m.z) as f32;
         }
-        let beam = if setup.beam {
+        let tan_half_fov = (setup.camera.fov_y * 0.5).tan();
+        let beam = if setup.beam && !setup.eye_submerged && setup.debug != 3.0
+            && (2.0 * tan_half_fov / self.height as f32)
+                * (if setup.lod_bias > 0.0 { setup.lod_bias } else { 1.0 }) < 1.0
+        {
             [self.beam_grid.0 as f32, self.beam_grid.1 as f32]
         } else {
             [0.0, 0.0]
@@ -1568,7 +1573,7 @@ impl TraceRenderer {
             prev_up: prev[2],
             prev_forward: prev[3],
             params: [
-                (setup.camera.fov_y * 0.5).tan(),
+                tan_half_fov,
                 self.width as f32 / self.height as f32,
                 self.width as f32,
                 self.height as f32,
@@ -2025,14 +2030,9 @@ impl TraceRenderer {
                 compute_to_compute();
             }
             stamp(1);
-            if setup.beam {
+            if fp.misc2[1] > 0.0 {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.beam_pipeline);
-                d.cmd_dispatch(
-                    cb,
-                    self.beam_grid.0.div_ceil(8),
-                    self.beam_grid.1.div_ceil(8),
-                    1,
-                );
+                d.cmd_dispatch(cb, 1, 1, 1);
                 compute_to_compute();
             }
             stamp(2);

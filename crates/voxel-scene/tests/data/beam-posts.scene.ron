@@ -1,0 +1,35 @@
+(
+    format:1, name:"Beam foreground", role:Scene,
+    defs:{
+        "world":{"main":(voxel_m:0.0625,depth:5,block:16,far:Some((voxel_m:0.25,depth:5)))},
+        "material":{
+            "green":(id:1,look:Hard(albedo:(0.025,0.80,0.035))),
+            "glass":(id:3,look:Clear(scatter:(0.05,0.05,0.1),absorb:(0.1,0.2,0.15),f0:0.04)),
+            "red":(id:2,look:Hard(albedo:(0.90,0.015,0.012)), sways:true),
+        },
+        "model":{
+            "pane":(from:Made(by:"core:box",with:(size:(8,80,24),material:"glass"))),
+            "wall":(from:Made(by:"core:box",with:(size:(16,320,768),material:"green"))),
+            "rod":(from:Made(by:"core:box",with:(size:(1,64,1),material:"red"))),
+        },
+        "layer":{"floor":(is:Generator(kind:"core:flat",with:(top_m:0.25,surface:"green"))),"props":(is:Placed(by:List))},
+    },
+    entities:[
+        (id: "start", parts: {"Spawn": (), "View": (fov_deg:60, exposure:1), "Transform": (at: (20, 9.125, 32))}),
+        (id: "pane", parts: {"Placed": (model:"pane",layer:"props"), "Transform": (at:(24,7,29))}),
+        (id: "wall", parts: {"Placed": (model:"wall",layer:"props"), "Transform": (at:(45,0,32))}),
+        (id: "rod0", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.25,8,26.25))}),
+        (id: "rod1", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.6875,8,27.1875))}),
+        (id: "rod2", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(28.125,8,28.125))}),
+        (id: "rod3", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.25,8,29.0625))}),
+        (id: "rod4", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.6875,8,30.0))}),
+        (id: "rod5", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(28.125,8,30.9375))}),
+        (id: "rod6", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.25,8,31.875))}),
+        (id: "rod7", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.6875,8,32.8125))}),
+        (id: "rod8", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(28.125,8,33.75))}),
+        (id: "rod9", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.25,8,34.6875))}),
+        (id: "rod10", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.6875,8,35.625))}),
+        (id: "rod11", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(28.125,8,36.5625))}),
+        (id: "rod12", parts: {"Placed": (model:"rod",layer:"props"), "Transform": (at:(27.25,8,37.5))}),
+    ],
+)
