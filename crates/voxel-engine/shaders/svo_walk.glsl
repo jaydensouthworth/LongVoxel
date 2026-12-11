@@ -128,8 +128,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             uint w = bit < 32u ? node.mask.x : node.mask.y;
             if ((w & (0x00330033u << (g & 31u))) == 0u) ae = e + 1;
         }
-        ivec3 cminI = (ip >> ae) << ae;
-        float cV = float(1 << ae);
+        int cell = 1 << ae;
+        ivec3 cminI = ip & -cell;
+        float cV = float(cell);
         // From the cell's low corner to the eye. Everything about the
         // cell is worked out from this, not from positions in the world:
         // those are good to a millimetre or two this far from the
@@ -274,7 +275,8 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
         bvec3 crossed = equal(sd, vec3(t));
-        ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
+        // Truncation and floor select the same in-cell coordinate after clamping.
+        ivec3 q = clamp(ivec3(rel + dm * t), ivec3(0), ivec3(cell - 1));
         ip = mix(cminI + q, cminI - 1, crossed);
 #ifdef TRACE_STATS
         stepped = true;
