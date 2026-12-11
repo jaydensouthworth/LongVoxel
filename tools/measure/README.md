@@ -155,6 +155,15 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
 
+Set `LV_DUMP_LATENCY=/tmp/flight.latency.csv` on a timed run to attribute slow
+wall-clock frames. The CSV joins to `LV_DUMP_CLOCK` by its `clock` column.
+For the wall interval ending at draw N, use the presentation wait, driver
+call, intentional gap and queue submit from draw N−1. Find the GPU times
+for the presented frame by matching its `presented` ID to `gpu_frame`.
+GPU setup and the output copy have their own columns. Missing values are
+empty. An immediate-present swapchain can present the current submission.
+The awake fence wait and GPU pass timings overlap.
+
 Check the 250 fps floor across recorded flights with
 `python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
 It reads the wall-clock captures written by `LV_DUMP_CLOCK`, prints each

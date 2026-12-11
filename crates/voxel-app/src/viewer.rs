@@ -2,6 +2,8 @@
 //! frame-pacing numbers (1% lows) on a moving camera.
 
 mod editor;
+mod latency;
+use latency::LatencySample;
 mod tour;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
@@ -156,14 +158,14 @@ struct Frame {
     cb: vk::CommandBuffer,
     acquire: vk::Semaphore,
     fence: vk::Fence,
-    /// Which of the renderer's two sets of pass timings the frame last
-    /// recorded here wrote. (Not this slot's number: the renderer counts
+    /// The last submission using this slot and its renderer query-pool parity.
+    /// A replacement renderer starts with fresh query pools. (Not this slot's number: the renderer counts
     /// the frames it records, the viewer the frames it begins, and a
     /// frame begun and not recorded - the window resized - puts them out
     /// of step. Read by slot then, the timings asked for were those of
     /// the frame still being drawn: not ready, nine times in ten, and
     /// the benchmark's GPU figures were of the tenth.)
-    timings: usize,
+    timings: Option<(u64, usize)>,
 }
 
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
@@ -243,7 +245,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         emitter_ids,
         audio: voxel_audio::Player::default(),
         all_cams: Vec::new(),
-        present_calls: Vec::new(),
+        latency: Vec::new(),
         last_submit: Instant::now(),
         gpu_expect: 0.0,
         dumped: false,
@@ -329,8 +331,8 @@ struct App {
     effects_version: u64,
     emitter_ids: Vec<Option<voxel_scene::IdText>>,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
-    /// Post-fence present duration for each timed frame that used this path.
-    present_calls: Vec<Option<f32>>,
+    /// Presentation and GPU readback with the frame IDs that produced them.
+    latency: Vec<LatencySample>,
     last_submit: Instant,
     gpu_expect: f32,
     dumped: bool,
@@ -351,7 +353,7 @@ struct App {
     /// The frame submitted last, not yet handed to the screen: its
     /// swapchain image, and whether acquiring it called the swapchain
     /// suboptimal (see `draw`).
-    pending_present: Option<(u32, bool)>,
+    pending_present: Option<(u32, bool, u64)>,
     /// Chooses between a quarter and an eighth of the image traced each
     /// frame, to hold the frame-rate floor (None: the share is fixed).
     governor: Option<crate::governor::Governor>,
@@ -721,6 +723,9 @@ impl App {
         unsafe { gpu.device.device_wait_idle()? };
         // (a frame still waiting to be presented goes with its swapchain)
         self.pending_present = None;
+        for frame in &mut self.frames {
+            frame.timings = None;
+        }
         self.destroy_swapchain();
         // (where the trees' windows stand is the renderer's to know, from
         // the packets it has been given: the new one is told)
@@ -1169,8 +1174,12 @@ impl App {
             d.wait_for_fences(&[fence], true, u64::MAX)?;
             let t_fence = Instant::now();
             // this slot's previous frame is done: collect its pass timings
-            if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-                if let Some(t) = renderer.read_times(gpu, self.frames[slot].timings, false)? {
+            let mut completed_gpu = None;
+            if let Some((submitted, parity)) = self.frames[slot].timings.take() {
+                if let Some(t) = renderer.read_times(gpu, parity, false)? {
+                    if timed {
+                        completed_gpu = Some((submitted, t.setup, t.total(), t.copy));
+                    }
                     if t.total() > 100.0 && !self.dumped {
                         // diagnostic: LV_DUMP_SLOW=file records the exact
                         // cameras of the frames leading up to a stall, for
@@ -1260,7 +1269,6 @@ impl App {
                 // (the gases' picture needs nothing of the frame's own)
                 over.record_beside(d, cb, set, parity);
             })?;
-            self.frames[slot].timings = parity;
 
             let out_img = renderer.output().raw;
 
@@ -1448,9 +1456,12 @@ impl App {
             // millisecond, and the frame takes a third of a millisecond
             // longer - 348-352 fps against 400-401 at an eighth, three
             // pairs. The saved patch is in the commit that says so.)
+            let mut presented_frame = None;
+            let mut wait_ms = None;
             let mut present_call_ms = None;
             self.presented_before = self.pending_present.is_some();
-            if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+            if let Some((prev_idx, prev_suboptimal, submitted)) = self.pending_present.take() {
+                presented_frame = Some(submitted);
                 // The end of the frame before is waited for here, awake:
                 // asleep in the driver until half a millisecond before
                 // it is due, then watching for it. Left to the present
@@ -1476,7 +1487,10 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
-                let t_call = (timed && self.awake_wait).then(Instant::now);
+                let t_call = timed.then(Instant::now);
+                if self.awake_wait {
+                    wait_ms = t_call.map(|t| (t - t_recorded).as_secs_f32() * 1e3);
+                }
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
                 }
@@ -1536,9 +1550,11 @@ impl App {
             } else if self.gpu_expect > 0.0 && self.gpu_expect < GAP_BELOW_MS * 1e-3 {
                 self.gap_on = std::env::var_os("LV_GAP_ALWAYS").is_some();
             }
+            let mut gap_started = None;
             if self.frame_gap > 0.0 && self.gap_on && self.presented_before {
                 self.gap_frames += 1;
                 let t = Instant::now();
+                gap_started = Some(t);
                 while t.elapsed().as_secs_f32() < self.frame_gap {
                     std::hint::spin_loop();
                 }
@@ -1562,23 +1578,38 @@ impl App {
                 fence,
             )?;
             self.last_submit = Instant::now();
+            self.frames[slot].timings = Some((frame_no, parity));
             if let Some(t) = self.gpu_times.last() {
                 // (what its passes took, and its copy to the screen's image)
                 let took = (t.total() as f32 + 0.12) * 1e-3;
                 self.gpu_expect = if self.gpu_expect == 0.0 { took } else { 0.8 * self.gpu_expect + 0.2 * took };
             }
             if swap.two_held {
-                self.pending_present = Some((img_idx, suboptimal));
-            } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {
-                self.needs_recreate = true;
+                self.pending_present = Some((img_idx, suboptimal, frame_no));
+            } else {
+                presented_frame = Some(frame_no);
+                let start = timed.then(Instant::now);
+                if present_image(swap, gpu.queue, img_idx)? || suboptimal {
+                    self.needs_recreate = true;
+                }
+                present_call_ms = start.map(|t| t.elapsed().as_secs_f32() * 1e3);
             }
             if std::env::var_os("LV_SYNC").is_some() {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
             }
             if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-                self.present_calls.push(present_call_ms);
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
+                self.latency.push(LatencySample {
+                    clock_index: self.dts.len() - 1,
+                    draw: frame_no,
+                    presented: presented_frame,
+                    wait_ms,
+                    present_ms: present_call_ms,
+                    gap_ms: gap_started.map_or(0., |t| ms(t, t_presented)),
+                    submit_ms: ms(t_presented, self.last_submit),
+                    gpu: completed_gpu,
+                });
                 self.phases.push([
                     ms(now, t_begin),
                     ms(t_begin, t_fence),
@@ -1620,7 +1651,7 @@ impl App {
             self.gpu_times.clear();
             self.all_cams.clear();
             self.ray_stats.clear();
-            self.present_calls.clear();
+            self.latency.clear();
             self.gap_frames = 0;
             log::info!("BENCH first present on current swapchain; {BENCH_WARMUP_S:.0} s warmup, {:.2} s measured", self.cfg.bench_secs);
         }
@@ -1870,7 +1901,7 @@ impl ApplicationHandler for App {
                             None,
                         )
                         .unwrap(),
-                    timings: 0,
+                    timings: None,
                 });
             }
         }
@@ -2306,7 +2337,13 @@ impl ApplicationHandler for App {
                         .collect();
                     let _ = std::fs::write(path, lines.join("\n"));
                 }
-                let mut c: Vec<_> = self.present_calls.iter().skip(skip).flatten().copied().collect();
+                let measured = self.latency.iter().filter(|s| s.clock_index >= skip);
+                if let Some(path) = std::env::var_os("LV_DUMP_LATENCY") {
+                    if let Err(e) = latency::write(path.as_ref(), measured.clone(), &self.clocks, &self.dts) {
+                        log::error!("writing frame latency capture: {e}");
+                    }
+                }
+                let mut c: Vec<_> = measured.filter(|s| s.wait_ms.is_some()).filter_map(|s| s.present_ms).collect();
                 if c.len() > 100 {
                     c.sort_by(|a, b| a.total_cmp(b));
                     let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];
