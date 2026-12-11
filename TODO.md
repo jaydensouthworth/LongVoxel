@@ -191,8 +191,10 @@ that go with how threads fall.
    The six-kilometre test checks that the detailed tree retains a wall of
    nine 6.25 cm voxels when the camera is 6 km away. The 204.8 km test
    measures a rendered landmark against the empty skyline. Visibility
-   depends on projected size, occlusion and atmosphere. Alpine's moving
-   detailed window is 65.536 km wide and its far window is 4,194.304 km
+   depends on projected size, occlusion and atmosphere. The
+   [earlier LOD analysis](docs/notes/2026-12-scene/content-boundary.md)
+   traced the original 1.3 km estimate to the switch to 1 m cells at 1440p.
+   Alpine's moving detailed window is 65.536 km wide and its far window is 4,194.304 km
    wide. Both figures give the full width of the window.
    Viewer and headless dig, fill and effect tools now keep world positions
    in double precision. A gameplay regression places, targets and removes
