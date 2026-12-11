@@ -72,19 +72,15 @@ one spelling and has an effect, a lantern on a post and a second view.
 Step 7 moved Alpine’s authored content to files.
 
 Put aside by step 6:
-- Nobody watches `Scene::effects_version` and `env_version` while a
-  scene runs: the viewer and a picture take the effects once, as they
-  did. Only `voxel --emitter-test` (`tools/measure/emitter_remap.sh`)
-  changes a scene under a renderer. Whoever comes to (the runtime, an
-  editor) sets the effects again when the count moves, then carries its emitter
-  state to the new indices before the next frame (`effects::emitters_moved`,
-  `ParticleRenderer::remap_emitters`).
-- A change copies the layer it is written to, to say exactly which rows
-  it left other than they were. Kilobytes for the yard; to be looked at
-  before a place has thousands of rows.
-- Every change makes everything again that is made from the stage; only
-  the typed `set` remakes one row's worth. And `set` still writes the
-  part out as a row each time (a session is to hold it typed: step 8).
+- The viewer follows live environment and effects revisions, preserving emitter
+  state by scene ID. Dragging an emitter reuses the existing cloud volume.
+  Changing the sun direction or cloud definition still bakes that volume
+  synchronously. Frame times while dragging the sun in a clouded scene
+  remain to be measured.
+- Structural changes can copy and recompose their authored layer. Updates
+  to a Transform and its descendants now use the indexed pose path for both
+  previews and committed drags. Other high-frequency changes still need
+  measurements on large scenes.
 - More clouds, places of harder wind or effects than the engine's
   tables hold: the first so many in the order of the rows, with a note.
   The nearest to the eye is the runtime's.
