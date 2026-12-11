@@ -619,6 +619,7 @@ impl Stack {
             def_from: BTreeMap::new(),
             rows: HashMap::new(),
             number_rows: HashMap::new(),
+            def_overrides: BTreeMap::new(),
             ids: Vec::new(),
             parents: Vec::new(),
             placed: Vec::new(),
@@ -674,7 +675,12 @@ impl Stack {
             for (kind, rows) in layer.over.defs.iter() {
                 for (name, fields) in rows.iter() {
                     match stage.defs.get_mut(kind).and_then(|t| t.get_mut(name)) {
-                        Some(under) => under.overlay(fields),
+                        Some(under) => {
+                            under.overlay(fields);
+                            for (field, _) in &fields.0 {
+                                stage.def_overrides.insert((kind.to_owned(), name.to_owned(), field.clone()), li);
+                            }
+                        }
                         None => match away_defs.get(&(kind.to_string(), name.to_string())) {
                             Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("{kind} \"{name}\""), place: file(*away).to_string() }),
                             None => stage.notes.push(Note(format!("{}: changes {kind} \"{name}\", which nothing under it defines: dropped", file(li)))),
@@ -793,6 +799,8 @@ pub struct Stage {
     /// Which layer defines each entity, and each definition.
     from: Vec<usize>,
     def_from: BTreeMap<(String, String), usize>,
+    /// Strongest override of each individual field. Untouched fields use def_from.
+    def_overrides: BTreeMap<(String, String, String), usize>,
     /// Of each entity, in the order of `entities`: the number its id is;
     /// the row it stands on; where it is in the world with everything it
     /// stands on reckoned in; and whether it is in use - neither it nor
@@ -871,6 +879,13 @@ impl Stage {
     /// The file of the layer that defines a definition.
     pub fn def_defined_in(&self, kind: &str, name: &str) -> Option<&Path> {
         self.def_from.get(&(kind.to_string(), name.to_string())).map(|layer| self.files[*layer].as_path())
+    }
+
+    /// The strongest file that wrote this field, falling back to the file
+    /// that defined the row. Relative resource paths resolve beside it.
+    pub fn def_field_written_in(&self, kind: &str, name: &str, field: &str) -> Option<&Path> {
+        let source = self.def_overrides.get(&(kind.to_owned(), name.to_owned(), field.to_owned()));
+        source.map(|&i| self.files[i].as_path()).or_else(|| self.def_defined_in(kind, name))
     }
 
     /// Where an entity is in the world, with everything it stands on

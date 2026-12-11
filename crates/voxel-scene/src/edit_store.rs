@@ -249,7 +249,7 @@ impl StoredLayer {
             } = def.is
             {
                 let origin = stage
-                    .def_defined_in("layer", name)
+                    .def_field_written_in("layer", name, "is")
                     .context("edit layer has no source file")?;
                 let dir = origin
                     .parent()
