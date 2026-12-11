@@ -2,17 +2,19 @@
 //! sub-blocks. Every changed voxel carries a material name through the
 //! palette, including air for an explicit removal.
 mod outline;
+mod snapshot;
 use super::GroundStamp;
 use crate::kinds::material_id;
 use crate::place::{hash_more, hash_of};
 use anyhow::{ensure, Context, Result};
 use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
+pub(super) use snapshot::SnapshotDir;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use voxel_engine::edit::archive::{ChunkRecord, RegionKey};
 use voxel_engine::edit::{ChunkSummary, EditLayer, EditPage};
 use voxel_engine::material::MaterialRegistry;
@@ -212,13 +214,16 @@ pub(super) fn write_outline(
 
 pub(super) fn open(
     path: &Path,
+    snapshot: &Arc<SnapshotDir>,
     expected: RegionKey,
     revision: u64,
     stamp: &GroundStamp,
     materials: &MaterialRegistry,
     layer: &mut EditLayer,
 ) -> Result<()> {
-    let mut file = File::open(path)?;
+    let pinned = snapshot.pin(path, revision)?;
+    let copied = pinned.copied;
+    let mut file = pinned.open()?;
     let length = file.metadata()?.len();
     let mut prefix = [0; 12];
     file.read_exact(&mut prefix)?;
@@ -230,6 +235,7 @@ pub(super) fn open(
         .context("truncated edit region header")?;
     let mut header_bytes = vec![0; n];
     file.read_exact(&mut header_bytes)?;
+    drop(file);
     let header_hash = hash_more(hash_of(&prefix), &header_bytes);
     let header: Header = ron::de::from_bytes(&header_bytes)?;
     header.validate(payload)?;
@@ -249,7 +255,7 @@ pub(super) fn open(
     }
     let ids = Arc::new(ids);
     let backing = Arc::new(Backing {
-        file: Mutex::new(file),
+        file: pinned,
         path: path.to_owned(),
         base,
     });
@@ -297,7 +303,7 @@ pub(super) fn open(
             expected,
             &resolved,
             Arc::new(page),
-            if legacy { u64::from(entry.bytes) } else { 0 },
+            u64::from(entry.bytes) * (u64::from(legacy) + u64::from(copied)),
         )?;
     }
     if legacy {
@@ -311,14 +317,14 @@ pub(super) fn open(
 }
 
 struct Backing {
-    file: Mutex<File>,
+    file: snapshot::SnapshotFile,
     path: PathBuf,
     base: u64,
 }
 
 impl Backing {
     fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
-        let mut file = self.file.lock().unwrap();
+        let mut file = self.file.open()?;
         file.seek(SeekFrom::Start(self.base + entry.offset))?;
         let mut compressed = vec![0; entry.bytes as usize];
         file.read_exact(&mut compressed)?;
@@ -341,6 +347,13 @@ impl EditPage for FilePage {
     }
     fn file_bytes(&self) -> usize {
         self.entry.bytes as usize
+    }
+    fn copied_file_bytes(&self) -> usize {
+        if self.backing.file.copied {
+            self.file_bytes()
+        } else {
+            0
+        }
     }
     fn rebind(&self, mapping: &[Option<u8>; 256]) -> Option<Arc<dyn EditPage>> {
         let mut ids = *self.ids;
@@ -482,7 +495,16 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             let mut layer = EditLayer::default();
             layer.set_clean_budget(1000);
-            assert!(open(&path, key, hash_of(&second), &stamp, &materials, &mut layer).is_err());
+            assert!(open(
+                &path,
+                &SnapshotDir::new().unwrap(),
+                key,
+                hash_of(&second),
+                &stamp,
+                &materials,
+                &mut layer
+            )
+            .is_err());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
