@@ -3,6 +3,8 @@
 mod assets;
 mod commands;
 mod handles;
+mod graphics;
+pub(super) use graphics::GraphicsAction;
 mod hierarchy;
 
 use crate::live::Live;
@@ -55,6 +57,7 @@ pub(super) struct Editor {
     handles: handles::Handles,
     drag: Option<handles::Drag>,
     history: commands::History,
+    graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
     browser: Option<hierarchy::Browser>,
     notice: Option<String>,
@@ -483,7 +486,9 @@ impl Editor {
     pub fn update_scale(&mut self, scale: f64) {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
-            self.picture = Some(if let Some(browser) = &self.browser {
+            self.picture = Some(if let Some(menu) = &self.graphics {
+                menu.panel(scale)
+            } else if let Some(browser) = &self.browser {
                 browser.panel(scale)
             } else if let Some(palette) = &self.palette {
                 palette.panel(scale, self.notice.as_deref())
@@ -574,7 +579,7 @@ impl Editor {
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);
-        let grips = if self.palette.is_some() || self.browser.is_some() {
+        let grips = if self.graphics.is_some() || self.palette.is_some() || self.browser.is_some() {
             [None; 3]
         } else {
             self.drawn_grips(view, panel_rect, panel.scale)
@@ -675,7 +680,9 @@ impl Editor {
             copies[0] = copy(panel_rect, 0, panel.size[0]);
             count = 1;
         }
-        let bounds = if let Some(palette) = &self.palette {
+        let bounds = if self.graphics.is_some() {
+            None
+        } else if let Some(palette) = &self.palette {
             palette.bounds()
         } else {
             self.selected

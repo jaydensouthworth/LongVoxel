@@ -6,6 +6,8 @@ mod alpine_test;
 mod emitter_test;
 mod game;
 mod governor;
+mod display;
+use voxel_scene::graphics::TraceRate;
 mod live;
 mod scene_sim;
 #[cfg(test)]
@@ -90,10 +92,10 @@ struct Args {
     /// The viewer holds the slowest frame in a hundred to this frame rate
     /// by tracing an eighth of the image where a quarter is too slow
     /// (0: it does not; `--eighth` and `--quarter` fix the share).
-    floor: f32,
-    rate_fixed: bool,
+    floor: Option<f32>,
+    fixed_rate: Option<TraceRate>,
     no_far: bool,
-    fullscreen: bool,
+    fullscreen: Option<bool>,
     bench_secs: f32,
     yaw_sweep: bool,
     probe: bool,
@@ -211,7 +213,7 @@ struct Args {
     settle_first: bool,
 }
 
-fn parse_args() -> Args {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
     let mut a = Args {
         import_model: None,
         audio_out: None,
@@ -250,13 +252,10 @@ fn parse_args() -> Args {
         half: false,
         eighth: false,
         sixteenth: false,
-        // (280, not the 250 the engine is to hold in the end: the thirty are
-        // kept in hand for physics and simulation, which are to come out of
-        // them - asked for on 2026-12-08. `--floor 250` is the target itself.)
-        floor: 280.0,
-        rate_fixed: false,
+        floor: None,
+        fixed_rate: None,
         no_far: false,
-        fullscreen: false,
+        fullscreen: None,
         bench_secs: 0.0,
         yaw_sweep: false,
         probe: false,
@@ -312,7 +311,6 @@ fn parse_args() -> Args {
         let v: Vec<f64> = s.split(',').map(|s| s.parse().unwrap()).collect();
         DVec3::new(v[0], v[1], v[2])
     };
-    let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut val = || it.next().expect("missing value for flag");
         match k.as_str() {
@@ -349,24 +347,22 @@ fn parse_args() -> Args {
                 a.edit = true;
                 a.view = true;
             }
-            "--no-cb" => a.no_cb = true,
-            "--half" => a.half = true,
-            "--quarter" => {
-                a.half = false;
-                a.rate_fixed = true;
+            "--no-cb" | "--half" | "--quarter" | "--eighth" | "--sixteenth" => {
+                a.no_cb = k == "--no-cb";
+                a.half = k == "--half";
+                a.eighth = matches!(k.as_str(), "--eighth" | "--sixteenth");
+                a.sixteenth = k == "--sixteenth";
+                a.fixed_rate = Some(match k.as_str() {
+                    "--no-cb" => TraceRate::Full,
+                    "--half" => TraceRate::Half,
+                    "--eighth" => TraceRate::Eighth,
+                    "--sixteenth" => TraceRate::Sixteenth,
+                    _ => TraceRate::Quarter,
+                });
             }
-            "--eighth" => {
-                a.eighth = true;
-                a.rate_fixed = true;
-            }
-            "--sixteenth" => {
-                a.eighth = true;
-                a.sixteenth = true;
-                a.rate_fixed = true;
-            }
-            "--floor" => a.floor = val().parse().unwrap(),
+            "--floor" => a.floor = Some(val().parse().unwrap()),
             "--no-far" => a.no_far = true,
-            "--fullscreen" => a.fullscreen = true,
+            "--fullscreen" | "--windowed" => a.fullscreen = Some(k == "--fullscreen"),
             "--bench" => a.bench_secs = val().parse().unwrap(),
             "--yaw-sweep" => a.yaw_sweep = true,
             "--probe" => a.probe = true,
@@ -3184,7 +3180,7 @@ fn main() -> Result<()> {
         alpine::register(&mut reg);
         return alpine::write_setting(&root, &reg);
     }
-    let args = parse_args();
+    let args = parse_args(std::env::args().skip(1));
     anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
         return sheet_bench();
@@ -3196,6 +3192,7 @@ fn main() -> Result<()> {
     let mut code = Registry::core();
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
+    let display = args.view.then(|| display::Display::resolve(&project, &args)).transpose()?;
     let gameplay_input = args.view.then(|| viewer::gameplay_bindings(&project.input)
         .with_context(|| format!("movement bindings in {}", project.root.join("project.ron").display()))).transpose()?;
     alpine::physics_from(&project.root);
@@ -3629,16 +3626,8 @@ fn main() -> Result<()> {
                 lod_bias: args.lod_bias,
                 debug: args.debug,
                 beam: args.beam,
-                checkerboard: !args.no_cb,
-                quarter: !args.half,
-                eighth: args.eighth,
-                sixteenth: args.sixteenth,
-                // (the floor is held between a quarter and an eighth: with
-                // any other share asked for, or one of those two fixed,
-                // there is nothing for it to choose)
-                fps_floor: if args.rate_fixed || args.half || args.no_cb { 0.0 } else { args.floor },
+                display: display.expect("viewer display options"),
                 temporal_start: !args.no_ts,
-                fullscreen: args.fullscreen,
                 bench_secs: args.bench_secs,
                 after_settle,
                 exit_after_s: args.exit_after_s,

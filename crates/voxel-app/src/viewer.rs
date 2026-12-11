@@ -2,6 +2,8 @@
 //! frame-pacing numbers (1% lows) on a moving camera.
 
 mod editor;
+mod graphics;
+use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
 use latency::LatencySample;
@@ -43,16 +45,8 @@ pub struct ViewerConfig {
     pub lod_bias: f32,
     pub debug: f32,
     pub beam: bool,
-    pub checkerboard: bool,
-    pub quarter: bool,
-    pub eighth: bool,
-    pub sixteenth: bool,
-    /// The slowest frame in a hundred is held to this frame rate by
-    /// tracing an eighth of the image where a quarter is too slow (see
-    /// governor.rs). 0: the share is as `eighth` says.
-    pub fps_floor: f32,
+    pub display: crate::display::Display,
     pub temporal_start: bool,
-    pub fullscreen: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
@@ -94,6 +88,7 @@ struct SwapCtx {
     loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
+    present_mode: vk::PresentModeKHR,
     images: Vec<vk::Image>,
     /// A view of each, for what is drawn onto the frame after it has
     /// been copied there (particles).
@@ -110,6 +105,27 @@ struct SwapCtx {
     /// minimum.) If not, each frame is presented as soon as it is
     /// submitted.
     two_held: bool,
+}
+
+impl SwapCtx {
+    // The device is idle whenever a previously used surface is released.
+    unsafe fn release_images(&mut self, gpu: &Gpu) {
+        for semaphore in self.render_done.drain(..) {
+            gpu.device.destroy_semaphore(semaphore, None);
+        }
+        for view in self.views.drain(..) {
+            gpu.device.destroy_image_view(view, None);
+        }
+        self.loader.destroy_swapchain(self.swapchain, None);
+    }
+
+    fn destroy(mut self, gpu: &mut Gpu) {
+        unsafe { self.release_images(gpu); }
+        self.particles.destroy(gpu);
+        self.gas.destroy(gpu);
+        self.bodies.destroy(gpu);
+        self.sheet.destroy(gpu);
+    }
 }
 
 /// Where on a window of size `window` a frame `w` by `h` is shown: as
@@ -175,7 +191,9 @@ struct Frame {
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
 pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
-    let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
+    let governor = graphics::governor(cfg.display.settings);
+    let cycle_adaptive = governor.is_some();
+    log::info!("graphics settings: {:?}", cfg.display.settings);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
@@ -221,6 +239,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         shift_turn: 0,
         pending_present: None,
         governor,
+        cycle_adaptive,
         before_vista: None,
         gpu_times: Vec::with_capacity(4096),
         phases: Vec::with_capacity(4096),
@@ -362,6 +381,7 @@ struct App {
     /// Chooses between a quarter and an eighth of the image traced each
     /// frame, to hold the frame-rate floor (None: the share is fixed).
     governor: Option<crate::governor::Governor>,
+    cycle_adaptive: bool,
     /// Where the camera was before V took it up to the long view.
     before_vista: Option<(DVec3, f32)>,
     gpu_times: Vec<PassTimes>,
@@ -524,20 +544,8 @@ impl App {
                 .or_else(|| formats.iter().find(|f| editor::supports_format(f.format)))
                 .copied()
                 .unwrap_or(formats[0]);
-            // LV_PRESENT=fifo|mailbox|immediate overrides the choice
-            let wanted = match std::env::var("LV_PRESENT").as_deref() {
-                Ok("fifo") => vec![vk::PresentModeKHR::FIFO],
-                Ok("mailbox") => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
-                _ => vec![
-                    vk::PresentModeKHR::IMMEDIATE,
-                    vk::PresentModeKHR::MAILBOX,
-                    vk::PresentModeKHR::FIFO,
-                ],
-            };
-            let present_mode = wanted
-                .into_iter()
-                .find(|m| modes.contains(m))
-                .unwrap_or(vk::PresentModeKHR::FIFO);
+            let present_mode = graphics::present_mode(self.cfg.display.settings.presentation,
+                std::env::var("LV_PRESENT").ok().as_deref(), &modes);
             let extent = if caps.current_extent.width != u32::MAX {
                 caps.current_extent
             } else {
@@ -581,6 +589,7 @@ impl App {
             let swapchain = loader.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
+                    .old_swapchain(self.swap.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.swapchain))
                     .min_image_count(count)
                     .image_format(format.format)
                     .image_color_space(format.color_space)
@@ -627,6 +636,22 @@ impl App {
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            // Changing the presentation mode does not change any offscreen
+            // image, model buffer or particle simulation. Replace only the
+            // surface images when the existing draw targets still fit.
+            if let Some(old) = &mut self.swap {
+                if old.extent == extent && old.format == format.format {
+                    old.release_images(gpu);
+                    old.swapchain = swapchain;
+                    old.present_mode = present_mode;
+                    old.images = images;
+                    old.views = views;
+                    old.render_done = render_done;
+                    old.two_held = two_held;
+                    return Ok(());
+                }
+            }
+            if let Some(old) = self.swap.take() { old.destroy(gpu); }
             let mut bodies = voxel_engine::bodies::BodyRenderer::new(
                 gpu,
                 self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
@@ -665,6 +690,7 @@ impl App {
                 }
             }
             self.swap = Some(SwapCtx {
+                present_mode,
                 format: format.format,
                 loader,
                 swapchain,
@@ -684,20 +710,7 @@ impl App {
 
     fn destroy_swapchain(&mut self) {
         if let Some(swap) = self.swap.take() {
-            let gpu = self.gpu.as_mut().unwrap();
-            unsafe {
-                for s in swap.render_done {
-                    gpu.device.destroy_semaphore(s, None);
-                }
-                for v in swap.views {
-                    gpu.device.destroy_image_view(v, None);
-                }
-                swap.particles.destroy(gpu);
-                swap.bodies.destroy(gpu);
-                swap.gas.destroy(gpu);
-                swap.sheet.destroy(gpu);
-                swap.loader.destroy_swapchain(swap.swapchain, None);
-            }
+            swap.destroy(self.gpu.as_mut().unwrap());
         }
     }
 
@@ -731,20 +744,8 @@ impl App {
         for frame in &mut self.frames {
             frame.timings = None;
         }
-        self.destroy_swapchain();
-        // (where the trees' windows stand is the renderer's to know, from
-        // the packets it has been given: the new one is told)
-        let mut window = None;
-        if let Some(r) = self.renderer.take() {
-            window = Some(r.window());
-            r.destroy(self.gpu.as_mut().unwrap());
-        }
-        // (the swapchain's particle pipeline is made for the renderer's
-        // descriptor sets)
-        self.create_renderer()?;
-        if let (Some(r), Some(window)) = (self.renderer.as_mut(), window) {
-            r.set_window(window);
-        }
+        // The internal render resolution is independent of the window.
+        // Keep its temporal history, lighting and streamed world coordinates.
         self.create_swapchain()?;
         self.needs_recreate = false;
         Ok(())
@@ -962,11 +963,10 @@ impl App {
                 self.exit_requested = true;
             }
         }
+        let mut rate = self.cfg.display.settings.trace_rate;
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             if let Some(g) = self.governor.as_mut() {
-                let rate = g.frame(dt);
-                self.cfg.eighth = rate >= 1;
-                self.cfg.sixteenth = rate >= 2;
+                rate = [TraceRate::Quarter, TraceRate::Eighth, TraceRate::Sixteenth][g.frame(dt)];
             }
             self.dts.push(dt);
             if timed {
@@ -991,10 +991,10 @@ impl App {
             lod_bias: self.cfg.lod_bias,
             debug: self.cfg.debug,
             beam: self.cfg.beam,
-            checkerboard: self.cfg.checkerboard,
-            quarter: self.cfg.quarter,
-            eighth: self.cfg.eighth,
-            sixteenth: self.cfg.sixteenth,
+            checkerboard: rate != TraceRate::Full,
+            quarter: !matches!(rate, TraceRate::Half | TraceRate::Full),
+            eighth: matches!(rate, TraceRate::Eighth | TraceRate::Sixteenth),
+            sixteenth: rate == TraceRate::Sixteenth,
             temporal_start: self.cfg.temporal_start,
             eye_submerged: {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M as f64;
@@ -1400,7 +1400,7 @@ impl App {
                     vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 );
             });
-            if self.editor.active {
+            if self.editor.active || self.editor.graphics_open() {
                 let to_ui = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(shown.1)
                     .src_access_mask(shown.2)
@@ -1415,11 +1415,16 @@ impl App {
                     &vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&to_ui)),
                 );
-                self.editor.refresh(&self.scene, self.live.as_ref())?;
-                self.editor
-                    .update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
-                self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
-                self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
+                let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
+                if self.editor.graphics_open() {
+                    self.editor.graphics_mode(graphics::actual_mode(swap.present_mode));
+                    self.editor.update_scale(scale);
+                } else {
+                    self.editor.refresh(&self.scene, self.live.as_ref())?;
+                    self.editor.update_scale(scale);
+                    self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
+                    self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
+                }
                 self.editor
                     .record(d, cb, swap_img, slot, swap.format, &setup.camera, shown_at)?;
                 shown = (
@@ -1853,7 +1858,7 @@ impl ApplicationHandler for App {
         let mut attrs = Window::default_attributes()
             .with_title("LongVoxel")
             .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height));
-        if self.cfg.fullscreen {
+        if self.cfg.display.settings.fullscreen {
             // (LV_MONITOR: on the screen of that name - DP-4, say - or of
             // that size - 2560x1440 - and not on whichever has the
             // focus: a benchmark means one screen.)
@@ -1922,7 +1927,7 @@ impl ApplicationHandler for App {
             self.set_locked(true);
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
-        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
+        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1940,6 +1945,18 @@ impl ApplicationHandler for App {
                     match event.state {
                         ElementState::Pressed => {
                             if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
+                            if self.editor.graphics_open() {
+                                if !event.repeat {
+                                    if let Some(action) = self.editor.graphics_key(code) { self.graphics_action(action); }
+                                }
+                                return;
+                            }
+                            if self.editor.active && code == KeyCode::F2 {
+                                if !event.repeat {
+                                    if let Err(e) = self.open_graphics() { log::warn!("graphics settings: {e:#}"); }
+                                }
+                                return;
+                            }
                             if code == KeyCode::Tab {
                                 if !event.repeat {
                                     if let Err(e) = self.set_editor(!self.editor.active) {
@@ -1986,13 +2003,14 @@ impl ApplicationHandler for App {
                             }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
+                                KeyCode::F2 if !event.repeat => {
+                                    if let Err(e) = self.open_graphics() { log::warn!("graphics settings: {e:#}"); }
+                                }
                                 KeyCode::F11 => {
-                                    if let Some(w) = &self.window {
-                                        w.set_fullscreen(if w.fullscreen().is_some() {
-                                            None
-                                        } else {
-                                            Some(Fullscreen::Borderless(None))
-                                        });
+                                    if !event.repeat {
+                                        let mut settings = self.cfg.display.settings;
+                                        settings.fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_none());
+                                        self.apply_graphics(settings);
                                     }
                                 }
                                 KeyCode::KeyQ => el.exit(),
@@ -2097,29 +2115,14 @@ impl ApplicationHandler for App {
                                     // (if there is one); then a quarter, an
                                     // eighth, a sixteenth - each faster and
                                     // less exact in motion - and round again.
-                                    let (was_governed, e, x) =
-                                        (self.governor.take().is_some(), self.cfg.eighth, self.cfg.sixteenth);
-                                    let said = if was_governed {
-                                        (self.cfg.eighth, self.cfg.sixteenth) = (false, false);
-                                        "a quarter of the image per frame, whatever it costs".to_string()
-                                    } else if !e {
-                                        (self.cfg.eighth, self.cfg.sixteenth) = (true, false);
-                                        "an eighth of the image per frame".to_string()
-                                    } else if !x {
-                                        (self.cfg.eighth, self.cfg.sixteenth) = (true, true);
-                                        "a sixteenth of the image per frame".to_string()
-                                    } else if self.cfg.fps_floor > 0.0 {
-                                        self.governor =
-                                            Some(crate::governor::Governor::new(self.cfg.fps_floor));
-                                        format!(
-                                            "a quarter, an eighth or a sixteenth of the image per frame, as holding {:.0} fps needs",
-                                            self.cfg.fps_floor
-                                        )
-                                    } else {
-                                        (self.cfg.eighth, self.cfg.sixteenth) = (false, false);
-                                        "a quarter of the image per frame".to_string()
+                                    let mut settings = self.cfg.display.settings;
+                                    settings.trace_rate = match settings.trace_rate {
+                                        TraceRate::Quarter => TraceRate::Eighth,
+                                        TraceRate::Eighth => TraceRate::Sixteenth,
+                                        TraceRate::Sixteenth if self.cycle_adaptive => TraceRate::Adaptive,
+                                        _ => TraceRate::Quarter,
                                     };
-                                    log::info!("tracing {said}");
+                                    self.apply_graphics(settings);
                                 }
                                 _ => {}
                             }
@@ -2140,6 +2143,7 @@ impl ApplicationHandler for App {
                 self.set_locked(false);
                 self.editor.cursor = None;
                 self.editor.was_locked = false;
+                self.editor.graphics_lost_focus();
             }
             WindowEvent::CursorMoved { position, .. } if !self.locked => {
                 self.editor.move_pointer([position.x, position.y]);
@@ -2153,7 +2157,14 @@ impl ApplicationHandler for App {
                 button,
                 ..
             } => {
-                if self.editor.active {
+                if self.editor.graphics_open() {
+                    if button == winit::event::MouseButton::Left {
+                        if let (Some(swap), Some(renderer)) = (&self.swap, &self.renderer) {
+                            let shown = shown_area(renderer.width, renderer.height, swap.extent);
+                            if let Some(action) = self.editor.graphics_click(shown) { self.graphics_action(action); }
+                        }
+                    }
+                } else if self.editor.active {
                     if button == winit::event::MouseButton::Left {
                         let result = self.select_pointer();
                         self.finish_editor_change(result);
@@ -2166,10 +2177,11 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 button: winit::event::MouseButton::Left,
                 ..
-            } if self.editor.active => {
+            } if self.editor.active && !self.editor.graphics_open() => {
                 let result = self.editor.release_drag(&mut self.scene);
                 self.finish_editor_change(result);
             }
+            WindowEvent::MouseWheel { .. } if self.editor.graphics_open() => {}
             WindowEvent::MouseWheel { delta, .. } if self.editor.active => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
@@ -2251,7 +2263,7 @@ impl ApplicationHandler for App {
                 match self.governor.as_ref().map(|g| g.record()) {
                     Some((share, switches)) => log::info!(
                         "BENCH rate: holding {:.0} fps - of the image, a quarter traced in {:.0}% of frames, an eighth in {:.0}%, a sixteenth in {:.0}%; changed {} time(s)",
-                        self.cfg.fps_floor,
+                        self.cfg.display.settings.target_fps,
                         share[0] * 100.0,
                         share[1] * 100.0,
                         share[2] * 100.0,
@@ -2259,16 +2271,13 @@ impl ApplicationHandler for App {
                     ),
                     None => log::info!(
                         "BENCH rate: {} of the image traced each frame",
-                        if !self.cfg.checkerboard {
-                            "all"
-                        } else if !self.cfg.quarter {
-                            "half"
-                        } else if self.cfg.sixteenth {
-                            "a sixteenth"
-                        } else if self.cfg.eighth {
-                            "an eighth"
-                        } else {
-                            "a quarter"
+                        match self.cfg.display.settings.trace_rate {
+                            TraceRate::Full => "all",
+                            TraceRate::Half => "half",
+                            TraceRate::Quarter => "a quarter",
+                            TraceRate::Eighth => "an eighth",
+                            TraceRate::Sixteenth => "a sixteenth",
+                            TraceRate::Adaptive => unreachable!("adaptive viewer has a governor"),
                         }
                     ),
                 }

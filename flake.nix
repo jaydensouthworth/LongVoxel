@@ -24,6 +24,12 @@
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
             pkgs.vulkan-loader
             pkgs.wayland
+            # winit dynamically loads its X11 backend on Xorg and Xwayland.
+            pkgs.libx11
+            pkgs.libxcb
+            pkgs.libxcursor
+            pkgs.libxi
+            pkgs.libxrandr
             pkgs.libpulseaudio
             pkgs.libxkbcommon
           ];
