@@ -18,9 +18,36 @@ pub enum SimMode {
 
 #[derive(Default)]
 pub(crate) struct Session {
-    handle: Option<SimHandle>,
+    running: Option<Running>,
     mint: IdMint,
     restore_preview: bool,
+}
+
+pub(crate) struct Running {
+    handle: SimHandle,
+    mirror: crate::mirror::Mirror,
+    library: voxel_sim::data::BodyLibrary,
+    settled: crate::Changed,
+}
+
+impl Session {
+    /// Commit a validated batch before the worker's next step, preserving
+    /// its current motion for every unchanged entity.
+    pub(crate) fn sync(&mut self, stage: &crate::Stage) -> Result<()> {
+        if let Some(running) = &mut self.running {
+            let commands = running.mirror.sync_stage(stage)?;
+            if !commands.is_empty() {
+                running.handle.send(move |world| {
+                    for command in commands { command.apply(world); }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.running.is_some()
+    }
 }
 
 impl Scene {
@@ -34,7 +61,7 @@ impl Scene {
     /// poses. Starting a clock there opens a fresh play session first.
     pub fn session(&mut self, mode: SimMode) -> Result<()> {
         if mode == SimMode::None {
-            self.session_state.handle.take();
+            self.session_state.running.take();
             return Ok(());
         }
         if !self.stack.playing() && matches!(mode, SimMode::Threaded | SimMode::Stepped) {
@@ -44,8 +71,8 @@ impl Scene {
             self.stack.begin_play()?;
             self.begin_voxel_session();
             self.session_state.mint = IdMint::new();
-        } else if let Some(handle) = &self.session_state.handle {
-            handle.set_paused(mode != SimMode::Threaded);
+        } else if let Some(handle) = &self.session_state.running {
+            handle.handle.set_paused(mode != SimMode::Threaded);
         } else if self.simulates() {
             self.start_simulation(mode, |_, _| Ok(()))?;
         }
@@ -62,7 +89,7 @@ impl Scene {
         ensure!(mode != SimMode::None, "play_with requires a simulation");
         self.stack.begin_play()?;
         self.begin_voxel_session();
-        let preview = self.session_state.handle.is_some();
+        let preview = self.session_state.running.is_some();
         match self.start_simulation(mode, prepare) {
             Ok(value) => {
                 self.session_state.restore_preview = preview;
@@ -80,11 +107,12 @@ impl Scene {
     fn start_simulation<T>(&mut self, mode: SimMode, prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>) -> Result<T> {
         let mut simulation = self.simulation()?;
         let value = prepare(self, &mut simulation)?;
-        self.session_state.handle = Some(if mode == SimMode::Threaded {
+        let handle = if mode == SimMode::Threaded {
             SimHandle::spawn(simulation.sim)
         } else {
             SimHandle::spawn_paused(simulation.sim)
-        });
+        };
+        self.session_state.running = Some(Running { handle, mirror: simulation.mirror, library: simulation.library, settled: simulation.settled });
         Ok(value)
     }
 
@@ -92,7 +120,7 @@ impl Scene {
     /// includes every command queued before it.
     pub fn act(&self, job: impl FnOnce(&mut crate::Entities) + Send + 'static) -> Result<()> {
         ensure!(self.playing(), "gameplay commands require play");
-        self.session_state.handle.as_ref().context("the simulation is disabled")?.send(job);
+        self.session_state.running.as_ref().context("the simulation is disabled")?.handle.send(job);
         Ok(())
     }
 
@@ -101,15 +129,21 @@ impl Scene {
     }
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
-        self.session_state.handle.as_ref().map(SimHandle::snapshot)
+        self.session_state.running.as_ref().map(|r| r.handle.snapshot())
+    }
+
+    /// Drain the inclusive voxel boxes written by physics since the last
+    /// call, for the streamer and renderer.
+    pub fn take_simulated_boxes(&self) -> Vec<([i64; 3], [i64; 3])> {
+        self.session_state.running.as_ref().map_or_else(Vec::new, |r| std::mem::take(&mut *r.settled.lock().unwrap()))
     }
 
     /// Tell a running simulation about a brush stroke or other direct
     /// edit to its voxel source, before its next step or paused extract.
     pub fn voxels_changed(&self, lo: [i64; 3], hi: [i64; 3]) {
-        if let Some(handle) = &self.session_state.handle {
+        if let Some(handle) = &self.session_state.running {
             let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
-            handle.send(move |world| edit.apply(world));
+            handle.handle.send(move |world| edit.apply(world));
         }
     }
 
@@ -117,14 +151,14 @@ impl Scene {
     /// leave the clock stopped. An edit preview never steps authored voxels.
     pub fn step_once(&self) -> Result<Arc<Snapshot>> {
         ensure!(self.playing(), "start a stepped play session to advance the simulation");
-        self.session_state.handle.as_ref().context("the simulation is disabled")?.step_once()
+        self.session_state.running.as_ref().context("the simulation is disabled")?.handle.step_once()
     }
 
     /// Join the simulation before retiring its writable voxel layer.
     /// Each returned inclusive voxel box needs a streamer rebuild.
     pub fn stop(&mut self) -> Result<Vec<([i64; 3], [i64; 3])>> {
         ensure!(self.playing(), "the scene is in edit mode");
-        self.session_state.handle.take();
+        self.session_state.running.take();
         let boxes = self.end_voxel_session();
         self.stack.end_play()?;
         self.restage()?;

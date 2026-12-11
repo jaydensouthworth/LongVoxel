@@ -479,6 +479,9 @@ impl Scene {
         let made = Self::derive(&stage, &self.stack, &self.reg)?;
         let costs = costs_between(&self.stage, &stage, &self.reg);
         ensure!(!(self.playing() && costs.contains(&Cost::World)), "this change requires reopening the voxel world; stop play before applying it");
+        if costs.contains(&Cost::Sim) {
+            self.session_state.sync(&stage)?;
+        }
         self.stage = stage;
         self.entities = made.entities;
         self.world = made.world;
@@ -786,7 +789,7 @@ impl Scene {
     /// each call makes another, of the same world.
     pub fn simulation(&self) -> Result<Simulation> {
         self.sim
-            .build(&self.materials, &self.voxels()?, self.role(SHEET_LIQUID))
+            .build(self)
             .with_context(|| format!("the simulation of the scene \"{}\"", self.name()))
     }
 
@@ -1205,14 +1208,22 @@ mod tests {
         assert_eq!(mask(), 0);
 
         let clean = scene.build_voxels(&opt).unwrap();
-        assert_ne!(edited.world.materials_packed, clean.world.materials_packed);
+        assert_ne!(
+            bytemuck::cast_slice::<_, u8>(&edited.world.nodes),
+            bytemuck::cast_slice::<_, u8>(&clean.world.nodes),
+        );
         let bytes = std::fs::read(&cache).unwrap();
         scene.stack.begin_play().unwrap();
         scene.begin_voxel_session();
         scene.voxels().unwrap().edit(|layer| layer.fill(paint(), 2));
         let warm = scene.build_voxels(&opt).unwrap();
         assert_eq!(mask(), u64::MAX);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&warm.world.nodes),
+            bytemuck::cast_slice::<_, u8>(&edited.world.nodes),
+        );
         assert_eq!(warm.world.materials_packed, edited.world.materials_packed);
+        assert_eq!(warm.world.normals_packed, edited.world.normals_packed);
         assert_eq!(std::fs::read(&cache).unwrap(), bytes);
         std::fs::remove_dir_all(&opt.cache_dir).unwrap();
     }
@@ -1560,7 +1571,7 @@ mod tests {
         assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
         assert_eq!((scene.role("sheet-liquid"), scene.role("lava")), (Some(4), None));
 
-        let Simulation { mut sim, library, settled } = scene.simulation().unwrap();
+        let Simulation { mut sim, library, settled, .. } = scene.simulation().unwrap();
         let world = &sim.world;
         // the parts named are there, with the engine's own numbers ...
         assert_eq!(world.resource::<Time>().dt.to_bits(), (1.0f32 / 60.0).to_bits());

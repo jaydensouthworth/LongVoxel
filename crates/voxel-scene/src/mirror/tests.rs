@@ -41,8 +41,7 @@ const GAS: &str =
 #[test]
 fn constraints_resolve_by_id_and_edits_preserve_playing_bodies() {
     let mut scene = fixture(&[JOINT, CRATE]);
-    let mut sim = scene.simulation().unwrap().sim;
-    let mut mirror = Mirror::install(&scene, &mut sim).unwrap();
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
     sim.extract();
     let crate_id = scene.id("crate").unwrap();
     let link_id = scene.id("link").unwrap();
@@ -77,8 +76,7 @@ fn constraints_resolve_by_id_and_edits_preserve_playing_bodies() {
 #[test]
 fn authored_sources_run_at_the_fixed_rate_and_stop_individually() {
     let mut scene = fixture(&[WATER, GAS]);
-    let mut sim = scene.simulation().unwrap().sim;
-    let mut mirror = Mirror::install(&scene, &mut sim).unwrap();
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
     sim.extract();
     assert!(sim.world.read::<voxel_sim::gas::GasVolume>().is_empty());
     for _ in 0..15 {
@@ -105,8 +103,7 @@ fn soft_shapes_use_the_parent_transform_and_restore_saved_points_without_a_tick(
         r#"(id:"parent",parts:{"Transform":(at:(510.,40.,510.),rot:Yaw(90.))})"#,
         r#"(id:"child",parent:Some("parent"),parts:{"Transform":(at:(1.,0.,0.)),"Soft":(kind:"fabric",make:Lump(blocks:(2,1,1)))})"#,
     ]);
-    let mut sim = scene.simulation().unwrap().sim;
-    let mut mirror = Mirror::install(&scene, &mut sim).unwrap();
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
     sim.extract();
     let id = scene.id("child").unwrap();
     let e = sim.world.by_id(id).unwrap();
@@ -133,8 +130,7 @@ fn soft_shapes_use_the_parent_transform_and_restore_saved_points_without_a_tick(
 #[test]
 fn an_invalid_batch_keeps_the_previous_mirror() {
     let mut scene = fixture(&[CRATE]);
-    let mut sim = scene.simulation().unwrap().sim;
-    let mut mirror = Mirror::install(&scene, &mut sim).unwrap();
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
     let fields = ron::from_str(r#"(kind:"missing")"#).unwrap();
     let change =
         Change::SetPart { target: Target::Entity(IdText("crate".into())), kind: "Body".into(), fields: Some(fields) };

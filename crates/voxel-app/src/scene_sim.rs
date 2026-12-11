@@ -80,7 +80,7 @@ struct PourTool(std::result::Result<(), String>);
 /// simulation. It takes what it must know of the scene's materials from
 /// the simulation just made, not from a second reading of anything.)
 pub fn simulation(scene: &Scene) -> Result<Simulated> {
-    let voxel_scene::Simulation { mut sim, library, settled } = scene.simulation()?;
+    let voxel_scene::Simulation { mut sim, library, settled, .. } = scene.simulation()?;
     let tools = ViewerTools::read(scene)?;
     let gas = |name: &str| {
         sim.world.has_resource::<GasKinds>().then(|| sim.world.resource::<GasKinds>().named(name)).flatten()
