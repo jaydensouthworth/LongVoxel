@@ -53,6 +53,7 @@ const PIECES_MOST: usize = 416;
 /// scene's world.
 pub struct Simulated {
     pub sim: Sim,
+    pub mirror: voxel_scene::mirror::Mirror,
     /// The kinds of body there are to spawn, and their models.
     pub library: BodyLibrary,
     /// The boxes of the world's voxels the simulation changes - rubble
@@ -82,7 +83,7 @@ struct PourTool(std::result::Result<(), String>);
 pub fn simulation(scene: &Scene) -> Result<Simulated> {
     let mut of = scene.simulation()?;
     let breaker = prepare_tools(scene, &mut of)?;
-    Ok(Simulated { sim: of.sim, library: of.library, settled: of.settled, breaker })
+    Ok(Simulated { mirror: of.mirror, sim: of.sim, library: of.library, settled: of.settled, breaker })
 }
 
 /// Bind the viewer tools to this simulation before its stepping thread starts.
@@ -1679,7 +1680,7 @@ mod tests {
         let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
         assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
-        let Simulated { mut sim, library, settled, breaker } = simulation(&scene).unwrap();
+        let Simulated { mut sim, library, settled, breaker, .. } = simulation(&scene).unwrap();
         assert_eq!(library.models.len(), 1);
         let body_ids = |world: &World| {
             let ids = world.read::<voxel_scene::Id>();
