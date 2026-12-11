@@ -2254,9 +2254,9 @@ mod tests {
     #[test]
     #[ignore]
     fn tree_gains() {
-        let trees = crate::alpine::tree_prefabs();
-        for k in [0usize, 40, 90, 150] {
-            let t = &trees[k % trees.len()];
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for k in 0..trees.len() {
+            let t = &trees[k];
             let lod = ModelLod::build(t.as_ref(), 16);
             let d = lod.dims;
             // filled as often as chance x gain: mean over the cells with any chance
@@ -2288,8 +2288,8 @@ mod tests {
                 0
             }
         }
-        let trees = crate::alpine::tree_prefabs();
-        for which in [40usize, 90, 150] {
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for which in 0..trees.len() {
             let (mut filled, mut blocks_with, mut forced_like, mut expect) = (0u32, 0u32, 0u32, 0f64);
             let mut cols = std::collections::HashSet::new();
             let seeds = 16u64;
@@ -2349,8 +2349,8 @@ mod tests {
     #[test]
     #[ignore]
     fn a_tree_seen_aslant() {
-        let trees = crate::alpine::tree_prefabs();
-        for which in [40usize, 90, 150] {
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for which in 0..trees.len() {
             let t = &trees[which];
             let lod = ModelLod::build(t.as_ref(), 16);
             let d = lod.dims;

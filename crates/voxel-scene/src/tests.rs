@@ -250,7 +250,7 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["body", "layer", "material", "role"]);
+    assert_eq!(none, ["body", "layer", "material", "model", "role"]);
     assert_eq!(seen, 16, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, ["Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter"]);

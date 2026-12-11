@@ -61,8 +61,7 @@ pub struct FarDef {
     pub depth: u32,
 }
 
-/// One layer of the voxel world. Only a generator so far: placed things
-/// and stored edits are layers too, when there is something to read them.
+/// One layer of the voxel world, starting with the ground generator.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LayerDef {
@@ -77,10 +76,42 @@ pub enum LayerIs {
         #[serde(deserialize_with = "crate::file::trimmed")]
         with: Box<RawValue>,
     },
+    Placed { models: Vec<String>, by: PlacementBy },
+
 }
 
 impl Part for LayerDef {
     const NAME: &'static str = "layer";
+}
+
+/// A registered placement rule, with its typed parameters.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum PlacementBy {
+    Rule {
+        kind: String,
+        #[serde(deserialize_with = "crate::file::trimmed")]
+        with: Box<RawValue>,
+    },
+}
+
+/// A named set of models, in the order returned by its maker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDef {
+    pub from: ModelRef,
+}
+
+impl Part for ModelDef {
+    const NAME: &'static str = "model";
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum ModelRef {
+    Made {
+        by: String,
+        #[serde(deserialize_with = "crate::file::trimmed")]
+        with: Box<RawValue>,
+    },
 }
 
 /// A material: the byte a voxel of it is, and how it looks.
@@ -618,7 +649,7 @@ pub(crate) fn register(reg: &mut Registry) {
     // albedo and its flags are baked into a built tree, and are in the
     // key a built world is kept under.) What a material is to a body is
     // the simulation's alone.
-    for name in [WorldDef::NAME, LayerDef::NAME, MaterialDef::NAME] {
+    for name in [WorldDef::NAME, LayerDef::NAME, ModelDef::NAME, MaterialDef::NAME] {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");

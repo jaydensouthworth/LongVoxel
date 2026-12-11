@@ -1,6 +1,3 @@
-pub mod alpine;
-pub mod alpine_effects;
-pub mod alpine_place;
 pub mod atmosphere;
 pub mod bodies;
 pub mod cache;
@@ -12,7 +9,6 @@ pub mod gpu;
 pub mod gpu_world;
 pub mod headless;
 pub mod material;
-pub mod noise;
 pub mod particles;
 pub mod place;
 pub mod renderer;

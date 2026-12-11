@@ -22,7 +22,7 @@
 //! The only crate that knows a text format. No GPU: everything in it can
 //! be tested without one.
 //!
-//! Alpine and the yard open through the same reader. Both use authored
+//! The example scenes open through the same reader. Both use authored
 //! definition and entity rows, with registered generators for terrain.
 
 pub mod builtin;
@@ -40,6 +40,7 @@ pub mod stack;
 #[cfg(test)]
 mod tests;
 pub mod text;
+mod voxel_layers;
 pub mod world;
 pub mod write;
 

@@ -849,7 +849,9 @@ impl Scene {
     fn near(&self) -> Result<&Near> {
         if self.near.get().is_none() {
             let tree = Tree { voxel_m: self.world.voxel_m, origin_m: [0.0; 3], far: false };
-            let ground = (self.generator.make)(&self.generator_with, &tree, &self.build())?;
+            let build = self.build();
+            let ground = (self.generator.make)(&self.generator_with, &tree, &build)?;
+            let ground = self.stage.place_ground(ground, &self.reg, &build, self.world.place_seed)?;
             let edits = Arc::new(Edited::new(ground.source.clone()));
             let _ = self.near.set(Near { ground, edits });
         }
