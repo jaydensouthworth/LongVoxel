@@ -2,13 +2,16 @@
 //! A batch is validated before it leaves the scene thread. Only data changed
 //! since the last accepted batch is sent, so playing bodies keep their state.
 
+mod adapter;
 mod parts;
+pub(crate) use adapter::Adapter;
 pub use parts::*;
 
-use crate::{Id, Part, Scene, Stage, WorldTransform};
+use crate::{Fields, Id, Part, Registry, Scene, Stage, WorldTransform};
 use anyhow::{ensure, Context, Result};
 use glam::{DVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use voxel_ecs::ecs::{Bundle, Entity, World};
 use voxel_sim::app::{Sim, StepSet, Time};
 use voxel_sim::data::BodyLibrary;
@@ -25,6 +28,7 @@ enum Slot {
     Spring,
     Gas,
     Joint,
+    Custom(&'static str),
 }
 
 #[derive(Clone, PartialEq)]
@@ -34,6 +38,7 @@ enum Spec {
     Spring([f64; 3], f32),
     Gas(Emission),
     Joint(Joint, Id, Option<Id>),
+    Custom(&'static str, Fields, WorldTransform),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,11 +59,17 @@ pub struct Mirror {
     gases: GasKinds,
     sheets: bool,
     soft: bool,
+    adapters: BTreeMap<&'static str, Arc<Adapter>>,
 }
 
 impl Mirror {
     /// Install the initial authored state before a world is handed to a worker.
     pub fn install(scene: &Scene, sim: &mut Sim) -> Result<Self> {
+        Self::install_stage(scene.stage(), scene.registry(), sim)
+    }
+
+    /// Prepare a simulation for a prospective composed stage, before the scene swaps it in.
+    pub fn install_stage(stage: &Stage, reg: &Registry, sim: &mut Sim) -> Result<Self> {
         let world = &mut sim.world;
         let mut this = Self {
             rows: Rows::new(),
@@ -69,8 +80,9 @@ impl Mirror {
             gases: world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().clone()).unwrap_or_default(),
             sheets: world.has_resource::<Sheeted>(),
             soft: world.try_read::<SoftBody>().is_some(),
+            adapters: reg.sim_parts.clone(),
         };
-        let commands = this.sync(scene)?;
+        let commands = this.sync_stage(stage)?;
         if !this.gases.names.is_empty() && !sim.world.has_resource::<Vec<Emission>>() {
             sim.world.register::<Emission>();
             sim.world.insert_resource(Vec::<Emission>::new());
@@ -97,7 +109,11 @@ impl Mirror {
         let mut orphaned = BTreeSet::new();
         for &(slot, id) in self.rows.keys() {
             if !next.contains_key(&(slot, id)) {
-                commands.push(SimCmd(id, Op::Unset(slot)));
+                let unset = match slot {
+                    Slot::Custom(name) => Op::RemoveCustom(self.adapters[name].remove),
+                    _ => Op::Unset(slot),
+                };
+                commands.push(SimCmd(id, unset));
                 orphaned.insert(id);
             }
         }
@@ -126,6 +142,7 @@ impl Mirror {
                 Spec::Spring(at, rate) => Op::Spring(*at, *rate),
                 Spec::Gas(source) => Op::Gas(*source),
                 Spec::Joint(part, a, b) => Op::Joint(part.clone(), *a, *b),
+                Spec::Custom(name, fields, at) => Op::Custom((self.adapters[name].prepare)(fields, *at)?),
             };
             commands.push(SimCmd(id, op));
         }
@@ -142,10 +159,11 @@ impl Mirror {
                 continue;
             }
             let (id, at) = (stage.id(i), stage.placed(i));
-            if [Body::NAME, Soft::NAME, Joint::NAME, Spring::NAME, GasSource::NAME, Motion::NAME]
-                .iter()
-                .all(|k| record.parts.get(k).is_none())
-            {
+            let has_sim_part = record.parts.iter().any(|(kind, _)| {
+                matches!(kind, Body::NAME | Soft::NAME | Joint::NAME | Spring::NAME | GasSource::NAME | Motion::NAME)
+                    || self.adapters.contains_key(kind)
+            });
+            if !has_sim_part {
                 continue;
             }
             ensure!(
@@ -154,6 +172,12 @@ impl Mirror {
                 record.id.0
             );
             let part = |what: &str| format!("the entity \"{}\", its {what}", record.id);
+            for (kind, fields) in record.parts.iter() {
+                if let Some((&name, adapter)) = self.adapters.get_key_value(kind) {
+                    (adapter.check)(fields).with_context(|| part(name))?;
+                    rows.insert((Slot::Custom(name), id), Spec::Custom(name, fields.clone(), at));
+                }
+            }
             if let Some(body) = stage.part::<Body>(record)? {
                 let model = *self
                     .library
@@ -293,6 +317,8 @@ enum Op {
     Gas(Emission),
     Joint(Joint, Id, Option<Id>),
     Unset(Slot),
+    Custom(Box<dyn adapter::Update>),
+    RemoveCustom(fn(&mut World, Id)),
     Remove,
 }
 
@@ -320,10 +346,17 @@ impl SimCmd {
                         world.remove::<Constraint>(e);
                     }
                     Slot::Spring => {}
+                    Slot::Custom(_) => unreachable!("plugin removals carry their adapter"),
                 }
             }
             if slot == Slot::Spring {
                 world.resource_mut::<Sheeted>().scene_spring(id, None);
+            }
+            return;
+        }
+        if let Op::RemoveCustom(remove) = op {
+            if world.by_id(id).is_some() {
+                remove(world, id);
             }
             return;
         }
@@ -379,7 +412,8 @@ impl SimCmd {
                 joint.motor = j.motor;
                 world.insert(e, joint);
             }
-            Op::Remove | Op::Unset(_) => unreachable!(),
+            Op::Custom(update) => update.apply(world, id),
+            Op::Remove | Op::RemoveCustom(_) | Op::Unset(_) => unreachable!(),
         }
     }
 }

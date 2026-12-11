@@ -143,3 +143,65 @@ fn an_invalid_batch_keeps_the_previous_mirror() {
     scene.apply(undo).unwrap();
     assert!(mirror.sync(&scene).unwrap().is_empty());
 }
+
+#[test]
+fn a_registered_part_updates_on_edit_in_a_physics_only_scene() {
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
+    struct Gauge {
+        reading: u32,
+    }
+    impl crate::Part for Gauge {
+        const NAME: &'static str = "instrument:Gauge";
+    }
+    struct Reading(u32, [f64; 3], u32);
+    let mut reg = Registry::core();
+    reg.sim_part::<Gauge>(
+        |world, id, gauge, at| {
+            let e = world.by_id(id).unwrap();
+            let calls = world.get::<Reading>(e).map_or(0, |r| r.2);
+            world.insert(e, Reading(gauge.reading, at.at, calls + 1));
+        },
+        |world, id| {
+            world.remove::<Reading>(world.by_id(id).unwrap());
+        },
+    );
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut layer = Layer::read(&project.scene("yard")).unwrap();
+    layer.entities.retain(|r| ["sun", "start"].contains(&r.id.0.as_str()));
+    layer.over = Default::default();
+    layer.entities.push(ron::from_str(r#"(id:"rig", parts:{"Transform":(at:(505.,35.,505.))})"#).unwrap());
+    layer.entities.push(ron::from_str(r#"(id:"meter", parent:Some("rig"), parts:{"Transform":(at:(1.,0.,0.)), "Body":(kind:"yard:crate"), "instrument:Gauge":(reading:9)})"#).unwrap());
+    *layer.defs.entry("sim") = ron::from_str(r#"{"physics":()}"#).unwrap();
+    let over = Overrides::default();
+    let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
+    let mut sim = scene.simulation().unwrap().sim;
+    let mut mirror = Mirror::install_stage(scene.stage(), &reg, &mut sim).unwrap();
+    assert!(!sim.world.has_resource::<Sheeted>() && !sim.world.has_resource::<GasKinds>());
+    assert!(sim.world.try_read::<Emission>().is_none());
+    let id = scene.id("meter").unwrap();
+    let e = sim.world.by_id(id).unwrap();
+    for _ in 0..8 {
+        sim.step();
+        assert!(mirror.sync(&scene).unwrap().is_empty());
+    }
+    let value = |sim: &Sim| {
+        let r = sim.world.get::<Reading>(e).unwrap();
+        (r.0, r.1, r.2)
+    };
+    assert_eq!(value(&sim), (9, [506., 35., 505.], 1));
+    let change = Change::SetPart {
+        target: Target::Entity(IdText("rig".into())),
+        kind: "Transform".into(),
+        fields: Some(ron::from_str("(at:(510.,35.,505.))").unwrap()),
+    };
+    scene.apply(change).unwrap();
+    apply(&mut mirror, &scene, &mut sim);
+    assert_eq!(value(&sim), (9, [511., 35., 505.], 2));
+    let change =
+        Change::SetPart { target: Target::Entity(IdText("meter".into())), kind: Gauge::NAME.into(), fields: None };
+    scene.apply(change).unwrap();
+    apply(&mut mirror, &scene, &mut sim);
+    assert!(sim.world.get::<Reading>(e).is_none());
+    assert_eq!(sim.world.by_id(id), Some(e));
+    assert!(sim.world.get::<RigidBody>(e).is_some());
+}
