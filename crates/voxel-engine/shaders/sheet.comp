@@ -280,7 +280,7 @@ void main() {
         uint e = rays[pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) return;
-        pix = uvec2(e & 0xFFFu, e >> 16);
+        pix = rayPixel(e);
         gAt = gbufHole(i);
     } else {
         pix = tracedPixel(gl_GlobalInvocationID.xy);

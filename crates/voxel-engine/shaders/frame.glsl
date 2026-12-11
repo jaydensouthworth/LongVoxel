@@ -276,6 +276,19 @@ float mirrorDepth(float alpha) {
 // Pixels history could not supply are queued and traced the next frame,
 // whatever the pattern says. Their rays live after the tile list.
 const uint HOLE_CAP = 1u << 18;
+// Largest possible traced grid, including a full-rate camera cut. The
+// three tile arrays have the same stride regardless of the current rate.
+layout(constant_id = 8) const uint FRAME_TILES = 3600u;
+const uint TILE_HELD = FRAME_TILES;
+const uint TILE_MET = FRAME_TILES * 2u;
+// Every Vulkan device supports at least 65535 workgroups per axis.
+// A large image can require more than that even for the mirror list.
+const bool SPLIT_RAYS = FRAME_TILES * 16u + HOLE_CAP / 64u > 65535u;
+
+uvec2 rayPixel(uint packed) {
+    return uvec2(packed & 0xFFFFu, packed >> 16);
+}
+
 // The first of them are walked in the same dispatch as the pattern's
 // rays, ahead of those (trace.comp): this many places of their list,
 // empty ones among them. A walk of their own, after the pattern's, took

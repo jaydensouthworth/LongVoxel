@@ -60,6 +60,54 @@ const HOLE_CAP: u32 = 1 << 18;
 /// How many places of the holes' list are walked with the pattern's rays
 /// (HOLES_WITH in frame.glsl).
 const HOLES_WITH: u32 = 16384;
+
+/// Maximum traced grid, including full-rate frames during a camera cut.
+/// Each tile holds 1024 rays. Keep in sync with the constants in frame.glsl.
+#[derive(Clone, Copy, Debug)]
+struct RayLayout {
+    tiles: u32,
+    bytes: u64,
+    split: bool,
+}
+
+impl RayLayout {
+    fn new(width: u32, height: u32, max_dimension: u32, max_storage: u32) -> Result<Self> {
+        // Each coordinate in a MirrorRay has 14 bits. Bounds here also
+        // keep every product below u32::MAX in shader address arithmetic.
+        let limit = max_dimension.min(1 << 14);
+        anyhow::ensure!((1..=limit).contains(&width) && (1..=limit).contains(&height),
+            "render size {width}x{height} exceeds the supported range of 1..={limit} per axis");
+        let tiles = width.div_ceil(32) * height.div_ceil(32);
+        let entries = tiles * 1024 + HOLE_CAP;
+        let bytes = u64::from(entries) * 16 * 2;
+        anyhow::ensure!(bytes <= u64::from(max_storage),
+            "ray list for {width}x{height} needs {bytes} bytes, storage buffer limit is {max_storage}");
+        Ok(Self {tiles, bytes, split: entries / 64 > 65535})
+    }
+}
+
+#[test]
+fn ray_layout_covers_full_rate_4k_and_odd_ultrawide_frames() {
+    let layout = |w,h| RayLayout::new(w, h, 16384, u32::MAX).unwrap();
+    assert!(!layout(2560,1440).split);
+    let wide = layout(4225,1025);
+    assert_eq!(wide.tiles, 133 * 33);
+    assert!(wide.split);
+    assert_eq!(layout(3840,2160).tiles, 120 * 68);
+    assert_eq!(layout(7680,4320).tiles, 240 * 135);
+    for (width,height) in [(1,1),(2560,1440),(3840,2160),(5120,1440),(7680,4320),(16384,4096)] {
+        let rays = layout(width,height);
+        assert_eq!(rays.bytes, (u64::from(rays.tiles)*1024 + u64::from(HOLE_CAP))*32);
+        assert!(RayLayout::new(width,height,16384, rays.bytes as u32 - 1).is_err());
+        assert!(RayLayout::new(width,height,16384, rays.bytes as u32).is_ok());
+        let groups = (width * height + HOLE_CAP).div_ceil(64);
+        assert!(groups.div_ceil(if rays.split { 64 } else { 1 }) <= 65535);
+        assert!(rays.split || rays.tiles*16 + HOLES_WITH/64 <= 65535);
+    }
+    assert!(RayLayout::new(0,10,16384,u32::MAX).is_err());
+    assert!(RayLayout::new(4097,1,4096,u32::MAX).is_err());
+    assert!(RayLayout::new(1,16385,32768,u32::MAX).is_err());
+}
 /// The same with one pixel of every 2x2 traced per frame (a 32-frame
 /// cycle; NEAR_HOLD is 40 there).
 const REST_WARMUP_QUARTER: u32 = 34;
@@ -195,6 +243,7 @@ impl PassTimes {
 pub struct TraceRenderer {
     pub width: u32,
     pub height: u32,
+    rays: RayLayout,
     /// Workgroups needed for the optional per-frame empty-radius query.
     pub beam_grid: (u32, u32),
     color: [Image; 2],
@@ -397,6 +446,8 @@ impl TraceRenderer {
     }
 
     pub(crate) fn with_material_pairs(gpu: &mut Gpu, width: u32, height: u32, material_pairs: bool) -> Result<Self> {
+        let rays = RayLayout::new(width, height, gpu.props.limits.max_image_dimension2_d,
+            gpu.props.limits.max_storage_buffer_range)?;
         log::debug!("terrain pipelines: two-material leaves {material_pairs}");
         unsafe {
             // (sampled: the resolve pass reads its history through a filter)
@@ -517,10 +568,7 @@ impl TraceRenderer {
             let ray_buf = gpu.create_buffer(
                 "ray-list",
                 // (twice over: the second copy is the sway pass's)
-                ((width.div_ceil(32) as u64) * (height.div_ceil(32) as u64) * 1024
-                    + HOLE_CAP as u64)
-                    * 16
-                    * 2,
+                rays.bytes,
                 storage,
                 MemoryLocation::GpuOnly,
             )?;
@@ -576,13 +624,11 @@ impl TraceRenderer {
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39, 40];
-            // which tiles of the ray list each of the trace pass's two
-            // walks takes (raystart.glsl): two counts, two lists
+            // Counts and one entry per tile for the current pass, previous
+            // pass and most recent encounter with swaying content.
             let tile_lists = gpu.create_buffer(
                 "trace-tiles",
-                // (counts; each tile's pass; what the plain pass's copy
-                // of the list holds for each tile)
-                16 + 3 * 4096 * 4,
+                16 + 3 * u64::from(rays.tiles) * 4,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -835,7 +881,7 @@ impl TraceRenderer {
             let make_pipeline = |gpu: &Gpu, spv: &[u8], wg: (u32, u32)| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(spv)?;
                 let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-                let spec_data = [wg.0, wg.1, u32::from(material_pairs)];
+                let spec_data = [wg.0, wg.1, u32::from(material_pairs), rays.tiles];
                 let spec_entries = [
                     vk::SpecializationMapEntry::default()
                         .constant_id(0)
@@ -846,6 +892,7 @@ impl TraceRenderer {
                         .offset(4)
                         .size(4),
                     vk::SpecializationMapEntry::default().constant_id(7).offset(8).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(8).offset(12).size(4),
                 ];
                 let spec_info = vk::SpecializationInfo::default()
                     .map_entries(&spec_entries)
@@ -898,6 +945,7 @@ impl TraceRenderer {
             Ok(Self {
                 width,
                 height,
+                rays,
                 beam_grid,
                 color,
                 t_img,
@@ -1895,7 +1943,7 @@ impl TraceRenderer {
                     bytemuck::cast_slice(&[ray_base, list]),
                 );
             };
-            let hole_base = self.width.div_ceil(32) * self.height.div_ceil(32) * 1024;
+            let hole_base = self.rays.tiles * 1024;
 
             if !self.initialized {
                 // everything lives in GENERAL from here on; history and the
@@ -1976,7 +2024,8 @@ impl TraceRenderer {
             // (the request queue is emptied where it has been served: what
             // the mirrored rays ask for, after that, is next frame's)
             // the lists of mirrored rays: two dispatches of no groups
-            let empty_dispatches = [0u32, 1, 1, 0, 0, 1, 1, 0];
+            let mirror_rows = if self.rays.split { 64 } else { 1 };
+            let empty_dispatches = [0u32, mirror_rows, 1, 0, 0, mirror_rows, 1, 0];
             d.cmd_update_buffer(cb, self.mirror_buf.raw, 0, bytemuck::cast_slice(&empty_dispatches));
             transfer_to_compute();
 
@@ -2108,11 +2157,21 @@ impl TraceRenderer {
             // dispatch as its tiles, ahead of them - frame.glsl,
             // HOLES_WITH - and what holes there are past those after.)
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
-            list_params(0, 2);
-            d.cmd_dispatch(cb, HOLES_WITH / 64 + tiles_x * tiles_y * 16, 1, 1);
-            stamp(13);
-            list_params(hole_base + HOLES_WITH, 1);
-            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 32);
+            if self.rays.split {
+                // Row boundaries line up with the tiled grid. Holes occupy
+                // their own compact range and can always use one row.
+                list_params(0, 0);
+                d.cmd_dispatch(cb, tiles_x * 16, tiles_y, 1);
+                stamp(13);
+                list_params(hole_base, 1);
+                d.cmd_dispatch_indirect(cb, self.hole_args.raw, 0);
+            } else {
+                list_params(0, 2);
+                d.cmd_dispatch(cb, HOLES_WITH / 64 + tiles_x * tiles_y * 16, 1, 1);
+                stamp(13);
+                list_params(hole_base + HOLES_WITH, 1);
+                d.cmd_dispatch_indirect(cb, self.hole_args.raw, 32);
+            }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_sway_pipeline);
             list_params(0, 0);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 48);

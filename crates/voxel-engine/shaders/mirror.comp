@@ -105,6 +105,7 @@ layout(push_constant) uniform PassParams {
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
+    if (SPLIT_RAYS) i += gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u;
     if (i >= (pp.list == 0u ? mirrorCount : mirrorCountB)) return;
     MirrorRay e = mirrorRays[pp.list == 0u ? i : uint(mirrorRays.length()) - 1u - i];
     uvec2 pix;
@@ -112,19 +113,19 @@ void main() {
     if ((e.ray & (1u << 31)) != 0u) {
         // (one of the holes: its pixel is in the ray list - the sway
         // pass's copy, if that pass traced it)
-        uint k = e.ray & 0x7FFFFFu;
+        uint k = e.ray & 0x0FFFFFFFu;
         uint p = rays[holeBase() + k].pix;
         if (p == 0xFFFFFFFFu) p = rays[swayBase() + holeBase() + k].pix;
-        pix = uvec2(p & 0xFFFu, p >> 16);
+        pix = rayPixel(p);
         gAt = gbufHole(k);
     } else {
-        gAt = ivec2(e.ray & 0xFFFu, (e.ray >> 12) & 0x7FFu);
+        gAt = ivec2(e.ray & 0x3FFFu, (e.ray >> 14) & 0x3FFFu);
         pix = tracedPixel(uvec2(gAt));
     }
     uvec2 res = uvec2(pc.params.zw);
     vec3 dir = pixelMiddleRay(pix);
     // (what is kept if the walk runs out of turns: mirror.glsl)
-    uint keep = (e.ray >> 23) & 3u;
+    uint keep = (e.ray >> 28) & 3u;
     float f0 = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu].f0;
     float tS = e.tS;
 

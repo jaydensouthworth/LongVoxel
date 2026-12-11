@@ -77,13 +77,13 @@ void main() {
         uint e = rays[pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) return;
-        pix = uvec2(e & 0xFFFu, e >> 16);
+        pix = rayPixel(e);
         gAt = gbufHole(i);
         which = i | (1u << 31);
     } else {
         pix = tracedPixel(gl_GlobalInvocationID.xy);
         gAt = ivec2(gl_GlobalInvocationID.xy);
-        which = gl_GlobalInvocationID.x | (gl_GlobalInvocationID.y << 12);
+        which = gl_GlobalInvocationID.x | (gl_GlobalInvocationID.y << 14);
     }
     uvec2 res = uvec2(pc.params.zw);
     if (pix.x >= res.x || pix.y >= res.y) return;
@@ -270,13 +270,16 @@ void main() {
     // show and for the walk to add to.
     imageStore(gbufMirror, ivec2(pix), uvec4(own, 0u, 0u));
     imageStore(mirrorFar, ivec2(pix), vec4(sofar));
+    // The host supplies 64 rows on large frames. Reserve one column of
+    // groups for each 4096 rays in that case, keeping both axes in range.
+    const uint groupMask = SPLIT_RAYS ? 4095u : 63u;
     if (brief) {
         uint at = atomicAdd(mirrorCountB, 1u);
-        if ((at & 63u) == 0u) atomicAdd(mirrorGroupsB, 1u);
-        mirrorRays[uint(mirrorRays.length()) - 1u - at] = MirrorRay(which | (keep << 23), tS, from);
+        if ((at & groupMask) == 0u) atomicAdd(mirrorGroupsB, 1u);
+        mirrorRays[uint(mirrorRays.length()) - 1u - at] = MirrorRay(which | (keep << 28), tS, from);
     } else {
         uint at = atomicAdd(mirrorCount, 1u);
-        if ((at & 63u) == 0u) atomicAdd(mirrorGroups, 1u);
-        mirrorRays[at] = MirrorRay(which | (keep << 23), tS, from);
+        if ((at & groupMask) == 0u) atomicAdd(mirrorGroups, 1u);
+        mirrorRays[at] = MirrorRay(which | (keep << 28), tS, from);
     }
 }

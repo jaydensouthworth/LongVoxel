@@ -22,12 +22,6 @@ layout(std430, binding = 32) buffer Tiles {
     uint tileCount[4];
     uint tilePass[];
 };
-// (kept from frame to frame, after the tiles' passes: 1 where the plain
-// pass's copy of the list has empty entries for the tile)
-const uint TILE_HELD = 4096u;
-// (and after those: the number of the last frame in which a ray of the
-// tile met a swaying voxel near the eye)
-const uint TILE_MET = 8192u;
 layout(push_constant) uniform PassParams {
     int mode;
     int level;

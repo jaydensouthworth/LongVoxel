@@ -119,7 +119,7 @@ struct RayEntry {
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
 #ifdef SWAY_PASS
 // Which tiles are this pass's to trace (see raystart.glsl), and - from
-// 8192 on - the number of the last frame in which a ray of each tile came
+// TILE_MET on - the number of the last frame in which a ray of each tile came
 // where swaying voxels can reach it: what next frame's tiles are divided
 // by. (Only this pass says so. The plain pass saying it of its hits - one
 // read of the hit's material and a store, after the walk - cost it 3%.)
@@ -127,7 +127,6 @@ layout(std430, binding = 32) buffer Tiles {
     uint tileCount[4];
     uint tilePass[];
 };
-const uint TILE_MET = 8192u;
 #endif
 // What the rays met that is too coarse for where it is seen: the cells,
 // for whoever streams the tree to bring those in first (renderer.rs,
@@ -180,6 +179,7 @@ void storeDepth(ivec2 ip, ivec2 gAt, float t) {
 void main() {
     rayBase = pp.rayBase;
     rayIndex = gl_GlobalInvocationID.x;
+    if (SPLIT_RAYS) rayIndex += gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u;
 #ifdef SWAY_PASS
     // (this pass's rays are in the list's second copy: those of the tiles
     // that are its to trace, and the rays traced out of turn that are)
@@ -193,7 +193,7 @@ void main() {
     RayEntry entry = rays[rayBase + rayIndex];
 #endif
     if (entry.pix == 0xFFFFFFFFu) return;
-    uvec2 pix = uvec2(entry.pix & 0xFFFu, entry.pix >> 16);
+    uvec2 pix = rayPixel(entry.pix);
     uvec2 res = uvec2(pc.params.zw);
     // share of the image traced per frame
     float traceShare = exp2(-float(traceMode()));

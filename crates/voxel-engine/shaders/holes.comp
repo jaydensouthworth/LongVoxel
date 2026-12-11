@@ -39,8 +39,15 @@ void main() {
         holeArgs[6] = 1u;
         // (the sway walk's pass goes over every tile, 16 groups to each,
         // if any tile is its to trace, and is not run at all if none is)
-        holeArgs[12] = tileCount[1] > 0u ? (tileCount[0] + tileCount[1]) * 16u : 0u;
-        holeArgs[13] = 1u;
+        if (SPLIT_RAYS) {
+            uvec2 grid = uvec2(gbufCell(uvec2(pc.params.zw) - 1u)) + 1u;
+            uvec2 tiles = (grid + 31u) / 32u;
+            holeArgs[12] = tileCount[1] > 0u ? tiles.x * 16u : 0u;
+            holeArgs[13] = tiles.y;
+        } else {
+            holeArgs[12] = tileCount[1] > 0u ? (tileCount[0] + tileCount[1]) * 16u : 0u;
+            holeArgs[13] = 1u;
+        }
         holeArgs[14] = 1u;
     }
     RayEntry e;
@@ -58,7 +65,7 @@ void main() {
         return;
     }
     uint packed = holesIn[i];
-    uvec2 pix = uvec2(packed & 0xFFFu, packed >> 16);
+    uvec2 pix = rayPixel(packed);
     uvec2 res = uvec2(pc.params.zw);
     bool sway = false;
     if (pix.x < res.x && pix.y < res.y && !isTraced(pix)) {

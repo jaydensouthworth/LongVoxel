@@ -17,9 +17,9 @@
 // from the water: sparing seven rays in ten the walk, and starting half
 // the rest part-way, left the pass exactly as long as it was.)
 struct MirrorRay {
-    // which ray: its cell of the traced grid (x | y << 12), or - bit 31
-    // set - its place among the holes; and in bits 23 and 24 what is to
-    // be kept of a walk that runs out of turns (MIRROR_SEARCH and after)
+    // Bits 0..27 contain the two 14-bit coordinates of the traced grid,
+    // or a hole index when bit 31 is set. Bits 28..29 hold the action
+    // for a walk that runs out of turns (MIRROR_SEARCH and after).
     uint ray;
     float tS;   // where it met the surface (near voxels)
     float from; // where its walk begins (the same measure)
