@@ -98,6 +98,24 @@ fn settle(editor: &mut Editor, scene: &mut Scene, mut sample: impl FnMut(Duratio
 }
 
 #[test]
+fn returning_the_pointer_keeps_the_pose_already_on_screen() -> Result<()> {
+    let (_files, mut scene) = fixture("return", [96, 53, 64])?;
+    let id = scene.id("gallery").unwrap();
+    let mut editor = Editor::default();
+    drag(&mut editor, &scene, id, 0.43)?;
+    settle(&mut editor, &mut scene, |_| {})?;
+    let displayed = scene.typed::<Transform>(id).unwrap().clone();
+    let revision = scene.inspection_revision();
+    editor.drag.as_mut().unwrap().amount = -0.35;
+    assert!(!editor.sync_drag_preview(&mut scene)?);
+    editor.drag.as_mut().unwrap().amount = 0.43;
+    settle(&mut editor, &mut scene, |_| {})?;
+    assert_eq!(scene.inspection_revision(), revision);
+    assert_eq!(*scene.typed::<Transform>(id).unwrap(), displayed);
+    Ok(())
+}
+
+#[test]
 fn cancelled_stale_and_released_jobs_preserve_exact_geometry_and_history() -> Result<()> {
     let (files, mut scene) = fixture("history", [96, 53, 64])?;
     let file = files.0.join("studio.scene.ron");

@@ -533,13 +533,17 @@ impl Editor {
         };
         let desired = drag.pose();
         if desired == drag.initial || self.selected_id() != Some(drag.id) {
-            if self.pose_job.as_ref().is_some_and(|job| job.serial == self.drag_serial) {
-                self.drag_serial = self.drag_serial.wrapping_add(1);
-            }
-            self.discard_obsolete_pose();
+            self.invalidate_pending_pose();
             let changed = self.restore_drag_preview(scene)?;
             if self.releasing_drag { self.cancel_drag(); }
             return Ok(changed);
+        }
+        if self.drag_preview.as_ref().is_some_and(|p| p.pose == desired) {
+            // The pointer returned to a pose already on screen while another
+            // one was baking. A late result must never move it away again.
+            self.invalidate_pending_pose();
+            if self.releasing_drag { self.finish_displayed_drag(scene, drag.tool)?; return Ok(true); }
+            return Ok(false);
         }
         let mut changed = false;
         if let Some(pending) = &self.pose_job {
@@ -614,6 +618,13 @@ impl Editor {
         if self.pose_job.as_ref().is_some_and(|job| !matches!(job.result.try_recv(), Err(TryRecvError::Empty))) {
             self.pose_job = None;
         }
+    }
+
+    fn invalidate_pending_pose(&mut self) {
+        if self.pose_job.as_ref().is_some_and(|job| job.serial == self.drag_serial) {
+            self.drag_serial = self.drag_serial.wrapping_add(1);
+        }
+        self.discard_obsolete_pose();
     }
 
     pub fn needs_pose_poll(&self) -> bool {
