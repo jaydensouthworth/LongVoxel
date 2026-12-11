@@ -5,7 +5,18 @@ struct Node {
     uint base;
     uint meta;
 };
+#ifdef TRACE_VECTOR_NODES
+// GpuNode already occupies four consecutive words. Loading them together
+// gives the primary walk one aligned vector read per dependent tree fetch.
+layout(std430, binding = 1) readonly buffer Nodes { uvec4 nodeWords[]; };
+Node readNode(uint index) {
+    uvec4 fields = nodeWords[index];
+    return Node(fields.xy, fields.z, fields.w);
+}
+#else
 layout(std430, binding = 1) readonly buffer Nodes { Node nodes[]; };
+#define readNode(index) nodes[index]
+#endif
 layout(std430, binding = 2) readonly buffer Mats { uint mats[]; };
 layout(std430, binding = 4) readonly buffer NodeNormals { uint nodeNormals[]; };
 
@@ -234,7 +245,7 @@ float leanAt(vec2 pv) {
 // a genuinely mixed cell is refined along this ray through that cell alone.
 uint emissionMaterial(Hit h, vec3 ro, vec3 dir, uint tree) {
     if (h.matId != 0u || h.cellSize < 2.) return h.matId;
-    Node n = nodes[h.normalIdx];
+    Node n = readNode(h.normalIdx);
     if ((n.meta & META_HOMOG) != 0u) return n.base;
     vec3 inv = 1. / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
     vec3 low = h.cellPos - ro;
@@ -382,7 +393,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
     int e = rootExp;
     uint nodeIdx = rootIdx;
-    Node node = nodes[nodeIdx];
+    Node node = readNode(nodeIdx);
     uint stk[MAX_LEVELS];
 
     for (uint iter = 0u; iter < 1024u; iter++) {
@@ -420,7 +431,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 // material, and its light)
                 h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
                 h.normalIdx = nodeIdx;
-                uint mi = node.base + popBelow(nodes[nodeIdx].mask, bit);
+                uint mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
                 h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                 uint fl = materials[h.matId].flags;
                 h.color = materials[h.matId].albedo;
@@ -428,7 +439,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 return h;
             }
             uint ci = node.base + popBelow(node.mask, bit);
-            Node ch = nodes[ci];
+            Node ch = readNode(ci);
             bool down = false;
             if ((ch.meta & META_HOMOG) == 0u) {
                 if ((ch.meta & META_LEAF) == 0u) {
@@ -475,7 +486,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         if (de > e) {
             e = de;
             nodeIdx = stk[e >> 1];
-            node = nodes[nodeIdx];
+            node = readNode(nodeIdx);
         }
     }
     h.iters = 0xFFFFFFFFu;
@@ -555,7 +566,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     int e = rootExp;
     bool oct = false;
     uint nodeIdx = rootIdx;
-    Node node = nodes[nodeIdx];
+    Node node = readNode(nodeIdx);
     uint stk[MAX_LEVELS];
 
     for (uint iter = 0u; iter < 2048u; iter++) {
@@ -600,7 +611,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 one = true;
             } else {
                 nIdx = node.base + popBelow(node.mask, bit);
-                Node ch = nodes[nIdx];
+                Node ch = readNode(nIdx);
                 cm = ch.meta;
                 if (cV > F) {
                     // One block of transparent matter is crossed from here
@@ -694,7 +705,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             e = de;
             oct = false;
             nodeIdx = stk[e >> 1];
-            node = nodes[nodeIdx];
+            node = readNode(nodeIdx);
         }
     }
     h.iters = 0xFFFFFFFFu;
@@ -754,7 +765,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     int e = rootExp;
     bool oct = false;
     uint nodeIdx = rootIdx;
-    Node node = nodes[nodeIdx];
+    Node node = readNode(nodeIdx);
     uint stk[MAX_LEVELS];
 
     for (uint iter = 0u; iter < 640u; iter++) {
@@ -776,7 +787,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             if (!oct && !atom && cV > F) {
                 stk[e >> 1] = nodeIdx;
                 nodeIdx = node.base + popBelow(node.mask, bit);
-                node = nodes[nodeIdx];
+                node = readNode(nodeIdx);
                 OCC_PAST_SLIGHT
                 e -= 2;
                 oct = cV * 0.5 <= F;
@@ -791,11 +802,11 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             } else if ((node.meta & META_LEAF) != 0u) {
                 // (the materials are counted by the mask as it is stored)
                 uint mi = node.base + popBelow((node.meta & META_SWAYED) != 0u
-                                               ? nodes[nodeIdx].mask : node.mask, bit);
+                                               ? readNode(nodeIdx).mask : node.mask, bit);
                 uint m = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
             } else {
-                clear = (nodes[node.base + popBelow(node.mask, bit)].meta & META_CLEAR) != 0u;
+                clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;
             }
             if (!clear) return 0.0;
         } else if (!oct) {
@@ -819,7 +830,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             e = de;
             oct = false;
             nodeIdx = stk[e >> 1];
-            node = nodes[nodeIdx];
+            node = readNode(nodeIdx);
         }
     }
 #ifdef BODY_REFLECTIONS
