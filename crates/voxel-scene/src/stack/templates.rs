@@ -1,7 +1,7 @@
 //! Linked groups of entities. Source rows stay separate from authored
 //! scene rows. The composed stage owns the expanded rows and their bases,
 //! so a normal field edit needs neither file I/O nor a full recomposition.
-use super::{prepare, Stage};
+use super::{prepare, Stack, Stage};
 use crate::{IdText, Layer, LayerRef, Part, Record, RefTo, Registry, Role, Scene};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ pub struct TemplateMember {
     pub instance: IdText,
     pub local: IdText,
     pub file: Arc<PathBuf>,
-    pub(super) base: Record,
+    pub(crate) base: Record,
 }
 
 impl Stage {
@@ -40,6 +40,22 @@ impl Stage {
 
     pub(crate) fn instance_base(&self, row: usize) -> Option<&Record> {
         self.template_member(row).map(|m| &m.base)
+    }
+
+    /// An authored instance and its generated rows are contiguous in the
+    /// stage, even when an override reparents a member elsewhere.
+    pub(crate) fn owned_rows(&self, root: usize) -> impl Iterator<Item = usize> + '_ {
+        (root + 1..self.entities.len()).take_while(move |&i| self.file_rows[i] == usize::MAX)
+    }
+}
+
+impl Stack {
+    pub(crate) fn template_compiler<'a>(
+        &'a self,
+        stage: &Stage,
+        reg: &'a Registry,
+    ) -> Result<Compiler<'a>> {
+        Compiler::new(stage, &self.templates, reg)
     }
 }
 
@@ -212,7 +228,7 @@ impl Prototype {
     }
 }
 
-pub(super) struct Compiler<'a> {
+pub(crate) struct Compiler<'a> {
     reg: &'a Registry,
     files: &'a Sources,
     paths: HashMap<String, PathBuf>,
@@ -222,7 +238,7 @@ pub(super) struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(stage: &Stage, files: &'a Sources, reg: &'a Registry) -> Result<Self> {
+    pub(super) fn new(stage: &Stage, files: &'a Sources, reg: &'a Registry) -> Result<Self> {
         let mut paths = HashMap::new();
         if let Some(defs) = stage.defs.get(Template::NAME) {
             for (name, fields) in defs.iter() {
@@ -323,43 +339,44 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub fn expand_layer(
+    pub(crate) fn expand(
+        &mut self,
+        instance: &Record,
+        mut emit: impl FnMut(TemplateMember) -> Result<()>,
+    ) -> Result<()> {
+        let name = instance.from.as_deref().context("missing template link")?;
+        self.compile(name)?
+            .instantiate(&instance.id, self.reg, |base, local, file| {
+                emit(TemplateMember {
+                    instance: instance.id.clone(),
+                    local: local.clone(),
+                    file,
+                    base,
+                })
+            })
+    }
+
+    pub(super) fn expand_into(
         &mut self,
         stage: &mut Stage,
         li: usize,
-        layer: &Layer,
+        instance: &Record,
         away: &BTreeMap<IdText, usize>,
     ) -> Result<()> {
-        for instance in &layer.entities {
-            let Some(name) = &instance.from else { continue };
-            let prototype = self
-                .compile(name)
-                .with_context(|| format!("{} instance {}", layer.path.display(), instance.id))?;
-            prototype.instantiate(&instance.id, self.reg, |child, local, file| {
-                ensure!(
-                    !stage.rows.contains_key(&child.id.0) && !away.contains_key(&child.id),
-                    "template {name:?} at {} defines duplicate entity {}",
-                    file.display(),
-                    child.id
-                );
-                stage.members.insert(
-                    child.id.clone(),
-                    TemplateMember {
-                        instance: instance.id.clone(),
-                        local: local.clone(),
-                        file,
-                        base: child.clone(),
-                    },
-                );
-                stage.rows.insert(child.id.0.clone(), stage.entities.len());
-                stage.from.push(li);
-                // Members follow all authored records in this layer. They
-                // have a stage position but no entry in Layer::entities.
-                stage.file_rows.push(usize::MAX);
-                stage.entities.push(child);
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.expand(instance, |member| {
+            let child = &member.base;
+            ensure!(
+                !stage.rows.contains_key(&child.id.0) && !away.contains_key(&child.id),
+                "template at {} defines duplicate entity {}",
+                member.file.display(),
+                child.id
+            );
+            stage.rows.insert(child.id.0.clone(), stage.entities.len());
+            stage.from.push(li);
+            stage.file_rows.push(usize::MAX);
+            stage.entities.push(child.clone());
+            stage.members.insert(child.id.clone(), member);
+            Ok(())
+        })
     }
 }

@@ -69,3 +69,36 @@ unresolved local parents fail validation. A template can use other entity
 files through `File` layers. Define data shared between projects in a
 scene dependency. Source editing and automatic file watching are separate
 from these scene operations.
+
+## Large-scene check
+
+The CPU test duplicates the first gate with its overridden nested lamp,
+moves it and undoes the move, then undoes the copy. Each copy adds 14
+entities. It verifies entity and light counts after each round. The
+second command also removes and restores a gate half way through the
+scene. Run these with the optimized test profile.
+
+```sh
+LV_TEMPLATE_ROUNDS=200 cargo test -p voxel-scene --test templates time_instance_history -- --ignored --nocapture
+LV_TEMPLATE_LINKED=1 LV_TEMPLATE_ROOTS=7140 LV_TEMPLATE_ROUNDS=200 cargo test -p voxel-scene --test templates time_instance_history -- --ignored --nocapture
+```
+
+In the first test the original rebuild path took 335 ms median to copy
+and 334 ms median to undo, measured over ten rounds. After keeping
+generated rows adjacent to their owner and updating only affected
+components, the measurements below include 200 rounds after two warmups.
+The linked scene has 7,143 gates, each with an individually overridden
+light, and two other entities. Times exclude rendering and presentation.
+
+| Operation | 100,000 unrelated transforms, p99 ms | 100,004 entities in the linked scene, p99 ms |
+| --- | ---: | ---: |
+| Prepare the copy | 0.013 | 0.090 |
+| Apply the copy | 0.163 | 0.281 |
+| Move and undo | 0.148 | 0.196 |
+| Undo the copy | 0.026 | 0.087 |
+| Remove the middle gate | — | 1.712 |
+| Restore the middle gate | — | 1.692 |
+
+Incremental insertion and removal cover transforms, placed models, views
+and lights. Transactions with dependencies such as game-defined component
+references or unloaded places still use the full composer.

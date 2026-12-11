@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use voxel_ecs::ecs::{Entity, World};
 use voxel_ecs::id::Parent;
 
+mod batch;
 mod reparent;
+use batch::{Batch, Insert};
 
 type Saved = Vec<(Slot, Option<(usize, Was)>)>;
 
@@ -49,73 +51,6 @@ impl IndexedParts {
     }
 }
 
-enum Batch<'a> {
-    Insert(Vec<(usize, &'a Record)>),
-    Remove(Vec<&'a str>),
-}
-
-fn batch(change: &Change, file_len: usize) -> Option<Batch<'_>> {
-    match change {
-        Change::Add(record) => Some(Batch::Insert(vec![(file_len, record)])),
-        Change::Remove(id) => Some(Batch::Remove(vec![&id.0])),
-        Change::Group(items) if !items.is_empty() => match items[0] {
-            Change::Add(_) => items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| match item {
-                    Change::Add(record) => Some((file_len + i, record)),
-                    _ => None,
-                })
-                .collect::<Option<_>>()
-                .map(Batch::Insert),
-            Change::Remove(_) => items
-                .iter()
-                .map(|item| match item {
-                    Change::Remove(id) => Some(id.0.as_str()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()
-                .map(Batch::Remove),
-            _ => None,
-        },
-        Change::Restore(history) if !history.rows.is_empty() => {
-            if history.rows[0].1.is_none() {
-                return history
-                    .rows
-                    .iter()
-                    .map(|item| match item {
-                        (Slot::Entity(id), None) => Some(id.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Option<_>>()
-                    .map(Batch::Remove);
-            }
-            let mut add = Vec::with_capacity(history.rows.len());
-            for item in &history.rows {
-                let (Slot::Entity(id), Some((at, Was::Record(record)))) = item else {
-                    return None;
-                };
-                if *id != record.id.0 {
-                    return None;
-                }
-                add.push((*at, record));
-            }
-            add.sort_unstable_by_key(|&(at, _)| at);
-            // Out-of-order history may no longer have the original positions.
-            if add.windows(2).any(|p| p[0].0 == p[1].0)
-                || add
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (at, _))| *at > file_len + i)
-            {
-                return None;
-            }
-            Some(Batch::Insert(add))
-        }
-        _ => None,
-    }
-}
-
 impl Scene {
     fn unopposed(&self, layer: usize, name: &str) -> bool {
         self.stack.layers()[layer..]
@@ -128,15 +63,8 @@ impl Scene {
         change: &Change,
         layer: usize,
     ) -> Result<Option<Change>> {
-        let Some(file_len) = self
-            .stack
-            .layers()
-            .get(layer)
-            .map(|file| file.entities.len())
-        else {
-            return Ok(None);
-        };
-        if self.playing()
+        if layer >= self.stack.layers().len()
+            || self.playing()
             || self.stack.has_cli_field_overrides()
             || !self.stage.notes.is_empty()
             || !self.stack.live.over.entities.0.is_empty()
@@ -149,7 +77,7 @@ impl Scene {
         if let Some(result) = self.apply_parent(change, layer)? {
             return Ok(Some(result));
         }
-        let Some(batch) = batch(change, file_len) else {
+        let Some(batch) = batch::collect(change, &self.stack.layers()[layer]) else {
             return Ok(None);
         };
         if self.stack.places().any(|(_, place)| !place.resident) {
@@ -157,7 +85,7 @@ impl Scene {
         }
         let rows = match batch {
             Batch::Insert(add) => self.insert_records(layer, add)?,
-            Batch::Remove(remove) => self.remove_records(layer, remove)?,
+            Batch::Remove { names, history } => self.remove_records(layer, names, history)?,
         };
         let Some(rows) = rows else { return Ok(None) };
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
@@ -169,18 +97,18 @@ impl Scene {
         })))
     }
 
-    fn insert_records(
-        &mut self,
-        layer: usize,
-        add: Vec<(usize, &Record)>,
-    ) -> Result<Option<Saved>> {
+    fn insert_records(&mut self, layer: usize, insert: Insert<'_>) -> Result<Option<Saved>> {
+        let Some(mut extra) = insert.expand(self)? else {
+            return Ok(None);
+        };
+        let members = std::mem::take(&mut extra.members);
+        let (slots, add) = insert.stage_rows(self, layer, &extra);
         let mut names = HashMap::with_capacity(add.len());
         let mut ids = HashSet::with_capacity(add.len());
         let mut entries = Vec::with_capacity(add.len());
-        for (i, &(_, record)) in add.iter().enumerate() {
+        for (i, &(file_row, record)) in add.iter().enumerate() {
             let name = record.id.0.as_str();
-            if record.from.is_some()
-                || !self.indexed_record(record)
+            if !self.indexed_record(record)
                 || !self.unopposed(layer, name)
                 || self.stage.row(name).is_some()
                 || names.insert(name, i).is_some()
@@ -192,6 +120,7 @@ impl Scene {
                 return Ok(None);
             }
             entries.push(Added {
+                file_row,
                 record,
                 id,
                 parent: None,
@@ -270,45 +199,65 @@ impl Scene {
                 self.entities.insert(entity, Parent(parent));
             }
         }
-        let slots = Rows::new(add.iter().map(|&(at, _)| at));
-        slots.insert(
-            &mut self.stack.layer_mut(layer)?.entities,
-            add.iter().map(|&(_, r)| r.clone()),
-        );
-        self.stage.insert_rows(layer, &slots, &entries);
+        self.stage.insert_rows(layer, &slots, &entries, members);
+        let saved = insert.publish(self.stack.layer_mut(layer)?);
         self.splice_lights(true, lights);
         self.publish_list_delta(placements);
-        Ok(Some(
-            add.into_iter()
-                .map(|(_, r)| (Slot::Entity(r.id.0.clone()), None))
-                .collect(),
-        ))
+        Ok(Some(saved))
     }
 
-    fn remove_records(&mut self, layer: usize, names: Vec<&str>) -> Result<Option<Saved>> {
+    fn remove_records(
+        &mut self,
+        layer: usize,
+        names: Vec<&str>,
+        history: Option<HashSet<&str>>,
+    ) -> Result<Option<Saved>> {
         let mut rows = Vec::with_capacity(names.len());
+        let mut overrides = Vec::new();
         for name in names {
             let Some(row) = self.stage.row(name) else {
                 return Ok(None);
             };
             if self.stage.defining_row(row).0 != layer
                 || self.stage.template_member(row).is_some()
-                || self.stage.entities[row].from.is_some()
                 || !self.unopposed(layer, name)
-                || self.stage.referenced_entities.contains(&self.stage.id(row))
-                || !self.indexed_record(&self.stage.entities[row])
             {
                 return Ok(None);
             }
             rows.push(row);
+            if self.stage.entities[row].from.is_some() {
+                for member in self.stage.owned_rows(row) {
+                    let key = &self.stage.entities[member].id.0;
+                    if !self.unopposed(layer + 1, key) {
+                        return Ok(None);
+                    }
+                    if let Some(at) = self.stack.layers()[layer].over.entities.position(key) {
+                        if history
+                            .as_ref()
+                            .is_some_and(|expected| !expected.contains(key.as_str()))
+                        {
+                            return Ok(None);
+                        }
+                        overrides.push(at);
+                    }
+                    rows.push(member);
+                }
+            }
         }
+        if history.is_some_and(|expected| expected.len() != overrides.len()) {
+            return Ok(None);
+        }
+        overrides.sort_unstable();
         rows.sort_unstable();
         if rows.windows(2).any(|p| p[0] == p[1])
             || rows.iter().any(|&row| {
-                self.stage
-                    .child_rows(Some(row))
-                    .iter()
-                    .any(|child| rows.binary_search(child).is_err())
+                self.stage.referenced_entities.contains(&self.stage.id(row))
+                    || !self.indexed_record(&self.stage.entities[row])
+                    || self
+                        .stage
+                        .child_rows(Some(row))
+                        .iter()
+                        .any(|child| rows.binary_search(child).is_err())
             })
         {
             return Ok(None);
@@ -321,9 +270,15 @@ impl Scene {
             .filter(|&&row| stage.entities[row].parts.get(Light::NAME).is_some())
             .map(|&row| (stage.id(row), None))
             .collect();
-        let positions: Vec<_> = rows.iter().map(|&row| stage.defining_row(row).1).collect();
+        let positions: Vec<_> = rows
+            .iter()
+            .map(|&row| stage.defining_row(row).1)
+            .filter(|&at| at != usize::MAX)
+            .collect();
         let slots = Rows::new(positions.iter().copied());
-        let old = slots.take(&mut self.stack.layer_mut(layer)?.entities);
+        let file = self.stack.layer_mut(layer)?;
+        let old = slots.take(&mut file.entities);
+        let saved = Rows::new(overrides.iter().copied()).take(&mut file.over.entities.0);
         self.splice_lights(false, lights);
         self.publish_list_delta(placements);
         for &row in &rows {
@@ -344,6 +299,12 @@ impl Scene {
                         Some((at, Was::Record(record))),
                     )
                 })
+                .chain(
+                    overrides
+                        .into_iter()
+                        .zip(saved)
+                        .map(|(at, (key, edit))| (Slot::Over(key), Some((at, Was::Over(edit))))),
+                )
                 .collect(),
         ))
     }
@@ -427,7 +388,7 @@ impl Scene {
         };
         let (origin, file_row) = self.stage.defining_row(row);
         let record = &self.stage.entities[row];
-        if origin >= layer
+        if (origin > layer || origin == layer && self.stage.template_member(row).is_none())
             || self.stage.referenced_entities.contains(&self.stage.id(row))
             || !self.indexed_record(record)
         {
@@ -467,7 +428,12 @@ impl Scene {
                     layers[i].over.entities.get(name).and_then(|o| o.off)
                 }
             })
-            .unwrap_or_else(|| self.stage.instance_base(row).unwrap_or_else(|| &layers[origin].entities[file_row]).off);
+            .unwrap_or_else(|| {
+                self.stage
+                    .instance_base(row)
+                    .unwrap_or_else(|| &layers[origin].entities[file_row])
+                    .off
+            });
         let active = !resolved && self.stage.parents[row].is_none_or(|p| self.stage.in_use[p]);
         let mut changed = Vec::new();
         let mut lights = Vec::new();

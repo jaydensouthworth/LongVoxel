@@ -114,7 +114,7 @@ pub struct Stack {
 }
 
 impl OverRec {
-    fn apply_to(&self, record: &mut Record) {
+    pub(crate) fn apply_to(&self, record: &mut Record) {
         if let Some(name) = &self.name { record.name = name.clone(); }
         if let Some(parent) = &self.parent { record.parent = parent.clone(); }
         if let Some(off) = self.off { record.off = off; }
@@ -781,8 +781,11 @@ impl Stack {
                 stage.entities.push(record.clone());
                 stage.from.push(li);
                 stage.file_rows.push(file_row);
+                if record.from.is_some() {
+                    templates.expand_into(&mut stage, li, record, &away_entities)
+                        .with_context(|| format!("{} instance {}", layer.path.display(), record.id))?;
+                }
             }
-            templates.expand_layer(&mut stage, li, layer, &away_entities)?;
             for (id, change) in layer.over.entities.iter() {
                 let Some(row) = stage.row(id) else {
                     let away = away_entities.get(&IdText(id.to_string())).or_else(||

@@ -362,10 +362,8 @@ impl Scene {
                 // scene, laid over it)
                 // Inherited members have no physical rows to remove. Clean
                 // up only their overrides in this layer and live edits.
-                if self.stage.entity(&id.0).is_some_and(|r| r.from.is_some()) {
-                    let members: BTreeSet<_> = self.stage.entities().iter().enumerate().filter_map(|(i, r)| {
-                        self.stage.template_member(i).filter(|m| &m.instance == id).map(|_| r.id.0.clone())
-                    }).collect();
+                if let Some(root) = self.stage.row(&id.0).filter(|&i| self.stage.entities()[i].from.is_some()) {
+                    let members: BTreeSet<_> = self.stage.owned_rows(root).map(|i| self.stage.entities()[i].id.0.clone()).collect();
                     self.stack.live.over.entities.0.retain(|(key,_)| !members.contains(key));
                     self.stack.layer_mut(layer)?.over.entities.0.retain(|(key,_)| !members.contains(key));
                 }

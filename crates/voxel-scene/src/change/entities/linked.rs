@@ -14,14 +14,6 @@ impl Scene {
             .collect();
         // A member's parent can have been overridden. Its link still
         // belongs to the original instance even when parented outside it.
-        let mut selected: HashSet<_> = rows.iter().copied().collect();
-        for i in 0..entities.len() {
-            if let Some(member) = self.stage.template_member(i) {
-                if instances.contains(member.instance.0.as_str()) && selected.insert(i) {
-                    rows.push(i);
-                }
-            }
-        }
         // For a nested template copied on its own, choose that instance as
         // the outermost copied link. A normal member copied on its own can
         // be edited independently as an ordinary authored entity.
@@ -39,6 +31,24 @@ impl Scene {
             }
             None
         };
+        let mut selected: HashSet<_> = rows.iter().copied().collect();
+        let mut checked = HashSet::new();
+        for at in 0..rows.len() {
+            let row = rows[at];
+            if entities[row].from.is_none() {
+                continue;
+            }
+            let start = self.stage.template_member(row).map_or(row, |m| {
+                self.stage.row(&m.instance.0).expect("instance owner")
+            });
+            if checked.insert(start) {
+                for i in self.stage.owned_rows(start) {
+                    if owner(i).is_some() && selected.insert(i) {
+                        rows.push(i);
+                    }
+                }
+            }
+        }
         let mut ids = HashMap::new();
         for &i in &rows {
             if owner(i).is_none() {

@@ -157,6 +157,7 @@ impl<const ADD: bool> Shift<ADD> {
 #[derive(Clone, Copy)]
 pub(crate) struct Added<'a> {
     pub record: &'a Record,
+    pub file_row: usize,
     pub id: Id,
     pub parent: Option<Id>,
     pub pose: WorldTransform,
@@ -219,18 +220,35 @@ impl Stage {
         shift.sorted(&mut self.effects_rows);
     }
 
-    fn file_positions(&mut self, layer: usize, start: usize, first: usize) {
+    fn file_positions(&mut self, layer: usize, mut at: usize, first: usize) {
         let end = self.from.partition_point(|&owner| owner <= layer);
-        for (at, row) in self.file_rows[first..end].iter_mut().enumerate() {
-            if *row == usize::MAX { break; } // the layer's generated members follow authored records
-            *row = first - start + at;
+        for row in &mut self.file_rows[first..end] {
+            if *row != usize::MAX {
+                *row = at;
+                at += 1;
+            }
         }
     }
 
-    pub(crate) fn insert_rows(&mut self, layer: usize, file: &Rows, added: &[Added<'_>]) {
-        let start = self.from.partition_point(|&l| l < layer);
-        let slots = Rows::new(file.0.iter().map(|&at| start + at));
-        self.shift::<true>(&slots);
+    /// Before the next authored row or after the last member of this layer.
+    pub(crate) fn insertion_slot(&self, layer: usize, next: Option<&Record>) -> usize {
+        match next {
+            Some(row) => self.rows[&row.id.0],
+            None => self.from.partition_point(|&l| l <= layer),
+        }
+    }
+
+    pub(crate) fn insert_rows(
+        &mut self,
+        layer: usize,
+        slots: &Rows,
+        added: &[Added<'_>],
+        members: Vec<templates::TemplateMember>,
+    ) {
+        self.shift::<true>(slots);
+        for member in members {
+            self.members.insert(member.base.id.clone(), member);
+        }
         for (&row, item) in slots.0.iter().zip(added) {
             self.rows.insert(item.record.id.0.clone(), row);
             self.number_rows.insert(item.id, row);
@@ -240,7 +258,7 @@ impl Stage {
             added.iter().map(|item| item.record.clone()),
         );
         slots.insert(&mut self.from, std::iter::repeat_n(layer, added.len()));
-        slots.insert(&mut self.file_rows, file.0.iter().copied());
+        slots.insert(&mut self.file_rows, added.iter().map(|item| item.file_row));
         slots.insert(&mut self.ids, added.iter().map(|item| item.id));
         slots.insert(
             &mut self.parents,
@@ -250,7 +268,7 @@ impl Stage {
         );
         slots.insert(&mut self.placed, added.iter().map(|item| item.pose));
         slots.insert(&mut self.in_use, added.iter().map(|item| item.active));
-        self.file_positions(layer, start, slots.0[0]);
+        self.file_positions(layer, added[0].file_row, slots.0[0]);
         let mut effects = Vec::new();
         for (&row, item) in slots.0.iter().zip(added) {
             let siblings = match item.parent {
@@ -277,10 +295,11 @@ impl Stage {
 
     /// All descendants of each removed row must be part of the same batch.
     pub(crate) fn remove_rows(&mut self, layer: usize, slots: &Rows) {
-        let start = self.from.partition_point(|&l| l < layer);
         // Undoing an append only changes the immediate parents and roots.
         // No surviving entity gets a new row number.
         let first = slots.0[0];
+        let file_start = self.file_rows[first];
+        debug_assert_ne!(file_start, usize::MAX);
         let suffix = first + slots.0.len() == self.entities.len();
         if suffix {
             self.roots
@@ -301,6 +320,9 @@ impl Stage {
                 }
             }
             let id = self.id(row);
+            if self.file_rows[row] == usize::MAX {
+                self.members.remove(&self.entities[row].id);
+            }
             self.children.remove(&id);
             self.rows.remove(&self.entities[row].id.0);
             self.number_rows.remove(&id);
@@ -313,7 +335,7 @@ impl Stage {
         slots.discard(&mut self.placed);
         slots.discard(&mut self.in_use);
         self.shift::<false>(slots);
-        self.file_positions(layer, start, slots.0[0]);
+        self.file_positions(layer, file_start, first);
     }
 }
 

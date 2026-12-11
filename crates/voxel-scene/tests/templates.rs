@@ -298,6 +298,18 @@ fn cycles_duplicate_ids_invalid_links_and_failed_overrides_are_atomic() -> Resul
             over
         })
         .is_err());
+    // A shared string prefix does not let one instance override another.
+    let mut over = voxel_scene::Table::<voxel_scene::OverRec>::default();
+    over.entry("extra/glass").off = Some(true);
+    assert!(s
+        .apply(Change::Group(vec![
+            Change::AddInstance {
+                record: Record::new("test", "Bad").instance_of("gate"),
+                over,
+            },
+            Change::Add(Record::new("test/extra", "Extra").instance_of("lantern")),
+        ]))
+        .is_err());
     assert_eq!(s.stage(), &before);
     assert!(s.save()?.is_empty());
     fs::write(
@@ -396,19 +408,45 @@ fn time_instance_history_in_a_large_scene() -> Result<()> {
         .unwrap_or(120)
         .max(1);
     let mut rows = String::new();
+    let mut over = String::new();
+    let linked = std::env::var_os("LV_TEMPLATE_LINKED").is_some();
     for i in 0..n {
+        if linked {
+            writeln!(
+                rows,
+                r#"(id:"p{i}", from:"gate", parts:{{"Transform":(at:({}.,8.,31.))}}),"#,
+                i * 8 + 80
+            )?;
+            writeln!(over, r#""p{i}/lamp/light": (name: Some("L{i}")),"#)?;
+            continue;
+        }
         writeln!(
             rows,
             r#"(id:"p{i}", parts:{{"Transform":(at:({i}., 8., 31.))}}),"#
         )?;
     }
-    let scene = SCENE.replacen("entities: [", &format!("entities: [{rows}"), 1);
+    let scene = SCENE
+        .replacen("entities: [", &format!("entities: [{rows}"), 1)
+        .replacen(
+            "over: (entities: {",
+            &format!("over: (entities: {{{over}"),
+            1,
+        );
     fs::write(f.0.join("scene.ron"), scene)?;
     let mut s = f.open()?;
     s.voxels()?;
     let first = s.id("first").unwrap();
     let baseline = s.stage().entities().len();
-    let mut samples: [Vec<f64>; 4] = Default::default();
+    eprintln!(
+        "Scene has {baseline} entities, {} lights",
+        s.local_lights().1.len()
+    );
+    let middle = if linked {
+        Some(s.id(&format!("p{}", n / 2)).unwrap())
+    } else {
+        None
+    };
+    let mut samples: [Vec<f64>; 6] = Default::default();
     for i in 0..rounds + 2 {
         let t = Instant::now();
         let (change, id) = s.duplicate_branch(first)?;
@@ -427,16 +465,37 @@ fn time_instance_history_in_a_large_scene() -> Result<()> {
         let remove = t.elapsed();
         assert!(s.id(&name).is_none());
         assert_eq!(s.stage().entities().len(), baseline);
-        assert_eq!(s.local_lights().1.len(), 3);
+        assert_eq!(s.local_lights().1.len(), if linked { n + 3 } else { 3 });
+        let (delete, restore) = if let Some(root) = middle {
+            let t = Instant::now();
+            let undo = s.apply(s.delete_branch(root)?)?;
+            let delete = t.elapsed();
+            let t = Instant::now();
+            s.apply(undo)?;
+            (delete, t.elapsed())
+        } else {
+            Default::default()
+        };
         if i >= 2 {
-            for (times, value) in samples.iter_mut().zip([copy, add, motion, remove]) {
+            for (times, value) in samples
+                .iter_mut()
+                .zip([copy, add, motion, remove, delete, restore])
+            {
                 times.push(value.as_secs_f64() * 1000.);
             }
         }
     }
     for (times, name) in samples
         .iter_mut()
-        .zip(["plan", "copy", "move pair", "undo copy"])
+        .zip([
+            "plan",
+            "copy",
+            "move pair",
+            "undo copy",
+            "middle delete",
+            "middle restore",
+        ])
+        .take(if linked { 6 } else { 4 })
     {
         times.sort_by(f64::total_cmp);
         eprintln!(
@@ -445,5 +504,154 @@ fn time_instance_history_in_a_large_scene() -> Result<()> {
             times[99 * rounds / 100]
         );
     }
+    Ok(())
+}
+
+fn check_composition(s: &Scene) -> Result<()> {
+    let expected = s.stack().compose(s.registry())?;
+    assert_eq!(s.stage(), &expected);
+    let mut lights = Vec::new();
+    for (row, r) in expected.entities().iter().enumerate() {
+        let id = r.id.id()?;
+        let e = s.world().by_id(id).unwrap();
+        assert_eq!(
+            *s.world().get::<voxel_scene::WorldTransform>(e).unwrap(),
+            expected.placed(row)
+        );
+        assert_eq!(
+            s.world().get::<voxel_scene::Off>(e).is_none(),
+            expected.in_use(row)
+        );
+        let parent = s
+            .world()
+            .get::<voxel_scene::Parent>(e)
+            .map(|p| *s.world().get::<voxel_scene::Id>(p.0).unwrap());
+        assert_eq!(parent, r.parent.as_ref().map(|p| p.id().unwrap()));
+        if let Some(lamp) = expected.part::<Light>(r)? {
+            assert_eq!(s.typed::<Light>(id).unwrap().intensity, lamp.intensity);
+            if expected.in_use(row) {
+                lights.push((expected.placed(row).at, lamp.intensity));
+            }
+        }
+    }
+    assert_eq!(s.local_lights().1.len(), lights.len());
+    for (lamp, (pos, _)) in s.local_lights().1.iter().zip(lights) {
+        assert_eq!(lamp.position, pos);
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_instances_and_overrides_restore_in_order_and_keep_unrelated_handles() -> Result<()> {
+    let f = Fixture::new("scattered")?;
+    let mut s = f.open()?;
+    s.voxels()?;
+    let untouched = s.id("second/lamp/light").unwrap();
+    let handle = s.world().by_id(untouched).unwrap();
+    // Three owners have member overrides interleaved in the target file.
+    s.apply(set("third/lamp/light", "Light", "intensity", "19.0"))?;
+    s.apply(set("second/lamp/light", "Light", "intensity", "18.0"))?;
+    s.apply(set(
+        "first/lamp/glass",
+        "Transform",
+        "at",
+        "(-0.125,-0.81,0)",
+    ))?;
+    s.apply(s.reparent_branch(
+        s.id("third/lamp/light").unwrap(),
+        s.id("second/beam"),
+        ReparentMode::KeepWorld,
+    )?)?;
+    check_composition(&s)?;
+    let initial = s.stack().layers().to_vec();
+    let stage = s.stage().clone();
+    let remove = Change::Group(
+        ["third", "first"]
+            .map(|r| Change::Remove(IdText(r.into())))
+            .to_vec(),
+    );
+    let back = s.apply(remove)?;
+    check_composition(&s)?;
+    assert!(s.id("third/lamp/light").is_none());
+    assert_eq!(s.local_lights().1.len(), 1);
+    assert_eq!(s.world().by_id(untouched), Some(handle));
+    let redo = s.apply(back)?;
+    check_composition(&s)?;
+    assert_eq!(s.stack().layers(), initial);
+    assert_eq!(s.stage(), &stage);
+    let undo = s.apply(redo)?;
+    check_composition(&s)?;
+    s.apply(undo)?;
+    assert_eq!(s.world().by_id(untouched), Some(handle));
+    assert_eq!(s.stack().layers(), initial);
+    let off = s.apply(s.delete_branch(s.id("first/lamp").unwrap())?)?;
+    check_composition(&s)?;
+    assert_eq!(s.local_lights().1.len(), 2);
+    s.apply(off)?;
+    assert_eq!(s.stage(), &stage);
+    let (change, id) = s.duplicate_branch(s.id("third/lamp").unwrap())?;
+    let undo = s.apply(change)?;
+    let path = format!("{}/light", s.id_text(id).unwrap());
+    assert_eq!(
+        s.stage().entity(&path).unwrap().parent,
+        Some(IdText("second/beam".into()))
+    );
+    assert_eq!(lamp(&s, &path).intensity, 19.);
+    check_composition(&s)?;
+    s.apply(undo)?;
+    assert_eq!(s.stage(), &stage);
+    Ok(())
+}
+
+#[test]
+fn insertion_before_a_later_layer_and_mixed_history_match_fresh_composition() -> Result<()> {
+    let f = Fixture::new("multi")?;
+    fs::write(
+        f.0.join("under.ron"),
+        r#"(format:1,name:"under",role:Layer,
+        entities:[(id:"local",from:"gate"),(id:"sibling")])"#,
+    )?;
+    fs::write(
+        f.0.join("scene.ron"),
+        SCENE.replace("role: Scene,", "role: Scene, layers:[File(\"under.ron\")],"),
+    )?;
+    let mut s = f.open()?;
+    s.set_target(
+        s.stack()
+            .layers()
+            .iter()
+            .position(|l| l.name == "under")
+            .unwrap(),
+    )?;
+    let mut child = Record::new("late", "late");
+    child.parent = Some(IdText("new/lamp/glass".into()));
+    let mut over = voxel_scene::Table::<voxel_scene::OverRec>::default();
+    over.entry("lamp/light").name = Some("hello".into());
+    let before = s.stage().clone();
+    let undo = s.apply(Change::Group(vec![
+        Change::Add(child),
+        Change::AddInstance {
+            record: Record::new("new", "New").instance_of("blue-gate"),
+            over,
+        },
+        Change::Add(Record::new("extra", "extra").instance_of("lantern")),
+    ]))?;
+    check_composition(&s)?;
+    assert_eq!(s.stage().entity("new/lamp/light").unwrap().name, "hello");
+    let added = s.stage().clone();
+    let redo = s.apply(undo)?;
+    assert_eq!(s.stage(), &before);
+    s.apply(redo)?;
+    assert_eq!(s.stage(), &added);
+    let back = s.apply(s.delete_branch(s.id("new").unwrap())?)?;
+    assert!(s.id("late").is_none());
+    check_composition(&s)?;
+    s.apply(back)?;
+    assert_eq!(s.stage(), &added);
+    check_composition(&s)?;
+    s.save()?;
+    let reopened = f.open()?;
+    assert_eq!(reopened.id("late"), s.id("late"));
+    assert_eq!(at(&reopened, "late"), at(&s, "late"));
     Ok(())
 }
