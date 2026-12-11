@@ -25,6 +25,7 @@
 //! The example scenes open through the same reader. Both use authored
 //! definition and entity rows, with registered generators for terrain.
 
+pub mod import;
 pub mod builtin;
 pub mod change;
 pub mod effects;

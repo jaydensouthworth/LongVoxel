@@ -42,6 +42,7 @@ struct Args {
     /// `--scene <name|path>`: the scene to open - one of the project's by
     /// its name, or a scene file.
     scene: String,
+    import_vox: Option<std::path::PathBuf>,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
     /// (the streamer brings the detail there).
@@ -204,6 +205,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut a = Args {
+        import_vox: None,
         width: 2560,
         height: 1440,
         out: "out.png".into(),
@@ -304,6 +306,7 @@ fn parse_args() -> Args {
             "--out" => a.out = val().into(),
             "--frames" => a.frames = val().parse().unwrap(),
             "--scene" => a.scene = val(),
+            "--import-vox" => a.import_vox = Some(val().into()),
             "--pos" => a.pos = Some(vec3(val())),
             "--view-pos" => a.view_pos = Some(vec3(val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
@@ -3141,6 +3144,12 @@ fn main() -> Result<()> {
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
     alpine::physics_from(&project.root);
+    if let Some(recipe) = &args.import_vox {
+        let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;
+        let out = voxel_scene::import::vox(recipe, &stack, &code)?;
+        log::info!("wrote {}", out.display());
+        return Ok(());
+    }
     let variant = alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
         no_forest: args.no_forest, scene_forest: args.scene_forest };
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
