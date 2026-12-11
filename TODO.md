@@ -129,14 +129,19 @@ that go with how threads fall.
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
    authored changes took 17.00 µs p99 and transient previews took 15.12 µs p99.
-   These times cover the scene change on the CPU. The initial streamed upload
-   in the same 100,000-post scene reached 19.82 ms p99 on the rendering thread.
+   These times cover the scene change on the CPU. Moving copy preparation to
+   the worker reduced the 100,000-post upload p99 from 19.82 to 2.40 ms in
+   the quieter run. With concurrent builds, the repeat went from 9.21 to
+   7.51 ms. Both runs rebuilt the same 3,930 regions.
    A grouped brush
    stroke, undo and redo restore the packed near/far trees and saved bytes.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
    quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
-   voxel grid up close. The yard uses this path for walls, a post and a cairn.
+   voxel grid up close. The packed tree keeps painted materials on a vertical
+   wall even when the whole block is solid. The live repaint test compares
+   streamed material, colour and normal data with a fresh build.
+   The yard uses this path for walls, a post and a cairn.
    Alpine's procedural forest retains its block-aligned instance path.
    Check sight distance independently of travel distance. In clear air, a
    kilometre-wide authored landmark with an unobstructed view should change
@@ -176,11 +181,19 @@ that go with how threads fall.
    The Vulkan room test checks two receivers with independent blockers, a third
    receiver in the clear, cutoff radius and switching the lamp off. Results
    repeat with the room translated to world X = −2,000 km and
-   Z = +3,000 km. Emissive materials, cave and night scenes,
-   moving-body shadows and full-scene frame times with many lamps remain open.
-5. **UI and picking.** Build text, HUD, gizmos, debug drawing and selection
-   from the editor's pointer. Measure the UI on the fullscreen flight
-   against the same 250 fps minimum at the 1% low.
+   Z = +3,000 km. Scene materials now accept emission. A closed-room Vulkan
+   comparison shows an emitting ceramic panel directly and in water, and
+   its light on adjacent plaster. Closing a shutter removes the contribution.
+   Diffuse bounce rays reach 16 m. A single-voxel opening showed the emitter
+   directly but produced no measurable bounce on the tested plaster patch.
+   Cave and night scenes, mutual body shadows and full-scene timings with
+   many lights remain open.
+5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
+   world transform, plus visible corner marks around the selected entity.
+   Pointer picking observes the letterboxed viewport and occlusion and can
+   select a paused simulation body. See [viewer controls](docs/editor.md).
+   General HUD and debug drawing, interactive gizmos and the fullscreen
+   250 fps frame-time check with UI visible remain open.
 
 **Parallel work:** animated voxel and mesh characters, a character controller,
 gameplay collision queries, body reflections and mutual shadows, and audio.
