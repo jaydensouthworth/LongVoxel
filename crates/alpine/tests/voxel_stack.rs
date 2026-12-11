@@ -50,9 +50,12 @@ fn authored_layers_reproduce_the_original_hillside_at_all_detail_levels() -> any
     let mut reg = Registry::core();
     alpine::register(&mut reg);
     let file = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?.scene("alpine");
-    for (variant, expected) in [
-        (Variant::default(), 0xca10328d12abdab7),
+    // Original code-built stack (9df24e0), sampled on a fresh thread per variant.
+    // Reusing its thread across variants could carry ground-only columns into the forest.
+    for (name, variant, expected) in [
+        ("default", Variant::default(), 0xca10328d12abdab7),
         (
+            "no_forest",
             Variant {
                 no_forest: true,
                 ..Default::default()
@@ -60,26 +63,47 @@ fn authored_layers_reproduce_the_original_hillside_at_all_detail_levels() -> any
             0x190dffe37d8b33ae,
         ),
         (
+            "scene_forest",
             Variant {
                 scene_forest: true,
                 ..Default::default()
             },
-            0xfa4b36999381974e,
+            0x061fefcba4434093,
         ),
         (
+            "no_placed",
             Variant {
                 no_placed: true,
                 ..Default::default()
             },
-            0xa52c51ca01388b55,
+            0x2b6187f1b5c2db14,
         ),
     ] {
         let scene = alpine::open(&file, &reg, Overrides::default(), variant)?;
         let terrain = alpine::source(&scene)?.expect("Alpine terrain");
         let voxels = scene.voxels()?;
-        assert_eq!(signature(voxels.as_ref(), &terrain), expected);
+        assert_eq!(signature(voxels.as_ref(), &terrain), expected, "{name}");
     }
     Ok(())
+}
+
+#[test]
+fn ground_and_intrinsic_forest_keep_their_own_coarse_columns() {
+    use alpine::terrain::mat::{LEAF_DARK, LITTER};
+
+    let ground = AlpineSource::new(1337).ground_only();
+    let forest = AlpineSource::new(1337);
+    // This 16 m cell block has four samples above the ground in the original forest.
+    let sample = |source: &AlpineSource| {
+        let mut materials = [0; 64];
+        let mask = source.sample_block([481280, 20480, 491520], 256, &mut materials, &mut [0.; 3]);
+        (mask, [12, 28, 44, 60].map(|i| materials[i]))
+    };
+    let bare = (0xefff_efff_efff_efff, [0; 4]);
+    let wooded = (u64::MAX, [LEAF_DARK, LITTER, LEAF_DARK, LEAF_DARK]);
+    assert_eq!(sample(&ground), bare);
+    assert_eq!(sample(&forest), wooded);
+    assert_eq!(sample(&ground), bare);
 }
 
 #[test]
