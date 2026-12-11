@@ -35,7 +35,9 @@ impl Display {
                 "--floor needs zero or a finite target of at least 1 fps"
             );
             if fps == 0. {
-                settings.trace_rate = TraceRate::Quarter;
+                if settings.trace_rate == TraceRate::Adaptive {
+                    settings.trace_rate = TraceRate::Quarter;
+                }
             } else {
                 settings.trace_rate = TraceRate::Adaptive;
                 settings.target_fps = fps;
@@ -112,7 +114,8 @@ mod tests {
                 }
             );
         }
-        assert_eq!(resolve("--floor 0").unwrap().trace_rate, TraceRate::Quarter);
+        assert_eq!(resolve("--floor 0").unwrap().trace_rate, saved.trace_rate);
+        assert_eq!(resolve("--bench 2 --floor 0").unwrap().trace_rate, TraceRate::Quarter);
         for value in ["NaN", "-10", "inf", "0.1"] {
             assert!(resolve(&format!("--floor {value}")).is_err());
         }

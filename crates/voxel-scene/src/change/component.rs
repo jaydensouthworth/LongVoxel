@@ -1,5 +1,7 @@
-//! Update one resolved Transform and its descendants without rebuilding the other scene rows.
+//! Recompose a single authored component and construct its layer-aware inverse.
+//! Structural changes continue through the full composer.
 use super::*;
+use crate::effects::Light;
 
 type SavedRow = (Slot, Option<(usize, Was)>);
 
@@ -19,35 +21,35 @@ fn put_over(id: &str, rows: &mut Table<OverRec>, value: &Option<(usize, Was)>) {
             }
         }
         None => drop(rows.remove(id)),
-        _ => unreachable!("pose override"),
+        _ => unreachable!("component override"),
     }
 }
 
 // If another edit changed the rest of this row, the ordinary row restore also
 // has to update those components, their costs and any structural dependencies.
-fn only_pose(left: &Option<(usize, Was)>, right: &Option<(usize, Was)>) -> bool {
-    fn without_pose(value: &Option<(usize, Was)>) -> Option<Was> {
+fn only_component(left: &Option<(usize, Was)>, right: &Option<(usize, Was)>, kind: &str) -> bool {
+    fn without(value: &Option<(usize, Was)>, kind: &str) -> Option<Was> {
         match value {
             Some((_, Was::Record(row))) => {
                 let mut row = row.clone();
-                row.parts.remove(Transform::NAME);
+                row.parts.remove(kind);
                 Some(Was::Record(row))
             }
             Some((_, Was::Over(over))) => {
                 let mut over = over.clone();
-                over.parts.remove(Transform::NAME);
-                over.without.retain(|k| k != Transform::NAME);
+                over.parts.remove(kind);
+                over.without.retain(|k| k != kind);
                 (!over.is_empty()).then_some(Was::Over(over))
             }
             None => None,
-            _ => unreachable!("pose record"),
+            _ => unreachable!("component row"),
         }
     }
-    without_pose(left) == without_pose(right)
+    without(left, kind) == without(right, kind)
 }
 
 impl Scene {
-    fn pose_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
+    fn component_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
         let (origin, at) = self.stage.defining_row(row);
         let target = &self.stack.layers()[layer];
         let authored = if origin == layer {
@@ -70,12 +72,12 @@ impl Scene {
         ]
     }
 
-    fn put_pose_rows(&mut self, layer: usize, rows: &[SavedRow]) -> Result<()> {
+    fn put_component_rows(&mut self, layer: usize, rows: &[SavedRow]) -> Result<()> {
         for (slot, was) in rows {
             match slot {
                 Slot::Entity(_) => {
                     let Some((at, Was::Record(record))) = was else {
-                        unreachable!("pose definition")
+                        unreachable!("component definition")
                     };
                     self.stack.layer_mut(layer)?.entities[*at] = record.clone();
                 }
@@ -89,12 +91,12 @@ impl Scene {
         Ok(())
     }
 
-    pub(super) fn apply_transform(
+    pub(super) fn apply_component(
         &mut self,
         change: &Change,
         layer: usize,
     ) -> Result<Option<Change>> {
-        let name = match change {
+        let (name, kind) = match change {
             Change::Set {
                 target: Target::Entity(id),
                 kind,
@@ -104,9 +106,16 @@ impl Scene {
                 target: Target::Entity(id),
                 kind,
                 fields: Some(_),
-            } if self.reg.called(kind) == Transform::NAME => &id.0,
-            Change::Restore(restore) => match &restore.transform {
-                Some(name) => name,
+            } => {
+                let kind = match self.reg.called(kind) {
+                    Transform::NAME => Transform::NAME,
+                    Light::NAME => Light::NAME,
+                    _ => return Ok(None),
+                };
+                (&id.0, kind)
+            }
+            Change::Restore(restore) => match &restore.component {
+                Some((name, kind)) => (name, *kind),
                 None => return Ok(None),
             },
             _ => return Ok(None),
@@ -115,10 +124,7 @@ impl Scene {
             return Ok(None);
         };
         if self.stack.has_cli_field_overrides()
-            || self.stage.entities[row]
-                .parts
-                .get(Transform::NAME)
-                .is_none()
+            || self.stage.entities[row].parts.get(kind).is_none()
         {
             return Ok(None);
         }
@@ -127,7 +133,7 @@ impl Scene {
             return Ok(None);
         }
         self.stack.writable(layer)?;
-        let before = self.pose_rows(layer, row, name);
+        let before = self.component_rows(layer, row, name);
         let dirty = self.stack.dirty().contains(&layer);
         if let Change::Restore(restore) = change {
             // A moved or removed defining row needs the regular ordered restore.
@@ -137,7 +143,7 @@ impl Scene {
                 };
                 if matches!(slot, Slot::Entity(_))
                     && now.as_ref().map(|(p, _)| p) != saved.as_ref().map(|(p, _)| p)
-                    || !only_pose(now, saved)
+                    || !only_component(now, saved, kind)
                 {
                     return Ok(None);
                 }
@@ -145,33 +151,41 @@ impl Scene {
         }
         let edit = (|| -> Result<bool> {
             match change {
-                Change::Restore(restore) => self.put_pose_rows(layer, &restore.rows)?,
+                Change::Restore(restore) => self.put_component_rows(layer, &restore.rows)?,
                 _ => self.put(change, layer)?,
             }
-            let Some(fields) = self.stack.resolve_transform(&self.stage, row) else {
+            let Some(fields) = self.stack.resolve_component(&self.stage, row, kind) else {
                 return Ok(false);
             };
-            if self.stage.entities[row].parts.get(Transform::NAME) == Some(&fields) {
+            if self.stage.entities[row].parts.get(kind) == Some(&fields) {
                 return Ok(true);
             }
-            let pose: Transform = fields
-                .to()
-                .with_context(|| format!("the entity {name:?}, its Transform"))?;
-            // The typed row supplies defaults for fields removed by undo; the
-            // resolved row retains the author's exact field spelling and order.
-            self.update_part(row, &pose, &Fields::of(&pose)?)?;
-            *self.stage.entities[row].parts.entry(Transform::NAME) = fields;
+            // Defaults clear fields absent after undo. Keep the resolved row's original
+            // spelling and order for subsequent layer operations and inspection.
+            if kind == Light::NAME {
+                let light: Light = fields
+                    .to()
+                    .with_context(|| format!("the entity {name:?}, its Light"))?;
+                light.at(self.stage.placed(row).at).validate()?;
+                self.update_part(row, &light, &Fields::of(&light)?)?;
+            } else {
+                let pose: Transform = fields
+                    .to()
+                    .with_context(|| format!("the entity {name:?}, its Transform"))?;
+                self.update_part(row, &pose, &Fields::of(&pose)?)?;
+            }
+            *self.stage.entities[row].parts.entry(kind) = fields;
             Ok(true)
         })();
         if !matches!(edit, Ok(true)) {
             // put() can fail before marking a read-only layer dirty.
-            if self.pose_rows(layer, row, name) != before {
-                self.put_pose_rows(layer, &before)?;
+            if self.component_rows(layer, row, name) != before {
+                self.put_component_rows(layer, &before)?;
             }
             self.stack.set_dirty(layer, dirty);
             return edit.map(|_| None);
         }
-        let after = self.pose_rows(layer, row, name);
+        let after = self.component_rows(layer, row, name);
         let rows = before
             .into_iter()
             .zip(after)
@@ -181,7 +195,7 @@ impl Scene {
             session: self.stack.session_id(),
             layer,
             rows,
-            transform: Some(name.clone()),
+            component: Some((name.clone(), kind)),
         })))
     }
 }

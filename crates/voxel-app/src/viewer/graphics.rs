@@ -55,6 +55,9 @@ impl App {
         self.editor.cancel_drag();
         self.input.clear();
         self.jump_pressed = false;
+        if let Some(w) = &self.window {
+            self.cfg.display.settings.fullscreen = w.fullscreen().is_some();
+        }
         self.editor.show_graphics(
             self.cfg.display.settings,
             self.locked,
@@ -78,13 +81,10 @@ impl App {
                     .preferences
                     .as_ref()
                     .context("No user configuration directory")
-                    .and_then(|path| self.cfg.display.settings.save(path));
+                    .and_then(|path| self.cfg.display.settings.save(path).map(|()| path));
                 let message = match result {
-                    Ok(()) => {
-                        log::info!(
-                            "saved graphics preferences to {}",
-                            self.cfg.display.preferences.as_ref().unwrap().display()
-                        );
+                    Ok(path) => {
+                        log::info!("saved graphics preferences to {}", path.display());
                         "Saved for next launch".to_owned()
                     }
                     Err(e) => {
@@ -94,7 +94,12 @@ impl App {
                 };
                 self.editor.graphics_status(message);
             }
-            Change(settings) => self.apply_graphics(settings),
+            Change(settings) => {
+                if settings.trace_rate != self.cfg.display.settings.trace_rate {
+                    self.cycle_adaptive = settings.trace_rate == TraceRate::Adaptive;
+                }
+                self.apply_graphics(settings);
+            }
         }
     }
 

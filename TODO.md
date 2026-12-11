@@ -208,6 +208,12 @@ that go with how threads fall.
    its light on adjacent plaster. Closing a shutter removes the contribution.
    Diffuse bounce rays reach 16 m. A single-voxel opening showed the emitter
    directly but produced no measurable bounce on the tested plaster patch.
+   In the editor the Light component accepts intensity, radius and colour,
+   including overrides of inherited values. A fixed patch of floor changed
+   from black to red, back to black on undo, and to blue after a colour
+   edit. Two floor patches reproduced their saved lighting on reopen.
+   At 100,000 entities a field change, undo and inspector refresh took
+   0.145 ms p99 on the CPU. [Light controls](docs/editor.md).
    Cave and night scenes, body shadows from local lights and full-scene
    timings with many lights remain open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
@@ -277,11 +283,28 @@ unsupported crossings, signed ±204.8 km endpoints and replanning after
 an edit or undo. The 29-node release search took 0.566 ms p99 warm.
 Four-node slices took 0.104 ms p99. [Navigation guide](docs/navigation.md).
 
-A game loop outside the test viewer and graphics settings remain open.
+**Game loop.** A game host can advance the authored scene at its fixed
+simulation tick, queue inputs for particular ticks and present interpolated
+poses between updates. The headless walking game ran the same eight inputs
+and 120 simulation ticks at host rates of 30, 60, 144, 250 and 1,000 Hz.
+Both the falling crate and player ended in the same poses. At 250 Hz the
+CPU p99 for a fixed update with a moving crate was 0.059 ms across 16
+fresh sessions. [Game loop and sample command](docs/game-loop.md).
+
+**Graphics settings.** F2 opens project and player display settings in
+play and edit mode. Trace rate, adaptive fps target, presentation mode
+and fullscreen can be changed while the scene runs. Benchmarks use the
+project defaults and command-line overrides. [Graphics controls](docs/editor.md#graphics-settings).
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** The fixed-quarter
+- **250 fps 1% low at 1440p at the best picture.** The latest native
+  fixed-quarter Alpine Play flights on `4a1991c` measured 237.85 and
+  230.44 fps at the 1% low. The matched controls measured 236.22 and
+  226.87 fps. Reusing the completed render fence increased the interval
+  between recurring driver stalls from 170–171 to 204–205 draws.
+  [Native comparison](tools/measure/README.md#native-desktop-frame-times-after-the-presentation-change).
+  The earlier fixed-quarter
   Alpine flights on `9e8e0af` measured 234/235 fps in play and 232/201 fps
   with the inspector open. Across the four runs, 84 of the 137 slowest
   paired wall intervals spent at least 0.5 ms inside the presentation call

@@ -36,6 +36,10 @@ Click **Entities** or press **H** to browse the composed scene, including camera
 
 An entity without visible geometry opens its components. For a placed model or simulated body, **Components** or **C** switches between component fields and its world transform. The component inspector shows the parent ID, defining scene file and composed field values, including defaults and stronger layer overrides. Use the chevrons or left/right keys to change component and scroll for additional fields. **H** returns to the selected entity’s siblings.
 
+To edit a point light, select its **Light** component and click the colour, intensity or radius. The field editor shows the file that will receive the change. Type a value and click **Apply** or press **Enter**. The paused viewport updates its lighting. **Esc** discards the draft. Intensity is linear irradiance at one metre and zero switches the light off. Radius is a positive distance in metres. Colour accepts three non-negative linear RGB values (for example `1, 0.4, 0.1`) or an sRGB hex value such as `#FF8844`.
+
+Each applied field takes one undo step. **Ctrl+S** saves the current layer’s opinion. Editing a light inherited from another file preserves its definition there. If a stronger layer already supplies the field, the inspector identifies that after applying the edit and continues displaying the composed value.
+
 Terrain, voxel edits, and nearer objects occlude a selection. Click empty space to clear it. Press **Tab** to resume the viewer, or **Esc** to resume with the pointer released.
 
 The arrow keys translate the selected entity along world X (left/right) and Z (up/down). Page Up and Page Down move it along Y. Each press moves one scene voxel. Hold Shift for 1 m. These edits change the authored transform, including when the selected body has moved in the simulation.
@@ -53,3 +57,20 @@ The list includes models inherited from other scene files. For example, open `ya
 **Layer** chooses the manual placement layer when the scene defines several. **File** shows which scene file will receive the entity. Each placement receives a persistent ID and takes one undo step. Press **Ctrl+S** to write it. In a procedural-only scene, click **Create placement layer**, then choose a model from the list. Creating the layer and placing the model are separate undo steps. Existing painted voxels continue to override placed models.
 
 For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The inspector and outlined voxel bounds preview the result. Release to apply one edit, or press Escape to cancel.
+
+## Graphics settings
+
+Press **F2** in play or edit mode. Click the arrows beside a setting to change it immediately. On the keyboard, use Up and Down to select a row and Left and Right to change it. **Esc** or **F2** closes the panel. **Save for next launch** writes the displayed choices to your user configuration. Closing without saving keeps them for the current session. In play mode, a project binding on F2 takes precedence. The panel is also available from edit mode.
+
+**Pixels traced per frame** selects every pixel, a fixed fraction from 1/2 to 1/16, or adaptive tracing. Adaptive tracing adjusts between 1/4, 1/8 and 1/16 using measured frame times. Its fps target is adjustable in steps of ten. **Presentation** requests uncapped output, Mailbox or VSync. The panel shows the active Vulkan mode. Uncapped tries Immediate, then Mailbox, then FIFO. Mailbox falls back to FIFO when the display requires it. **Window** switches between windowed and borderless fullscreen.
+
+A project can supply its initial values in `project.ron`. For example, this project requests quarter-rate tracing with Mailbox.
+
+```ron
+(format: 1, name: "my-game", cache: ".cache", scenes: "scenes",
+ graphics: (trace_rate: Quarter, target_fps: 250.0, presentation: Mailbox, fullscreen: false))
+```
+
+Projects without a graphics section keep the existing defaults of adaptive tracing at a 280 fps target, uncapped presentation and a window. Saved preferences are stored under `$XDG_CONFIG_HOME/longvoxel/<project-key>/graphics.ron`, or `~/.config/longvoxel/<project-key>/graphics.ron`. The key identifies the project's canonical folder. The viewer logs the full path on save.
+
+A launch flag overrides its corresponding setting. Use `--no-cb` for every pixel, `--half`, `--quarter`, `--eighth` or `--sixteenth` for a fixed fraction, or `--floor 250` for adaptive tracing. `--fullscreen` and `--windowed` override the window mode. Timed `--bench` flights use the project defaults and explicit flags, so personal preferences do not affect benchmark comparisons.
