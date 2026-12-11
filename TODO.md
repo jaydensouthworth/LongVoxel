@@ -137,6 +137,11 @@ that go with how threads fall.
    negative world coordinates. Compare against the same view without it.
    Approach it, check fine detail, edit it, leave, reopen the scene and
    verify the edited skyline again. Cover voxel edits and placed models.
+   Voxel edits pass the signed 204.8 km Vulkan check. Each 512 m wide,
+   1,024 m tall test tower changes 22 pixels in a 4 by 6 pixel rectangle
+   on the 1440p skyline. The arrival check resolves its 6.25 cm opening.
+   A live edit and Stop update the far buffers while the camera stays
+   still. Disk persistence and distant placed models are still pending.
    The six-kilometre wall test below exercises detailed-tree LOD only.
 3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
    provide a direct mesh path for low-poly characters. Generate coarse
