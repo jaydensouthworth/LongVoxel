@@ -1403,6 +1403,7 @@ impl App {
                 self.editor.refresh(&self.scene, self.live.as_ref())?;
                 self.editor
                     .update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+                self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                 self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                 self.editor
                     .record(d, cb, swap_img, slot, swap.format, &setup.camera, shown_at)?;
@@ -1736,16 +1737,20 @@ impl App {
         }
     }
 
-    fn select_pointer(&mut self) -> Result<()> {
+    fn select_pointer(&mut self) -> Result<bool> {
         let Some(swap) = self.swap.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(renderer) = self.renderer.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let shown = shown_area(renderer.width, renderer.height, swap.extent);
-        self.editor
-            .click(&self.scene, self.live.as_ref(), &self.cam, shown)
+        self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+        if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
+            return Ok(changed);
+        }
+        self.editor.click(&self.scene, self.live.as_ref(), &self.cam, shown)?;
+        Ok(false)
     }
 
     fn set_locked(&mut self, lock: bool) {
@@ -1876,7 +1881,7 @@ impl ApplicationHandler for App {
         } else {
             self.set_locked(true);
         }
-        log::info!("Tab toggles edit mode. Click an object to inspect its transform.");
+        log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens the asset list.");
         log::info!("controls: WASD + mouse, F6 toggles walking, Space jumps while walking, Space/C fly up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
     }
 
@@ -1904,7 +1909,7 @@ impl ApplicationHandler for App {
                             }
                             if self.editor.active {
                                 if code == KeyCode::Escape {
-                                    if event.repeat || self.editor.cancel_drag() {
+                                    if event.repeat || self.editor.cancel_drag() || self.editor.cancel_assets() {
                                         return;
                                     }
                                     let _ = self.set_editor(false);
@@ -2098,9 +2103,8 @@ impl ApplicationHandler for App {
             } => {
                 if self.editor.active {
                     if button == winit::event::MouseButton::Left {
-                        if let Err(e) = self.select_pointer() {
-                            log::warn!("selection: {e:#}");
-                        }
+                        let result = self.select_pointer();
+                        self.finish_editor_change(result);
                     }
                 } else if !self.locked {
                     self.set_locked(true);
@@ -2114,7 +2118,14 @@ impl ApplicationHandler for App {
                 let result = self.editor.release_drag(&mut self.scene);
                 self.finish_editor_change(result);
             }
-            WindowEvent::MouseWheel { delta, .. } if !self.editor.active => {
+            WindowEvent::MouseWheel { delta, .. } if self.editor.active => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(p) => p.y,
+                };
+                if y != 0. { self.editor.scroll_assets(if y > 0. { -1 } else { 1 }); }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,

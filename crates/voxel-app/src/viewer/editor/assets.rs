@@ -1,0 +1,854 @@
+//! Scene model palette and a true-voxel surface preview. A click authors one entity.
+use super::{
+    area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, SELECT_M, WIDTH,
+};
+use anyhow::{ensure, Context, Result};
+use ash::vk;
+use glam::DVec3;
+use voxel_engine::source::PrefabGrid;
+use voxel_scene::{
+    file::Record,
+    kinds::{LayerDef, LayerIs, ModelDef, Placed, PlacementBy, Transform},
+    Change, Fields, IdText, Part,
+};
+use winit::keyboard::{KeyCode, ModifiersState};
+
+const FIRST_ROW: f32 = 92.;
+const ROW: f32 = 23.;
+const ROWS: usize = 5;
+pub(super) const PREVIEW_COLOR: [u8; 3] = [106, 232, 205];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Query {
+    cursor: [f64; 2],
+    camera: DVec3,
+    angles: [f32; 3],
+    view: Rect,
+    panel: Rect,
+    revision: u64,
+    bodies: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Preview {
+    at: DVec3,
+    bounds: Bounds,
+}
+
+pub(super) struct Palette {
+    names: Vec<String>,
+    members: Vec<(String, PrefabGrid)>,
+    chosen: Option<(String, PrefabGrid)>,
+    layers: Vec<String>,
+    layer: usize,
+    source: String,
+    offset: usize,
+    preview: Option<Preview>,
+    queried: Option<Query>,
+}
+impl Palette {
+    fn open(scene: &Scene) -> Result<Self> {
+        let names = scene
+            .stage()
+            .defs_of::<ModelDef>()?
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        let layers: Vec<_> = scene
+            .stage()
+            .defs_of::<LayerDef>()?
+            .into_iter()
+            .filter_map(|(name, l)| {
+                matches!(
+                    l.is,
+                    LayerIs::Placed {
+                        by: PlacementBy::List,
+                        ..
+                    }
+                )
+                .then(|| name.to_owned())
+            })
+            .collect();
+        let layer = layers.len().saturating_sub(1);
+        let target = &scene.stack().layers()[scene.stack().target()];
+        let source = target
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            names,
+            members: vec![],
+            chosen: None,
+            layers,
+            layer,
+            source,
+            offset: 0,
+            preview: None,
+            queried: None,
+        })
+    }
+    fn count(&self) -> usize {
+        if self.members.is_empty() {
+            self.names.len()
+        } else {
+            self.members.len()
+        }
+    }
+    fn scroll(&mut self, delta: isize) {
+        self.offset = self
+            .offset
+            .saturating_add_signed(delta)
+            .min(self.count().saturating_sub(1));
+    }
+    fn choose(&mut self, scene: &Scene, index: usize) -> Result<()> {
+        if !self.members.is_empty() {
+            self.chosen = self.members.get(index).cloned();
+        } else if let Some(name) = self.names.get(index) {
+            let mut members = scene.placement_models(name)?;
+            ensure!(!members.is_empty(), "Model set {name} has no members");
+            if members.len() == 1 {
+                self.chosen = members.pop();
+            } else {
+                self.members = members;
+                self.offset = 0;
+            }
+        }
+        self.preview = None;
+        self.queried = None;
+        Ok(())
+    }
+    pub(super) fn clear_query(&mut self) {
+        self.queried = None;
+        self.preview = None;
+    }
+    pub(super) fn bounds(&self) -> Option<Bounds> {
+        self.preview.map(|p| p.bounds)
+    }
+
+    pub(super) fn panel(&self, scale: f64, notice: Option<&str>, reload: bool) -> Panel {
+        let height = if reload || self.layers.is_empty() {
+            115
+        } else if self.chosen.is_some() {
+            108
+        } else {
+            220
+        };
+        let size = [WIDTH, height].map(|x| (x as f64 * scale).ceil() as u32);
+        let mut panel = Panel {
+            rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
+            size,
+            scale,
+        };
+        panel.text(15., 8., 17., "Assets", ACCENT);
+        panel.text(260., 8., 14., "A  Close assets", [190, 205, 211]);
+        if self.layers.is_empty() || reload {
+            if reload {
+                panel.text(15., 35., 16., "Placement layer created.", [234, 242, 240]);
+                panel.text(
+                    15.,
+                    61.,
+                    15.,
+                    "Ctrl+S to save, then reopen the scene.",
+                    PREVIEW_COLOR,
+                );
+            } else {
+                panel.text(
+                    15.,
+                    33.,
+                    16.,
+                    "This scene needs a manual placement layer.",
+                    [234, 242, 240],
+                );
+                panel.text(15., 62., 16., "+ Create placement layer", PREVIEW_COLOR);
+            }
+        } else if let Some((model, _)) = &self.chosen {
+            panel.text(15., 32., 17., model, [239, 244, 242]);
+            panel.text(
+                15.,
+                57.,
+                15.,
+                "Click a voxel surface to place. Esc cancels.",
+                PREVIEW_COLOR,
+            );
+            panel.text(
+                15.,
+                81.,
+                13.,
+                &format!("Layer   {}", self.layers[self.layer]),
+                [171, 188, 194],
+            );
+        } else {
+            panel.text(
+                15.,
+                34.,
+                14.,
+                &format!(
+                    "Layer   {}{}",
+                    self.layers[self.layer],
+                    if self.layers.len() > 1 { "   ›" } else { "" }
+                ),
+                PREVIEW_COLOR,
+            );
+            panel.text(
+                15.,
+                55.,
+                13.,
+                &format!("File   {}", self.source),
+                [176, 191, 197],
+            );
+            panel.text(
+                15.,
+                74.,
+                13.,
+                if self.members.is_empty() {
+                    "Models"
+                } else {
+                    "‹   Model set"
+                },
+                ACCENT,
+            );
+            if self.count() > ROWS {
+                panel.text(229., 72., 14., "‹ Prev     Next ›", [196, 212, 218]);
+            }
+            if self.count() == 0 {
+                panel.text(
+                    15.,
+                    FIRST_ROW,
+                    15.,
+                    "No model definitions in this scene.",
+                    [196, 205, 209],
+                );
+            }
+            for (i, index) in (self.offset..self.count()).take(ROWS).enumerate() {
+                let name = if self.members.is_empty() {
+                    &self.names[index]
+                } else {
+                    &self.members[index].0
+                };
+                panel.text(15., FIRST_ROW + i as f32 * ROW, 16., name, [242, 245, 243]);
+            }
+        }
+        if let Some(note) = notice {
+            panel.text(15., height as f32 - 18., 12., note, ACCENT);
+        }
+        panel
+    }
+
+    fn pose(
+        &self,
+        scene: &Scene,
+        live: Option<&Live>,
+        camera: &Camera,
+        view: Rect,
+        pixel: [f64; 2],
+    ) -> Result<Option<Preview>> {
+        let Some((_, grid)) = &self.chosen else {
+            return Ok(None);
+        };
+        let Some(dir) = ray(camera, view, pixel) else {
+            return Ok(None);
+        };
+        // A nearer, paused simulation body covers the static geometry behind it.
+        let reach = live
+            .and_then(|l| l.pick_editor_body(camera.pos, dir, SELECT_M))
+            .map_or(SELECT_M, |(hit, _, _)| hit.distance);
+        let Some(hit) = scene.surface_hit(camera.pos.into(), dir.into(), reach)? else {
+            return Ok(None);
+        };
+        Ok(Preview::on_surface(
+            *grid,
+            scene.frame().voxel_m,
+            camera.pos + dir * hit.distance_m,
+            dir,
+            hit,
+        ))
+    }
+}
+
+impl Preview {
+    fn on_surface(
+        grid: PrefabGrid,
+        voxel: f64,
+        position: DVec3,
+        dir: DVec3,
+        hit: voxel_engine::ray::VoxelHit<()>,
+    ) -> Option<Self> {
+        // An edge hit can carry two faces. Take the most front-facing one, breaking ties in XYZ order.
+        let mut face = None;
+        for axis in 0..3 {
+            if hit.entry_normal[axis] != 0
+                && face.is_none_or(|old: usize| dir[axis].abs() > dir[old].abs())
+            {
+                face = Some(axis);
+            }
+        }
+        let a = face?;
+        let point = position / voxel;
+        let size = DVec3::from_array(grid.size.map(f64::from));
+        let mut corner = (point - size * 0.5 + DVec3::splat(0.5)).floor();
+        corner[a] = hit.voxel[a] as f64
+            + if hit.entry_normal[a] > 0 {
+                1.
+            } else {
+                -size[a]
+            };
+        Some(Preview {
+            at: (corner + DVec3::from(grid.pivot)) * voxel,
+            bounds: Bounds {
+                lo: (corner * voxel).into(),
+                hi: ((corner + size) * voxel).into(),
+            },
+        })
+    }
+}
+
+impl Editor {
+    pub(super) fn toggle_assets(&mut self, scene: &Scene) -> Result<()> {
+        if self.palette.is_some() {
+            self.palette = None;
+        } else {
+            self.cancel_drag();
+            self.palette = Some(Palette::open(scene)?);
+        }
+        self.status(None);
+        Ok(())
+    }
+    pub fn cancel_assets(&mut self) -> bool {
+        if self.palette.take().is_none() {
+            return false;
+        }
+        self.status(None);
+        true
+    }
+    pub fn scroll_assets(&mut self, lines: isize) {
+        if let Some(p) = &mut self.palette {
+            if p.chosen.is_none() {
+                p.scroll(lines);
+                self.picture = None;
+            }
+        }
+    }
+    pub(super) fn asset_key(
+        &mut self,
+        scene: &mut Scene,
+        code: KeyCode,
+        mods: ModifiersState,
+    ) -> Result<Option<bool>> {
+        if !self.active {
+            return Ok(None);
+        }
+        if code == KeyCode::KeyA && mods.is_empty() {
+            self.toggle_assets(scene)?;
+            return Ok(Some(false));
+        }
+        let Some(p) = &mut self.palette else {
+            return Ok(None);
+        };
+        if mods.control_key() {
+            return Ok(None);
+        }
+        if p.chosen.is_none() {
+            match code {
+                KeyCode::ArrowDown => p.scroll(1),
+                KeyCode::ArrowUp => p.scroll(-1),
+                KeyCode::PageDown => p.scroll(ROWS as isize),
+                KeyCode::PageUp => p.scroll(-(ROWS as isize)),
+                KeyCode::Enter if !p.layers.is_empty() && !self.reload_for_layer => {
+                    p.choose(scene, p.offset)?
+                }
+                _ => {}
+            }
+            self.picture = None;
+        }
+        Ok(Some(false))
+    }
+
+    pub fn update_asset_preview(
+        &mut self,
+        scene: &Scene,
+        live: Option<&Live>,
+        camera: &Camera,
+        shown: vk::Rect2D,
+    ) -> Result<()> {
+        let Some(p) = &mut self.palette else {
+            return Ok(());
+        };
+        let (Some(_), Some(panel), Some(cursor)) = (&p.chosen, &self.picture, self.cursor) else {
+            p.clear_query();
+            return Ok(());
+        };
+        let view = area(shown);
+        let panel = panel.rect(view);
+        let key = Query {
+            cursor,
+            camera: camera.pos,
+            angles: [camera.yaw, camera.pitch, camera.fov_y],
+            view,
+            panel,
+            revision: scene.voxels()?.revision(),
+            bodies: live.map_or(0, Live::editor_snapshot_id),
+        };
+        if p.queried == Some(key) {
+            return Ok(());
+        }
+        p.preview = if panel.holds(cursor) {
+            None
+        } else {
+            p.pose(scene, live, camera, view, cursor)?
+        };
+        p.queried = Some(key);
+        Ok(())
+    }
+
+    /// Returns Some when the palette has consumed the click. A successful placement is one history item.
+    pub fn asset_click(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+        camera: &Camera,
+        shown: vk::Rect2D,
+    ) -> Result<Option<bool>> {
+        if !self.active {
+            return Ok(None);
+        }
+        let (Some(cursor), Some(picture)) = (self.cursor, self.picture.as_ref()) else {
+            return Ok(None);
+        };
+        let view = area(shown);
+        let panel = picture.rect(view);
+        if panel.holds(cursor) {
+            let x = (cursor[0] - f64::from(panel.x)) / picture.scale;
+            let y = (cursor[1] - f64::from(panel.y)) / picture.scale;
+            if self.palette.is_none() {
+                if (83.0..178.0).contains(&x) && y < 29. {
+                    self.toggle_assets(scene)?;
+                }
+                return Ok(Some(false));
+            }
+            if x >= 247. && y < 29. {
+                self.cancel_assets();
+                return Ok(Some(false));
+            }
+            let p = self.palette.as_mut().unwrap();
+            if self.reload_for_layer {
+                return Ok(Some(false));
+            }
+            if p.layers.is_empty() {
+                if (55.0..86.0).contains(&y) {
+                    let known = scene.stage().defs_of::<LayerDef>()?;
+                    let mut name = "placements".to_owned();
+                    for i in 2.. {
+                        if !known.iter().any(|(n, _)| *n == name) {
+                            break;
+                        }
+                        name = format!("placements-{i}");
+                    }
+                    let layer = LayerDef {
+                        is: LayerIs::Placed {
+                            models: vec![],
+                            by: PlacementBy::List,
+                        },
+                    };
+                    self.apply_edit(
+                        scene,
+                        Change::Define {
+                            kind: LayerDef::NAME.into(),
+                            name: name.clone(),
+                            fields: Fields::of(&layer)?,
+                        },
+                    )?;
+                    self.created_layer = Some(name);
+                    self.refresh_asset_layers(scene)?;
+                    return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+            if p.chosen.is_none() {
+                if (29.0..55.0).contains(&y) {
+                    p.layer = (p.layer + 1) % p.layers.len();
+                } else if (68.0..f64::from(FIRST_ROW)).contains(&y) {
+                    if x < 185. && !p.members.is_empty() {
+                        p.members.clear();
+                        p.offset = 0;
+                    } else if p.count() > ROWS && x >= 215. {
+                        p.scroll(if x < 287. {
+                            -(ROWS as isize)
+                        } else {
+                            ROWS as isize
+                        });
+                    }
+                } else if y >= f64::from(FIRST_ROW) {
+                    let row = ((y - f64::from(FIRST_ROW)) / f64::from(ROW)).floor() as usize;
+                    if row < ROWS {
+                        p.choose(scene, p.offset + row)?;
+                    }
+                }
+                self.status(None);
+            }
+            return Ok(Some(false));
+        }
+        let Some(p) = &self.palette else {
+            return Ok(None);
+        };
+        if !view.holds(cursor) {
+            return Ok(Some(false));
+        }
+        let Some((model, _)) = &p.chosen else {
+            return Ok(Some(false));
+        };
+        let Some(preview) = p.pose(scene, live, camera, view, cursor)? else {
+            return Ok(Some(false));
+        };
+        let name = model.clone();
+        let text = IdText::mint();
+        let record = Record::new(&text.0, &name)
+            .with(&Transform {
+                at: preview.at.into(),
+                ..Default::default()
+            })?
+            .with(&Placed {
+                model: name.clone(),
+                layer: p.layers[p.layer].clone(),
+            })?;
+        self.apply_edit(scene, Change::Add(record))?;
+        let id = scene.id(&text.0).context("new model has no scene ID")?;
+        let row = scene
+            .stage()
+            .row(&text.0)
+            .context("new model has no stage row")?;
+        self.selected = Some(Selected {
+            id,
+            name,
+            text: text.0,
+            bounds: preview.bounds,
+            body: None,
+            transform: scene.stage().placed(row),
+        });
+        self.palette = None;
+        self.status(None);
+        Ok(Some(true))
+    }
+
+    pub(super) fn refresh_asset_layers(&mut self, scene: &Scene) -> Result<()> {
+        if let Some(name) = &self.created_layer {
+            self.reload_for_layer = scene
+                .stage()
+                .defs_of::<LayerDef>()?
+                .iter()
+                .any(|(n, _)| *n == name.as_str());
+            if self.palette.is_some() {
+                self.palette = Some(Palette::open(scene)?);
+                self.picture = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use voxel_scene::{Overrides, Project, Registry};
+
+    const SCALE: f64 = 1.5;
+    fn shown() -> vk::Rect2D {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 150 },
+            extent: vk::Extent2D {
+                width: 1600,
+                height: 900,
+            },
+        }
+    }
+    fn camera() -> Camera {
+        Camera {
+            pos: DVec3::new(490., 38., 490.),
+            yaw: 0.,
+            pitch: -1.3,
+            fov_y: 60f32.to_radians(),
+        }
+    }
+    fn panel_click(e: &mut Editor, s: &mut Scene, x: f64, y: f64) -> Result<Option<bool>> {
+        e.update_scale(SCALE);
+        let panel = e.picture.as_ref().unwrap().rect(area(shown()));
+        e.move_pointer([
+            f64::from(panel.x) + x * SCALE,
+            f64::from(panel.y) + y * SCALE,
+        ]);
+        e.asset_click(s, None, &camera(), shown())
+    }
+    fn choose(e: &mut Editor, s: &mut Scene, model: &str) -> Result<()> {
+        assert_eq!(panel_click(e, s, 102., 15.)?, Some(false));
+        let p = e.palette.as_ref().unwrap();
+        let i = p.names.iter().position(|n| n == model).unwrap();
+        assert_eq!(
+            panel_click(e, s, 22., f64::from(FIRST_ROW + ROW * i as f32) + 4.)?,
+            Some(false)
+        );
+        assert_eq!(
+            e.palette.as_ref().unwrap().chosen.as_ref().unwrap().0,
+            model
+        );
+        e.update_scale(SCALE);
+        Ok(())
+    }
+    fn preview(e: &mut Editor, scene: &Scene) -> Result<Preview> {
+        e.move_pointer([800., 600.]);
+        e.update_asset_preview(scene, None, &camera(), shown())?;
+        e.palette
+            .as_ref()
+            .unwrap()
+            .preview
+            .context("missing ground preview")
+    }
+    #[test]
+    fn imported_models_place_on_clicked_surface_with_cancel_layer_history_and_reopen() -> Result<()>
+    {
+        let root = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        for (fixture, model, original) in [
+            ("yard-import", "yard:arch", "imported.arch"),
+            ("yard-mesh", "yard:buttress", "imported.buttress"),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("lv-placement-{fixture}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            let base = root.scene(fixture).canonicalize()?;
+            let middle = dir.join("author.layer.ron");
+            let entry = dir.join("test.scene.ron");
+            std::fs::write(
+                &middle,
+                format!(r#"(format:1,name:"author",role:Layer,layers:[File({base:?})])"#),
+            )?;
+            let root_text =
+                r#"(format:1,name:"placement",role:Scene,layers:[File("author.layer.ron")])"#;
+            std::fs::write(&entry, root_text)?;
+            let open = || Scene::read(&entry, &Registry::core(), &Overrides::default());
+            let mut scene = open()?;
+            let middle_index = scene
+                .stack()
+                .layers()
+                .iter()
+                .position(|l| l.path == middle)
+                .unwrap();
+            scene.set_target(middle_index)?;
+            let orig = scene.id(original).unwrap();
+            let original_bounds = scene.placed_bounds(orig)?;
+            let before = scene.stage().entities().len();
+            let mut e = Editor::default();
+            e.toggle(true);
+            choose(&mut e, &mut scene, model)?;
+            let grid = e.palette.as_ref().unwrap().chosen.as_ref().unwrap().1;
+            let ghost = preview(&mut e, &scene)?;
+            assert_eq!(ghost.bounds.lo[1], 32.);
+            let v = scene.frame().voxel_m;
+            assert!(ghost.at.abs_diff_eq(
+                DVec3::from(ghost.bounds.lo) + DVec3::from(grid.pivot) * v,
+                1e-9
+            ));
+            assert_eq!(
+                DVec3::from(ghost.bounds.hi) - DVec3::from(ghost.bounds.lo),
+                DVec3::from(grid.size.map(f64::from)) * v
+            );
+            assert_eq!(scene.stage().entities().len(), before);
+            e.move_pointer([800., 5.]);
+            e.update_asset_preview(&scene, None, &camera(), shown())?;
+            assert!(e.palette.as_ref().unwrap().preview.is_none());
+            assert_eq!(
+                e.asset_click(&mut scene, None, &camera(), shown())?,
+                Some(false)
+            );
+            assert!(e.cancel_assets());
+            assert_eq!(scene.stage().entities().len(), before);
+            choose(&mut e, &mut scene, model)?;
+            preview(&mut e, &scene)?;
+            assert_eq!(
+                e.asset_click(&mut scene, None, &camera(), shown())?,
+                Some(true)
+            );
+            let id = e.selected_id().unwrap();
+            let text = scene.id_text(id).unwrap().0.clone();
+            assert!(text.starts_with('#'));
+            assert_eq!(scene.stage().entities().len(), before + 1);
+            assert_eq!(scene.placed_bounds(id)?, Some(ghost.bounds));
+            assert_eq!(scene.placed_bounds(orig)?, original_bounds);
+            let row = scene.stage().row(&text).unwrap();
+            assert_eq!(scene.stage().placed(row).at, ghost.at.to_array());
+            let row = &scene.stage().entities()[row];
+            let placed = scene.stage().part::<Placed>(row)?.unwrap();
+            assert_eq!(placed.model, model);
+            assert_eq!(placed.layer, "props");
+            let ctrl = ModifiersState::CONTROL;
+            e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+            let saved = std::fs::read(&middle)?;
+            assert_eq!(std::fs::read_to_string(&entry)?, root_text);
+            let reopened = open()?;
+            assert_eq!(reopened.id(&text), Some(id));
+            assert_eq!(reopened.placed_bounds(id)?, Some(ghost.bounds));
+            scene.set_target(scene.stack().layers().len() - 1)?;
+            assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+            assert!(scene.stage().row(&text).is_none());
+            assert!(scene.placed_bounds(id)?.is_none());
+            assert_eq!(scene.placed_bounds(orig)?, original_bounds);
+            assert!(!e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+            assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+            assert_eq!(scene.id(&text), Some(id));
+            assert_eq!(scene.placed_bounds(id)?, Some(ghost.bounds));
+            e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+            assert_eq!(std::fs::read(&middle)?, saved);
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn preview_meets_each_voxel_face_and_uses_clicked_side_of_an_edge() {
+        let size = [4, 7, 9];
+        let grid = PrefabGrid {
+            size,
+            block: 16,
+            pivot: [-2., 5.5, 3.],
+        };
+        let voxel = 0.25;
+        for a in 0..3 {
+            for sign in [-1, 1] {
+                let mut normal = [0i8; 3];
+                normal[a] = sign;
+                let cell = [-19997, -123, 50001];
+                let mut point = DVec3::from(cell.map(|value| value as f64)) + DVec3::splat(0.5);
+                point[a] = cell[a] as f64 + if sign > 0 { 1. } else { 0. };
+                let dir = -DVec3::from(normal.map(f64::from));
+                let hit = voxel_engine::ray::VoxelHit {
+                    voxel: cell,
+                    distance_m: 1.,
+                    exit_m: 1.25,
+                    entry_normal: normal,
+                    value: (),
+                };
+                let p = Preview::on_surface(grid, voxel, point * voxel, dir, hit).unwrap();
+                let face = if sign > 0 {
+                    p.bounds.lo[a]
+                } else {
+                    p.bounds.hi[a]
+                };
+                assert_eq!(face, point[a] * voxel);
+                assert_eq!(
+                    p.at,
+                    DVec3::from(p.bounds.lo) + DVec3::from(grid.pivot) * voxel
+                );
+                let mut tied = hit;
+                tied.entry_normal[(a + 1) % 3] = 1;
+                assert_eq!(
+                    Preview::on_surface(grid, voxel, point * voxel, dir, tied)
+                        .unwrap()
+                        .bounds,
+                    p.bounds
+                );
+                let mut inside = hit;
+                inside.entry_normal = [0; 3];
+                assert!(Preview::on_surface(grid, voxel, point * voxel, dir, inside).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn alpine_model_sets_offer_individual_members_and_multiple_manual_layers() -> Result<()> {
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let base = project.scene("alpine").canonicalize()?;
+        let file = std::env::temp_dir().join(format!(
+            "lv-placement-modelset-{}.scene.ron",
+            std::process::id()
+        ));
+        std::fs::write(
+            &file,
+            format!(
+                r#"(format:1,name:"alpine models",role:Scene,layers:[File({base:?})],
+            defs:{{"layer":{{"back":(is:Placed(by:List)),"front":(is:Placed(by:List))}}}})"#
+            ),
+        )?;
+        let mut registry = Registry::core();
+        alpine::register(&mut registry);
+        let mut scene = Scene::read(&file, &registry, &Overrides::default())?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        e.key(&mut scene, KeyCode::KeyA, ModifiersState::empty())?;
+        assert_eq!(e.palette.as_ref().unwrap().layers, ["back", "front"]);
+        assert_eq!(panel_click(&mut e, &mut scene, 80., 40.)?, Some(false));
+        assert_eq!(e.palette.as_ref().unwrap().layer, 0);
+        let p = e.palette.as_ref().unwrap();
+        let i = p.names.iter().position(|n| n == "alpine:boulder").unwrap();
+        assert_eq!(
+            panel_click(
+                &mut e,
+                &mut scene,
+                50.,
+                f64::from(FIRST_ROW + ROW * i as f32) + 5.
+            )?,
+            Some(false)
+        );
+        let p = e.palette.as_ref().unwrap();
+        assert!(p.chosen.is_none());
+        assert_eq!(p.members.len(), 5);
+        let member = p.members[3].clone();
+        assert!(member.0.starts_with("alpine:boulder/"));
+        assert_eq!(
+            panel_click(
+                &mut e,
+                &mut scene,
+                50.,
+                f64::from(FIRST_ROW + 3. * ROW) + 5.
+            )?,
+            Some(false)
+        );
+        assert_eq!(e.palette.as_ref().unwrap().chosen.as_ref(), Some(&member));
+        std::fs::remove_file(file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn first_manual_layer_can_be_created_undone_saved_and_reopened_in_the_editor() -> Result<()> {
+        let file = std::env::temp_dir().join(format!(
+            "lv-placements-first-{}.scene.ron",
+            std::process::id()
+        ));
+        std::fs::write(
+            &file,
+            r#"(format:1,name:"flat",role:Scene,defs:{
+            "world":{"main":(voxel_m:0.0625,depth:7)},
+            "material":{"stone":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+            "model":{"box":(from:Made(by:"core:box",with:(size:(4,5,6),material:"stone")))},
+            "layer":{"ground":(is:Generator(kind:"core:flat",with:(top_m:32.0,surface:"stone",depth_m:1.0,under:"stone")))}
+        },entities:[(id:"start",parts:{"Transform":(at:(490.0,38.0,490.0)),"View":(fov_deg:60.0),"Spawn":()})])"#,
+        )?;
+        let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+        let mut scene = open()?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        assert_eq!(panel_click(&mut e, &mut scene, 102., 15.)?, Some(false));
+        assert!(e.palette.as_ref().unwrap().layers.is_empty());
+        assert_eq!(panel_click(&mut e, &mut scene, 25., 67.)?, Some(true));
+        assert!(e.reload_for_layer);
+        let ctrl = ModifiersState::CONTROL;
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert!(!e.reload_for_layer);
+        assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        assert!(e.reload_for_layer);
+        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        let mut reopened = open()?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        choose(&mut e, &mut reopened, "box")?;
+        let ghost = preview(&mut e, &reopened)?;
+        assert_eq!(
+            e.asset_click(&mut reopened, None, &camera(), shown())?,
+            Some(true)
+        );
+        assert_eq!(
+            reopened.placed_bounds(e.selected_id().unwrap())?,
+            Some(ghost.bounds)
+        );
+        std::fs::remove_file(file)?;
+        Ok(())
+    }
+}

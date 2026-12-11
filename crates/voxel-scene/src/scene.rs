@@ -1035,6 +1035,19 @@ impl Scene {
         Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.stack.built.content }
     }
 
+    /// Placeable names in a model definition, including individual members of
+    /// generated model sets. Read through the same source and pivot as placement.
+    pub fn placement_models(&self, name: &str) -> Result<Vec<(String, voxel_engine::source::PrefabGrid)>> {
+        let build = self.build();
+        let members = self.stage.model_ref(name)?.resolve(&self.reg, &build)?;
+        let single = members.len() == 1;
+        members.into_iter().map(|(member, prefab)| {
+            let key = if single { name.to_owned() } else { format!("{name}/{member}") };
+            let grid = voxel_engine::place::VoxelModel::prefab_grid(prefab.as_ref(), build.block)?;
+            Ok((key, grid))
+        }).collect()
+    }
+
     /// Limit retained decoded clean authored pages per edit layer (default 32 MiB). Applies immediately
     /// to resident layers and to layers subsequently opened by this scene.
     pub fn set_edit_page_budget(&mut self, bytes_per_layer: usize) {

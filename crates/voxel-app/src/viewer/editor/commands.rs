@@ -95,6 +95,14 @@ pub(super) struct History {
 }
 
 impl Editor {
+    pub(super) fn apply_edit(&mut self, scene: &mut Scene, change: Change) -> Result<()> {
+        let inverse = scene.apply(change)?;
+        self.history.undo.push(inverse);
+        self.history.redo.clear();
+        self.status(None);
+        Ok(())
+    }
+
     fn command(&mut self, scene: &mut Scene, command: Command) -> Result<bool> {
         if !self.active {
             return Ok(false);
@@ -104,10 +112,7 @@ impl Editor {
                 let Some(id) = self.selected_id() else {
                     return Ok(false);
                 };
-                let inverse = scene.apply(translate(scene, id, delta)?)?;
-                self.history.undo.push(inverse);
-                self.history.redo.clear();
-                self.status(None);
+                self.apply_edit(scene, translate(scene, id, delta)?)?;
             }
             Command::Undo | Command::Redo => {
                 let (pending, other) = if command == Command::Undo {
@@ -121,6 +126,7 @@ impl Editor {
                 let inverse = scene.apply(next.clone())?;
                 pending.pop();
                 other.push(inverse);
+                self.refresh_asset_layers(scene)?;
                 self.status(None);
             }
             Command::Save => {
@@ -144,6 +150,9 @@ impl Editor {
     pub fn key(&mut self, scene: &mut Scene, code: KeyCode, mods: ModifiersState) -> Result<bool> {
         if self.drag.is_some() {
             return Ok(false);
+        }
+        if let Some(changed) = self.asset_key(scene, code, mods)? {
+            return Ok(changed);
         }
         match Command::key(code, mods, scene.frame().voxel_m) {
             Some(command) => self.command(scene, command),

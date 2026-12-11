@@ -176,6 +176,9 @@ pub(super) struct Drag {
 impl Editor {
     pub fn invalidate_handles(&mut self) {
         self.handles.key = None;
+        if let Some(palette) = &mut self.palette {
+            palette.clear_query();
+        }
     }
 
     pub fn update_handles(
@@ -185,7 +188,7 @@ impl Editor {
         cam: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.palette.is_some() {
             return Ok(());
         }
         let (Some(selected), Some(panel)) = (&self.selected, &self.picture) else {
