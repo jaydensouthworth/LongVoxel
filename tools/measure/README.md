@@ -117,6 +117,60 @@ still, 0.0222/255 with effects and 0.0454/255 in flight. The yard still
 and body drop differed by 0.2526 and 0.2054/255 respectively. Their
 packed world also changed. The captured workspace ran 369 tests.
 
+## Verify the release shaders
+
+The full scene golden copies the release executable once and verifies its
+shader programs before it opens the world or replaces earlier results.
+Every capture, including the forest comparison, runs that same copy. The
+standalone check takes an ELF path and uses the current checkout as its
+source. Run it from the repository root inside `nix develop`.
+
+```sh
+cargo build --locked --release -p voxel-app
+python3 tools/measure/verify_shaders.py "${CARGO_TARGET_DIR:-target}/release/voxel"
+```
+
+The verifier recompiles the checkout's own `crates/voxel-engine/build.rs`
+in a temporary directory and runs its complete glslc recipe. It searches
+the loadable ELF segments for each complete SPIR-V module. A mismatch
+names the missing program and its expected SHA-256. The script also
+works with older checkouts. Run this checkout's script from the older
+repository root, or pass `--checkout /path/to/older/checkout` along with
+the older executable. Use the checkout's pinned Nix environment for the
+matching glslc version. Historical recipes can use Cargo's offline
+build-dependency cache.
+
+With Cargo 1.95.0, two worktrees sharing `CARGO_TARGET_DIR` reused the
+first worktree's compiled shader build script when both sets of source
+files predated the build. Watching the shader directory alone could rerun
+that older recipe and leave a variant untouched in the shared output.
+The Cargo config now includes the absolute checkout config path in the
+build-script fingerprint. Normal builds started from each checkout keep
+the shared third-party cache.
+
+To reproduce on two older checkouts, create them before building, give
+both the same `CARGO_TARGET_DIR`, and alternate release builds from each
+root. Compare a copy of each resulting executable with its matching
+source before starting the next build. The old body-reflection release
+matched 26 of 27 modules, with `shade_bodies.comp.spv` stale. The
+corrected release matched all 27, and a historical terrain release
+matched its original 25. Two fixed checkouts with different shader
+recipes and one shared target produced the correct 27 programs in
+A/B/A order. The B executable matched only 26 against A. The two A
+builds also had identical machine code and read-only data sections. The
+golden rejected the stale release before writing a capture.
+
+Cargo reads project config from the invoking directory and its parents.
+For historical checkouts or a build launched outside the repository, a
+fresh target directory also recovers from a mismatch. From the intended
+checkout, run the following then pass the resulting binary to the check. [Cargo configuration lookup](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)
+
+```sh
+target_dir=$(mktemp -d)
+CARGO_TARGET_DIR="$target_dir" cargo build --locked --release -p voxel-app
+python3 /path/to/tools/measure/verify_shaders.py "$target_dir/release/voxel"
+```
+
 ## Alpine fullscreen frame-time profile
 
 On 2026-12-11, revision `783fcc6` ran the authored Alpine scene on an
@@ -154,6 +208,21 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 1% low. Both eighth-rate flights cleared it. This measures a single scene,
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
+
+Set `LV_DUMP_LATENCY=/tmp/flight.latency.csv` on a timed run to attribute slow
+wall-clock frames. The CSV joins to `LV_DUMP_CLOCK` by its `clock` column.
+For the wall interval ending at draw N, use the presentation wait, driver
+call, intentional gap and queue submit from draw N−1. Find the GPU times
+for the presented frame by matching its `presented` ID to `gpu_frame`.
+GPU setup and the output copy have their own columns. Missing values are
+empty. An immediate-present swapchain can present the current submission.
+The awake fence wait and GPU pass timings overlap.
+
+Check the 250 fps floor across recorded flights with
+`python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
+It reads the wall-clock captures written by `LV_DUMP_CLOCK`, prints each
+run's p99 and 1% low, and exits with status 1 if any flight misses the
+floor. Invalid or missing captures produce status 2.
 
 The same command on `6a6c072` includes the painted-material preservation,
 emissive lighting and editor inspector. The inspector was closed during
@@ -293,6 +362,33 @@ had a much longer presentation tail after the GPU fence had signalled.
 The cause of that variation remains open. Neither new flight achieved the
 4.00 ms wall-clock p99 target.
 
+### Fullscreen editor and play frame times
+
+Four native 2560×1440 Alpine flights used the same release (`9e8e0af`),
+fixed-quarter rays, streaming, effects and five MAILBOX swapchain images.
+The command above used `--view` for play and `--edit` for the inspector.
+The inspector was open with no selection. Edit mode pauses the simulation.
+Each run measured 12 seconds after the three-second warmup on the final
+swapchain. The first run built the procedural cache before opening the window.
+All 27 shader modules in the tested release matched the checkout.
+
+| Mode and order | Frames | Average fps | 1% low fps | Wall p99 ms | GPU passes p99 ms | Post-fence present call p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Play 1 | 3,504 | 292 | 233.96 | 4.2742 | 3.436 | 0.624 |
+| Inspector 1 | 3,497 | 291 | 231.84 | 4.3133 | 3.451 | 0.362 |
+| Inspector 2 | 3,479 | 290 | 200.95 | 4.9764 | 3.444 | 0.672 |
+| Play 2 | 3,498 | 291 | 234.82 | 4.2586 | 3.466 | 0.387 |
+
+Using submitted frame IDs, all but the first measured interval per run
+could be paired with its presentation and GPU timings. Of the 137 slowest
+paired intervals across the four runs, 84 spent at least 0.5 ms in the
+presentation call after the GPU fence signalled, 19 spent at least 0.5 ms
+submitting, and 11 had GPU passes totalling at least 4 ms. These counts
+can overlap. In the slower inspector run, 24 of the slowest 34 intervals
+included a presentation call of at least 0.5 ms. Its GPU passes stayed
+below 4 ms throughout the measured run. What the driver waited on inside
+those calls is unresolved.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
@@ -316,6 +412,20 @@ with 0.38–0.47 ms for all samples. The same analysis on 23,584 settled
 headless yard frames gave 0.35–0.37 ms at every phase. The source of the
 fullscreen peak remains unverified. The shipped semaphore wait stays at
 ALL_COMMANDS.
+
+## Grounded character steps
+
+Run `nix develop -c cargo test --release -p voxel-scene --test character_stairs measure_grounded_voxel_step_cost -- --ignored --nocapture`. The benchmark reads the authored stair scene, warms the collision cache for 2,000 controller ticks, then measures 12,000 ticks at 250 Hz. It repeats the cases in reverse order. The stair route had 191 rises or drops in each measured pass.
+
+| Grounded motion | Maximum step | CPU p50, µs | CPU p99, µs |
+| --- | ---: | ---: | ---: |
+| Flat, walking | 0 m | 0.320 | 0.410–0.430 |
+| Flat, walking | 0.25 m | 0.330 | 0.420 |
+| Ascending and descending authored treads | 0.25 m | 0.480–0.489 | 0.860 |
+| Pushing against a tall wall | 0 m | 0.170 | 0.210 |
+| Pushing against a tall wall | 0.25 m | 1.620 | 1.960 |
+
+These December 11, 2026 measurements cover one player's CPU movement update with warm collision data. The wall case includes checking clearance for four possible voxel rises. The Alpine integration test separately checks a natural one-voxel rise at X=30,112.054 m, Z=30,774 m.
 
 ## Yard edit layers
 
@@ -399,3 +509,148 @@ zero validation errors. A separate 1,000-frame run with the default worker
 priority also settled all 3,930 regions at frame 313. The CPU mirror checked
 the streamed tree against a fresh build, including reachable node records,
 material bytes and packed normals at 0, 1,000 and 100,000 extra placements.
+
+## Body-to-body sunlight
+
+Each frame the body bounds hierarchy finds which casters can reach a
+receiver along the sun direction. A receiver with one possible caster
+tests its posed voxels directly. Multiple candidates use the hierarchy
+and stop on the first opaque voxel. The direct and reflected body shaders
+share the query. It runs only on sunlit faces, excludes the receiver, and
+uses the current geometry independently of the cached terrain lighting.
+Shadows are sampled at the centre of each visible voxel face. Moving
+prefabs retain the same coarse voxel representation used for their image.
+
+The real Vulkan fixture places its camera, terrain, and nearby rigid
+bodies at both signed 204.8 km sites. An independent CPU ray/box oracle
+predicts the shadow of a rotated L-shaped voxel model, including
+its missing quadrant. At both sites, 340 receiver voxels were dark in the
+first pose, 342 after moving, and 679 for two casters. All sampled voxels
+agreed with the oracle, including 199 rays through the holes in the two
+casters. Rotating the receiver agreed on all 2,037 sampled faces, 344
+of them shadowed. The next frame after removal restored all 2,160 samples.
+A transparent caster and a body in the terrain wall's existing shadow
+added zero dark samples. The previous renderer at `9e8e0af` darkened
+zero of the 340 expected initial samples. The release matched all 27 shader
+modules. Only the body fragment shader and the body-aware water shader
+changed. The fixture, the water-reflection regression and a 160-frame yard
+run with three simulated bodies passed Khronos synchronization validation.
+
+The 2560×1440 quarter-rate fixture timed 200 steady frames per case on
+the RTX 2080 SUPER. Cells show two runs in milliseconds. The crowd had a
+receiver, two nearby casters and 125 off-axis bodies.
+
+| Bodies | Original body pass p50 | Body shadows p50 | Original full GPU p99 | Body shadows full GPU p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty after removing the crowd | 0.000 / 0.000 | 0.000 / 0.000 | 1.473 / 1.472 | 1.464 / 1.474 |
+| Receiver alone | 0.163 / 0.163 | 0.163 / 0.163 | 1.653 / 1.683 | 1.905 / 1.894 |
+| One caster and receiver | 0.174 / 0.174 | 0.192 / 0.191 | 1.666 / 1.665 | 2.541 / 1.679 |
+| 128 bodies | 0.184 / 0.184 | 0.253 / 0.253 | 1.669 / 1.685 | 1.736 / 1.750 |
+
+On the CPU, the additional candidate selection took a median 3.05 µs
+for 128 scattered bodies and 420.50 µs for the renderer's 4,096-body
+limit. The corresponding p99s were 3.46 and 485.45 µs. Scenes with
+many overlapping casters can require more voxel queries per receiver. This CPU timing
+uses an already built hierarchy. The table measures the fixture's GPU
+time. The fullscreen benchmark measures presentation and the 250 fps
+1% low target.
+
+```sh
+cargo test --release -p voxel-engine --lib bodies::bounds::tests
+cargo test --release -p voxel-engine --lib time_sun_candidate_selection -- --ignored --nocapture
+cargo test --release -p voxel-scene --test body_sun_shadows -- --ignored --nocapture --test-threads=1
+```
+
+Run inside `nix develop`. Set `LV_BODY_SHADOW_IMAGES` to save the
+individual poses and controls. Use the Khronos synchronization settings
+documented above for the image test. Run the timing test separately with
+validation off.
+
+## Moving voxel bodies in water
+
+The terrain mirror cache contains world-tree hits. The water shader now
+tests the current pose of opaque voxel bodies before shading its terrain
+or sky sample. A bounding-volume hierarchy skips groups of bodies. Only a
+ray that hits body voxels needs a terrain occlusion query. The renderer
+keeps the body sample out of the terrain cache so an old pose cannot
+reappear from a cached hit. Each resampled water pixel can replace its
+previous body colour immediately.
+
+The test room contains a red L-shaped body above dark water. At
+2560×1440, after a 48-frame translation and rotation, the direct and
+reflected centroids moved 577.5 and 556.0 pixels respectively. The old
+renderer at `d61bf57` drew 56,178 red pixels in the initial direct view
+and zero in the reflection. The new renderer drew 73,664 red reflection
+pixels in that pose and 69,312 after movement. The missing quadrant of
+the L appeared on the expected side in both views. Removing the resting
+body cleared all 69,312 pixels within four quarter-rate frames. Closing
+an opaque shutter across the reflection ray or replacing the water with
+solid floor left the direct body visible and cleared the reflection.
+
+RTX 2080 SUPER, quarter-rate at 2560×1440, two runs of each build. Each
+cell gives the result of both runs, in ms. Each condition rendered 128
+frames and measured the last 80 with GPU timestamps.
+
+| Room condition | Original shade p50 | Body reflections shade p50 | Original full GPU p99 | Body reflections full GPU p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty after removal | 0.438 / 0.441 | 0.441 / 0.443 | 3.533 / 3.553 | 4.300 / 3.550 |
+| One visible moving body | 0.440 / 0.442 | 0.650 / 0.649 | 3.709 / 4.147 | 4.683 / 3.926 |
+| One visible, 127 off-axis | 0.438 / 0.442 | 0.705 / 0.705 | 4.438 / 4.408 | 3.982 / 4.867 |
+| Solid floor with body | 0.302 / 0.303 | 0.382 / 0.382 | 2.226 / 2.230 | 2.817 / 3.053 |
+
+The GPU-only room p99 exceeded 4.00 ms on some runs. The separate empty
+Alpine flight used the 1,200-frame quarter-rate command above with
+`--path bench:40@300 --no-stream --no-effects --full-start`. For the
+last 900 frames, in baseline/candidate/candidate/baseline order, median
+shade was 0.113 ms in all four, and median full GPU time was
+2.603/2.611/2.611/2.615 ms. Mean colour difference was 0.0240/255
+between builds and 0.0238/255 between baseline repeats. Windowed
+presentation has its own benchmark above.
+
+The 640×400 fixture and 300-frame 1440p yard run with two simulated
+bodies passed Khronos synchronization validation. Independent compilation
+found all 27 shader programs inside the release executable at `cc77a77`,
+including `shade_bodies.comp.spv`, `resolve_bodies.comp.spv`, and the
+byte-identical original `shade.comp.spv` and `resolve.comp.spv` for the
+empty scene. These commands repeat the bounds and GPU tests from the
+repository root.
+
+```sh
+nix develop -c cargo test --release -p voxel-engine --lib bodies::bounds::tests
+nix develop -c env LV_BODY_REFLECTION_1440P=1 cargo test --release \
+  -p voxel-scene --test body_reflections -- --ignored --nocapture
+```
+
+Set `LV_BODY_REFLECTION_IMAGES` to a directory to save each fixture
+image. Use the validation settings from the preceding section to check
+synchronization separately from timing.
+
+
+### Atmosphere lighting at the eye
+
+The renderer computes sun irradiance and the two atmospheric densities at the
+camera once per frame. The CPU sky integral reuses the Fibonacci directions and
+air masses. Against the preceding implementation, 8,192 combinations of sun,
+altitude, haze and intensity matched bit-for-bit in all 98,304 RGB components.
+In two alternating pairs of 12,000 evaluations on the Ryzen 7 9800X3D, the
+median fell from 4.85–4.86 µs to 2.34–2.37 µs per call.
+
+Two fixed-world 4,200-frame RTX 2080 SUPER Alpine flights per build at native
+1440p gave mean shading times of 0.117 ms before and 0.114–0.115 ms after.
+Whole GPU frame p99 was 2.683/2.698 ms before and 2.694/2.692 ms after
+over the last 3,150 frames of each flight. Both binaries matched all 25
+shader modules in their respective source trees. Repeating the original
+flight gave a mean RGB difference of 0.0385/255. Across builds it was
+0.0385–0.0387/255. Other paired views covered a hazy sunset in the yard,
+a clear noon and Alpine from 10,000 m altitude.
+
+### Half-precision history rounding trial
+
+A resolve variant rounded positive normal colours by adding ten dither bits
+to the float32 significand and clearing its low thirteen bits. It used the
+binary16 subnormal step below 2⁻¹⁴. On the fixed-world 1440p quarter-rate
+flight, mean resolve time was 0.4932/0.4961 ms with the release rule and
+0.4925/0.4926 ms with the trial. The four 4,200-frame runs used one diagnostic
+executable that reported loading each selected module. An earlier invocation
+without module overrides was excluded. The difference was within the spread
+between control runs, so the release keeps its existing rounding rule.

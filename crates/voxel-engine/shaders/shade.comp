@@ -4,11 +4,18 @@
 
 #extension GL_GOOGLE_include_directive : enable
 
+#ifdef BODY_REFLECTIONS
+layout(local_size_x = 16, local_size_y = 8) in;
+#else
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
+#endif
 
 #include "frame.glsl"
 #include "atmo.glsl"
 #include "weather.glsl"
+#ifdef BODY_REFLECTIONS
+#include "svo.glsl"
+#endif
 #include "wind.glsl"
 #include "water.glsl"
 #include "mirror.glsl"
@@ -32,6 +39,7 @@ layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
 layout(binding = 24, r16f) uniform writeonly image2D stampImg;
 layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
 #include "local_light.glsl"
+#ifndef BODY_REFLECTIONS
 struct MaterialDef {
     vec3 albedo;
     float variation;
@@ -43,6 +51,20 @@ struct MaterialDef {
     float f0;
 };
 layout(std430, binding = 9) readonly buffer Materials { MaterialDef materials[]; };
+#endif
+
+layout(push_constant) uniform PassParams {
+    uint rayBase; // list mode: first entry to shade
+    uint list;    // 0: the traced grid; 1: a ray list (the holes)
+#ifdef BODY_REFLECTIONS
+    uint nodeBase;
+    uint nodeCount;
+    uint instanceBase;
+#endif
+} pp;
+#ifdef BODY_REFLECTIONS
+#include "body_mirror.glsl"
+#endif
 
 ivec2 ip;  // the ray's pixel
 ivec2 gAt; // where the trace pass left its G-buffer entry
@@ -105,6 +127,16 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
             // walked after the picture is shaded - mirror.comp).
             uvec2 mg = imageLoad(gbufMirror, ip).rg;
             uint far = (mg.y >> 22) & 511u;
+#ifdef BODY_REFLECTIONS
+            float bodyDist;
+            vec3 bodyColor;
+            if (bodyMirror(dir * dist, r, bodyDist, bodyColor)) {
+                sky = mix(sky, aerialPerspective(bodyColor, r, bodyDist), show);
+                reach = bodyDist;
+                code = mirrorCode(dist + bodyDist);
+                far = 0u;
+            }
+#endif
             if (far != 0u) {
                 float image = mirrorDistMetres(far);
                 sky = mix(sky, mirrorLit(mg, p + r * image, r, image), show);
@@ -135,10 +167,7 @@ struct RayEntry {
     float tGap1;
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
-layout(push_constant) uniform PassParams {
-    uint rayBase; // list mode: first entry to shade
-    uint list;    // 0: the traced grid; 1: a ray list (the holes)
-} pp;
+
 
 const uint LC_NONE = 0xFFFFFFFFu;
 
@@ -154,6 +183,9 @@ float sways = 0.0;
 // now, the gases are laid over the finished frame - gas.frag.)
 float runs = 0.0;
 void emit(vec3 col, float code) {
+#ifdef BODY_REFLECTIONS
+    if (bodyReflectionSample) runs += 8.0;
+#endif
     if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + runs));
     else imageStore(rayColor, gAt, vec4(col, sways + runs));
     imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));

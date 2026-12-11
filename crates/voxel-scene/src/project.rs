@@ -21,6 +21,8 @@ struct ProjectFile {
     cache: PathBuf,
     /// The folder its scenes are in, each in a folder of its name.
     scenes: PathBuf,
+    #[serde(default)]
+    input: crate::input::Bindings,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +31,7 @@ pub struct Project {
     pub name: String,
     pub cache_dir: PathBuf,
     pub scenes_dir: PathBuf,
+    pub input: crate::input::Bindings,
 }
 
 impl Project {
@@ -44,7 +47,7 @@ impl Project {
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let read: ProjectFile = ron::from_str(&text).map_err(|e| anyhow!("{}:{e}", file.display()))?;
         ensure!(read.format == crate::file::FORMAT, "{}: format {}", file.display(), read.format);
-        Ok(Project { root: root.to_path_buf(), name: read.name, cache_dir: root.join(read.cache), scenes_dir: root.join(read.scenes) })
+        Ok(Project { root: root.to_path_buf(), name: read.name, cache_dir: root.join(read.cache), scenes_dir: root.join(read.scenes), input: read.input })
     }
 
     /// The file of the scene of this name.

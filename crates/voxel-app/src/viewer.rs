@@ -2,13 +2,18 @@
 //! frame-pacing numbers (1% lows) on a moving camera.
 
 mod editor;
+mod input;
+mod latency;
+use latency::LatencySample;
 mod tour;
+use input::{control_labels, restored_press};
+pub use input::gameplay_bindings;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::{DVec3, Vec3};
-use std::collections::HashSet;
 use std::time::Instant;
+use voxel_scene::input::{Action, ActionInput};
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::GpuWorld;
 use voxel_engine::atmosphere::Environment;
@@ -28,6 +33,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
 
 pub struct ViewerConfig {
+    pub walk_step_m: f64,
     pub edit: bool,
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
@@ -155,20 +161,20 @@ struct Frame {
     cb: vk::CommandBuffer,
     acquire: vk::Semaphore,
     fence: vk::Fence,
-    /// Which of the renderer's two sets of pass timings the frame last
-    /// recorded here wrote. (Not this slot's number: the renderer counts
+    /// The last submission using this slot and its renderer query-pool parity.
+    /// A replacement renderer starts with fresh query pools. (Not this slot's number: the renderer counts
     /// the frames it records, the viewer the frames it begins, and a
     /// frame begun and not recorded - the window resized - puts them out
     /// of step. Read by slot then, the timings asked for were those of
     /// the frame still being drawn: not ready, nine times in ten, and
     /// the benchmark's GPU figures were of the tenth.)
-    timings: usize,
+    timings: Option<(u64, usize)>,
 }
 
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
-pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene) -> Result<()> {
+pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
     let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -197,7 +203,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         },
         walking: None,
         jump_pressed: false,
-        keys: HashSet::new(),
+        input,
+        restored_keys: Default::default(),
         modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
@@ -242,7 +249,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         emitter_ids,
         audio: voxel_audio::Player::default(),
         all_cams: Vec::new(),
-        present_calls: Vec::new(),
+        latency: Vec::new(),
         last_submit: Instant::now(),
         gpu_expect: 0.0,
         dumped: false,
@@ -282,7 +289,8 @@ struct App {
     cam: Camera,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
-    keys: HashSet<KeyCode>,
+    input: ActionInput<KeyCode>,
+    restored_keys: std::collections::BTreeSet<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
@@ -328,8 +336,8 @@ struct App {
     effects_version: u64,
     emitter_ids: Vec<Option<voxel_scene::IdText>>,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
-    /// Post-fence present duration for each timed frame that used this path.
-    present_calls: Vec<Option<f32>>,
+    /// Presentation and GPU readback with the frame IDs that produced them.
+    latency: Vec<LatencySample>,
     last_submit: Instant,
     gpu_expect: f32,
     dumped: bool,
@@ -350,7 +358,7 @@ struct App {
     /// The frame submitted last, not yet handed to the screen: its
     /// swapchain image, and whether acquiring it called the swapchain
     /// suboptimal (see `draw`).
-    pending_present: Option<(u32, bool)>,
+    pending_present: Option<(u32, bool, u64)>,
     /// Chooses between a quarter and an eighth of the image traced each
     /// frame, to hold the frame-rate floor (None: the share is fixed).
     governor: Option<crate::governor::Governor>,
@@ -720,6 +728,9 @@ impl App {
         unsafe { gpu.device.device_wait_idle()? };
         // (a frame still waiting to be presented goes with its swapchain)
         self.pending_present = None;
+        for frame in &mut self.frames {
+            frame.timings = None;
+        }
         self.destroy_swapchain();
         // (where the trees' windows stand is the renderer's to know, from
         // the packets it has been given: the new one is told)
@@ -751,7 +762,7 @@ impl App {
         if self.walking.is_some() {
             self.leave_walk();
         } else if let Some(live) = &mut self.live {
-            match live.enable_walking(&self.scene, self.cam.pos) {
+            match live.enable_walking(&self.scene, self.cam.pos, self.cfg.walk_step_m) {
                 Ok(character) => {
                     self.walking = Some(character);
                     if let Some(window) = &self.window { window.set_title("LongVoxel — Walk"); }
@@ -765,11 +776,11 @@ impl App {
         if let Some(character) = self.walking.as_mut() {
             let (world, gravity) = self.live.as_mut().and_then(Live::walking).context("walking collision world")?;
             let (sin, cos) = f64::from(self.cam.yaw).sin_cos();
-            let pressed = |code| i32::from(self.keys.contains(&code));
-            let forward = f64::from(pressed(KeyCode::KeyW) - pressed(KeyCode::KeyS));
-            let right = f64::from(pressed(KeyCode::KeyD) - pressed(KeyCode::KeyA));
+            let pressed = |action| i32::from(self.input.held(action));
+            let forward = f64::from(pressed(Action::MoveForward) - pressed(Action::MoveBackward));
+            let right = f64::from(pressed(Action::MoveRight) - pressed(Action::MoveLeft));
             let direction = DVec3::new(cos * forward - sin * right, 0., sin * forward + cos * right);
-            let speed = if self.keys.contains(&KeyCode::ShiftLeft) { 7. } else { 4.5 };
+            let speed = if self.input.held(Action::Fast) { 7. } else { 4.5 };
             if dt > 0. {
                 character.step(world, direction.normalize_or_zero() * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
                 self.cam.pos = character.eye();
@@ -778,30 +789,29 @@ impl App {
         }
         let b = self.cam.basis();
         let mut v = Vec3::ZERO;
-        let k = &self.keys;
-        if k.contains(&KeyCode::KeyW) {
+        if self.input.held(Action::MoveForward) {
             v += b.z_axis;
         }
-        if k.contains(&KeyCode::KeyS) {
+        if self.input.held(Action::MoveBackward) {
             v -= b.z_axis;
         }
-        if k.contains(&KeyCode::KeyD) {
+        if self.input.held(Action::MoveRight) {
             v += b.x_axis;
         }
-        if k.contains(&KeyCode::KeyA) {
+        if self.input.held(Action::MoveLeft) {
             v -= b.x_axis;
         }
-        if k.contains(&KeyCode::Space) {
+        if self.input.held(Action::FlyUp) {
             v += Vec3::Y;
         }
-        if k.contains(&KeyCode::KeyC) {
+        if self.input.held(Action::FlyDown) {
             v -= Vec3::Y;
         }
         let mut speed = self.speed;
-        if k.contains(&KeyCode::ShiftLeft) {
+        if self.input.held(Action::Fast) {
             speed *= 8.0;
         }
-        if k.contains(&KeyCode::ControlLeft) {
+        if self.input.held(Action::Slow) {
             speed *= 0.15;
         }
         if v.length_squared() > 0.0 {
@@ -1152,7 +1162,9 @@ impl App {
         // eye the shaders have, with the trees' windows where this
         // frame's packets leave them)
         let eye = renderer.eye(&self.cam, &stream_writes).to_array();
-        let body_count = self.swap.as_mut().unwrap().bodies.upload(renderer.next_parity(), eye, &live.bodies);
+        let body_count = self.swap.as_mut().unwrap().bodies.upload_with_sun(
+            renderer.next_parity(), eye, &live.bodies, Some(renderer.environment().sun_dir),
+        );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
         // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
@@ -1168,8 +1180,12 @@ impl App {
             d.wait_for_fences(&[fence], true, u64::MAX)?;
             let t_fence = Instant::now();
             // this slot's previous frame is done: collect its pass timings
-            if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-                if let Some(t) = renderer.read_times(gpu, self.frames[slot].timings, false)? {
+            let mut completed_gpu = None;
+            if let Some((submitted, parity)) = self.frames[slot].timings.take() {
+                if let Some(t) = renderer.read_times(gpu, parity, false)? {
+                    if timed {
+                        completed_gpu = Some((submitted, t.setup, t.total(), t.copy));
+                    }
                     if t.total() > 100.0 && !self.dumped {
                         // diagnostic: LV_DUMP_SLOW=file records the exact
                         // cameras of the frames leading up to a stall, for
@@ -1254,12 +1270,11 @@ impl App {
                 particles: &swap.particles,
                 draws: &draws,
             };
-            let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
+            let parity = renderer.record_scene(d, cb, &setup, true, Some(&swap.bodies), |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws);
                 // (the gases' picture needs nothing of the frame's own)
                 over.record_beside(d, cb, set, parity);
             })?;
-            self.frames[slot].timings = parity;
 
             let out_img = renderer.output().raw;
 
@@ -1447,9 +1462,12 @@ impl App {
             // millisecond, and the frame takes a third of a millisecond
             // longer - 348-352 fps against 400-401 at an eighth, three
             // pairs. The saved patch is in the commit that says so.)
+            let mut presented_frame = None;
+            let mut wait_ms = None;
             let mut present_call_ms = None;
             self.presented_before = self.pending_present.is_some();
-            if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
+            if let Some((prev_idx, prev_suboptimal, submitted)) = self.pending_present.take() {
+                presented_frame = Some(submitted);
                 // The end of the frame before is waited for here, awake:
                 // asleep in the driver until half a millisecond before
                 // it is due, then watching for it. Left to the present
@@ -1475,7 +1493,10 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
-                let t_call = (timed && self.awake_wait).then(Instant::now);
+                let t_call = timed.then(Instant::now);
+                if self.awake_wait {
+                    wait_ms = t_call.map(|t| (t - t_recorded).as_secs_f32() * 1e3);
+                }
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
                 }
@@ -1535,9 +1556,11 @@ impl App {
             } else if self.gpu_expect > 0.0 && self.gpu_expect < GAP_BELOW_MS * 1e-3 {
                 self.gap_on = std::env::var_os("LV_GAP_ALWAYS").is_some();
             }
+            let mut gap_started = None;
             if self.frame_gap > 0.0 && self.gap_on && self.presented_before {
                 self.gap_frames += 1;
                 let t = Instant::now();
+                gap_started = Some(t);
                 while t.elapsed().as_secs_f32() < self.frame_gap {
                     std::hint::spin_loop();
                 }
@@ -1561,23 +1584,38 @@ impl App {
                 fence,
             )?;
             self.last_submit = Instant::now();
+            self.frames[slot].timings = Some((frame_no, parity));
             if let Some(t) = self.gpu_times.last() {
                 // (what its passes took, and its copy to the screen's image)
                 let took = (t.total() as f32 + 0.12) * 1e-3;
                 self.gpu_expect = if self.gpu_expect == 0.0 { took } else { 0.8 * self.gpu_expect + 0.2 * took };
             }
             if swap.two_held {
-                self.pending_present = Some((img_idx, suboptimal));
-            } else if present_image(swap, gpu.queue, img_idx)? || suboptimal {
-                self.needs_recreate = true;
+                self.pending_present = Some((img_idx, suboptimal, frame_no));
+            } else {
+                presented_frame = Some(frame_no);
+                let start = timed.then(Instant::now);
+                if present_image(swap, gpu.queue, img_idx)? || suboptimal {
+                    self.needs_recreate = true;
+                }
+                present_call_ms = start.map(|t| t.elapsed().as_secs_f32() * 1e3);
             }
             if std::env::var_os("LV_SYNC").is_some() {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
             }
             if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-                self.present_calls.push(present_call_ms);
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
+                self.latency.push(LatencySample {
+                    clock_index: self.dts.len() - 1,
+                    draw: frame_no,
+                    presented: presented_frame,
+                    wait_ms,
+                    present_ms: present_call_ms,
+                    gap_ms: gap_started.map_or(0., |t| ms(t, t_presented)),
+                    submit_ms: ms(t_presented, self.last_submit),
+                    gpu: completed_gpu,
+                });
                 self.phases.push([
                     ms(now, t_begin),
                     ms(t_begin, t_fence),
@@ -1619,7 +1657,7 @@ impl App {
             self.gpu_times.clear();
             self.all_cams.clear();
             self.ray_stats.clear();
-            self.present_calls.clear();
+            self.latency.clear();
             self.gap_frames = 0;
             log::info!("BENCH first present on current swapchain; {BENCH_WARMUP_S:.0} s warmup, {:.2} s measured", self.cfg.bench_secs);
         }
@@ -1703,7 +1741,7 @@ impl App {
         } else {
             self.set_locked(self.editor.was_locked);
         }
-        self.keys.clear();
+        self.input.clear();
         self.tour_on = false;
         self.editor.toggle(on);
         if let Some(live) = &mut self.live {
@@ -1871,7 +1909,7 @@ impl ApplicationHandler for App {
                             None,
                         )
                         .unwrap(),
-                    timings: 0,
+                    timings: None,
                 });
             }
         }
@@ -1884,7 +1922,7 @@ impl ApplicationHandler for App {
             self.set_locked(true);
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
-        log::info!("controls: WASD + mouse, F6 toggles walking, Space jumps while walking, Space/C fly up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
+        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1897,10 +1935,11 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
+                            if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
                             if code == KeyCode::Tab {
                                 if !event.repeat {
                                     if let Err(e) = self.set_editor(!self.editor.active) {
@@ -1938,10 +1977,15 @@ impl ApplicationHandler for App {
                                     w.set_title("LongVoxel");
                                 }
                             }
+                            if self.cfg.bench_secs <= 0. {
+                                if let Some(pressed) = self.input.press(code, event.repeat) {
+                                    if pressed.contains(Action::ToggleWalk) { self.toggle_walk(); }
+                                    if pressed.contains(Action::Jump) && self.walking.is_some() { self.jump_pressed = true; }
+                                    return;
+                                }
+                            }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
-                                KeyCode::F6 if !event.repeat && self.cfg.bench_secs == 0. => self.toggle_walk(),
-                                KeyCode::Space if !event.repeat && self.walking.is_some() => self.jump_pressed = true,
                                 KeyCode::F11 => {
                                     if let Some(w) = &self.window {
                                         w.set_fullscreen(if w.fullscreen().is_some() {
@@ -2079,19 +2123,20 @@ impl ApplicationHandler for App {
                                 }
                                 _ => {}
                             }
-                            self.keys.insert(code);
                         }
                         ElementState::Released => {
-                            self.keys.remove(&code);
+                            self.restored_keys.remove(&code);
+                            self.input.release(code);
                         }
                     }
                 }
             }
             WindowEvent::Focused(false) => {
+                self.restored_keys.clear();
                 self.jump_pressed = false;
                 self.editor.cancel_drag();
                 self.modifiers = ModifiersState::default();
-                self.keys.clear();
+                self.input.clear();
                 self.set_locked(false);
                 self.editor.cursor = None;
                 self.editor.was_locked = false;
@@ -2315,7 +2360,13 @@ impl ApplicationHandler for App {
                         .collect();
                     let _ = std::fs::write(path, lines.join("\n"));
                 }
-                let mut c: Vec<_> = self.present_calls.iter().skip(skip).flatten().copied().collect();
+                let measured = self.latency.iter().filter(|s| s.clock_index >= skip);
+                if let Some(path) = std::env::var_os("LV_DUMP_LATENCY") {
+                    if let Err(e) = latency::write(path.as_ref(), measured.clone(), &self.clocks, &self.dts) {
+                        log::error!("writing frame latency capture: {e}");
+                    }
+                }
+                let mut c: Vec<_> = measured.filter(|s| s.wait_ms.is_some()).filter_map(|s| s.present_ms).collect();
                 if c.len() > 100 {
                     c.sort_by(|a, b| a.total_cmp(b));
                     let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];

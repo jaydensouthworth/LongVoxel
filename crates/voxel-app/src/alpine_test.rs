@@ -107,3 +107,30 @@ fn its_simulation_is_the_one_that_was_built_by_hand() {
     assert_eq!(lie(&now).len(), 24);
     assert_eq!(lie(&now), lie(&was));
 }
+
+#[test]
+fn walking_climbs_a_natural_voxel_riser_on_alpine() {
+    use glam::DVec3;
+    use voxel_sim::character::{move_box, Character};
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut registry = Registry::core();
+    alpine::register(&mut registry);
+    let scene = Scene::read(&project.scene("alpine"), &registry, &Overrides::default()).unwrap();
+    let terrain = scene.terrain().unwrap().unwrap();
+    let (mut world, gravity) = scene.character_world().unwrap();
+    let (x, z) = (30112.054, 30774.);
+    let high = DVec3::new(x, terrain.height_m(x, z, 0.0625) + 4., z);
+    let mut player = Character::from_eye(high);
+    let landing = move_box(&mut world, player.centre_m, player.half_m, -DVec3::Y * 16.).unwrap();
+    assert!(landing.floor);
+    player.centre_m = landing.centre_m;
+    player.grounded = true;
+    let mut disabled = player;
+    disabled.max_step_m = 0.;
+    let blocked = disabled.step(&mut world, DVec3::X * 4.5, false, gravity, 1./250.).unwrap();
+    let climbed = player.step(&mut world, DVec3::X * 4.5, false, gravity, 1./250.).unwrap();
+    assert!(blocked.blocked[0] && blocked.floor);
+    assert!(climbed.floor && !climbed.blocked[0]);
+    assert_eq!(climbed.centre_m.y - landing.centre_m.y, 0.0625);
+    assert!((climbed.centre_m.x - x - 0.018).abs() < 1e-9);
+}

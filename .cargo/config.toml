@@ -2,3 +2,8 @@
 # this `f64::floor` is a libm call.
 [build]
 rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "force-frame-pointers=yes"]
+
+# Cargo uses this checkout-specific path when fingerprinting the shader
+# build script, including when worktrees share CARGO_TARGET_DIR.
+[env]
+LONGVOXEL_CARGO_CONFIG = { value = ".cargo/config.toml", relative = true, force = true }

@@ -306,13 +306,14 @@ impl Live {
         self.walking.as_mut().map(|(world, gravity)| (world, *gravity))
     }
 
-    pub fn enable_walking(&mut self, scene: &voxel_scene::Scene, eye: DVec3) -> anyhow::Result<voxel_sim::character::Character> {
+    pub fn enable_walking(&mut self, scene: &voxel_scene::Scene, eye: DVec3, max_step_m: f64) -> anyhow::Result<voxel_sim::character::Character> {
         let (mut world, gravity) = scene.character_world()?;
         anyhow::ensure!(gravity.is_finite() && gravity <= 0., "walking requires downward or zero gravity");
         // Walking queries a local neighbourhood while the player travels.
         // Limit its private cache to 1024 one-metre chunks.
         world.capacity = 1024;
         let mut character = voxel_sim::character::Character::from_eye(eye);
+        character.max_step_m = max_step_m;
         let support = voxel_sim::character::sweep_box(&mut world, character.centre_m, character.half_m,
             -DVec3::Y * f64::from(voxel_sim::VOXEL_M))?;
         anyhow::ensure!(!support.is_some_and(|h| h.inside), "the player would begin inside solid voxels");
@@ -954,7 +955,7 @@ pub(crate) mod tests {
         let (mut scene, mut live, _) = yard(false);
         let p = [8080, 540, 8080];
         let eye = DVec3::new(505., 48., 505.);
-        live.enable_walking(&scene, eye).unwrap();
+        live.enable_walking(&scene, eye, voxel_sim::character::Character::DEFAULT_STEP_M).unwrap();
         let solid = |live: &mut Live| live.walking().unwrap().0.any_solid(p, p);
         assert!(!solid(&mut live));
         scene.edit_layer("built").unwrap().edit(|e| e.set(p, 2));

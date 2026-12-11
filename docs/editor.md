@@ -1,6 +1,34 @@
 # Inspecting a scene
 
-In the normal viewer, **F6** switches between flying and walking. While walking, **WASD** moves along the ground, **Shift** runs and **Space** jumps. The player is 0.625 m wide and 1.75 m tall, with an eye height of 1.625 m. Walls, floors and ceilings use the scene's solid voxel materials. Liquids and foliage with no collision allow passage. Start walking from a camera position with room for the player. Entering the editor returns navigation to flight.
+With the default project controls, **F6** switches between flying and walking. While walking, **WASD** moves along the ground, **Left Shift** runs and **Space** jumps. The player is 0.625 m wide and 1.75 m tall, with an eye height of 1.625 m. Walls, floors and ceilings use the scene's solid voxel materials. Liquids and foliage with no collision allow passage. Start walking from a camera position with room for the player. Entering the editor returns navigation to flight.
+
+While grounded, the player climbs a voxel riser when there is room for the full body above it and solid footing on the tread. Short downward steps keep the player grounded. Steeper drops use gravity. The default maximum rise or drop is 0.25 m (four voxels). Set `--walk-step-m 0.0625` to allow one voxel, or `--walk-step-m 0` to turn automatic stepping off. Games can set `Character::max_step_m` directly.
+
+Open the authored stair fixture with `voxel --view --scene crates/voxel-scene/tests/data/stairs/stairs.scene.ron`. Press **F6** and hold **W** to climb four 6.25 cm risers, descend and reach the wall.
+
+Games can override gameplay keys in the optional `input` map in their `project.ron`. The viewer reads it on launch and logs the active controls. For example, these fields inside the project record use arrows for movement and **J** to jump.
+
+```ron
+input: {
+    move_forward: ["ArrowUp", "KeyI"],
+    move_backward: ["ArrowDown"],
+    move_left: ["ArrowLeft"],
+    move_right: ["ArrowRight"],
+    jump: ["KeyJ"],
+    toggle_walk: ["F7"],
+},
+```
+
+| Action | Default physical key | Behavior |
+| --- | --- | --- |
+| `move_forward`, `move_backward`, `move_left`, `move_right` | `KeyW`, `KeyS`, `KeyA`, `KeyD` | Move while held in flight or on foot |
+| `fly_up`, `fly_down` | `Space`, `KeyC` | Rise or descend while flying |
+| `fast`, `slow` | `ShiftLeft`, `ControlLeft` | Fast runs on foot and multiplies fly speed by 8. Slow multiplies fly speed by 0.15 |
+| `jump`, `toggle_walk` | `Space`, `F6` | Act once per press |
+
+Use case-sensitive physical key names such as `KeyQ`, `Digit1`, `ArrowUp` and `ShiftRight`. Each listed action replaces its defaults. Use `[]` to unbind it. Multiple keys can drive one action, and one key can drive several actions. Releasing the last alternate key ends a held action. Losing focus or changing editor mode clears held input. A game can also call `ActionInput::rebind` to replace an action’s bindings at runtime.
+
+**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical key resolution, overrides and reserved keys.
 
 Open the yard with `nix develop -c cargo run --release -p voxel-app -- --edit --scene yard`. In a running viewer, press **Tab** to release the pointer and pause the simulation. Left-click a placed model or a simulated body within 512 metres. Amber corner marks show its extent. The inspector shows its name, scene ID and world transform. Position is in metres and rotation is in degrees about X, Y and Z.
 

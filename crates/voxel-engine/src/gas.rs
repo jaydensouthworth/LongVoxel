@@ -814,6 +814,9 @@ impl OverFrame<'_> {
     /// work that runs beside the frame's rays
     /// (`TraceRenderer::record_beside`; [`layer_beside`]).
     pub fn record_beside(&self, d: &ash::Device, cb: vk::CommandBuffer, frame_set: vk::DescriptorSet, parity: usize) {
+        if self.body_count != 0 {
+            self.bodies.record_lighting(d, cb, frame_set, parity);
+        }
         if layer_beside() {
             self.gas.record_layer(d, cb, frame_set, parity);
         }
@@ -844,7 +847,7 @@ impl OverFrame<'_> {
         area: vk::Rect2D,
         mark: &dyn Fn(u32),
     ) {
-        let drawn = self.bodies.record(d, cb, frame_set, parity, target, area, self.body_count);
+        let drawn = self.bodies.record_lit(d, cb, frame_set, parity, target, area, self.body_count);
         mark(1);
         if self.gas.any(parity) {
             self.bodies.depth_to_read(d, cb, drawn);

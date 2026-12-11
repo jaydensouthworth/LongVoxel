@@ -35,6 +35,7 @@ use voxel_engine::VOXEL_SIZE_M;
 use voxel_scene::{OpenOptions, Overrides, Project, Registry, Scene};
 
 struct Args {
+    walk_step_m: f64,
     width: u32,
     height: u32,
     out: std::path::PathBuf,
@@ -44,6 +45,7 @@ struct Args {
     scene: String,
     import_model: Option<std::path::PathBuf>,
     audio_out: Option<std::path::PathBuf>,
+    nav_to: Option<DVec3>,
     audio_seconds: f64,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
@@ -210,7 +212,9 @@ fn parse_args() -> Args {
     let mut a = Args {
         import_model: None,
         audio_out: None,
+        nav_to: None,
         audio_seconds: 1.0,
+        walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
         height: 1440,
         out: "out.png".into(),
@@ -307,6 +311,7 @@ fn parse_args() -> Args {
     while let Some(k) = it.next() {
         let mut val = || it.next().expect("missing value for flag");
         match k.as_str() {
+            "--walk-step-m" => a.walk_step_m = val().parse().expect("--walk-step-m requires a height in metres"),
             "--width" => a.width = val().parse().unwrap(),
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
@@ -316,6 +321,7 @@ fn parse_args() -> Args {
             "--scene" => a.scene = val(),
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
             "--pos" => a.pos = Some(vec3(&val())),
+            "--nav-to" => a.nav_to = Some(vec3(&val())),
             "--view-pos" => a.view_pos = Some(vec3(&val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
             "--yaw" => {
@@ -3172,6 +3178,7 @@ fn main() -> Result<()> {
         return alpine::write_setting(&root, &reg);
     }
     let args = parse_args();
+    anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
         return sheet_bench();
     }
@@ -3182,6 +3189,8 @@ fn main() -> Result<()> {
     let mut code = Registry::core();
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
+    let gameplay_input = args.view.then(|| viewer::gameplay_bindings(&project.input)
+        .with_context(|| format!("movement bindings in {}", project.root.join("project.ron").display()))).transpose()?;
     alpine::physics_from(&project.root);
     if let Some(recipe) = &args.import_model {
         let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;
@@ -3194,6 +3203,29 @@ fn main() -> Result<()> {
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
+    }
+    if let Some(goal) = args.nav_to {
+        use voxel_sim::navigation::{FollowStatus, GroundLimits, GroundStatus};
+        let eye = args.pos.unwrap_or_else(|| scene.start().at.into());
+        let mut agent = voxel_sim::character::Character::from_eye(eye);
+        agent.max_step_m = args.walk_step_m;
+        let (mut world, gravity) = scene.character_world()?;
+        let mut search = world.ground_path(agent, goal, GroundLimits::default())?;
+        while search.advance(&mut world, 8)? == GroundStatus::Searching {}
+        let route = search.route().with_context(|| format!("navigation ended {:?} after {} expansions", search.status(), search.expanded()))?;
+        let mut next = 0;
+        let mut ticks = 0;
+        agent.grounded = true;
+        loop {
+            match route.walk(&mut next, &mut world, &mut agent, 4.5, gravity, 1. / 250.)? {
+                FollowStatus::Walking => ticks += 1,
+                FollowStatus::Arrived => break,
+                status => anyhow::bail!("navigation follower ended {status:?} at waypoint {next}"),
+            }
+        }
+        let arrived = agent.centre_m - DVec3::Y * agent.half_m.y;
+        println!("Reached feet {arrived:?}, {} waypoints, {} search expansions, {ticks} character ticks", route.feet_m().len(), search.expanded());
+        return Ok(());
     }
     if let Some(path) = &args.audio_out {
         let length = (args.audio_seconds * f64::from(voxel_audio::RATE)).round();
@@ -3546,7 +3578,7 @@ fn main() -> Result<()> {
 
     #[cfg(debug_assertions)]
     let effects_builds = voxel_scene::effects::build_count();
-    if args.view {
+    if let Some(gameplay_input) = gameplay_input {
         // What the viewer's frames are made with: the streamer and, on a
         // thread of its own, the scene's simulation if it runs one.
         let mut live = Live::new(
@@ -3576,6 +3608,7 @@ fn main() -> Result<()> {
             gpu_world,
             live,
             viewer::ViewerConfig {
+                walk_step_m: args.walk_step_m,
                 edit: args.edit,
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
@@ -3617,6 +3650,7 @@ fn main() -> Result<()> {
                 pitch: args.pitch_deg.to_radians(),
             },
             scene,
+            gameplay_input,
         );
         #[cfg(debug_assertions)]
         if args.bench_secs > 0.0 {

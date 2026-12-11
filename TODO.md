@@ -1,5 +1,10 @@
 # TODO
 
+The [editor readiness ledger](#editor-readiness-ledger) tracks the current
+scene, placement, import, lighting, UI, character and audio work. The
+[performance ledger](#standing-goals-of-the-engine-not-yet-met) records the
+1440p frame-time target and the latest fullscreen measurements.
+
 What has been put aside, and where to pick each thing up. Kept true as work
 lands: an entry goes when it is done, not when it is started.
 
@@ -184,6 +189,14 @@ that go with how threads fall.
    with a concave opening and sloped timber occupies 170 bytes as an LVM.
    The yard test checks its material mapping, far representation and entity
    picking after rotation. See [the OBJ recipe](assets/scenes/yard-mesh/README.md).
+   Press A in the inspector to choose an imported model. The preview follows
+   the surface under the pointer and uses the model’s pivot. Both the arch
+   and the buttress passed placement, cancellation, save, undo and redo in
+   the Vulkan viewer. The saved scene retains the entity ID. A procedural
+   scene can create its first manual placement layer and place a model
+   in the same session.
+   Its near and far streamers and existing collision readers see the edit.
+   Painted voxels keep precedence across placement, undo, redo and reopen.
    Direct rendering of low-poly characters and broader imported-asset memory
    and LOD measurements remain open.
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
@@ -195,8 +208,8 @@ that go with how threads fall.
    its light on adjacent plaster. Closing a shutter removes the contribution.
    Diffuse bounce rays reach 16 m. A single-voxel opening showed the emitter
    directly but produced no measurable bounce on the tested plaster patch.
-   Cave and night scenes, mutual body shadows and full-scene timings with
-   many lights remain open.
+   Cave and night scenes, body shadows from local lights and full-scene
+   timings with many lights remain open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
@@ -207,21 +220,69 @@ that go with how threads fall.
    The mouse can drag an axis handle. The private-window test moved the post
    by 0.2673 m along Y, then verified single-step undo, redo and cancellation.
    Handle tests cover projection at 500 km, letterboxing, display scaling and
-   occlusion by a voxel, a placed model and a simulated body. General HUD
-   and debug drawing, rotation and scale handles and the fullscreen
-   250 fps frame-time check with UI visible remain open.
+   occlusion by a voxel, a placed model and a simulated body. Two fixed-quarter
+   native 1440p Alpine flights with the inspector open measured 232 and 201 fps
+   at the 1% low. A selected-object drag still needs its fullscreen timing check.
+   W, E and R select move, world-axis rotation and uniform scale for a
+   placed model. In the Vulkan viewer a drag around its authored pivot
+   changed the silhouette and the model could be picked again. The
+   parented arch also passed at X = −500 km and Z = +600 km with two
+   display scales. General HUD and debug drawing remain open.
 
-**Parallel work:** animated voxel and mesh characters, a character controller,
-body reflections and mutual shadows, and audio. Gameplay can raycast the
-physics voxel cache by phase and material. The result includes the exact
-voxel, distance and entry faces. Tests check a shot through water, a patched
-solid in that water and restoration after collision-cache invalidation.
-Also pending are input mapping, a game loop outside the test viewer, voxel
-navigation and graphics settings.
+**Characters and gameplay queries.** F6 switches the viewer to a walking
+character with gravity, jumping and sliding along walls. Its swept box
+stops on a one-voxel wall at speed at both signed 204.8 km sites. In a
+private viewer, the character walked 2.99 m and jumped 1.27 m before
+landing. A grounded character can climb or descend up to 0.25 m per step.
+The seven-tread viewer check stayed on each tread and stopped at the
+thin wall. With stepping disabled it stopped against the first riser.
+A natural 6.25 cm riser also passed in Alpine. The stair route measured
+0.86 µs p99 per controller tick on the CPU. Gameplay can also raycast the physics voxel cache by phase and
+material. The result includes the exact voxel, distance and entry faces.
+Tests check a shot through water, a patched solid in that water and
+restoration after collision-cache invalidation. Water now reflects moving
+opaque voxel bodies. Translation and rotation moved an asymmetric
+silhouette in the reflected image. An occluder blocked it and despawning
+the body cleared its 69,312 reflected pixels within four quarter-rate
+frames. In the crowded 1440p water room the highest GPU p99 was 4.867 ms.
+Opaque voxel bodies cast sun shadows on one another. At both signed
+204.8 km sites a rotating L-shaped caster shadowed 342 receiver voxels
+in its final pose and released them on the first frame after removal.
+Animated voxel and mesh characters and body shadows from local lights
+remain open.
+
+**Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
+clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and
+the CLI renders the same scene to WAV. In a private output device, 47,834
+aligned frames matched the offline mix within one signed 16-bit unit.
+Scene usage and measured mixer costs are in [the audio guide](docs/audio.md).
+
+**Input.** A project can remap keyboard movement, jump, speed and flight
+in its project file. Multiple keys can hold the same action. In the viewer,
+default and remapped controls both walked at 4.50 m/s, ran at 7.00 m/s and
+jumped 1.274 m. Focus changes and entering the inspector released held
+actions. Mouse and gamepad bindings and an in-window settings UI remain open.
+See [project input bindings](docs/editor.md).
+
+**Voxel navigation.** A game can search the live collision voxels for a
+grounded character route, with a bound on work per tick. The headless
+scene command walked around an obstacle and up the authored steps to
+(4.75, 0.25, 0.1375) m in 417 ticks. Tests cover blocked headroom,
+unsupported crossings, signed ±204.8 km endpoints and replanning after
+an edit or undo. The 29-node release search took 0.566 ms p99 warm.
+Four-node slices took 0.104 ms p99. [Navigation guide](docs/navigation.md).
+
+A game loop outside the test viewer and graphics settings remain open.
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** On the RTX 2080 Super
+- **250 fps 1% low at 1440p at the best picture.** The fixed-quarter
+  Alpine flights on `9e8e0af` measured 234/235 fps in play and 232/201 fps
+  with the inspector open. Across the four runs, 84 of the 137 slowest
+  paired wall intervals spent at least 0.5 ms inside the presentation call
+  after the GPU fence signalled. All four missed the 4.00 ms wall p99.
+  [Frame and GPU timings](tools/measure/README.md#fullscreen-editor-and-play-frame-times).
+  On the RTX 2080 Super
   and Ryzen 7 9800X3D, four alternating fullscreen flights of the file-backed
   Alpine build (`e6b9ad9`, streaming and simulation enabled, 12 s) gave
   **304 / 304 fps** 1% lows with the default governor and **223 / 213 fps**
@@ -397,9 +458,10 @@ Open:
   blinks as it is written; one search for what hangs at a time; walls a
   voxel thin are left standing; what was written is remembered without
   limit; the blast test passes when the simulation falls behind.
-- **Bodies as drawn**: no shadow on one another, not in the water's mirror,
-  edges not anti-aliased, shaded at half resolution while moving (unseen by
-  the user).
+- **Bodies as drawn.** Water reflects opaque moving voxel bodies. They also
+  cast direct sun shadows on other bodies using their current poses. Body
+  shadows from local lights and anti-aliased edges remain open. Moving
+  bodies use 2×2-pixel fragment shading on supported hardware.
 - **Shimmer where rubble settles** (suspected, not confirmed): every settled
   piece marks a box of the picture as just changed for 96 frames, and a
   fifth box is merged into the first (`renderer.rs`, `note_changed_box`).

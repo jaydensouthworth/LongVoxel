@@ -239,7 +239,9 @@ impl HeadlessRenderer {
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
+        let body_count = self.bodies.upload_with_sun(
+            self.inner.next_parity(), eye, &self.body_list, Some(self.inner.environment().sun_dir),
+        );
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
@@ -256,7 +258,7 @@ impl HeadlessRenderer {
         gpu.one_shot(|d, cb| {
             gas.record_sends(d, cb, gas_parity);
             sheet.record_sends(d, cb, gas_parity);
-            recorded = inner.record_beside(d, cb, setup, true, |parity, set| {
+            recorded = inner.record_scene(d, cb, setup, true, Some(bodies), |parity, set| {
                 particles.record_sim(d, cb, set, parity, frame, &draws);
                 over.record_beside(d, cb, set, parity);
             });
@@ -296,7 +298,9 @@ impl HeadlessRenderer {
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
+        let body_count = self.bodies.upload_with_sun(
+            self.inner.next_parity(), eye, &self.body_list, Some(self.inner.environment().sun_dir),
+        );
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
@@ -316,7 +320,7 @@ impl HeadlessRenderer {
             recorded = world
                 .record_packets(d, cb, 0, packets)
                 .and_then(|()| {
-                    inner.record_beside(d, cb, setup, true, |parity, set| {
+                    inner.record_scene(d, cb, setup, true, Some(bodies), |parity, set| {
                         particles.record_sim(d, cb, set, parity, frame, &draws);
                         over.record_beside(d, cb, set, parity);
                     })

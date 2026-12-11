@@ -278,6 +278,7 @@ pub struct TraceRenderer {
     light_pipeline: vk::Pipeline,
     shade_pipeline: vk::Pipeline,
     resolve_pipeline: vk::Pipeline,
+    resolve_body_pipeline: vk::Pipeline,
     query_pools: [vk::QueryPool; 2],
     initialized: bool,
     frame_index: u64,
@@ -857,6 +858,7 @@ impl TraceRenderer {
             let sheet_pipeline = make_pipeline(gpu, shaders::SHEET, (16, 8))?;
             let mirror_pipeline = make_pipeline(gpu, shaders::MIRROR, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
+            let resolve_body_pipeline = make_pipeline(gpu, shaders::RESOLVE_BODIES, RESOLVE_GROUP)?;
             let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
 
             let mut query_pools = [vk::QueryPool::null(); 2];
@@ -936,6 +938,7 @@ impl TraceRenderer {
                 light_pipeline,
                 shade_pipeline,
                 resolve_pipeline,
+                resolve_body_pipeline,
                 query_pools,
                 initialized: false,
                 frame_index: 0,
@@ -1557,9 +1560,9 @@ impl TraceRenderer {
                 0.0,
             ],
             atmo: [
-                self.env.haze,
+                sky.air_density,
                 self.env.haze_height,
-                self.env.sun_intensity,
+                sky.haze_extinction,
                 experiment_knob(),
             ],
             amb_up: sky.amb_up.extend(0.0).to_array(),
@@ -1699,6 +1702,15 @@ impl TraceRenderer {
         cb: vk::CommandBuffer,
         setup: &FrameSetup,
         timed: bool,
+        beside_trace: impl FnOnce(usize, vk::DescriptorSet),
+    ) -> Result<usize> {
+        self.record_scene(d, cb, setup, timed, None, beside_trace)
+    }
+
+    /// Record the frame using the uploaded body geometry when shading water.
+    pub fn record_scene(
+        &mut self, d: &ash::Device, cb: vk::CommandBuffer, setup: &FrameSetup, timed: bool,
+        bodies: Option<&crate::bodies::BodyRenderer>,
         beside_trace: impl FnOnce(usize, vk::DescriptorSet),
     ) -> Result<usize> {
         let parity = (self.frame_index & 1) as usize;
@@ -2120,11 +2132,19 @@ impl TraceRenderer {
             }
             stamp(5);
 
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
-            list_params(0, 0);
-            d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
-            list_params(hole_base, 1);
-            d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
+            let reflecting = bodies.filter(|b| b.has_bounds(parity) && !setup.eye_submerged);
+            if let Some(bodies) = reflecting {
+                bodies.shade_reflections(d, cb, self.dsets[parity], parity, [trace_w, trace_h], hole_base, self.hole_args.raw);
+                // The body layout has its own second set and push constants.
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
+                    0, &[self.dsets[parity]], &[]);
+            } else {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
+                list_params(0, 0);
+                d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
+                list_params(hole_base, 1);
+                d.cmd_dispatch_indirect(cb, self.hole_args.raw, 16);
+            }
             compute_to_compute();
             stamp(6);
 
@@ -2134,7 +2154,8 @@ impl TraceRenderer {
                 d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
                 compute_to_compute();
             }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.resolve_pipeline);
+            let resolve = if reflecting.is_some() { self.resolve_body_pipeline } else { self.resolve_pipeline };
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, resolve);
             d.cmd_dispatch(
                 cb,
                 self.width.div_ceil(RESOLVE_GROUP.0),
@@ -2272,6 +2293,7 @@ impl TraceRenderer {
                 self.mirror_pipeline,
                 self.shade_pipeline,
                 self.resolve_pipeline,
+                self.resolve_body_pipeline,
                 self.holes_pipeline,
                 self.hold_pipeline,
             ] {

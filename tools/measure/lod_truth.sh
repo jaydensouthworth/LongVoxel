@@ -12,7 +12,7 @@
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; mkdir -p "$S"
 label=$1; shift
 for b in 1 4 16 64; do
-  ./target/release/voxel "$@" --no-far --lod-bias $b --gen-bias $b --frames 300 --settle --no-effects --no-sim \
+  "${LV_BIN:-./target/release/voxel}" "$@" --no-far --lod-bias $b --gen-bias $b --frames 300 --settle --no-effects --no-sim \
     --out $S/truth_${label}_$b.png 2>&1 | grep -iE "rror|panic|too large" | cut -c1-200
   magick $S/truth_${label}_$b.png -alpha off -gravity south -crop 100%x55%+0+0 +repage -resize "1x1!" \
     -format "$label, cells $b px: %[fx:int(255*r)] %[fx:int(255*g)] %[fx:int(255*b)]\n" info:

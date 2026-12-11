@@ -7,7 +7,6 @@
 
 const vec3 BETA_R = vec3(5.8e-6, 13.5e-6, 33.1e-6); // Rayleigh at sea level, 1/m
 const float H_R = 8000.0;                           // Rayleigh scale height, m
-const float HAZE_REF_ALT = 800.0;                   // altitude the haze density refers to
 const float PI = 3.14159265;
 
 // Relative air mass toward elevation sine `sy` (1 at the zenith, ~40 at
@@ -27,20 +26,14 @@ float pathDensity(float rho0, float dy, float H, float len) {
 
 // In-scattered sun light per unit of extinction along view direction d,
 // from camera altitude `alt`.
-vec3 atmoSource(vec3 d, float alt, out vec3 betaR, out float betaM) {
-    float rhoR = exp(-alt / H_R);
-    float rhoM = exp(-(alt - HAZE_REF_ALT) / pc.atmo.y);
-    betaR = BETA_R * rhoR;
-    betaM = pc.atmo.x * rhoM;
+vec3 atmoSource(vec3 d) {
+    vec3 betaR = BETA_R * pc.atmo.x;
+    float betaM = pc.atmo.z;
     float mu = dot(d, pc.sun.xyz);
     float pR = 0.0596831 * (1.0 + mu * mu);
     const float g = 0.76;
     float pM = 0.0795775 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
-    // sun light reaching the scattering point (attenuated along the sun path)
-    vec3 tauSun = (BETA_R * H_R * rhoR + pc.atmo.x * pc.atmo.y * rhoM)
-        * airMass(pc.sun.y);
-    vec3 eSun = pc.atmo.z * exp(-tauSun);
-    vec3 s = eSun * (betaR * pR + vec3(betaM * pM)) / (betaR + vec3(betaM));
+    vec3 s = pc.sunColor.rgb * (betaR * pR + vec3(betaM * pM)) / (betaR + vec3(betaM));
     // multiple scattering: a soft, slightly desaturated lift
     float ms = dot(s, vec3(0.2126, 0.7152, 0.0722));
     return s * 1.15 + vec3(ms) * 0.35;
@@ -48,15 +41,9 @@ vec3 atmoSource(vec3 d, float alt, out vec3 betaR, out float betaM) {
 
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
-    // (how high the eye is over the world's datum: not its height in the
-    // tree's window, which is a shift cell more or less when the window
-    // has moved up or down)
-    float alt = pc.pos.w;
-    vec3 betaR;
-    float betaM;
-    vec3 src = atmoSource(d, alt, betaR, betaM);
+    vec3 src = atmoSource(d);
     float m = airMass(d.y);
-    vec3 tau = betaR * H_R * m + vec3(betaM * pc.atmo.y * m);
+    vec3 tau = BETA_R * pc.atmo.x * H_R * m + vec3(pc.atmo.z * pc.atmo.y * m);
     vec3 col = src * (1.0 - exp(-tau)) * PI;
     // below the horizon: fade to a dim ground haze
     float below = clamp(-d.y * 6.0, 0.0, 1.0);
@@ -71,14 +58,9 @@ vec3 skyRadiance(vec3 d) {
 // Fade a surface colour (radiance * pi) seen at distance `len` meters
 // along direction d: extinction plus in-scattering over the actual path.
 vec3 aerialPerspective(vec3 col, vec3 d, float len) {
-    float alt = pc.pos.w;
-    vec3 betaR;
-    float betaM;
-    vec3 src = atmoSource(d, alt, betaR, betaM);
-    float rhoR = exp(-alt / H_R);
-    float rhoM = exp(-(alt - HAZE_REF_ALT) / pc.atmo.y);
-    vec3 tau = BETA_R * pathDensity(rhoR, d.y, H_R, len)
-        + vec3(pc.atmo.x * pathDensity(rhoM, d.y, pc.atmo.y, len));
+    vec3 src = atmoSource(d);
+    vec3 tau = BETA_R * pathDensity(pc.atmo.x, d.y, H_R, len)
+        + vec3(pathDensity(pc.atmo.z, d.y, pc.atmo.y, len));
     vec3 trans = exp(-tau);
     return col * trans + src * (1.0 - trans) * PI;
 }

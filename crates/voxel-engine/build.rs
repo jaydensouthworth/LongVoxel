@@ -1,86 +1,87 @@
-//! Compiles every GLSL shader under `shaders/` to SPIR-V with glslc.
+//! Compiles the renderer's GLSL programs to SPIR-V with glslc.
 
-use std::path::PathBuf;
+use std::env;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn main() -> anyhow::Result<()> {
-    let shader_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("shaders");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
-    println!("cargo:rerun-if-changed={}", shader_dir.display());
-
-    let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
-
-    for entry in std::fs::read_dir(&shader_dir)? {
-        let path = entry?.path();
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !matches!(ext, "comp" | "vert" | "frag" | "glsl") {
-            continue;
-        }
-        if ext == "glsl" {
-            // include-only file; compilation of includers is triggered by rerun-if-changed
-            continue;
-        }
-        let file_name = path.file_name().unwrap().to_str().unwrap();
-        let out_path = out_dir.join(format!("{file_name}.spv"));
-        let status = Command::new(&glslc)
-            .args([
-                "--target-env=vulkan1.3",
-                "-O",
-                "-I",
-                shader_dir.to_str().unwrap(),
-            ])
-            .arg(&path)
-            .arg("-o")
-            .arg(&out_path)
-            .status()
-            .map_err(|e| anyhow::anyhow!("failed to run {glslc}: {e} (is glslc on PATH? use `nix develop`)"))?;
-        anyhow::ensure!(status.success(), "glslc failed on {}", path.display());
+fn compile(
+    glslc: &OsStr,
+    shaders: &Path,
+    source: &Path,
+    output: &Path,
+    define: Option<&str>,
+) -> io::Result<()> {
+    let mut cmd = Command::new(glslc);
+    cmd.args(["--target-env=vulkan1.3", "-O"]);
+    if let Some(define) = define {
+        cmd.arg(format!("-D{define}"));
     }
-    // the trace pass again, counting what its rays do (debug mode 2)
-    let status = Command::new(&glslc)
-        .args([
-            "--target-env=vulkan1.3",
-            "-O",
-            "-DTRACE_STATS",
-            "-I",
-            shader_dir.to_str().unwrap(),
-        ])
-        .arg(shader_dir.join("trace.comp"))
+    let status = cmd
+        .arg("-I")
+        .arg(shaders)
+        .arg(source)
         .arg("-o")
-        .arg(out_dir.join("trace_stats.comp.spv"))
-        .status()?;
-    anyhow::ensure!(status.success(), "glslc failed on trace.comp (statistics)");
-    // ... and once more as the pass that traces rays through leaves that
-    // sway, with the walk that moves their voxels
-    let status = Command::new(&glslc)
-        .args([
-            "--target-env=vulkan1.3",
-            "-O",
-            "-DSWAY_PASS",
-            "-I",
-            shader_dir.to_str().unwrap(),
-        ])
-        .arg(shader_dir.join("trace.comp"))
-        .arg("-o")
-        .arg(out_dir.join("trace_sway.comp.spv"))
-        .status()?;
-    anyhow::ensure!(status.success(), "glslc failed on trace.comp (sway)");
-    // ... and the bodies' vertex shader as it is for a device that can
-    // shade a primitive more coarsely than a fragment a pixel
-    let status = Command::new(&glslc)
-        .args([
-            "--target-env=vulkan1.3",
-            "-O",
-            "-DCOARSE",
-            "-I",
-            shader_dir.to_str().unwrap(),
-        ])
-        .arg(shader_dir.join("body.vert"))
-        .arg("-o")
-        .arg(out_dir.join("body_coarse.vert.spv"))
-        .status()?;
-    anyhow::ensure!(status.success(), "glslc failed on body.vert (coarse)");
+        .arg(output)
+        .status()
+        .map_err(|e| {
+            io::Error::other(format!(
+                "could not run {glslc:?} for {}: {e}",
+                source.display()
+            ))
+        })?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "glslc failed to build {} ({status})",
+            output.display()
+        )));
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Cargo normally normalizes manifest paths when it reuses a target.
+    // option_env! also fingerprints the build-script *executable*. Tracking
+    // only the shader directory can rerun another checkout's older recipe.
+    if let Some(config) = option_env!("LONGVOXEL_CARGO_CONFIG") {
+        println!("cargo:rerun-if-changed={config}");
+    }
+    println!("cargo:rerun-if-env-changed=LONGVOXEL_CARGO_CONFIG");
+    println!("cargo:rerun-if-env-changed=GLSLC");
+    let shaders = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("shaders");
+    let out = PathBuf::from(env::var("OUT_DIR")?);
+    let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    for entry in std::fs::read_dir(&shaders)? {
+        let source = entry?.path();
+        if matches!(
+            source.extension().and_then(OsStr::to_str),
+            Some("comp" | "vert" | "frag")
+        ) {
+            let mut output = source.file_name().unwrap().to_owned();
+            output.push(".spv");
+            compile(&glslc, &shaders, &source, &out.join(output), None)?;
+        }
+    }
+    for (source, output, define) in [
+        ("trace.comp", "trace_stats.comp.spv", "TRACE_STATS"),
+        ("trace.comp", "trace_sway.comp.spv", "SWAY_PASS"),
+        ("shade.comp", "shade_bodies.comp.spv", "BODY_REFLECTIONS"),
+        (
+            "resolve.comp",
+            "resolve_bodies.comp.spv",
+            "BODY_REFLECTIONS",
+        ),
+        ("body.vert", "body_coarse.vert.spv", "COARSE"),
+    ] {
+        compile(
+            &glslc,
+            &shaders,
+            &shaders.join(source),
+            &out.join(output),
+            Some(define),
+        )?;
+    }
     Ok(())
 }
