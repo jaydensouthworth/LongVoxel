@@ -77,7 +77,11 @@ pub enum LayerIs {
         with: Box<RawValue>,
     },
     Placed { #[serde(default)] models: Vec<String>, by: PlacementBy },
-
+    Edits {
+        store: std::path::PathBuf,
+        #[serde(default)] ground: bool,
+        #[serde(default)] standing: bool,
+    },
 }
 
 impl Part for LayerDef {

@@ -13,7 +13,8 @@
 // body: the kinds of body there are to spawn. Shapes in voxels: Box(x, y, z), Ball(radius).
 // effect: kinds of simulated particle, in the order of the engine's table of them. A field left out is as
 //   the engine's own `ParticleEffect::default()` has it.
-// layer: the voxel stack - "ground" is turf half a metre deep over stone, its top at 32 m.
+// layer: half a metre of turf over stone, topped at 32 m. The built layer cuts the pond through the
+//   ground and fills it to 31.75 m. Its water is finite, and the spring adds 20 litres a second.
 // sim: the simulation - its parts are switched on by being named, each with its own numbers (left out:
 //   the engine's); the engine keeps their order. No gases here, and nothing soft.
 // role: "sheet-liquid" is what the liquid that lies in sheets is.
@@ -50,6 +51,7 @@
         "layer": {
             "ground": (is: Generator(kind: "core:flat", with: (top_m: 32.0, surface: "turf", depth_m: 0.5, under: "stone"))),
             "props": (is: Placed(by: List)),
+            "built": (is: Edits(store: "built.edits", ground: false, standing: false)),
         },
         "sim": {
             "physics": (),

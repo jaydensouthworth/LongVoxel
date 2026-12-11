@@ -42,6 +42,7 @@ struct Args {
     /// `--scene <name|path>`: the scene to open - one of the project's by
     /// its name, or a scene file.
     scene: String,
+    import_vox: Option<std::path::PathBuf>,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
     /// (the streamer brings the detail there).
@@ -204,6 +205,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut a = Args {
+        import_vox: None,
         width: 2560,
         height: 1440,
         out: "out.png".into(),
@@ -304,6 +306,7 @@ fn parse_args() -> Args {
             "--out" => a.out = val().into(),
             "--frames" => a.frames = val().parse().unwrap(),
             "--scene" => a.scene = val(),
+            "--import-vox" => a.import_vox = Some(val().into()),
             "--pos" => a.pos = Some(vec3(val())),
             "--view-pos" => a.view_pos = Some(vec3(val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
@@ -539,6 +542,35 @@ fn diff_images(a: &str, b: &str, tolerance: u8) -> Result<bool> {
         over as f64 * 100.0 / n
     );
     Ok(over == 0)
+}
+
+/// Camera coordinates in viewer stall recordings changed from f32 to f64.
+fn replay_camera(line: &str, fov_y: f32) -> Option<(Camera, f32)> {
+    let mut words = line.split_whitespace();
+    let mut coordinate = || {
+        let word = words.next()?;
+        match word.len() {
+            8 => Some(f32::from_bits(u32::from_str_radix(word, 16).ok()?) as f64),
+            16 => Some(f64::from_bits(u64::from_str_radix(word, 16).ok()?)),
+            _ => None,
+        }
+    };
+    let pos = glam::DVec3::new(coordinate()?, coordinate()?, coordinate()?);
+    let mut scalar = || u32::from_str_radix(words.next()?, 16).ok().map(f32::from_bits);
+    let (yaw, pitch, clearance) = (scalar()?, scalar()?, scalar()?);
+    words.next().is_none().then_some((Camera { pos, yaw, pitch, fov_y }, clearance))
+}
+
+#[test]
+fn replay_reads_original_and_double_precision_camera_positions() {
+    let old = "42f70000 c0000000 00000000 3f800000 bf800000 40000000";
+    let new = "405ee00000000000 c000000000000000 0000000000000000 3f800000 bf800000 40000000";
+    for recording in [old, new] {
+        let (camera, clearance) = replay_camera(recording, 1.0).unwrap();
+        assert_eq!(camera.pos.to_array(), [123.5, -2.0, 0.0]);
+        assert_eq!((camera.yaw, camera.pitch, clearance), (1.0, -1.0, 2.0));
+    }
+    assert!(replay_camera("00", 1.0).is_none());
 }
 
 /// Scripted camera motion for regression runs: per-frame deltas of a
@@ -3141,6 +3173,12 @@ fn main() -> Result<()> {
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
     alpine::physics_from(&project.root);
+    if let Some(recipe) = &args.import_vox {
+        let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;
+        let out = voxel_scene::import::vox(recipe, &stack, &code)?;
+        log::info!("wrote {}", out.display());
+        return Ok(());
+    }
     let variant = alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
         no_forest: args.no_forest, scene_forest: args.scene_forest };
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
@@ -3825,20 +3863,7 @@ fn main() -> Result<()> {
     let replay: Vec<(Camera, f32)> = std::env::var("LV_REPLAY")
         .ok()
         .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|t| {
-            t.lines()
-                .filter_map(|l| {
-                    let words: Vec<&str> = l.split_whitespace().collect();
-                    let at: Vec<f64> =
-                        words.iter().take(3).filter_map(|h| u64::from_str_radix(h, 16).ok().map(f64::from_bits)).collect();
-                    let v: Vec<f32> =
-                        words.iter().skip(3).filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits)).collect();
-                    (at.len() == 3 && v.len() == 3).then(|| {
-                        (Camera { pos: glam::DVec3::new(at[0], at[1], at[2]), yaw: v[0], pitch: v[1], fov_y }, v[2])
-                    })
-                })
-                .collect()
-        })
+        .map(|text| text.lines().filter_map(|line| replay_camera(line, fov_y)).collect())
         .unwrap_or_default();
     let frames_set_up = std::cell::Cell::new(0u64);
     let setup_for = |camera: Camera, streamer: &Streamer| FrameSetup {

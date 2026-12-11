@@ -1,0 +1,413 @@
+//! On-disk authored voxel edits. Immutable region revisions are written
+//! before atomically replacing the small shapes/index file. Readers that
+//! already opened an older index can still finish reading its regions.
+mod region;
+
+use crate::place::hash_of;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use voxel_engine::edit::archive::{ChunkRecord, RegionKey, ShapeRecord};
+use voxel_engine::edit::{EditLayer, Shape};
+use voxel_engine::material::MaterialRegistry;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GroundStamp {
+    pub generator: String,
+    pub version: u32,
+    pub probe: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Geometry {
+    Ball { c: [f64; 3], r: f64 },
+    Box { lo: [i64; 3], hi: [i64; 3] },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedShape {
+    seq: u64,
+    shape: Geometry,
+    mat: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    top: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Index {
+    format: u32,
+    over: GroundStamp,
+    shapes: Vec<SavedShape>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    regions: BTreeMap<RegionKey, u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EditStore {
+    dir: PathBuf,
+    index: Option<Index>,
+    generation: Option<u64>,
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+impl EditStore {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        let path = dir.join("shapes.ron");
+        let bytes = read_optional(&path)?;
+        let index = bytes
+            .as_deref()
+            .map(ron::de::from_bytes::<Index>)
+            .transpose()
+            .with_context(|| format!("reading edit index {}", path.display()))?;
+        if let Some(index) = &index {
+            ensure!(
+                index.format == 1,
+                "unrecognized edit index format {}",
+                index.format
+            );
+        }
+        Ok(Self {
+            dir,
+            index,
+            generation: bytes.as_deref().map(hash_of),
+        })
+    }
+
+    fn region(&self, [x, y, z]: RegionKey, hash: u64) -> PathBuf {
+        self.dir.join(format!("r.{x}.{y}.{z}.{hash:016x}.lvr"))
+    }
+
+    fn region_bytes(&self, key: RegionKey, hash: u64) -> Result<Vec<u8>> {
+        let path = self.region(key, hash);
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            hash_of(&bytes) == hash,
+            "damaged edit region {}",
+            path.display()
+        );
+        Ok(bytes)
+    }
+
+    pub fn exists(&self) -> bool {
+        self.index.is_some()
+    }
+
+    pub fn ground_note(&self, stamp: &GroundStamp) -> Option<String> {
+        self.index.as_ref().filter(|i| i.over != *stamp).map(|i| {
+            format!(
+                "{} was authored over {} v{} probe {:016x}; current ground is {} v{} probe {:016x}",
+                self.dir.display(),
+                i.over.generator,
+                i.over.version,
+                i.over.probe,
+                stamp.generator,
+                stamp.version,
+                stamp.probe
+            )
+        })
+    }
+
+    pub fn load(&self, materials: &MaterialRegistry) -> Result<EditLayer> {
+        let Some(index) = &self.index else {
+            return Ok(EditLayer::default());
+        };
+        let shapes = index
+            .shapes
+            .iter()
+            .map(|s| {
+                let material = materials.id(&s.mat).with_context(|| {
+                    format!("missing material {:?} in {}", s.mat, self.dir.display())
+                })?;
+                Ok(ShapeRecord {
+                    seq: s.seq,
+                    material,
+                    top: s.top.unwrap_or(i64::MAX),
+                    shape: match s.shape {
+                        Geometry::Box { lo, hi } => Shape::Box { lo, hi },
+                        Geometry::Ball { c, r } => Shape::Ball { c, r },
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut regions = BTreeMap::new();
+        for (&key, &hash) in &index.regions {
+            regions.insert(
+                key,
+                region::decode(&self.region_bytes(key, hash)?, key, &index.over, materials)?,
+            );
+        }
+        EditLayer::from_records(&shapes, &regions)
+    }
+
+    pub fn save(
+        &mut self,
+        saved_shapes: Vec<ShapeRecord>,
+        records: BTreeMap<RegionKey, Vec<ChunkRecord>>,
+        stamp: &GroundStamp,
+        materials: &MaterialRegistry,
+    ) -> Result<Vec<PathBuf>> {
+        if saved_shapes.is_empty() && records.is_empty() && self.index.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut shapes = Vec::new();
+        for s in saved_shapes {
+            let mat = materials.name(s.material);
+            ensure!(!mat.is_empty(), "no name for edit material {}", s.material);
+            shapes.push(SavedShape {
+                seq: s.seq,
+                mat: mat.to_owned(),
+                top: (s.top != i64::MAX).then_some(s.top),
+                shape: match s.shape {
+                    Shape::Box { lo, hi } => Geometry::Box { lo, hi },
+                    Shape::Ball { c, r } => Geometry::Ball { c, r },
+                },
+            });
+        }
+        let index_path = self.dir.join("shapes.ron");
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join(".write.lock"))?;
+        lock.lock()?;
+        let current = read_optional(&index_path)?;
+        ensure!(
+            current.as_deref().map(hash_of) == self.generation,
+            "authored edits changed on disk in {}",
+            self.dir.display()
+        );
+        let mut written = Vec::new();
+        let mut regions = BTreeMap::new();
+        for (key, records) in records {
+            let old_hash = self
+                .index
+                .as_ref()
+                .and_then(|i| i.regions.get(&key))
+                .copied();
+            let old = old_hash.map(|h| self.region_bytes(key, h)).transpose()?;
+            let bytes = region::encode(key, &records, stamp, materials, old.as_deref())?;
+            let hash = hash_of(&bytes);
+            regions.insert(key, hash);
+            if old.as_deref() != Some(bytes.as_slice()) {
+                let path = self.region(key, hash);
+                let temporary = path.with_extension("writing");
+                let mut file = File::create(&temporary)?;
+                std::io::Write::write_all(&mut file, &bytes)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(temporary, &path)?;
+                written.push(path);
+            }
+        }
+        let index = Index {
+            format: 1,
+            over: stamp.clone(),
+            shapes,
+            regions,
+        };
+        let mut text =
+            ron::ser::to_string_pretty(&index, ron::ser::PrettyConfig::new().depth_limit(3))?;
+        text.push('\n');
+        if current.as_deref() != Some(text.as_bytes()) {
+            crate::write::write_file(&index_path, &text)?;
+            written.push(index_path);
+        }
+        self.generation = Some(hash_of(text.as_bytes()));
+        self.index = Some(index);
+        Ok(written)
+    }
+}
+
+pub(crate) struct StoredLayer {
+    pub name: String,
+    pub store: EditStore,
+    pub ground: bool,
+    pub standing: bool,
+    pub saved_revision: Option<u64>,
+}
+
+impl StoredLayer {
+    pub fn open(stack: &crate::Stack, stage: &crate::Stage) -> Result<Vec<Self>> {
+        use crate::kinds::{LayerDef, LayerIs};
+        let mut result = Vec::new();
+        for (name, def) in stage.defs_of::<LayerDef>()? {
+            if let LayerIs::Edits {
+                store,
+                ground,
+                standing,
+            } = def.is
+            {
+                let origin = stage
+                    .def_defined_in("layer", name)
+                    .context("edit layer has no source file")?;
+                let dir = origin
+                    .parent()
+                    .context("edit layer has no parent directory")?
+                    .join(store);
+                ensure!(
+                    !result.iter().any(|s: &Self| s.store.dir == dir),
+                    "two edit layers share {}",
+                    dir.display()
+                );
+                result.push(Self {
+                    name: name.to_owned(),
+                    store: EditStore::open(dir)?,
+                    ground,
+                    standing,
+                    saved_revision: Some(0),
+                });
+            }
+        }
+        if result.is_empty() {
+            let root = &stack.layers()[stack.file_layer_count() - 1].path;
+            let name = root
+                .file_name()
+                .context("scene has no filename")?
+                .to_string_lossy();
+            let stem = name
+                .strip_suffix(".scene.ron")
+                .or_else(|| name.strip_suffix(".ron"))
+                .unwrap_or(&name);
+            result.push(Self {
+                name: String::from("edits"),
+                store: EditStore::open(root.with_file_name(format!("{stem}.edits")))?,
+                ground: false,
+                standing: false,
+                saved_revision: Some(0),
+            });
+        }
+        Ok(result)
+    }
+}
+
+impl GroundStamp {
+    /// Sample generated geometry in absolute coordinates. Include the
+    /// resolved procedural definition so changes outside the probes are
+    /// detected too. The view anchor and all authored edits are excluded.
+    pub fn of(
+        stage: &crate::Stage,
+        reg: &crate::Registry,
+        source: &dyn voxel_engine::source::VoxelSource,
+    ) -> Result<Self> {
+        let (_, generator, _) = stage.generator()?;
+        let version = reg
+            .packs
+            .get(crate::registry::pack_of(&generator))
+            .context("generator pack missing")?
+            .version;
+        let mut hash = crate::key::KeyHasher::new();
+        hash.u64(stage.procedural_hash);
+        for (x, z) in [
+            (0, 0),
+            (8192, 8192),
+            (512000, 475136),
+            (-3276800, 256),
+            (3276800, -256),
+        ] {
+            for (y, cell) in [(0, 256), (496, 1), (16384, 64)] {
+                let o = [x, y, z];
+                let mut mats = [0; 64];
+                let mask = source.sample_block(o, cell, &mut mats, &mut [0.; 3]);
+                hash.u64(mask);
+                for (i, m) in mats.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        hash.bytes(&[*m]);
+                    }
+                }
+                if source.instance_block() > 0 {
+                    if let Some(hit) =
+                        source.instance_at(o.map(|v| {
+                            v.div_euclid(source.instance_block()) * source.instance_block()
+                        }))
+                    {
+                        hash.u64(u64::from(hit.prefab));
+                        for v in hit.block {
+                            hash.u64(u64::from(v));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            generator,
+            version,
+            probe: hash.finish(),
+        })
+    }
+}
+
+impl EditStore {
+    pub fn same_file(&self, other: &EditStore) -> bool {
+        self.dir == other.dir
+    }
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+pub(crate) fn remap(
+    layer: &EditLayer,
+    old: &MaterialRegistry,
+    new: &MaterialRegistry,
+) -> Result<EditLayer> {
+    let id = |m| {
+        new.id(old.name(m))
+            .with_context(|| format!("authored voxels require material {:?}", old.name(m)))
+    };
+    let mut shapes = layer.stored_shapes();
+    for s in &mut shapes {
+        s.material = id(s.material)?;
+    }
+    let mut regions = layer.stored_regions();
+    for r in regions.values_mut() {
+        for chunk in r {
+            for m in &mut chunk.materials {
+                *m = id(*m)?;
+            }
+        }
+    }
+    EditLayer::from_records(&shapes, &regions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxel_engine::material::Material;
+
+    #[test]
+    fn saves_keep_exact_shape_bits_and_reject_another_writers_stale_index() {
+        let dir = std::env::temp_dir().join(format!("lv-saved-shapes-{}", std::process::id()));
+        let mut first = EditStore::open(dir.clone()).unwrap();
+        let mut competing = EditStore::open(dir.clone()).unwrap();
+        let stamp = GroundStamp { generator: "core:flat".into(), version: 1, probe: 99 };
+        let mut table = MaterialRegistry::new();
+        table.set(9, "ice", Material::solid([1.0;3], 0., 0.));
+        let c = [-0.0, f64::from_bits(0x4027000000000001), -3276800.125];
+        let r = f64::from_bits(0x4060000000000001);
+        let mut layer = EditLayer::default();
+        let rise = layer.fill_from_below(Shape::Ball { c, r }, 9);
+        layer.raise(rise, 20);
+        first.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table).unwrap();
+        layer.set([3,4,5],9);
+        assert!(competing.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table).is_err());
+        let reopened = EditStore::open(dir.clone()).unwrap();
+        let records = reopened.load(&table).unwrap().stored_shapes();
+        let Shape::Ball { c: restored, r: radius } = records[0].shape else { panic!("missing sphere") };
+        assert_eq!(restored.map(f64::to_bits), c.map(f64::to_bits));
+        assert_eq!(radius.to_bits(), r.to_bits());
+        assert_eq!((records[0].seq, records[0].top), (rise as u64, 20));
+        assert!(reopened.ground_note(&GroundStamp {probe: 5, ..stamp}).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

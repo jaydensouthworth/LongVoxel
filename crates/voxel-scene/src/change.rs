@@ -41,7 +41,7 @@ use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use voxel_ecs::id::Id;
 
 /// What a change is a change to.
@@ -53,9 +53,7 @@ pub enum Target {
     Def(String, String),
 }
 
-/// A change to a scene. (The engine's voxels and the instances a rule
-/// places are changed by two more, which come with the layers that hold
-/// them.)
+/// A row change or a brush applied to a named authored voxel layer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// A new entity: the last of the target layer's.
@@ -81,6 +79,10 @@ pub enum Change {
     Reparent { id: IdText, parent: Option<IdText> },
     /// A thing put out of use, or back into it.
     SetOff { target: Target, off: bool },
+    /// Fill a shape in absolute fine voxels. Material names include "air".
+    Voxels { layer: String, brush: voxel_engine::edit::Shape, material: String },
+    /// The sparse overrides and shape order displaced by a voxel change.
+    RestoreVoxels(crate::brush::VoxelRestore),
     /// Several changes as one: all of them, or none.
     Group(Vec<Change>),
     /// Rows of a layer put back as they were: what undoes a change.
@@ -127,13 +129,33 @@ fn take<T>(table: &mut Table<T>, key: &str) -> Option<(usize, T)> {
 /// The rows of one table that are not in the other as they are in it:
 /// each as `was` has it.
 fn rows_between<T: PartialEq + Clone>(was: &Table<T>, is: &Table<T>, slot: impl Fn(&str) -> Slot, wrap: impl Fn(T) -> Was, out: &mut Vec<(Slot, Option<(usize, Was)>)>) {
-    for (at, (key, value)) in was.0.iter().enumerate() {
-        if is.get(key) != Some(value) {
-            out.push((slot(key), Some((at, wrap(value.clone())))));
+    changed_rows(was.0.iter().map(|(k, v)| (k.as_str(), v)), is.0.iter().map(|(k, v)| (k.as_str(), v)), slot, wrap, out);
+}
+
+// A row's original position is part of its inverse. Compare matching rows
+// directly for the common case of a field edit. Insertions and removals
+// still produce inverses in original file order, using a temporary index.
+fn changed_rows<'a, T: PartialEq + Clone + 'a>(
+    was: impl Iterator<Item = (&'a str, &'a T)> + Clone,
+    is: impl Iterator<Item = (&'a str, &'a T)> + Clone,
+    slot: impl Fn(&str) -> Slot,
+    wrap: impl Fn(T) -> Was,
+    out: &mut Vec<(Slot, Option<(usize, Was)>)>,
+) {
+    if was.clone().map(|(k, _)| k).eq(is.clone().map(|(k, _)| k)) {
+        for (at, ((k, left), (_, right))) in was.zip(is).enumerate() {
+            if left != right { out.push((slot(k), Some((at, wrap(left.clone()))))); }
+        }
+        return;
+    }
+    let mut current: HashMap<&str, &T> = is.clone().collect();
+    for (at, (k, value)) in was.enumerate() {
+        if current.remove(k) != Some(value) {
+            out.push((slot(k), Some((at, wrap(value.clone())))));
         }
     }
-    for (key, _) in is.iter().filter(|(key, _)| was.get(key).is_none()) {
-        out.push((slot(key), None));
+    for (k, _) in is.filter(|(k, _)| current.contains_key(k)) {
+        out.push((slot(k), None));
     }
 }
 
@@ -142,14 +164,11 @@ impl Restore {
     /// file's, `live_is`) what it `was`.
     fn between(session: Option<u64>, layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
         let mut rows = Vec::new();
-        for (at, record) in was.entities.iter().enumerate() {
-            if is.entities.iter().find(|r| r.id == record.id) != Some(record) {
-                rows.push((Slot::Entity(record.id.0.clone()), Some((at, Was::Record(record.clone())))));
-            }
-        }
-        for record in is.entities.iter().filter(|record| !was.entities.iter().any(|r| r.id == record.id)) {
-            rows.push((Slot::Entity(record.id.0.clone()), None));
-        }
+        changed_rows(
+            was.entities.iter().map(|r| (r.id.0.as_str(), r)),
+            is.entities.iter().map(|r| (r.id.0.as_str(), r)),
+            |id| Slot::Entity(id.to_owned()), Was::Record, &mut rows,
+        );
         rows_between(&was.over.entities, &is.over.entities, |id| Slot::Over(id.to_string()), Was::Over, &mut rows);
         rows_between(&live_was.over.entities, &live_is.over.entities, |id| Slot::Live(id.to_string()), Was::Over, &mut rows);
         rows_between(&was.over.hide, &is.over.hide, |kind| Slot::Hide(kind.to_string()), Was::Names, &mut rows);
@@ -218,6 +237,11 @@ impl Scene {
     /// layers do not hold with it, nothing is changed and the error says
     /// why. (Nothing is written to a file until [`Scene::save`].)
     pub fn apply(&mut self, change: Change) -> Result<Change> {
+        match change {
+            Change::Voxels { .. } | Change::RestoreVoxels(_) => return self.apply_brush(change),
+            Change::Group(items) if items.iter().any(Change::has_brush) => return self.apply_brush_group(items),
+            _ => {}
+        }
         // (what was put back goes back where it came from, whichever
         // layer is being written to now)
         let layer = match &change {
@@ -268,6 +292,7 @@ impl Scene {
                 }
             }
             Change::Restore(restore) => self.put_back(restore)?,
+            Change::Voxels { .. } | Change::RestoreVoxels(_) => unreachable!("brushes use the authored voxel layer"),
             Change::Add(record) => {
                 record.id.id()?;
                 ensure!(!self.has_entity(layer, &record.id.0), "there is an entity \"{}\" already", record.id);

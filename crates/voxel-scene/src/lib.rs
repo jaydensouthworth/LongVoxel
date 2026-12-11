@@ -25,8 +25,12 @@
 //! The example scenes open through the same reader. Both use authored
 //! definition and entity rows, with registered generators for terrain.
 
+pub mod import;
 pub mod builtin;
 pub mod change;
+mod edit_store;
+mod brush;
+pub use brush::VoxelRestore;
 pub mod effects;
 pub mod file;
 pub mod key;

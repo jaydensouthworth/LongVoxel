@@ -10,7 +10,7 @@ const STONE: u8 = 2;
 
 // The near window is 64 metres across. The far window covers 1,048.576 km
 // with 16 m voxels. Sky behind the towers makes a false hit easy to spot.
-fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
+fn authored_scene(anchor: [f64; 3], towers: bool) -> Scene {
     let text = r#"(
         format: 1, name: "landmark", role: Scene,
         defs: {
@@ -25,12 +25,16 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
         ],
     )"#;
     let reg = Registry::core();
-    let over = Overrides { anchor: Some(anchor.map(f64::from)), ..Default::default() };
+    let over = Overrides { anchor: Some(anchor), ..Default::default() };
     let layer = Layer::parse(Path::new("landmark.scene.ron"), text).unwrap();
     let scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
     if !towers { return scene; }
-    let edits = scene.voxels().unwrap();
-    edits.edit(|edit| {
+    add_towers(&scene);
+    scene
+}
+
+fn add_towers(scene: &Scene) {
+    scene.voxels().unwrap().edit(|edit| {
         for sign in [-1, 1] {
             let centre = [sign * DISTANCE_M, HEIGHT_M, Z_M].map(|m| m * 16);
             let half_extent = [256 * 16, 512 * 16, 256 * 16];
@@ -41,7 +45,6 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
             edit.set(centre, 0);
         }
     });
-    scene
 }
 
 // Decode the packed buffers uploaded to the GPU, including the material
@@ -80,7 +83,7 @@ fn material_at(built: &Built, tree: usize, world_m: [f64; 3]) -> Option<u8> {
 fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
     let cache = std::env::temp_dir().join(format!("longvoxel-landmark-{}", std::process::id()));
     let opts = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
-    let anchor = [0.0, HEIGHT_M as f32, Z_M as f32];
+    let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
     std::fs::create_dir(&cache).unwrap();
     let bare = authored_scene(anchor, false);
     let files = ["near", "far"].map(|kind| bare.cache_file(&opts, kind, opts.gen_angle).0);
@@ -115,7 +118,7 @@ fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
     }
     for sign in [-1, 1] {
         let x = (sign * DISTANCE_M) as f64;
-        let scene = authored_scene([x as f32, HEIGHT_M as f32, Z_M as f32], true);
+        let scene = authored_scene([x, HEIGHT_M as f64, Z_M as f64], true);
         let built = scene.build_voxels(&opts).unwrap();
         let centre = [x, HEIGHT_M as f64, Z_M as f64];
         assert_eq!(material_at(&built, 0, centre), None, "6.25 cm opening on arrival");
@@ -127,25 +130,142 @@ fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
 
 }
 
+/// A real close and reopen. Only the RON and region packs carry the
+/// towers, their material names and the single-voxel apertures across.
+#[test]
+fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
+    use voxel_scene::SimMode;
+    let dir = std::env::temp_dir().join(format!("lv-saved-landmarks-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let root = dir.join("test.scene.ron");
+    let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
+    let base = authored_scene(anchor, false);
+    let reg = Registry::core();
+    std::fs::write(&root, base.stack().layers()[0].text(Some(&reg))).unwrap();
+    let read = |x: f64| Scene::read(&root, &reg, &Overrides {
+        anchor: Some([x, anchor[1], anchor[2]]), ..Default::default()
+    }).unwrap();
+    let opts = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
+    let mut scene = read(0.0);
+    add_towers(&scene);
+    let files = scene.save().unwrap();
+    assert_eq!(files.iter().filter(|p| p.extension().is_some_and(|e| e == "lvr")).count(), 2);
+    let index = dir.join("test.edits/shapes.ron");
+    let saved = std::fs::read(&index).unwrap();
+    assert!(scene.save().unwrap().is_empty());
+    scene.session(SimMode::Stepped).unwrap();
+    scene.voxels().unwrap().edit(|l| l.fill(Shape::Box { lo: [-4096; 3], hi: [4096; 3] }, STONE));
+    assert!(scene.save().unwrap().is_empty(), "a play session has no authored writes");
+    assert_eq!(std::fs::read(&index).unwrap(), saved);
+    drop(scene);
+    let mut scene = read(0.0);
+    let built = scene.build_voxels(&opts).unwrap();
+    assert!(scene.save().unwrap().is_empty(), "same logical data produces the same bytes");
+    for sign in [-1, 1] {
+        let x = (sign * DISTANCE_M) as f64;
+        assert_eq!(material_at(&built, 1, [x + 8.0, HEIGHT_M as f64 + 8.0, Z_M as f64]), Some(STONE));
+        let local = read(x).build_voxels(&opts).unwrap();
+        assert_eq!(material_at(&local, 0, [x, HEIGHT_M as f64, Z_M as f64]), None);
+        assert_eq!(material_at(&local, 0, [x+0.0625, HEIGHT_M as f64, Z_M as f64]), Some(STONE));
+    }
+    // The packs bind through material names if registration slots change.
+    let text = std::fs::read_to_string(&root).unwrap().replace("id: 2", "id: 7");
+    std::fs::write(&root, text).unwrap();
+    let recoloured = read(0.0).build_voxels(&opts).unwrap();
+    assert_eq!(material_at(&recoloured, 1, [DISTANCE_M as f64, HEIGHT_M as f64, Z_M as f64]), Some(7));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Edits delivered after opening the scene must appear in the actual
+/// buffers sent to a stationary viewport, including after Play and Stop.
+#[test]
+fn a_live_far_edit_updates_the_uploaded_buffers_and_stop_removes_it() {
+    use std::time::{Duration, Instant};
+    use voxel_engine::stream::{StreamInit, Streamer};
+    use voxel_scene::SimMode;
+
+    let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
+    let mut scene = authored_scene(anchor, false);
+    let cache = std::env::temp_dir().join(format!("longvoxel-live-landmark-{}", std::process::id()));
+    let opts = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
+    let mut image = scene.build_voxels(&opts).unwrap();
+    let cap = 32768;
+    let stream = Streamer::new(StreamInit {
+        nodes: image.world.nodes.clone(),
+        normals: bytemuck::cast_slice(&image.world.normals_packed).to_vec(),
+        mats_used: image.world.material_count as u32,
+        node_cap: cap, mat_cap: cap * 4,
+        trees: scene.build_voxels(&opts).unwrap().trees,
+        registry: scene.materials().clone(), gen_angle: opts.gen_angle,
+        built_for: anchor, hysteresis: Some(1.0),
+    });
+    image.world.nodes.resize(cap as usize, bytemuck::Zeroable::zeroed());
+    image.world.materials_packed.resize(cap as usize, 0);
+    let far_materials = |image: &mut Built| {
+        let start = Instant::now();
+        loop {
+            stream.set_camera(anchor);
+            for packet in stream.drain(usize::MAX) {
+                for (i, dst) in [
+                    bytemuck::cast_slice_mut::<_, u8>(&mut image.world.nodes),
+                    bytemuck::cast_slice_mut::<_, u8>(&mut image.world.materials_packed)
+                ].into_iter().enumerate() {
+                    for &(src, at, len) in &packet.regions[i] {
+                        let (src, at, len) = (src as usize, at as usize, len as usize);
+                        dst[at..at+len].copy_from_slice(&packet.blob[src..src+len]);
+                    }
+                }
+            }
+            if stream.settled() { break; }
+            assert!(start.elapsed() < Duration::from_secs(20), "far tree did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        [-DISTANCE_M, DISTANCE_M].map(|x| material_at(image, 1, [x as f64, HEIGHT_M as f64, Z_M as f64]))
+    };
+    let tower = |x: i64| Shape::Box {
+        lo: [x - 256, HEIGHT_M - 512, Z_M - 256].map(|m| 16*m),
+        hi: [x + 256, HEIGHT_M + 512, Z_M + 256].map(|m| 16*m-1),
+    };
+    let add = |scene: &Scene, shape| {
+        let (lo, hi) = scene.voxels().unwrap().edit(|l| l.fill(shape, STONE));
+        stream.rebuild_world(lo, hi);
+    };
+    assert_eq!(far_materials(&mut image), [None, None]);
+    add(&scene, tower(-DISTANCE_M));
+    assert_eq!(far_materials(&mut image), [Some(STONE), None]);
+    scene.session(SimMode::Stepped).unwrap();
+    let old_writer = scene.voxels().unwrap();
+    add(&scene, tower(DISTANCE_M));
+    assert_eq!(far_materials(&mut image), [Some(STONE); 2]);
+    for (lo, hi) in scene.stop().unwrap() { stream.rebuild_world(lo, hi); }
+    old_writer.edit(|l| l.fill(tower(DISTANCE_M), STONE));
+    assert_eq!(far_materials(&mut image), [Some(STONE), None]);
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
 /// The two cameras look horizontally in opposite directions, in weather
 /// clear enough to see the silhouettes. Both draw the normal lit scene.
 #[test]
 #[ignore = "requires a Vulkan device and the GPU measurement slot"]
 fn authored_towers_are_visible_on_screen_from_204_km() {
+    compare_skylines("edit", |_, anchor, towers| authored_scene(anchor, towers));
+}
+
+fn compare_skylines(label: &str, scene_for: impl Fn(&Path, [f64; 3], bool) -> Scene) {
     use voxel_engine::gpu::Gpu;
     use voxel_engine::gpu_world::GpuWorld;
     use voxel_engine::headless::{save_png, HeadlessRenderer};
     use voxel_engine::types::{Camera, FrameSetup};
 
     let (width, height) = (2560u32, 1440u32);
-    let cache = std::env::temp_dir().join(format!("longvoxel-landmark-image-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("longvoxel-landmark-image-{label}-{}", std::process::id()));
     std::fs::create_dir(&cache).unwrap();
     let opts = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
-    let anchor = [0.0, HEIGHT_M as f32, Z_M as f32];
+    let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
     let mut gpu = Gpu::new(false).unwrap();
     let mut skies = Vec::new();
     for towers in [false, true] {
-        let scene = authored_scene(anchor, towers);
+        let scene = scene_for(&cache, anchor, towers);
         let built = scene.build_voxels(&opts).unwrap();
         let world = GpuWorld::new(&mut gpu, &built.world, 64, 256).unwrap();
         for (view, yaw_deg) in [("east", 0f32), ("west", 180f32)] {
@@ -156,7 +276,7 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
             env.haze = 0.0;
             renderer.inner.set_environment(env);
             let mut setup = FrameSetup {
-                camera: Camera { pos: glam::Vec3::from_array(anchor).as_dvec3(), yaw: yaw_deg.to_radians(), pitch: 0.0, fov_y: 60f32.to_radians() },
+                camera: Camera { pos: glam::DVec3::from_array(anchor), yaw: yaw_deg.to_radians(), pitch: 0.0, fov_y: 60f32.to_radians() },
                 lod_bias: 1.0, beam: false, debug: 0.0, checkerboard: false, quarter: false, eighth: false, sixteenth: false,
                 temporal_start: true, eye_submerged: false, clearance_vox: 0.0, time_s: 0.0,
             };
@@ -167,7 +287,8 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
             let rgba = renderer.read_pixels(&gpu).unwrap();
             if let Some(output) = std::env::var_os("LV_LANDMARK_IMAGES") {
                 let path = Path::new(&output);
-                std::fs::create_dir_all(path).unwrap();
+                let path = if label == "edit" { path.to_owned() } else { path.join(label) };
+                std::fs::create_dir_all(&path).unwrap();
                 let content = if towers { "tower" } else { "sky" };
                 save_png(&path.join(format!("{view}_{content}.png")), width, height, &rgba).unwrap();
             }
@@ -189,7 +310,7 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
                 let y = i as u32 / width;
                 bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
             }
-            eprintln!("{view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
+            eprintln!("{label} {view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
             assert!(pixels >= 4, "{view}: visible silhouette");
             assert!(bounds[0] >= width/2 - 16 && bounds[2] <= width/2 + 16, "{view}: projected width");
             assert!(bounds[1] >= height/2 - 16 && bounds[3] <= height/2 + 16, "{view}: projected height");
@@ -197,4 +318,105 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
         world.destroy(&mut gpu);
     }
     std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn brush_group_undo_and_redo_restore_the_packed_trees_and_saved_files() {
+    use voxel_scene::{Change, IdText};
+    let anchor = [0., HEIGHT_M as f64, Z_M as f64];
+    let dir = std::env::temp_dir().join(format!("lv-brush-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("brush.scene.ron");
+    let template = authored_scene(anchor, false);
+    std::fs::write(&file, template.stack().layers()[0].text(Some(template.registry()))).unwrap();
+    let open = || Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
+    let options = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
+    let packed = |scene: &Scene| {
+        let built = scene.build_voxels(&options).unwrap();
+        (bytemuck::cast_slice::<_, u8>(&built.world.nodes).to_vec(), built.world.materials_packed, built.world.normals_packed)
+    };
+    let brush = |bounds, material: &str| Change::Voxels { layer: "edits".into(), brush: bounds, material: material.into() };
+    let wall = |at| Shape::Box { lo: [at, HEIGHT_M * 16 - 100, Z_M * 16 - 100], hi: [at + 128, HEIGHT_M * 16 + 100, Z_M * 16 + 100] };
+    let mut scene = open();
+    let original = packed(&scene);
+    let stroke = Change::Group(vec![
+        Change::Rename { id: IdText("start".into()), name: "watchtower".into() },
+        brush(wall(0), "stone"),
+        brush(wall(-DISTANCE_M * 16), "stone"),
+    ]);
+    assert!(scene.apply(Change::Group(vec![stroke.clone(), brush(wall(50), "missing")])).is_err());
+    assert!(scene.save().unwrap().is_empty());
+    assert!(scene.take_placement_boxes().is_empty());
+    assert_eq!(packed(&scene), original);
+    let undo = scene.apply(stroke).unwrap();
+    assert_eq!(scene.take_placement_boxes().len(), 2);
+    let painted = packed(&scene);
+    assert_ne!(painted, original);
+    scene.save().unwrap();
+    assert_eq!(packed(&open()), painted);
+    let manifest = dir.join("brush.edits/shapes.ron");
+    let saved = std::fs::read(&manifest).unwrap();
+    let saved_scene = std::fs::read(&file).unwrap();
+    let redo = scene.apply(undo).unwrap();
+    assert_eq!(scene.take_placement_boxes().len(), 2);
+    assert_eq!(packed(&scene), original);
+    scene.save().unwrap();
+    assert_eq!(packed(&open()), original);
+    scene.apply(redo).unwrap();
+    scene.save().unwrap();
+    assert_eq!(std::fs::read(manifest).unwrap(), saved);
+    assert_eq!(std::fs::read(&file).unwrap(), saved_scene);
+    assert_eq!(packed(&open()), painted);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two RON-authored facades each span 512 by 1,024 metres. Their repeated
+/// 64 m panels share one thin model file with a corner pivot. The parent
+/// rotation turns that local XY grid towards the camera.
+#[test]
+#[ignore = "requires a Vulkan device and the GPU measurement slot"]
+fn reopened_file_models_change_the_skyline_from_204_km() {
+    use std::fmt::Write as _;
+    use voxel_engine::material::{Material, MaterialRegistry};
+    use voxel_engine::place::VoxelModel;
+    compare_skylines("placed", |dir, anchor, towers| {
+        let mut text = String::from(r#"(
+            format: 1, name: "facades", role: Scene,
+            defs: {
+                "world": { "main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1,
+                    far: Some((depth: 8, voxel_m: 16.0))) },
+                "material": { "stone": (id: 2, look: Hard(albedo: (0.3, 0.29, 0.27))) },
+                "layer": {
+                    "ground": (is: Generator(kind: "core:flat", with: (top_m: -1000000.0, surface: "stone"))),
+                    "props": (is: Placed(by: List)),
+                },
+                "model": { "panel": (from: File("panel.lvm")) },
+            },
+            entities: [
+                (id: "start", parts: { "Spawn": (), "View": (fov_deg: 60.0),
+                  "Transform": (at: (0.0, 1024.0, 32.0)) }),
+        "#);
+        if !towers {
+            let mut materials = MaterialRegistry::new();
+            materials.set(11, "stone", Material::hard([0.3, 0.29, 0.27], 0., 0.));
+            let panel = VoxelModel::from_fn([1024, 1024, 1], 16, |_, _, _| 11)
+                .with_pivot([0.; 3]).unwrap();
+            panel.write_lvm(&materials, std::fs::File::create(dir.join("panel.lvm")).unwrap()).unwrap();
+        } else {
+            for (id, x) in [("east", DISTANCE_M), ("west", -DISTANCE_M)] {
+                writeln!(text, r#"(id: "{id}", parts: {{ "Transform": (at: ({x}.0, 512.0, 288.0), rot: Yaw(90.0)) }}),"#).unwrap();
+                for y in 0..16 {
+                    for u in 0..8 {
+                        let (sx, sy) = (u * 64, y * 64);
+                        writeln!(text, r#"(id: "{id}.{u}.{y}", parent: Some("{id}"), parts: {{ "Placed": (layer: "props", model: "panel"), "Transform": (at: ({sx}.0, {sy}.0, 0.0)) }}),"#).unwrap();
+                    }
+                }
+            }
+        }
+        text.push_str("], )");
+        let file = dir.join("facades.scene.ron");
+        std::fs::write(&file, text).unwrap();
+        Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap()
+    });
 }

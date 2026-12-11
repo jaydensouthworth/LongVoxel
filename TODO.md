@@ -125,26 +125,46 @@ that go with how threads fall.
    now loads from files. Authored bodies, joints and sources participate in
    simulation, and a picked body resolves to its scene id. Play, pause,
    step and stop share a scene API. Stopping after dig, pour and throw
-   restores the yard's authored bytes and packed voxel tree. Still open
-   are persistence for placed assets, voxel edits and game state, and the
-   cost of serializing a typed part whenever an editor changes it.
+   restores the yard's authored bytes and packed voxel tree. Placed entities
+   persist in scene RON. Authored voxel layers save shape records and sparse
+   256 m region packs with independently compressed 16 m sub-blocks. Loading
+   resolves materials by name. Streaming edit regions within a memory budget,
+   game-state saves and large-scene edit latency remain open. A grouped brush
+   stroke, undo and redo restore the packed near/far trees and saved bytes.
 2. **Free placement.** Place assets at any position and angle and keep them
-   recognizable at coarse LOD. Alpine's instance blocks are 1 m and its
-   current placements are axis-aligned.
+   recognizable at coarse LOD. Hand-placed models now accept position, pivot,
+   quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
+   voxel grid up close. The yard uses this path for walls, a post and a cairn.
+   Alpine's procedural forest retains its block-aligned instance path.
    Check sight distance independently of travel distance. In clear air, a
    kilometre-wide authored landmark with an unobstructed view should change
    the rendered skyline from at least 200 km away, in both positive and
    negative world coordinates. Compare against the same view without it.
    Approach it, check fine detail, edit it, leave, reopen the scene and
    verify the edited skyline again. Cover voxel edits and placed models.
-   The six-kilometre wall test below exercises detailed-tree LOD only.
-3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
-   provide a direct mesh path for low-poly characters. Generate coarse
-   levels by averaging and measure storage for imported assets. The present
-   edit representation costs about 4.6 KB per mixed cubic metre. Step 1
-   made single-voxel edits contribute to coarse cells, and the 6 km stream
-   test checks that a distant edited wall survives. Imported assets still
-   need their own storage and LOD checks.
+   Voxel edits pass the signed 204.8 km Vulkan check. Each 512 m wide,
+   1,024 m tall test tower changes 22 pixels in a 4 by 6 pixel rectangle
+   on the 1440p skyline. The arrival check resolves its 6.25 cm opening.
+   A live edit and Stop update the far buffers while the camera stays
+   still. Saving to disk, discarding the scene and reopening also restores
+   both silhouettes and their fine openings, including after reassigning
+   the stone material ID. A separate CPU test traces the packed far cells
+   of reopened, pivoted file models at ±204.8 km and picks their stable
+   entity IDs on arrival. A second Vulkan comparison opens two RON-authored
+   facades assembled from a shared file model. At 204.8 km they change
+   16 pixels east and 15 west in the same 1440p view. Live placement
+   replay and its shading are under test.
+   The six-kilometre wall test exercises detailed-tree LOD. Alpine's moving
+   detailed window is 65.536 km wide and its far window is 4,194.304 km
+   wide. These are window dimensions. The measured sight distance is from
+   the camera to a visible landmark.
+3. **Import.** The CLI imports a selected MagicaVoxel grid into a named
+   material model. The original yard arch contains 4,608 cells and occupies
+   124 bytes as an LVM. The test checks the material of every input and
+   near cell, the packed far silhouette, and the selectable placed entity.
+   Reproduce it with [the yard import recipe](assets/scenes/yard-import/README.md).
+   Mesh voxelisation, direct rendering of low-poly characters and broader
+   imported-asset memory and LOD measurements remain open.
 4. **Local lights.** Extend the lighting cache to torches and emissive
    voxels. Verify interiors, caves and night. The yard lantern currently
    carries a Light row and draws embers.
@@ -167,6 +187,12 @@ navigation and graphics settings.
   83% of measured frames, and an eighth for the rest. Fixed-quarter p99
   frame times were **4.48 / 4.70 ms**, above the 4.00 ms budget. The earlier
   ten-blast governor test measured 253–262 fps at the 1% low.
+  Four fullscreen Alpine flights on revision `783fcc6` started their
+  warmup on first present after surface configuration. Fixed quarter
+  measured 222 and 216 fps at the 1% low (4.508 and 4.627 ms p99).
+  Fixed eighth measured 274 and 272 fps (3.652 and 3.671 ms).
+  The 12 s flight, frame counts and GPU timings are in
+  [the measurement protocol](tools/measure/README.md#alpine-fullscreen-frame-time-profile).
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made

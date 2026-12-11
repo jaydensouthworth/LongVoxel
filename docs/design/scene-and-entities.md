@@ -25,7 +25,7 @@ How it was arrived at: six readings of the code as it stands (`docs/notes/2026-1
 Five text files and no binary: the scene has no authored edits, and its 185 models are made by registered code in a few seconds. This is the form after the step that moves the alpine code out of the engine. Before that step, `layer` holds one row naming today's whole stack (see the steps).
 
 Conventions for every file:
-- Plain RON as ron 0.12.2 reads it, with no extensions, so an Option is written `Some(..)`. A part's text is parsed on its own with default options (ron-0.12.2/src/value/raw.rs:126-128), so an extension in the file header would not reach it.
+- Plain RON as ron 0.12.3 reads it, with no extensions, so an Option is written `Some(..)`. A part's text is parsed on its own with default options (ron-0.12.2/src/value/raw.rs:126-128), so an extension in the file header would not reach it.
 - Positions are f64 metres in the world's own space, y up. Rotations are degrees.
 - A field left out has its kind's default.
 - Heights marked /*H*/ come out of the terrain and I ran nothing, so they are stand-ins of the right size. `voxel --author alpine` writes the real ones with the same calls and the same f32/f64 arithmetic as today (main.rs:2289; alpine_effects.rs:29-31), and a test holds the file equal to its output.
@@ -533,7 +533,7 @@ pub struct MadeLayer { pub layer: Layer, pub built: Prebuilt }   // Prebuilt: en
 - Each engine struct is built from its file-side kind by an exhaustive literal (no `..Default`), so a field added to ParticleEffect or Material fails to compile until its kind has it.
 
 **How fields are read and written.**
-- A part's body is captured as (field name, RON text) pairs by a Deserialize impl that asks for a struct and reads keys as strings and values as RawValue. That is serde's public contract; ron is pinned at 0.12.2, and a test round-trips every kind's default. If it ever breaks, a 100-line splitter of one struct level replaces it.
+- A part's body is captured as (field name, RON text) pairs by a Deserialize impl that asks for a struct and reads keys as strings and values as RawValue. That is serde's public contract; ron is pinned at 0.12.3, and a test round-trips every kind's default. If it ever breaks, a 100-line splitter of one struct level replaces it.
 - Typed read is `ron::from_str::<T>` of the joined text: a missing field takes the default, an unknown one is an error naming file, record, kind and line.
 - Write is a small Serializer that takes a struct and emits each field with `ron::to_string`, leaving out fields equal to the default.
 - `schema()` is a probe Deserializer that records what `T::deserialize` asks for (field names, primitive types, enum variants, options). The inspector gets types and variant lists with no derive macro. It is built with the editor; the slot is in Kind now.
@@ -644,7 +644,7 @@ voxel_runtime::run(scene, settings, my_game)     // or headless: loop { runtime.
   - Gains: Serialize on data.rs; the scene id in what it publishes; SimCmd and the per-kind upsert/remove table; extract() and step_once(); Control-set systems that reconcile Spring and GasSource by Id (the first users of StepSet::Control).
   - Later takes Breaker, DigJob and Change from voxel-app/src/scene_sim.rs: they are the engine's break-the-world service, not the test scene's.
 
-- **crates/voxel-scene** (new; on voxel-ecs, voxel-engine, voxel-sim, serde, ron =0.12.2). The only crate that knows text formats.
+- **crates/voxel-scene** (new; on voxel-ecs, voxel-engine, voxel-sim, serde, ron =0.12.3). The only crate that knows text formats.
   - Layer, Stack, Stage, composition, ids, the canonical writer.
   - The file-side kinds and their conversion to the engine's (names to indices, in one place).
   - Registry and the engine's own registrations (core:flat, core:empty, core:box, core:ball), with a fingerprint of that file.
@@ -819,11 +819,9 @@ Nothing of the valley is copied. Built things are meant to end as models: the ed
 - `memory_budget` is of what is resident. Open refuses with an error, not a report afterwards, when what must be resident at the start would pass it; a region that would pass it while playing is refused the same way, by name. A report per layer and region gives bytes on disk and in memory.
 - A scene has no size. `world.bounds` gives one an edge when its author wants one.
 
-**The far tree.** It is built from the generator alone.
-- Hand-built content shows to the hand-over (about 18 km at 1440p and about 13.5 km at 1080p, by the notes' formula) and is absent beyond.
-- A cleared village is forest again past the hand-over, because the generator's stand-ins know no keep-out.
-- The first cure is small and listed last in the steps: hand the far generator the Exclude boxes and rebuild tree 1 over them (Streamer::rebuild already takes a tree index).
-- Placed models seen from past the hand-over are engine work after free placement.
+**The far tree.** The generator supplies coarse terrain. Authored and play-session voxel edits project onto it in absolute world coordinates. A live edit rebuilds both trees, and a private edited build leaves the on-disk procedural caches untouched. From a stationary 1440p camera, a 512 m wide, 1,024 m tall stone tower 204.8 km away changed 22 pixels in a 4 by 6 pixel rectangle in each signed direction, compared with the same clear sky. On arrival the packed near tree resolved the 6.25 cm hole and the adjacent stone. Run `cargo test --release -p voxel-scene --test distant_landmarks` and, on Vulkan hardware, repeat with `-- --ignored`. Placed model silhouettes, far forest exclusions and reloading saved voxel edits have separate acceptance checks.
+
+On the Alpine edit stress route, revealing buried terrain beyond the invalidated cells initially caused a stale far subtree. The boundary is now one far voxel on each side of the edit at every LOD. The 300 m route matched fresh builds over 61,133,632 near and 43,446,116 far nodes. The 6 km route matched over 46,770,071 near and 43,362,927 far nodes, and retained the distant edited wall. All four procedural variants retained their pre-session near and far hashes. The Alpine plain, all-effects and flight images differed from the file-backed reference by 0.0415, 0.0237 and 0.0440 out of 255 on average. The yard baseline includes its newly suspended crate.
 
 **The cache and its key.**
 - key = hash of: engine_fingerprint, the tree format, the world row, the material table's baked fields (id, albedo, the four flags), and for the generator and each rule layer in order its name, its pack's fingerprint, its parameters and its model names.
@@ -1262,6 +1260,23 @@ The audit it rests on is `docs/notes/2026-12-scene/window-audit.md` (2026-12-10;
 
 *The alpine generator away from its first window.* Nothing in these runs says it is the worse for it; whether its noise is as fine is a picture's to say, and part B's. The detailed window was taken to 156 km east, 119 km south and 33 km down, a cell west of where it began (to x = -4,096 m), and a cell up and down; the far one 262 km east (its content asked to 2,360 km) and 2,097 km down. Every comparison of a tree against a build of the same generator at that corner agreed, but for the fault above. A build of the detailed tree 20 km on holds 70.2 million nodes and 8.5 million placed blocks of trees, where the spawn's holds 63.6 and 3.9; where the flight ended it holds 57.3 million and no tree, the camera being 200 m over a lake four kilometres wide. Below y = 0 the generator says "mixed" of a region, fills cells of a kilometre and nothing finer, and nothing is built there. Asked directly (`LV_REGION`), a column 1,028 km east, one at -41 km on both axes, and one a million kilometres east each hold ground, water and forest in the same proportions as the spawn's. Nothing panicked.
 
+**Part B regression checks (2026-12-10).** The near tree moves in integer voxels relative to a drawing origin on a camera-aligned grid. The ray walk subtracts the root offset from the integer voxel containing the eye and preserves the subvoxel fraction. A camera at rest keeps its drawn position across a window shift, including at negative world coordinates. Body, particle, wind, water and lighting calculations use the same drawing coordinates.
+
+Six forced near-tree moves, one cell west and back, north and back, down and back, were compared with a stationary control. These were 1,500-frame captures with effects on at 2560×1440 and quarter tracing on the RTX 2080 SUPER. Each shift frame and the ten frames after it were compared against the corresponding frame-to-frame differences in the control. The image metric averages the largest RGB channel difference at each pixel.
+
+| View | Warm-up ticks per run | Largest excess in the mean | Largest excess share of pixels over 8/255 | Final still mean difference |
+| --- | ---: | ---: | ---: | ---: |
+| Forest at (30128.002, ground + 1.7, 30788.002) m | 3,000 | 0.0002/255 | 0.0005 percentage points | 0.1351/255 |
+| Lake at (29781.7, 1153.8, 30121.2) m | 9,000 | 0.0001/255 | 0.0001 percentage points | 0.2124/255 |
+
+The two stationary lake controls ended 0.2072/255 apart, with 0.3275% of pixels beyond 8/255. The shifted lake capture ended 0.2005 and 0.2124/255 from these two controls, with 0.3698% and 0.3685% of pixels beyond 8/255. Before the fix, the mean was 0.91/255 and 2.6% of pixels exceeded 8/255.
+
+The forest camera's westward shift measured 0.1136/255 against 0.1137/255 in the control. The northward shift measured 0.1211 against 0.1211. Previously these measured 0.1257 and 0.1433. The lake's downward shift measured 0.0397 against 0.0398, with 0.0022% of pixels beyond 8/255 in both runs. Set `LV_SETTLE_FRAMES` with `--settle-first` to fix the tick at which a capture begins. The command verifies that the streamer has settled at that tick. Different warm-up times advance weather and water animation to different phases.
+
+At (1026920, 1237.4, 29688) m, `--stream-test 60,10,-45 --edit-test --no-sim` matched fresh near and far trees across 70,677,764 and 43,637,882 node comparisons. The near tree retained the wall edit six kilometres away. The comparison descends through fully occupied retained subdivisions, checking each homogeneous child's material, class and sampling resolution against the reference. Its regression test rejects a missing cell, a different material and a coarser sample.
+
+The 200 km flight from the Alpine spawn completed with 45 window moves and zero out-of-space or incremental-planning misses. At the destination, 56,286,880 near nodes and 43,119,900 far nodes matched fresh builds. The streamer had resolved 546,593 and 429,126 blocks of coarse padding to empty. The live trees used 99,851,112 nodes and 1,379,063,657 material bytes against 101,092,551 and 1,379,288,422 in the fresh builds. With eight Rayon and six generation threads the test took 798.7 seconds, including 782.2 seconds waiting for streaming. Each move used 16.22 ms of the streamer's worker thread on average, with a 40.43 ms maximum.
+
 ### Step 5: voxel-ecs and identity
 
 ecs.rs and app.rs move to crates/voxel-ecs with re-exports.
@@ -1475,6 +1490,8 @@ The yard gains its walls, post and cairn.
 - Time to lay in 1,000 and 100,000 placements is measured and written down, with the frame times while it happens.
 - Alpine's golden block is identical (it has no list layer).
 
+**Integrated placement checks (2026-12-10).** The yard's walls, lantern post and cairn load from scene entities. File models use material names, explicit pivots, quaternion rotations and uniform scale. The test in `crates/voxel-scene/tests/distant_placements.rs` opens two file-backed entities from scene RON, locates the rotated geometry in the packed far tree at ±204.8 km and identifies each entity by its occupied near voxels on arrival. Two clear-sky Vulkan comparisons now cover both edited stone towers and 512 m wide, 1,024 m high facades authored with a shared, rotated file model. At 204.8 km the facades change 16 pixels east and 15 pixels west by at least 3/255, with a peak of 11/255 in both directions. Live changes to a warm procedural cache still require a streamed-versus-fresh comparison that includes the ancestor shading data.
+
 ### Step 11: Stored edits and undo for voxels
 
 In edit.rs: shapes with seq (the liquid's handles follow seq), region packs of 256 m with 16 m sub-blocks, dirty regions, capture/restore, as_ground.
@@ -1491,6 +1508,8 @@ The yard gains its pit and pond.
 - A pack made over another probe opens with the 'other ground' note.
 - Alpine's golden block is identical.
 - Regions come and go: with edits at two sites 50 km apart, resident edit memory near either is that site's alone, and the tree hash over a site after leaving and returning equals the hash before.
+
+**Integrated storage checks (2026-12-10).** Scene Save writes authored changes through `Scene::save`. Each layer records its material names, generator probe and compact shapes in `shapes.ron`. Sparse voxel overrides live in content-addressed 256 m region packs. Their 16 m sub-blocks are compressed independently. Only the manifest publishes the new generation. Reopening restores a pair of edited towers at ±204.8 km and preserves the 6.25 cm opening in each, even after the material IDs change. A finite authored water layer supplies 64 voxels to a dig; the same layer set to standing supplies 128. A grouped brush with an entity rename and near and distant edits survives undo, redo and Save with both packed trees and the saved files restored exactly. The yard’s 6 m square pit and finite water are stored as two compact shapes. Edit-region residency, disk-space reclamation and game saves remain open.
 
 ### Step 12: The hybrid: masks, keep-outs, make it mine
 
@@ -1563,7 +1582,7 @@ Then, separately: the far generator is handed the Exclude boxes and tree 1 is re
 - The coarse-cell fix changes what distant edited cells show and adds work inside EditLayer::set under its write lock. It is small by reading and unmeasured. If the liquid's step time moves, the fallback is to answer 'kept' for such cells from the same counts instead of filling them.
 - One Edited per authored edit layer: the cost of a second and third non-empty layer in classify, which is asked hundreds of millions of times in a build, is unknown. Step 11 measures it before any scene relies on it. The fallback is one authored Edited with regions owned by layers.
 - Scenes with stored overlays over a code generator may be per machine: the tree models are grown with libm calls (by the notes), so a removed corner or an edit made on one machine may not match another's generator. The probe hash detects it and says so; it does not cure it. The cure is baking models to .lvm or keeping libm out of what decides a voxel.
-- Past the hand-over to the far tree (about 18 km at 1440p, 13.5 km at 1080p by the notes' formula) hand-built content is absent, and until step 14 a cleared village is forest again. This will be seen from the 6 km-up vantage.
+- Beyond the hand-over to the far tree, voxel edits now appear at long range. Placed models and the change to the coarse forest when a village is cleared still need verification. This will be seen from the 6 km-up vantage.
 - Unshared list models: a town of hundreds of identical houses costs nodes per copy until shared list models or the baked cache land. That is fine for the yard and a hamlet and unmeasured for a town.
 - Labels as ids put a duplicate into one person's error at load, never a silent merge, but two branches that each add a label of the same name will meet that error on merge. Tool-minted ids avoid it; hand-written files are the exposure.
 - Definitions are named, so renaming one is a project-wide pass; a scene outside the project root is not reached by it and will report a dangling name at its next open.
@@ -1582,4 +1601,4 @@ Each with the recommendation the work will follow unless told otherwise.
 3. What must the first save game keep? I recommend a save taken at rest: digs, settled rubble, water where it lies, bodies where they came to rest, the camera and the clock, with a short pause while things land. Saving a blast in mid-air or saving without any pause is more work in the simulation and can follow.
 4. Are named assets acceptable, meaning a model or effect is "alpine:tree/larch/07/c" or "yard:crate" in every file, and renaming one is a tool pass over the project? I recommend names: files stay readable and a mod overrides by name. The alternative is opaque ids with a name hint: renames are free, and every reference in every file is a number.
 5. Do body kinds, soft kinds and gases live in one library file that scenes share (assets/lib/kinds.defs.ron, listed by alpine), with a scene free to define its own beside it, as the yard does? I recommend that.
-6. Hand-built places will not be seen from beyond about 18 km at 1440p (13.5 km at 1080p) until placed models reach the far tree, and from the 6 km-up vantage a cleared village is forest again in the far ring until the last step. Is that acceptable as a stated limit while free placement and import come first? I recommend accepting it. If it is not, the far keep-out moves up to follow step 12.
+6. **Answered 2026-12-10.** Authored landmarks need hundreds of kilometres of sight distance when visible. Keep separate tests for far voxel edits, placed models and forest exclusions; the detailed-tree wall six kilometres away and the 200 km window flight exercise different requirements.

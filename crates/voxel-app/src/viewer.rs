@@ -73,6 +73,7 @@ pub struct ViewerConfig {
 }
 
 const FRAMES_IN_FLIGHT: usize = 2;
+const BENCH_WARMUP_S: f32 = 3.0;
 /// The idle gap after a present is on while a frame's GPU work is more
 /// than this (ms), and off again below the second: between the 1.9 ms of
 /// the governor's lighter rates and the 3.3 ms of a quarter of the image a
@@ -195,6 +196,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         clocks: Vec::with_capacity(4096),
         last_report: Instant::now(),
         time0: Instant::now(),
+        bench_present: None,
+        bench_skip: None,
         needs_recreate: false,
         unapplied: Vec::new(),
         shift_turn: 0,
@@ -305,6 +308,8 @@ struct App {
     dumped: bool,
     last_report: Instant,
     time0: Instant,
+    bench_present: Option<Instant>,
+    bench_skip: Option<usize>,
     needs_recreate: bool,
     /// The streamer's packets taken for a frame that was then not drawn
     /// (its swapchain image could not be had): the next frame's to
@@ -872,6 +877,12 @@ impl App {
     fn draw(&mut self) -> Result<()> {
         if self.needs_recreate {
             self.recreate()?;
+            if self.cfg.bench_secs > 0.0 {
+                // The compositor can change the fullscreen format after
+                // mapping the first surface. Measure one uninterrupted run.
+                self.bench_present = None;
+                self.bench_skip = None;
+            }
         }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
@@ -886,8 +897,11 @@ impl App {
             // with a slow weave, following the terrain. This is the stress
             // case - near geometry streaming in at speed, the whole valley
             // in view - and it never points the camera into a hillside.
-            let t = self.time0.elapsed().as_secs_f32();
-            let step = dt.min(0.05);
+            let t = self.bench_present.map_or(0.0, |start| now.duration_since(start).as_secs_f32());
+            let step = if self.bench_present.is_some() { dt.min(0.05) } else { 0.0 };
+            if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
+                self.bench_skip = Some(self.dts.len());
+            }
             self.cam.yaw = self.cfg.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
             let heading = Vec3::new(cy, 0.0, sy);
@@ -902,7 +916,7 @@ impl App {
             let want = g + self.cfg.flight.over_ground_m as f64;
             self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
             self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
-            if t > self.cfg.bench_secs {
+            if t > BENCH_WARMUP_S + self.cfg.bench_secs {
                 self.exit_requested = true;
             }
         } else {
@@ -1484,6 +1498,24 @@ impl App {
                 );
             }
         }
+        // A two-image pipeline presents the previously submitted frame.
+        // A one-image pipeline presents its current frame before returning.
+        if self.cfg.bench_secs > 0.0 && self.bench_present.is_none() && !self.needs_recreate
+            && (self.presented_before || self.swap.as_ref().is_some_and(|s| !s.two_held)) {
+            self.bench_present = Some(Instant::now());
+            self.cam.pos = self.cfg.spawn;
+            self.cam.yaw = self.cfg.yaw;
+            self.cam.pitch = self.cfg.pitch;
+            self.dts.clear();
+            self.clocks.clear();
+            self.phases.clear();
+            self.gpu_times.clear();
+            self.all_cams.clear();
+            self.ray_stats.clear();
+            self.present_calls.clear();
+            self.gap_frames = 0;
+            log::info!("BENCH first present on current swapchain; {BENCH_WARMUP_S:.0} s warmup, {:.2} s measured", self.cfg.bench_secs);
+        }
         self.frame_idx += 1;
 
         if self.cfg.after_settle.is_some()
@@ -1874,19 +1906,15 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if self.exit_requested {
             let n = self.dts.len();
-            if n > 200 {
-                // skip the first 3 s: pipeline warmup and first-touch
-                // uploads are not steady-state frames
-                let mut acc = 0.0f32;
-                let skip = self
-                    .dts
-                    .iter()
-                    .position(|dt| {
-                        acc += dt;
-                        acc > 3.0
-                    })
-                    .unwrap_or(0)
-                    .min(n - 101);
+            if n > 200 || self.bench_skip.is_some_and(|i| i < n) {
+                // Non-benchmark timed exits keep their original warmup.
+                let skip = self.bench_skip.filter(|&i| i < n).unwrap_or_else(|| {
+                    let mut elapsed = 0.0;
+                    self.dts.iter().position(|dt| {
+                        elapsed += dt;
+                        elapsed > BENCH_WARMUP_S
+                    }).unwrap_or(0).min(n.saturating_sub(101))
+                });
                 if let Ok(path) = std::env::var("LV_DUMP_CLOCK") {
                     // diagnostic: each measured frame's start and length,
                     // to set against what else the machine was doing

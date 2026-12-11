@@ -1265,7 +1265,9 @@ impl Streamer {
         pending.push((0, lo, hi));
         for (i, grid) in self.edit_grids.iter().enumerate() {
             let (lo, hi) = grid.tree_box(lo, hi);
-            pending.push(((i + 1) as u8, lo, hi));
+            // FarEdits exposes the skin of buried terrain one far voxel
+            // around the write, independently of the current LOD.
+            pending.push(((i + 1) as u8, lo.map(|v| v - 1), hi.map(|v| v + 1)));
         }
         self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
         self.shared.idle.store(false, Ordering::Relaxed);

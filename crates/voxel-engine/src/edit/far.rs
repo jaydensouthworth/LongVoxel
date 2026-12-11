@@ -77,7 +77,7 @@ impl EditLayer {
     }
 
     fn far_touch(&self, bounds @ (lo, hi): Bounds) -> Touch {
-        if self.indexed_box(bounds, false) {
+        if self.first_write(bounds, false).is_some() {
             return Touch::Some;
         }
         let mut ops = Vec::new();
@@ -151,11 +151,12 @@ pub struct FarEdits {
 
 impl FarEdits {
     fn layers<T>(&self, value: T, mut apply: impl FnMut(&EditLayer, T) -> T) -> T {
-        let value = if self.edits.authored.any.load(Ordering::Acquire) {
-            self.edits.authored.read(|l| apply(l, value))
-        } else {
-            value
-        };
+        let mut value = value;
+        for source in self.edits.authored_layers() {
+            if source.any.load(Ordering::Acquire) {
+                value = source.read(|l| apply(l, value));
+            }
+        }
         if self.edits.active.load(Ordering::Acquire) & 1 == 0 {
             return value;
         }
@@ -180,7 +181,7 @@ impl FarEdits {
     /// The far terrain can omit buried rock. Expose it along the surface
     /// of an excavation, as the detailed tree does.
     fn beside_edit(&self, o: [i64; 3], size: i64) -> bool {
-        self.touch(o.map(|v| v - size), 3 * size) == Touch::Some
+        self.touch(o.map(|v| v - 1), size + 2) != Touch::None
     }
 }
 
@@ -198,11 +199,22 @@ impl VoxelSource for FarEdits {
     }
 
     fn child_mask(&self, o: [i64; 3], size: i64) -> u64 {
-        match self.touch(o, size) {
-            Touch::None if !self.beside_edit(o, size) => self.terrain.child_mask(o, size),
-            Touch::All(0) => 0,
-            _ => u64::MAX,
+        let mut candidates = self.terrain.child_mask(o, size);
+        if !self.edits.has_edits() || !self.beside_edit(o, size) {
+            return candidates;
         }
+        // Reopening every child of a touched parent can expose terrain
+        // outside the notified region. Only add children beside a write.
+        let child = size / 4;
+        if child == 0 { return candidates; }
+        let mut missing = !candidates;
+        while missing != 0 {
+            let bit = missing.trailing_zeros();
+            missing &= missing - 1;
+            let at = [0, 1, 2].map(|a| o[a] + i64::from((bit >> (2 * a)) & 3) * child);
+            if self.beside_edit(at, child) { candidates |= 1 << bit; }
+        }
+        candidates
     }
 
     fn sample_block(
@@ -219,11 +231,14 @@ impl VoxelSource for FarEdits {
         if self.beside_edit(o, 4 * cell) {
             let mut under = [0; 64];
             let mut exposed = self.terrain.buried(o, cell, &mut under) & !mask;
-            mask |= exposed;
             while exposed != 0 {
                 let bit = exposed.trailing_zeros() as usize;
                 exposed &= exposed - 1;
-                mats[bit] = under[bit];
+                let at = [0, 1, 2].map(|a| o[a] + ((bit >> (2 * a)) & 3) as i64 * cell);
+                if self.beside_edit(at, cell) {
+                    mask |= 1 << bit;
+                    mats[bit] = under[bit];
+                }
             }
         }
         self.layers(mask, |layer, mut mask| {
@@ -351,6 +366,33 @@ mod tests {
             retired.edit(|l| l.fill(top, 7));
             assert_eq!(material(&far, pos, 1), 5);
         }
+    }
+
+    #[test]
+    fn only_the_one_cell_boundary_of_an_edit_reveals_buried_far_terrain() {
+        struct Buried;
+        impl VoxelSource for Buried {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass { RegionClass::Empty }
+            fn child_mask(&self, _: [i64; 3], _: i64) -> u64 { 0 }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 { 0 }
+            fn buried(&self, _: [i64; 3], _: i64, mats: &mut [u8; 64]) -> u64 { *mats = [2; 64]; u64::MAX }
+        }
+        let edits = Arc::new(SessionVoxels::new(Arc::new(Constant(0))));
+        edits.edits().edit(|l| l.set([1,1,1], 0));
+        let far = FarEdits {
+            terrain: Arc::new(Buried), edits,
+            grid: EditGrid { fine_per_cell: 256.0, offset: [0.;3] },
+        };
+        let mask = far.sample_block([0;3], 1, &mut [0;64], &mut [0.;3]);
+        let mut expected = 0;
+        for z in 0..=1 {
+            for y in 0..=1 {
+                for x in 0..=1 { expected |= 1 << (x+4*y+16*z); }
+            }
+        }
+        assert_eq!(mask, expected);
+        assert_eq!(far.child_mask([0;3], 4), expected);
+        assert_eq!(far.classify([2,0,0], 16), RegionClass::Empty);
     }
 
     #[test]
