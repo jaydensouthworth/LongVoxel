@@ -322,8 +322,8 @@ struct App {
     effects_version: u64,
     emitter_ids: Vec<Option<voxel_scene::IdText>>,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
-    /// What each call to present took, ms (the wait for the frame apart).
-    present_calls: Vec<f32>,
+    /// Post-fence present duration for each timed frame that used this path.
+    present_calls: Vec<Option<f32>>,
     last_submit: Instant,
     gpu_expect: f32,
     dumped: bool,
@@ -856,6 +856,7 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
+        let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
             self.recreate()?;
             if self.cfg.bench_secs > 0.0 {
@@ -915,12 +916,14 @@ impl App {
                 self.cfg.sixteenth = rate >= 2;
             }
             self.dts.push(dt);
-            self.clocks.push(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0),
-            );
+            if timed {
+                self.clocks.push(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0),
+                );
+            }
         }
 
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
@@ -963,11 +966,11 @@ impl App {
                 row[10] = st[112];
                 row[11] = st[113];
                 row[12] = st[7];
-                self.ray_stats.push(row);
+                if timed { self.ray_stats.push(row); }
             }
         }
         self.recent.push_back((setup.camera, setup.clearance_vox));
-        if self.dump_cams.is_some() {
+        if timed && self.dump_cams.is_some() {
             self.all_cams.push((setup.camera, setup.clearance_vox));
         }
         if self.recent.len() > 12 {
@@ -1394,6 +1397,7 @@ impl App {
             // millisecond, and the frame takes a third of a millisecond
             // longer - 348-352 fps against 400-401 at an eighth, three
             // pairs. The saved patch is in the commit that says so.)
+            let mut present_call_ms = None;
             self.presented_before = self.pending_present.is_some();
             if let Some((prev_idx, prev_suboptimal)) = self.pending_present.take() {
                 // The end of the frame before is waited for here, awake:
@@ -1421,11 +1425,11 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
-                let t_call = Instant::now();
+                let t_call = (timed && self.awake_wait).then(Instant::now);
                 if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
                     self.needs_recreate = true;
                 }
-                self.present_calls.push(t_call.elapsed().as_secs_f32() * 1e3);
+                present_call_ms = t_call.map(|start| start.elapsed().as_secs_f32() * 1e3);
             }
             // Where frames are heavy, a fifth of a millisecond is let
             // pass between presenting one and handing over the next.
@@ -1521,7 +1525,8 @@ impl App {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
             }
-            if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+            if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
+                self.present_calls.push(present_call_ms);
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
                 self.phases.push([
                     ms(now, t_begin),
@@ -1618,7 +1623,7 @@ impl App {
                 );
             }
             self.last_report = Instant::now();
-            if self.dts.len() > 20000 && self.cfg.bench_secs <= 0.0 {
+            if self.dts.len() > 20000 && !timed {
                 self.dts.clear(); // fresh window after long runs
                 self.gpu_times.clear();
             }
@@ -2234,8 +2239,8 @@ impl ApplicationHandler for App {
                         .collect();
                     let _ = std::fs::write(path, lines.join("\n"));
                 }
-                if self.awake_wait && self.present_calls.len() > 200 {
-                    let mut c = self.present_calls[self.present_calls.len() / 4..].to_vec();
+                let mut c: Vec<_> = self.present_calls.iter().skip(skip).flatten().copied().collect();
+                if c.len() > 100 {
                     c.sort_by(|a, b| a.total_cmp(b));
                     let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];
                     log::info!(

@@ -275,6 +275,9 @@ each executable matched a fresh compile.
 | New, second | 3,486 | 290 | 234 | 4.27 | 3.46 | 0.21 |
 | Old, second | 3,238 | 270 | 225 | 4.44 | 3.70 | 0.14 |
 
+The releases in this table discarded the first quarter of the present-call
+samples for that diagnostic. Wall-clock and GPU p99 use the three-second
+warmup. Subsequent viewers use the same warmup frame index for present calls.
 The new build reduced GPU p99 in both flights. The first new flight also
 had a much longer presentation tail after the GPU fence had signalled.
 The cause of that variation remains open. Neither new flight achieved the
