@@ -1,30 +1,67 @@
 #version 460
-// Beam pre-pass: one coarse cone per 8x8-tile corner; writes a conservative
-// min-t so the full-res pass can skip empty space.
-
+// Find a radius around the eye which the currently bound near tree certifies
+// is empty. One workgroup serves the whole frame. Each lane covers one of
+// the 64 children at every level along the eye's branch.
 #extension GL_GOOGLE_include_directive : enable
-
-layout(local_size_x = 8, local_size_y = 8) in;
-
+layout(local_size_x = 64) in;
 #include "frame.glsl"
 #include "svo.glsl"
 
-layout(std430, binding = 3) writeonly buffer BeamT { float beamT[]; };
+layout(std430, binding = 3) writeonly buffer Beam { float emptyRadius; };
+shared uint nearest;
+
+float clearance(uint lane) {
+    vec3 ro = pc.pos.xyz / VOXEL_M;
+    int size = int(pc.misc.y);
+    // A teleport can leave the eye arbitrarily far outside the old window.
+    // Reject it before converting drawing coordinates to integer voxels.
+    if (any(lessThan(ro, vec3(pc.nearRoot.xyz))) ||
+        any(greaterThanEqual(ro, vec3(pc.nearRoot.xyz + size)))) return 0.0;
+    ivec3 eye = ivec3(floor(ro)) - pc.nearRoot.xyz;
+    vec3 fraction = fract(ro);
+    if (any(lessThan(eye, ivec3(0))) || any(greaterThanEqual(eye, ivec3(size)))) return 0.0;
+
+    // Keep the start within the near window. The far walk resumes at the
+    // earliest of the root exit, content ceiling and footprint handoff.
+    vec3 face = min(vec3(eye) + fraction, vec3(ivec3(size) - eye) - fraction);
+    float radius = min(face.x, min(face.y, face.z));
+    if (pc.misc3.w > 0.5) {
+        float lod = 2.0 * pc.params.x / pc.params.w * (pc.misc.z > 0.0 ? pc.misc.z : 1.0);
+        radius = min(radius, min(pc.tops.x - ro.y, 0.9 * pc.misc3.z / lod));
+    }
+
+    ivec3 slot = ivec3(lane & 3u, (lane >> 2) & 3u, lane >> 4);
+    ivec3 origin = ivec3(0);
+    uint index = 0u;
+    while (size >= 4) {
+        int cell = size / 4;
+        ivec3 child = (eye - origin) / cell;
+        uint containing = uint(child.x + 4 * child.y + 16 * child.z);
+        Node n = readNode(index);
+        // Treat the entire occupied sibling as solid. This includes opaque
+        // and transparent cells, and any surface drawn from a coarser LOD.
+        // Ancestors of the eye are entered at t=0, so the primary walk
+        // descends their eye-containing child at full resolution.
+        if (lane != containing && maskHas(n.mask, lane)) {
+            vec3 lo = vec3(origin + slot * cell - eye) - fraction;
+            vec3 delta = max(lo, -lo - float(cell));
+            radius = min(radius, max(delta.x, max(delta.y, delta.z)));
+        }
+        if (!maskHas(n.mask, containing)) break;
+        if ((n.meta & (META_LEAF | META_HOMOG)) != 0u) return 0.0;
+        origin += child * cell;
+        size = cell;
+        index = n.base + popBelow(n.mask, containing);
+    }
+    // Leave space for traversal's boundary rounding, including a large root.
+    return max(radius * 0.99999 - 2.5, 0.0);
+}
 
 void main() {
-    uvec2 gid = gl_GlobalInvocationID.xy;
-    uint gridW = uint(pc.misc2.x);
-    uint gridH = uint(pc.misc2.y);
-    if (gid.x >= gridW || gid.y >= gridH) return;
-
-    // corner pixel position (exact tile corner, no half-pixel offset)
-    vec2 uv = vec2(gid * 8u) / pc.params.zw * 2.0 - 1.0;
-    uv.y = -uv.y;
-    vec3 dir = cameraRay(uv);
-
-    vec3 ro = pc.pos.xyz / VOXEL_M;
-    float pixAngle = 2.0 * pc.params.x / pc.params.w;
-    // stop at nodes about the size of the beam (8 px) for a conservative t
-    Hit h = traceSVO(0u, pc.misc.y, ro, dir, pixAngle * 8.0, 0.0, 1e30, 1e30, 1e30);
-    beamT[gid.y * gridW + gid.x] = h.valid ? h.t : 1e30;
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) nearest = floatBitsToUint(1e30);
+    barrier();
+    atomicMin(nearest, floatBitsToUint(clearance(lane)));
+    barrier();
+    if (lane == 0u) emptyRadius = uintBitsToFloat(nearest);
 }

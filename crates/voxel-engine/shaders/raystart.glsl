@@ -4,7 +4,7 @@
 // depthpyr.glsl.
 
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
-layout(std430, binding = 3) readonly buffer BeamT { float beamT[]; };
+layout(std430, binding = 3) readonly buffer Beam { float emptyRadius; };
 layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
 
 struct RayEntry {
@@ -56,19 +56,6 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
     tGap0 = 1e30;
     tGap1 = 1e30;
     vec3 dir = pixelRay(pix);
-    float pixAngle = 2.0 * pc.params.x / pc.params.w;
-
-    // conservative start depth from the beam pre-pass (min of 4 tile corners)
-    if (pc.misc2.y > 0.5) {
-        uint gridW = uint(pc.misc2.x);
-        uvec2 tile = pix / 8u;
-        uint i0 = tile.y * gridW + tile.x;
-        float tmin = min(min(beamT[i0], beamT[i0 + 1u]),
-                         min(beamT[i0 + gridW], beamT[i0 + gridW + 1u]));
-        if (tmin < 1e29) {
-            tStart = max(0.0, tmin * (1.0 - 16.0 * pixAngle) - 2.0);
-        }
-    }
 
     // With the camera at rest, a ray's start comes from its own pixel's
     // history - once that holds the nearest depth any ray of the pixel
@@ -263,4 +250,8 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
             }
         }
     }
+
+    // Keep the temporal scheduler's start and gap decisions independent of
+    // this bound. The bent sway walk also depends on where its curve begins.
+    if (pc.misc2.y > 0.5 && !wide) tStart = max(tStart, emptyRadius);
 }

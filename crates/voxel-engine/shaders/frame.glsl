@@ -16,7 +16,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 prevForward;
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
-    vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
+    vec4 misc2;       // xy = beam workgroup dimensions (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
     vec4 misc3;       // far tree: x = root index (bits), y = unused (see farAt), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure

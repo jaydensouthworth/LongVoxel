@@ -28,8 +28,8 @@ pub struct FrameParams {
     pub params: [f32; 4],
     /// x = frame index, y = near root size in voxels, z = lod bias, w = debug mode
     pub misc: [f32; 4],
-    /// x = beam grid width, y = beam grid height (0 disables the beam skip),
-    /// z = frame index mod 8, w = trace mode (0 all, 1 checkerboard, 2 quarter, 3 eighth)
+    /// xy = beam workgroup dimensions (0 disables the empty-radius query),
+    /// z = frame index mod 16, w = trace mode (0 all through 4 sixteenth).
     pub misc2: [f32; 4],
     /// far tree: x = root index (f32 bit-cast of u32), y = unused (where
     /// the detailed tree stands in it is `far_at`), z = far/near voxel
@@ -207,9 +207,8 @@ pub struct FrameSetup {
     /// 0 = normal; 1 = iteration heatmap; 3 = far tree only; 5 = lighting
     /// samples; 6 = sun visibility; 7 = sky visibility; 8 = albedo; 9 = normals
     pub debug: f32,
-    /// 8x8-tile beam pre-pass. Faster starts for rays without history, but
-    /// its four-corner sample is not conservative: thin features can be
-    /// clipped. Off in the exact path.
+    /// Opt-in GPU query for an empty radius around the eye in the current
+    /// near tree. Rigid primary rays may start inside this certified region.
     pub beam: bool,
     pub checkerboard: bool,
     /// Trace one pixel of every 2x2 block per frame instead of a
