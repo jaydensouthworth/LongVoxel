@@ -164,6 +164,7 @@ pub enum Who {
 /// A scene's simulation, as a [`Live`] holds it.
 struct Held {
     run: Stepped,
+    mirror: voxel_scene::mirror::Mirror,
     /// The kinds of body there are to spawn, and their models.
     library: BodyLibrary,
     breaker: Breaker,
@@ -273,7 +274,7 @@ impl Live {
     /// anything else is done to a simulation stepped here, and the first
     /// thing sent to one on its own thread - as each caller did it).
     pub fn simulate(&mut self, of: Simulated, run: Run, sun: Vec3, wind: Vec3) {
-        let Simulated { mut sim, library, settled, breaker } = of;
+        let Simulated { mut sim, library, settled, breaker, mirror } = of;
         let models = library.models.clone();
         let run = match run {
             Run::Here => {
@@ -296,7 +297,7 @@ impl Live {
                 Stepped::Apart(handle)
             }
         };
-        self.sim = Some(Held { run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
+        self.sim = Some(Held { mirror, run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
     }
 
     pub fn placements_changed<R: Picture>(&mut self, boxes: Vec<voxel_engine::place::VoxelBox>, camera_m: [f64; 3], renderer: &mut R) {
@@ -337,6 +338,25 @@ impl Live {
         }
     }
 
+    /// Apply authored changes to the existing simulation, including while paused.
+    pub fn sync_scene(&mut self, scene: &voxel_scene::Scene) -> anyhow::Result<()> {
+        let Some(held) = &mut self.sim else { return Ok(()); };
+        let commands = held.mirror.sync(scene)?;
+        if commands.is_empty() { return Ok(()); }
+        let apply = move |world: &mut World| {
+            for command in commands { command.apply(world); }
+        };
+        match &mut held.run {
+            Stepped::Here(sim) => {
+                apply(&mut sim.world);
+                sim.extract();
+                self.editor_frame = None;
+            }
+            Stepped::Apart(handle) => handle.send(apply),
+        }
+        Ok(())
+    }
+
     pub fn pick_editor_body(
         &self,
         from: DVec3,
@@ -350,8 +370,15 @@ impl Live {
         let (frame, alpha) = self.editor_frame.as_ref()?;
         let models = &self.sim.as_ref()?.models;
         let hit = frame.pick_body(models, from, dir, reach, *alpha)?;
-        let body = frame.bodies.iter().find(|b| b.id == hit.body)?;
-        let model = models.get(body.model as usize)?;
+        let (bounds, transform) = self.editor_body(hit.body)?;
+        Some((hit, bounds, transform))
+    }
+
+    /// World bounds and transform from the same frozen snapshot drawn on screen.
+    pub fn editor_body(&self, id: u32) -> Option<(voxel_scene::Bounds, voxel_scene::WorldTransform)> {
+        let (frame, alpha) = self.editor_frame.as_ref()?;
+        let body = frame.bodies.iter().find(|b| b.id == id)?;
+        let model = self.sim.as_ref()?.models.get(body.model as usize)?;
         let pose = body.at(*alpha);
         let size = DVec3::from_array(model.dims.map(f64::from)) * f64::from(model.cell);
         let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
@@ -368,7 +395,6 @@ impl Live {
             hi = hi.max(p);
         }
         Some((
-            hit,
             voxel_scene::Bounds {
                 lo: lo.to_array(),
                 hi: hi.to_array(),
@@ -827,6 +853,50 @@ mod tests {
         assert!(blocker.0 < hit.distance && blocker.1.is_none());
         live.edit_mode(false);
         assert!(live.pick_editor_body(from, DVec3::Z, 20.).is_none());
+    }
+
+    #[test]
+    fn authored_body_moves_update_the_paused_frame_without_a_physics_step() {
+        let (mut scene, mut live, camera) = yard(false);
+        scene.apply(voxel_scene::Change::SetOff {
+            target: voxel_scene::Target::Entity(voxel_scene::IdText("crate".into())),
+            off: false,
+        }).unwrap();
+        for run in [Run::Here, Run::Apart] {
+            live.simulate(scene_sim::simulation(&scene).unwrap(), run, Vec3::Y, Vec3::ZERO);
+            live.edit_mode(true);
+            let mut picture = Told::default();
+            let origin = DVec3::new(510., 34., 510.);
+            let scene_id = scene.id("crate").unwrap().0;
+            let mut wait_for = |live: &mut Live, at: DVec3| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    live.frame(&camera, Pace::Clock, &mut picture, &mut |_, _| Ok(())).unwrap();
+                    let (snap, _) = live.editor_frame.as_ref().unwrap();
+                    if let Some(b) = snap.bodies.iter().find(|b| b.scene == scene_id && b.at(1.).pos.abs_diff_eq(at, 1e-6)) {
+                        let (bounds, pose) = live.editor_body(b.id).unwrap();
+                        assert_eq!(pose.at, at.to_array());
+                        assert!(bounds.lo[1] < at.y && bounds.hi[1] > at.y);
+                        return (b.id, snap.step);
+                    }
+                    assert!(std::time::Instant::now() < deadline, "{run:?} never displayed {at:?}");
+                    std::thread::yield_now();
+                }
+            };
+            let moved = origin + DVec3::X * scene.frame().voxel_m;
+            let undo = scene.apply(voxel_scene::Change::Set {
+                target: voxel_scene::Target::Entity(voxel_scene::IdText("crate".into())),
+                kind: "Transform".into(), field: "at".into(),
+                value: Some(voxel_scene::file::raw_of(&moved.to_array()).unwrap()),
+            }).unwrap();
+            assert!(scene.drain().contains(&voxel_scene::Cost::Sim));
+            live.sync_scene(&scene).unwrap();
+            let moved_body = wait_for(&mut live, moved);
+            scene.apply(undo).unwrap();
+            live.sync_scene(&scene).unwrap();
+            assert_eq!(wait_for(&mut live, origin), moved_body);
+            live.edit_mode(false);
+        }
     }
 
     #[test]
