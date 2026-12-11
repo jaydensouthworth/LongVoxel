@@ -135,7 +135,7 @@ work from the later editor design and game-specific systems.
 | Characters | Animated voxel rigs, grounded controller, collision queries, moving-body reflections and shadows | Direct low-poly character meshes. Crowded water reflections exceed the GPU budget. |
 | Audio | Spatial one-shots and loops, Linux output and offline WAV mixing | Native playback on other platforms |
 | Game runtime | Fixed ticks outside the viewer, voxel navigation, live graphics settings, rebindable keyboard, mouse and one Linux gamepad | Physical controller checks and support on other platforms |
-| Full-quality performance | Private 1440p Alpine with rendering and presentation on the RTX 2080 SUPER reached 306–308 FPS at the 1% low on adaptive, 209–210 at fixed quarter and 99–104 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation |
+| Full-quality performance | Private 1440p Alpine with rendering and presentation on the RTX 2080 SUPER reached 292–315 FPS at the 1% low on adaptive, 215–216 at fixed quarter and 111–112 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation |
 
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
@@ -513,7 +513,8 @@ upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-
 - **250 fps 1% low at 1440p at the best picture.** In 40-second private
   fullscreen trials on one GPU, adaptive met the target while tracing
   one sixteenth of the pixels on 94% of frames. Fixed quarter took
-  4.77–4.78 ms wall p99 and full tracing took 9.61–10.07 ms.
+  4.62–4.65 ms wall p99 and full tracing took 8.91–8.98 ms after
+  [moving hit decoding out of the walk](tools/measure/native-full-rate.md#decoding-after-traversal).
   [Same-adapter and cross-adapter flights](tools/measure/native-full-rate.md#same-adapter-and-cross-adapter-flights).
   Two earlier 40-second native
   fullscreen Alpine flights with streaming, simulation and effects

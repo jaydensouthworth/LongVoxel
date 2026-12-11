@@ -189,3 +189,101 @@ flight onward a separate wrapper recorded viewer exit status 0 before
 the compositor closed. The first NVIDIA flight has a full capture and
 summary but lacks the separate exit record. The subsequent two 12-second
 adaptive repeats and both 40-second repeats include it.
+
+## Decoding after traversal
+
+The shaders in `a997e42` finish the tree walk at an occupied cell and
+look up the material after the loop. More lanes in a subgroup can now
+perform those reads together, even if they reached their cells on
+different iterations. A hit always has content in its octant, so only
+the tree level and the octant LOD choice determine its extent. The
+entry-distance calculation retains the same floating-point operations.
+
+The control used the previous shaders from `09e5d25`. The trial was a
+release build during work on the Assets panel, with the panel closed.
+All 29 independently compiled shader modules matched the release binary
+and the modules used for depth comparisons. No settings or rates changed
+within a fixed-rate pair.
+
+### Isolated GPU timing
+
+These runs reused a static Alpine world at 2560×1440. The command used
+`--full-start --path bench:40@300 --frames 1600 --no-stream --no-effects`
+with either `--no-cb` or `--quarter`. Each row covers frames 320–1599.
+All columns are milliseconds. This isolates the shader change from
+window presentation and streamed world updates.
+
+| Rate | Decode | Trace median | Trace p99 | GPU passes median | GPU passes p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full | In loop | 4.416 | 6.492 | 5.712 | 7.838 |
+| Full | After | 3.961 | 6.043 | 5.258 | 7.351 |
+| Full | After | 3.956 | 6.038 | 5.251 | 7.348 |
+| Full | In loop | 4.427 | 6.500 | 5.725 | 8.188 |
+| Quarter | In loop | 1.536 | 2.337 | 2.451 | 3.660 |
+| Quarter | After | 1.417 | 2.187 | 2.334 | 3.521 |
+| Quarter | After | 1.414 | 2.176 | 2.332 | 3.504 |
+| Quarter | In loop | 1.539 | 2.334 | 2.457 | 3.678 |
+
+### Fullscreen with streaming, effects and simulation
+
+The same RTX 2080 SUPER handled both rendering and the private 500 Hz
+Gamescope compositor. Native Wayland used five MAILBOX images at
+2560×1440. All ten 40-second runs retained every frame after three
+seconds of warmup. The viewer exited successfully each time. The
+compositor exited with status 139 during shutdown after each viewer exit.
+The table is in run order.
+
+| Rate | Decode | Frames | Avg fps | Primary p99 ms | Trace p99 ms | GPU passes p99 ms | Wall p99 ms | 1% low fps | Over 4 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | In loop | 5,738 | 143.4 | 6.096 | 6.893 | 8.697 | 9.346 | 107.00 | 100.00% |
+| Quarter | In loop | 12,104 | 302.6 | 2.229 | 2.652 | 3.942 | 4.756 | 210.26 | 8.89% |
+| Quarter | After | 12,645 | 316.1 | 2.074 | 2.325 | 3.803 | 4.621 | 216.41 | 7.25% |
+| Full | After | 6,163 | 154.1 | 5.473 | 6.499 | 8.372 | 8.979 | 111.37 | 100.00% |
+| Full | After | 6,177 | 154.4 | 5.380 | 6.399 | 8.274 | 8.908 | 112.26 | 100.00% |
+| Quarter | After | 12,595 | 314.9 | 2.087 | 2.325 | 3.813 | 4.652 | 214.95 | 7.45% |
+| Quarter | In loop | 12,068 | 301.7 | 2.226 | 2.599 | 3.929 | 4.773 | 209.53 | 8.64% |
+| Full | In loop | 5,685 | 142.1 | 6.183 | 7.108 | 8.995 | 9.596 | 104.21 | 100.00% |
+| Adaptive | After | 20,121 | 503.0 | 0.638 | 1.146 | 2.358 | 3.178 | 314.62 | 0.07% |
+| Adaptive | After | 19,579 | 489.4 | 1.468 | 1.693 | 2.769 | 3.420 | 292.43 | 0.31% |
+
+The first new full-rate run includes eight consecutive frames of
+12.70–15.48 ms in the GPU passes at 2.33–2.43 seconds. The other new
+full-rate flight reached at most 8.25 ms from 1.8 to 3.5 seconds. The
+spike's cause is unresolved. Both adaptive runs traced one sixteenth of
+the pixels on 94% of frames and one eighth on the remaining 6%. Only
+adaptive cleared the 4 ms wall target. A physical display and a separate
+presentation GPU still need their own measurements.
+
+### Image checks
+
+With simulation, streaming and effects disabled, full-rate final R32F
+depth and albedo (debug 8) matched byte for byte across 7,896,980 pixels
+per channel of comparison. Each test used a full start. The signed
+posts, Alpine and lake use the [geometry checks](#geometry-checks) above.
+
+| View | Dimensions | Frames | Camera or flags |
+| --- | --- | ---: | --- |
+| Signed posts | 513×289 | 32 | Translated fixture |
+| Alpine | 1279×719 | 320 | `--path bench:40@300` |
+| Grass | 1103×717 | 160 | `--view-pos 30128,0,30788 --agl 1.7 --yaw 200 --pitch 4 --path sweep:20` |
+| Lake | 769×433 | 96 | `--path strafe:8 --no-ts` |
+| Coarse | 1023×577 | 176 | `--no-ts --path fly:150 --lod-bias 2.0` |
+| Native | 2560×1440 | 96 | `--path bench:40@300` |
+| OBJ | 591×359 | 17 | `--scene yard-mesh` |
+| Night | 987×541 | 40 | `--scene night-mine` |
+| Grass, temporal starts off | 1117×611 | 41 | Same start as Grass, `--no-ts --path strafe:8` |
+
+Quarter-rate Alpine albedo at 1077×619 also matched after 256 frames
+of `--path bench:40@300`. Lit images vary between runs. Here is the mean
+absolute difference per RGB channel on a 0–255 scale. Each of the first
+two columns compares repeated captures of a single build.
+
+| View | In loop repeats | After repeats | Between builds 1 | Between builds 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Signed posts | 0.0457 | 0.0445 | 0.0466 | 0.0466 |
+| Alpine | 0.2046 | 0.2025 | 0.2045 | 0.1922 |
+| Grass | 0.2574 | 0.2592 | 0.2494 | 0.2635 |
+| Lake | 0.1435 | 0.1407 | 0.1448 | 0.1433 |
+| OBJ | 0.1223 | 0.1220 | 0.1229 | 0.1217 |
+| Night | 0.5594 | 0.5821 | 0.5447 | 0.5548 |
+| Alpine, quarter | 0.0388 | 0.0412 | 0.0403 | 0.0377 |
