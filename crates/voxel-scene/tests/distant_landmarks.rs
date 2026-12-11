@@ -41,7 +41,7 @@ fn add_towers(scene: &Scene) {
             let lo = [0, 1, 2].map(|i| centre[i] - half_extent[i]);
             let hi = [0, 1, 2].map(|i| centre[i] + half_extent[i] - 1);
             edit.fill(Shape::Box { lo, hi }, STONE);
-            // A window one true voxel across can only be seen on arrival.
+            // On arrival, sample this single air cell inside the tower and its stone neighbour.
             edit.set(centre, 0);
         }
     });
