@@ -22,11 +22,8 @@
 //! The only crate that knows a text format. No GPU: everything in it can
 //! be tested without one.
 //!
-//! Where it stands (docs/design/scene-and-entities.md, steps 2, 3 and
-//! 6): the test scene is still opened through a file with every part of
-//! it made by its own code; a second scene is made of nothing but the
-//! engine's. No sessions or saves, no placed models, no stored edits:
-//! the voxel stack is one generator.
+//! Alpine and the yard open through the same reader. Both use authored
+//! definition and entity rows, with registered generators for terrain.
 
 pub mod builtin;
 pub mod change;

@@ -177,6 +177,12 @@ impl HeadlessRenderer {
         Ok(())
     }
 
+    /// Move this renderer's emission state to match a reordered effects list.
+    /// Call after installing the new effects and before rendering their first frame.
+    pub fn remap_emitters(&mut self, old_to_new: &[Option<usize>]) -> Result<()> {
+        self.particles.remap_emitters(old_to_new, self.effects.emitters.len())
+    }
+
     /// The models bodies are drawn from (see `BodyRenderer::set_models`).
     pub fn set_body_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
         self.bodies.set_models(models)

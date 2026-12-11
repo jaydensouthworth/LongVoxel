@@ -1348,7 +1348,7 @@ The yard gains its effect, lantern (an unknown Light kind) and second view.
 - *What a row names* (`Kind::refs`) and nothing answers to is a note with the nearest spelling there is, and what would have been made of the row is left out: an emitter of an effect there is not emits nothing. (A body or a role of a material the scene has not is still an error, as step 3 made it.)
 - *Who stands on whom.* A parent that is not there, and a ring, are errors when the stack is composed, with the rows and their files named (it was a note). A thing with no `Transform` stands where its parent does. A parent that is not turned or scaled adds its place and nothing else, in f64, so that a height written under a parent is the height the engine is handed. What stands on a thing that is `off` is out of use with it. A view on a turned parent looks where both turns leave it looking; on none, as it was written, to the bit.
 - *Places.* As the text has them, with this made definite: none is resident when a scene is opened, and one comes and goes when it is told to (`Scene::set_resident`) or by where the scene is looked at from (`Scene::keep_resident_about(eye, reach)`: in at `reach` from its box, out at half as much again; a place's own `reach` if its header says one - the default is the caller's, since this crate does not know where the trees hand over). The index is written when a scene is opened and it was not of the files, which is a file written by an open: said in a note, and a note too if it cannot be. A place lists no layers under it. A thing that stands on a thing of a place that is away is refused, as on anything that is not there. `memory_budget` is not built.
-- *`remap_emitters` is a function of `particles.rs`* and not of a `ParticleRenderer`: `HeadlessRenderer` keeps its particles to itself, and `headless.rs` was another branch's while this was written. What is told waits in the module - a list the whole program shares, which is what the steps have been taking out of the engine - until the particles next work a frame out (one line at the top of `simulate`). When whoever sets a scene's effects can reach the particles they are set for, it is theirs to be told directly and the list can go.
+- A renderer preserves emitter state through `ParticleRenderer::remap_emitters`. The headless renderer forwards the edit to its own particles after installing the new effects. Each viewport tracks its own emitter timers and bursts.
 - *The yard* has its `embers`, a `post` that is so far only a place (its model comes with placed models, step 10), the `lantern` that stands on it with its `Light` - a kind no build reads - and its `Emitter`, and `gate.view`.
 - *Not built,* each with the step that needs it: `Change::Voxels` and `Instances` (11, 12); `Stack::push` and `pop`, sessions, `spawn` and `despawn` (8); `reload`, `pick`, a kind's `hints` and `schema()` (with the editor); `from` on a record, `over.removed`, a save's role and header (12, 13) - a part whose class is `Saved` is written nowhere until there are saves; the kinds `Placed`, `Exclude`, `Body`, `Motion`, `Joint`, `Soft`, `Spring`, `GasSource` and the `model` definition (8, 10, 12); nobody but `--emitter-test` yet looks at the two counts while a scene runs.
 
@@ -1393,6 +1393,32 @@ The voxel stack is still the one row 'alpine:stack'. The cache tag is still alpi
 - Debug builds assert zero Effects rebuilds during the benchmark flight.
 - one_motion.sh and ground_tests.sh (they pass --pos) give their golden pictures.
 - Changing one albedo in the materials file gives a different key and a rebuild, not a stale hit.
+
+#### Step 7 as implemented
+
+Alpine reads its material palette, physics definitions, environment, emitters,
+camera stops and flight settings from checked-in RON layers. The yard and
+Alpine resolve build and pour materials from `extra.viewer`. The
+`alpine:stack` generator supplies the terrain. The previous
+`Made(by: "alpine:scene", ...)` spelling still opens older scenes.
+
+- `voxel --author alpine` reproduced the setting byte for byte. Tests compare
+  GPU material bytes, physics definitions, effects, start camera and tour
+  against the old content code, including diagnostic variants and distant
+  anchors.
+- The existing near and far caches loaded. The deterministic golden block
+  matched after updating test counts. Every node, material and normal hash
+  matched for all four generator configurations. The wall edit survived the
+  6 km streaming check.
+- Comparing the merged step 6 baseline and the file-backed scene, mean pixel
+  differences were 0.0423/255 at spawn, 0.0236/255 with effects and
+  0.0440/255 in flight. The streaming flight took 2.84 ms steady on the
+  GPU. Interactive fullscreen pacing is tracked in TODO.md.
+- A separate cold-cache run changed one rock albedo. The authored world used
+  `near_b6b8f2c5f8b11b9f.lvw` and the edit rebuilt into
+  `near_10950a0e977e9b85.lvw`. Repeating each configuration loaded its
+  own file. This check used the same anchor, no far tree and generation bias
+  16 for both builds.
 
 ### Step 8: Sessions: play, stop, and the simulation mirrored by id
 

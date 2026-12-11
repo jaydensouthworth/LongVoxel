@@ -1294,7 +1294,7 @@ mod tests {
             ("at: (505.0, 33.7, 503.0)", "at: (300.0, 33.7, 310.0)"),
             ("vary: 0.30, drift: 0.30", "vary: 0.10, drift: 0.0"),
             ("    entities: [", "    entities: [\n        (id: \"air\", name: \"air\", parts: { \"Air\": (haze: 0.0001) }),"),
-            ("    entities: [", "    extra: { \"viewer\": (build: \"stone\") },\n    entities: ["),
+            ("build: \"stone\", pour: \"water\"", "build: \"oak\", pour: \"water\""),
             // ... nor anything of the simulation: what a material is to a
             // body, a kind of body, how a part runs, which part a material plays
             ("matter: Solid(density: 700.0, friction: 0.55, restitution: 0.10)", "matter: Solid(density: 900.0)"),

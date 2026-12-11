@@ -240,7 +240,7 @@ pub struct Ground {
 
 /// A generator's ground, asked directly. It must answer without waiting:
 /// a frame may ask it.
-pub trait Terrain: Send + Sync {
+pub trait Terrain: Any + Send + Sync {
     /// How high the ground is at a place, metres. `step_m`: how finely it
     /// is asked - part of the question, since ground looked at more
     /// coarsely is smoother ground.

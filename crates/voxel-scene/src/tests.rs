@@ -731,7 +731,7 @@ fn a_change_and_what_undoes_it_leave_nothing_behind() {
     let text = there_and_back(s, &file, Change::SetOff { target: entity("post"), off: true });
     assert!(text.contains("(id: \"post\", name: \"lantern post\", off: true, parts:"));
     let text = there_and_back(s, &file, Change::SetOff { target: Target::Def("sim".into(), "liquids".into()), off: true });
-    assert!(text.contains("    over: (\n        hide: {\n            \"sim\": [\"liquids\"],\n        },\n    ),\n)\n"), "{text}");
+    assert!(text.contains("    over: (\n        hide: {\n            \"sim\": [\"liquids\"],\n        },\n    ),\n    extra: {"), "{text}");
     // Group: several as one - a thing added, changed and stood on another, and one that was there taken away.
     let group = Change::Group(vec![
         Change::Add(Record::new("stove", "a stove")),

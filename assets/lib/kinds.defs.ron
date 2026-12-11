@@ -1,0 +1,29 @@
+// Body dimensions are in voxels. Soft pieces refer to body kinds by name.
+// Gas rise and settle are velocities in m/s. Spread is in m²/s. The fixed density
+// loss per second (gone) clears the thin remnants left after proportional fading.
+(
+    format: 1,
+    name: "lib/kinds",
+    role: Defs,
+    defs: {
+        "body": {
+            "crate":   (shape: Box(12, 12, 12), material: "bark"),
+            "plank":   (shape: Box(40, 3, 8),   material: "bark"),
+            "log":     (shape: Box(8, 8, 36),   material: "bark"),
+            "boulder": (shape: Ball(7.5),       material: "rock"),
+            "stone":   (shape: Ball(3.5),       material: "stone"),
+            "slab":    (shape: Box(24, 5, 16),  material: "stone"),
+            "tile":    (shape: Box(4, 1, 4),    material: "snow"),
+            "block":   (shape: Box(4, 4, 4),    material: "moss"),
+        },
+        "soft": {
+            "cloth": (piece: "tile",  mass: 0.4, stretch: 0.000001, shear: 0.00002, bend: 0.002, damping: 0.4, friction: 0.6),
+            "jelly": (piece: "block", mass: 2.0, stretch: 0.00002,  shear: 0.00004, bend: 0.0,   damping: 0.6, friction: 0.7),
+        },
+        "gas": {
+            "smoke": (rise: 4.5, settle: -0.4, spread: 0.35, press: 1.6, swirl: 0.9, drift: 1.0, fade: 0.07, gone: 0.002, cool: 0.35, colour: (0.17, 0.16, 0.15), thick: 1.2),
+            "dust":  (rise: 2.2, settle: 0.5,  spread: 0.5,  press: 1.2, swirl: 0.6, drift: 1.0, fade: 0.16, gone: 0.003, cool: 1.4,  colour: (0.46, 0.39, 0.30),   thick: 0.8),
+            "steam": (rise: 2.5, settle: -0.8, spread: 0.9,  press: 0.8, swirl: 0.7, drift: 1.0, fade: 0.45, gone: 0.004, cool: 0.2,  colour: (0.86, 0.87, 0.90),   thick: 0.5),
+        },
+    },
+)

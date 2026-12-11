@@ -226,7 +226,7 @@ fn over_text(out: &mut String, over: &Over, reg: Option<&Registry>) {
 /// `text` as the file at `path`: written beside it under another name,
 /// and then given its name - so that the file is the old one or the new
 /// one whatever happens meanwhile, and never part of either.
-pub(crate) fn write_file(path: &Path, text: &str) -> Result<()> {
+pub fn write_file(path: &Path, text: &str) -> Result<()> {
     let name = path.file_name().ok_or_else(|| anyhow!("{} is no file's name", path.display()))?;
     let beside = path.with_file_name(format!(".{}.{}.writing", name.to_string_lossy(), std::process::id()));
     std::fs::write(&beside, text).with_context(|| format!("writing {}", beside.display()))?;

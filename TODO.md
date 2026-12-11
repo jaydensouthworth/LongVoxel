@@ -35,14 +35,11 @@ them of the scene's own voxels and materials, and everything that
 simulates begins at `scene_sim::simulation(&scene)`. The yard's is all its
 file's (a crate of its own oak, its materials' weights).
 
-Step 4 is built and **waits for its one check that needs the window**:
-one frame for the window and for a picture (`Live::frame`,
-`voxel-app/src/live.rs`), and one way a change to voxels is told
-(`Live::changed`). Everything without a window passes (its "As done").
-Still to run: the windowed benchmark, old binary and new turn about, two
-or more runs a side, the user told first. What moved in the viewer's
-frame is listed in that "As done" (the particles are prepared before
-the streamer is told of the camera; nothing else changed place).
+Step 4 is done. The viewer and headless renderer share `Live::frame` and
+announce voxel changes through `Live::changed`. In the alternating tiled
+benchmark the old build's 1% lows were 305 and 297 fps, and the merged
+build's were 310 and 297 (commit `9e8e565`). The fullscreen performance
+target is tracked below.
 
 Put aside by step 4:
 - `--sheet-truth` still makes its frames itself, on `Live::streamer()`.
@@ -78,20 +75,16 @@ its effects and environment are made from its rows and counted when
 they change, and layers that say where they are come and go
 (`place.rs`, `places.index.ron`). The yard's file is in the writer's
 one spelling and has an effect, a lantern on a post and a second view.
-The alpine scene is still made by its maker.
+Step 7 moved Alpine’s authored content to files.
 
 Put aside by step 6:
 - Nobody watches `Scene::effects_version` and `env_version` while a
   scene runs: the viewer and a picture take the effects once, as they
   did. Only `voxel --emitter-test` (`tools/measure/emitter_remap.sh`)
   changes a scene under a renderer. Whoever comes to (the runtime, an
-  editor) sets the effects again when the count moves, and tells the
-  particles where each emitter has gone first (`effects::emitters_moved`,
-  `particles::remap_emitters`).
-- `particles::remap_emitters` is told through a list the whole program
-  shares, because `HeadlessRenderer` keeps its particles to itself and
-  headless.rs was another branch's at the time. To be a call on the
-  renderer that holds them, and the list to go.
+  editor) sets the effects again when the count moves, then carries its emitter
+  state to the new indices before the next frame (`effects::emitters_moved`,
+  `ParticleRenderer::remap_emitters`).
 - A change copies the layer it is written to, to say exactly which rows
   it left other than they were. Kilobytes for the yard; to be looked at
   before a place has thousands of rows.
@@ -118,14 +111,11 @@ numbers are under the step's check 3):
   take. Whether it is the machine's other work or the streamer's own is
   not known: nothing was run to tell.
 
-Put aside by step 3:
-- `assets/physics.ron` is no longer read when the program starts: the
-  alpine scene is handed the copy compiled into voxel-sim, and a change to
-  the file takes a build. Step 7 makes its tables rows of the scene's
-  files, read at every open.
-- The viewer's T, and `--stream-test --edit-test`, build with the scene's
-  "rock" by that name (`main.rs`, `BUILDS_WITH`): the yard has none and
-  says so. To be the scene's `extra: viewer` (step 7).
+Step 7 is integrated. Alpine loads its palette, simulation definitions,
+effects, cameras, emitters and tour from RON layers. The yard and Alpine
+choose viewer build and pour materials in their scene files. The terrain
+generator remains registered code. Regenerate the Alpine setting with
+`voxel --author alpine`. See the checks under step 7 in the design.
 
 One count the blast test prints is not a value: its pieces left hanging
 are 0 or 1 from run to run with one binary (2026-12-10: three and three,
@@ -133,27 +123,34 @@ old and new turn about, twice over; with one hanging the test says
 FAILED). The golden script keeps it out of the block, with the counts
 that go with how threads fall.
 
-1. **Scene format and entity model.** A scene saved and loaded: edits, placed
-   things, simulation entities. One entity model for the engine (the ECS is
-   `voxel-ecs`, and the simulation's world the only one in it as yet):
-   cameras, lights, emitters, placed assets as
-   entities, so that an editor has something to list and select. First
-   deliverable: the alpine test scene as an engine scene like any other, not
-   a scene wired into `main.rs`, `viewer.rs` and `scene_sim.rs`.
-2. **Free placement.** Prefabs sit on a 1 m grid, axis-aligned. Any position
-   and angle, still right from far off.
-3. **Import.** `.vox`, a voxeliser for meshes with a palette mapped to
-   materials; and a mesh path beside voxels - low-poly models in the voxel
-   style for characters, drawn as meshes. Coarse levels by averaging for
-   stored voxels; what stored voxels cost; single edited voxels not drawn far
-   off.
-4. **Local lights.** Sun and sky only today (torches, emissive voxels,
-   interiors, caves, night): touches the lighting cache.
-5. **UI layer.** Text, HUD, gizmos, debug drawing, picking. To be robust (a
-   real UI system) and very cheap a frame.
-6. Alongside: moving characters (animation, a controller, gameplay queries),
-   audio, input mapping and a game loop outside the test viewer, navigation,
-   graphics settings.
+## Editor readiness ledger
+
+1. **Scene format and engine-wide entities.** Scene files already load,
+   save and undo entity-row changes. Cameras, lights and emitters can be
+   listed by stable id in the scene's ECS world. Alpine’s authored content now loads from files. Mirror authored entities into the simulation,
+   and persist placed assets, voxel edits and game state. The acceptance
+   scene is Alpine opened through the same engine API as the yard.
+2. **Free placement.** Place assets at any position and angle and keep them
+   recognizable at coarse LOD. Alpine's instance blocks are 1 m and its
+   current placements are axis-aligned.
+3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
+   provide a direct mesh path for low-poly characters. Generate coarse
+   levels by averaging and measure storage for imported assets. The present
+   edit representation costs about 4.6 KB per mixed cubic metre. Step 1
+   made single-voxel edits contribute to coarse cells, and the 6 km stream
+   test checks that a distant edited wall survives. Imported assets still
+   need their own storage and LOD checks.
+4. **Local lights.** Extend the lighting cache to torches and emissive
+   voxels. Verify interiors, caves and night. The yard lantern currently
+   carries a Light row and draws embers.
+5. **UI and picking.** Build text, HUD, gizmos, debug drawing and selection
+   from the editor's pointer. Measure the UI on the fullscreen flight
+   against the same 250 fps minimum at the 1% low.
+
+**Parallel work:** animated voxel and mesh characters, a character controller,
+gameplay collision queries, body reflections and mutual shadows, and audio.
+Also pending are input mapping, a game loop outside the test viewer, voxel
+navigation and graphics settings.
 
 ## Standing goals of the engine not yet met
 

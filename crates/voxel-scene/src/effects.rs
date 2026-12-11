@@ -626,12 +626,26 @@ pub(crate) struct Made {
     pub notes: Vec<Note>,
 }
 
+/// Number of effect tables composed on the calling thread. Debug benchmark
+/// runs check that the scene is only resolved when opened or edited.
+#[cfg(debug_assertions)]
+pub fn build_count() -> u64 {
+    BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A scene's effects, from its stage and the world made of it: what its
 /// maker handed over whole, if anything was, and after it what its rows
 /// say. (Things out of use are passed over, and so is whatever names a
 /// kind of particle or an effect the scene has not: the stage has said so
 /// of each.)
 pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Result<Made> {
+    #[cfg(debug_assertions)]
+    BUILDS.with(|count| count.set(count.get() + 1));
     let mut effects = handed_over.effects.clone().unwrap_or_default();
     let mut emitters: Vec<Option<IdText>> = vec![None; effects.emitters.len()];
     let mut notes = Vec::new();
@@ -704,7 +718,7 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
 /// place of `old`, the place in `new` of the emitter that is the same
 /// entity's, or none if it is there no longer. What the engine's
 /// particles are told when a scene's effects have been made again
-/// (voxel-engine, `particles::remap_emitters`), so that what each
+/// (voxel-engine, `ParticleRenderer::remap_emitters`), so that what each
 /// emitter was in the middle of stays with it. (One handed over whole is
 /// no entity's and never moves: it is found where it stood.)
 pub fn emitters_moved(old: &[Option<IdText>], new: &[Option<IdText>]) -> Vec<Option<usize>> {

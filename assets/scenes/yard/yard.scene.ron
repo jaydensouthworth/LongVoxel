@@ -74,4 +74,7 @@
             "View": (fov_deg: 60.0),
         }),
     ],
+    extra: {
+        "viewer": (build: "stone", pour: "water"),
+    },
 )
