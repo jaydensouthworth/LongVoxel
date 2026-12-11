@@ -677,7 +677,8 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
     }
 
     // What stands somewhere, in the order of the rows.
-    for (row, record) in stage.entities.iter().enumerate() {
+    for &row in &stage.effects_rows {
+        let record = &stage.entities[row];
         // (the entity is there: the world is this stage's)
         let Some(e) = world.by_id(stage.ids[row]) else { continue };
         if world.get::<Off>(e).is_some() {

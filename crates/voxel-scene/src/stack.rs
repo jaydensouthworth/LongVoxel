@@ -21,7 +21,7 @@ use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, Record, Rol
 use crate::key::KeyHasher;
 use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, Transform, WorldDef};
 use crate::place::{hash_of, Place, PlaceHead, PlaceIndex};
-use crate::registry::{pack_of, Build, Kind, Prebuilt, RefTo, Registry};
+use crate::registry::{pack_of, Build, Cost, Kind, Prebuilt, RefTo, Registry};
 use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
@@ -643,6 +643,7 @@ impl Stack {
             ids: Vec::new(),
             parents: Vec::new(),
             children: HashMap::new(),
+            effects_rows: Vec::new(),
             placed: Vec::new(),
             in_use: Vec::new(),
         };
@@ -827,6 +828,8 @@ pub struct Stage {
     pub(crate) number_rows: HashMap<Id, usize>,
     pub(crate) parents: Vec<Option<usize>>,
     children: HashMap<usize, Vec<usize>>,
+    /// Rows contributing scene effects, in authored order, including temporarily hidden rows.
+    pub(crate) effects_rows: Vec<usize>,
     pub(crate) placed: Vec<WorldTransform>,
     pub(crate) in_use: Vec<bool>,
 }
@@ -1002,15 +1005,19 @@ impl Stage {
                 None => {}
             }
         }
+        self.effects_rows.clear();
         for (row, record) in self.entities.iter().enumerate() {
+            let mut has_effects = false;
             for (kind, fields) in record.parts.iter() {
                 match reg.parts.get(kind) {
                     Some(known) => {
+                        has_effects |= matches!(known.cost, Cost::Effects | Cost::CloudBake);
                         (known.check)(fields).map_err(|e| anyhow!("{}: the entity \"{}\", its {kind}: {e}", self.where_part(row, kind, reg), record.id))?
                     }
                     None => unknown.push(format!("parts of kind \"{kind}\"")),
                 }
             }
+            if has_effects { self.effects_rows.push(row); }
         }
         unknown.sort();
         unknown.dedup();
