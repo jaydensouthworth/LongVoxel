@@ -475,6 +475,38 @@ impl Live {
         models
     }
 
+    /// Reserve space for already spawned dynamic models when an imported
+    /// grid also appears on a rig. Static animation grids precede those slots.
+    pub fn check_model_replacement(&self, name: &str, size: [u32; 3]) -> Result<()> {
+        let actors = &self.animation.actors;
+        if !actors.model_sizes().any(|(key, _)| name == key) { return Ok(()); }
+        let bodies = self.library().into_iter().flat_map(|lib| lib.models.iter().map(|m| m.dims));
+        let rigs = actors.model_sizes().map(|(key, dims)| if key == name { size } else { dims });
+        let dynamic = self.sim.as_ref().map_or(0, |held| held.models.len() - held.library.models.len());
+        voxel_engine::bodies::check_model_sizes(bodies.chain(rigs), dynamic)
+    }
+
+    pub fn refresh_actors(
+        &mut self,
+        scene: &voxel_scene::Scene,
+        renderer: Option<(&voxel_engine::gpu::Gpu, &mut voxel_engine::bodies::BodyRenderer)>,
+    ) -> Result<()> {
+        let actors = scene.preview_animations()?;
+        if let Some((gpu, bodies)) = renderer {
+            let mut models = self.library().map(crate::scene_sim::models).unwrap_or_default();
+            models.extend(actors.models());
+            let dynamic = self.broken_off();
+            voxel_engine::bodies::check_model_sizes(models.iter().map(|m| m.0), dynamic.len())?;
+            // The model buffer is shared by both frames in flight. This
+            // sync is confined to replacing geometry, never a pose update.
+            unsafe { gpu.device.device_wait_idle()?; }
+            bodies.set_models(&models)?;
+            for (slot, shape) in dynamic { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
+        }
+        self.animation.replace_actors(actors);
+        Ok(())
+    }
+
     pub fn render_bodies(&mut self, camera:DVec3, seconds:f64) -> anyhow::Result<&[voxel_engine::bodies::BodyInstance]> {
         let count = self.library().map_or(0, |lib| lib.models.len());
         self.animation.bodies(&self.bodies, count, camera, seconds)

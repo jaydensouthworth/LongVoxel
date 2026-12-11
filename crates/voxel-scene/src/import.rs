@@ -1,5 +1,9 @@
 //! Convert a local model asset to a named-palette LVM for a scene.
+mod dependencies;
+mod managed;
 mod obj;
+pub use dependencies::{ImportInput, ImportSource, ModelUsers};
+pub use managed::{ImportedModel, ModelImport, PreparedImport};
 use crate::{Registry, Stack};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -64,11 +68,7 @@ pub fn source_model(
     voxel_m: f64,
     fallback: &str,
 ) -> Result<VoxelModel> {
-    if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|s| s.ends_with(".import.ron"))
-    {
+    if dependencies::is_recipe(path) {
         return from_recipe(path, palette, block);
     }
     let id = palette

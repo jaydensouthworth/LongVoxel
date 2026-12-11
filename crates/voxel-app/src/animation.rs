@@ -18,6 +18,11 @@ pub struct AnimatedDraw {
     combined: Vec<BodyInstance>,
 }
 impl AnimatedDraw {
+    pub fn replace_actors(&mut self, actors: Animations) {
+        self.pieces.clear();
+        self.actors = actors;
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         self.resuming = self.paused && !paused;
         self.paused = paused;
@@ -65,7 +70,8 @@ impl AnimatedDraw {
         camera: DVec3,
         seconds: f64,
     ) -> Result<&'a [BodyInstance]> {
-        if self.actors.actors.is_empty() {
+        let added = self.actors.models().count();
+        if self.actors.actors.is_empty() && added == 0 {
             self.pieces.clear();
             return Ok(physics);
         }
@@ -76,7 +82,6 @@ impl AnimatedDraw {
         self.actors.pose(self.time_override.unwrap_or(self.played_seconds), &mut self.pieces)?;
         self.combined.clear();
         // Dynamic physics models follow the complete static GPU model table.
-        let added = self.actors.models().count();
         let mut occupied = [0u64; MAX_BODIES.div_ceil(64)];
         for mut body in physics.iter().copied() {
             let m = body.model as usize;
@@ -180,6 +185,15 @@ mod tests {
         draw.bodies(&full, 2, far, 3.)?;
         assert!(draw.bounds(actor).is_none());
         assert!(draw.pick(far + 2. * DVec3::Y, -DVec3::Y, 4.)?.is_none());
+        // Deleting the last actor retains the rigs for undo. The dynamic
+        // physics slot still follows those grids in the shared GPU table.
+        draw.actors.actors.clear();
+        let list = draw.bodies(&physical, 2, far, 4.)?;
+        assert_eq!(list.len(), physical.len());
+        assert_eq!(list[1].model, (3 + count) as f32);
+        assert_eq!(list[2].model, (PREFAB_BASE + 2) as f32);
+        draw.replace_actors(Animations::default());
+        assert_eq!(draw.bodies(&physical, 2, far, 5.)?[1].model, 3.);
         Ok(())
     }
 }

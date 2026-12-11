@@ -166,7 +166,7 @@ For a selected placed model, click **Move**, **Rotate** or **Scale** in the insp
 
 ### Importing a source model
 
-In Edit mode, press **A** for Assets, then **I** or **Import source**. Type a path or drop a file onto the editor window. Relative paths start in the active authoring layer’s directory. Use `project://` for a path from the scene’s project root, such as `project://source models/door.obj`. Absolute paths work for external files. Left and Right choose the fallback scene material. Press **Enter** to convert, or **Esc** to cancel. Conversion and file writing run on a background thread.
+In Edit mode, press **A** for Assets, then **I** or **Import**. Type a path or drop a file onto the editor window. Relative paths start in the active authoring layer’s directory. Use `project://` for a path from the scene’s project root, such as `project://source models/door.obj`. Absolute paths work for external files. Left and Right choose the fallback scene material. Press **Enter** to convert, or **Esc** to cancel. Conversion and file writing run on a background thread.
 
 | Input | Conversion |
 | --- | --- |
@@ -176,7 +176,19 @@ In Edit mode, press **A** for Assets, then **I** or **Import source**. Type a pa
 
 A successful import selects its model for surface placement. A scene without a manual placement layer offers **Create placement layer** first. Click a surface to place the model, then press **Ctrl+S** to save. The active authoring layer references `imports/<name>/model.lvm` relative to itself. A name or directory already in use receives a numeric suffix. The binary carries material names and the pivot, so reopening needs only the authored scene and the imported LVM.
 
-Registration and placement are separate undo steps. Undo preserves the generated file for redo. Reimporting a changed source creates a new asset. Failed conversions leave existing models and scene definitions intact.
+Registration and placement are separate undo steps. Undo preserves the generated file for redo.
+
+### Replacing a model
+
+In Assets, select the model or scroll it to the first row. Press **R** or click **Reimport**. The form recalls the source file and fallback material. Press **Enter** to rebuild, or type or drop another file to relink. Older LVM files can use an adjacent `<name>.import.ron` recipe. For an LVM without a link or recipe, supply the source in the form.
+
+The model keeps its name. Placed entities keep their IDs, transforms and parents. Rig parts use the new grid. **Ctrl+Z** and **Ctrl+Y** switch revisions, including the placement preview. Unchanged conversions add no history entry. A new revision lives under `imports/<name>-revN/` beside the target layer. Replacing an inherited model writes a layer override. The previous file stays available for other scenes and undo. Press **Ctrl+S** to save the reference. **I** still imports an independent asset.
+
+The `model.source.ron` beside each generated model lists the source, fallback and file fingerprints. It tracks the recipe, geometry and referenced OBJ material libraries. Paths within a project move with it. Links to external files are absolute. Only authoring tools read this metadata. The runtime can load the generated LVM without source art. A failed conversion, cancellation or stale result leaves the active revision in place.
+
+The viewer supports manual placements and animated rigs. Generated model sets have no file to replace. A model used in a procedural placement rule requires a world rebuild, so the viewer declines that replacement. The scene API exposes the affected layers through `Scene::model_rule_layers` and reports the rebuild through `Cost::World`.
+
+Tools can call `Scene::model_source`, `Scene::models_using_source` and `Scene::model_users` to inspect dependencies. The last query covers composed placements, procedural rules, rigs and actors, including disabled entities. Call `Scene::plan_model_import` or `Scene::plan_model_reimport` on the scene thread, `ModelImport::run` on a worker and `Scene::commit_model_import` on the scene thread. Keep the returned inverse for undo. Source scanning is explicit and does no per-frame work.
 
 ## Sculpt authored voxels
 

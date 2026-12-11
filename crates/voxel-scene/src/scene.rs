@@ -312,6 +312,7 @@ fn fields_between<'a>(was: &'a Fields, is: &'a Fields) -> Vec<&'a str> {
 pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSet<Cost> {
     let mut costs = BTreeSet::new();
     if old.procedural_hash != new.procedural_hash { costs.insert(Cost::World); }
+    if crate::animation::models_changed(old, new) { costs.insert(Cost::Rig); }
     let kinds: BTreeSet<&str> = old.defs.iter().chain(new.defs.iter()).map(|(kind, _)| kind).collect();
     for kind in kinds {
         let (was, is) = (old.defs.get(kind), new.defs.get(kind));

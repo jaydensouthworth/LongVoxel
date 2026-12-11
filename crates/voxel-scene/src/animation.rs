@@ -70,7 +70,7 @@ impl Part for Animated {
     const NAME: &'static str = "Animated";
 }
 pub(crate) fn register(reg: &mut Registry) {
-    reg.def::<Rig>().cost = crate::Cost::Reupload;
+    reg.def::<Rig>().cost = crate::Cost::Rig;
     let part = reg.part::<Animated>();
     part.cost = crate::Cost::Reupload;
     part.refs = Some(|fields, say| {
@@ -111,6 +111,7 @@ pub struct Actor {
     rig: usize,
 }
 struct Model {
+    name: String,
     grid: VoxelModel,
     support: Vec<DVec3>,
     low: DVec3,
@@ -154,9 +155,39 @@ fn rotation(rot: Rot) -> Result<DQuat> {
     Ok(q.as_dquat().normalize())
 }
 
+/// Detect edits to the source of an existing bone, including overrides
+/// which keep the relative spelling but anchor it in another layer.
+pub(crate) fn models_changed(old: &crate::Stage, new: &crate::Stage) -> bool {
+    use crate::kinds::ModelDef;
+    if new.defs.get(Rig::NAME).is_none() {
+        return false;
+    }
+    let before = old.defs.get(ModelDef::NAME);
+    let after = new.defs.get(ModelDef::NAME);
+    let changed = |part: &Bone| {
+        let key = |stage: &crate::Stage| crate::hand::model_key(stage, &part.model).ok();
+        if key(old) != key(new) { return true; }
+        let Some((name, _)) = key(new) else { return false; };
+        before.and_then(|t| t.get(name)) != after.and_then(|t| t.get(name))
+            || old.def_field_written_in(ModelDef::NAME, name, "from")
+                != new.def_field_written_in(ModelDef::NAME, name, "from")
+    };
+    new.defs_of::<Rig>().is_ok_and(|rigs| rigs.iter().any(|(_, rig)| rig.parts.iter().any(changed)))
+}
+
 impl Scene {
     /// Bake referenced models once. Pose evaluation only updates joint transforms.
     pub fn animations(&self) -> Result<Animations> {
+        self.compile_animations(false)
+    }
+
+    /// Editing permits temporarily scaled actors. Like a pose edit, a
+    /// model refresh keeps them hidden until their scale is valid again.
+    pub fn preview_animations(&self) -> Result<Animations> {
+        self.compile_animations(true)
+    }
+
+    fn compile_animations(&self, preview: bool) -> Result<Animations> {
         let stage = self.stage();
         let mut out = Animations::default();
         let mut models = BTreeMap::new();
@@ -246,8 +277,9 @@ impl Scene {
                             }
                         }
                         let index = out.models.len();
-                        models.insert(b.model, index);
+                        models.insert(b.model.clone(), index);
                         out.models.push(Model {
+                            name: b.model,
                             grid,
                             support,
                             low: lo * UNIT,
@@ -312,7 +344,7 @@ impl Scene {
                 idx
             };
             let actor = out.actor(stage.id(row), stage.placed(row), a, rig)?;
-            ensure!(actor.enabled, "animated voxel characters require unit scale");
+            ensure!(preview || actor.enabled, "animated voxel characters require unit scale");
             out.actors.push(actor);
         }
         Ok(out)
@@ -368,11 +400,17 @@ impl Animations {
     /// Update instances of the loaded rigs after an authored row change.
     /// Geometry and model slots stay valid even while a rig has no instances.
     pub fn sync_instances(&mut self, scene: &Scene) -> Result<()> {
-        if self.rig_ids.is_empty() { return Ok(()); }
+        ensure!(self.try_sync_instances(scene)?, "new animation rig, rebuild the model table");
+        Ok(())
+    }
+
+    /// Return false without changing the old list when an actor needs a rig
+    /// that was absent from the current model table.
+    pub fn try_sync_instances(&mut self, scene: &Scene) -> Result<bool> {
         let world = scene.world();
         let Some(animated) = world.try_read::<Animated>() else {
             self.actors.clear();
-            return Ok(());
+            return Ok(true);
         };
         let mut actors = Vec::with_capacity(animated.len());
         let ids = world.read::<Id>();
@@ -380,13 +418,17 @@ impl Animations {
             let id = *ids.get(entity).context("animated entity has no ID")?;
             let row = scene.row_of(id).context("animated entity has no scene row")?;
             if scene.stage().in_use(row) {
-                if let Some(&rig) = self.rig_ids.get(&a.rig) {
-                    actors.push(self.actor(id, scene.stage().placed(row), a.clone(), rig)?);
-                }
+                let Some(&rig) = self.rig_ids.get(&a.rig) else { return Ok(false); };
+                actors.push(self.actor(id, scene.stage().placed(row), a.clone(), rig)?);
             }
         }
         self.actors = actors;
-        Ok(())
+        Ok(true)
+    }
+
+    /// The names and dimensions of the dense grids in renderer order.
+    pub fn model_sizes(&self) -> impl Iterator<Item = (&str, [u32; 3])> {
+        self.models.iter().map(|m| (m.name.as_str(), m.grid.grid().size))
     }
 
     pub fn models(&self) -> impl Iterator<Item = ([u32; 3], &[u8])> {

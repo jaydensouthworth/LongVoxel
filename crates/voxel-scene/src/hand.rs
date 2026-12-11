@@ -423,17 +423,22 @@ fn hidden_layer(stage: &Stage, name: &str) -> bool {
     stage.hidden.iter().any(|(kind, hidden)| kind == "layer" && hidden == name)
 }
 
-pub(crate) fn model_member<'a>(stage: &Stage, name: &'a str) -> Result<(ModelRef, Option<&'a str>)> {
+pub(crate) fn model_key<'a>(stage: &Stage, name: &'a str) -> Result<(&'a str, Option<&'a str>)> {
     let table = stage.defs.get("model").context("scene has no models")?;
     if table.get(name).is_some() {
-        return Ok((stage.model_ref(name)?, None));
+        return Ok((name, None));
     }
     for (split, _) in name.rmatch_indices('/') {
         if table.get(&name[..split]).is_some() {
-            return Ok((stage.model_ref(&name[..split])?, Some(&name[split + 1..])));
+            return Ok((&name[..split], Some(&name[split + 1..])));
         }
     }
     anyhow::bail!("missing Placed model {name:?}")
+}
+
+pub(crate) fn model_member<'a>(stage: &Stage, name: &'a str) -> Result<(ModelRef, Option<&'a str>)> {
+    let (name, member) = model_key(stage, name)?;
+    Ok((stage.model_ref(name)?, member))
 }
 
 impl crate::Scene {

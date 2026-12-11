@@ -41,6 +41,7 @@ pub(super) struct Palette {
     import: Option<import::Import>,
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
+    revision: Option<std::path::PathBuf>,
     layers: Vec<String>,
     layer: usize,
     source: String,
@@ -84,6 +85,7 @@ impl Palette {
             import: None,
             members: vec![],
             chosen: None,
+            revision: None,
             layers,
             layer,
             source,
@@ -113,6 +115,7 @@ impl Palette {
             ensure!(!members.is_empty(), "Model set {name} has no members");
             if members.len() == 1 {
                 self.chosen = members.pop();
+                self.revision = scene.model_file(name)?;
             } else {
                 self.members = members;
                 self.offset = 0;
@@ -146,8 +149,9 @@ impl Palette {
             scale,
         };
         panel.text(15., 8., 17., "Assets", ACCENT);
-        panel.text(117., 8., 14., "I   Import source", PREVIEW_COLOR);
-        panel.text(260., 8., 14., "A  Close assets", [190, 205, 211]);
+        panel.text(95., 8., 14., "I  Import", PREVIEW_COLOR);
+        panel.text(175., 8., 14., "R  Reimport", PREVIEW_COLOR);
+        panel.text(284., 8., 14., "A  Close", [190, 205, 211]);
         if self.layers.is_empty() {
             panel.text(
                 15.,
@@ -329,8 +333,15 @@ impl Editor {
         let Some(p) = &mut self.palette else {
             return Ok(None);
         };
-        if code == KeyCode::KeyI && mods.is_empty() {
-            p.import = Some(import::Import::new(scene));
+        if matches!(code, KeyCode::KeyI | KeyCode::KeyR) && mods.is_empty() {
+            p.import = Some(if code == KeyCode::KeyR {
+                ensure!(p.members.is_empty(), "select a file model to reimport");
+                let name = p.chosen.as_ref().map(|(key, _)| key)
+                    .or_else(|| p.names.get(p.offset)).context("select a model to reimport")?;
+                import::Import::reimport(scene, name)?
+            } else {
+                import::Import::new(scene)
+            });
             p.clear_query();
             self.status(None);
             return Ok(Some(false));
@@ -432,14 +443,11 @@ impl Editor {
                 }
                 return Ok(Some(false));
             }
-            if (100.0..247.0).contains(&x) && y < 29. {
-                let p = self.palette.as_mut().unwrap();
-                p.import = Some(import::Import::new(scene));
-                p.clear_query();
-                self.status(None);
-                return Ok(Some(false));
+            if (85.0..273.0).contains(&x) && y < 29. {
+                let code = if x < 167. { KeyCode::KeyI } else { KeyCode::KeyR };
+                return self.asset_key(scene, code, ModifiersState::empty());
             }
-            if x >= 247. && y < 29. {
+            if x >= 273. && y < 29. {
                 self.cancel_assets();
                 return Ok(Some(false));
             }
@@ -470,7 +478,9 @@ impl Editor {
                     )?;
                     let chosen = self.palette.as_ref().and_then(|p| p.chosen.clone());
                     self.refresh_asset_layers(scene)?;
-                    self.palette.as_mut().unwrap().chosen = chosen;
+                    let palette = self.palette.as_mut().unwrap();
+                    palette.revision = chosen.as_ref().and_then(|(name, _)| scene.model_file(name).ok().flatten());
+                    palette.chosen = chosen;
                     return Ok(Some(true));
                 }
                 return Ok(Some(false));
@@ -543,11 +553,18 @@ impl Editor {
     }
 
     pub(super) fn refresh_asset_layers(&mut self, scene: &Scene) -> Result<()> {
-        if let Some(palette) = &self.palette {
+        if let Some(palette) = &mut self.palette {
             let current = Palette::open(scene)?;
             if current.layers != palette.layers || current.names != palette.names {
                 self.palette = Some(current);
                 self.picture = None;
+            } else if let (Some((name, _)), Some(path)) = (&palette.chosen, &palette.revision) {
+                // Undo/redo can change the grid and pivot under a stable name.
+                if scene.model_file(name)?.as_ref() != Some(path) {
+                    let index = current.names.iter().position(|s| s == name).context("missing selection")?;
+                    palette.choose(scene, index)?;
+                    self.picture = None;
+                }
             }
         }
         Ok(())

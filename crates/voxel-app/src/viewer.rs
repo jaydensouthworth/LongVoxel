@@ -891,7 +891,7 @@ impl App {
             self.sync_drag_preview();
         }
         if self.editor.active {
-            if let Some(result) = self.editor.poll_import(&mut self.scene) { self.finish_editor_change(result); }
+            if let Some(result) = self.editor.poll_import(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
         }
         let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
@@ -1795,8 +1795,11 @@ impl App {
             self.editor.invalidate_handles();
             let costs = self.scene.drain();
             if let Some(live) = &mut self.live {
-                if costs.contains(&voxel_scene::Cost::Reupload) {
-                    live.animation.actors.sync_instances(&self.scene)?;
+                if costs.contains(&voxel_scene::Cost::Rig)
+                    || (costs.contains(&voxel_scene::Cost::Reupload)
+                        && !live.animation.actors.try_sync_instances(&self.scene)?) {
+                    let renderer = self.gpu.as_ref().zip(self.swap.as_mut().map(|s| &mut s.bodies));
+                    live.refresh_actors(&self.scene, renderer)?;
                 }
                 if costs.contains(&voxel_scene::Cost::Sim) {
                     live.sync_scene(&self.scene)?;

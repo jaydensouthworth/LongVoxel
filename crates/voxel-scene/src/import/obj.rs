@@ -146,6 +146,29 @@ fn mtl_names(path: &Path, names: &mut HashSet<String>) -> Result<()> {
     Ok(())
 }
 
+// A material library may contain spaces. Prefer the complete filename when
+// it exists, as both the importer and dependency scanner must agree on it.
+fn add_libraries(path: &Path, args: &str, libraries: &mut Vec<PathBuf>) {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let single = dir.join(args.trim());
+    if single.is_file() {
+        libraries.push(single);
+    } else {
+        libraries.extend(args.split_whitespace().map(|f| dir.join(f)));
+    }
+}
+
+pub(super) fn libraries(path: &Path, result: &mut Vec<PathBuf>) -> Result<()> {
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        let text = line.split('#').next().unwrap().trim();
+        if let Some(("mtllib", args)) = text.split_once(char::is_whitespace) {
+            add_libraries(path, args, result);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn raw(
     path: &Path,
     palette: &MaterialRegistry,
@@ -224,15 +247,7 @@ pub(super) fn load(
                     positions.push(p);
                 }
                 "usemtl" => name = args.trim().to_owned(),
-                "mtllib" => {
-                    let dir = path.parent().unwrap_or(Path::new(""));
-                    let single = dir.join(args.trim());
-                    if single.is_file() {
-                        libraries.push(single);
-                    } else {
-                        libraries.extend(args.split_whitespace().map(|f| dir.join(f)));
-                    }
-                }
+                "mtllib" => add_libraries(path, args, &mut libraries),
                 "f" => {
                     let mat = mapping
                         .get(name.as_str())

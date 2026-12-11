@@ -88,6 +88,8 @@ pub enum Cost {
     Audio,
     /// A table goes to the graphics card again.
     Reupload,
+    /// An animation rig or the geometry of one of its bones changed.
+    Rig,
     /// The clouds are worked out again, between two frames: for a cloud
     /// that changed, or for the sun moved.
     CloudBake,

@@ -21,6 +21,7 @@ use voxel_ecs::id::{Id, Name, Parent};
 use voxel_engine::effects as engine;
 
 mod placements;
+mod reimport;
 
 /// A folder of a test's own, gone when the test is done.
 struct Scratch(PathBuf);

@@ -151,6 +151,10 @@ pub(super) struct History {
 }
 
 impl Editor {
+    pub(super) fn remember_edit(&mut self, change: Change) {
+        self.remember_inverse(Entry { change, selection: None, pose: None });
+    }
+
     pub(super) fn apply_edit(&mut self, scene: &mut Scene, change: Change) -> Result<()> {
         self.apply_entry(scene, change, None)
     }

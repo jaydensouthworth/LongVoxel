@@ -44,6 +44,37 @@ const SHADOWS_MOST: u32 = 16;
 /// A body lying still has its light looked at again this often, frames.
 const RELIGHT_EVERY: u64 = 512;
 
+fn model_volume(dims: [u32; 3]) -> Result<usize> {
+    anyhow::ensure!(!dims.contains(&0), "empty body model {dims:?}");
+    dims.into_iter().try_fold(1usize, |n, d| n.checked_mul(d as usize))
+        .context("body model dimensions overflow")
+}
+
+/// Check a prospective model table without allocating or touching a GPU.
+/// Each static model begins on a separate word boundary. Dynamic models
+/// each reserve a fixed-size slot, including temporarily small shapes.
+pub fn check_model_sizes(sizes: impl IntoIterator<Item = [u32; 3]>, dynamic: usize) -> Result<()> {
+    anyhow::ensure!(dynamic <= MAX_MODELS, "too many dynamic body models");
+    let mut free = MODEL_WORDS - dynamic * (DYN_VOXELS / 4);
+    for (index, dims) in sizes.into_iter().enumerate() {
+        anyhow::ensure!(index < MAX_MODELS - dynamic, "more than {MAX_MODELS} body models");
+        free = free.checked_sub(model_volume(dims)?.div_ceil(4)).context("body models: too many voxels")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn model_capacity_checks_rounding_overflow_and_existing_dynamic_slots() {
+    assert!(check_model_sizes([[u32::MAX; 3]], 0).is_err());
+    assert!(check_model_sizes([[1, 0, 1]], 0).is_err());
+    assert!(check_model_sizes([[1; 3]], MAX_MODELS).is_err());
+    let last = (MODEL_WORDS * 4 - DYN_VOXELS) as u32;
+    assert!(check_model_sizes([[last, 1, 1]], 1).is_ok());
+    assert!(check_model_sizes([[last - 1, 1, 1], [1; 3]], 1).is_err());
+    assert!(check_model_sizes([[last - 4, 1, 1], [1; 3]], 1).is_ok());
+    assert!(check_model_sizes([[last, 1, 1]], 2).is_err());
+}
+
 /// One body to draw.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
@@ -427,19 +458,21 @@ impl BodyRenderer {
     }
 
     pub fn set_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
-        anyhow::ensure!(models.len() <= MAX_MODELS, "more than {MAX_MODELS} body models");
+        // Reject the whole table before touching a currently drawn model.
+        check_model_sizes(models.iter().map(|m| m.0), 0)?;
+        for (i, (dims, mats)) in models.iter().enumerate() {
+            anyhow::ensure!(mats.len() == model_volume(*dims)?, "body model {i}: {} voxels for {dims:?}", mats.len());
+        }
         let out = self.models.mapped_slice_mut().context("body models not mapped")?;
         let mut word = MODEL_HEAD;
         for (i, (dims, mats)) in models.iter().enumerate() {
-            let n = (dims[0] * dims[1] * dims[2]) as usize;
-            anyhow::ensure!(mats.len() == n, "body model {i}: {} voxels for {dims:?}", mats.len());
-            let words = n.div_ceil(4);
-            anyhow::ensure!(word + words <= MODEL_HEAD + MODEL_WORDS, "body models: too many voxels");
             let head = [word as u32, dims[0], dims[1], dims[2]];
             out[i * 16..i * 16 + 16].copy_from_slice(bytemuck::cast_slice(&head));
-            out[word * 4..word * 4 + n].copy_from_slice(mats);
-            word += words;
+            out[word * 4..word * 4 + mats.len()].copy_from_slice(mats);
+            word += mats.len().div_ceil(4);
         }
+        // An unchanged pose and slot may now name different geometry.
+        self.lit.fill((u64::MAX, 0));
         self.bounds.models = models.iter().map(|(dims, _)| *dims).collect();
         self.model_count = models.len();
         self.dyn_base = word;
@@ -457,7 +490,7 @@ impl BodyRenderer {
     /// model is drawn from the new one at once: take such bodies out
     /// first.)
     pub fn set_dynamic(&mut self, slot: usize, dims: [u32; 3], mats: &[u8]) -> Result<u32> {
-        let n = (dims[0] * dims[1] * dims[2]) as usize;
+        let n = model_volume(dims)?;
         anyhow::ensure!(slot < self.dynamic_slots(), "no run-time body model {slot}");
         anyhow::ensure!(n == mats.len() && n <= DYN_VOXELS, "a run-time body model of {dims:?}");
         let index = self.model_count + slot;

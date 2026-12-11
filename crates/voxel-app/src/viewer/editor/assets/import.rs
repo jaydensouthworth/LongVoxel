@@ -1,9 +1,9 @@
 //! Source-file entry, background conversion, and scene-relative asset registration.
-use super::{Editor, ModelDef, Panel, Scene, ACCENT, WIDTH};
+use super::{Editor, Panel, Scene, ACCENT, WIDTH};
 use anyhow::{ensure, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use voxel_scene::{kinds::ModelRef, Change, Fields, Part, Project};
+use voxel_scene::{import::PreparedImport, Project};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 pub(super) struct Import {
@@ -11,109 +11,8 @@ pub(super) struct Import {
     replace_path: bool,
     materials: Vec<String>,
     material: usize,
-    worker: Option<Receiver<Result<Prepared>>>,
-}
-
-struct Prepared {
-    layer: PathBuf,
-    name: String,
-    relative: PathBuf,
-    grid: voxel_engine::source::PrefabGrid,
-    keep: bool,
-}
-
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        if !self.keep {
-            if let Some(dir) = self.layer.parent() {
-                let path = dir.join(&self.relative);
-                let _ = std::fs::remove_file(&path);
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-}
-
-fn filename(source: &Path) -> String {
-    let stem = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    let stem = stem.strip_suffix(".import.ron").unwrap_or_else(|| {
-        source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-    });
-    let safe: String = stem
-        .chars()
-        .take(80)
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let safe = safe.trim_matches('-');
-    if safe.is_empty() {
-        "model".into()
-    } else {
-        safe.into()
-    }
-}
-
-fn publish(
-    layer: PathBuf,
-    stem: &str,
-    known: &[String],
-    bytes: &[u8],
-    grid: voxel_engine::source::PrefabGrid,
-) -> Result<Prepared> {
-    let parent = layer.parent().context("authoring layer has no directory")?;
-    let imports = parent.join("imports");
-    match std::fs::create_dir(&imports) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                std::fs::symlink_metadata(&imports)?.is_dir(),
-                "{} is not a local imports directory",
-                imports.display()
-            );
-        }
-        Err(e) => return Err(e).with_context(|| format!("creating {}", imports.display())),
-    }
-    for i in 1u64.. {
-        let name = if i == 1 {
-            stem.to_owned()
-        } else {
-            format!("{stem}-{i}")
-        };
-        if known.contains(&name) {
-            continue;
-        }
-        let folder = imports.join(&name);
-        match std::fs::create_dir(&folder) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            result => result.with_context(|| format!("creating {}", folder.display()))?,
-        }
-        let relative = Path::new("imports").join(&name).join("model.lvm");
-        let asset = Prepared {
-            layer,
-            relative,
-            name,
-            grid,
-            keep: false,
-        };
-        // This new directory belongs exclusively to this import. A failed
-        // write or rejected definition releases it through Prepared::drop.
-        voxel_scene::write::write_bytes(&folder.join("model.lvm"), bytes)?;
-        return Ok(asset);
-    }
-    unreachable!()
+    replace: Option<String>,
+    worker: Option<Receiver<Result<PreparedImport>>>,
 }
 
 impl Import {
@@ -129,11 +28,41 @@ impl Import {
             replace_path: false,
             materials,
             material,
+            replace: None,
             worker: None,
         }
     }
 
-    fn start(&mut self, scene: &Scene, names: Vec<String>) -> Result<()> {
+    pub(super) fn reimport(scene: &Scene, name: &str) -> Result<Self> {
+        let mut ui = Self::new(scene);
+        ensure!(
+            scene.model_file(name)?.is_some(),
+            "generated models have no source file"
+        );
+        ensure!(
+            scene.model_rule_layers(name)?.is_empty(),
+            "procedural placements need a world rebuild"
+        );
+        if let Some(link) = scene.model_source(name)? {
+            ui.path = link
+                .source
+                .to_str()
+                .context("source path contains invalid Unicode")?
+                .into();
+            if !link.fallback.is_empty() {
+                ui.material = ui
+                    .materials
+                    .iter()
+                    .position(|s| *s == link.fallback)
+                    .with_context(|| format!("missing fallback material {:?}", link.fallback))?;
+            }
+        }
+        ui.replace = Some(name.into());
+        ui.replace_path = true;
+        Ok(ui)
+    }
+
+    fn start(&mut self, scene: &Scene) -> Result<()> {
         ensure!(
             !scene.stack().playing(),
             "stop Play before importing an authored asset"
@@ -158,22 +87,13 @@ impl Import {
             .get(self.material)
             .cloned()
             .unwrap_or_default();
-        let palette = scene.materials().clone();
-        let (block, voxel_m) = (scene.frame().block, scene.frame().voxel_m);
+        let plan = scene.plan_model_import(&source, &fallback, self.replace.as_deref())?;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("model-import".into())
             .spawn(move || {
                 voxel_engine::stream::background_priority();
-                let result =
-                    voxel_scene::import::source_model(&source, &palette, block, voxel_m, &fallback)
-                        .with_context(|| format!("importing {}", source.display()))
-                        .and_then(|model| {
-                            let mut bytes = Vec::new();
-                            model.write_lvm(&palette, &mut bytes)?;
-                            publish(layer, &filename(&source), &names, &bytes, model.grid())
-                        });
-                let _ = tx.send(result);
+                let _ = tx.send(plan.run());
             })?;
         self.worker = Some(rx);
         Ok(())
@@ -186,7 +106,11 @@ impl Import {
             size,
             scale,
         };
-        p.text(15., 8., 17., "Import model", [239, 244, 242]);
+        let title = self.replace.as_ref().map_or_else(
+            || "Import model".to_owned(),
+            |name| format!("Replace  {}", name.chars().take(16).collect::<String>()),
+        );
+        p.text(15., 8., 17., &title, [239, 244, 242]);
         p.text(270., 8., 13., "Esc  Back", ACCENT);
         p.text(
             15.,
@@ -233,6 +157,8 @@ impl Import {
             15.,
             if self.worker.is_some() {
                 "Converting model…"
+            } else if self.replace.is_some() {
+                "Enter   Reimport in place"
             } else {
                 "Enter   Import model"
             },
@@ -247,8 +173,14 @@ impl Import {
 
 impl Editor {
     pub fn import_dropped(&mut self, scene: &Scene, path: &Path) -> Result<bool> {
-        if !self.active || self.graphics.is_some() || self.drag.is_some()
-            || self.browser.as_ref().is_some_and(|browser| browser.editing_text()) {
+        if !self.active
+            || self.graphics.is_some()
+            || self.drag.is_some()
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| browser.editing_text())
+        {
             return Ok(false);
         }
         if self.palette.is_none() {
@@ -282,7 +214,7 @@ impl Editor {
             }
             _ if ui.worker.is_some() => return Some(Ok(false)),
             KeyCode::Enter | KeyCode::NumpadEnter => {
-                if let Err(e) = ui.start(scene, p.names.clone()) {
+                if let Err(e) = ui.start(scene) {
                     return Some(Err(e));
                 }
             }
@@ -320,7 +252,11 @@ impl Editor {
         Some(Ok(false))
     }
 
-    pub fn poll_import(&mut self, scene: &mut Scene) -> Option<Result<bool>> {
+    pub fn poll_import(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&super::Live>,
+    ) -> Option<Result<bool>> {
         let ui = self.palette.as_mut()?.import.as_mut()?;
         let result = match ui.worker.as_ref()?.try_recv() {
             Err(TryRecvError::Empty) => return None,
@@ -328,46 +264,42 @@ impl Editor {
             Ok(r) => r,
         };
         ui.worker = None;
-        let outcome = result.and_then(|mut asset| {
-            ensure!(
-                scene.stack().layers()[scene.stack().target()].path == asset.layer
-                    && !scene.playing(),
-                "authoring target changed during import"
-            );
-            ensure!(
-                scene
-                    .stage()
-                    .defs_of::<ModelDef>()?
-                    .iter()
-                    .all(|(n, _)| *n != asset.name),
-                "model name was taken during import"
-            );
-            let fields = Fields::of(&ModelDef {
-                from: ModelRef::File(asset.relative.clone()),
-            })?;
-            self.apply_edit(
-                scene,
-                Change::Define {
-                    kind: ModelDef::NAME.into(),
-                    name: asset.name.clone(),
-                    fields,
-                },
-            )?;
-            asset.keep = true;
+        let replaced = ui.replace.is_some();
+        let outcome = result.and_then(|prepared| {
+            if let Some((name, grid)) = prepared.replacement() {
+                ensure!(
+                    scene.model_rule_layers(name)?.is_empty(),
+                    "procedural placements need a world rebuild"
+                );
+                if let Some(live) = live {
+                    live.check_model_replacement(name, grid.size)?;
+                }
+            }
+            let asset = scene.commit_model_import(prepared)?;
+            let changed = asset.undo.is_some();
+            if let Some(change) = asset.undo {
+                self.remember_edit(change);
+            }
             let palette = self.palette.as_mut().expect("the active import palette");
-            palette.names.push(asset.name.clone());
-            palette.names.sort_unstable();
+            if !palette.names.contains(&asset.name) {
+                palette.names.push(asset.name.clone());
+            }
+            palette.offset = palette.names.iter().position(|n| n == &asset.name).unwrap();
             palette.members.clear();
+            palette.revision = Some(asset.path.clone());
             palette.chosen = Some((asset.name.clone(), asset.grid));
             palette.import = None;
             palette.clear_query();
-            log::info!(
-                "imported model {} as {}",
-                asset.name,
-                asset.relative.display()
-            );
-            self.status(Some(format!("Imported {}", asset.name)));
-            Ok(true)
+            let action = if !changed {
+                "Unchanged"
+            } else if replaced {
+                "Reimported"
+            } else {
+                "Imported"
+            };
+            log::info!("{action} model {} as {}", asset.name, asset.path.display());
+            self.status(Some(format!("{action} {}", asset.name)));
+            Ok(changed)
         });
         Some(outcome.map_err(|e| {
             log::warn!("import failed: {e:#}");
@@ -385,12 +317,86 @@ mod tests {
     fn finish(editor: &mut Editor, scene: &mut Scene) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
-            if let Some(r) = editor.poll_import(scene) {
+            if let Some(r) = editor.poll_import(scene, None) {
                 return r;
             }
             ensure!(Instant::now() < deadline, "timed out loading model");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn reimport_refreshes_selected_grid_and_preserves_one_undo_per_revision() -> Result<()> {
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let root = std::env::temp_dir().join(format!("lv-editor-revision-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let base = project.scene("yard").canonicalize()?;
+        let entry = root.join("root.scene.ron");
+        std::fs::write(
+            &entry,
+            format!(r#"(format:1,name:"edit",role:Scene,layers:[File({base:?})])"#),
+        )?;
+        let mut scene = Scene::read(&entry, &Registry::core(), &Overrides::default())?;
+        let mut editor = Editor::default();
+        editor.toggle(true);
+        let source = root.join("sign.obj");
+        let triangle = |width: f64| {
+            std::fs::write(
+                &source,
+                format!("v 0 0 0\nv {width} 0 0\nv 0 0.25 0\nf 1 2 3\n"),
+            )
+        };
+        let submit = |e: &mut Editor, s: &mut Scene| -> Result<bool> {
+            e.import_key(s, KeyCode::Enter, None, ModifiersState::empty())
+                .unwrap()?;
+            finish(e, s)
+        };
+        let chosen = |e: &Editor| {
+            let (name, grid) = e.palette.as_ref().unwrap().chosen.as_ref().unwrap();
+            assert_eq!(name, "sign");
+            grid.size
+        };
+        let refresh = |e: &mut Editor, s: &mut Scene| -> Result<()> {
+            e.key(s, KeyCode::KeyR, ModifiersState::empty())?;
+            let form = e.palette.as_ref().unwrap().import.as_ref().unwrap();
+            assert_eq!(form.replace.as_deref(), Some("sign"));
+            assert_eq!(Path::new(&form.path), source);
+            assert_eq!(form.materials[form.material], "stone");
+            Ok(())
+        };
+        triangle(0.25)?;
+        editor.import_dropped(&scene, &source)?;
+        assert!(submit(&mut editor, &mut scene)?);
+        let small = chosen(&editor);
+        let first = scene.model_file("sign")?.unwrap();
+        let count = editor.palette.as_ref().unwrap().names.len();
+        refresh(&mut editor, &mut scene)?;
+        assert!(!submit(&mut editor, &mut scene)?);
+        refresh(&mut editor, &mut scene)?;
+        std::fs::write(&source, "broken")?;
+        assert!(submit(&mut editor, &mut scene).is_err());
+        assert_eq!(chosen(&editor), small);
+        assert_eq!(scene.model_file("sign")?.unwrap(), first);
+        triangle(0.875)?;
+        assert!(submit(&mut editor, &mut scene)?);
+        let large = chosen(&editor);
+        assert_ne!(small, large);
+        let revision = scene.model_file("sign")?.unwrap();
+        assert_ne!(first, revision);
+        assert_eq!(editor.palette.as_ref().unwrap().names.len(), count);
+        let ctrl = ModifiersState::CONTROL;
+        assert!(editor.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(scene.model_file("sign")?.unwrap(), first);
+        assert_eq!(chosen(&editor), small);
+        assert!(editor.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        assert_eq!(scene.model_file("sign")?.unwrap(), revision);
+        assert_eq!(chosen(&editor), large);
+        assert!(editor.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert!(editor.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert!(scene.model_file("sign").is_err());
+        assert!(first.is_file() && revision.is_file());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
