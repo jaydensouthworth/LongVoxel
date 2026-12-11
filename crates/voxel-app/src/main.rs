@@ -5,6 +5,7 @@ use alpine::{author::Flight, AlpineSource, VISTA_AGL_M};
 mod alpine_test;
 mod emitter_test;
 mod animation;
+mod assets;
 mod game;
 mod governor;
 mod display;
@@ -3197,6 +3198,9 @@ fn main() -> Result<()> {
             let same = diff_images(&raw[2], &raw[3], tol)?;
             std::process::exit(if same { 0 } else { 1 });
         }
+    }
+    if std::env::args().nth(1).as_deref() == Some("--assets") {
+        return assets::run(std::env::args().skip(2));
     }
     if std::env::args().nth(1).as_deref() == Some("--author") {
         let argv: Vec<_> = std::env::args().skip(2).collect();

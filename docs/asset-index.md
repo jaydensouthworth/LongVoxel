@@ -1,0 +1,49 @@
+# Finding an asset's users
+
+Run the following commands from a project directory. Pass `--project DIR`
+after `--assets` to inspect another project. They run without a window or GPU.
+
+```sh
+voxel --assets
+voxel --assets --scene waystation --uses template lantern
+voxel --assets --file assets/scenes/yard-mesh/models/buttress.mtl
+voxel --assets --uses material oak
+```
+
+The first command lists the inputs for each scene under the project's
+scene directory. The second finds all three lanterns, their enclosing
+gates and the blue variant. The third follows a material library through
+its OBJ import to the placed buttress. The fourth follows material names
+in LVM headers, built-in shapes, flat terrain and registered references.
+Give `--file` a project-relative or absolute path. A layer can add or
+remove arbitrary definitions, so the lookup marks the whole scene.
+
+## In a tool
+
+- `Scene::asset_index()` includes unsaved edits, disabled entities and
+  resident places. Check `deferred_places` before assuming every use has
+  been found.
+- `assets::AssetIndex::read(path, registry)` loads the on-disk layers and
+  all places in a separate stack. It leaves the active scene alone.
+- `Project::asset_index(registry)` returns ordered scene results and a
+  separate map of failures. Use `users(path)` for a project-wide lookup.
+  An invalid scene leaves valid results available. Resolve failures
+  before relying on a negative result.
+- On an index, `affected_by(kind, name)` and `affected_by_file(path)`
+  return the definitions and persistent entity IDs that can be affected.
+  Definitions have separate namespaces for their kinds. The graph
+  follows `Kind::refs` as well as model sets, rigs, placement rules,
+  templates and their variants. A template's override may shield an
+  instance from a change. Inspect the definition's direct `entities`
+  for the current composed uses.
+- `files` describes each input's role. `missing()` checks existence on
+  demand. An absent directory is normal for an empty voxel edit layer.
+  Authoring sources and metadata are optional for cooked models. Check
+  `warnings` for missing definitions or broken authoring metadata.
+
+This index is a snapshot. Rebuild it when dependencies change. Project
+scans may read source files and build the place index, so run them away
+from the frame loop. They inspect headers and references and leave
+voxel decoding, audio playback and mesh validation to their loaders.
+Game code that uses files internally must expose those dependencies to
+a tool separately. The graph cannot infer them from arbitrary code.

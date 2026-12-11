@@ -73,8 +73,18 @@ impl VoxelModel {
         Ok(PrefabGrid { block, ..grid })
     }
 
-    fn decode_lvm(reader: impl Read, palette: &MaterialRegistry, voxel_budget: usize, expand: bool) -> Result<(PrefabGrid, Vec<u8>)> {
-        let mut input = BufReader::new(reader);
+    /// Read bounds and named material dependencies without inflating any
+    /// voxel runs. Full asset validation still uses read_lvm or read_lvm_grid.
+    pub fn lvm_header(mut reader: impl Read) -> Result<(PrefabGrid, Vec<(u8, String)>)> {
+        let mut names = Vec::new();
+        let (grid, _) = Self::header(&mut reader, usize::MAX, |byte, name| {
+            names.push((byte, name));
+            Ok(())
+        })?;
+        Ok((grid, names))
+    }
+
+    fn header(mut input: impl Read, voxel_budget: usize, mut material: impl FnMut(u8, String) -> Result<()>) -> Result<(PrefabGrid, usize)> {
         ensure!(&bytes::<4>(&mut input)? == MAGIC, "unsupported LVM header or version");
         let mut size = [0; 3];
         for n in &mut size {
@@ -90,21 +100,32 @@ impl VoxelModel {
         ensure!(pivot.iter().all(|v| v.is_finite()), "non-finite LVM pivot");
         let count = u16::from_le_bytes(bytes(&mut input)?);
         ensure!(count <= 255, "too many LVM palette entries");
-        let mut remap = [None; 256];
-        remap[0] = Some(0);
-        let mut seen = [false; 256];
+        let mut used = [false; 256];
+        used[0] = true;
         for _ in 0..count {
             let [from] = bytes(&mut input)?;
-            ensure!(remap[from as usize].is_none(), "repeated or reserved LVM palette byte {from}");
+            ensure!(!used[from as usize], "repeated or reserved LVM palette byte {from}");
+            used[from as usize] = true;
             let len = u16::from_le_bytes(bytes(&mut input)?);
             let mut name = vec![0; len as usize];
             input.read_exact(&mut name)?;
-            let name = std::str::from_utf8(&name)?;
-            let to = palette.id(name).filter(|&m| m != 0).with_context(|| format!("unknown LVM material {name:?}"))?;
+            material(from, String::from_utf8(name)?)?;
+        }
+        Ok((PrefabGrid {size, block, pivot}, len))
+    }
+
+    fn decode_lvm(reader: impl Read, palette: &MaterialRegistry, voxel_budget: usize, expand: bool) -> Result<(PrefabGrid, Vec<u8>)> {
+        let mut input = BufReader::new(reader);
+        let mut remap = [None; 256];
+        remap[0] = Some(0);
+        let mut seen = [false; 256];
+        let (grid, len) = Self::header(&mut input, voxel_budget, |from, name| {
+            let to = palette.id(&name).filter(|&m| m != 0).with_context(|| format!("unknown LVM material {name:?}"))?;
             ensure!(!seen[to as usize], "repeated LVM material {name:?}");
             seen[to as usize] = true;
             remap[from as usize] = Some(to);
-        }
+            Ok(())
+        })?;
         let mut stream = ZlibDecoder::new(input);
         let mut vox = Vec::new();
         if expand { vox.try_reserve_exact(len).context("allocating voxel model")?; }
@@ -138,7 +159,7 @@ impl VoxelModel {
         let mut input = stream.into_inner();
         ensure!(&bytes::<4>(&mut input)? == b"END1", "missing LVM end marker");
         ensure!(input.fill_buf()?.is_empty(), "trailing bytes after LVM stream");
-        Ok((PrefabGrid { size, block, pivot }, vox))
+        Ok((grid, vox))
     }
 
     /// The same dense grid in a world with a different instance block size.
@@ -202,6 +223,10 @@ mod tests {
         assert_eq!(VoxelModel::read_lvm_grid(Short(&file), &palette, size, 16).unwrap(), grid.grid());
         // Replace the compressed payload, keeping the original single four-byte palette name.
         let header = 4 + 12 + 8 + 24 + 2 + 1 + 2 + 4;
+        let mut source = file.as_slice();
+        assert_eq!(VoxelModel::lvm_header(&mut source).unwrap(), (grid.grid(), vec![(7, "rock".into())]));
+        assert_eq!(source, &file[header..]);
+        assert!(VoxelModel::lvm_header(&file[..header - 1]).is_err());
         for bad in [vec![7, 0, 0, 0, 0], vec![7, 1, 0], vec![7, 1, 0, 0, 0], vec![3, 1, 0, 0, 0], vec![7, 255, 255, 255, 255]] {
             let mut writer = ZlibEncoder::new(file[..header].to_vec(), Compression::default());
             writer.write_all(&bad).unwrap();

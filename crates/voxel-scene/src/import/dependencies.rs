@@ -50,7 +50,7 @@ fn resolve(path: PathBuf) -> PathBuf {
 }
 
 impl ImportSource {
-    pub(super) fn snapshot(path: &Path, fallback: &str) -> Result<Self> {
+    pub(crate) fn snapshot(path: &Path, fallback: &str) -> Result<Self> {
         let source = path
             .canonicalize()
             .with_context(|| format!("finding {}", path.display()))?;
@@ -143,7 +143,7 @@ impl ImportSource {
         crate::write::write_file(&model.with_extension("source.ron"), &text)
     }
 
-    pub(super) fn read(model: &Path) -> Result<Option<Self>> {
+    pub(crate) fn read(model: &Path) -> Result<Option<Self>> {
         let sidecar = model.with_extension("source.ron");
         let text = match fs::read_to_string(&sidecar) {
             Ok(text) => text,

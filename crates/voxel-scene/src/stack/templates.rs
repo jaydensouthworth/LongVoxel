@@ -5,7 +5,7 @@ use super::{prepare, Stack, Stage};
 use crate::{IdText, Layer, LayerRef, Part, Record, RefTo, Registry, Role, Scene};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -181,8 +181,9 @@ pub(crate) fn remap_parts(
 }
 
 #[derive(Default)]
-struct Prototype {
-    rows: Vec<(Record, Arc<PathBuf>)>,
+pub(crate) struct Prototype {
+    pub rows: Vec<(Record, Arc<PathBuf>)>,
+    pub files: BTreeSet<PathBuf>,
     by_id: HashMap<IdText, usize>,
 }
 
@@ -266,7 +267,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn compile(&mut self, name: &str) -> Result<Arc<Prototype>> {
+    pub(crate) fn compile(&mut self, name: &str) -> Result<Arc<Prototype>> {
         if let Some(p) = self.compiled.get(name) {
             return Ok(Arc::clone(p));
         }
@@ -298,6 +299,7 @@ impl<'a> Compiler<'a> {
             file.display()
         );
         self.layers.push(file.to_owned());
+        prototype.files.insert(file.to_owned());
         let layer = self.files.read(file, self.reg)?;
         for under in &layer.layers {
             let LayerRef::File(path) = under else {

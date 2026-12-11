@@ -76,6 +76,20 @@ fn revision_updates_attached_voxels_and_undo_redo_keep_ids_and_paths() -> Result
         prop("disabled", true)?,
     ]))?;
     let id = s.id("piece").unwrap();
+    let assets = s.asset_index()?;
+    let impacted = assets.affected_by_file(&mtl);
+    assert!(impacted
+        .definitions
+        .contains(&crate::assets::Asset::new("model", "trim")));
+    assert_eq!(
+        impacted.entities,
+        ["piece", "disabled"].map(|s| IdText(s.into())).into()
+    );
+    assert_eq!(assets.affected_by_file(&first.path), impacted);
+    assert_eq!(
+        assets.affected_by_file(&first.path.with_extension("source.ron")),
+        impacted
+    );
     let before = s.placed_bounds(id)?.unwrap();
     let pose = s.stage().placed(s.row_of(id).unwrap());
     assert_eq!(
@@ -206,6 +220,14 @@ fn reimport_legacy_recipe_in_an_overlay_updates_actors_and_dependencies() -> Res
     );
     s = read(&top)?;
     let users = s.model_users("trim")?;
+    let affected = s.asset_index()?.affected_by_file(&recipe);
+    assert!(affected
+        .definitions
+        .contains(&crate::assets::Asset::new("rig", "robot")));
+    assert_eq!(
+        affected.entities,
+        ["actor", "parked"].map(|s| IdText(s.into())).into()
+    );
     assert!(users.layers.is_empty() && users.placements.is_empty());
     assert_eq!(users.rigs, vec!["robot"]);
     assert_eq!(

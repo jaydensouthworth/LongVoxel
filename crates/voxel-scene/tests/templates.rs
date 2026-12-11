@@ -373,6 +373,19 @@ fn a_distant_place_defers_member_overrides_without_reading_the_template() -> Res
     fs::write(f.0.join("remote.layer.ron"), GATE)?;
     let mut s = f.open()?;
     let name = "remote/lamp/light";
+    let current = s.asset_index()?;
+    assert_eq!(current.deferred_places.len(), 1);
+    assert!(!current
+        .affected_by("template", "station")
+        .entities
+        .contains(&IdText("remote".into())));
+    let all = voxel_scene::assets::AssetIndex::read(&f.0.join("scene.ron"), &Registry::core())?;
+    assert!(all.deferred_places.is_empty());
+    assert!(all
+        .affected_by_file(&f.0.join("remote.layer.ron"))
+        .entities
+        .contains(&IdText("remote".into())));
+    assert!(s.id(name).is_none());
     s.set_resident("station", true)?;
     assert!(s.stage().waiting.is_empty());
     let id = s.id(name).unwrap();
@@ -653,5 +666,48 @@ fn insertion_before_a_later_layer_and_mixed_history_match_fresh_composition() ->
     let reopened = f.open()?;
     assert_eq!(reopened.id("late"), s.id("late"));
     assert_eq!(at(&reopened, "late"), at(&s, "late"));
+    Ok(())
+}
+
+#[test]
+fn asset_queries_follow_nested_sources_variants_and_live_changes() -> Result<()> {
+    use voxel_scene::assets::{Asset, FileRole};
+    let f = Fixture::new("sources")?;
+    let mut s = f.open()?;
+    let index = s.asset_index()?;
+    assert!(index.warnings.is_empty(), "{:?}", index.warnings);
+    assert!(index.missing().next().is_none());
+    let variants = index.affected_by_file(&f.0.join("blue.layer.ron"));
+    assert_eq!(
+        variants.definitions,
+        [Asset::new("template", "blue-gate")].into()
+    );
+    assert_eq!(variants.entities, [IdText("second".into())].into());
+    let gates = index.affected_by_file(&f.0.join("arch.layer.ron"));
+    assert_eq!(
+        gates.entities,
+        ["first", "second", "third"]
+            .map(|s| IdText(s.into()))
+            .into()
+    );
+    let lamp = index.affected_by_file(&f.0.join("lantern.layer.ron"));
+    assert_eq!(lamp.definitions.len(), 3);
+    for name in ["first", "second", "third"] {
+        assert!(lamp.entities.contains(&IdText(name.into())));
+        assert!(lamp.entities.contains(&IdText(format!("{name}/lamp"))));
+    }
+    let used = index.affected_by("model", "azure");
+    assert!(used.entities.contains(&IdText("second/lamp/glass".into())));
+    assert!(!used.entities.contains(&IdText("third/lamp/glass".into())));
+    s.apply(set("third/lamp/glass", "Placed", "model", "\"azure\""))?;
+    let new = s.asset_index()?;
+    assert!(new
+        .affected_by("model", "azure")
+        .entities
+        .contains(&IdText("third/lamp/glass".into())));
+    fs::rename(f.0.join("blue.layer.ron"), f.0.join("renamed.ron"))?;
+    let missing: Vec<_> = new.missing().collect();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].1.role, FileRole::Template);
     Ok(())
 }

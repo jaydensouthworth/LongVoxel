@@ -454,6 +454,10 @@ impl Stack {
         &self.layers
     }
 
+    pub(crate) fn source_layers(&self) -> impl Iterator<Item = &Layer> {
+        self.layers.iter().zip(&self.slots).filter_map(|(layer, slot)| (!slot.made).then_some(layer))
+    }
+
     /// What opening it read.
     pub fn opened(&self) -> Opened {
         self.opened

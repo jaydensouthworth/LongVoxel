@@ -26,6 +26,7 @@
 //! definition and entity rows, with registered generators for terrain.
 
 pub mod audio;
+pub mod assets;
 pub mod import;
 pub mod builtin;
 pub mod change;
