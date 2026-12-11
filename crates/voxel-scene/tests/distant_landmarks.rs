@@ -596,11 +596,23 @@ fn brush_group_undo_and_redo_restore_the_packed_trees_and_saved_files() {
 #[test]
 #[ignore = "requires a Vulkan device and the GPU measurement slot"]
 fn reopened_file_models_change_the_skyline_from_204_km() {
-    use std::fmt::Write as _;
+    compare_saved_facades("placed", DISTANCE_M);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device and the GPU measurement slot"]
+fn reopened_file_models_change_the_skyline_from_409_km() {
+    compare_saved_facades("placed-409km", 409_600);
+}
+
+fn compare_saved_facades(label: &str, distance_m: i64) {
     use voxel_engine::material::{Material, MaterialRegistry};
     use voxel_engine::place::VoxelModel;
-    compare_skylines("placed", &[Skyline::Empty, Skyline::Tower], |dir, anchor, stage| {
-        let mut text = String::from(r#"(
+    use voxel_scene::{Change, Record};
+    compare_skylines(label, &[Skyline::Empty, Skyline::Tower, Skyline::Reopened], |dir, anchor, stage| {
+        let file = dir.join("facades.scene.ron");
+        if stage == Skyline::Empty {
+            let text = r#"(
             format: 1, name: "facades", role: Scene,
             defs: {
                 "world": { "main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1,
@@ -615,27 +627,32 @@ fn reopened_file_models_change_the_skyline_from_204_km() {
             entities: [
                 (id: "start", parts: { "Spawn": (), "View": (fov_deg: 60.0),
                   "Transform": (at: (0.0, 1024.0, 32.0)) }),
-        "#);
-        if stage == Skyline::Empty {
+            ], )"#;
+            std::fs::write(&file, text).unwrap();
             let mut materials = MaterialRegistry::new();
             materials.set(11, "stone", Material::hard([0.3, 0.29, 0.27], 0., 0.));
             let panel = VoxelModel::from_fn([1024, 1024, 1], 16, |_, _, _| 11)
                 .with_pivot([0.; 3]).unwrap();
             panel.write_lvm(&materials, std::fs::File::create(dir.join("panel.lvm")).unwrap()).unwrap();
-        } else {
-            for (id, x) in [("east", DISTANCE_M), ("west", -DISTANCE_M)] {
-                writeln!(text, r#"(id: "{id}", parts: {{ "Transform": (at: ({x}.0, 512.0, 288.0), rot: Yaw(90.0)) }}),"#).unwrap();
+        } else if stage == Skyline::Reopened {
+            reassign_stone(&file);
+        }
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
+        if stage == Skyline::Tower {
+            let add = |text: String| Change::Add(ron::from_str::<Record>(&text).unwrap());
+            let mut changes = Vec::new();
+            for (id, x) in [("east", distance_m), ("west", -distance_m)] {
+                changes.push(add(format!(r#"(id: "{id}", parts: {{ "Transform": (at: ({x}.0, 512.0, 288.0), rot: Yaw(90.0)) }})"#)));
                 for y in 0..16 {
                     for u in 0..8 {
                         let (sx, sy) = (u * 64, y * 64);
-                        writeln!(text, r#"(id: "{id}.{u}.{y}", parent: Some("{id}"), parts: {{ "Placed": (layer: "props", model: "panel"), "Transform": (at: ({sx}.0, {sy}.0, 0.0)) }}),"#).unwrap();
+                        changes.push(add(format!(r#"(id: "{id}.{u}.{y}", parent: Some("{id}"), parts: {{ "Placed": (layer: "props", model: "panel"), "Transform": (at: ({sx}.0, {sy}.0, 0.0)) }})"#)));
                     }
                 }
             }
+            scene.apply(Change::Group(changes)).unwrap();
+            assert!(scene.save().unwrap().contains(&file));
         }
-        text.push_str("], )");
-        let file = dir.join("facades.scene.ron");
-        std::fs::write(&file, text).unwrap();
-        Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap()
+        scene
     });
 }
