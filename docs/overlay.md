@@ -1,6 +1,6 @@
 # HUD and world debug drawing
 
-Press **F3** in Play or Edit to see the frame-rate 1% low and the cutoff spheres of scene lights. While the viewer collects frame timings, it shows the camera’s world Y position. The headless image command also shows camera Y. Open the night mine with `voxel --view --scene night-mine --hud`, or render an image with `voxel --scene night-mine --hud --frames 80 --out mine-hud.png`.
+Press **F3** in Play or Edit to see the frame-rate 1% low and the cutoff spheres of scene lights. The frame rate uses the latest reporting interval of at least two seconds and 100 frames. While the viewer collects frame timings, it shows the camera’s world Y position. The headless image command also shows camera Y. Open the night mine with `voxel --view --scene night-mine --hud`, or render an image with `voxel --scene night-mine --hud --frames 80 --out mine-hud.png`.
 
 Games use `voxel_engine::overlay` to submit their own text and shapes. Coordinates start at the top left of the rendered viewport and use physical pixels. Multiply logical lengths and font sizes by the display scale for a high-DPI window. Colours are RGBA bytes with straight alpha. Each primitive draws over those submitted before it. World lines and wire boxes are debug drawings visible through scene geometry. They clip to the camera frustum in double precision.
 

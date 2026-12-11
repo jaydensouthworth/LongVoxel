@@ -329,8 +329,12 @@ project defaults and command-line overrides. [Graphics controls](docs/editor.md#
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** The latest native
-  fixed-quarter Alpine Play flights on `4a1991c` measured 237.85 and
+- **250 fps 1% low at 1440p at the best picture.** Aligned 16-byte node
+  reads brought the fixed-quarter native Alpine Play 1% lows to 237.69
+  and 246.50 fps. The controls measured 225.74 and 237.22 fps. GPU-pass
+  p99 fell to 3.401 and 3.392 ms. All four flights still had 17 recurring
+  long driver calls. [Native timings and matched-frame analysis](tools/measure/README.md#primary-ray-node-loads).
+  Prior native fixed-quarter Alpine Play flights on `4a1991c` measured 237.85 and
   230.44 fps at the 1% low. The matched controls measured 236.22 and
   226.87 fps. Reusing the completed render fence increased the interval
   between recurring driver stalls from 170–171 to 204–205 draws.

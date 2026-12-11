@@ -233,6 +233,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         dts: Vec::with_capacity(4096),
         clocks: Vec::with_capacity(4096),
         last_report: Instant::now(),
+        report_begin: 0,
         time0: Instant::now(),
         bench_present: None,
         bench_skip: None,
@@ -365,6 +366,7 @@ struct App {
     gpu_expect: f32,
     dumped: bool,
     last_report: Instant,
+    report_begin: usize,
     time0: Instant,
     bench_present: Option<Instant>,
     bench_skip: Option<usize>,
@@ -1656,6 +1658,7 @@ impl App {
             self.bench_present = Some(Instant::now());
             self.cam = self.cfg.start_camera;
             self.dts.clear();
+            self.report_begin = 0;
             self.clocks.clear();
             self.phases.clear();
             self.gpu_times.clear();
@@ -1681,8 +1684,9 @@ impl App {
                 let _ = job();
             }
         }
-        if self.last_report.elapsed().as_secs_f32() > 2.0 && self.dts.len() > 100 {
-            let mut sorted = self.dts.clone();
+        if self.last_report.elapsed().as_secs_f32() > 2.0 && self.dts.len() - self.report_begin > 100 {
+            let mut sorted = self.dts[self.report_begin..].to_vec();
+            self.report_begin = self.dts.len();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
             let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
@@ -1717,7 +1721,8 @@ impl App {
             }
             self.last_report = Instant::now();
             if self.dts.len() > 20000 && !timed {
-                self.dts.clear(); // fresh window after long runs
+                self.dts.clear();
+                self.report_begin = 0;
                 self.gpu_times.clear();
             }
         }
