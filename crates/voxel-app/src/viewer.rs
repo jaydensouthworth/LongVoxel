@@ -1427,6 +1427,7 @@ impl App {
                 } else {
                     self.editor.refresh(&self.scene, self.live.as_ref())?;
                     self.editor.update_scale(scale);
+                    self.editor.update_brush_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                     self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                     self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                 }
@@ -1803,6 +1804,7 @@ impl App {
         let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+        if let Some(changed) = self.editor.brush_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? { return Ok(changed); }
         if let Some(changed) = self.editor.field_click(&mut self.scene, shown) { return Ok(changed); }
         let exposure = self.camera_preview.environment(&self.scene).exposure;
         if let Some(changed) = self.editor.creation_click(&mut self.scene, self.cam, exposure, shown)? { return Ok(changed); }
@@ -1940,7 +1942,7 @@ impl App {
             if self.cfg.edit { self.set_editor(true)?; }
             else { self.set_locked(true); }
         }
-        log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
+        log::info!("Tab toggles edit mode. Click an object to inspect its transform. B opens the voxel brush. A opens assets. H opens the entity hierarchy.");
         log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F3 shows the HUD and light ranges, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
         Ok(())
     }
@@ -2027,7 +2029,7 @@ impl ApplicationHandler for App {
                                     return;
                                 }
                                 if code == KeyCode::Escape {
-                                    if event.repeat || self.editor.cancel_drag() || self.editor.close_browser() || self.editor.cancel_assets() {
+                                    if event.repeat || self.editor.cancel_drag() || self.editor.close_browser() || self.editor.cancel_assets() || self.editor.close_brush() {
                                         return;
                                     }
                                     let _ = self.set_editor(false);

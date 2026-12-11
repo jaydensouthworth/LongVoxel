@@ -1,7 +1,7 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
 use super::{
-    area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, SELECT_M, WIDTH,
+    area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, WIDTH,
 };
 use anyhow::{ensure, Context, Result};
 use ash::vk;
@@ -244,11 +244,7 @@ impl Palette {
         let Some(dir) = ray(camera, view, pixel) else {
             return Ok(None);
         };
-        // A nearer, paused simulation body covers the static geometry behind it.
-        let reach = live
-            .and_then(|l| l.pick_editor_body(camera.pos, dir, SELECT_M))
-            .map_or(SELECT_M, |(hit, _, _)| hit.distance);
-        let Some(hit) = scene.surface_hit(camera.pos.into(), dir.into(), reach)? else {
+        let Some(hit) = super::brush::visible_surface(scene, live, camera.pos, dir)? else {
             return Ok(None);
         };
         Ok(Preview::on_surface(
@@ -269,16 +265,7 @@ impl Preview {
         dir: DVec3,
         hit: voxel_engine::ray::VoxelHit<()>,
     ) -> Option<Self> {
-        // An edge hit can carry two faces. Take the most front-facing one, breaking ties in XYZ order.
-        let mut face = None;
-        for axis in 0..3 {
-            if hit.entry_normal[axis] != 0
-                && face.is_none_or(|old: usize| dir[axis].abs() > dir[old].abs())
-            {
-                face = Some(axis);
-            }
-        }
-        let a = face?;
+        let a = super::brush::entry_face(hit.entry_normal, dir)?;
         let point = position / voxel;
         let size = DVec3::from_array(grid.size.map(f64::from));
         let mut corner = (point - size * 0.5 + DVec3::splat(0.5)).floor();
@@ -304,6 +291,7 @@ impl Editor {
             self.palette = None;
         } else {
             self.cancel_drag();
+            self.close_brush();
             self.browser = None;
             self.palette = Some(Palette::open(scene)?);
         }

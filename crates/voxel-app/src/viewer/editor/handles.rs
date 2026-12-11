@@ -337,6 +337,7 @@ impl Editor {
 
     pub fn invalidate_handles(&mut self) {
         self.handles.key = None;
+        if let Some(brush) = &mut self.brush { brush.invalidate(); }
         if let Some(palette) = &mut self.palette {
             palette.clear_query();
         }
@@ -349,7 +350,7 @@ impl Editor {
         cam: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
-        if self.drag.is_some() || self.palette.is_some() || self.browser.is_some() {
+        if self.drag.is_some() || self.palette.is_some() || self.browser.is_some() || self.brush.is_some() {
             return Ok(());
         }
         let (Some(selected), Some(panel)) = (&self.selected, &self.picture) else {

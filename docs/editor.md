@@ -99,6 +99,14 @@ A successful import selects its model for surface placement. A scene without a m
 
 Registration and placement are separate undo steps. Undo preserves the generated file for redo. Reimporting a changed source creates a new asset. Failed conversions leave existing models and scene definitions intact.
 
+## Sculpt authored voxels
+
+In Edit mode, click **Brush B** or press **B**. Choose **Add** or **Carve**, then use the layer, material and size arrows. A scene without explicit voxel stores starts with its own **edits** layer. In a layered scene the strongest store is selected initially. Choosing a weaker store preserves stronger opinions above it.
+
+Point at a world surface and click once per stamp. The mint outline shows the addition outside the clicked face. The coral outline shows the cut starting inside that face. Cubes are 1, 3, 7 or 15 voxels wide. The preview and stroke use the same signed voxel coordinates and the 512 m viewport picking reach. Opaque terrain and authored placed models provide surfaces. A nearer paused rigid body or animated limb blocks the brush.
+
+**Ctrl+Z** reverses one click, **Ctrl+Y** reapplies it, and **Ctrl+S** writes the edited voxel stores. **B** or **Esc** closes the brush. The editor keeps brush history alongside entity edits.
+
 ## Camera lenses and preview
 
 Select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.

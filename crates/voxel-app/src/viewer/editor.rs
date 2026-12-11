@@ -1,6 +1,7 @@
 //! Click selection and the window-resolution inspector. GPU resources are lazy
 //! and the ordinary game path records no UI commands.
 mod assets;
+mod brush;
 mod commands;
 mod controls;
 mod framing;
@@ -72,6 +73,7 @@ pub(super) struct Editor {
     history: commands::History,
     graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
+    brush: Option<brush::Brush>,
     browser: Option<hierarchy::Browser>,
     notice: Option<String>,
     picture: Option<Panel>,
@@ -221,7 +223,8 @@ impl Panel {
             size,
             scale,
         };
-        img.text(15., 9., 14., "EDIT MODE", ACCENT);
+        img.text(13., 9., 14., "Edit", ACCENT);
+        img.text(44., 9., 13., "Brush B", assets::PREVIEW_COLOR);
         img.text(96., 9., 14., "Assets  A", assets::PREVIEW_COLOR);
         img.text(175., 9., 14., "Entities  H", assets::PREVIEW_COLOR);
         img.text(295., 9., 14., "Tab  Play", [171, 186, 193]);
@@ -420,6 +423,7 @@ impl Editor {
     pub fn toggle(&mut self, active: bool) {
         self.cancel_drag();
         self.palette = None;
+        self.brush = None;
         self.browser = None;
         self.handles = handles::Handles::default();
         self.notice = None;
@@ -452,6 +456,7 @@ impl Editor {
 
     pub fn refresh(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
         self.refresh_browser(scene);
+        self.refresh_brush(scene);
         let Some(id) = self.selected_id() else {
             return Ok(());
         };
@@ -515,6 +520,8 @@ impl Editor {
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
             self.picture = Some(if let Some(menu) = &self.graphics {
                 menu.panel(scale)
+            } else if let Some(brush) = &self.brush {
+                brush.panel(scale, self.notice.as_deref())
             } else if let Some(browser) = &self.browser {
                 browser.panel(scale, self.notice.as_deref())
             } else if let Some(palette) = &self.palette {
@@ -617,7 +624,7 @@ impl Editor {
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);
-        let grips = if self.graphics.is_some() || self.palette.is_some() || self.browser.is_some() {
+        let grips = if self.graphics.is_some() || self.palette.is_some() || self.brush.is_some() || self.browser.is_some() {
             [None; 3]
         } else {
             self.drawn_grips(view, panel_rect, panel.scale)
@@ -643,7 +650,9 @@ impl Editor {
             {
                 to.copy_from_slice(&encode(format, from.try_into().unwrap()));
             }
-            let [r, g, b] = if self.palette.is_some() {
+            let [r, g, b] = if let Some(brush) = &self.brush {
+                brush.color()
+            } else if self.palette.is_some() {
                 assets::PREVIEW_COLOR
             } else {
                 ACCENT
@@ -720,6 +729,8 @@ impl Editor {
         }
         let bounds = if self.graphics.is_some() {
             None
+        } else if let Some(brush) = &self.brush {
+            brush.bounds()
         } else if let Some(palette) = &self.palette {
             palette.bounds()
         } else {
@@ -728,7 +739,10 @@ impl Editor {
                 .and_then(|s| s.bounds)
                 .and_then(|bounds| self.drag.map_or(Some(bounds), |d| d.bounds(bounds)))
         };
-        if let Some(rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
+        if let Some(mut rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
+            if self.brush.is_some() {
+                rect = brush::minimum_mark(rect, view, panel.scale);
+            }
             let line = ((2. * panel.scale).round() as u32).max(1);
             let len = ((18. * panel.scale).round() as u32)
                 .min(rect.w / 2)

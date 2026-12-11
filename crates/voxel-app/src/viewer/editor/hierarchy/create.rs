@@ -234,7 +234,7 @@ impl Editor {
         mods: ModifiersState,
         repeat: bool,
     ) -> Option<Result<bool>> {
-        if !self.active || self.palette.is_some() || self.drag.is_some() || code == KeyCode::F11 {
+        if !self.active || self.brush.is_some() || self.palette.is_some() || self.drag.is_some() || code == KeyCode::F11 {
             return None;
         }
         let Some(menu) = self.browser.as_mut().and_then(|b| b.creation.as_mut()) else {
@@ -286,7 +286,7 @@ impl Editor {
         exposure: f32,
         shown: vk::Rect2D,
     ) -> Result<Option<bool>> {
-        if !self.active || self.palette.is_some() || self.drag.is_some() {
+        if !self.active || self.brush.is_some() || self.palette.is_some() || self.drag.is_some() {
             return Ok(None);
         }
         let (Some(cursor), Some(panel)) = (self.cursor, self.picture.as_ref()) else {

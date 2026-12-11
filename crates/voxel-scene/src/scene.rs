@@ -1162,6 +1162,12 @@ impl Scene {
         self.stores.iter().find(|slot| slot.name == name).map(|slot| slot.store.path())
     }
 
+    /// Authored voxel stores, weakest to strongest, including the implicit
+    /// edits store when the scene has no explicit voxel edit layers.
+    pub fn edit_layer_names(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.stores.iter().map(|store| store.name.as_str())
+    }
+
     /// Change a named authored edit layer in edit mode. During play,
     /// gameplay and tools write to the session through `voxels()`.
     pub fn edit_layer(&self, name: &str) -> Result<Arc<Edited>> {
