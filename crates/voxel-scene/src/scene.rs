@@ -1325,6 +1325,21 @@ mod tests {
         Scene::of(Stack::open_layer(Layer::parse(&file, &changed)?, &reg, over)?, &reg, over)
     }
 
+    #[test]
+    fn authored_ground_stamp_ignores_render_layout_and_detects_changed_terrain() {
+        let sample = |scene: Scene| {
+            let near = scene.near().unwrap();
+            (scene.stage.procedural_hash, near.stamp(&scene.stage, &scene.reg).unwrap().clone())
+        };
+        let over = Overrides::default();
+        let (key, ground) = sample(yard_with(as_it_is, &over).unwrap());
+        let (resized_key, resized) = sample(yard_with(|s| s.replace("depth: 7", "depth: 6"), &over).unwrap());
+        assert_ne!(key, resized_key);
+        assert_eq!(ground, resized);
+        let (_, raised) = sample(yard_with(|s| s.replace("top_m: 32.0", "top_m: 48.0"), &over).unwrap());
+        assert_ne!(ground, raised);
+    }
+
     fn as_it_is(text: &str) -> String {
         text.to_string()
     }

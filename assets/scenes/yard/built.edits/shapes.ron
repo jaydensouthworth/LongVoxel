@@ -3,7 +3,8 @@
     over: (
         generator: "core:flat",
         version: 1,
-        probe: 625901900723584285,
+        probe: 11815951518583984954,
+        basis: Ground,
     ),
     shapes: [
         (

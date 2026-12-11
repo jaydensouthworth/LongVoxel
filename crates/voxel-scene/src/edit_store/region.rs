@@ -249,6 +249,7 @@ mod tests {
             generator: "core:flat".into(),
             version: 1,
             probe: 5,
+            basis: super::super::ProbeBasis::Ground,
         };
         let key = [-1, 0, 0];
         let mut edits = EditLayer::default();
