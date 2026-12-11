@@ -276,6 +276,11 @@ that go with how threads fall.
    copy and its ID, the hidden original and the weaker layer's original
    bytes. A separate check duplicated, deleted and restored an animated
    Walker. [Viewer controls](docs/editor.md).
+   **N** creates a named camera, light, emitter or empty entity at the root
+   or under a parent. A private window copied a previewed camera below a
+   rotated, scaled parent. Both views showed the same marker width and
+   brightness. It also created a point light and a scene’s first particle
+   effect, then verified their saved parent IDs, undo, redo and reopen.
    Click a transform's position, rotation or scale to enter a world-space
    value. A test moved an imported arch with an off-centre pivot across
    signed 2,000 km under a rotated, 2× parent. It also applied a −72.5°

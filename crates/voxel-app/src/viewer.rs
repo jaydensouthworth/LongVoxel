@@ -1801,6 +1801,8 @@ impl App {
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
         if let Some(changed) = self.editor.field_click(&mut self.scene, shown) { return Ok(changed); }
+        let exposure = self.camera_preview.environment(&self.scene).exposure;
+        if let Some(changed) = self.editor.creation_click(&mut self.scene, self.cam, exposure, shown)? { return Ok(changed); }
         if let Some(changed) = self.editor.entity_action_click(&mut self.scene, shown)? { return Ok(changed); }
         if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
@@ -1994,6 +1996,11 @@ impl ApplicationHandler for App {
                             if self.editor.active {
                                 if let Some(changed) = self.editor.field_key(&mut self.scene, code, event.text.as_deref(), self.modifiers) {
                                     self.finish_editor_change(Ok(changed));
+                                    return;
+                                }
+                                let exposure = self.camera_preview.environment(&self.scene).exposure;
+                                if let Some(result) = self.editor.creation_key(&mut self.scene, self.cam, exposure, code, event.text.as_deref(), self.modifiers, event.repeat) {
+                                    self.finish_editor_change(result);
                                     return;
                                 }
                                 match self.editor.id_input(&self.scene, self.live.as_ref(), code, event.text.as_deref(), self.modifiers) {

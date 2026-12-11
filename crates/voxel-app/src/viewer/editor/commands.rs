@@ -57,6 +57,18 @@ fn translate(scene: &Scene, selected: Id, delta: DVec3) -> Result<Change> {
     pose_change(scene, selected, Tool::Move, world)
 }
 
+pub(super) fn local_position(parent: voxel_scene::WorldTransform, at: [f64; 3]) -> Result<[f64; 3]> {
+    // Invert the same f64 map as WorldTransform::of, including the small
+    // normalization error of the stored f32 quaternion over long baselines.
+    ensure!(parent.scale.is_finite() && parent.scale != 0., "The parent has no invertible scale.");
+    let q = parent.rot.as_dquat();
+    let basis = glam::DMat3::from_cols(q * DVec3::X, q * DVec3::Y, q * DVec3::Z);
+    let delta = DVec3::from(at) - DVec3::from(parent.at);
+    let local = basis.inverse() * delta / f64::from(parent.scale);
+    ensure!(local.is_finite(), "The local position is outside the supported range.");
+    Ok(local.to_array())
+}
+
 pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Change> {
     let text = scene
         .id_text(id)
@@ -75,15 +87,7 @@ pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene:
     let mut local = own.unwrap_or_default();
     let (field, value) = match tool {
         Tool::Move => {
-            let delta = DVec3::from(world.at) - DVec3::from(parent.at);
-            // WorldTransform::of multiplies by the stored f32 quaternion in f64.
-            // Invert that very map, including its small normalization error over long baselines.
-            ensure!(parent.scale.is_finite() && parent.scale != 0., "The parent has no invertible scale.");
-            let q = parent.rot.as_dquat();
-            let basis = glam::DMat3::from_cols(q * DVec3::X, q * DVec3::Y, q * DVec3::Z);
-            let at = basis.inverse() * delta / f64::from(parent.scale);
-            ensure!(at.is_finite(), "The local position is outside the supported range.");
-            local.at = at.to_array();
+            local.at = local_position(parent, world.at)?;
             ("at", raw_of(&local.at)?)
         }
         Tool::Rotate => {
@@ -180,6 +184,12 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn apply_and_select(&mut self, scene: &mut Scene, change: Change, after: Option<Id>) -> Result<()> {
+        let before = self.selected_id();
+        self.apply_entry(scene, change, Some(SelectionChange { before, after }))?;
+        self.restore_selection(scene, after)
+    }
+
     fn command(&mut self, scene: &mut Scene, command: Command) -> Result<bool> {
         if !self.active {
             return Ok(false);
@@ -201,8 +211,7 @@ impl Editor {
                         .and_then(|record| record.parent.as_ref()).and_then(|s| scene.id(&s.0));
                     (scene.delete_branch(id)?, parent)
                 };
-                self.apply_entry(scene, change, Some(SelectionChange { before: Some(id), after }))?;
-                self.restore_selection(scene, after)?;
+                self.apply_and_select(scene, change, after)?;
             }
             Command::Undo | Command::Redo => {
                 let (pending, other) = if command == Command::Undo {
@@ -253,7 +262,7 @@ impl Editor {
         self.refresh(scene, None)
     }
 
-    fn entity_actions_y(&self) -> Option<f64> {
+    pub(super) fn entity_actions_y(&self) -> Option<f64> {
         if !self.active || self.graphics.is_some() || self.drag.is_some() || self.palette.is_some() {
             return None;
         }
@@ -274,7 +283,7 @@ impl Editor {
         let h = (cursor[1] - f64::from(rect.y)) / picture.scale;
         if !rect.holds(cursor) || !(y - 4. .. y + 18.).contains(&h) { return Ok(None); }
         let command = if (10. .. 167.).contains(&x) { Command::Duplicate }
-            else if (180. .. 330.).contains(&x) { Command::Delete }
+            else if (180. .. 264.).contains(&x) { Command::Delete }
             else { return Ok(None) };
         self.command(scene, command).map(Some)
     }

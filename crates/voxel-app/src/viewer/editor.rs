@@ -189,6 +189,7 @@ impl Panel {
     fn entity_actions(&mut self, y: f32) {
         self.text(15., y, 15., "Duplicate  Ctrl+D", assets::PREVIEW_COLOR);
         self.text(185., y, 15., "Delete  Del", assets::PREVIEW_COLOR);
+        self.text(270., y, 15., "New child  N", assets::PREVIEW_COLOR);
     }
 
     fn draw(

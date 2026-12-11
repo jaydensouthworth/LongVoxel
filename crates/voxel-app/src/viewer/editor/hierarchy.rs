@@ -1,5 +1,6 @@
 //! Paged access to the composed stage. Only the visible rows are copied into the panel.
 mod field;
+mod create;
 use super::*;
 use voxel_scene::{Stage, Target};
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -38,6 +39,7 @@ pub(super) struct Browser {
     missing_id: bool,
     draft: Option<field::Draft>,
     preview: Option<bool>,
+    creation: Option<create::CreateMenu>,
 }
 
 fn row_of(scene: &Scene, id: Id) -> Option<usize> {
@@ -73,6 +75,7 @@ impl Browser {
             missing_id: false,
             draft: None,
             preview: None,
+            creation: None,
         }
     }
 
@@ -225,7 +228,7 @@ impl Browser {
     }
 
     pub(super) fn shows_entity_actions(&self) -> bool {
-        matches!(self.page, Page::Parts { .. }) && self.draft.is_none()
+        matches!(self.page, Page::Parts { .. }) && self.draft.is_none() && self.creation.is_none()
     }
 
     pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
@@ -236,6 +239,10 @@ impl Browser {
             size,
             scale,
         };
+        if let Some(menu) = &self.creation {
+            menu.draw(&mut p, notice);
+            return p;
+        }
         if let Some(draft) = &self.draft {
             draft.draw(&mut p, &self.heading);
             return p;
@@ -254,7 +261,8 @@ impl Browser {
                     };
                     p.text(15., 33., 14., &format!("{prefix}    {query}▏"), ACCENT);
                 } else {
-                    p.text(15., 33., 14., &self.heading, LINK);
+                    p.column(15., 248., 33., 14., &self.heading, LINK);
+                    p.text(258., 33., 14., "New entity  N", LINK);
                 }
                 for (i, line) in self.lines.iter().enumerate() {
                     let y = (ROW_Y + i as f64 * ROW_H) as f32;
@@ -400,7 +408,7 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return Ok(false);
         };
-        if code == KeyCode::F11 || !matches!(b.page, Page::Children { .. }) {
+        if code == KeyCode::F11 || b.creation.is_some() || !matches!(b.page, Page::Children { .. }) {
             return Ok(false);
         }
         if code == KeyCode::KeyF && mods.control_key() {
@@ -441,7 +449,7 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return false;
         };
-        if b.draft.is_some() {
+        if b.draft.is_some() || b.creation.is_some() {
             return true;
         }
         b.scroll(delta);
