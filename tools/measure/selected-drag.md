@@ -77,3 +77,33 @@ On the Ryzen 7 9800X3D, the release profile ran each new pose 12 times after war
 All six before/after output hashes matched. The test suite also compares the parallel path with a single-thread reference when several materials compete for a transformed cell. Reproduce the profile with `cargo test --release -p voxel-engine --lib large_model_transform_profile -- --ignored --nocapture`.
 
 Through a real file-backed scene, scaling the gallery took 1.070 ms median and applying its free turn took 16.465 ms median (19.451 ms worst). Releasing the displayed turn wrote the layer change in 0.023 ms median, without publishing geometry a second time. For the striped model the scene turn took 3.459 ms median and 9.263 ms worst, and release took 0.013 ms median. Each undo restored the original pose. These CPU measurements cover the scene, ECS and placement updates before streaming or drawing. The release test is `cargo test --release -p voxel-scene --test vox_import file_model_browse_and_first_placement_profile -- --ignored --nocapture`.
+
+## Large models in the native viewport
+
+Large handle gestures now have one raster job in flight. If the pointer moves again, the next job uses the newest pose. A return to the original or already displayed pose supersedes the pending result. The editor checks the scene revision and source grids before publishing. A release waits for the exact final pose and orders later input behind it. The viewport can keep presenting frames during that wait.
+
+In a private Vulkan viewer at 960×540, a 5,308,416-voxel model changed silhouette while held with Move, Rotate and Scale. Escape, undo and redo each restored the expected silhouette. A separate test queued the last rotation motion, release, Ctrl+S and window close before the worker could finish. The earlier build exited with the original file. With queued input replay, normal and minimized closes produced the same 1,556 bytes as saving after the rotation finished. Both files reopened in new windows showing the rotated model.
+
+The 1440p rotation fixture expands each voxel of the imported yard arch to a 12³ cube, giving a 192×288×144 grid. A depth-six flat scene places the pivot at (52, 0.25, 28) m and the camera at (4, 11.05, 28) m facing +X. Use the fullscreen command above with four Rayon threads and a 58 s exit timer. Select the arch and press E. At 120 Hz over 3.9 seconds, move horizontally from the green Y grip by `round(-72*t + 56*sin(4*pi*t))` pixels, with `t` running from zero to one. Compare the same motion with the button up and down. Release, save, undo and save again. Use the same 0.20 s trims and frame alignment as above.
+
+| Build | First rotation p99 | Second rotation p99 | Frames during both rotations | Stationary p99, pooled |
+|---|---:|---:|---:|---:|
+| Synchronous | 25.31 ms | 838.02 ms | 321 | 5.77 ms |
+| Worker, coarse levels still built on demand | 7.14 ms | 6.89 ms | 2,236 | 6.74 ms |
+
+The second synchronous interval contains only 20 frames and its p99 is the maximum. The first worker interval also had four frames longer than 25 ms, with a 370 ms maximum. Both builds produced identical committed and undone scene files. This compact editor test runs full-rate with effects and simulation disabled.
+
+### Latency of a large model and its child
+
+Run `RAYON_NUM_THREADS=4 cargo test --release -p voxel-app --bin voxel rotate_large_model_without_blocking_the_editor -- --ignored --nocapture --test-threads=1`. The profile applies 40 different free rotations to an 8 MiB asset with a separately scaled child. It measures time to publication in the scene, which precedes streaming and display. Each poll includes any work needed to apply a ready result.
+
+After moving coarse preparation into the worker, four runs on four pinned CPU cores alternated the original coarse builder, two runs of the dense builder, then the original again. The dense builder reduces 16-voxel blocks from occupied row masks. Every measured material share, occupancy, directional coverage, gain and band matched the reference on solid, clipped sparse and clipped multicolour grids.
+
+| Builder | Input to scene, median | Input to scene, p95 |
+|---|---:|---:|
+| General | 157.67 ms | 164.31 ms |
+| Dense | 47.33 ms | 53.13 ms |
+| Dense | 47.94 ms | 53.56 ms |
+| General | 160.63 ms | 173.90 ms |
+
+The p95 of each pose’s slowest foreground poll was 0.086–0.105 ms with the dense builder. The time before the new shape appears is still perceptible. Coarse preparation alone took 0.42–0.43 ms median for the solid grid, 3.03 ms for the sparse grid and 4.86–5.06 ms for the multicolour grid.

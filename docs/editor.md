@@ -90,6 +90,8 @@ Drag the coloured X, Y or Z square beside a selected object's bounds for continu
 
 Handles use the same 512-metre reach as picking. The viewer hides a handle when terrain, placed geometry or a simulated body blocks the view to its centre. Handles that fall behind the inspector, cross the viewport edge or point almost directly at the camera are hidden. The keyboard can still move the selection on those axes.
 
+When a handle changes a large voxel grid, the editor keeps drawing the most recently prepared geometry while a worker builds the new pose and its coarse levels. Children follow their parent. Releasing the mouse commits the exact final pose, including when you press **Ctrl+S** immediately afterwards. The latest gesture can reuse its previous grids for undo and redo, with a 32 MiB allowance for dense voxel bytes. [Large-model measurements](../tools/measure/selected-drag.md#large-models-in-the-native-viewport).
+
 Click **Assets** in the inspector or press **A** to open the scene’s model list. Click a model, then point at a voxel surface. The teal corners show the full size of the new model. Left-click to place it and select it, or press **Esc** to cancel. The clicked face supports floor, wall and ceiling placement. The model keeps its authored orientation and pivot, with its bounding box flush against that face. The reach is 512 m from the camera.
 
 The list includes models inherited from other scene files. For example, open `yard-import` and choose `yard:arch` to place the MagicaVoxel import, or open `yard-mesh` and choose `yard:buttress` to place the mesh import. Click a model set to choose a member. Scroll the list or use the arrows, Page Up and Page Down. Enter chooses the top visible row.
