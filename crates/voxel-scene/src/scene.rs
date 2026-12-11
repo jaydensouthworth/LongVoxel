@@ -23,7 +23,7 @@ use crate::file::{Fields, IdText, Record};
 use crate::key::KeyHasher;
 use crate::kinds::{environment, material_id, Air, Spawn, Sun, Tour, TourStop, View, WorldDef};
 use crate::place::Place;
-use crate::registry::{content_of, pack_of, Build, Cost, Generator, Ground, Registry, TagAsk, Terrain, Tree};
+use crate::registry::{content_of, Build, Cost, Generator, Ground, Registry, Terrain, Tree};
 use crate::sim::{Asked, Simulation};
 use crate::stack::{Note, Overrides, Stack, Stage};
 use crate::world::Bounds;
@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use voxel_ecs::id::Id;
 use voxel_engine::atmosphere::Environment;
-use voxel_engine::cache::Deferred;
+use voxel_engine::cache::{Deferred, Slot};
 use voxel_engine::edit::{Edited, SessionVoxels};
 use voxel_engine::effects::Effects;
 use voxel_engine::material::MaterialRegistry;
@@ -139,11 +139,10 @@ pub struct Scene {
     notes: Vec<Note>,
     pub(crate) env: Environment,
     start: Start,
-    anchor: Option<[f32; 3]>,
+    anchor: Option<[f64; 3]>,
     no_far: bool,
     generator: Arc<Generator>,
     generator_with: Box<RawValue>,
-    legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
     near: OnceCell<Near>,
 }
 
@@ -162,7 +161,6 @@ pub(crate) struct Derived {
     start: Start,
     generator: Arc<Generator>,
     generator_with: Box<RawValue>,
-    legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
 }
 
 /// One entity of a scene, as a list of them shows it.
@@ -187,38 +185,13 @@ pub struct Row<'a> {
     pub in_use: bool,
 }
 
-/// Where a built world is kept, and the number that says it is the one
-/// asked for.
-enum Slot {
-    /// As before scenes were files: by the text of what was asked, the
-    /// engine's own way.
-    Tag(String),
-    Key { file: PathBuf, key: u64 },
-}
-
-impl Slot {
-    fn file(&self, what: &str) -> PathBuf {
-        match self {
-            Slot::Tag(asked) => voxel_engine::cache::slot_path(what, asked),
-            Slot::Key { file, .. } => file.clone(),
-        }
-    }
-
-    fn key(&self) -> u64 {
-        match self {
-            Slot::Tag(asked) => voxel_engine::cache::content_key(asked),
-            Slot::Key { key, .. } => *key,
-        }
-    }
-}
-
 /// A world from the disk cache, if it is there.
 fn load_cached(slot: &Slot, what: &str) -> Option<World> {
     if std::env::var_os("LV_WORLD_HASH").is_some() {
         return None; // (diagnostic: build afresh, and say what was built)
     }
     let t = std::time::Instant::now();
-    let w = voxel_engine::cache::load(&slot.file(what), slot.key()).ok()?;
+    let w = voxel_engine::cache::load(&slot.file, slot.key).ok()?;
     log::info!(
         "loaded cached {what} world ({} nodes) in {:.1} s",
         w.nodes.len(),
@@ -248,45 +221,28 @@ fn report_world_hash(what: &str, w: &World) {
     }
 }
 
-/// Load a world from the disk cache, or build and cache it.
-fn cached_world(
+/// Build and cache a missing procedural world.
+fn build_missing(
     slot: &Slot,
     what: &str,
     source: &dyn VoxelSource,
     params: &BuildParams,
     registry: &MaterialRegistry,
 ) -> Result<World> {
-    let file = slot.file(what);
-    let key = slot.key();
     let t = std::time::Instant::now();
-    match load_cached(slot, what) {
-        Some(w) => Ok(w),
-        None => {
-            log::info!("generating {what} world...");
-            // (an error is: given up before the machine ran out of memory)
-            let w = voxel_engine::world::try_build_world(source, params, registry)
-                .map_err(|e| anyhow!("{what} world not built: {e}"))?;
-            let built = t.elapsed().as_secs_f32();
-            report_world_hash(what, &w);
-            match voxel_engine::cache::save(&w, &file, key) {
-                Ok(bytes) => log::info!(
-                    "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",
-                    file.display(),
-                    bytes as f64 / 1e6,
-                    t.elapsed().as_secs_f32() - built
-                ),
-                Err(e) => log::warn!("{what} world cache save failed: {e}"),
-            }
-            let (old, bytes) = voxel_engine::cache::legacy_files();
-            if old > 0 {
-                log::info!(
-                    "{old} cache files of the old layout ({:.0} GB) are no longer read: `rm .cache/world_*.bin` frees them",
-                    bytes as f64 / 1e9
-                );
-            }
-            Ok(w)
-        }
+    log::info!("generating {what} world...");
+    let w = voxel_engine::world::try_build_world(source, params, registry)
+        .map_err(|e| anyhow!("{what} world not built: {e}"))?;
+    let built = t.elapsed().as_secs_f32();
+    report_world_hash(what, &w);
+    match voxel_engine::cache::save(&w, &slot.file, slot.key) {
+        Ok(bytes) => log::info!(
+            "{what} world built in {built:.1} s; cached as {} ({:.0} MB, written in {:.1} s)",
+            slot.file.display(), bytes as f64 / 1e6, t.elapsed().as_secs_f32() - built
+        ),
+        Err(e) => log::warn!("{what} world cache save failed: {e}"),
     }
+    Ok(w)
 }
 
 /// Where the detailed tree's corner stands in the far one, in the far
@@ -408,7 +364,6 @@ impl Scene {
             no_far: over.no_far,
             generator: made.generator,
             generator_with: made.generator_with,
-            legacy_cache_tag: made.legacy_cache_tag,
             near: OnceCell::new(),
             stack,
             stage,
@@ -437,7 +392,6 @@ impl Scene {
         let (_, kind, generator_with) = stage.generator()?;
         // (both are there: the stage was hashed with them)
         let generator = reg.generators.get(kind.as_str()).context("an unregistered generator")?.clone();
-        let legacy_cache_tag = reg.packs.get(pack_of(&kind)).and_then(|pack| pack.legacy_cache_tag);
 
         let (env, start) = Self::lights(stage)?;
         // what it says of its simulation, and the parts its materials play
@@ -462,7 +416,6 @@ impl Scene {
             start,
             generator,
             generator_with,
-            legacy_cache_tag,
         })
     }
 
@@ -531,7 +484,6 @@ impl Scene {
         self.start = made.start;
         self.generator = made.generator;
         self.generator_with = made.generator_with;
-        self.legacy_cache_tag = made.legacy_cache_tag;
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
             self.effects_version += 1;
         }
@@ -885,8 +837,8 @@ impl Scene {
 
     /// Where the world is built around, metres: where whoever opened the
     /// scene said, or where it starts.
-    pub fn anchor(&self) -> [f32; 3] {
-        self.anchor.unwrap_or(self.start.at.map(|m| m as f32))
+    pub fn anchor(&self) -> [f64; 3] {
+        self.anchor.unwrap_or(self.start.at)
     }
 
     /// What a maker of the scene handed over whole, by its type: the
@@ -958,15 +910,13 @@ impl Scene {
     /// origin to [`Scene::anchor`] would stand at
     /// (`voxel_engine::stream::follow_by`), so that a scene which starts
     /// a thousand kilometres out starts with its windows about it, and
-    /// none is moved as it begins. Where the anchor is within the
-    /// window at the origin's reach - the alpine scene's start is -
-    /// that is the origin's corner, and the worlds built there are the
-    /// ones that always were.
+    /// none is moved as it begins. An anchor within reach of the first
+    /// window keeps that window's original corner.
     pub fn corners(&self) -> [[i64; 3]; 2] {
         if !self.follows() {
             return [[0; 3]; 2];
         }
-        let pos = self.anchor().map(|m| m as f64);
+        let pos = self.anchor();
         let at = |units_per_m: f64, offset: f64, depth: u32| {
             let size = 4i64.pow(depth);
             let by = follow_by([pos[0] * units_per_m + offset, pos[1] * units_per_m, pos[2] * units_per_m + offset], size, units_per_m);
@@ -982,49 +932,61 @@ impl Scene {
 
     /// Where the tree `what` ("near", "far") built to `angle` is kept.
     fn slot(&self, opt: &OpenOptions, what: &str, angle: f64) -> Slot {
-        let ask = TagAsk { far: what == "far", gen_angle: angle, anchor: self.anchor(), far_offset: self.far_offset().unwrap_or(0.0) };
-        let corner = self.corners()[(what == "far") as usize];
-        if let Some(asked) = self.legacy_cache_tag.and_then(|tag| tag(&self.stage, &ask)) {
-            // (a tree built at the world's origin is kept as it always
-            // was; one built at another corner says which)
-            return Slot::Tag(if corner == [0; 3] { asked } else { format!("{asked} corner {},{},{}", corner[0], corner[1], corner[2]) });
-        }
         let key = self.cache_key(what, angle);
-        // (a folder to a scene, so that one scene's worlds do not push
-        // another's out: the cache keeps the last two of a kind in a folder)
-        let folder: String = self.name().chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-        Slot::Key { file: opt.cache_dir.join(folder).join(format!("{what}_{key:016x}.lvw")), key }
+        Slot { file: voxel_engine::cache::slot_path(&opt.cache_dir, self.name(), what, key), key }
     }
 
     /// Where the tree `what` ("near", "far") of this scene built to
     /// `gen_angle` is kept, and the number its file must carry.
     pub fn cache_file(&self, opt: &OpenOptions, what: &str, gen_angle: f64) -> (PathBuf, u64) {
         let slot = self.slot(opt, what, gen_angle);
-        (slot.file(what), slot.key())
+        (slot.file, slot.key)
     }
 
     /// What a built tree of this scene is keyed by: what decides its
     /// voxels ([`Stage::procedural_hash`]) and what the build is asked -
     /// which tree, around where, how finely, and with its corner where
-    /// ([`Scene::corners`]: said only when that is not the world's
-    /// origin, so that a tree built there keeps the key it had).
+    /// ([`Scene::corners`]).
     pub fn cache_key(&self, what: &str, gen_angle: f64) -> u64 {
         let mut h = KeyHasher::new();
         h.u64(self.stage.procedural_hash);
         h.str(what);
         h.value(&self.anchor());
         h.value(&gen_angle);
-        let corner = self.corners()[(what == "far") as usize];
-        if corner != [0; 3] {
-            h.str("corner");
-            h.value(&corner);
-        }
+        h.value(&self.corners()[(what == "far") as usize]);
         h.finish()
+    }
+
+    fn procedural_tree(
+        &self,
+        opt: &OpenOptions,
+        what: &'static str,
+        source: Arc<dyn VoxelSource + Send + Sync>,
+        params: BuildParams,
+        deferred: &mut Vec<Deferred>,
+    ) -> Result<(World, bool)> {
+        let full = self.slot(opt, what, params.gen_angle);
+        if let Some(w) = load_cached(&full, what) {
+            return Ok((w, false));
+        }
+        let Some(coarse_angle) = opt.quick.map(|bias| params.gen_angle * bias)
+            .filter(|angle| angle.is_finite() && *angle > params.gen_angle) else {
+            return Ok((build_missing(&full, what, source.as_ref(), &params, &self.materials)?, false));
+        };
+        let coarse = self.slot(opt, what, coarse_angle);
+        let coarse_params = BuildParams { gen_angle: coarse_angle, prefabs: params.prefabs.clone(), ..params };
+        let world = match load_cached(&coarse, what) {
+            Some(w) => w,
+            None => build_missing(&coarse, what, source.as_ref(), &coarse_params, &self.materials)?,
+        };
+        deferred.push(Deferred { kind: what, slot: full, source, params });
+        Ok((world, true))
     }
 
     /// The scene's trees, loaded from the cache or built: the detailed
     /// one around [`Scene::anchor`], and the far one if the world has one.
     pub fn build_voxels(&self, opt: &OpenOptions) -> Result<Built> {
+        ensure!(opt.gen_angle.is_finite() && opt.gen_angle >= 0.0, "generation angle must be finite and nonnegative");
         let near = self.near()?;
         let (world_def, registry) = (&self.world, &self.materials);
         let pos = self.anchor();
@@ -1037,17 +999,6 @@ impl Scene {
         // it, as for anything that is mostly a surface. A little over, here:
         // too little room and the streamer goes without detail (it says so).
         let quick_growth = opt.quick.map_or(1.0, |bias| bias.powf(1.85) * 1.05);
-        // (a world kept under a tag can be begun coarser and made up in
-        // the background, by the engine's own means; one kept under a key
-        // is built whole: the engine's background build names its file by
-        // the tag)
-        let quick = |what: &str| {
-            let bias = opt.quick?;
-            match (self.slot(opt, what, gen_angle), self.slot(opt, what, gen_angle * bias)) {
-                (Slot::Tag(full), Slot::Tag(coarse)) => Some((full, coarse, gen_angle * bias)),
-                _ => None,
-            }
-        };
         // Where each tree is built: a window on the world with its
         // corner here ([`Scene::corners`]). The builder works in the
         // tree's own coordinates and asks its content through the
@@ -1059,9 +1010,9 @@ impl Scene {
         let near_params = |angle: f64| BuildParams {
             depth: world_def.depth,
             anchor_vox: [
-                pos[0] as f64 / world_def.voxel_m - corners[0][0] as f64,
-                pos[1] as f64 / world_def.voxel_m - corners[0][1] as f64,
-                pos[2] as f64 / world_def.voxel_m - corners[0][2] as f64,
+                pos[0] / world_def.voxel_m - corners[0][0] as f64,
+                pos[1] / world_def.voxel_m - corners[0][1] as f64,
+                pos[2] / world_def.voxel_m - corners[0][2] as f64,
             ],
             gen_angle: angle,
             prefabs: None,
@@ -1073,35 +1024,19 @@ impl Scene {
         // edited scene needs a private build. Even a deferred build
         // started in a clean scene keeps only the immutable generator.
         let procedural = windowed(&near.ground.source, corners[0]);
-        let mut world = if near.voxels.has_edits() {
+        let (mut world, near_quick) = if near.voxels.has_edits() {
             let world = voxel_engine::world::try_build_world(windowed(&world_src, corners[0]).as_ref(), &near_params(gen_angle), registry)
                 .map_err(|e| anyhow!("edited near world not built: {e}"))?;
             report_world_hash("near", &world);
-            world
+            (world, false)
         } else {
-            let slot = self.slot(opt, "near", gen_angle);
-            match load_cached(&slot, "near") {
-                Some(w) => w,
-                None => match quick("near") {
-                    Some((full, coarse, quick_angle)) => {
-                        deferred.push(Deferred {
-                            kind: "near",
-                            asked: full,
-                            instead_of: Some(coarse.clone()),
-                            source: procedural.clone(),
-                            params: near_params(gen_angle),
-                        });
-                        cached_world(&Slot::Tag(coarse), "near", procedural.as_ref(), &near_params(quick_angle), registry)?
-                    }
-                    None => cached_world(&slot, "near", procedural.as_ref(), &near_params(gen_angle), registry)?,
-                },
-            }
+            self.procedural_tree(opt, "near", procedural, near_params(gen_angle), &mut deferred)?
         };
         // (nodes and material bytes each tree will come to)
         let grown = |quick: bool| if quick { quick_growth } else { 1.0 };
         let mut room = [
-            world.nodes.len() as f64 * grown(!deferred.is_empty()),
-            world.material_count as f64 * grown(!deferred.is_empty()),
+            world.nodes.len() as f64 * grown(near_quick),
+            world.material_count as f64 * grown(near_quick),
         ];
         let mut trees = vec![TreeDesc {
             root: 0,
@@ -1139,43 +1074,20 @@ impl Scene {
                 let far_params = |angle: f64| BuildParams {
                     depth: far_def.depth,
                     anchor_vox: [
-                        pos[0] as f64 / far_m + far_offset - corners[1][0] as f64,
-                        pos[1] as f64 / far_m - corners[1][1] as f64,
-                        pos[2] as f64 / far_m + far_offset - corners[1][2] as f64,
+                        pos[0] / far_m + far_offset - corners[1][0] as f64,
+                        pos[1] / far_m - corners[1][1] as f64,
+                        pos[2] / far_m + far_offset - corners[1][2] as f64,
                     ],
                     gen_angle: angle,
                     prefabs: None,
                 };
-                let mut far_quick = false;
-                let far_world = if near.voxels.has_edits() {
+                let (far_world, far_quick) = if near.voxels.has_edits() {
                     let world = voxel_engine::world::try_build_world(windowed(&far_src, corners[1]).as_ref(), &far_params(gen_angle), registry)
                         .map_err(|e| anyhow!("edited far world not built: {e}"))?;
                     report_world_hash("far", &world);
-                    world
+                    (world, false)
                 } else {
-                    match load_cached(&self.slot(opt, "far", gen_angle), "far") {
-                        Some(w) => w,
-                        None => match quick("far") {
-                            Some((full, coarse, quick_angle)) => {
-                                far_quick = true;
-                                deferred.push(Deferred {
-                                    kind: "far",
-                                    asked: full,
-                                    instead_of: Some(coarse.clone()),
-                                    source: far_terrain.clone(),
-                                    params: far_params(gen_angle),
-                                });
-                                cached_world(&Slot::Tag(coarse), "far", far_terrain.as_ref(), &far_params(quick_angle), registry)?
-                            }
-                            None => cached_world(
-                                &self.slot(opt, "far", gen_angle),
-                                "far",
-                                far_terrain.as_ref(),
-                                &far_params(gen_angle),
-                                registry,
-                            )?,
-                        },
-                    }
+                    self.procedural_tree(opt, "far", far_terrain, far_params(gen_angle), &mut deferred)?
                 };
                 room[0] += far_world.nodes.len() as f64 * grown(far_quick);
                 room[1] += far_world.material_count as f64 * grown(far_quick);
@@ -1630,7 +1542,7 @@ mod tests {
         assert_eq!(scene.frame().depth, 5);
         assert_eq!((scene.material("chalk"), scene.materials().len()), (Some(5), 6));
         assert_eq!(scene.content::<u32>().as_deref(), Some(&5));
-        assert_eq!(scene.content::<Option<[f32; 3]>>().as_deref(), Some(&None));
+        assert_eq!(scene.content::<Option<[f64; 3]>>().as_deref(), Some(&None));
         assert!(scene.content::<String>().is_none());
         // where a scene starts whose start says nothing more: the origin, looking along x
         assert_eq!(*scene.start(), Start { at: [0.0; 3], yaw_deg: 0.0, pitch_deg: 0.0, fov_deg: 60.0 });
@@ -1646,7 +1558,7 @@ mod tests {
         };
         let scene = open("", &over).unwrap();
         assert_eq!(scene.frame().depth, 4);
-        assert_eq!(scene.content::<Option<[f32; 3]>>().as_deref(), Some(&Some([1.0, 2.0, 3.0])));
+        assert_eq!(scene.content::<Option<[f64; 3]>>().as_deref(), Some(&Some([1.0, 2.0, 3.0])));
         assert_eq!(scene.notes(), &[Note("no layer \"data/base\" to put another in the place of".into())]);
 
         // a table handed over whole, and rows of materials beside it: one or the other

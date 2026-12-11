@@ -135,3 +135,60 @@ fn each_authored_boulder_parameter_decides_the_world_key() -> anyhow::Result<()>
     assert!(keys.insert(key(&scene)));
     Ok(())
 }
+
+#[test]
+fn cold_and_warm_worlds_match_for_every_forest_variant() -> anyhow::Result<()> {
+    use std::time::Instant;
+    use voxel_scene::OpenOptions;
+
+    let mut reg = Registry::core();
+    alpine::register(&mut reg);
+    let file = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?.scene("alpine");
+    let opt = OpenOptions {
+        cache_dir: std::env::temp_dir()
+            .join(format!("alpine-variant-cache-{}", std::process::id())),
+        gen_angle: 0.05,
+        quick: None,
+    };
+    let (x, z) = (30128., 30788.);
+    let y = AlpineSource::new(1337).height_m(x, z, 0.1).0 + 6.;
+    let over = Overrides {
+        anchor: Some([x, y, z]),
+        no_far: true,
+        ..Default::default()
+    };
+    let mut keys = std::collections::HashSet::new();
+    for name in ["default", "no-forest", "scene-forest", "no-placed"] {
+        let variant = || Variant {
+            depth: Some(5),
+            no_forest: name == "no-forest",
+            scene_forest: name == "scene-forest",
+            no_placed: name == "no-placed",
+            ..Default::default()
+        };
+        let scene = alpine::open(&file, &reg, over.clone(), variant())?;
+        let (path, key) = scene.cache_file(&opt, "near", opt.gen_angle);
+        assert!(keys.insert(key));
+        let start = Instant::now();
+        let cold = scene.build_voxels(&opt)?.world;
+        let cold_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert!(path.is_file());
+        let other = alpine::open(&file, &reg, over.clone(), variant())?;
+        let start = Instant::now();
+        let warm = other.build_voxels(&opt)?.world;
+        let warm_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(cold.material_count, warm.material_count);
+        assert_eq!(cold.nodes.len(), warm.nodes.len());
+        for (a, b) in cold.nodes.iter().zip(&warm.nodes) {
+            assert_eq!((a.mask, a.base, a.meta), (b.mask, b.base, b.meta));
+        }
+        assert_eq!(cold.materials_packed, warm.materials_packed);
+        assert_eq!(cold.normals_packed, warm.normals_packed);
+        eprintln!(
+            "{name}: key {key:016x}, {} nodes, cold {cold_ms:.2} ms, warm {warm_ms:.2} ms",
+            cold.nodes.len()
+        );
+    }
+    std::fs::remove_dir_all(opt.cache_dir)?;
+    Ok(())
+}

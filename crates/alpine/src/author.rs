@@ -81,16 +81,16 @@ const STORM_EMITTERS: [(&str, &str, &str, f32, f32); 3] = [
 ];
 
 /// The setting alone. Its effect definitions are shared with every variant.
-pub fn author(seed: i32, depth: u32, pos: Option<[f32; 3]>) -> Result<Layer> {
+pub fn author(seed: i32, depth: u32, pos: Option<[f64; 3]>) -> Result<Layer> {
     author_at_water(seed, depth, pos, LAKE_LEVEL_M)
 }
 
-pub fn author_at_water(seed: i32, depth: u32, pos: Option<[f32; 3]>, water_level_m: f64) -> Result<Layer> {
+pub fn author_at_water(seed: i32, depth: u32, pos: Option<[f64; 3]>, water_level_m: f64) -> Result<Layer> {
     ensure!((1..=12).contains(&depth), "a detailed tree {depth} levels deep");
     ensure!(water_level_m.is_finite(), "the water level must be finite");
     let source = AlpineSource::new(seed as u64).with_water_level(water_level_m);
     let at = match pos {
-        Some(p) => p.map(f64::from),
+        Some(p) => p,
         None => spawn(&source, depth),
     };
     ensure!(at.iter().all(|v| v.is_finite()), "the starting position must be finite");

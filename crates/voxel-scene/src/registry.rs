@@ -8,7 +8,6 @@
 
 use crate::file::{Fields, Layer};
 use crate::kinds::material_id;
-use crate::stack::Stage;
 use crate::world::{Bounds, WorldTransform};
 use voxel_ecs::ecs::Entity;
 use anyhow::{anyhow, Result};
@@ -200,24 +199,6 @@ pub struct CodeInfo {
     pub version: u32,
     /// A hash of its own source text: for the cache key and nothing else.
     pub fingerprint: u64,
-    /// A pack whose worlds were cached before scenes were files says here
-    /// what its world was asked for under, as text, so that those files
-    /// are still found (`None` from it: not one of those; the new key).
-    /// Gone when the pack's cached worlds have been built again under the
-    /// new key.
-    pub legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
-}
-
-/// Which built tree a cache tag is asked for.
-pub struct TagAsk {
-    /// The far tree's (else the detailed one's).
-    pub far: bool,
-    pub gen_angle: f64,
-    /// Where the world is built around, metres.
-    pub anchor: [f32; 3],
-    /// Where the detailed tree's corner stands in the far one, in the far
-    /// tree's voxels (x and z).
-    pub far_offset: f64,
 }
 
 /// The tree a generator is asked to answer for: one `layer` row is asked
@@ -286,7 +267,7 @@ pub struct Build<'a> {
     pub block: i64,
     /// Where the world is to be built around, if whoever opens the scene
     /// has said (`Overrides::anchor`).
-    pub anchor: Option<[f32; 3]>,
+    pub anchor: Option<[f64; 3]>,
     pub(crate) content: &'a [Arc<dyn Any + Send + Sync>],
 }
 

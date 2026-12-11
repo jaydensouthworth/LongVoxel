@@ -1,20 +1,14 @@
-//! The world cache: a built world on disk, so that starting the engine
-//! does not pay for generating it again.
-//!
-//! One file per kind of tree (near, far) and set of build parameters, and
-//! few of them: a world built by another version of the generator is
-//! written over, not kept beside the new one, and of the parameter sets
-//! used only the last [`KEEP`] are kept. (Until 2026-12 there was a file
-//! per generator version, each 1-4 GB, none ever reused or removed: 194 GB
-//! of them at the end.) The arrays are deflated, in pieces, on all cores.
+//! Compressed procedural worlds, retained per scene and tree kind.
+mod files;
+pub use files::slot_path;
 
 use crate::world::{GpuNode, World};
 use anyhow::{Context as _, Result};
 use rayon::prelude::*;
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const MAGIC: u64 = 0x4C56_5758_0008; // LVWX v7
+pub const FORMAT: u64 = 0x4C56_5758_0008;
 
 /// Files kept per kind of tree: the last sets of build parameters used.
 pub const KEEP: usize = 2;
@@ -22,64 +16,19 @@ pub const KEEP: usize = 2;
 /// deflated on its own, so that all cores can work at once).
 const PIECE: usize = 1 << 19;
 
-/// Fingerprint of the code that decides what a built world contains: the
-/// content generator, its noise, the tree builder and the material table.
-/// It is part of every cache key, so a world built by an older version of
-/// any of them is never loaded as if it were current. (A stale world looks
-/// plausible on its own and only shows up as streamed and fresh trees
-/// disagreeing in places the streamer never touched.)
-pub fn content_fingerprint() -> u64 {
+/// Engine code that decides the bytes in a built voxel tree.
+pub fn engine_fingerprint() -> u64 {
     const SOURCES: [&str; 4] = [
         include_str!("place.rs"),
         include_str!("world.rs"),
         include_str!("material.rs"),
         include_str!("source.rs"),
     ];
-    let mut h = 0xcbf2_9ce4_8422_2325u64; // FNV-1a
-    for src in SOURCES {
-        for b in src.bytes() {
-            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-fn fnv(key: &str) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for b in key.bytes() {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Where the world of `kind` ("near", "far") built with `params` is kept.
-/// (`params`: everything the build was asked for - but not the
-/// generator's version, which [`save`] and [`load`] are given apart: a
-/// newer generator's world takes the same file.)
-pub fn slot_path(kind: &str, params: &str) -> PathBuf {
-    PathBuf::from(format!(".cache/{kind}_{:016x}.lvw", fnv(params)))
-}
-
-/// What identifies a built world's content: the generator's version and
-/// what was asked of it.
-pub fn content_key(params: &str) -> u64 {
-    fnv(&format!("{:016x}|{params}", content_fingerprint()))
-}
-
-/// Files of the cache's older layout still on disk - how many, and their
-/// bytes in all. Nothing reads them any more; they are the user's to
-/// delete.
-pub fn legacy_files() -> (usize, u64) {
-    let Ok(dir) = std::fs::read_dir(".cache") else {
-        return (0, 0);
-    };
-    dir.flatten()
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with("world_") && n.ends_with(".bin")
-        })
-        .fold((0, 0), |(n, b), e| (n + 1, b + e.metadata().map_or(0, |m| m.len())))
+    static FINGERPRINT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        SOURCES.iter().flat_map(|source| source.bytes())
+            .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    });
+    *FINGERPRINT
 }
 
 fn deflate(bytes: &[u8]) -> Vec<u8> {
@@ -135,9 +84,9 @@ fn node_piece_back(src: [&[u8]; 3], nodes: &mut [GpuNode]) -> Result<()> {
 }
 
 /// Write `world` to `path`, in place of whatever is there, as the world
-/// `key` names (see [`content_key`]); then, of the files of its kind,
+/// `key` names. Of the files of its kind,
 /// remove all but the [`KEEP`] used last. Returns the file's size.
-pub fn save(world: &World, path: &PathBuf, key: u64) -> Result<u64> {
+pub fn save(world: &World, path: &Path, key: u64) -> Result<u64> {
     std::fs::create_dir_all(path.parent().context("no parent")?)?;
     let node_pieces: Vec<[Vec<u8>; 3]> = world.nodes.par_chunks(PIECE).map(node_piece).collect();
     let words = |v: &[u32]| -> Vec<Vec<u8>> {
@@ -145,11 +94,11 @@ pub fn save(world: &World, path: &PathBuf, key: u64) -> Result<u64> {
     };
     let (mat_pieces, normal_pieces) = (words(&world.materials_packed), words(&world.normals_packed));
 
-    let tmp = path.with_extension("tmp");
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    let (tmp, file) = files::Pending::new(path)?;
+    let mut f = std::io::BufWriter::new(file);
     let w64 = |f: &mut std::io::BufWriter<std::fs::File>, v: u64| f.write_all(&v.to_le_bytes());
     for v in [
-        MAGIC,
+        FORMAT,
         key,
         world.root_size_vox,
         world.nodes.len() as u64,
@@ -202,58 +151,7 @@ pub fn save(world: &World, path: &PathBuf, key: u64) -> Result<u64> {
     for p in mat_pieces.iter().chain(&normal_pieces) {
         f.write_all(p)?;
     }
-    let size = f.into_inner()?.metadata()?.len();
-    std::fs::rename(tmp, path)?;
-    keep_last(path);
-    Ok(size)
-}
-
-/// Of the cache files of `path`'s kind, remove all but the [`KEEP`] most
-/// lately written or read.
-fn keep_last(path: &PathBuf) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let Some(kind) = name.split('_').next() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut of_kind: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with(&format!("{kind}_")) && n.ends_with(".lvw")
-        })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    of_kind.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, old) in of_kind.into_iter().skip(KEEP) {
-        if std::fs::remove_file(&old).is_ok() {
-            log::info!("world cache: {} dropped (not among the last {KEEP} used)", old.display());
-        }
-    }
-    // (and what a save that was cut short left behind - a program closed
-    // while a world was being written in the background: no save takes
-    // ten minutes)
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let n = e.file_name();
-        let n = n.to_string_lossy();
-        let stale = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() > 600);
-        if n.starts_with(&format!("{kind}_")) && n.ends_with(".tmp") && stale {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    tmp.publish(f.into_inner()?, path)
 }
 
 /// A place in a file's bytes.
@@ -276,10 +174,12 @@ impl<'a> Cursor<'a> {
 
 /// Read the world `key` names from `path`. An error if the file is not
 /// there, or holds another world (an older generator's, say).
-pub fn load(path: &PathBuf, key: u64) -> Result<World> {
-    let bytes = std::fs::read(path)?;
+pub fn load(path: &Path, key: u64) -> Result<World> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
+    file.read_to_end(&mut bytes)?;
     let mut c = Cursor { bytes: &bytes, at: 0 };
-    anyhow::ensure!(c.u64()? == MAGIC, "not a world cache of this layout");
+    anyhow::ensure!(c.u64()? == FORMAT, "not a world cache of this layout");
     anyhow::ensure!(c.u64()? == key, "another world's cache");
     let root_size_vox = c.u64()?;
     let n_nodes = c.u64()? as usize;
@@ -342,9 +242,7 @@ pub fn load(path: &PathBuf, key: u64) -> Result<World> {
     let materials_packed = words(n_mats, &spans[np * 3..np * 3 + mp])?;
     let normals_packed = words(n_normals, &spans[np * 3 + mp..])?;
     // (read: among the last used)
-    if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
-        let _ = f.set_modified(std::time::SystemTime::now());
-    }
+    let _ = file.set_modified(std::time::SystemTime::now());
     Ok(World {
         nodes,
         materials_packed,
@@ -377,16 +275,17 @@ mod tests {
     }
 }
 
-/// A world to be built and put in the cache while the program runs on
-/// (`build_in_background`): its kind and what is asked of it, as for
-/// `slot_path`, and what `build_world` is to be given.
+/// A cache location and the value verified in its file header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub file: PathBuf,
+    pub key: u64,
+}
+
+/// Full procedural world to build after opening its coarse counterpart.
 pub struct Deferred {
     pub kind: &'static str,
-    pub asked: String,
-    /// What was asked of the coarser world the program began from
-    /// instead: once this one is in the cache that one is not wanted
-    /// again, and its file goes.
-    pub instead_of: Option<String>,
+    pub slot: Slot,
     pub source: std::sync::Arc<dyn crate::source::VoxelSource + Send + Sync>,
     pub params: crate::world::BuildParams,
 }
@@ -423,8 +322,8 @@ pub fn build_in_background(
                     }
                 };
                 let built = t.elapsed().as_secs_f32();
-                let file = slot_path(w.kind, &w.asked);
-                match save(&world, &file, content_key(&w.asked)) {
+                let file = &w.slot.file;
+                match save(&world, file, w.slot.key) {
                     Ok(bytes) => {
                         log::info!(
                             "{} world at full detail built in the background in {built:.0} s; cached as {} ({:.0} MB) for the next start",
@@ -432,9 +331,6 @@ pub fn build_in_background(
                             file.display(),
                             bytes as f64 / 1e6
                         );
-                        if let Some(coarse) = &w.instead_of {
-                            let _ = std::fs::remove_file(slot_path(w.kind, coarse));
-                        }
                     }
                     Err(e) => log::warn!("{} world cache save failed: {e}", w.kind),
                 }
