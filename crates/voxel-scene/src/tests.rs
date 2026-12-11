@@ -258,7 +258,7 @@ fn every_registered_kinds_default_goes_round() {
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, [
         "Transform", "Sun", "Air", "View", "Spawn", "Placed", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Light", "Emitter", "AudioEmitter",
-        "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
+        "Animated", "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
     assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "role", "soft", "sound", "world"]);
