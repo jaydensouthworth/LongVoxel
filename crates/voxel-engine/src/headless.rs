@@ -8,6 +8,7 @@ use crate::sheet::{SheetRenderer, SheetTile};
 use crate::particles::{ParticleFrame, ParticleRenderer};
 use crate::renderer::{PassTimes, TraceRenderer};
 use crate::types::FrameSetup;
+use crate::overlay::{Overlay, OverlayRenderer};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -30,6 +31,7 @@ pub struct HeadlessRenderer {
     /// The frame with its effects drawn over it, when it had any (the
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
+    hud: Option<OverlayRenderer>,
     overlaid: bool,
     frames: u64,
 }
@@ -69,16 +71,20 @@ fn overlay(
     frame: vk::Image,
     present: &Image,
     over: &OverFrame,
+    hud: Option<&OverlayRenderer>,
     dset: vk::DescriptorSet,
     parity: usize,
     mark: &dyn Fn(u32),
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-    if !over.any(parity) {
-        return;
+    let effects = over.any(parity);
+    let hud = hud.filter(|h| h.has_draws(0));
+    if !effects && hud.is_none() { return; }
+    if !effects { mark(3); }
+    if effects {
+        over.record_layer(d, cb, dset, parity);
+        mark(0);
     }
-    over.record_layer(d, cb, dset, parity);
-    mark(0);
     let layers = vk::ImageSubresourceLayers {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: 0,
@@ -117,7 +123,16 @@ fn overlay(
         offset: vk::Offset2D::default(),
         extent,
     };
-    over.record(d, cb, dset, parity, present.view, area, mark);
+    if effects { over.record(d, cb, dset, parity, present.view, area, mark); }
+    if let Some(hud) = hud {
+        if effects {
+            mark(3);
+            layout_change(d, cb, present.raw,
+                (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+                (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE));
+        }
+        hud.record(d, cb, present.view, area, 0);
+    }
     layout_change(
         d,
         cb,
@@ -163,6 +178,7 @@ impl HeadlessRenderer {
             sheet_material: 0,
             body_list: Vec::new(),
             present,
+            hud: None,
             overlaid: false,
             frames: 0,
         })
@@ -230,6 +246,16 @@ impl HeadlessRenderer {
         Ok(draws)
     }
 
+    /// Replace the overlay drawn after 3D rendering. The list can be reused
+    /// immediately. An empty list clears it, including on the next frame.
+    pub fn set_overlay(&mut self, gpu: &mut Gpu, list: &Overlay) -> Result<()> {
+        if self.hud.is_none() && !list.is_empty() {
+            self.hud = Some(OverlayRenderer::new(gpu, HDR, 1)?);
+        }
+        if let Some(hud) = &mut self.hud { hud.prepare(gpu, 0, list)?; }
+        Ok(())
+    }
+
     /// Render one frame, wait for it, and return its per-pass GPU times.
     /// Frames accumulate exactly as in the viewer (temporal resolve,
     /// lighting cache), so a run of them converges to a still.
@@ -247,7 +273,8 @@ impl HeadlessRenderer {
         self.inner.set_gases(gases);
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
-        self.overlaid = over.any(gas_parity);
+        let hud = self.hud.as_ref().filter(|h| h.has_draws(0));
+        self.overlaid = over.any(gas_parity) || hud.is_some();
         let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -262,7 +289,7 @@ impl HeadlessRenderer {
             });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
-                    overlay(d, cb, inner.output().raw, present, &over, inner.frame_set(parity), parity, mark)
+                    overlay(d, cb, inner.output().raw, present, &over, hud, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -304,7 +331,8 @@ impl HeadlessRenderer {
         self.inner.set_gases(gases);
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
-        self.overlaid = over.any(gas_parity);
+        let hud = self.hud.as_ref().filter(|h| h.has_draws(0));
+        self.overlaid = over.any(gas_parity) || hud.is_some();
         let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -323,7 +351,7 @@ impl HeadlessRenderer {
                 });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
-                    overlay(d, cb, inner.output().raw, present, &over, inner.frame_set(parity), parity, mark)
+                    overlay(d, cb, inner.output().raw, present, &over, hud, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -384,6 +412,7 @@ impl HeadlessRenderer {
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
+        if let Some(hud) = self.hud { hud.destroy(gpu); }
         self.particles.destroy(gpu);
         self.bodies.destroy(gpu);
         self.gas.destroy(gpu);

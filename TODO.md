@@ -249,7 +249,12 @@ that go with how threads fall.
    from the active scene layers. The private viewer selected a lantern
    through its parent and found a camera by stable ID. At 100,000 entities
    paging and rasterizing the list took 0.277 ms p99 on the CPU at 1×
-   display scale. General HUD and debug drawing remain open.
+   display scale. A game can draw text, translucent panels, screen lines
+   and world-space wire bounds over the finished scene. F3 shows frame
+   performance and point-light ranges in both Play and Edit. The private
+   window check toggled the HUD and resized the viewport. The Vulkan
+   pixel test covers blending, multiline text and removing overlays on
+   the next frame. [HUD and debug drawing](docs/overlay.md).
 
 **Characters and gameplay queries.** F6 switches the viewer to a walking
 character with gravity, jumping and sliding along walls. Its swept box

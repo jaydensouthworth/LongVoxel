@@ -36,6 +36,7 @@ pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> +
 
 pub struct ViewerConfig {
     pub walk_step_m: f64,
+    pub hud: bool,
     pub edit: bool,
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
@@ -202,6 +203,9 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
     let effects_version = scene.effects_version();
     let env_version = scene.env_version();
     let mut app = App {
+        hud_enabled: cfg.hud,
+        hud: None,
+        low_fps: None,
         cam: cfg.start_camera,
         cfg,
         scene,
@@ -279,6 +283,9 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
 }
 
 struct App {
+    hud_enabled: bool,
+    hud: Option<(crate::hud::Hud, voxel_engine::overlay::OverlayRenderer)>,
+    low_fps: Option<f32>,
     audio: voxel_audio::Player,
     /// The guided tour has the camera (until a key is pressed).
     tour_on: bool,
@@ -1044,6 +1051,21 @@ impl App {
             self.renderer.as_mut().unwrap().set_local_lights(self.gpu.as_mut().unwrap(), lamps)?;
             self.lamp_version = version;
         }
+        if self.hud_enabled {
+            let surface = &self.swap.as_ref().unwrap().surface;
+            let renderer = self.renderer.as_ref().unwrap();
+            let area = shown_area(renderer.width, renderer.height, surface.extent);
+            let size = [area.extent.width, area.extent.height];
+            let scale = self.window.as_ref().unwrap().scale_factor() as f32;
+            let gpu = self.gpu.as_mut().unwrap();
+            if self.hud.is_none() {
+                self.hud = Some((crate::hud::Hud::default(),
+                    voxel_engine::overlay::OverlayRenderer::new(gpu, surface.format, FRAMES_IN_FLIGHT)?));
+            }
+            let (hud, draw) = self.hud.as_mut().unwrap();
+            draw.set_format(gpu, surface.format)?;
+            draw.prepare(gpu, slot, hud.frame(&setup.camera, size, scale, lamps, self.low_fps))?;
+        }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let renderer = self.renderer.as_mut().unwrap();
@@ -1330,34 +1352,46 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, |mark| {
-                if !over.any(parity) {
-                    return;
+                if over.any(parity) {
+                    over.record_layer(d, cb, renderer.frame_set(parity), parity);
+                    mark(0);
+                    let to_draw = vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(shown.1)
+                        .src_access_mask(shown.2)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(
+                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        )
+                        .old_layout(shown.0)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(swap_img)
+                        .subresource_range(COLOR_SUBRANGE);
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default()
+                            .image_memory_barriers(std::slice::from_ref(&to_draw)),
+                    );
+                    over.record(d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize], shown_at, mark);
+                    shown = (
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    );
                 }
-                over.record_layer(d, cb, renderer.frame_set(parity), parity);
-                mark(0);
-                let to_draw = vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(shown.1)
-                    .src_access_mask(shown.2)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_access_mask(
-                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    )
-                    .old_layout(shown.0)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .image(swap_img)
-                    .subresource_range(COLOR_SUBRANGE);
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default()
-                        .image_memory_barriers(std::slice::from_ref(&to_draw)),
-                );
-                over.record(d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize], shown_at, mark);
-                shown = (
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                );
+                if self.hud_enabled {
+                    mark(3);
+                    let barrier = vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(shown.1).src_access_mask(shown.2)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(shown.0).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(swap_img).subresource_range(COLOR_SUBRANGE);
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&[barrier]));
+                    self.hud.as_ref().unwrap().1.record(d, cb, swap.surface.views[img_idx as usize], shown_at, slot);
+                    shown = (vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+                }
             });
             if self.editor.active || self.editor.graphics_open() {
                 let to_ui = vk::ImageMemoryBarrier2::default()
@@ -1645,6 +1679,7 @@ impl App {
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
             let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
+            self.low_fps = Some(p99.recip());
             let p999 = sorted[((sorted.len() as f32 * 0.999) as usize).min(sorted.len() - 1)];
             log::info!(
                 "{} frames: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps | pos {:.0},{:.0},{:.0} speed {:.0} m/s",
@@ -1785,6 +1820,7 @@ impl App {
         }
         if let Some(gpu) = &mut self.gpu {
             self.editor.destroy(gpu);
+            if let Some((_, hud)) = self.hud.take() { hud.destroy(gpu); }
         }
         self.frames.clear();
         self.destroy_swapchain();
@@ -1871,7 +1907,7 @@ impl App {
             else { self.set_locked(true); }
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
-        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
+        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F3 shows the HUD and light ranges, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
         Ok(())
     }
 }
@@ -1906,6 +1942,10 @@ impl ApplicationHandler for App {
                                 if !event.repeat {
                                     if let Some(action) = self.editor.graphics_key(code) { self.graphics_action(action); }
                                 }
+                                return;
+                            }
+                            if self.editor.active && code == KeyCode::F3 && !self.editor.graphics_open() {
+                                if !event.repeat { self.hud_enabled = !self.hud_enabled; }
                                 return;
                             }
                             if self.editor.active && code == KeyCode::F2 {
@@ -1964,6 +2004,7 @@ impl ApplicationHandler for App {
                             }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
+                                KeyCode::F3 if !event.repeat => self.hud_enabled = !self.hud_enabled,
                                 KeyCode::F2 if !event.repeat => {
                                     if let Err(e) = self.open_graphics() { log::warn!("graphics settings: {e:#}"); }
                                 }

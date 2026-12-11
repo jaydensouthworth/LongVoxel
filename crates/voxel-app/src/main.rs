@@ -14,6 +14,7 @@ mod scene_sim;
 #[cfg(test)]
 mod session_test;
 mod viewer;
+mod hud;
 mod viewer_tools;
 
 // The streamer builds what it generates as small heap blocks on a dozen
@@ -119,6 +120,7 @@ struct Args {
     tour_stop: Option<usize>,
     /// Leave out what the scene draws besides voxels (particles).
     no_effects: bool,
+    hud: bool,
     /// The scene's ground alone, without what it places over it.
     no_placed: bool,
     no_forest: bool,
@@ -274,6 +276,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         tour: false,
         tour_stop: None,
         no_effects: false,
+        hud: false,
         no_placed: false,
         no_forest: false,
         scene_forest: false,
@@ -384,6 +387,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--path" => a.path = Some(val()),
             "--flicker" => a.flicker = val().parse().unwrap(),
             "--no-stream" => a.no_stream = true,
+            "--hud" => a.hud = true,
             "--no-effects" => a.no_effects = true,
             "--no-placed" => a.no_placed = true,
             "--no-forest" => a.no_forest = true,
@@ -531,6 +535,7 @@ fn steady(times: &[PassTimes]) -> PassTimes {
         shade: m(|t| t.shade),
         resolve: m(|t| t.resolve),
         effects: m(|t| t.effects),
+        hud: m(|t| t.hud),
         effects_parts: [m(|t| t.effects_parts[0]), m(|t| t.effects_parts[1]), m(|t| t.effects_parts[2])],
         trace_parts: [
             m(|t| t.trace_parts[0]),
@@ -3630,6 +3635,7 @@ fn main() -> Result<()> {
             live,
             viewer::ViewerConfig {
                 walk_step_m: args.walk_step_m,
+                hud: args.hud,
                 edit: args.edit,
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
@@ -4009,7 +4015,8 @@ fn main() -> Result<()> {
     // moves on is what shows of it in a picture traced sparsely)
     let sim_every: u32 = std::env::var("LV_SIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let dig_then = args.dig_then.clone();
-    let mut frame = |live: &mut Live, renderer: &mut HeadlessRenderer, camera: Camera| -> Result<PassTimes> {
+    let mut hud = args.hud.then(hud::Hud::default);
+    let mut frame = |live: &mut Live, renderer: &mut HeadlessRenderer, gpu: &mut Gpu, camera: Camera| -> Result<PassTimes> {
         frames_made += 1;
         if frames_made > sim_after {
             for (effect, at, scale) in bursts.drain(..) {
@@ -4073,13 +4080,20 @@ fn main() -> Result<()> {
             renderer.set_gases(std::mem::take(&mut live.gases));
             renderer.set_sheets(std::mem::take(&mut live.sheets));
         }
-        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup)
+        if let Some(hud) = &mut hud {
+            let size = [renderer.inner.width, renderer.inner.height];
+            renderer.set_overlay(gpu, hud.frame(&camera, size, 1., scene.local_lights().1, None))?;
+        }
+        renderer.render_streamed(gpu, &mut gpu_world, &writes, &setup)
     };
 
     if !replay.is_empty() {
         for (i, (camera, clr)) in replay.iter().enumerate() {
             let mut setup = setup_for(*camera, live.streamer());
             setup.clearance_vox = *clr;
+            if let Some(overlay) = &mut hud {
+                renderer.set_overlay(&mut gpu, overlay.frame(camera, [args.width, args.height], 1., scene.local_lights().1, None))?;
+            }
             let t = renderer.render_streamed(&gpu, &mut gpu_world, &[], &setup)?;
             log::info!(
                 "replay frame {i}: pos {:?} yaw {:.4} pitch {:.4} clearance {:.2} -> trace {:.2} ms (total {:.2})",
@@ -4098,7 +4112,7 @@ fn main() -> Result<()> {
             };
             let mut times = Vec::new();
             for _ in 0..32 {
-                times.push(frame(&mut live, &mut renderer, camera)?);
+                times.push(frame(&mut live, &mut renderer, &mut gpu, camera)?);
             }
             let s = steady(&times);
             log::info!(
@@ -4164,7 +4178,7 @@ fn main() -> Result<()> {
             let mut held = 0u32;
             let limit = fixed.unwrap_or(60_000);
             while held < limit {
-                frame(&mut live, &mut renderer, camera)?;
+                frame(&mut live, &mut renderer, &mut gpu, camera)?;
                 held += 1;
                 if fixed.is_none() && held % 3000 == 0 && live.streamer().settled() {
                     break;
@@ -4228,7 +4242,7 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
             }
-            times.push(frame(&mut live, &mut renderer, camera)?);
+            times.push(frame(&mut live, &mut renderer, &mut gpu, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
             if frame_times_path.is_some() {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -4375,7 +4389,7 @@ fn main() -> Result<()> {
             // costs on screen.
             live.streamer().pause(true);
             for _ in 0..300 {
-                frame(&mut live, &mut renderer, camera)?;
+                frame(&mut live, &mut renderer, &mut gpu, camera)?;
             }
             let px = renderer.read_pixels(&gpu)?;
             save_png(std::path::Path::new(&frozen), args.width, args.height, &px)?;
@@ -4388,18 +4402,18 @@ fn main() -> Result<()> {
             let t0 = std::time::Instant::now();
             let mut extra = 0;
             while !live.streamer().settled() {
-                frame(&mut live, &mut renderer, camera)?;
+                frame(&mut live, &mut renderer, &mut gpu, camera)?;
                 extra += 1;
             }
             for _ in 0..240 {
-                frame(&mut live, &mut renderer, camera)?;
+                frame(&mut live, &mut renderer, &mut gpu, camera)?;
             }
             if std::env::var_os("LV_REST_COST").is_some() {
                 // diagnostic: what a frame costs at rest in the tree as
                 // streaming has left it (tools/measure/long_flight.sh)
                 let mut ts = Vec::new();
                 for _ in 0..300 {
-                    ts.push(frame(&mut live, &mut renderer, camera)?);
+                    ts.push(frame(&mut live, &mut renderer, &mut gpu, camera)?);
                 }
                 let m = steady(&ts);
                 log::info!(
@@ -4518,8 +4532,13 @@ fn main() -> Result<()> {
             log::info!(
                 "of effects: the gases' picture {:.3} ms (p99 {:.3}), bodies {:.3}, the gases laid over the frame {:.3} (p99 {:.3}), particles {:.3}",
                 s.effects_parts[0], worst(0), s.effects_parts[1], s.effects_parts[2], worst(2),
-                (s.effects - s.effects_parts.iter().sum::<f64>()).max(0.0)
+                (s.effects - s.effects_parts.iter().sum::<f64>() - s.hud).max(0.0)
             );
+        }
+        if args.hud {
+            let mut costs: Vec<_> = times[times.len() / 2..].iter().map(|t| t.hud).collect();
+            costs.sort_by(f64::total_cmp);
+            log::info!("HUD GPU {:.3} ms median, {:.3} ms p99", s.hud, costs[(costs.len() * 99 / 100).min(costs.len() - 1)]);
         }
         if let Ok(path) = std::env::var("LV_DUMP_TIMES") {
             // diagnostic: per-frame pass times, one line a frame
@@ -4600,7 +4619,7 @@ fn main() -> Result<()> {
             let mut before: Option<Vec<u8>> = None;
             for k in 0..args.flicker {
                 let camera = moving.map_or(camera, |p| path_camera(cam, p, args.frames + k));
-                frame(&mut live, &mut renderer, camera)?;
+                frame(&mut live, &mut renderer, &mut gpu, camera)?;
                 let cur = renderer.read_pixels(&gpu)?;
                 if moving.is_some() {
                     if let Some(b0) = &before {

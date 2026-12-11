@@ -11,6 +11,7 @@ pub mod gpu_world;
 pub mod headless;
 pub mod local_light;
 pub mod material;
+pub mod overlay;
 pub mod particles;
 pub mod place;
 pub mod ray;
@@ -23,6 +24,8 @@ pub mod world;
 
 /// Embedded SPIR-V binaries compiled by build.rs.
 pub mod shaders {
+    pub const OVERLAY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
+    pub const OVERLAY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
     pub const TRACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trace.comp.spv"));
     pub const BEAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/beam.comp.spv"));
     pub const DEPTHPYR: &[u8] =

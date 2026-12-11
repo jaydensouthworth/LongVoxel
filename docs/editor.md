@@ -65,6 +65,8 @@ For a selected placed model, click **Move**, **Rotate** or **Scale** in the insp
 
 ## Graphics settings
 
+Press **F3** to show frame performance and light ranges in Play or Edit. [HUD and debug drawing](overlay.md).
+
 Press **F2** in play or edit mode. Click the arrows beside a setting to change it immediately. On the keyboard, use Up and Down to select a row and Left and Right to change it. **Esc** or **F2** closes the panel. **Save for next launch** writes the displayed choices to your user configuration. Closing without saving keeps them for the current session. In play mode, a project binding on F2 takes precedence. The panel is also available from edit mode.
 
 **Pixels traced per frame** selects every pixel, a fixed fraction from 1/2 to 1/16, or adaptive tracing. Adaptive tracing adjusts between 1/4, 1/8 and 1/16 using measured frame times. Its fps target is adjustable in steps of ten. **Presentation** requests uncapped output, Mailbox or VSync. The panel shows the active Vulkan mode. Uncapped tries Immediate, then Mailbox, then FIFO. Mailbox falls back to FIFO when the display requires it. **Window** switches between windowed and borderless fullscreen.

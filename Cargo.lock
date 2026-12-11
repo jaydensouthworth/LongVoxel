@@ -1805,6 +1805,7 @@ version = "0.1.0"
 name = "voxel-engine"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "ash",
  "bytemuck",

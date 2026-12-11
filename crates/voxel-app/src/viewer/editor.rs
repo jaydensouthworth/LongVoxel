@@ -26,9 +26,7 @@ const MARK_PIXELS: usize = 1024;
 const SELECT_M: f64 = 512.0;
 const ACCENT: [u8; 3] = [255, 199, 107];
 static FONT: LazyLock<FontRef> = LazyLock::new(|| {
-    FontRef::try_from_slice(include_bytes!(
-        "../../assets/fonts/AtkinsonHyperlegibleNext.ttf"
-    ))
+    FontRef::try_from_slice(voxel_engine::overlay::DEFAULT_FONT)
     .expect("editor font")
 });
 

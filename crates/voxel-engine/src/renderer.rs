@@ -40,6 +40,8 @@ const UBO_SLOT: u64 = 4096;
 // a write past the buffer's end)
 const _: () = assert!(std::mem::size_of::<FrameParams>() as u64 <= UBO_SLOT);
 const TIMESTAMPS: u32 = 19;
+// The last query is written only when the application draws a HUD.
+const HUD_TIMESTAMP: u32 = TIMESTAMPS;
 /// Levels of the min-depth pyramid (2 px .. 256 px blocks); must match
 /// PYR_LEVELS in depthpyr.glsl.
 const PYR_LEVELS: u32 = 8;
@@ -149,10 +151,12 @@ pub struct PassTimes {
     /// What is drawn over the frame once it is resolved (bodies, gases,
     /// particles).
     pub effects: f64,
+    /// Portion of effects spent compositing the application HUD.
+    pub hud: f64,
     /// The parts of `effects` that come first, for whoever drew them to
     /// have said where each ends (`timed_effects`): as `gas::OverFrame`
     /// draws, the gases' picture, the bodies, the gases laid over the
-    /// frame - and the rest of `effects` is the particles.
+    /// frame - and the remaining time after subtracting `hud` is particles.
     pub effects_parts: [f64; 3],
     /// The parts of `trace`, for diagnosis: the list of holes; what runs
     /// beside the rays; the walk of the pattern's rays; the holes' rays
@@ -280,6 +284,7 @@ pub struct TraceRenderer {
     resolve_pipeline: vk::Pipeline,
     resolve_body_pipeline: vk::Pipeline,
     query_pools: [vk::QueryPool; 2],
+    hud_timed: [std::sync::atomic::AtomicBool; 2],
     initialized: bool,
     frame_index: u64,
     last_parity: usize,
@@ -866,7 +871,7 @@ impl TraceRenderer {
                 *qp = gpu.device.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
                         .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(TIMESTAMPS),
+                        .query_count(TIMESTAMPS + 1),
                     None,
                 )?;
             }
@@ -940,6 +945,7 @@ impl TraceRenderer {
                 resolve_pipeline,
                 resolve_body_pipeline,
                 query_pools,
+                hud_timed: Default::default(),
                 initialized: false,
                 frame_index: 0,
                 last_parity: 0,
@@ -1168,7 +1174,7 @@ impl TraceRenderer {
     /// frame's times are not complete until it has been. `draw` is given
     /// what to call where the first, the second and the third part of
     /// what it draws ends (0, 1, 2; see `PassTimes::effects_parts`) - or
-    /// not to call.
+    /// not to call. Mark 3 begins an optional HUD pass which ends with the draw.
     pub fn timed_effects(
         &self,
         d: &ash::Device,
@@ -1180,7 +1186,7 @@ impl TraceRenderer {
         let qp = self.query_pools[parity];
         let said = std::cell::Cell::new(0u32);
         let mark = |part: u32| {
-            if timed && part < 3 && said.get() >> part & 1 == 0 {
+            if timed && part <= 3 && said.get() >> part & 1 == 0 {
                 said.set(said.get() | 1 << part);
                 unsafe { d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 16 + part) };
             }
@@ -1190,6 +1196,7 @@ impl TraceRenderer {
                 d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 9);
             }
             draw(&mark);
+            self.hud_timed[parity].store(said.get() & (1 << 3) != 0, std::sync::atomic::Ordering::Relaxed);
             // (a part nobody said the end of ended here, or where the
             // next one did)
             for part in (0..3).rev() {
@@ -1755,7 +1762,7 @@ impl TraceRenderer {
         unsafe {
             let qp = self.query_pools[parity];
             if timed {
-                d.cmd_reset_query_pool(cb, qp, 0, TIMESTAMPS);
+                d.cmd_reset_query_pool(cb, qp, 0, TIMESTAMPS + 1);
             }
             let stamp = |i: u32| {
                 if timed {
@@ -2238,14 +2245,16 @@ impl TraceRenderer {
     /// `wait` blocks until the results exist; otherwise returns None when
     /// the frame has not finished.
     pub fn read_times(&self, gpu: &Gpu, parity: usize, wait: bool) -> Result<Option<PassTimes>> {
-        let mut stamps = [0u64; TIMESTAMPS as usize];
+        let hud_timed = self.hud_timed[parity].load(std::sync::atomic::Ordering::Relaxed);
+        let mut stamps = [0u64; TIMESTAMPS as usize + 1];
+        let count = TIMESTAMPS as usize + usize::from(hud_timed);
         let mut flags = vk::QueryResultFlags::TYPE_64;
         if wait {
             flags |= vk::QueryResultFlags::WAIT;
         }
         let r = unsafe {
             gpu.device
-                .get_query_pool_results(self.query_pools[parity], 0, &mut stamps, flags)
+                .get_query_pool_results(self.query_pools[parity], 0, &mut stamps[..count], flags)
         };
         match r {
             Ok(()) => {}
@@ -2265,12 +2274,14 @@ impl TraceRenderer {
             shade: ms(5, 6),
             resolve: ms(6, 7),
             effects: ms(9, 10),
+            hud: if hud_timed { ms(HUD_TIMESTAMP as usize, 10) } else { 0. },
             effects_parts: {
                 // (ends that were all said at once, after the last part,
                 // are in the order 2, 1, 0: a part is never less than
                 // nothing)
                 let ends = [stamps[16], stamps[17], stamps[18]];
-                let at = |k: usize| ends[k..].iter().copied().min().unwrap_or(stamps[10]);
+                let end = if hud_timed { stamps[HUD_TIMESTAMP as usize] } else { stamps[10] };
+                let at = |k: usize| ends[k..].iter().copied().min().unwrap_or(end).min(end);
                 let span = |a: u64, b: u64| b.saturating_sub(a) as f64 * period / 1e6;
                 [span(stamps[9], at(0)), span(at(0), at(1)), span(at(1), at(2))]
             },
