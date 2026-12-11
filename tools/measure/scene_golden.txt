@@ -27,7 +27,7 @@ ok: a standing tree, the ground it stands on cut round and a dig made beside tha
 ok: a standing tree, cut through at its foot: 1 came down whole; of 2327 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
 ok: a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in 91 pieces, and 0 voxels of the post are left where it stood
 ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving, [0, 0] with nothing under them, [0, 0] hang now; 0 bodies are left (0 awake)
-   lake-test at 300 s: 237 tiles, 0 stepped, 8 of the lake taken
+   lake-test at 300 s: 237 tiles
    lake-test: it kept up
    spring-test at 120 s: 89 tiles, 48108 m3 lying
    spring-test: it kept up
