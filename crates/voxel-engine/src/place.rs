@@ -124,6 +124,8 @@ impl Placements for PlacementList {
 }
 
 mod list;
+mod lvm;
+mod transform;
 pub use list::{ListLayer, VoxelBox};
 
 #[cfg(test)]
@@ -147,7 +149,12 @@ impl VoxelModel {
     /// `block` voxels: `voxel(x, y, z)` says what each is made of (0:
     /// nothing).
     pub fn from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Self {
-        let mut vox = Vec::with_capacity(grid_len(size, block).expect("valid generated model dimensions"));
+        Self::try_from_fn(size, block, voxel).expect("valid generated model dimensions")
+    }
+
+    pub fn try_from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Result<Self> {
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(grid_len(size, block)?).context("allocating model grid")?;
         for z in 0..size[2] {
             for y in 0..size[1] {
                 for x in 0..size[0] {
@@ -155,7 +162,7 @@ impl VoxelModel {
                 }
             }
         }
-        Self::from_voxels(size, block, vox).expect("complete generated model grid")
+        Self::from_voxels(size, block, vox)
     }
 
     /// Import x-fastest material bytes. Zero is empty; every other material ID
@@ -173,6 +180,18 @@ impl VoxelModel {
     /// The bytes of the exact grid, without instance-block padding.
     pub fn voxels(&self) -> &[u8] {
         &self.vox
+    }
+
+    /// Resample a uniform scale at voxel centres and scale the authored pivot.
+    pub fn scaled(&self, scale: f32) -> Result<Self> {
+        let factor = f64::from(scale);
+        ensure!(factor.is_finite() && factor > 0., "model scale must be finite and positive");
+        let size = self.size.map(|n| (n as f64 * factor).round().max(1.));
+        ensure!(size.iter().all(|&n| n <= f64::from(u32::MAX)), "scaled model dimensions exceed grid coordinates");
+        Self::try_from_fn(size.map(|n| n as u32), self.block, |x, y, z| {
+            let local = [x, y, z].map(|v| ((f64::from(v) + 0.5) / factor).floor() as i64);
+            self.at([0, 1, 2].map(|a| local[a].min(self.size[a] - 1)))
+        })?.with_pivot(self.pivot.map(|x| x * factor))
     }
 
     /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.

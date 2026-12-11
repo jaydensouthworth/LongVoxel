@@ -171,3 +171,20 @@ fn invalid_model_sizes_and_metadata_fail_before_allocation_or_sampling() {
     assert!(VoxelModel::bake(&Malformed([1; 3], Some(grid)), 16).is_err());
     assert!(VoxelModel::bake(&Malformed([2; 3], Some(grid)), 64).is_err());
 }
+
+#[test]
+fn arbitrary_turn_stays_on_the_world_lattice_about_an_offset_pivot() {
+    let m = VoxelModel::from_fn([1, 2, 9], 16, |_, y, z| if y == 1 && z == 8 { 211 } else { 3 })
+        .with_pivot([0.125, 0., 1.25]).unwrap();
+    let q = glam::Quat::from_rotation_y(0.63) * glam::Quat::from_rotation_x(0.27);
+    let phase = [0.3, 0.125, 0.875];
+    let turned = m.transformed(q, 1.5, phase).unwrap();
+    let corner = [0, 1, 2].map(|a| phase[a] - turned.pivot[a]);
+    assert!(corner.iter().all(|v| (v - v.round()).abs() < 1e-12));
+    let p = glam::DVec3::from_array([0.5, 1.5, 8.5]) - glam::DVec3::from_array(m.pivot);
+    let end = (q.as_dquat().normalize() * (p * 1.5) + glam::DVec3::from_array(turned.pivot)).floor().as_i64vec3().to_array();
+    assert_eq!(turned.at(end), 211);
+    assert_eq!(turned.at([0; 3]), 0);
+    assert_ne!(turned.grid().size, m.grid().size);
+    assert!(turned.voxels().contains(&211));
+}
