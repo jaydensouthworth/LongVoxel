@@ -1447,7 +1447,7 @@ impl SessionVoxels {
     /// and play voxels over a procedural cache. The base and session may
     /// both contribute in the same region.
     pub fn regions(&self) -> Vec<([i64; 3], [i64; 3])> {
-        let mut regions = self.authored.read(EditLayer::regions);
+        let mut regions = self.authored_layers().flat_map(|layer| layer.read(EditLayer::regions)).collect::<Vec<_>>();
         if let Some(session) = self.session.read().unwrap().as_ref() {
             regions.extend(session.read(EditLayer::regions));
         }
@@ -1531,8 +1531,10 @@ mod tests {
         let stream = SessionVoxels::from_layers(Arc::new(Ground), vec![(lower, false, false), (upper, false, false)]);
         assert!(stream.written_at([3,4,5]) && stream.written_at([7,8,9]));
         assert!(!stream.written_at([3,4,6]));
+        assert_eq!(stream.regions(), vec![([3,4,5], [3,4,5]), ([7,8,9], [7,8,9])]);
         stream.begin();
         stream.edits().edit(|l| l.set([3,4,6], 0));
+        assert!(stream.regions().contains(&([3,4,6], [3,4,6])));
         assert!(stream.written_at([3,4,6]));
         stream.end();
         assert!(!stream.written_at([3,4,6]) && stream.written_at([3,4,5]));
