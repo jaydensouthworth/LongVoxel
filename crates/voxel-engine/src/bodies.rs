@@ -76,7 +76,7 @@ pub const PREFAB_BASE: u32 = 0x8000;
 
 pub struct BodyRenderer {
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pipeline: LightingPipelines,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
@@ -85,7 +85,8 @@ pub struct BodyRenderer {
     bounds: bounds::Bounds,
     bounds_buffer: Buffer,
     bounds_count: [u32; 2],
-    reflected_shade: vk::Pipeline,
+    reflected_shade: LightingPipelines,
+    point_lights: [bool; 2],
     /// The world's prefabs, for bodies that are one (body_common.glsl).
     prefabs: Buffer,
     /// This frame's bodies and last frame's (two frames may be in flight).
@@ -127,10 +128,51 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
+/// Separate pipelines keep the local-light BVH walk out of the instructions
+/// and register allocation of sunlight-only scenes.
+struct LightingPipelines([vk::Pipeline; 2]);
+
+impl LightingPipelines {
+    fn new(
+        device: &ash::Device,
+        mut create: impl FnMut(&vk::SpecializationInfo) -> Result<vk::Pipeline>,
+    ) -> Result<Self> {
+        let entries = [vk::SpecializationMapEntry::default().constant_id(2).size(4)];
+        let mut variant = |lit: u32| {
+            let data = lit.to_ne_bytes();
+            create(&vk::SpecializationInfo::default().map_entries(&entries).data(&data))
+        };
+        let sun = variant(0)?;
+        match variant(1) {
+            Ok(point) => Ok(Self([sun, point])),
+            Err(e) => {
+                unsafe { device.destroy_pipeline(sun, None); }
+                Err(e)
+            }
+        }
+    }
+
+    fn get(&self, point_lights: bool) -> vk::Pipeline {
+        self.0[usize::from(point_lights)]
+    }
+
+    fn destroy(self, device: &ash::Device) {
+        for pipeline in self.0 {
+            unsafe { device.destroy_pipeline(pipeline, None) }
+        }
+    }
+}
+
 impl BodyRenderer {
-    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format) -> Result<vk::Pipeline> {
+    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format) -> Result<LightingPipelines> {
         let d = &gpu.device;
-        gpu.surface_pipeline(if gpu.coarse_shading { crate::shaders::BODY_VERT_COARSE } else { crate::shaders::BODY_VERT }, crate::shaders::BODY_FRAG, |stages| unsafe {
+        let vertex = if gpu.coarse_shading {
+            crate::shaders::BODY_VERT_COARSE
+        } else {
+            crate::shaders::BODY_VERT
+        };
+        LightingPipelines::new(d, |spec| gpu.surface_pipeline(vertex, crate::shaders::BODY_FRAG, |stages| unsafe {
+            let stages = [stages[0], stages[1].specialization_info(spec)];
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly =
                 vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -161,7 +203,7 @@ impl BodyRenderer {
                 .fragment_size(vk::Extent2D { width: 1, height: 1 })
                 .combiner_ops([vk::FragmentShadingRateCombinerOpKHR::REPLACE, vk::FragmentShadingRateCombinerOpKHR::KEEP]);
             let mut info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(stages)
+                .stages(&stages)
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&assembly)
                 .viewport_state(&viewport)
@@ -176,13 +218,13 @@ impl BodyRenderer {
                 info = info.push_next(&mut rate);
             }
             d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-        })
+        }))
     }
 
     /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
     pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
         let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format)?;
-        unsafe { gpu.device.destroy_pipeline(std::mem::replace(&mut self.pipeline, next), None); }
+        std::mem::replace(&mut self.pipeline, next).destroy(&gpu.device);
         Ok(())
     }
 
@@ -284,24 +326,28 @@ impl BodyRenderer {
             )?;
             let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
             let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format)?;
-            let compute = |code: &[u8]| -> Result<vk::Pipeline> {
+            let compute = |code: &[u8], spec: Option<&vk::SpecializationInfo>| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(code)?;
-                let stage = vk::PipelineShaderStageCreateInfo::default()
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(entry);
+                if let Some(spec) = spec {
+                    stage = stage.specialization_info(spec);
+                }
                 let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
                 let pipelines = d.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
                 d.destroy_shader_module(module, None);
                 Ok(pipelines.map_err(|(_, error)| error)?[0])
             };
-            let light_pipeline = compute(crate::shaders::BODY_LIGHT)?;
-            let reflected_shade = compute(crate::shaders::SHADE_BODIES)?;
+            let light_pipeline = compute(crate::shaders::BODY_LIGHT, None)?;
+            let reflected_shade = LightingPipelines::new(d, |spec| compute(crate::shaders::SHADE_BODIES, Some(spec)))?;
             Ok(Self {
                 bounds: bounds::Bounds::default(),
                 bounds_buffer,
                 bounds_count: [0; 2],
                 reflected_shade,
+                point_lights: [true; 2],
                 layout,
                 pipeline,
                 set_layout,
@@ -431,6 +477,19 @@ impl BodyRenderer {
         self.upload_with_sun(parity, cam, bodies, None)
     }
 
+    /// Use the same light set as the frame that will shade these instances.
+    pub fn upload_for_scene(
+        &mut self,
+        renderer: &crate::renderer::TraceRenderer,
+        cam: [f64; 3],
+        bodies: &[BodyInstance],
+    ) -> u32 {
+        let parity = renderer.next_parity();
+        let count = self.upload_with_sun(parity, cam, bodies, Some(renderer.environment().sun_dir));
+        self.point_lights[parity] = renderer.has_point_lights();
+        count
+    }
+
     /// Upload the frame's bodies using the renderer's sun direction to reject
     /// bodies that cannot shadow one another. With no direction the shaders
     /// query the full hierarchy using the actual frame uniform.
@@ -441,6 +500,7 @@ impl BodyRenderer {
         bodies: &[BodyInstance],
         sun: Option<glam::Vec3>,
     ) -> u32 {
+        self.point_lights[parity] = true; // Unspecified lights use the general pipeline.
         // Nearest first (and, of more than there is room for, the
         // nearest): a body behind one drawn already has its pixels given
         // up before they are worked out (body.vert).
@@ -526,7 +586,7 @@ impl BodyRenderer {
             (parity * MAX_BODIES) as u32,
         ];
         unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.reflected_shade);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.reflected_shade.get(self.point_lights[parity]));
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[frame, self.set], &[]);
             d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(0, 0)));
             d.cmd_dispatch(cb, extent[0].div_ceil(16), extent[1].div_ceil(8), 1);
@@ -707,7 +767,7 @@ impl BodyRenderer {
                 }],
             );
             d.cmd_set_scissor(cb, 0, &[area]);
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline.get(self.point_lights[parity]));
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
             let pass = [
                 area.extent.width as f32,
@@ -740,9 +800,9 @@ impl BodyRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         unsafe {
-            gpu.device.destroy_pipeline(self.pipeline, None);
+            self.pipeline.destroy(&gpu.device);
             gpu.device.destroy_pipeline(self.light_pipeline, None);
-            gpu.device.destroy_pipeline(self.reflected_shade, None);
+            self.reflected_shade.destroy(&gpu.device);
             gpu.device.destroy_pipeline_layout(self.layout, None);
             gpu.device.destroy_descriptor_pool(self.pool, None);
             gpu.device.destroy_descriptor_set_layout(self.set_layout, None);

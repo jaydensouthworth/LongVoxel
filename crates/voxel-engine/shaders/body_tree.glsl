@@ -23,26 +23,45 @@ bool intersectOpaqueBody(BodyInst b, vec3 origin, vec3 dir, float limit,
     return marchBody(m, dims, ro, rl, li, from, b, face, t, at, mat, true) && t * VOXEL_M < limit;
 }
 
+bool bodyBlocksRay(vec3 origin, vec3 dir, float limit, uint skipBody) {
+    vec3 inv = 1. / nonzero(dir);
+    for (uint i = 0u; i < pp.nodeCount;) {
+        BodyBounds node = bounds[pp.nodeBase + i];
+        vec2 interval = rayInterval(origin, inv, node.lo, node.hi);
+        if (interval.y < max(interval.x, 0.) || interval.x >= limit) {
+            i = node.end;
+            continue;
+        }
+        i++;
+        if (node.body == 0xFFFFFFFFu || node.body == skipBody) continue;
+        float t;
+        int face;
+        ivec3 at;
+        uint mat;
+        if (intersectOpaqueBody(insts[pp.instanceBase + node.body], origin, dir,
+                                limit, t, face, at, mat)) return true;
+    }
+    return false;
+}
+
 bool bodyBlocksSun(BodyInst receiver, uint self, vec3 origin) {
     int candidate = int(receiver.more.w);
     if (candidate == 0) return false;
-    float t;
-    int face;
-    ivec3 at;
-    uint mat;
     if (candidate > 0) {
+        float t;
+        int face;
+        ivec3 at;
+        uint mat;
         return intersectOpaqueBody(insts[pp.instanceBase + uint(candidate - 1)], origin,
                                    pc.sun.xyz, 1e30, t, face, at, mat);
     }
-    vec3 inv = 1. / nonzero(pc.sun.xyz);
-    for (uint i = 0u; i < pp.nodeCount;) {
-        BodyBounds node = bounds[pp.nodeBase + i];
-        vec2 range = rayInterval(origin, inv, node.lo, node.hi);
-        if (range.y < max(range.x, 0.)) { i = node.end; continue; }
-        i++;
-        if (node.body == 0xFFFFFFFFu || node.body == self) continue;
-        if (intersectOpaqueBody(insts[pp.instanceBase + node.body], origin, pc.sun.xyz,
-                                1e30, t, face, at, mat)) return true;
-    }
-    return false;
+    return bodyBlocksRay(origin, pc.sun.xyz, 1e30, self);
+}
+
+// Both endpoints use the current camera as their floating origin, in metres.
+// Clip at the lamp so a body behind it cannot shadow the receiver.
+bool bodyBlocksPointLight(vec3 origin, vec3 lamp, uint skipBody) {
+    vec3 segment = lamp - origin;
+    float distanceM = length(segment);
+    return distanceM > 0.0001 && bodyBlocksRay(origin, segment / distanceM, distanceM, skipBody);
 }

@@ -1149,8 +1149,8 @@ impl App {
         // eye the shaders have, with the trees' windows where this
         // frame's packets leave them)
         let eye = renderer.eye(&self.cam, &stream_writes).to_array();
-        let body_count = self.swap.as_mut().unwrap().bodies.upload_with_sun(
-            renderer.next_parity(), eye, live.render_bodies(self.cam.pos, setup.time_s)?, Some(renderer.environment().sun_dir),
+        let body_count = self.swap.as_mut().unwrap().bodies.upload_for_scene(
+            renderer, eye, live.render_bodies(self.cam.pos, setup.time_s)?,
         );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
