@@ -94,6 +94,15 @@ The 1440p rotation fixture expands each voxel of the imported yard arch to a 12Â
 
 The second synchronous interval contains only 20 frames and its p99 is the maximum. The first worker interval also had four frames longer than 25 ms, with a 370 ms maximum. The later run includes the primary shader change and a quieter host. Its pooled rotation p99 was 3.71 ms, or 270 FPS. All three builds produced identical committed and undone scene files. This compact editor test runs full-rate with effects and simulation disabled.
 
+Two more runs with the yaw column path and compact edit storage used the same scene, a three-image swapchain and a private 500 Hz compositor. A means moving the pointer with the button up. B rotates the model. Each entry uses the whole measured interval after the same 0.20 s endpoint trims.
+
+| Order | First stationary p99 | First rotation p99 | Second rotation p99 | Second stationary p99 | Both rotations pooled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B A B A | 4.01 ms | 7.07 ms | 3.88 ms | 3.51 ms | 4.91 ms, 204 FPS |
+| A B B A | 7.17 ms | 4.64 ms | 3.49 ms | 3.18 ms | 4.44 ms, 225 FPS |
+
+The earliest measured interval in each run had a cluster of GPU trace spikes, including when the model stayed still. In the second run the first rotation also had a cluster in shading. All four saves matched the previous committed file byte for byte, and all four undo saves matched the original. Escape discarded the pending change in each run. The faster CPU transform below does not by itself ensure a 4 ms frame.
+
 ### Latency of a large model and its child
 
 Run `RAYON_NUM_THREADS=4 cargo test --release -p voxel-app --bin voxel rotate_large_model_without_blocking_the_editor -- --ignored --nocapture --test-threads=1`. The profile applies 40 different free rotations to an 8 MiB asset with a separately scaled child. It measures time to publication in the scene, which precedes streaming and display. Each poll includes any work needed to apply a ready result.

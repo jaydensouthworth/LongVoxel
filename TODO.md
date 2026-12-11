@@ -120,6 +120,10 @@ that go with how threads fall.
 
 ## Editor readiness ledger
 
+The goal is a general-purpose voxel engine. The [cross-game checks and
+editor direction](docs/design/engine-readiness.md) separate shared engine
+work from the later editor design and game-specific systems.
+
 | Area | Working in the engine | Still open |
 |---|---|---|
 | Scene format | Authored scenes, edited terrain, places, simulation definitions, undo and walking checkpoints survive reopening | Runtime-spawned bodies and fluids in saved games |
