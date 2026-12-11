@@ -292,7 +292,7 @@ impl Scene {
 
     /// The fields a change gives are fields the kind has. (A file's are
     /// looked at as the file is opened, where the line can be named.)
-    fn fields_known(kind: Option<&Kind>, what: &str, fields: &Fields) -> Result<()> {
+    fn fields_known(kind: Option<&Kind>, what: impl std::fmt::Display, fields: &Fields) -> Result<()> {
         let Some((kind, has)) = kind.and_then(|kind| Some((kind, kind.fields?))) else { return Ok(()) };
         for (field, _) in &fields.0 {
             ensure!(has.contains(&field.as_str()), "{what}: a {} has no field \"{field}\" (it has: {})", kind.name, has.join(", "));
@@ -309,7 +309,7 @@ impl Scene {
                 !record.parts.iter().take(i).any(|(old, _)| self.reg.called(old) == kind),
                 "the entity \"{}\" is given a {kind} twice", record.id
             );
-            Self::fields_known(self.reg.part_kind(kind), &format!("the entity \"{}\", its {kind}", record.id), fields)?;
+            Self::fields_known(self.reg.part_kind(kind), format_args!("the entity \"{}\", its {kind}", record.id), fields)?;
         }
         Ok(())
     }

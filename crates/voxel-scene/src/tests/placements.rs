@@ -60,6 +60,18 @@ fn compare_stage(s: &Scene) -> Result<()> {
         );
         assert_eq!(s.world().get::<Off>(e).is_none(), expected.in_use(row));
         assert_eq!(
+            s.typed::<Transform>(id).as_deref(),
+            expected.part::<Transform>(record)?.as_ref()
+        );
+        assert_eq!(
+            s.typed::<View>(id).as_deref(),
+            expected.part::<View>(record)?.as_ref()
+        );
+        assert_eq!(
+            s.typed::<Light>(id).as_deref(),
+            expected.part::<Light>(record)?.as_ref()
+        );
+        assert_eq!(
             s.typed::<Placed>(id).as_deref(),
             expected.part::<Placed>(record)?.as_ref()
         );
@@ -234,7 +246,12 @@ fn scattered_families_preserve_order_live_handles_and_independent_off_states() -
     let other = s.world().by_id(s.id("last").unwrap()).unwrap();
     struct RuntimeOnly(u32);
     s.entities.insert(other, RuntimeOnly(42));
-    let mut parent = cube("frame", "props", "mount")?.with(&Light::default())?;
+    let mut parent = cube("frame", "props", "mount")?
+        .with(&Light::default())?
+        .with(&View {
+            fov_deg: 76.,
+            exposure: 0.6,
+        })?;
     let root = parent.id.id()?;
     let mut child = cube("child", "other", "frame")?.with(&Light::default())?;
     let child_id = child.id.id()?;
@@ -319,9 +336,17 @@ fn bad_last_member_does_not_publish_any_of_the_branch() -> Result<()> {
         radius_m: -1.,
         ..Default::default()
     })?;
+    let mut bad_view = cube("child", "props", "frame")?.with(&View::default())?;
+    bad_view.off = true;
+    bad_view
+        .parts
+        .get_mut(View::NAME)
+        .unwrap()
+        .set("exposure", crate::file::raw("\"invalid\"")?);
     for broken in [
         invalid,
         bad_light,
+        bad_view,
         cube("child", "absent", "frame")?,
         valid.clone(),
     ] {

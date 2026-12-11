@@ -41,20 +41,18 @@ impl Targets {
 
 /// Share the same validation between full composition and structural edits.
 /// Disabling a record never needs to reload an asset which is going away.
-pub(crate) fn visible<'a, T>(
+pub(crate) fn visible<'a>(
     stage: &Stage,
     registry: &Registry,
     adding: bool,
-    rows: impl Iterator<Item = (T, &'a Record, WorldTransform)>,
-    mut visit: impl FnMut(T, &'a Record, WorldTransform),
+    rows: impl Iterator<Item = Result<Candidate<'a>>>,
+    mut visit: impl FnMut(Candidate<'a>),
 ) -> Result<()> {
     let mut layers = None;
     let mut checked_models = BTreeSet::new();
-    for (key, entity, pose) in rows {
-        let Some(fields) = entity.parts.get(Placed::NAME) else {
-            continue;
-        };
-        let part: Placed = fields.to()?;
+    for row in rows {
+        let row = row?;
+        let part = &row.part;
         if hidden_layer(stage, &part.layer) {
             continue;
         }
@@ -81,11 +79,12 @@ pub(crate) fn visible<'a, T>(
             ensure!(
                 layers.contains(part.layer.as_str()),
                 "Placed {:?} names missing list layer {:?}",
-                entity.id.0,
+                row.entity.id.0,
                 part.layer
             );
-            check_pose(pose, &entity.id.0)?;
-            if checked_models.insert(part.model.clone()) {
+            check_pose(row.pose, &row.entity.id.0)?;
+            if !checked_models.contains(&part.model) {
+                checked_models.insert(part.model.clone());
                 let (from, _) = model_member(stage, &part.model)?;
                 match from {
                     ModelRef::Made { by, .. } => ensure!(
@@ -98,7 +97,7 @@ pub(crate) fn visible<'a, T>(
                 }
             }
         }
-        visit(key, entity, pose);
+        visit(row);
     }
     Ok(())
 }
@@ -106,14 +105,9 @@ pub(crate) fn visible<'a, T>(
 /// Validate authored references on scene open, before any generator runs.
 pub(crate) fn validate(stage: &Stage, registry: &Registry) -> Result<Targets> {
     let mut targets = Targets::default();
-    let rows = stage
-        .entities
-        .iter()
-        .enumerate()
-        .filter(|(row, _)| stage.in_use[*row])
-        .map(|(row, record)| (row, record, stage.placed(row)));
-    visible(stage, registry, true, rows, |row, _, _| {
-        targets.add(stage, row)
+    let rows = (0..stage.entities.len()).filter_map(|row| Candidate::read(stage, row));
+    visible(stage, registry, true, rows, |item| {
+        targets.add(stage, stage.number_rows[&item.id])
     })?;
     Ok(targets)
 }

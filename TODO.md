@@ -168,8 +168,10 @@ work from the later editor design and game-specific systems.
    100,000-row scene fell from 73.01 and 75.12 ms p99 to 0.74 and 0.91 ms.
    The source grid and coarse levels are released with the last user of
    a slot. A group of 32 rows in the same scene now takes 0.48–0.49 ms
-   to delete and 0.58 ms to restore at p99. Restoring 1,024 placed models
-   together took 4.27 ms p99. [Structural edit timings](docs/editor.md#changing-a-branch).
+   to delete and 0.58 ms to restore at p99. Reading each component once
+   reduced a 1,024-model restore to 2.67–2.77 ms p99. With distinct
+   positions and eight rotations, restoring took 3.40 ms and duplicating
+   took 3.74 ms. [Structural edit timings](docs/editor.md#changing-a-branch).
    [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,

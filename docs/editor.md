@@ -96,6 +96,16 @@ The following measurements used four pinned CPU cores, 100 samples per operation
 | 256 models | 1.23 | 0.79 | 1.46 | 0.34 | 0.81 |
 | 1,024 models | 4.16 | 1.80 | 4.27 | 0.96 | 1.68 |
 
+The engine now reads each built-in component once when preparing a branch, then uses those checked values for both the renderer and the scene's entity store. A second series measured 200 samples per operation on 1,024-model branches among 99,999 models. The run order was old, new, new, old. All times below are CPU p99 in milliseconds with the same selection and UI work.
+
+| Placement | Copy | Delete | Undo delete | Disable inherited | Undo disable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coincident, previous | 3.92 | 1.64–1.71 | 3.78–4.19 | 0.98–1.07 | 1.67–1.71 |
+| Coincident, decoded once | 2.68–2.85 | 1.54–1.62 | 2.67–2.77 | 0.75 | 1.08–1.28 |
+| Spread out, decoded once | 3.74 | 1.51 | 3.40 | 0.79 | 1.08 |
+
+Use `LV_STRUCTURE_BRANCH=1 LV_STRUCTURE_MODELS=1 LV_STRUCTURE_FAMILY=1024 LV_STRUCTURE_SAMPLES=200` with the release test. Add `LV_STRUCTURE_GRID=1` for the final row. That case places families around (+2,000 km, −2,000 km) in X and Z with two-metre intervals between children, fractional offsets and eight yaw angles. These tests reuse small resident models. They measure an edit in isolation from the subsequent frame.
+
 Batching the light indices reduced median undo time for a 256-light deletion from 1.63–1.64 to 1.04–1.05 ms in four alternating runs. The p99 ranges overlapped at 1.69–1.71 and 1.09–1.75 ms respectively. With simultaneous world generation and a release build the new p99 was 5.02 ms with a 10.49 ms maximum.
 
 On the next rendered frame, an individual addition, removal or property change updates the affected branches of the light tree. A moving light is reinserted at its new position. Bulk changes and reordered lights rebuild the spatial tree. Each frame slot retains its encoded tree. The renderer writes changed leaves, affected ancestors and any rows shifted by a structural edit. A change of camera origin or buffer allocation refreshes the entire slot.

@@ -389,13 +389,20 @@ impl Fields {
     /// These fields as a `T`: one left out has `T`'s default, one `T` has
     /// not is an error.
     pub fn to<T: DeserializeOwned>(&self) -> Result<T> {
-        let text = self.text();
-        ron::from_str::<T>(&text).map_err(|e| anyhow!("{} in {text}", e.code))
+        let owned;
+        let text = if self.0.is_empty() { "()" } else {
+            owned = self.text();
+            &owned
+        };
+        ron::from_str::<T>(text).map_err(|e| anyhow!("{} in {text}", e.code))
     }
 
     /// As one row of RON.
     pub fn text(&self) -> String {
-        let mut text = String::from("(");
+        // For a nonempty row the parentheses replace the first separator.
+        let len = self.0.iter().map(|(k, v)| k.len() + v.get_ron().len() + 4).sum::<usize>();
+        let mut text = String::with_capacity(len.max(2));
+        text.push('(');
         for (i, (name, value)) in self.0.iter().enumerate() {
             if i > 0 {
                 text.push_str(", ");

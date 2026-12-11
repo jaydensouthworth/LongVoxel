@@ -518,17 +518,19 @@ impl Scene {
     pub(crate) fn plan_list_delta<'a>(
         &self,
         adding: bool,
-        rows: impl Iterator<Item = (Id, &'a Record, crate::WorldTransform, bool)>,
+        rows: impl Iterator<Item = (Id, &'a Record, crate::WorldTransform, &'a crate::kinds::Placed, bool)>,
     ) -> Result<Option<crate::hand::Delta>> {
-        let mut rows = rows.filter(|(_, r, _, _)| r.parts.get(crate::kinds::Placed::NAME).is_some()).peekable();
+        let mut rows = rows.peekable();
         if rows.peek().is_none() { return Ok(None); }
-        let active = rows.filter_map(|(id, record, pose, active)| active.then_some((id, record, pose)));
+        let active = rows.filter_map(|(id, entity, pose, part, active)| active.then_some(Ok(crate::hand::Candidate {
+            id, entity, pose, part: std::borrow::Cow::Borrowed(part),
+        })));
         let mut visible = Vec::new();
-        crate::hand::visible(&self.stage, &self.reg, adding, active, |id, r, pose| visible.push((id, r, pose)))?;
-        let ids: Vec<_> = visible.iter().map(|&(id, _, _)| id).collect();
+        crate::hand::visible(&self.stage, &self.reg, adding, active, |item| visible.push(item))?;
+        let ids: Vec<_> = visible.iter().map(|item| item.id).collect();
         let plan = match self.near.get().filter(|_| !ids.is_empty()) {
             Some(near) if adding => Some(near.hand.prepare_instances(
-                &self.stage, &self.reg, &self.build(), self.world.voxel_m, None, visible.into_iter(),
+                &self.stage, &self.reg, &self.build(), self.world.voxel_m, None, visible.into_iter().map(Ok),
             )?),
             Some(near) => Some(near.hand.prepare_remove(&ids)),
             None => None,

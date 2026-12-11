@@ -5,9 +5,47 @@ use super::*;
 use crate::stack::structural::{Added, Rows};
 use crate::{effects::Light, kinds::Placed, Home};
 use std::collections::HashSet;
+use voxel_ecs::ecs::{Entity, World};
 use voxel_ecs::id::Parent;
 
 type Saved = Vec<(Slot, Option<(usize, Was)>)>;
+
+/// Only for the exact built-ins admitted by indexed_record. Validation,
+/// pose composition and placement share the values that enter the ECS.
+struct IndexedParts {
+    transform: Option<Transform>,
+    view: Option<View>,
+    light: Option<Light>,
+    placed: Option<Placed>,
+}
+
+impl IndexedParts {
+    fn read(stage: &crate::Stage, record: &Record) -> Result<Self> {
+        Ok(Self {
+            transform: stage.part(record)?,
+            view: stage.part(record)?,
+            light: stage.part(record)?,
+            placed: stage.part(record)?,
+        })
+    }
+
+    fn spawn(self, world: &mut World, row: &Added<'_>) -> Entity {
+        let e = crate::world::spawn_base(world, row.record, row.id, row.pose, row.active);
+        if let Some(value) = self.transform {
+            world.insert(e, value);
+        }
+        if let Some(value) = self.view {
+            world.insert(e, value);
+        }
+        if let Some(value) = self.light {
+            world.insert(e, value);
+        }
+        if let Some(value) = self.placed {
+            world.insert(e, value);
+        }
+        e
+    }
+}
 
 enum Batch<'a> {
     Insert(Vec<(usize, &'a Record)>),
@@ -161,11 +199,10 @@ impl Scene {
         let mut ready = Vec::with_capacity(add.len());
         let mut children = vec![Vec::new(); add.len()];
         let mut parents = vec![None; add.len()];
+        let mut parts = Vec::with_capacity(add.len());
         for (i, &(_, record)) in add.iter().enumerate() {
             self.check_added_parts(record)?;
-            for (kind, fields) in record.parts.iter() {
-                (self.reg.part_kind(kind).unwrap().check)(fields)?;
-            }
+            parts.push(IndexedParts::read(&self.stage, record)?);
             if let Some(parent) = &record.parent {
                 if let Some(&p) = names.get(parent.0.as_str()) {
                     children[p].push(i);
@@ -188,18 +225,17 @@ impl Scene {
             let i = ready[next];
             next += 1;
             let entry = &mut entries[i];
-            let local = self
-                .stage
-                .part::<Transform>(entry.record)?
-                .unwrap_or_default();
+            let default_pose = Transform::default();
+            let local = parts[i].transform.as_ref().unwrap_or(&default_pose);
             entry.parent = parents[i].map(|p| p.0);
-            entry.pose = WorldTransform::of(parents[i].as_ref().map(|p| &p.1), &local);
+            entry.pose = WorldTransform::of(parents[i].as_ref().map(|p| &p.1), local);
             entry.active = !entry.record.off && parents[i].is_none_or(|p| p.2);
-            if entry.record.parts.get(Light::NAME).is_some() {
-                lights.push((
-                    entry.id,
-                    active_light(entry.record, entry.pose, entry.active)?,
-                ));
+            if let Some(light) = &parts[i].light {
+                let value = entry
+                    .active
+                    .then(|| light.checked_at(entry.pose.at, &entry.record.id.0))
+                    .transpose()?;
+                lights.push((entry.id, value));
             }
             for &child in &children[i] {
                 parents[child] = Some((entry.id, entry.pose, entry.active));
@@ -211,28 +247,17 @@ impl Scene {
         } // Let the composer diagnose a cycle.
         let placements = self.plan_list_delta(
             true,
-            entries.iter().map(|r| (r.id, r.record, r.pose, r.active)),
+            entries
+                .iter()
+                .zip(&parts)
+                .filter_map(|(r, p)| Some((r.id, r.record, r.pose, p.placed.as_ref()?, r.active))),
         )?;
 
-        let mut spawned = Vec::with_capacity(entries.len());
-        for item in &entries {
-            match crate::world::spawn_record(
-                &mut self.entities,
-                &self.reg,
-                item.record,
-                item.id,
-                item.pose,
-                item.active,
-            ) {
-                Ok(e) => spawned.push(e),
-                Err(error) => {
-                    for e in spawned {
-                        self.entities.despawn(e);
-                    }
-                    return Err(error);
-                }
-            }
-        }
+        let spawned: Vec<_> = entries
+            .iter()
+            .zip(parts)
+            .map(|(row, parts)| parts.spawn(&mut self.entities, row))
+            .collect();
         for (item, entity) in entries.iter().zip(spawned) {
             if let Some(id) = item.parent {
                 let parent = self.entities.by_id(id).expect("resolved parent");
@@ -282,17 +307,7 @@ impl Scene {
         }
         self.stack.writable(layer)?;
         let stage = &self.stage;
-        let placements = self.plan_list_delta(
-            false,
-            rows.iter().map(|&row| {
-                (
-                    stage.id(row),
-                    &stage.entities[row],
-                    stage.placed(row),
-                    stage.in_use[row],
-                )
-            }),
-        )?;
+        let placements = self.existing_placements(false, &rows)?;
         let lights = rows
             .iter()
             .filter(|&&row| stage.entities[row].parts.get(Light::NAME).is_some())
@@ -324,6 +339,37 @@ impl Scene {
                 .collect(),
         ))
     }
+    /// These paths exclude live overrides. The ECS holds the exact authored
+    /// value, including parts on disabled records and hidden layers.
+    fn existing_placements(
+        &self,
+        enabling: bool,
+        rows: &[usize],
+    ) -> Result<Option<crate::hand::Delta>> {
+        let stage = &self.stage;
+        let parts: Vec<_> = rows
+            .iter()
+            .filter_map(|&row| {
+                stage.entities[row].parts.get(Placed::NAME)?;
+                let id = stage.id(row);
+                let part = self.typed::<Placed>(id).expect("indexed placement");
+                Some((id, row, part))
+            })
+            .collect();
+        self.plan_list_delta(
+            enabling,
+            parts.iter().map(|&(id, row, ref part)| {
+                (
+                    id,
+                    &stage.entities[row],
+                    stage.placed(row),
+                    &**part,
+                    enabling || stage.in_use[row],
+                )
+            }),
+        )
+    }
+
     // A registered limit or custom dependency still needs full composition.
     fn indexed_record(&self, record: &Record) -> bool {
         record.parts.iter().all(|(name, _)| {
@@ -419,7 +465,14 @@ impl Scene {
                     return Ok(None);
                 }
                 if record.parts.get(Light::NAME).is_some() {
-                    lights.push((id, active_light(record, self.stage.placed(r), active)?));
+                    let value = active
+                        .then(|| {
+                            self.typed::<Light>(id)
+                                .expect("indexed light")
+                                .checked_at(self.stage.placed(r).at, &record.id.0)
+                        })
+                        .transpose()?;
+                    lights.push((id, value));
                 }
                 // A separately disabled subtree stays disabled in either state.
                 changed.extend(
@@ -431,17 +484,7 @@ impl Scene {
                 );
             }
         }
-        let placements = self.plan_list_delta(
-            active,
-            changed.iter().map(|&r| {
-                (
-                    self.stage.id(r),
-                    &self.stage.entities[r],
-                    self.stage.placed(r),
-                    true,
-                )
-            }),
-        )?;
+        let placements = self.existing_placements(active, &changed)?;
         if let Some(was) = restore {
             component::put_over(name, &mut self.stack.layer_mut(layer)?.over.entities, was);
         } else {
@@ -476,19 +519,4 @@ impl Scene {
             component: None,
         })))
     }
-}
-
-/// Inactive records can keep values that must be validated upon activation.
-fn active_light(
-    record: &Record,
-    pose: WorldTransform,
-    active: bool,
-) -> Result<Option<voxel_engine::local_light::PointLight>> {
-    let Some(fields) = record.parts.get(Light::NAME).filter(|_| active) else {
-        return Ok(None);
-    };
-    fields
-        .to::<Light>()?
-        .checked_at(pose.at, &record.id.0)
-        .map(Some)
 }

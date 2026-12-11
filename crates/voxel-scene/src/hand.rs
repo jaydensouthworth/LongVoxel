@@ -3,6 +3,7 @@ use crate::kinds::{LayerDef, LayerIs, ModelRef, Placed, PlacementBy};
 use crate::registry::{Build, Part, Registry};
 use crate::{Record, Stage, WorldTransform};
 use anyhow::{ensure, Context, Result};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use voxel_ecs::id::Id;
@@ -16,6 +17,26 @@ pub use pose::{ModelPoseJob, PreparedModelPose};
 pub(crate) use pose::PoseModels;
 
 type Source = Arc<dyn VoxelSource + Send + Sync>;
+
+/// Full composition reads the file. Incremental edits can borrow the component
+/// they already decoded or the one in the live scene.
+pub(crate) struct Candidate<'a> {
+    pub id: Id,
+    pub entity: &'a Record,
+    pub pose: WorldTransform,
+    pub part: Cow<'a, Placed>,
+}
+
+impl<'a> Candidate<'a> {
+    fn read(stage: &'a Stage, row: usize) -> Option<Result<Self>> {
+        if !stage.in_use[row] { return None; }
+        let entity = &stage.entities[row];
+        let fields = entity.parts.get(Placed::NAME)?;
+        Some(fields.to().map(|part| Self {
+            id: stage.id(row), entity, pose: stage.placed(row), part: Cow::Owned(part),
+        }))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedHit {
@@ -203,22 +224,20 @@ impl Hand {
             ensure!(names.len() <= self.layers.len(), "no live source for the new placement layer");
             Some(names)
         } else { None };
-        let visible = rows.filter(|&row| stage.in_use[row])
-            .map(|row| (stage.id(row), &stage.entities[row], stage.placed(row)));
+        let visible = rows.filter_map(|row| Candidate::read(stage, row));
         self.prepare_instances(stage, reg, build, voxel_m, names, visible)
     }
 
     pub(crate) fn prepare_instances<'a>(
         &self, stage: &Stage, reg: &Registry, build: &Build, voxel_m: f64,
-        names: Option<Vec<String>>, rows: impl Iterator<Item = (Id, &'a Record, WorldTransform)>,
+        names: Option<Vec<String>>, rows: impl Iterator<Item = Result<Candidate<'a>>>,
     ) -> Result<Plan> {
         let layers = names.as_deref().unwrap_or(&self.names);
         let mut assets = Assets::default();
         let mut instances = BTreeMap::new();
         let mut named = HashMap::new();
-        for (id, entity, pose) in rows {
-            let Some(fields) = entity.parts.get(Placed::NAME) else { continue };
-            let part: Placed = fields.to()?;
+        for row in rows {
+            let Candidate { id, entity, pose, part } = row?;
             if hidden_layer(stage, &part.layer) {
                 continue;
             }
@@ -243,7 +262,7 @@ impl Hand {
                         let base = from.dense_member(&part.model, member, reg, build)?;
                         assets.original.insert(key.clone(), Arc::new(base));
                     }
-                    named.entry(part.model).or_insert(key)
+                    named.entry(part.into_owned().model).or_insert(key)
                 }
             };
             let (variant, q, phase) = Variant::at(asset, pose, anchor);

@@ -31,6 +31,7 @@ fn structural_100k_profile() -> Result<()> {
         .map(|step| step.parse::<usize>())
         .transpose()?
         .unwrap_or(0);
+    let grid = std::env::var_os("LV_STRUCTURE_GRID").is_some();
     if models_every > 0 {
         text.push_str(
             r#","props":(is:Placed(by:List))},
@@ -40,15 +41,37 @@ fn structural_100k_profile() -> Result<()> {
     }
     text.push_str(r#"}},entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#);
     eprintln!(
-        "structural profile rows={total} family size={siblings} light spacing={lights_every} model spacing={models_every}"
+        "structural profile rows={total} family size={siblings} light spacing={lights_every} model spacing={models_every} grid={grid}"
     );
     for i in 1..total {
+        let spatial;
         let parts = if lights_every > 0
             && (i % lights_every == 0 || [2, 50_000, 90_000].contains(&i))
         {
             r#",parts:{"Light":(intensity:2.5)}"#
         } else if models_every > 0 && (i % models_every == 0 || [2, 50_000, 90_000].contains(&i)) {
-            r#",parts:{"Transform":(),"Placed":(model:"rock",layer:"props")}"#
+            if grid {
+                // Distinct offsets, different rotations and metre coordinates far
+                // from the origin. Keep the model set small and warm.
+                let family = siblings.max(1);
+                let member = (i - 1) % family;
+                let group = (i - 1) / family;
+                let (x, z, yaw) = if member == 0 {
+                    (
+                        2_000_000 + 128 * (group % 64),
+                        2_000_000 + 128 * (group / 64),
+                        0,
+                    )
+                } else {
+                    (2 * (member % 32), 2 * (member / 32), (i % 8) * 45)
+                };
+                spatial = format!(
+                    r#",parts:{{"Transform":(at:({x}.125,1.,-{z}.25),rot:Yaw({yaw}.)),"Placed":(model:"rock",layer:"props")}}"#
+                );
+                &spatial
+            } else {
+                r#",parts:{"Transform":(),"Placed":(model:"rock",layer:"props")}"#
+            }
         } else {
             ""
         };

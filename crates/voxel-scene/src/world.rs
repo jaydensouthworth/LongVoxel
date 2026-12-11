@@ -103,8 +103,8 @@ pub struct Off;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tags(pub Vec<String>);
 
-pub(crate) fn spawn_record(world: &mut World, reg: &Registry, record: &crate::Record, id: voxel_ecs::id::Id,
-    pose: WorldTransform, active: bool) -> Result<voxel_ecs::ecs::Entity> {
+pub(crate) fn spawn_base(world: &mut World, record: &crate::Record, id: voxel_ecs::id::Id,
+    pose: WorldTransform, active: bool) -> voxel_ecs::ecs::Entity {
     let e = world.spawn_id(id, (Name(record.name.clone()), pose));
     if !record.tags.is_empty() {
         world.insert(e, Tags(record.tags.clone()));
@@ -112,6 +112,12 @@ pub(crate) fn spawn_record(world: &mut World, reg: &Registry, record: &crate::Re
     if !active {
         world.insert(e, Off);
     }
+    e
+}
+
+fn spawn_record(world: &mut World, reg: &Registry, record: &crate::Record, id: voxel_ecs::id::Id,
+    pose: WorldTransform, active: bool) -> Result<voxel_ecs::ecs::Entity> {
+    let e = spawn_base(world, record, id, pose, active);
     for (kind, fields) in record.parts.iter() {
         // (one nobody registered is no component; one whose home is
         // another world is that world's to hold)
