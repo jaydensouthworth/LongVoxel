@@ -312,6 +312,17 @@ fn level_of(size: i64) -> Option<usize> {
     None
 }
 
+/// Index cells overlapped by the inclusive world-space box. A window
+/// slides in sixteenths of its size, so its upper levels can straddle
+/// the boundaries of the absolute edit index.
+fn cells_in(lo: [i64; 3], hi: [i64; 3], unit: i64) -> impl Iterator<Item = [i64; 3]> {
+    let lo = lo.map(|v| v.div_euclid(unit));
+    let hi = hi.map(|v| v.div_euclid(unit));
+    (lo[2]..=hi[2]).flat_map(move |z| {
+        (lo[1]..=hi[1]).flat_map(move |y| (lo[0]..=hi[0]).map(move |x| [x, y, z]))
+    })
+}
+
 /// What has been done to a box of voxels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Touch {
@@ -348,14 +359,80 @@ impl EditLayer {
         }
     }
 
+    /// The far and detailed grids need not line up. Look in the sparse
+    /// index at a scale at which this box covers at most eight buckets.
+    fn indexed_box(&self, (lo, hi): ([i64; 3], [i64; 3]), puts: bool) -> bool {
+        if self.chunks.is_empty() {
+            return false;
+        }
+        let span = (0..3).map(|a| hi[a].abs_diff(lo[a])).max().unwrap();
+        let mut unit = CHUNK;
+        let mut level = 0;
+        while level + 1 < LEVELS && (unit as u64) <= span {
+            unit *= 4;
+            level += 1;
+        }
+        let from = lo.map(|v| v.div_euclid(unit));
+        let to = hi.map(|v| v.div_euclid(unit));
+        if (0..3).any(|a| to[a] - from[a] > 1) {
+            let inside = |p: &[i64; 3]| (0..3).all(|a| from[a] <= p[a] && p[a] <= to[a]);
+            return if puts { self.put[level].keys().any(inside) } else { self.index[level].iter().any(inside) };
+        }
+        cells_in(lo, hi, unit).any(|p| {
+            if puts { self.put[level].contains_key(&p) } else { self.index[level].contains(&p) }
+        })
+    }
+
+    /// Find a solid voxel in this exact box, regardless of alignment. The
+    /// index skips empty space; a boundary chunk checks only its own rows.
+    fn added_in(&self, bounds @ (lo, hi): ([i64; 3], [i64; 3])) -> Option<u8> {
+        if !self.indexed_box(bounds, true) {
+            return None;
+        }
+        let kl = lo.map(|v| v.div_euclid(CHUNK));
+        let kh = hi.map(|v| v.div_euclid(CHUNK));
+        if kl == kh {
+            let chunk = self.chunks.get(&kl)?;
+            let low = lo.map(|v| v.rem_euclid(CHUNK) as usize);
+            let high = hi.map(|v| v.rem_euclid(CHUNK) as usize);
+            let xs = (u16::MAX << low[0]) & (u16::MAX >> (15 - high[0]));
+            for z in low[2]..=high[2] {
+                for y in low[1]..=high[1] {
+                    let row = y + 16 * z;
+                    let mut bits = chunk.set[row] & xs;
+                    while bits != 0 {
+                        let x = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let m = chunk.mat(x + 16 * row);
+                        if m != 0 {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        // Split the longest axis at a chunk edge, checking the lower half
+        // first. Each half rejects itself with the sparse index.
+        let a = (0..3).rev().max_by_key(|&a| kh[a] - kl[a]).unwrap();
+        let split = (kl[a] + (kh[a] - kl[a]) / 2 + 1) * CHUNK;
+        let mut lower_hi = hi;
+        lower_hi[a] = split - 1;
+        let mut upper_lo = lo;
+        upper_lo[a] = split;
+        self.added_in((lo, lower_hi)).or_else(|| self.added_in((upper_lo, hi)))
+    }
+
     /// What a voxel put in one by one somewhere in the cube at `origin`
-    /// is made of, if there is one (`size`: 16 * 4^n voxels, the cube
-    /// aligned to it): of those in it, the first by where it is - the
+    /// is made of, if there is one (`size`: 16 * 4^n voxels): of those in it, the first by where it is - the
     /// lowest block of each smaller size in z, then y, then x, and in its
     /// chunk the first voxel likewise. (By where, and not by when it was
     /// put: the same layer answers the same.)
     pub fn put_in(&self, origin: [i64; 3], size: i64) -> Option<u8> {
         let mut l = level_of(size)?;
+        if origin.iter().any(|v| v.rem_euclid(size) != 0) {
+            return self.added_in((origin, origin.map(|v| v + size - 1)));
+        }
         let mut k = origin.map(|v| v.div_euclid(size));
         if !self.put[l].contains_key(&k) {
             return None;
@@ -485,25 +562,29 @@ impl EditLayer {
         self.op_at(p)
     }
 
-    /// Of the voxels of the cube at `origin` (an aligned one, `size` a
-    /// power of four up to 16): how many have been changed one by one to
-    /// something, how many to nothing, and one of the somethings.
+    /// Count positive and empty individual edits in a cube up to a chunk
+    /// across. Return one positive material if present.
     fn count(&self, origin: [i64; 3], size: i64) -> (u32, u32, u8) {
-        let Some(chunk) = self.chunks.get(&origin.map(|v| v.div_euclid(CHUNK))) else { return (0, 0, 0) };
-        let l = origin.map(|v| v.rem_euclid(CHUNK) as usize);
-        let s = size as usize;
+        let hi = origin.map(|v| v + size - 1);
         let (mut some, mut none, mut which) = (0, 0, 0u8);
-        for z in l[2]..l[2] + s {
-            for y in l[1]..l[1] + s {
-                let mut row = (chunk.set[y + 16 * z] >> l[0]) & (((1u32 << s) - 1) as u16);
-                while row != 0 {
-                    let x = l[0] + row.trailing_zeros() as usize;
-                    row &= row - 1;
-                    match chunk.mat(x + 16 * (y + 16 * z)) {
-                        0 => none += 1,
-                        m => {
-                            some += 1;
-                            which = m;
+        for key in cells_in(origin, hi, CHUNK) {
+            let Some(chunk) = self.chunks.get(&key) else { continue };
+            let base = key.map(|v| v * CHUNK);
+            let lo = [0, 1, 2].map(|a| (origin[a] - base[a]).max(0) as usize);
+            let end = [0, 1, 2].map(|a| (hi[a] - base[a] + 1).min(CHUNK) as usize);
+            let x_mask = ((1u32 << end[0]) - (1u32 << lo[0])) as u16;
+            for z in lo[2]..end[2] {
+                for y in lo[1]..end[1] {
+                    let mut row = chunk.set[y + 16 * z] & x_mask;
+                    while row != 0 {
+                        let x = row.trailing_zeros() as usize;
+                        row &= row - 1;
+                        match chunk.mat(x + 16 * (y + 16 * z)) {
+                            0 => none += 1,
+                            m => {
+                                some += 1;
+                                which = m;
+                            }
                         }
                     }
                 }
@@ -628,7 +709,7 @@ impl EditLayer {
     }
 
     /// Has any voxel of the cube at `origin` been changed by itself?
-    /// (`size`: a power of four, the cube aligned to it.)
+    /// (`size` is a power of four.)
     fn voxels_in(&self, origin: [i64; 3], size: i64) -> bool {
         if self.chunks.is_empty() {
             return false;
@@ -637,14 +718,11 @@ impl EditLayer {
             let (some, none, _) = self.count(origin, size);
             return some + none > 0;
         }
-        match level_of(size) {
-            Some(l) => self.index[l].contains(&origin.map(|v| v.div_euclid(size))),
-            None => true, // (larger than is noted, or no such block: assume so)
-        }
+        self.indexed_box((origin, origin.map(|v| v + size - 1)), false)
     }
 
     /// What has been done to the cube at `origin` (`size`: a power of
-    /// four, the cube aligned to it).
+    /// four).
     fn touch(&self, origin: [i64; 3], size: i64) -> Touch {
         if self.voxels_in(origin, size) {
             return Touch::Some;
@@ -686,15 +764,10 @@ impl EditLayer {
         let unit = size.max(CHUNK);
         if !self.chunks.is_empty() {
             let Some(l) = level_of(unit) else { return true };
-            let k = origin.map(|v| v.div_euclid(unit));
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if self.index[l].contains(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                            return true;
-                        }
-                    }
-                }
+            let lo = origin.map(|v| v - unit);
+            let hi = origin.map(|v| v + size - 1 + unit);
+            if cells_in(lo, hi, unit).any(|k| self.index[l].contains(&k)) {
+                return true;
             }
         }
         if self.op_bounds.is_some() {
@@ -1442,6 +1515,27 @@ mod tests {
                 }
             }
             mask
+        }
+    }
+
+    #[test]
+    fn edit_queries_follow_a_shifted_window_across_index_cells() {
+        for start in [-96, 96] {
+            let origin = [start; 3];
+            let mut edits = EditLayer::default();
+            let outside = origin.map(|v| v - 1);
+            edits.set(outside, 3);
+            assert_eq!(edits.put_in(origin, 64), None);
+            let inside = origin.map(|v| v + 63);
+            edits.set(inside, 2);
+            assert!(edits.any_in(origin, 64));
+            assert_eq!(edits.put_in(origin, 64), Some(2));
+            let narrow = inside.map(|v| v - 6);
+            assert_eq!(edits.count(narrow, 16), (1, 0, 2));
+            edits.set(inside, 0);
+            assert_eq!(edits.put_in(origin, 64), None);
+            assert_eq!(edits.count(narrow, 16), (0, 1, 0));
+            assert!(edits.any_in(origin, 64));
         }
     }
 
