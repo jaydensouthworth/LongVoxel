@@ -155,3 +155,18 @@ pass gave a maximum RGB difference of 1/255 across the new and old builds,
 also seen when repeating the original. The flight's lit-image mean
 difference was 0.0221/255 across builds and 0.0228/255 between repeats of
 the original. These are headless RTX 2080 SUPER measurements at 2560×1440.
+
+The next comparison, `8b96c49` and `2df87cb`, reused the cell width for
+the low-corner mask and clamped integral offsets. In baseline/candidate/
+candidate/baseline order, flight trace took 1.88/1.86/1.87/1.88 ms and
+ground trace 1.44/1.42/1.42/1.45 ms. Retaining the same camera, geometry
+debug differed by at most 1/255. Lit flight differed by 0.0222/255
+between builds and 0.0231/255 between baseline repeats. Ground differed
+by 0.0045/255 and 0.0054/255 respectively.
+
+For all three measured binaries, an independent `glslc -O
+--target-env=vulkan1.3` build of each commit's 25 shader programs,
+including the statistics, sway and coarse variants, matched the complete
+SPIR-V bytes embedded in its executable. Primary-trace SHA-256 prefixes
+in commit order were `aa42cb94fee0ae9c`, `ef0527e251dedc17` and
+`bc1da2210f249bb9`.
