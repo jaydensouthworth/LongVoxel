@@ -42,6 +42,7 @@ pub mod project;
 pub mod game;
 pub mod graphics;
 pub mod input;
+pub mod animation;
 pub mod registry;
 pub mod scene;
 pub mod session;
