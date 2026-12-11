@@ -6,12 +6,19 @@ use voxel_engine::cache;
 use voxel_scene::{Layer, OpenOptions, Overrides, Registry, Scene, Stack};
 
 fn scene(anchor: [f64; 3]) -> Result<Scene> {
+    with_materials(anchor, 1, 2)
+}
+
+fn with_materials(anchor: [f64; 3], stone: u8, twin: u8) -> Result<Scene> {
     let text = r#"(
         format: 1, name: "cache/fixture", role: Scene,
         defs: {
             "world": { "main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1,
                                 far: Some((depth: 4, voxel_m: 1.0))) },
-            "material": { "stone": (id: 1, look: Hard(albedo: (0.3, 0.29, 0.27))) },
+            "material": {
+                "stone": (id: STONE, look: Hard(albedo: (0.3, 0.29, 0.27))),
+                "twin":  (id: TWIN,  look: Hard(albedo: (0.3, 0.29, 0.27))),
+            },
             "layer": { "ground": (is: Generator(kind: "core:flat", with: (top_m: 2.5, surface: "stone"))) },
         },
         entities: [ (id: "start", parts: {"Spawn": (), "View": ()}) ],
@@ -21,7 +28,10 @@ fn scene(anchor: [f64; 3]) -> Result<Scene> {
         anchor: Some(anchor),
         ..Default::default()
     };
-    let layer = Layer::parse(Path::new("cache.scene.ron"), text)?;
+    let text = text
+        .replace("STONE", &stone.to_string())
+        .replace("TWIN", &twin.to_string());
+    let layer = Layer::parse(Path::new("cache.scene.ron"), &text)?;
     Scene::of(Stack::open_layer(layer, &reg, &over)?, &reg, &over)
 }
 
@@ -102,5 +112,27 @@ fn distant_voxel_anchors_remain_distinct_inside_the_same_window() -> Result<()> 
     assert_eq!(a.corners(), b.corners());
     assert_ne!(a.corners()[0], [0; 3]);
     assert_ne!(a.cache_key("near", 0.01), b.cache_key("near", 0.01));
+    Ok(())
+}
+
+#[test]
+fn equal_looking_materials_swapping_ids_change_a_named_generators_key() -> Result<()> {
+    let anchor = [32., 8., 32.];
+    let before = with_materials(anchor, 1, 2)?;
+    let after = with_materials(anchor, 2, 1)?;
+    assert_eq!(
+        before.materials().gpu_bytes(),
+        after.materials().gpu_bytes()
+    );
+    let material_at_ground =
+        |scene: &Scene| -> Result<u8> { Ok(scene.voxels()?.voxel([128, 39, 128])) };
+    assert_eq!(
+        (material_at_ground(&before)?, material_at_ground(&after)?),
+        (1, 2)
+    );
+    assert_ne!(
+        before.cache_key("near", 0.01),
+        after.cache_key("near", 0.01)
+    );
     Ok(())
 }

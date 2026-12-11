@@ -1803,6 +1803,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "flate2",
  "glam",
  "log",
  "ron",

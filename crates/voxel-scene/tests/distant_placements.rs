@@ -39,7 +39,7 @@ const SCENE: &str = r#"(
 fn open(file: &Path, anchor: [f64; 3]) -> anyhow::Result<Scene> {
     let reg = Registry::core();
     let over = Overrides {
-        anchor: Some(anchor),
+        anchor: Some(anchor.map(f64::from)),
         ..Default::default()
     };
     Scene::of(Stack::open(file, &reg, &over)?, &reg, &over)

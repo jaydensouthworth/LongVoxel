@@ -28,6 +28,7 @@
 pub mod import;
 pub mod builtin;
 pub mod change;
+mod edit_store;
 pub mod effects;
 pub mod file;
 pub mod key;
