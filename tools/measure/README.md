@@ -175,3 +175,24 @@ Reproduce the table inside `nix develop` on a Linux machine with CPUs 6 and 7 av
 RAYON_NUM_THREADS=2 LV_GEN_THREADS=2 LV_NO_SCHED_IDLE=1 taskset -c 6,7 nice -n 10 \
   cargo test --release -p voxel-scene --test yard_pond time_one_and_two_nonempty_edit_layers -- --ignored --nocapture
 ```
+
+## Cached yard placement uploads
+
+Run `RAYON_NUM_THREADS=4 nix develop -c python3 tools/measure/placement_overlay.py`
+from a release build. The script adds 1,000 and 100,000 scattered posts to
+copies of the shipped yard under `LV_SCRATCH`, keeps the archived pond, warms
+the shared procedural cache and measures a stationary 2560×1440 headless
+quarter-rate camera. Simulation is disabled. The CSV records each frame's
+wall duration, GPU timestamps, rebuilt region count and pending upload bytes.
+The first frame includes pipeline setup. The upload sample starts on the
+second frame and includes the frame on which the final rebuild settles.
+
+RTX 2080 SUPER, 2026-12-11, before upload compaction:
+
+| Posts | Regions | Settled frame (zero based) | First frame wall/GPU ms | Upload wall/GPU p99 ms | Steady wall/GPU p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1,044 | 7 | 26.53 / 8.50 | 15.44 / 13.12 | 3.21 / 1.44 |
+| 100,000 | 3,930 | 315 | 4.38 / 1.30 | 19.82 / 2.88 | 2.10 / 1.45 |
+
+At 100,000 posts the longest upload frame took 22.83 ms wall and 1.34 ms of
+timed GPU passes. The two steady samples cover 5,992 and 23,684 frames.

@@ -3352,7 +3352,12 @@ fn main() -> Result<()> {
         gen_angle,
         quick: may_quick.then_some(args.quick_bias as f64),
     };
-    let (built, placements) = if args.view && !args.no_stream && std::env::var_os("LV_WORLD_HASH").is_none() {
+    // A scripted camera flight streams the same authored world as the
+    // viewer. Geometry diagnostics and frozen snapshots start fully built.
+    let scripted_view = args.path.is_some() && args.stream_test.is_none() && !args.shift_test;
+    let cached_start = (args.view || scripted_view) && args.debug == 0.0 && !args.no_stream
+        && std::env::var_os("LV_WORLD_HASH").is_none();
+    let (built, placements) = if cached_start {
         scene.build_streamed_voxels(&open)?
     } else {
         (scene.build_voxels(&open)?, Vec::new())
@@ -4045,6 +4050,8 @@ fn main() -> Result<()> {
         // pause, so this is the rate frames are made at with no window
         // to show them in)
         let mut walls: Vec<f32> = Vec::with_capacity(args.frames as usize);
+        let frame_times_path = std::env::var_os("LV_FRAME_TIMES");
+        let mut stream_times = Vec::new();
         let mut wall = std::time::Instant::now();
         let slow_last: Option<(u32, u64)> = std::env::var("LV_SLOW_LAST").ok().and_then(|v| {
             let (n, ms) = v.split_once(':')?;
@@ -4151,6 +4158,12 @@ fn main() -> Result<()> {
             }
             times.push(frame(&mut live, &mut renderer, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
+            if frame_times_path.is_some() {
+                use std::sync::atomic::Ordering::Relaxed;
+                let streamer = live.streamer();
+                let stats = streamer.stats();
+                stream_times.push((stats.rebuilt.load(Relaxed), stats.queued_bytes.load(Relaxed), streamer.settled()));
+            }
             let corners = renderer.inner.corners();
             if corners != corners_before {
                 moved_at.push(i);
@@ -4381,17 +4394,17 @@ fn main() -> Result<()> {
                 pair(8, 64, 72)
             );
         }
-        if let Ok(path) = std::env::var("LV_FRAME_TIMES") {
-            // diagnostic: every frame's passes, to see which frames are the
-            // slow ones and what makes them so
-            let mut out = String::from("frame,total,schedule,trace,light,shade,resolve,effects\n");
-            for (i, t) in times.iter().enumerate() {
+        if let Some(path) = frame_times_path {
+            // CPU wall intervals, GPU passes and the streamer's state after
+            // each displayed frame, including the first overlay uploads.
+            let mut out = String::from("frame,total,schedule,trace,light,shade,resolve,effects,wall_ms,rebuilt,queued_bytes,settled\n");
+            for (i, (t, &(rebuilt, queued, settled))) in times.iter().zip(&stream_times).enumerate() {
                 out += &format!(
-                    "{i},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
-                    t.total(), t.schedule, t.trace, t.light, t.shade, t.resolve, t.effects
+                    "{i},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{rebuilt},{queued},{settled}\n",
+                    t.total(), t.schedule, t.trace, t.light, t.shade, t.resolve, t.effects, walls[i]
                 );
             }
-            std::fs::write(&path, out)?;
+            std::fs::write(path, out)?;
         }
         let s = steady(&times);
         let mut totals: Vec<f64> = times[times.len() / 2..].iter().map(|t| t.total()).collect();
