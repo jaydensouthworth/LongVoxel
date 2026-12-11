@@ -1,4 +1,4 @@
-//! Posed voxel bodies casting sun and point-light shadows on one another.
+//! Posed voxel bodies casting sun and point-light shadows on other bodies and terrain.
 use anyhow::Result;
 use glam::{DVec3, Quat, Vec3};
 use voxel_engine::{
@@ -7,6 +7,7 @@ use voxel_engine::{
     gpu::Gpu,
     gpu_world::GpuWorld,
     headless::{save_png, HeadlessRenderer},
+    local_light::PointLight,
     types::{Camera, FrameSetup},
     VOXEL_SIZE_M,
 };
@@ -510,6 +511,317 @@ fn body_shadow_gpu_times() -> Result<()> {
             eprintln!(
                 "{name} {pass} GPU p50/p99 {:.3}/{:.3} ms",
                 data[100], data[197]
+            );
+        }
+    }
+    f.destroy(&mut gpu);
+    Ok(())
+}
+
+fn terrain_room(f: &mut Fixture, gpu: &mut Gpu) -> Result<()> {
+    use voxel_scene::{Change, Target};
+    let eye = f.setup.camera.pos;
+    let cell = |v: [f64; 3]| {
+        ((eye + DVec3::from_array(v)) * 16.)
+            .floor()
+            .as_i64vec3()
+            .to_array()
+    };
+    f.scene.voxels()?.edit(|e| {
+        e.fill(
+            Shape::Box {
+                lo: cell([6., -2., -3.]),
+                hi: cell([6.25, 2., 3.]),
+            },
+            2,
+        );
+        e.fill(
+            Shape::Box {
+                lo: cell([4., -1.5, -2.]),
+                hi: cell([6., -1.25, 2.]),
+            },
+            3,
+        );
+    });
+    f.scene.apply(Change::Set {
+        target: Target::Def("material".into(), "caster".into()),
+        kind: String::new(),
+        field: "emission".into(),
+        value: Some(voxel_scene::file::raw("1.5")?),
+    })?;
+    let wall = Fixture::upload(gpu, &mut f.renderer, &f.scene)?;
+    std::mem::replace(&mut f.world, wall).destroy(gpu);
+    f.renderer.inner.set_materials(gpu, f.scene.materials())?;
+    let mut env = f.scene.env();
+    env.sun_dir = -Vec3::Y;
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    f.renderer.inner.set_environment(env);
+    Ok(())
+}
+
+// A uniformly emitting cavity makes indirect irradiance reproducible. Every
+// cosine-hemisphere ray from the centre of the receiver hits the same radiance.
+fn enclose_in_emission(f: &mut Fixture, gpu: &mut Gpu) -> Result<()> {
+    let eye = f.setup.camera.pos;
+    let cell = |p: [f64; 3]| {
+        ((eye + DVec3::from_array(p)) * 16.)
+            .floor()
+            .as_i64vec3()
+            .to_array()
+    };
+    f.scene.voxels()?.edit(|e| {
+        for (lo, hi) in [
+            ([-1.5, -2.5, -3.5], [-1.25, 2.5, 3.5]),
+            ([-1.5, -2.5, -3.5], [6.25, -2.25, 3.5]),
+            ([-1.5, 2.25, -3.5], [6.25, 2.5, 3.5]),
+            ([-1.5, -2.5, -3.5], [6.25, 2.5, -3.25]),
+            ([-1.5, -2.5, 3.25], [6.25, 2.5, 3.5]),
+        ] {
+            e.fill(
+                Shape::Box {
+                    lo: cell(lo),
+                    hi: cell(hi),
+                },
+                3,
+            );
+        }
+    });
+    let world = Fixture::upload(gpu, &mut f.renderer, &f.scene)?;
+    std::mem::replace(&mut f.world, world).destroy(gpu);
+    f.scene.apply(voxel_scene::Change::Set {
+        target: voxel_scene::Target::Def("material".into(), "caster".into()),
+        kind: String::new(),
+        field: "look".into(),
+        value: Some(voxel_scene::file::raw("Hard(albedo:(0.10,0.55,0.08))")?),
+    })?;
+    f.renderer.inner.set_materials(gpu, f.scene.materials())?;
+    Ok(())
+}
+
+fn terrain_lamp(eye: DVec3, z: f64, colour: [f32; 3]) -> PointLight {
+    PointLight {
+        position: (eye + DVec3::new(3., 2., z)).into(),
+        color: colour,
+        intensity: 55.,
+        radius_m: 12.,
+    }
+}
+
+// Compare actual pixels with independent finite ray / rotated-box intersections.
+// Skip pixels crossed by an edge, where coverage depends on subpixel sampling.
+fn check_terrain_silhouette(
+    f: &Fixture,
+    body: &BodyInstance,
+    lamp: Vec3,
+    lit: &[u8],
+    shadow: &[u8],
+) {
+    let width = f.renderer.inner.width;
+    let height = f.renderer.inner.height;
+    let focal = height as f32 * 0.5 / (0.5 * f.setup.camera.fov_y).tan();
+    let (mut tested, mut expected, mut wrong) = (0, 0, 0);
+    for py in 75..125 {
+        for px in 126..195 {
+            let samples = [(0.5, 0.5), (0., 0.), (1., 0.), (0., 1.), (1., 1.)].map(|(dx, dy)| {
+                Vec3::new(
+                    focal,
+                    height as f32 * 0.5 - (py as f32 + dy),
+                    px as f32 + dx - width as f32 * 0.5,
+                ) * (6. / focal)
+            });
+            if samples.iter().any(|p| hits(body, Vec3::ZERO, *p, 1., true)) {
+                continue;
+            }
+            let blocked = samples.map(|p| hits(body, p, lamp - p, 1., true));
+            if blocked.iter().any(|&b| b != blocked[0]) {
+                continue;
+            }
+            let k = (4 * (py * width + px)) as usize;
+            let observed = lit[k].saturating_sub(shadow[k]) > 25;
+            tested += 1;
+            expected += usize::from(blocked[0]);
+            wrong += usize::from(observed != blocked[0]);
+        }
+    }
+    eprintln!("terrain silhouette: {expected} shadowed, {wrong} mismatches in {tested} pixels");
+    assert!(expected > 1000 && tested - expected > 400 && wrong <= tested / 100);
+}
+
+/// One receiver in the terrain. The red and blue lamps illuminate it from
+/// opposite sides. Only the segment to the red lamp intersects the posed L.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn terrain_point_shadows_preserve_other_lamps_and_follow_current_poses() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    for x in [-204_800., 204_800.] {
+        let mut f = Fixture::new(&mut gpu, x, 320, 200)?;
+        f.setup.quarter = false;
+        terrain_room(&mut f, &mut gpu)?;
+        let eye = f.setup.camera.pos;
+        let lamp = |z, colour| terrain_lamp(eye, z, colour);
+        let red = lamp(2., [1., 0., 0.]);
+        let blue = lamp(-2., [0., 0., 1.]);
+        let object = BodyInstance {
+            pos: [4.5, 1.25, 1.],
+            ..caster(0., 0.35, 0)
+        };
+        let patch = |a: &[u8], radius: usize| -> [f64; 3] {
+            let mut sum = [0.; 3];
+            let area = (2 * radius + 1).pow(2) as f64;
+            for y in 100 - radius..=100 + radius {
+                for x in 160 - radius..=160 + radius {
+                    let k = 4 * (320 * y + x);
+                    for c in 0..3 {
+                        sum[c] += f64::from(a[k + c]) / area;
+                    }
+                }
+            }
+            sum
+        };
+        let avg = |pixels: &[u8]| patch(pixels, 2);
+        f.renderer.inner.set_local_lights(&mut gpu, &[blue])?;
+        let blue_only = avg(&f.snap(&gpu, "terrain-blue", vec![], 96)?);
+        f.renderer.inner.set_local_lights(&mut gpu, &[red, blue])?;
+        let lit_pixels = f.snap(&gpu, "terrain-lit", vec![], 96)?;
+        let shadow_pixels = f.snap(&gpu, "terrain-shadow", vec![object], 1)?;
+        check_terrain_silhouette(
+            &f,
+            &object,
+            Vec3::new(3., 2., 2.),
+            &lit_pixels,
+            &shadow_pixels,
+        );
+        let both = avg(&lit_pixels);
+        let shadow = avg(&shadow_pixels);
+        let other_side = BodyInstance {
+            pos: [4.5, 1.25, -1.],
+            rot: Quat::from_rotation_x(-0.35).into(),
+            ..object
+        };
+        let moved = avg(&f.snap(&gpu, "terrain-moved-body", vec![other_side], 1)?);
+        assert!((moved[0] - both[0]).abs() < 6. && shadow[2] - moved[2] > 100.);
+        let gone = avg(&f.snap(&gpu, "terrain-gone", vec![], 1)?);
+        let beyond = BodyInstance {
+            pos: [1.5, 3., 3.],
+            ..object
+        };
+        let behind = avg(&f.snap(&gpu, "terrain-beyond", vec![beyond], 1)?);
+        let transparent = avg(&f.snap(
+            &gpu,
+            "terrain-glass",
+            vec![BodyInstance {
+                model: 2.,
+                ..object
+            }],
+            1,
+        )?);
+        eprintln!("site {x} m: blue {blue_only:?}, both {both:?}, shadow {shadow:?}, first frame after removal {gone:?}, beyond {behind:?}, glass {transparent:?}");
+        assert!(both[0] - blue_only[0] > 35.);
+        assert!(both[0] - shadow[0] > 35.);
+        assert!(
+            (0..3).all(|c| (shadow[c] - blue_only[c]).abs() < 6.),
+            "unblocked light and ambient survive"
+        );
+        for lit in [gone, behind, transparent] {
+            assert!(
+                (0..3).all(|c| (both[c] - lit[c]).abs() < 6.),
+                "finite segment and immediate removal"
+            );
+        }
+        f.setup.checkerboard = true;
+        f.setup.quarter = true;
+        let quarter_dark = avg(&f.snap(&gpu, "terrain-quarter-shadow", vec![object], 8)?);
+        let quarter_gone = avg(&f.snap(&gpu, "terrain-quarter-gone", vec![], 4)?);
+        eprintln!(
+            "quarter-rate shadow {quarter_dark:?}, four frames after removal {quarter_gone:?}"
+        );
+        assert!(quarter_gone[0] - quarter_dark[0] > 100.);
+        assert!((0..3).all(|c| (both[c] - quarter_gone[c]).abs() < 7.));
+        f.setup.checkerboard = false;
+        f.setup.quarter = false;
+        f.renderer
+            .inner
+            .set_local_lights(&mut gpu, &[lamp(-1.5, [1., 0., 0.]), blue])?;
+        let moved_light = avg(&f.snap(&gpu, "terrain-moved-lamp", vec![object], 96)?);
+        assert!(moved_light[0] - shadow[0] > 35.);
+        f.renderer.inner.set_local_lights(&mut gpu, &[])?;
+        let ambient_pixels = f.snap(&gpu, "terrain-ambient", vec![], 96)?;
+        let ambient = avg(&ambient_pixels);
+        let with_body = avg(&f.snap(&gpu, "terrain-no-lamp", vec![object], 1)?);
+        assert!((0..3).all(|c| (ambient[c] - with_body[c]).abs() < 5.));
+        enclose_in_emission(&mut f, &mut gpu)?;
+        let glow = patch(&f.snap(&gpu, "terrain-cavity-emission", vec![], 96)?, 8);
+        f.renderer.inner.set_local_lights(&mut gpu, &[red])?;
+        let red_only = patch(&f.snap(&gpu, "terrain-red", vec![], 96)?, 8);
+        let only_blocked = patch(&f.snap(&gpu, "terrain-red-blocked", vec![object], 1)?, 8);
+        f.scene.apply(voxel_scene::Change::Set {
+            target: voxel_scene::Target::Def("material".into(), "caster".into()),
+            kind: String::new(),
+            field: "emission".into(),
+            value: Some(voxel_scene::file::raw("0.0")?),
+        })?;
+        f.renderer
+            .inner
+            .set_materials(&mut gpu, f.scene.materials())?;
+        let dark = patch(&f.snap(&gpu, "terrain-cavity-dark", vec![object], 96)?, 8);
+        eprintln!("cavity emission {glow:?}, unblocked red {red_only:?}, blocked red {only_blocked:?}, dark {dark:?}");
+        assert!(glow[0] - dark[0] > 20. && glow[1] - dark[1] > 45. && glow[2] - dark[2] > 15.);
+        assert!(glow[1] - glow[0] > 15.);
+        assert!(red_only[0] - only_blocked[0] > 70.);
+        assert!((0..3).all(|c| (glow[c] - only_blocked[c]).abs() < 6.));
+        assert!((1..3).all(|c| (red_only[c] - only_blocked[c]).abs() < 4.));
+        f.destroy(&mut gpu);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn terrain_point_shadow_gpu_times() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    let mut f = Fixture::new(&mut gpu, 204_800., 2560, 1440)?;
+    f.setup.checkerboard = true;
+    f.setup.quarter = true;
+    terrain_room(&mut f, &mut gpu)?;
+    let eye = f.setup.camera.pos;
+    for count in [0, 1, 2, 8] {
+        let lights: Vec<_> = (0..count)
+            .map(|i| {
+                let side = if i % 2 == 0 { 1. } else { -1. };
+                terrain_lamp(
+                    eye,
+                    side * (2. + f64::from(i / 2) * 0.25),
+                    if side > 0. {
+                        [1., 0.1, 0.]
+                    } else {
+                        [0., 0.1, 1.]
+                    },
+                )
+            })
+            .collect();
+        f.renderer.inner.set_local_lights(&mut gpu, &lights)?;
+        for moving in [false, true] {
+            let mut samples = Vec::new();
+            for frame in 0..176 {
+                if moving {
+                    let phase = frame as f32 * 0.05;
+                    f.renderer.set_bodies(vec![BodyInstance {
+                        pos: [4.5, 1.25, 1. + 0.3 * phase.sin()],
+                        ..caster(0., 0.35 + 0.2 * phase.cos(), 0)
+                    }]);
+                } else if frame == 0 {
+                    f.renderer.set_bodies(vec![]);
+                }
+                let t = f.renderer.render(&gpu, &f.setup)?;
+                if frame >= 48 {
+                    samples.push(t.total());
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "terrain wall {count} lamps, moving {moving}: frame GPU p50/p99 {:.3}/{:.3} ms",
+                samples[64], samples[126]
             );
         }
     }

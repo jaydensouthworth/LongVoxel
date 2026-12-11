@@ -7,7 +7,7 @@
 #include "local_sample.glsl"
 #include "body_surface.glsl"
 
-bool bodyReflectionSample = false;
+bool posedBodySample = false;
 
 // The exact segment from the mirroring surface to the body. The terrain
 // mirror's cached distance is logarithmically quantized and can be from
@@ -62,6 +62,6 @@ bool bodyMirror(vec3 origin, vec3 dir, out float distanceM, out vec3 color) {
                          float(sky) / 16., world + dir * t);
     // Resting instances can also be removed before the next visit. Their
     // sample leaves zero history weight for its replacement.
-    bodyReflectionSample = true;
+    posedBodySample = true;
     return true;
 }

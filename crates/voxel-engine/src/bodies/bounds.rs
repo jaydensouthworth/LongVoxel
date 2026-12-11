@@ -6,9 +6,9 @@ use glam::{Mat3, Quat, Vec3};
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub(super) struct Node {
-    lo: [f32; 3],
+    pub(super) lo: [f32; 3],
     end: u32,
-    hi: [f32; 3],
+    pub(super) hi: [f32; 3],
     body: u32,
 }
 

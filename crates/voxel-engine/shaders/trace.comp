@@ -590,7 +590,7 @@ void main() {
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                     LC_X(slot) = pv.x;
-                    if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(ps);
+                    lcSeedLocal(slot, ps);
                     LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                     seeded = true;
                 }
@@ -643,6 +643,11 @@ void main() {
         }
     }
 
+    // With no liquid in front of this hit, its material and top bits can carry
+    // the lighting request's geometric face, log4(cell size), tree and normal mode.
+    if (pc.localLights.w != 0u && clearWord == 0u)
+        itersWord |= (lcFace(hit.normal) << 22) | (uint(findMSB(uint(cs)) / 2) << 25)
+                  | (tree << 29) | (uint(hard || perFace) << 30);
     uint kind = hit.foliage ? KIND_FOLIAGE : KIND_SURFACE;
     uint normal = packNormal(n);
     if (pc.localLights.z != 0u) {

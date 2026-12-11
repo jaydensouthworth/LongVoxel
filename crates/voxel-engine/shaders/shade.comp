@@ -64,6 +64,7 @@ layout(push_constant) uniform PassParams {
 } pp;
 #ifdef BODY_REFLECTIONS
 #include "body_mirror.glsl"
+#include "terrain_body_light.glsl"
 #endif
 
 ivec2 ip;  // the ray's pixel
@@ -184,7 +185,7 @@ float sways = 0.0;
 float runs = 0.0;
 void emit(vec3 col, float code) {
 #ifdef BODY_REFLECTIONS
-    if (bodyReflectionSample) runs += 8.0;
+    if (posedBodySample) runs += 8.0;
 #endif
     if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + runs));
     else imageStore(rayColor, gAt, vec4(col, sways + runs));
@@ -346,7 +347,14 @@ void main() {
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
         if (usesLocalIrradiance() && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u) {
-            light += localUnpack(lc[(g.b >> 2u) * 16u + 12u + (g.b & 3u)]);
+            vec3 incoming = localUnpack(lc[(g.b >> 2u) * 16u + 12u + (g.b & 3u)]);
+#ifdef BODY_REFLECTIONS
+            if (bodyPointLights && pc.localLights.w != 0u && !clear && any(greaterThan(incoming, vec3(0.)))) {
+                bool foliage = kind == 2u || (kind == 3u && (materials[g.g >> 24].flags & 1u) != 0u);
+                incoming = terrainBodyLighting(dir, t, n, foliage, g.a, g.b, incoming);
+            }
+#endif
+            light += incoming;
         }
         col = albedo * light;
         if (wet > 0.0) {

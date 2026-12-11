@@ -13,6 +13,7 @@
 //! 17 sticky near depth out   18 sticky near depth history
 //! 24 when each pixel was last traced, and what it mirrors (r16f)
 //! 27 depth of each pattern ray (r32f)
+//! 39 local-light BVH, 40 emissive irradiance in scenes with point lights
 
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
@@ -224,6 +225,7 @@ pub struct TraceRenderer {
     materials_buf: Option<Buffer>,
     lc_buf: Buffer,
     local_buffer: Buffer,
+    emission_cache: Option<Buffer>,
     local_tree: crate::local_light::LightTree,
     local_generation: u32,
     emissive_materials: bool,
@@ -553,7 +555,7 @@ impl TraceRenderer {
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39, 40];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
             let tile_lists = gpu.create_buffer(
@@ -716,6 +718,7 @@ impl TraceRenderer {
                 let buffers = [
                     (3u32, buf(&beam_buf)),
                     (10, buf(&lc_buf)),
+                    (40, buf(&lc_buf)), // valid unused descriptor until both emission and lamps exist
                     (39, [vk::DescriptorBufferInfo::default().buffer(local_buffer.raw).offset(s as u64 * UBO_SLOT).range(UBO_SLOT)]),
                     (13, buf(&req_buf)),
                     (15, buf(&pyr_buf)),
@@ -897,6 +900,7 @@ impl TraceRenderer {
                 materials_buf: None,
                 lc_buf,
                 local_buffer,
+                emission_cache: None,
                 local_tree: Default::default(),
                 local_generation: 0,
                 emissive_materials: false,
@@ -1007,6 +1011,10 @@ impl TraceRenderer {
     /// Upload the material table (binding 9). Call before the first frame
     /// and again whenever content re-registers materials.
     pub fn set_materials(&mut self, gpu: &mut Gpu, reg: &MaterialRegistry) -> Result<()> {
+        let emissive = reg.has_emission();
+        if emissive && self.has_point_lights() {
+            self.ensure_emission_cache(gpu)?;
+        }
         let bytes = reg.gpu_bytes();
         let buf = gpu.create_buffer(
             "materials-table",
@@ -1030,7 +1038,6 @@ impl TraceRenderer {
                 );
             }
         }
-        let emissive = reg.has_emission();
         if self.emissive_materials || emissive {
             self.note_world_changed();
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
@@ -1042,15 +1049,46 @@ impl TraceRenderer {
         Ok(())
     }
 
+    // Moving geometry masks individual lamps. In a scene that also emits light,
+    // keep its sampled bounce separately so a caster leaves that term alone.
+    fn ensure_emission_cache(&mut self, gpu: &mut Gpu) -> Result<()> {
+        if self.emission_cache.is_some() {
+            return Ok(());
+        }
+        unsafe { gpu.device.device_wait_idle()?; }
+        let buffer = gpu.create_buffer(
+            "terrain emissive irradiance",
+            4 * LC_SLOTS,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer.raw)
+            .range(vk::WHOLE_SIZE)];
+        for &set in &self.dsets {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(40)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info);
+            unsafe { gpu.device.update_descriptor_sets(&[write], &[]); }
+        }
+        self.emission_cache = Some(buffer);
+        Ok(())
+    }
+
     /// Replace the resolved scene lights. A moving light writes to the next
-    /// available frame slot. Only growing the descriptor allocation waits
-    /// for old submissions and replaces the two bindings.
+    /// available frame slot. Creating or growing a descriptor allocation
+    /// waits for old submissions before replacing the binding.
     pub fn set_local_lights(&mut self, gpu: &mut Gpu, lights: &[crate::local_light::PointLight]) -> Result<()> {
         let tree = crate::local_light::LightTree::build(lights)?;
         if tree.len() == 0 && self.local_tree.len() == 0 { return Ok(()); }
         let bytes = (tree.len() * size_of::<crate::local_light::GpuLightNode>()) as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
+        if self.emissive_materials && tree.len() > 0 {
+            self.ensure_emission_cache(gpu)?;
+        }
         if bytes > self.local_buffer.size / 2 {
             let align = gpu.props.limits.min_storage_buffer_offset_alignment.max(1);
             let slot = bytes.next_power_of_two().min(max_range).div_ceil(align) * align;
@@ -1711,7 +1749,7 @@ impl TraceRenderer {
         self.record_scene(d, cb, setup, timed, None, beside_trace)
     }
 
-    /// Record the frame using the uploaded body geometry when shading water.
+    /// Record the frame with posed bodies available for water reflections and lamp shadows.
     pub fn record_scene(
         &mut self, d: &ash::Device, cb: vk::CommandBuffer, setup: &FrameSetup, timed: bool,
         bodies: Option<&crate::bodies::BodyRenderer>,
@@ -1744,7 +1782,10 @@ impl TraceRenderer {
             self.local_tree.write(origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
             self.local_uploaded[parity] = Some(origin);
         }
-        let fp = self.frame_params(setup, ts, pose, prev_pose, origin);
+        let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
+        fp.local_lights[3] = u32::from(
+            self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
+        );
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -2136,7 +2177,7 @@ impl TraceRenderer {
             }
             stamp(5);
 
-            let reflecting = bodies.filter(|b| b.has_bounds(parity) && !setup.eye_submerged);
+            let reflecting = bodies.filter(|b| b.has_bounds(parity) && (!setup.eye_submerged || self.has_point_lights()));
             if let Some(bodies) = reflecting {
                 bodies.shade_reflections(d, cb, self.dsets[parity], parity, [trace_w, trace_h], hole_base, self.hole_args.raw);
                 // The body layout has its own second set and push constants.
@@ -2359,6 +2400,7 @@ impl TraceRenderer {
         let [h0, h1] = self.holes;
         gpu.destroy_buffer(h0);
         gpu.destroy_buffer(h1);
+        if let Some(b) = self.emission_cache { gpu.destroy_buffer(b); }
         if let Some(b) = self.materials_buf {
             gpu.destroy_buffer(b);
         }
