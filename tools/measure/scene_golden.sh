@@ -71,12 +71,12 @@ for f in --no-placed --scene-forest --no-forest ""; do
 done
 
 say "== 3. stills at the spawn (still_plain.png, still_all.png beside the block)"
-$B --no-stream --no-effects --frames 96 --out $D/still_plain.png 2>&1 | grep -iE 'rror|panic' | cut -c1-200 | tee -a "$G"
-$B --no-stream --frames 300 --out $D/still_all.png 2>&1 | grep -iE 'rror|panic' | cut -c1-200 | tee -a "$G"
+$B --no-stream --no-effects --frames 96 --out $D/still_plain.png 2>&1 | grep -iE '[Ee]rror|panic' | cut -c1-200 | tee -a "$G"
+$B --no-stream --frames 300 --out $D/still_all.png 2>&1 | grep -iE '[Ee]rror|panic' | cut -c1-200 | tee -a "$G"
 sha256sum $D/still_plain.png $D/still_all.png | sed -E "s# .*/# #" | tee -a "$V"
 
 say "== 4. the streamer against a fresh build, with edits; the forest against its voxels"
-$B --stream-test 300,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|rror|panic' | bare \
+$B --stream-test 300,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|[Ee]rror|panic' | bare \
   | sed -E 's/ \(.*$//' | tee -a "$G"
 # (a mean colour of these moves by 1/255 from one run to the next: the
 # other file)
@@ -121,14 +121,14 @@ $B --stream-test 6000,0,0 --edit-test --no-sim 2>&1 | grep -E 'tree: streamed|wa
   | sed -E 's/ \([0-9]+ nodes.*$//; s/(size [0-9]+).*/\1/' | cut -c1-200 | tee -a "$G"
 
 say "== 9. a second scene, the yard: built afresh, and streamed (its still: yard.png)"
-LV_WORLD_HASH=1 $B --scene yard --frames 96 --out $D/yard.png 2>&1 | grep -E 'world: nodes [0-9a-f]+|rror|panic' | bare | cut -c1-200 | tee -a "$G"
-$B --scene yard --stream-test 20,0,0 --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|rror|panic' | bare \
+LV_WORLD_HASH=1 $B --scene yard --frames 96 --out $D/yard.png 2>&1 | grep -E 'world: nodes [0-9a-f]+|[Ee]rror|panic' | bare | cut -c1-200 | tee -a "$G"
+$B --scene yard --stream-test 20,0,0 --no-sim 2>&1 | grep -E 'tree: streamed|FAILED|[Ee]rror|panic' | bare \
   | sed -E 's/ \(.*$//' | tee -a "$G"
 # (its simulation, which is all its file's: twenty of its one kind of
 # body, a crate of its own oak, let fall on the turf and lying there six
 # seconds on - yard_bodies.png. What the steps cost is in the other file.)
-$B --scene yard --bodies 20 --frames 400 --out $D/yard_bodies.png 2>&1 | grep -E '^.*(simulation: |bodies between )|rror|panic' | bare > $D/yard_bodies.txt
+$B --scene yard --bodies 20 --frames 400 --out $D/yard_bodies.png 2>&1 | grep -E '^.*(simulation: |bodies between )|[Ee]rror|panic' | bare > $D/yard_bodies.txt
 cut -c1-400 $D/yard_bodies.txt >> "$V"
 sed -nE 's/^simulation: ([0-9]+) bodies, .*; ([0-9]+) awake, .*/   yard, one suspended crate and twenty dropped: \1 bodies, \2 awake/p; /^bodies between /s/^/   /p' $D/yard_bodies.txt | tee -a "$G"
-grep -iE 'rror|panic' $D/yard_bodies.txt | cut -c1-200 | tee -a "$G"
+grep -iE '[Ee]rror|panic' $D/yard_bodies.txt | cut -c1-200 | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"
