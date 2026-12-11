@@ -172,6 +172,25 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Node count (rounded for joining trees) and packed material bytes in a
+/// cached tree. A startup budget can inspect the fixed header without
+/// allocating or inflating the world. Full validation remains in `load`.
+pub fn geometry_shape(path: &Path, key: u64) -> Result<[u64; 2]> {
+    let mut header = [0; 56];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    let mut c = Cursor { bytes: &header, at: 0 };
+    anyhow::ensure!(c.u64()? == FORMAT && c.u64()? == key, "another world or cache layout");
+    let _root = c.u64()?;
+    let nodes = c.u64()?;
+    let material_words = c.u64()?;
+    let material_count = c.u64()?;
+    let normal_words = c.u64()?;
+    anyhow::ensure!(nodes > 0 && nodes <= u32::MAX as u64 && normal_words == nodes.div_ceil(2)
+        && material_count <= u32::MAX as u64 && material_words == material_count.div_ceil(4),
+        "invalid cached geometry counts");
+    Ok([normal_words * 2, material_words * 4])
+}
+
 /// Read the world `key` names from `path`. An error if the file is not
 /// there, or holds another world (an older generator's, say).
 pub fn load(path: &Path, key: u64) -> Result<World> {

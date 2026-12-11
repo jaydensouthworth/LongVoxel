@@ -16,6 +16,7 @@ mod session_test;
 mod viewer;
 mod hud;
 mod viewer_tools;
+mod world_budget;
 
 // The streamer builds what it generates as small heap blocks on a dozen
 // threads and frees them on another: the system's allocator is slow at
@@ -3430,7 +3431,22 @@ fn main() -> Result<()> {
     let scripted_view = args.path.is_some() && args.stream_test.is_none() && !args.shift_test;
     let cached_start = (args.view || scripted_view) && args.debug == 0.0 && !args.no_stream
         && std::env::var_os("LV_WORLD_HASH").is_none();
-    let (built, placements) = if cached_start {
+    // CPU diagnostics remain usable without a display or Vulkan. A live
+    // streamed viewer can consult the actual device before inflating caches.
+    let cpu_only = args.stream_test.is_some() || args.shift_test || args.spring_test > 0.0
+        || args.blast_test > 0 || args.hang_test || args.lake_test > 0.0
+        || std::env::var_os("LV_REGION").is_some()
+        || (args.sheet_truth.is_some() && std::env::var_os("LV_TOPS_CHECK").is_some());
+    let start_gpu = || -> Result<_> {
+        let event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
+        Ok((event_loop, Gpu::new(args.view)?))
+    };
+    let adapt = may_quick && cached_start && args.view && args.bench_secs <= 0.0 && !cpu_only;
+    let early_gpu = adapt.then(start_gpu).transpose()?;
+    let budget = |gpu: &Gpu| gpu.memory_available().map(|free| world_budget::Budget::new(free, args.width, args.height));
+    let (built, placements) = if let Some((_, gpu)) = &early_gpu {
+        world_budget::streamed(&scene, &open, || budget(gpu))?
+    } else if cached_start {
         scene.build_streamed_voxels(&open)?
     } else {
         (scene.build_voxels(&open)?, Vec::new())
@@ -3520,38 +3536,9 @@ fn main() -> Result<()> {
     let scene_wind = Vec3::from(voxel_scene::sim::gas_wind(effects.wind.as_ref()));
 
     let animations = scene.animations()?;
-    let event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
-    let mut gpu = Gpu::new(args.view)?;
-
-    // The world goes to the GPU with room for the streamer to work in; the
-    // CPU keeps the node tree (planning, camera clearance) and the normals.
-    // (After a quick start: for what the world will come to.)
-    let mut node_cap = ((room[0] * 1.2) as u64 + (2 << 20)).min(u32::MAX as u64 - 64) as u32;
-    let mut mat_cap = ((room[1] * 1.2) as u64 + (32 << 20)).min(u32::MAX as u64 - 64) as u32;
-    // ... if the card has that much to give. What is left of its memory
-    // after the renderer's own buffers (0.87 GB at 2560x1440, measured)
-    // is all the world can have: less room than wanted is a streamer that
-    // may have to go without some detail, and says so; more than there is,
-    // is a program that does not start. Never less than what the world
-    // holds already.
-    if let Some(free) = gpu.memory_available() {
-        let renderer = (0.9e9 * (args.width as f64 * args.height as f64) / (2560.0 * 1440.0)) as u64
-            + (192 << 20);
-        let wanted = node_cap as u64 * 18 + mat_cap as u64;
-        let have = free.saturating_sub(renderer);
-        let least = ((world.nodes.len() * 18 + world.material_count) as f64 * 1.05) as u64;
-        if wanted > have.max(least) {
-            let k = have.max(least) as f64 / wanted as f64;
-            node_cap = (node_cap as f64 * k) as u32;
-            mat_cap = (mat_cap as f64 * k) as u32;
-            log::warn!(
-                "the graphics card has {:.2} GB to spare: the world is given {:.2} GB of the {:.2} it would like",
-                free as f64 / 1e9,
-                (node_cap as u64 * 18 + mat_cap as u64) as f64 / 1e9,
-                wanted as f64 / 1e9
-            );
-        }
-    }
+    let (event_loop, mut gpu) = match early_gpu { Some(device) => device, None => start_gpu()? };
+    let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt)
+        .context("initial world allocation at the requested render resolution and quality")?;
     if !deferred.is_empty() {
         log::info!(
             "no world at full detail in the cache: begun {:.1} s after it was asked for from one {}x coarser, which sharpens as it is shown; the full one is built in the background once it has, for the next start (--full-start: build it first, as before)",
@@ -3564,7 +3551,8 @@ fn main() -> Result<()> {
         let reg = registry.clone();
         Box::new(move || voxel_engine::cache::build_in_background(deferred, reg).ok()) as viewer::AfterSettle
     });
-    let mut gpu_world = GpuWorld::new(&mut gpu, &world, node_cap, mat_cap)?;
+    let mut gpu_world = GpuWorld::new(&mut gpu, &world, node_cap, mat_cap)
+        .with_context(|| format!("uploading world geometry ({node_cap} node slots, {mat_cap} material bytes) at {}x{}", args.width, args.height))?;
     log::info!(
         "world on GPU: {:.2} GB in use, {:.2} GB reserved",
         (world.nodes.len() * 18 + world.material_count) as f64 / 1e9,
