@@ -135,7 +135,7 @@ impl EditStore {
         })
     }
 
-    pub fn load(&self, materials: &MaterialRegistry) -> Result<EditLayer> {
+    pub fn load(&self, materials: &MaterialRegistry, clean_budget: usize) -> Result<EditLayer> {
         let Some(index) = &self.index else {
             return Ok(EditLayer::default());
         };
@@ -157,14 +157,23 @@ impl EditStore {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut regions = BTreeMap::new();
+        let mut layer = EditLayer::from_records(&shapes, &BTreeMap::new())?;
+        layer.set_clean_budget(clean_budget);
         for (&key, &hash) in &index.regions {
-            regions.insert(
-                key,
-                region::decode(&self.region_bytes(key, hash)?, key, &index.over, materials)?,
-            );
+            let path = self.region(key, hash);
+            let file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+            let length = file.metadata()?.len();
+            let actual = region::decode_blocks(file, length, key, &index.over, materials,
+                |block, page| layer.restore_page(key, block, page))
+                .with_context(|| format!("reading {}", path.display()))?;
+            ensure!(actual == hash, "damaged edit region {}", path.display());
         }
-        EditLayer::from_records(&shapes, &regions)
+        layer.mark_archive_saved(self.generation.unwrap());
+        Ok(layer)
+    }
+
+    pub fn generation(&self, stamp: &GroundStamp) -> Option<u64> {
+        self.index.as_ref().filter(|i| i.over == *stamp).and(self.generation)
     }
 
     pub fn save(
@@ -173,6 +182,7 @@ impl EditStore {
         records: BTreeMap<RegionKey, Vec<ChunkRecord>>,
         stamp: &GroundStamp,
         materials: &MaterialRegistry,
+        changed_only: bool,
     ) -> Result<Vec<PathBuf>> {
         if saved_shapes.is_empty() && records.is_empty() && self.index.is_none() {
             return Ok(Vec::new());
@@ -207,8 +217,16 @@ impl EditStore {
             self.dir.display()
         );
         let mut written = Vec::new();
-        let mut regions = BTreeMap::new();
+        let mut regions = if changed_only {
+            self.index.as_ref().context("missing base edit manifest")?.regions.clone()
+        } else {
+            BTreeMap::new()
+        };
         for (key, records) in records {
+            if records.is_empty() {
+                regions.remove(&key);
+                continue;
+            }
             let old_hash = self
                 .index
                 .as_ref()
@@ -411,6 +429,39 @@ mod tests {
     use super::*;
     use voxel_engine::material::Material;
 
+    // Run setup and loading as separate processes so peak RSS describes loading.
+    #[test]
+    #[ignore = "edit-region memory measurement"]
+    fn measured_region_load() {
+        let dir = PathBuf::from(std::env::var_os("LV_EDIT_MEASURE_DIR").unwrap());
+        let mut table = MaterialRegistry::new();
+        table.set(9, "ice", Material::solid([1.0; 3], 0., 0.));
+        let mut store = EditStore::open(dir).unwrap();
+        if !store.exists() {
+            let stamp = GroundStamp { generator: "core:flat".into(), version: 1, probe: 99, basis: ProbeBasis::Ground };
+            let mut layer = EditLayer::default();
+            for region in -32..32 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let p = [region * 4096 + x * 16, 0, z * 16];
+                        layer.set(p, 9);
+                        layer.set([p[0] + 1, 0, p[2]], 0);
+                    }
+                }
+            }
+            store.save(Vec::new(), layer.stored_regions(), &stamp, &table, false).unwrap();
+        } else {
+            let start = std::time::Instant::now();
+            let edits = store.load(&table, 2 << 20).unwrap();
+            eprintln!("opened {:?} in {:?}", edits.residency(), start.elapsed());
+            for region in -32..32 {
+                assert_eq!(edits.get([region * 4096, 0, 0]), Some(9));
+                assert_eq!(edits.get([region * 4096 + 1, 0, 0]), Some(0));
+            }
+            eprintln!("loaded {:?} in {:?}, {:?}", edits.size(), start.elapsed(), edits.residency());
+        }
+    }
+
     #[test]
     fn saves_keep_exact_shape_bits_and_reject_another_writers_stale_index() {
         let dir = std::env::temp_dir().join(format!("lv-saved-shapes-{}", std::process::id()));
@@ -424,11 +475,11 @@ mod tests {
         let mut layer = EditLayer::default();
         let rise = layer.fill_from_below(Shape::Ball { c, r }, 9);
         layer.raise(rise, 20);
-        first.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table).unwrap();
+        first.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table, false).unwrap();
         layer.set([3,4,5],9);
-        assert!(competing.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table).is_err());
+        assert!(competing.save(layer.stored_shapes(), layer.stored_regions(), &stamp, &table, false).is_err());
         let reopened = EditStore::open(dir.clone()).unwrap();
-        let records = reopened.load(&table).unwrap().stored_shapes();
+        let records = reopened.load(&table, 2 << 20).unwrap().stored_shapes();
         let Shape::Ball { c: restored, r: radius } = records[0].shape else { panic!("missing sphere") };
         assert_eq!(restored.map(f64::to_bits), c.map(f64::to_bits));
         assert_eq!(radius.to_bits(), r.to_bits());

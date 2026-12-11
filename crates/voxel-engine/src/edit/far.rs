@@ -38,7 +38,7 @@ impl EditLayer {
         let volume = (0..3).fold(1u128, |n, a| {
             n.saturating_mul(1 + u128::from(hi[a].abs_diff(lo[a])))
         });
-        if volume > self.chunks.len() as u128 * 4096 {
+        if volume > self.index[0].len() as u128 * 4096 {
             return None;
         }
         let kl = lo.map(|v| v.div_euclid(CHUNK));
@@ -48,7 +48,7 @@ impl EditLayer {
             for y in kl[1]..=kh[1] {
                 for x in kl[0]..=kh[0] {
                     let key = [x, y, z];
-                    let chunk = self.chunks.get(&key)?;
+                    let chunk = self.chunk(&key)?;
                     let first = [0, 1, 2].map(|a| (lo[a] - key[a] * CHUNK).max(0) as usize);
                     let last = [0, 1, 2].map(|a| (hi[a] - key[a] * CHUNK).min(15) as usize);
                     let xs = (u16::MAX << first[0]) & (u16::MAX >> (15 - last[0]));

@@ -16,6 +16,8 @@
 //! filled.
 
 pub mod archive;
+mod residency;
+pub use residency::{EditPage, EditResidency};
 mod patch;
 pub use patch::EditPatch;
 mod far;
@@ -165,6 +167,7 @@ impl Shape {
 /// spadefuls makes a list to be gone through (a ball of 2.5 m).
 const KEPT_AS_SHAPE: f64 = 81.0 * 81.0 * 81.0;
 
+#[derive(Clone)]
 struct EditChunk {
     /// Which voxels are changed: row `y + 16 z`, bit `x`.
     set: [u16; 256],
@@ -277,6 +280,7 @@ impl Op {
 /// shape's.)
 #[derive(Default)]
 pub struct EditLayer {
+    archive: Option<Box<residency::Archive>>,
     chunks: HashMap<[i64; 3], Box<EditChunk>, Keyed>,
     /// By level: the blocks of 16 * 4^level voxels that hold a changed
     /// voxel.
@@ -347,7 +351,7 @@ enum Touch {
 
 impl EditLayer {
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.op_bounds.is_none()
+        self.index[0].is_empty() && self.op_bounds.is_none()
     }
 
     /// Make the voxel at `p` be `mat` (0: nothing).
@@ -373,7 +377,7 @@ impl EditLayer {
     /// The far and detailed grids need not line up. Look in the sparse
     /// index at a scale at which this box covers at most eight buckets.
     fn indexed_box(&self, (lo, hi): ([i64; 3], [i64; 3]), puts: bool) -> bool {
-        if self.chunks.is_empty() {
+        if self.index[0].is_empty() {
             return false;
         }
         let span = (0..3).map(|a| hi[a].abs_diff(lo[a])).max().unwrap();
@@ -407,7 +411,10 @@ impl EditLayer {
         let kl = lo.map(|v| v.div_euclid(CHUNK));
         let kh = hi.map(|v| v.div_euclid(CHUNK));
         if kl == kh {
-            let chunk = self.chunks.get(&kl)?;
+            if (0..3).all(|a| lo[a].rem_euclid(CHUNK) == 0 && hi[a].rem_euclid(CHUNK) == CHUNK-1) {
+                if let Some(first) = self.clean_first(&kl, solids_only) { return first; }
+            }
+            let chunk = self.chunk(&kl)?;
             let low = lo.map(|v| v.rem_euclid(CHUNK) as usize);
             let high = hi.map(|v| v.rem_euclid(CHUNK) as usize);
             let xs = (u16::MAX << low[0]) & (u16::MAX >> (15 - high[0]));
@@ -469,7 +476,8 @@ impl EditLayer {
             }
             k = found?;
         }
-        let chunk = self.chunks.get(&k)?;
+        if let Some(solid) = self.clean_first(&k, true) { return solid; }
+        let chunk = self.chunk(&k)?;
         for (row, &bits) in chunk.set.iter().enumerate() {
             let mut bits = bits;
             while bits != 0 {
@@ -487,6 +495,7 @@ impl EditLayer {
     pub fn set(&mut self, p: [i64; 3], mat: u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));
         let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
+        self.promote(&key);
         let chunk = self
             .chunks
             .entry(key)
@@ -569,7 +578,7 @@ impl EditLayer {
 
     /// What the voxel at `p` has been made, if it has been changed.
     pub fn get(&self, p: [i64; 3]) -> Option<u8> {
-        if let Some(chunk) = self.chunks.get(&p.map(|v| v.div_euclid(CHUNK))) {
+        if let Some(chunk) = self.chunk(&p.map(|v| v.div_euclid(CHUNK))) {
             let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
             if (chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0 {
                 return Some(chunk.mat(l[0] + 16 * (l[1] + 16 * l[2])));
@@ -584,7 +593,7 @@ impl EditLayer {
         let hi = origin.map(|v| v + size - 1);
         let (mut some, mut none, mut which) = (0, 0, 0u8);
         for key in cells_in(origin, hi, CHUNK) {
-            let Some(chunk) = self.chunks.get(&key) else { continue };
+            let Some(chunk) = self.chunk(&key) else { continue };
             let base = key.map(|v| v * CHUNK);
             let lo = [0, 1, 2].map(|a| (origin[a] - base[a]).max(0) as usize);
             let end = [0, 1, 2].map(|a| (hi[a] - base[a] + 1).min(CHUNK) as usize);
@@ -704,7 +713,7 @@ impl EditLayer {
     /// What the voxel at `p` has been made by itself (not by a shape).
     #[inline]
     fn voxel_set(&self, p: [i64; 3]) -> Option<u8> {
-        let chunk = self.chunks.get(&p.map(|v| v.div_euclid(CHUNK)))?;
+        let chunk = self.chunk(&p.map(|v| v.div_euclid(CHUNK)))?;
         let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
         ((chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0).then(|| chunk.mat(l[0] + 16 * (l[1] + 16 * l[2])))
     }
@@ -727,7 +736,7 @@ impl EditLayer {
     /// Has any voxel of the cube at `origin` been changed by itself?
     /// (`size` is a power of four.)
     fn voxels_in(&self, origin: [i64; 3], size: i64) -> bool {
-        if self.chunks.is_empty() {
+        if self.index[0].is_empty() {
             return false;
         }
         if size < CHUNK {
@@ -778,7 +787,7 @@ impl EditLayer {
     /// shape is not beside a change: its edge is.
     pub fn any_near(&self, origin: [i64; 3], size: i64) -> bool {
         let unit = size.max(CHUNK);
-        if !self.chunks.is_empty() {
+        if !self.index[0].is_empty() {
             let Some(l) = level_of(unit) else { return true };
             let lo = origin.map(|v| v - unit);
             let hi = origin.map(|v| v + size - 1 + unit);
@@ -830,10 +839,10 @@ impl EditLayer {
         let (lo, hi) = shape.bounds();
         let (kl, kh) = (lo.map(|x| x.div_euclid(CHUNK)), hi.map(|x| x.div_euclid(CHUNK)));
         let count = (0..3).fold(1u128, |n, a| n.saturating_mul((kh[a] - kl[a] + 1) as u128));
-        if count <= self.chunks.len() as u128 {
-            return cells_in(lo, hi, CHUNK).filter(|k| self.chunks.contains_key(k)).collect();
+        if count <= self.index[0].len() as u128 {
+            return cells_in(lo, hi, CHUNK).filter(|k| self.index[0].contains(k)).collect();
         }
-        self.chunks.keys().filter(|k| (0..3).all(|a| kl[a] <= k[a] && k[a] <= kh[a])).copied().collect()
+        self.index[0].iter().filter(|k| (0..3).all(|a| kl[a] <= k[a] && k[a] <= kh[a])).copied().collect()
     }
 
     fn unindex_chunk(&mut self, mut key: [i64; 3]) {
@@ -854,12 +863,13 @@ impl EditLayer {
             match shape.cover(o, o.map(|v| v + CHUNK - 1)) {
                 Cover::None => continue,
                 Cover::All => {
-                    if self.chunks.remove(&key).is_some_and(|c| c.put > 0) {
+                    if self.remove_chunk(&key) {
                         self.put_crossed(key, false);
                     }
                     self.unindex_chunk(key);
                 }
                 Cover::Some => {
+                    self.promote(&key);
                     let chunk = self.chunks.get_mut(&key).unwrap();
                     let had = chunk.put > 0;
                     for z in 0..16 {
@@ -956,15 +966,16 @@ impl EditLayer {
         }
         self.ops[index].top = top;
         let (lo, hi) = ([lo[0], (was + 1).max(lo[1]), lo[2]], [hi[0], top, hi[2]]);
-        if !self.chunks.is_empty() {
+        if !self.index[0].is_empty() {
             let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
             let within = |k: &[i64; 3]| (0..3).all(|a| k[a] >= kl[a] && k[a] <= kh[a]);
-            let keys: Vec<[i64; 3]> = self.chunks.keys().filter(|k| within(k)).copied().collect();
+            let keys: Vec<[i64; 3]> = self.index[0].iter().filter(|k| within(k)).copied().collect();
             for key in keys {
                 let o = key.map(|v| v * CHUNK);
                 if shape.cover(o, o.map(|v| v + CHUNK - 1)) == Cover::None {
                     continue;
                 }
+                self.promote(&key);
                 let chunk = self.chunks.get_mut(&key).unwrap();
                 let had = chunk.put > 0;
                 for z in 0..16usize {
@@ -988,11 +999,9 @@ impl EditLayer {
                 if had && chunk.put == 0 {
                     self.put_crossed(key, false);
                 }
-                // (a block with nothing left set stays noted as changed:
-                // no harm, it is looked into and found as the shapes
-                // have it)
                 if !self.chunks[&key].any() {
                     self.chunks.remove(&key);
+                    self.unindex_chunk(key);
                 }
             }
         }
@@ -1010,17 +1019,16 @@ impl EditLayer {
     /// Each sparse chunk contributes only its written extent. Kept shapes
     /// contribute a box each, however far they reach.
     fn regions(&self) -> Vec<([i64; 3], [i64; 3])> {
-        let mut regions = Vec::with_capacity(self.chunks.len() + self.ops.len());
+        let mut regions = Vec::with_capacity(self.index[0].len() + self.ops.len());
+        let mut add = |key: &[i64; 3], (lo, hi): ([u8; 3], [u8; 3])| {
+            regions.push(([0, 1, 2].map(|a| key[a] * CHUNK + i64::from(lo[a])),
+                          [0, 1, 2].map(|a| key[a] * CHUNK + i64::from(hi[a]))));
+        };
         for (key, chunk) in &self.chunks {
-            let (mut lo, mut hi) = ([CHUNK; 3], [-1; 3]);
-            for (i, &row) in chunk.set.iter().enumerate().filter(|(_, row)| **row != 0) {
-                let (y, z) = (i as i64 % CHUNK, i as i64 / CHUNK);
-                lo = [lo[0].min(row.trailing_zeros() as i64), lo[1].min(y), lo[2].min(z)];
-                hi = [hi[0].max(15 - row.leading_zeros() as i64), hi[1].max(y), hi[2].max(z)];
-            }
-            if hi[0] >= 0 {
-                regions.push(([0, 1, 2].map(|a| key[a] * CHUNK + lo[a]), [0, 1, 2].map(|a| key[a] * CHUNK + hi[a])));
-            }
+            add(key, EditChunk::bounds(&chunk.set));
+        }
+        if let Some(archive) = &self.archive {
+            archive.visit_bounds(add);
         }
         regions.extend(self.ops.iter().filter(|op| !op.dead).filter_map(Op::written_bounds));
         regions.sort_unstable();
@@ -1033,8 +1041,8 @@ impl EditLayer {
     /// and this many shapes.
     pub fn size(&self) -> (usize, usize, usize) {
         (
-            self.chunks.len(),
-            self.chunks.values().filter(|c| c.mats.is_some()).count(),
+            self.index[0].len(),
+            self.chunks.values().filter(|c| c.mats.is_some()).count() + self.archive.as_ref().map_or(0, |a| a.mixed()),
             self.ops.iter().filter(|o| !o.dead).count(),
         )
     }
@@ -1129,6 +1137,16 @@ impl Edited {
     }
 
     pub fn revision(&self) -> u64 { self.revision.load(Ordering::Acquire) }
+
+    /// Changing cache residency has no effect on the scene revision.
+    pub fn set_clean_budget(&self, bytes: usize) {
+        self.layer.write().unwrap().set_clean_budget(bytes);
+    }
+
+    pub fn mark_archive_saved(&self, revision: u64, generation: u64) {
+        let mut layer = self.layer.write().unwrap();
+        if self.revision() == revision { layer.mark_archive_saved(generation); }
+    }
 
     /// Look at the layer.
     pub fn read<R>(&self, f: impl FnOnce(&EditLayer) -> R) -> R {

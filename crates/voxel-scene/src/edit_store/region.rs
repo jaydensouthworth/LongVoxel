@@ -3,13 +3,15 @@
 //! palette, including air for an explicit removal.
 use super::GroundStamp;
 use crate::kinds::material_id;
-use crate::place::hash_of;
+use crate::place::{hash_more, hash_of};
 use anyhow::{ensure, Context, Result};
 use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use voxel_engine::edit::archive::{ChunkRecord, RegionKey};
+use voxel_engine::edit::EditPage;
 use voxel_engine::material::MaterialRegistry;
 
 const MAGIC: &[u8; 8] = b"LVREG\x01\r\n";
@@ -24,7 +26,7 @@ struct Header {
     blocks: BTreeMap<[u8; 3], Entry>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Entry {
     offset: u64,
     bytes: u32,
@@ -44,6 +46,31 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     Ok(head)
 }
 
+impl Header {
+    fn validate(&self, payload_bytes: u64) -> Result<()> {
+        ensure!(
+            self.voxel_m == voxel_engine::VOXEL_SIZE_M as f64,
+            "unexpected region voxel size"
+        );
+        let mut end = 0u64;
+        for (id, e) in &self.blocks {
+            ensure!(
+                id.iter().all(|&v| v < 16),
+                "invalid edit sub-block coordinate"
+            );
+            ensure!(
+                e.offset == end && (e.raw as usize) <= MAX_BLOCK_BYTES,
+                "invalid edit sub-block directory"
+            );
+            end = end
+                .checked_add(u64::from(e.bytes))
+                .context("invalid sub-block size")?;
+        }
+        ensure!(end == payload_bytes, "invalid edit region length");
+        Ok(())
+    }
+}
+
 impl<'a> Pack<'a> {
     fn open(mut bytes: &'a [u8]) -> Result<Self> {
         ensure!(
@@ -52,25 +79,7 @@ impl<'a> Pack<'a> {
         );
         let n = u32::from_le_bytes(take(&mut bytes, 4)?.try_into()?) as usize;
         let header: Header = ron::de::from_bytes(take(&mut bytes, n)?)?;
-        ensure!(
-            header.voxel_m == voxel_engine::VOXEL_SIZE_M as f64,
-            "unexpected region voxel size"
-        );
-        let mut end = 0usize;
-        for (id, e) in &header.blocks {
-            ensure!(
-                id.iter().all(|&v| v < 16),
-                "invalid edit sub-block coordinate"
-            );
-            ensure!(
-                e.offset as usize == end && (e.raw as usize) <= MAX_BLOCK_BYTES,
-                "invalid edit sub-block directory"
-            );
-            end = end
-                .checked_add(e.bytes as usize)
-                .context("invalid sub-block size")?;
-        }
-        ensure!(end == bytes.len(), "invalid edit region length");
+        header.validate(bytes.len() as u64)?;
         Ok(Self {
             header,
             data: bytes,
@@ -164,19 +173,32 @@ pub(super) fn encode(
     Ok(out)
 }
 
-pub(super) fn decode(
-    bytes: &[u8],
+pub(super) fn decode_blocks(
+    mut reader: impl Read,
+    length: u64,
     expected: RegionKey,
     stamp: &GroundStamp,
     materials: &MaterialRegistry,
-) -> Result<Vec<ChunkRecord>> {
-    let pack = Pack::open(bytes)?;
+    mut restore: impl FnMut(&[ChunkRecord], Arc<dyn EditPage>) -> Result<()>,
+) -> Result<u64> {
+    let mut prefix = [0; 12];
+    reader.read_exact(&mut prefix)?;
+    ensure!(&prefix[..8] == MAGIC, "unrecognized edit region format");
+    let n = u32::from_le_bytes(prefix[8..].try_into()?) as usize;
+    let payload = length
+        .checked_sub(12 + n as u64)
+        .context("truncated edit region header")?;
+    let mut header_bytes = vec![0; n];
+    reader.read_exact(&mut header_bytes)?;
+    let mut digest = hash_more(hash_of(&prefix), &header_bytes);
+    let header: Header = ron::de::from_bytes(&header_bytes)?;
+    header.validate(payload)?;
     ensure!(
-        pack.header.key == expected && pack.header.over == *stamp,
+        header.key == expected && header.over == *stamp,
         "edit region does not match its index"
     );
     let mut ids = [None; 256];
-    for (&old, name) in &pack.header.palette {
+    for (&old, name) in &header.palette {
         ids[old as usize] = Some(if old == 0 {
             ensure!(name == "air", "material zero must be air");
             0
@@ -185,9 +207,46 @@ pub(super) fn decode(
                 .with_context(|| format!("missing edit material {name:?}"))?
         });
     }
-    let mut chunks = Vec::new();
-    for (&block, e) in &pack.header.blocks {
-        let mut decoder = ZlibDecoder::new(pack.compressed(e));
+    let ids = Arc::new(ids);
+    for (&block, &entry) in &header.blocks {
+        let mut compressed = vec![0; entry.bytes as usize];
+        reader.read_exact(&mut compressed)?;
+        digest = hash_more(digest, &compressed);
+        let page = ValidatedPage {
+            block,
+            entry,
+            ids: ids.clone(),
+            compressed: compressed.into_boxed_slice(),
+        };
+        let records = page.decode()?;
+        restore(&records, Arc::new(page))?;
+    }
+    Ok(digest)
+}
+
+struct ValidatedPage {
+    block: [u8; 3],
+    entry: Entry,
+    ids: Arc<[Option<u8>; 256]>,
+    compressed: Box<[u8]>,
+}
+
+impl EditPage for ValidatedPage {
+    fn backing_bytes(&self) -> usize {
+        self.compressed.len()
+    }
+
+    fn records(&self) -> Vec<ChunkRecord> {
+        self.decode()
+            .expect("immutable edit page validated on open")
+    }
+}
+
+impl ValidatedPage {
+    fn decode(&self) -> Result<Vec<ChunkRecord>> {
+        let e = &self.entry;
+        let mut chunks = Vec::new();
+        let mut decoder = ZlibDecoder::new(&*self.compressed);
         let mut raw = Vec::new();
         decoder
             .by_ref()
@@ -206,7 +265,7 @@ pub(super) fn decode(
             let key = u16::from_le_bytes(take(&mut bytes, 2)?.try_into()?);
             let flags = take(&mut bytes, 1)?[0];
             ensure!(key < 4096 && flags <= 3, "invalid edit chunk header");
-            let local = [0, 1, 2].map(|a| block[a] * 16 + ((key >> (4 * a)) & 15) as u8);
+            let local = [0, 1, 2].map(|a| self.block[a] * 16 + ((key >> (4 * a)) & 15) as u8);
             let mut rows = Box::new([u16::MAX; 256]);
             if flags & 1 == 0 {
                 for row in rows.iter_mut() {
@@ -218,7 +277,7 @@ pub(super) fn decode(
             let len = if flags & 2 != 0 { 1 } else { count };
             let materials = take(&mut bytes, len)?
                 .iter()
-                .map(|&m| ids[m as usize].context("unknown edit palette index"))
+                .map(|&m| self.ids[m as usize].context("unknown edit palette index"))
                 .collect::<Result<_>>()?;
             chunks.push(ChunkRecord {
                 local,
@@ -227,13 +286,13 @@ pub(super) fn decode(
             });
         }
         ensure!(bytes.is_empty(), "unexpected trailing chunk bytes");
+        chunks.sort_unstable_by_key(|chunk| chunk.local);
+        ensure!(
+            chunks.windows(2).all(|w| w[0].local != w[1].local),
+            "duplicate edit chunk"
+        );
+        Ok(chunks)
     }
-    chunks.sort_unstable_by_key(|chunk| chunk.local);
-    ensure!(
-        chunks.windows(2).all(|w| w[0].local != w[1].local),
-        "duplicate edit chunk"
-    );
-    Ok(chunks)
 }
 
 #[cfg(test)]
@@ -277,7 +336,23 @@ mod tests {
         assert_eq!(make(&edits, None), second);
         let mut corrupt = second.clone();
         *corrupt.last_mut().unwrap() ^= 1;
-        assert!(decode(&corrupt, key, &stamp, &materials).is_err());
-        assert!(decode(&second[..second.len() - 1], key, &stamp, &materials).is_err());
+        assert!(decode_blocks(
+            &corrupt[..],
+            corrupt.len() as u64,
+            key,
+            &stamp,
+            &materials,
+            |_, _| Ok(())
+        )
+        .is_err());
+        assert!(decode_blocks(
+            &second[..second.len() - 1],
+            (second.len() - 1) as u64,
+            key,
+            &stamp,
+            &materials,
+            |_, _| Ok(())
+        )
+        .is_err());
     }
 }
