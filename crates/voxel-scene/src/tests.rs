@@ -23,6 +23,7 @@ use voxel_engine::effects as engine;
 mod placements;
 mod reimport;
 mod assets;
+mod package;
 
 /// A folder of a test's own, gone when the test is done.
 struct Scratch(PathBuf);

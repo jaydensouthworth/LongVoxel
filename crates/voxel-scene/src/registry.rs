@@ -136,6 +136,10 @@ pub struct Kind {
     pub migrate: Option<fn(from: u32, &mut Fields) -> Result<()>>,
     /// Every id and every definition's name a row holds.
     pub refs: Option<fn(&Fields, &mut dyn FnMut(RefTo<'_>))>,
+    /// Runtime files used by a game-defined asset. Each pair names the
+    /// field that supplies the path, and the path relative to that field's
+    /// layer. Consulted by asset queries and packaging, outside the game loop.
+    pub files: Option<fn(&Fields) -> Result<Vec<(&'static str, std::path::PathBuf)>>>,
     /// Rewrite entity references inside a duplicated branch. Definitions
     /// and references outside the branch keep their original identities.
     pub remap_entities: Option<fn(&mut Fields, &std::collections::HashMap<crate::IdText, crate::IdText>) -> Result<()>>,
@@ -348,6 +352,8 @@ pub(crate) struct Rule {
     pub make: Box<dyn Fn(&RawValue, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>> + Send + Sync>,
 }
 
+type LayerMaker = dyn Fn(&RawValue, &Build, &std::path::Path) -> Result<MadeLayer> + Send + Sync;
+
 /// (It can be copied: an opened scene keeps the one it was read with,
 /// to compose its layers again when one of them is changed.)
 #[derive(Default, Clone)]
@@ -364,7 +370,8 @@ pub struct Registry {
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
     pub(crate) model_makers: BTreeMap<&'static str, Arc<ModelMaker>>,
     pub(crate) rules: BTreeMap<&'static str, Arc<Rule>>,
-    pub(crate) makers: BTreeMap<&'static str, fn(&RawValue, &Build) -> Result<MadeLayer>>,
+    pub(crate) makers: BTreeMap<&'static str, Arc<LayerMaker>>,
+    pub(crate) maker_inputs: BTreeMap<&'static str, Vec<std::path::PathBuf>>,
     pub(crate) subsystems: BTreeMap<&'static str, Arc<Subsystem>>,
 }
 
@@ -415,6 +422,7 @@ impl Registry {
             most: None,
             migrate: None,
             refs: None,
+            files: None,
             remap_entities: None,
             bounds: None,
             type_name: std::any::type_name::<T>(),
@@ -524,7 +532,19 @@ impl Registry {
     /// A maker of layers: what `Made(by: .., with: ..)` in a scene's
     /// `layers` calls when the scene is opened.
     pub fn maker(&mut self, by: &'static str, f: fn(&RawValue, &Build) -> Result<MadeLayer>) {
-        self.makers.insert(by, f);
+        self.makers.insert(by, Arc::new(move |with, build, _| f(with, build)));
+    }
+
+    /// As `maker`, also passing the directory containing the requesting
+    /// layer. A game can load project files without global process state.
+    pub fn maker_from(&mut self, by: &'static str, f: fn(&RawValue, &Build, &std::path::Path) -> Result<MadeLayer>) {
+        self.makers.insert(by, Arc::new(f));
+    }
+
+    /// A project-relative file read by a layer maker. Only scenes using
+    /// this maker require the file in their runtime distribution.
+    pub fn maker_input(&mut self, by: &'static str, file: impl Into<std::path::PathBuf>) {
+        self.maker_inputs.entry(by).or_default().push(file.into());
     }
 
     /// A part of a simulation: what a row of this name in a scene's `sim`

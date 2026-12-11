@@ -50,10 +50,8 @@ impl Default for SceneAsk {
 /// scene has said where the project is.
 static PHYSICS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// The scene's physical definitions are the project's `assets/physics.ron`
-/// from now on: read each time the scene is made, so that a change to the
-/// file is a start away and not a build. (Said once, before the scene is
-/// read; a maker is plain code and is told nothing of the project.)
+/// Legacy fallback for a loose layer outside a project. Project layers
+/// always read their own physics file, even across projects in one process.
 pub fn physics_from(project_root: &std::path::Path) {
     let _ = PHYSICS.set(project_root.join("assets/physics.ron"));
 }
@@ -74,7 +72,8 @@ pub fn register(reg: &mut Registry) {
         },
     );
     reg.part::<author::Flight>();
-    reg.maker(MAKER, scene);
+    reg.maker_from(MAKER, scene);
+    reg.maker_input(MAKER, "assets/physics.ron");
     reg.maker("alpine:setting", |with, build| {
         let (seed, depth, water_level_m): (i32, u32, f64) = with.into_rust()?;
         let layer = author::author_at_water(seed, depth, build.anchor, water_level_m)?;
@@ -187,7 +186,7 @@ pub fn write_setting(file: &Path, reg: &Registry) -> Result<()> {
 }
 
 /// "alpine:scene": the whole scene but its voxels, which it names.
-fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
+fn scene(with: &RawValue, build: &Build, dir: &Path) -> Result<MadeLayer> {
     let ask: SceneAsk = with.into_rust().map_err(|e| anyhow!("{MAKER}: {} in {}", e.code, with.get_ron()))?;
     let mut layer = author::author(ask.seed, ask.depth, build.anchor)?;
     layer.name = "alpine/made".into();
@@ -231,9 +230,11 @@ fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
     // kinds of body, of soft thing and of gas. Rubble is ground again as
     // it has been here: a second after it comes to rest, eight pieces a
     // step.
-    let physics = match PHYSICS.get() {
-        Some(file) => PhysicsDefs::load(file)?,
-        None => PhysicsDefs::parse(crate::SAMPLE_PHYSICS)?,
+    let project = voxel_scene::Project::find(dir).ok();
+    let physics = match (project, PHYSICS.get()) {
+        (Some(project), _) => PhysicsDefs::load(&project.root.join("assets/physics.ron"))?,
+        (_, Some(file)) => PhysicsDefs::load(file)?,
+        _ => PhysicsDefs::parse(crate::SAMPLE_PHYSICS)?,
     };
     layer.define(sim::TABLE, "physics", &sim::Physics { tick_hz: physics.tick_hz, substeps: physics.substeps, gravity: physics.gravity })?;
     layer.define(sim::TABLE, "soft", &sim::Soft {})?;

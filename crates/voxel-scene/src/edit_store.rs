@@ -140,6 +140,18 @@ impl EditStore {
 
     pub fn index_hash(&self) -> Option<u64> { self.generation }
 
+    /// Only the generation named by the committed index belongs to a
+    /// packaged scene. Older content-addressed regions can coexist with it.
+    pub(crate) fn package_files(&self) -> Result<Vec<PathBuf>> {
+        let Some(index) = &self.index else { return Ok(Vec::new()) };
+        let mut paths = vec![self.dir.join("shapes.ron")];
+        for (&key, &hash) in &index.regions {
+            self.region_bytes(key, hash)?;
+            paths.push(self.region(key, hash));
+        }
+        Ok(paths)
+    }
+
     pub fn exists(&self) -> bool {
         self.index.is_some()
     }

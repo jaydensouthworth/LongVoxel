@@ -22,11 +22,24 @@ impl AssetIndex {
             });
     }
 
-    pub(super) fn collect(stack: &Stack, stage: &Stage, reg: &Registry) -> Result<Self> {
+    pub(super) fn collect(
+        stack: &Stack,
+        stage: &Stage,
+        reg: &Registry,
+        scan: Scan,
+    ) -> Result<Self> {
         let mut index = Self::default();
         for layer in stack.source_layers() {
             index.file(&layer.path, FileRole::SceneLayer, None);
             for under in &layer.layers {
+                if let LayerRef::Made { by, .. } = under {
+                    if let Some(files) = reg.maker_inputs.get(by.as_str()) {
+                        let project = Project::find(layer.path.parent().unwrap_or(Path::new(".")))?;
+                        for file in files {
+                            index.file(&project.root.join(file), FileRole::GameData, None);
+                        }
+                    }
+                }
                 if let LayerRef::Places(path) = under {
                     index.file(
                         &layer.path.parent().unwrap_or(Path::new("")).join(path),
@@ -58,6 +71,13 @@ impl AssetIndex {
                         .with_context(|| format!("{kind} {name:?} has no source for {field}"))?;
                     Ok(path.parent().unwrap_or(Path::new("")).join(file))
                 };
+                if let Some(files) = metadata.and_then(|k| k.files) {
+                    for (field, file) in files(fields)
+                        .with_context(|| format!("collecting files for {kind} {name:?}"))?
+                    {
+                        index.file(&source(field, &file)?, FileRole::GameData, Some(&asset));
+                    }
+                }
                 match kind {
                     Template::NAME => {
                         let path = source("file", &fields.to::<Template>()?.file)?;
@@ -70,6 +90,10 @@ impl AssetIndex {
                                 for (row, _) in &template.rows {
                                     entity_refs(reg, stage, row, &mut def.uses)?;
                                 }
+                            }
+                            Err(error) if scan != Scan::Inspect => {
+                                return Err(error)
+                                    .with_context(|| format!("collecting template {name:?}"))
                             }
                             Err(error) => {
                                 // A broken, as yet unused template can be repaired
@@ -110,6 +134,11 @@ impl AssetIndex {
                                         def.uses.insert(Asset::new(MaterialDef::NAME, &material));
                                     }
                                 }
+                                Err(e) if scan != Scan::Inspect => {
+                                    return Err(e).with_context(|| {
+                                        format!("model {name:?} at {}", path.display())
+                                    })
+                                }
                                 Err(e) => {
                                     index.warnings.insert(format!(
                                         "model {name:?} at {}: {e:#}",
@@ -117,10 +146,16 @@ impl AssetIndex {
                                     ));
                                 }
                             }
-                            if let Err(e) = index.import_inputs(&path, &asset) {
-                                index
-                                    .warnings
-                                    .insert(format!("inputs of model {name:?}: {e:#}"));
+                            if scan != Scan::Runtime {
+                                if let Err(e) = index.import_inputs(&path, &asset) {
+                                    if scan == Scan::Authoring {
+                                        return Err(e)
+                                            .with_context(|| format!("inputs of model {name:?}"));
+                                    }
+                                    index
+                                        .warnings
+                                        .insert(format!("inputs of model {name:?}: {e:#}"));
+                                }
                             }
                         }
                         ModelRef::Made { by, with } => {

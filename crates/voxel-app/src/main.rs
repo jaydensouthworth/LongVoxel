@@ -6,6 +6,7 @@ mod alpine_test;
 mod emitter_test;
 mod animation;
 mod assets;
+mod package;
 mod game;
 mod governor;
 mod display;
@@ -3202,6 +3203,9 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--assets") {
         return assets::run(std::env::args().skip(2));
     }
+    if matches!(std::env::args().nth(1).as_deref(), Some("--package" | "--verify-package")) {
+        return package::run(std::env::args().skip(1));
+    }
     if std::env::args().nth(1).as_deref() == Some("--author") {
         let argv: Vec<_> = std::env::args().skip(2).collect();
         anyhow::ensure!(argv.as_slice() == ["alpine"], "usage: voxel --author alpine");
@@ -3219,6 +3223,11 @@ fn main() -> Result<()> {
     }).transpose()?;
     if let Some(slot) = &game_slot {
         if !args.scene_said { args.scene.clone_from(&slot.scene); }
+    } else if !args.scene_said {
+        if let Some(entry) = package::player_entry()? {
+            args.scene = entry;
+            if std::env::args_os().len() == 1 { args.view = true; }
+        }
     }
     anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
@@ -3237,7 +3246,6 @@ fn main() -> Result<()> {
         viewer::gameplay_bindings(&project.input, path, args.bench_secs <= 0.)
             .with_context(|| format!("gameplay bindings in {}", project.root.join("project.ron").display()))
     }).transpose()?;
-    alpine::physics_from(&project.root);
     if let Some(recipe) = &args.import_model {
         let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;
         let out = voxel_scene::import::model(recipe, &stack, &code)?;

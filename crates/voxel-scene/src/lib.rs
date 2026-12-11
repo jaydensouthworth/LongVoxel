@@ -40,6 +40,7 @@ pub mod key;
 pub mod kinds;
 pub mod mirror;
 pub mod place;
+pub mod package;
 pub mod project;
 pub mod graphics;
 pub mod game;

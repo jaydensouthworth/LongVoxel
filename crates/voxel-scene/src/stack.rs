@@ -411,7 +411,7 @@ impl Stack {
                     })?;
                     let none = MaterialRegistry::new();
                     let build = Build { materials: &none, block: 0, anchor: self.over.anchor, content: &self.built.content };
-                    let mut made = maker(&with, &build).with_context(|| format!("{}: the layer made by \"{by}\"", layer.path.display()))?;
+                    let mut made = maker(&with, &build, &dir).with_context(|| format!("{}: the layer made by \"{by}\"", layer.path.display()))?;
                     // (for messages, and so that paths it names are beside the file that asked for it)
                     made.layer.path = dir.join(format!("{} made by {by}", layer.path.file_name().unwrap_or_default().to_string_lossy()));
                     let built = made.built;

@@ -45,5 +45,23 @@ This index is a snapshot. Rebuild it when dependencies change. Project
 scans may read source files and build the place index, so run them away
 from the frame loop. They inspect headers and references and leave
 voxel decoding, audio playback and mesh validation to their loaders.
-Game code that uses files internally must expose those dependencies to
-a tool separately. The graph cannot infer them from arbitrary code.
+
+## Game files
+
+The graph and [project packaging](project-packages.md) follow the files
+game code declares. For example, a registered dialogue definition can
+read a file relative to the layer that supplied its `file` field. A layer
+generator can depend on a file relative to the project root.
+
+```rust
+reg.def::<Dialogue>().files = Some(|fields| {
+    Ok(vec![("file", fields.to::<Dialogue>()?.file)])
+});
+reg.maker_from("game:town", make_town);
+reg.maker_input("game:town", "data/streets.ron");
+```
+
+`make_town` receives the maker arguments, build context and directory of
+the layer requesting it. Find the enclosing project there. Declaring an
+input associates it with every scene using the maker. The packager also
+accepts `--include FILE` for data read outside the asset graph.

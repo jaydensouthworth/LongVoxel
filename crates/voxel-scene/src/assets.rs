@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 
 mod build;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scan {
+    Inspect,
+    Runtime,
+    Authoring,
+}
+
 /// Scene-local identity. Equal names in different definition tables are distinct.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Asset {
@@ -30,6 +37,8 @@ pub enum FileRole {
     Model,
     Mesh,
     Sound,
+    /// Files declared by game-defined asset kinds.
+    GameData,
     /// The entire directory belongs to an authored edit layer. A new,
     /// empty layer may have no directory until the first save.
     Edits,
@@ -105,13 +114,17 @@ impl AssetIndex {
     /// Read a scene on disk, including every authored place, in a private
     /// stack. This does not build a voxel world or disturb the active camera.
     pub fn read(path: &Path, reg: &Registry) -> Result<Self> {
+        Self::read_for(path, reg, Scan::Inspect)
+    }
+
+    pub(crate) fn read_for(path: &Path, reg: &Registry, scan: Scan) -> Result<Self> {
         let mut stack = Stack::open(path, reg, &Overrides::default())?;
         let places = stack.places().map(|(i, _)| i).collect::<Vec<_>>();
         for i in places {
             stack.set_resident(i, true, reg)?;
         }
         let stage = stack.compose(reg)?;
-        Self::collect(&stack, &stage, reg)
+        Self::collect(&stack, &stage, reg, scan)
     }
 
     /// All uses of a particular input. This includes the containing directory
@@ -130,9 +143,10 @@ impl AssetIndex {
     pub fn affected_by_file(&self, path: &Path) -> Impact {
         let files = self.uses_file(path);
         let mut impact = self.impact(files.iter().filter_map(|u| u.asset.clone()));
-        impact.whole_scene = files
-            .iter()
-            .any(|u| matches!(u.role, FileRole::SceneLayer | FileRole::Places));
+        impact.whole_scene = files.iter().any(|u| {
+            matches!(u.role, FileRole::SceneLayer | FileRole::Places)
+                || u.role == FileRole::GameData && u.asset.is_none()
+        });
         impact
     }
 
@@ -183,7 +197,7 @@ impl Scene {
     /// Index the current scene, including unsaved changes and the resident
     /// places. Rebuild this snapshot after structural or asset edits.
     pub fn asset_index(&self) -> Result<AssetIndex> {
-        AssetIndex::collect(self.stack(), self.stage(), self.registry())
+        AssetIndex::collect(self.stack(), self.stage(), self.registry(), Scan::Inspect)
     }
 }
 

@@ -52,7 +52,6 @@ fn report(mut args: impl Iterator<Item = String>, mut out: impl Write) -> Result
     };
     let mut reg = Registry::core();
     alpine::register(&mut reg);
-    alpine::physics_from(&project.root);
     let index = if let Some(scene) = scene {
         let path = project
             .scene_files()?
