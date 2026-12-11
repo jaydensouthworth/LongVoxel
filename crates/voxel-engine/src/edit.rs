@@ -1443,6 +1443,17 @@ impl SessionVoxels {
             && self.session.read().unwrap().as_ref().is_some_and(written))
     }
 
+    /// Inclusive world-space regions required to layer the current authored
+    /// and play voxels over a procedural cache. The base and session may
+    /// both contribute in the same region.
+    pub fn regions(&self) -> Vec<([i64; 3], [i64; 3])> {
+        let mut regions = self.authored.read(EditLayer::regions);
+        if let Some(session) = self.session.read().unwrap().as_ref() {
+            regions.extend(session.read(EditLayer::regions));
+        }
+        regions
+    }
+
     /// A tree made through this source would contain authored or play edits.
     pub fn has_edits(&self) -> bool {
         self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0 || self.lower.iter().any(|s| s.any.load(Ordering::Acquire))

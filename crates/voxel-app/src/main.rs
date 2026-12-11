@@ -3338,11 +3338,16 @@ fn main() -> Result<()> {
     // through the engine's placement layer - or, by `--scene-forest` and
     // `--no-placed`, as the terrain generator draws it.)
     let t_world = std::time::Instant::now();
-    let built = scene.build_voxels(&OpenOptions {
+    let open = OpenOptions {
         cache_dir: project.cache_dir.clone(),
         gen_angle,
         quick: may_quick.then_some(args.quick_bias as f64),
-    })?;
+    };
+    let (built, placements) = if args.view && !args.no_stream && std::env::var_os("LV_WORLD_HASH").is_none() {
+        scene.build_streamed_voxels(&open)?
+    } else {
+        (scene.build_voxels(&open)?, Vec::new())
+    };
     // ... and over all of it the voxels that have been changed since:
     // what is dug, built or broken in the world. The tree, the simulation
     // and everything else that reads the world read it through this.
@@ -3490,6 +3495,7 @@ fn main() -> Result<()> {
         // without hysteresis a settled tree is exactly a fresh build
         hysteresis: args.exact_stream.then_some(1.0),
     });
+    live::queue_placements(&streamer, placements, camera_world_pos.to_array());
     drop(world);
     // The trees are windows on the world, and follow the camera: of a
     // scene whose world has no edge (`Scene::follows`), and unless told
@@ -3573,6 +3579,7 @@ fn main() -> Result<()> {
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
             },
+            scene,
         );
         #[cfg(debug_assertions)]
         if args.bench_secs > 0.0 {
