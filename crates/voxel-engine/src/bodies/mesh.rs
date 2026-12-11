@@ -1,6 +1,7 @@
 //! Meshes share the frame descriptors, viewport and depth attachment of
 //! the moving voxel pass. Only scenes using triangles allocate these resources.
-use super::{BodyRenderer, LightingPipelines, STAGES};
+use super::{BodyRenderer, LightingPipelines, Program, STAGES};
+mod sun;
 use crate::{
     gpu::{Buffer, Gpu},
     mesh::{Batch, Frame, Geometry, Joint, Vertex},
@@ -9,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 use std::mem::{offset_of, size_of};
+use sun::SunMap;
 
 pub(super) fn attributes() -> [vk::VertexInputAttributeDescription; 4] {
     use vk::Format as F;
@@ -33,8 +35,59 @@ struct Range {
     count: u32,
     joints: u32,
 }
+// All colour pipelines are built together. An unsuccessful swapchain
+// change leaves the previous set intact. Only the sun map is format-free.
+struct Surfaces {
+    character: LightingPipelines,
+    voxels: LightingPipelines,
+    ground: vk::Pipeline,
+}
+
+impl Surfaces {
+    fn new(
+        gpu: &Gpu,
+        layout: vk::PipelineLayout,
+        format: vk::Format,
+        depth: vk::Format,
+    ) -> Result<Self> {
+        let lit = |program| BodyRenderer::draw_pipeline(gpu, layout, format, depth, program);
+        let character = lit(Program::Mesh)?;
+        let voxels = match lit(Program::MeshReceiver) {
+            Ok(p) => p,
+            Err(e) => {
+                character.destroy(&gpu.device);
+                return Err(e);
+            }
+        };
+        let ground = match BodyRenderer::surface(gpu, layout, format, depth, Program::Ground, None)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                character.destroy(&gpu.device);
+                voxels.destroy(&gpu.device);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            character,
+            voxels,
+            ground,
+        })
+    }
+
+    fn destroy(self, d: &ash::Device) {
+        self.character.destroy(d);
+        self.voxels.destroy(d);
+        unsafe {
+            d.destroy_pipeline(self.ground, None);
+        }
+    }
+}
+
 pub(super) struct MeshDraw {
-    pub pipeline: LightingPipelines,
+    pipeline: Surfaces,
+    sun: SunMap,
+    volumes: [[f32; 4]; 2],
     geometry: Buffer,
     palette: Buffer,
     capacity: usize,
@@ -121,13 +174,7 @@ impl MeshDraw {
                 return Err(e);
             }
         };
-        let pipeline = match BodyRenderer::draw_pipeline(
-            gpu,
-            bodies.layout,
-            bodies.format,
-            bodies.depth.format,
-            true,
-        ) {
+        let pipeline = match Surfaces::new(gpu, bodies.layout, bodies.format, bodies.depth.format) {
             Ok(p) => p,
             Err(e) => {
                 gpu.destroy_buffer(palette);
@@ -135,7 +182,18 @@ impl MeshDraw {
                 return Err(e);
             }
         };
+        let sun = match SunMap::new(gpu, bodies) {
+            Ok(map) => map,
+            Err(e) => {
+                pipeline.destroy(&gpu.device);
+                gpu.destroy_buffer(palette);
+                gpu.destroy_buffer(geometry);
+                return Err(e);
+            }
+        };
         Ok(Self {
+            sun,
+            volumes: Default::default(),
             pipeline,
             geometry,
             palette,
@@ -147,6 +205,13 @@ impl MeshDraw {
 
     fn upload(&mut self, parity: usize, frame: &Frame) -> Result<()> {
         self.batches[parity].clear();
+        self.volumes[parity] = frame.shadow.map_or([0.; 4], |v| {
+            [v.center[0], v.center[1], v.center[2], v.radius]
+        });
+        ensure!(
+            self.volumes[parity].iter().all(|n| n.is_finite()) && self.volumes[parity][3] >= 0.,
+            "invalid mesh shadow volume"
+        );
         ensure!(
             frame.joints.len() <= self.capacity,
             "mesh joint palette is full"
@@ -169,26 +234,105 @@ impl MeshDraw {
         Ok(())
     }
 
-    pub(super) fn record(
+    pub(super) fn set_format(
+        &mut self,
+        gpu: &Gpu,
+        layout: vk::PipelineLayout,
+        format: vk::Format,
+        depth: vk::Format,
+    ) -> Result<()> {
+        let surfaces = Surfaces::new(gpu, layout, format, depth)?;
+        std::mem::replace(&mut self.pipeline, surfaces).destroy(&gpu.device);
+        Ok(())
+    }
+
+    pub(super) fn receiver(
+        &self,
+        parity: usize,
+        lights: bool,
+        sun_up: bool,
+    ) -> Option<(vk::Pipeline, [f32; 4])> {
+        let volume = self.volumes[parity];
+        (sun_up && volume[3] > 0.).then(|| (self.pipeline.voxels.get(lights), volume))
+    }
+
+    fn push(&self, parity: usize, pass: [f32; 4]) -> [u32; 16] {
+        let mut push = [0u32; 16];
+        push[..4].copy_from_slice(&pass.map(f32::to_bits));
+        push[8..12].copy_from_slice(&self.volumes[parity].map(f32::to_bits));
+        push
+    }
+
+    pub(super) fn cast(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        parity: usize,
+        sun_up: bool,
+    ) {
+        self.sun.begin(d, cb);
+        if sun_up && self.volumes[parity][3] > 0. {
+            let mut push = self.push(parity, [0.; 4]);
+            push[6] = 1;
+            self.draw(d, cb, layout, parity, self.sun.depth, push);
+        }
+        self.sun.finish(d, cb);
+    }
+
+    pub(super) fn ground(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
         layout: vk::PipelineLayout,
         parity: usize,
         pass: [f32; 4],
-        point: bool,
+        sun_up: bool,
     ) {
-        if self.batches[parity].is_empty() {
+        if !sun_up || self.volumes[parity][3] <= 0. {
             return;
         }
+        let push = self.push(parity, pass);
         unsafe {
-            d.cmd_bind_pipeline(
-                cb,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.get(point),
-            );
-            let mut push = [0u32; 8];
-            push[..4].copy_from_slice(&pass.map(f32::to_bits));
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline.ground);
+            d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&push));
+            d.cmd_draw(cb, 36, 1, 0, 0);
+        }
+    }
+
+    pub(super) fn record(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        bodies: &BodyRenderer,
+        parity: usize,
+        pass: [f32; 4],
+    ) {
+        let mut push = self.push(parity, pass);
+        push[7] = bodies.bounds_count[parity];
+        push[12] = (parity * super::bounds::CAPACITY) as u32;
+        push[13] = (parity * super::MAX_BODIES) as u32;
+        self.draw(
+            d,
+            cb,
+            bodies.layout,
+            parity,
+            self.pipeline.character.get(bodies.point_lights[parity]),
+            push,
+        );
+    }
+
+    fn draw(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        parity: usize,
+        pipeline: vk::Pipeline,
+        mut push: [u32; 16],
+    ) {
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
             for batch in &self.batches[parity] {
                 let range = &self.ranges[batch.mesh];
                 push[4] = batch.first_joint + (parity * self.capacity) as u32;
@@ -207,6 +351,7 @@ impl MeshDraw {
     }
 
     pub(super) fn destroy(self, gpu: &mut Gpu) {
+        self.sun.destroy(gpu);
         self.pipeline.destroy(&gpu.device);
         gpu.destroy_buffer(self.palette);
         gpu.destroy_buffer(self.geometry);
@@ -242,8 +387,23 @@ impl BodyRenderer {
             .dst_binding(6)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&info);
-        unsafe {
-            gpu.device.update_descriptor_sets(&[write], &[]);
+        if let Some(draw) = &next {
+            let image = [vk::DescriptorImageInfo::default()
+                .sampler(draw.sun.sampler)
+                .image_view(draw.sun.image.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let depth = vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image);
+            unsafe {
+                gpu.device.update_descriptor_sets(&[write, depth], &[]);
+            }
+        } else {
+            unsafe {
+                gpu.device.update_descriptor_sets(&[write], &[]);
+            }
         }
         if let Some(old) = std::mem::replace(&mut self.meshes, next) {
             old.destroy(gpu);

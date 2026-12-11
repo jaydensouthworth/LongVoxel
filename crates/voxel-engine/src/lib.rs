@@ -55,9 +55,12 @@ pub mod shaders {
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
     pub const MESH_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
     pub const MESH_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.spv"));
+    pub const MESH_GROUND_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_ground.vert.spv"));
+    pub const MESH_GROUND_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_ground.frag.spv"));
     pub const BODY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.vert.spv"));
     pub const BODY_VERT_COARSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body_coarse.vert.spv"));
     pub const BODY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.frag.spv"));
+    pub const BODY_MESH_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body_mesh.frag.spv"));
     pub const PARTICLE_VERT: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/particle.vert.spv"));
     pub const PARTICLE_FRAG: &[u8] =

@@ -57,6 +57,13 @@ vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, i
         vec3 origin = b.pos.xyz + turn(b.rot, face * VOXEL_M - b.com.xyz);
         if (bodyBlocksSun(b, self, origin)) sunVis = 0.;
     }
+#ifdef MESH_RECEIVER
+    if (sunVis > 0.) {
+        vec3 face = vec3(cell) + 0.5 + nl * 0.5;
+        vec3 origin = b.pos.xyz + turn(b.rot, face * VOXEL_M - b.com.xyz);
+        sunVis *= 1.0 - meshShadow(origin, vec3(0));
+    }
+#endif
     if (leaf) {
         sunVis = 0.8 * sunVis + (1.0 - 0.8 * sunVis) * 0.07;
         skyVis += (1.0 - skyVis) * 0.22;

@@ -317,15 +317,19 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["Animated", "Body", "GasSource", "Joint", "Placed", "Soft", "Spring", "body", "layer", "material", "model", "rig", "role", "sound"]);
+    assert_eq!(none, ["Animated", "Body", "GasSource", "Joint", "MeshActor", "Placed", "Soft", "Spring", "body", "layer", "material", "mesh", "model", "rig", "role", "sound"]);
     assert_eq!(seen, 19, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, [
         "Transform", "Sun", "Air", "View", "Spawn", "Placed", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Light", "Emitter", "AudioEmitter",
-        "Animated", "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
+        "Animated", "MeshActor", "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
-    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "rig", "role", "soft", "sound", "world"]);
+    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "mesh", "model", "particle", "rig", "role", "soft", "sound", "world"]);
+    let actor = reg.part_kind("MeshActor").unwrap();
+    let row = (actor.full)(&fields(r#"(mesh: "fox")"#)).unwrap();
+    assert_eq!((actor.full)(&fields(&row.text())).unwrap(), row);
+    assert_eq!((actor.cost, reg.def_kind("mesh").unwrap().cost), (Cost::Reupload, Cost::Mesh));
 
     // What a kind's row is as a file writes it: its fields less the
     // ones that are the default's.

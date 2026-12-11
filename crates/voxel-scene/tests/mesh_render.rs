@@ -9,6 +9,7 @@ use voxel_engine::{
     gpu_world::GpuWorld,
     headless::{save_png, HeadlessRenderer},
     local_light::PointLight,
+    mesh::Frame,
     types::{Camera, FrameSetup},
 };
 use voxel_scene::{mesh::Poses, OpenOptions, Overrides, Registry, Scene};
@@ -30,12 +31,12 @@ fn snap(
     r: &mut HeadlessRenderer,
     gpu: &Gpu,
     setup: &FrameSetup,
-    poses: Option<&Poses>,
+    frame: Option<&Frame>,
     name: &str,
 ) -> Result<Vec<u8>> {
     for _ in 0..6 {
-        if let Some(poses) = poses {
-            r.set_mesh_frame(poses.frame())?;
+        if let Some(frame) = frame {
+            r.set_mesh_frame(frame)?;
         }
         r.render(gpu, setup)?;
     }
@@ -110,19 +111,46 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
             actors.joint_count(),
         )?;
         let background = snap(&mut r, &gpu, &setup, None, "background")?;
-        let rest = snap(&mut r, &gpu, &setup, Some(&poses), "rest")?;
+        let rest = snap(&mut r, &gpu, &setup, Some(poses.frame()), "rest")?;
         actors.pose(0.30, eye, &mut poses)?;
-        let stride = snap(&mut r, &gpu, &setup, Some(&poses), "stride")?;
+        let stride = snap(&mut r, &gpu, &setup, Some(poses.frame()), "stride")?;
+        // Compare the same palette with no sun projection. This isolates
+        // the mesh silhouette from the shadow cast onto the ground.
+        assert!(poses.frame().shadow.is_some());
+        let unshadowed = Frame {
+            joints: poses.frame().joints.clone(),
+            batches: poses.frame().batches.clone(),
+            shadow: None,
+        };
+        let unshaded = snap(&mut r, &gpu, &setup, Some(&unshadowed), "no-map")?;
         let removed = snap(&mut r, &gpu, &setup, None, "removed")?;
-        let pixels = difference(&stride, &removed);
+        let pixels = difference(&unshaded, &removed);
         let motion = difference(&rest, &stride);
         let residual = difference(&background, &removed);
         eprintln!("site {x} visible {pixels}, motion {motion}, residual {residual}");
-        let mask: Vec<_> = stride
+        let mask: Vec<_> = unshaded
             .chunks_exact(4)
             .zip(removed.chunks_exact(4))
             .map(|(p, q)| p.iter().zip(q).any(|(&x, &y)| x.abs_diff(y) > 30))
             .collect();
+        let mut ground = 0;
+        let mut on_mesh = 0;
+        let mut ground_motion = 0;
+        for (i, &on_actor) in mask.iter().enumerate() {
+            let p = 4 * i..4 * (i + 1);
+            if difference(&stride[p.clone()], &unshaded[p.clone()]) == 0 {
+                continue;
+            }
+            if on_actor {
+                on_mesh += 1;
+            } else {
+                ground += 1;
+                if difference(&stride[p.clone()], &rest[p]) != 0 {
+                    ground_motion += 1;
+                }
+            }
+        }
+        eprintln!("shadowed ground {ground}, changes with motion {ground_motion}, self {on_mesh}");
         masks.push(mask);
 
         // A full-height mobile voxel box should cover the whole actor.
@@ -136,7 +164,7 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
             ..Default::default()
         }]);
         let body = snap(&mut r, &gpu, &setup, None, "body")?;
-        let both = snap(&mut r, &gpu, &setup, Some(&poses), "body-mesh")?;
+        let both = snap(&mut r, &gpu, &setup, Some(poses.frame()), "body-mesh")?;
         // Restrict this check to the original silhouette. Body edges
         // outside the actor can move a pixel with the terrain history.
         let behind = body
@@ -145,6 +173,32 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
             .zip(masks.last().unwrap())
             .filter(|((a, b), in_actor)| **in_actor && difference(a, b) > 0)
             .count();
+        // Now put the same box behind the actor and down the sun ray.
+        // Restrict to pixels inside the front face, clear of both a
+        // silhouette and any shadow on the world below it.
+        r.set_bodies(vec![BodyInstance {
+            model: 0.,
+            pos: [-4.6, -0.25, -0.55],
+            com: [0.0625, 0.75, 0.75],
+            rot: Quat::IDENTITY.to_array(),
+            ..Default::default()
+        }]);
+        let clear = snap(&mut r, &gpu, &setup, Some(&unshadowed), "receiver-clear")?;
+        let shaded = snap(&mut r, &gpu, &setup, Some(poses.frame()), "receiver-shaded")?;
+        let receiver = clear
+            .chunks_exact(4)
+            .zip(shaded.chunks_exact(4))
+            .zip(masks.last().unwrap())
+            .enumerate()
+            .filter(|(i, ((p, q), covered))| {
+                let (u, v) = (i % 641, i / 641);
+                !**covered
+                    && (305..480).contains(&u)
+                    && (150..315).contains(&v)
+                    && difference(p, q) > 0
+            })
+            .count();
+        eprintln!("shadowed body {receiver}");
         r.set_bodies(Vec::new());
 
         let grid = |offset: DVec3| ((at + offset) * 16.).as_i64vec3().to_array();
@@ -160,14 +214,14 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
         let other = world(&scene, &mut gpu, &mut r)?;
         terrain.destroy(&mut gpu);
         let wall = snap(&mut r, &gpu, &setup, None, "wall")?;
-        let visible = snap(&mut r, &gpu, &setup, Some(&poses), "over-wall")?;
+        let visible = snap(&mut r, &gpu, &setup, Some(poses.frame()), "over-wall")?;
         let upper = difference(&wall, &visible);
         let lower = difference(&wall[641 * 210 * 4..], &visible[641 * 210 * 4..]);
         eprintln!("above wall {upper}, below wall {lower}, through body {behind}");
 
         env.sun_dir = -Vec3::Y;
         r.inner.set_environment(env);
-        let dark = snap(&mut r, &gpu, &setup, Some(&poses), "dark")?;
+        let dark = snap(&mut r, &gpu, &setup, Some(poses.frame()), "dark")?;
         r.inner.set_local_lights(
             &mut gpu,
             &[PointLight {
@@ -177,7 +231,7 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
                 radius_m: 3.,
             }],
         )?;
-        let lit = snap(&mut r, &gpu, &setup, Some(&poses), "lit")?;
+        let lit = snap(&mut r, &gpu, &setup, Some(poses.frame()), "lit")?;
         // Count only pixels of the visible mesh, excluding the scene
         // behind it while the sky and terrain adapt to night.
         let changed = dark
@@ -193,6 +247,8 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
         r.destroy(&mut gpu);
         other.destroy(&mut gpu);
         assert!(pixels > 6000 && motion > 1000 && residual < 300);
+        assert!(ground > 1000 && ground_motion > 100 && on_mesh > 100);
+        assert!(receiver > 500, "no mesh shadow on the voxel body");
         assert_eq!(behind, 0, "visible through a voxel body");
         assert!(upper > 2500 && upper < pixels - 1000 && lower < 100);
         assert!(changed > 1000);

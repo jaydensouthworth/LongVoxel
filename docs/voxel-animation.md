@@ -1,5 +1,7 @@
 # Rigid voxel characters
 
+For direct rendering of skinned GLB files see [mesh actors](mesh-actors.md).
+
 Open the maintenance worker with `voxel --view --scene walker`. The actor wears an orange helmet, a cyan visor and a backpack. Its 16 articulated parts reuse 11 voxel grids. The scene has no physics simulation. The same body renderer draws its moving limbs, shadows and reflections.
 
 A scene’s `rig` table defines parts and clips. Each part names an existing `model`, including an imported voxel grid or a named member of a generated model set. The parent part precedes its children. The part’s `at` is the location of its joint in metres relative to the parent joint. A root joint is relative to the actor’s transform. `pivot` gives the joint’s position in the model grid, in voxels. Omitting it uses the original asset pivot. The optional rest rotation uses the ordinary scene rotation format.

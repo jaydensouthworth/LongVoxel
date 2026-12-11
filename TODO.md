@@ -132,7 +132,7 @@ work from the later editor design and game-specific systems.
 | Import and storage | VOX and OBJ/MTL import, [source tracking and undoable replacement](docs/editor.md#replacing-a-model), named materials, averaged coarse levels, compressed models, paged regions and compact edit palettes | Live viewer rebuilds for model placement rules. Blocks with more than 16 materials still use 4,608 bytes for masks and materials |
 | Local lights | Point lights, emissive voxels, night and interior tests. [Scene updates and renderer uploads](docs/editor.md#point-lights) are incremental. Among 99,998 lights an intensity edit plus undo took 0.067 ms p99 on the CPU. | Moving-body shadows on terrain in reflections and through transparent materials |
 | Editor UI | Text, hierarchy, inspector, pointer picking, transform handles, asset browser, voxel brush and debug HUD | Maintain a 4 ms frame through continuous editing in a populated scene |
-| Characters | Animated voxel rigs, grounded controller, collision queries, moving-body reflections and shadows | Direct low-poly character meshes. Crowded water reflections exceed the GPU budget. |
+| Characters | Animated voxel rigs, [skinned GLB actors](docs/mesh-actors.md), posed picking, grounded controller, collision queries, voxel body reflections, sun shadows between meshes and voxel bodies | Mesh reflections, clip blending, mesh casters for point lights. Crowded water reflections exceed the GPU budget. |
 | Audio | Spatial one-shots and loops, Linux output and offline WAV mixing | Native playback on other platforms |
 | Game runtime | Fixed ticks outside the viewer, [versioned game state and pending orders](docs/game-loop.md#save-game-owned-state), voxel navigation, live graphics settings, rebindable keyboard, mouse and one Linux gamepad | Physical controller checks and support on other platforms |
 | Full-quality performance | [Private 1440p Alpine](tools/measure/native-full-rate.md#smaller-scheduling-groups-and-the-fixed-eighth-setting) on the RTX 2080 SUPER reached 315–317 FPS at the 1% low on adaptive, 253–254 at fixed eighth, 217–219 at fixed quarter and 111–113 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation |
@@ -284,8 +284,12 @@ work from the later editor design and game-specific systems.
    the first placement took 0.48–0.49 ms median. On a smaller fixture with
    a material change every voxel, first placement took 3.38–3.39 ms median
    and up to 4.77 ms. The combined CPU benchmark peaked at 16,752 KiB RSS,
-   down from 24,772–24,776 KiB. Direct rendering of low-poly characters and
-   broader LOD measurements remain open. [File-model measurements](docs/design/scene-and-entities.md#file-model-loading).
+   down from 24,772–24,776 KiB. Broader LOD measurements remain open.
+   [File-model measurements](docs/design/scene-and-entities.md#file-model-loading).
+   The [courier](docs/mesh-actors.md) uses a separate GLB path for direct
+   rendering with vertex colours, articulated animation and shared scene
+   depth. The Vulkan test counts the mesh, its shadow and the illuminated
+   part above a wall separately at signed sites 2,000 km along each axis.
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
    Adding or removing one light among 99,999 now takes 0.181 ms p99 for
    the renderer's spatial update and first upload encoding, down from

@@ -88,6 +88,14 @@ impl From<Affine3A> for Joint {
 pub struct Frame {
     pub joints: Vec<Joint>,
     pub batches: Vec<Batch>,
+    pub shadow: Option<ShadowVolume>,
+}
+
+/// Bounding sphere in camera-relative metres for the local sun depth map.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowVolume {
+    pub center: [f32; 3],
+    pub radius: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -37,6 +37,9 @@ layout(push_constant) uniform Pass {
     uint nodeBase;
     uint nodeCount;
     uint instanceBase;
+#ifdef MESH_RECEIVER
+    vec4 volume;
+#endif
 } pp;
 
 layout(location = 0) flat in uint vInst;
@@ -52,19 +55,12 @@ layout(depth_greater) out float gl_FragDepth;
 #include "body_tree.glsl"
 #define BODY_POINT_SHADOWS
 #include "local_sample.glsl"
+#ifdef MESH_RECEIVER
+#include "mesh_sun.glsl"
+#endif
 #include "body_surface.glsl"
 
-// The curve of atmo.glsl's tonemap() (without its exposure), and back.
-vec3 toDisplay(vec3 x) {
-    x = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-    return pow(x, vec3(1.0 / 2.2));
-}
-
-vec3 fromDisplay(vec3 c) {
-    vec3 y = pow(clamp(c, 0.0, 0.999), vec3(2.2));
-    vec3 A = 2.43 * y - 2.51, B = 0.59 * y - 0.03, C = 0.14 * y;
-    return (-B - sqrt(max(B * B - 4.0 * A * C, 0.0))) / (2.0 * A);
-}
+#include "body_display.glsl"
 
 // A body's shadow on what the frame shows in this pixel.
 void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {

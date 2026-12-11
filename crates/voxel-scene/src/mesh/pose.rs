@@ -132,6 +132,7 @@ impl Poses {
         self.instances.iter().find(|i| i.id == id).map(|i| i.bounds)
     }
     pub fn clear(&mut self) {
+        self.frame.shadow = None;
         self.frame.joints.clear();
         self.frame.batches.clear();
         self.instances.clear();
@@ -209,12 +210,24 @@ impl Meshes {
             "invalid mesh camera or time"
         );
         poses.eye = eye;
+        let mut near: Option<Bounds> = None;
         for a in &self.actors {
             if !a.enabled {
                 continue;
             }
             let first = poses.frame.joints.len();
             let bounds = self.assets[a.mesh].pose(a, seconds, poses)?;
+            // Distant actors cannot expand a near character's shadow map
+            // to the size of an entire planet. Clip very large props too.
+            let lo = DVec3::from(bounds.lo).max(eye - DVec3::splat(48.));
+            let hi = DVec3::from(bounds.hi).min(eye + DVec3::splat(48.));
+            if lo.cmple(hi).all() {
+                let b = Bounds {
+                    lo: lo.into(),
+                    hi: hi.into(),
+                };
+                near = Some(near.map_or(b, |old| old.with(b)));
+            }
             poses.instances.push(Instance {
                 id: a.id,
                 mesh: a.mesh,
@@ -231,6 +244,18 @@ impl Meshes {
                     count: 1,
                 });
             }
+        }
+        if let Some(b) = near {
+            let (lo, hi) = (DVec3::from(b.lo), DVec3::from(b.hi));
+            // Snap projection changes in world space. Camera motion alone
+            // leaves sampling at a stationary caster unchanged.
+            let radius = 2f64.powf(((hi - lo).length() * 0.625).max(1.).log2().ceil());
+            let step = radius / 8.;
+            let center = ((lo + hi) * (0.5 / step)).round() * step;
+            poses.frame.shadow = Some(voxel_engine::mesh::ShadowVolume {
+                center: (center - eye).as_vec3().to_array(),
+                radius: radius as f32,
+            });
         }
         Ok(())
     }

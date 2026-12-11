@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "BODY_REFLECTIONS",
         ),
         ("body.vert", "body_coarse.vert.spv", "COARSE"),
+        ("body.frag", "body_mesh.frag.spv", "MESH_RECEIVER"),
     ] {
         compile(
             &glslc,

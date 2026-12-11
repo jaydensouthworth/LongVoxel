@@ -812,6 +812,63 @@ mod tests {
     use voxel_scene::{Change, IdText, Overrides, Project, Registry, Target};
 
     #[test]
+    fn mesh_picking_follows_the_paused_pose_through_copy_move_and_undo() -> Result<()> {
+        use winit::keyboard::{KeyCode, ModifiersState};
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/courier/courier.scene.ron");
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let id = scene.id("courier").unwrap();
+        let camera = Camera {
+            pos: DVec3::new(35.75, 9., 32.),
+            yaw: std::f32::consts::PI, pitch: 0., fov_y: 38f32.to_radians(),
+        };
+        let shown = super::super::shown_area(960, 540, vk::Extent2D { width: 960, height: 540 });
+        let mut live = crate::live::tests::for_scene(&scene, true);
+        live.animation.meshes = scene.meshes()?;
+        live.render_bodies(camera.pos, 0.3)?;
+        live.edit_mode(true);
+        let mut editor = Editor::default();
+        editor.toggle(true);
+        editor.cursor = Some([480., 270.]);
+        editor.click(&scene, Some(&live), &camera, shown)?;
+        editor.refresh(&scene, Some(&live))?;
+        let selected = editor.selected.as_ref().unwrap();
+        assert_eq!(selected.id, id);
+        assert!(matches!(selected.geometry, Some(Geometry::Mesh)));
+        let bounds = live.animation.bounds(id).unwrap();
+        assert_eq!(selected.bounds, Some(bounds));
+        let before = live.animation.poses.frame().joints.clone();
+        let ctrl = ModifiersState::CONTROL;
+        let mut step = |key, mods, editor: &mut Editor, live: &mut Live| -> Result<()> {
+            assert!(editor.key(&mut scene, key, mods)?, "ignored {key:?}");
+            assert!(live.animation.meshes.try_sync_with_capacity(&scene, 64)?);
+            live.sync_scene(&scene)?;
+            live.render_bodies(camera.pos, 15.)?;
+            editor.refresh(&scene, Some(live))?;
+            assert_eq!(live.animation.bounds(id), Some(bounds));
+            Ok(())
+        };
+        step(KeyCode::KeyD, ctrl, &mut editor, &mut live)?;
+        let copy = editor.selected_id().unwrap();
+        assert_ne!(id, copy);
+        assert_eq!(live.animation.poses.frame().batches[0].count, 2);
+        let original = live.animation.bounds(copy).unwrap();
+        step(KeyCode::ArrowRight, ModifiersState::empty(), &mut editor, &mut live)?;
+        assert_ne!(live.animation.bounds(copy), Some(original));
+        step(KeyCode::KeyZ, ctrl, &mut editor, &mut live)?;
+        assert_eq!(live.animation.bounds(copy), Some(original));
+        step(KeyCode::KeyZ, ctrl, &mut editor, &mut live)?;
+        assert_eq!(editor.selected_id(), Some(id));
+        assert_eq!(live.animation.bounds(copy), None);
+        assert_eq!(before, live.animation.poses.frame().joints);
+        live.edit_mode(false);
+        live.render_bodies(camera.pos, 32.)?;
+        assert_eq!(before, live.animation.poses.frame().joints);
+        live.render_bodies(camera.pos, 32.3)?;
+        assert_ne!(before, live.animation.poses.frame().joints);
+        Ok(())
+    }
+
+    #[test]
     fn visible_rig_limbs_select_the_actor_between_the_world_and_physics() -> Result<()> {
         use crate::live::{tests::{for_scene, Told}, Pace, Run};
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rig-pick.scene.ron");

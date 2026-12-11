@@ -566,7 +566,12 @@ impl Editor {
             geometry,
             transform: body.map_or_else(|| stage.placed(row), |(_, _, t)| t),
         };
-        let component_view = selected.bounds.is_none();
+        // Undo and duplication restore selection before the next pose is
+        // published. An animated selection still belongs to the viewport
+        // during that gap. Opening the inspector would eat movement keys.
+        let awaiting_pose = live.is_none() && matches!(
+            selected.geometry, Some(super::Geometry::Animated | super::Geometry::Mesh));
+        let component_view = selected.bounds.is_none() && !awaiting_pose;
         self.selected = Some(selected);
         self.close_browser();
         if component_view {

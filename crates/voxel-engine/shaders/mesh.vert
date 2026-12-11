@@ -10,12 +10,8 @@ layout(location = 2) in uvec4 joint;
 layout(location = 3) in vec4 weight;
 
 layout(std430, set = 1, binding = 6) readonly buffer Skin { vec4 rows[]; };
-layout(push_constant) uniform Pass {
-    vec2 target;
-    vec2 origin;
-    uint firstJoint;
-    uint stride;
-} pp;
+#include "mesh_pass.glsl"
+#include "mesh_sun.glsl"
 
 layout(location = 0) out vec3 relative;
 layout(location = 1) out vec3 colour;
@@ -32,6 +28,11 @@ void main() {
     if (weight.y > 0.0) relative += transform(joint.y) * weight.y;
     if (weight.z > 0.0) relative += transform(joint.z) * weight.z;
     if (weight.w > 0.0) relative += transform(joint.w) * weight.w;
+    if (pp.depthPass != 0u) {
+        vec3 p = meshSunPosition(relative);
+        gl_Position = vec4(p.xy * 2.0 - 1.0, p.z, 1.0);
+        return;
+    }
     colour = albedo;
     vec3 v = vec3(dot(relative, pc.right.xyz), dot(relative, pc.up.xyz), dot(relative, pc.forward.xyz));
     vec2 proj = vec2(1.0 / (pc.params.x * pc.params.y), -1.0 / pc.params.x);
