@@ -478,6 +478,129 @@ fn the_thread_steps_and_publishes() {
     let _ = BodyLibrary::default();
 }
 
+#[test]
+fn extracted_bodies_keep_their_owners_scene_id() {
+    use crate::runner::SnapshotOut;
+    use voxel_ecs::id::Id;
+
+    let mut sim = sim(0, 0);
+    sim.add_plugin(crate::soft::SoftPlugin);
+    let shape = wood_crate();
+    let rigid = |model| BodyBundle::new(shape.clone(), model, DVec3::Y, Quat::IDENTITY);
+    let cloth = |model| {
+        SoftBody::cloth(SoftKind::default(), model, shape.clone(), DVec3::Y, Vec3::X, Vec3::Z, (2, 2), |_, _| false)
+    };
+    let rigid_id = Id(0x9234_5678_9abc_def0);
+    let cloth_id = Id(0x1234_5678_9abc_def0);
+    let tagged = sim.world.spawn_id(rigid_id, rigid(1));
+    sim.world.spawn(rigid(2));
+    sim.world.spawn_id(cloth_id, (cloth(3),));
+    sim.world.spawn((cloth(4),));
+    sim.extract();
+    {
+        let snapshot = sim.world.resource::<SnapshotOut>();
+        for (model, id, count) in [(1, rigid_id.0, 1), (2, 0, 1), (3, cloth_id.0, 4), (4, 0, 4)] {
+            let mut piece_ids = std::collections::HashSet::new();
+            for body in snapshot.0.bodies.iter().filter(|b| b.model == model) {
+                assert_eq!(body.scene, id);
+                assert!(piece_ids.insert(body.id));
+            }
+            assert_eq!(piece_ids.len(), count);
+        }
+    }
+    // A new body can immediately take the old render slot.
+    assert!(sim.world.despawn(tagged));
+    assert_eq!(sim.world.spawn(rigid(1)).index, tagged.index);
+    sim.extract();
+    let snapshot = sim.world.resource::<SnapshotOut>();
+    assert_eq!(snapshot.0.bodies.iter().find(|b| b.model == 1).unwrap().scene, 0);
+}
+
+/// A paused scene shows startup and edits without integrating. Each manual
+/// tick completes in queue order and exposes its final pose immediately.
+#[test]
+fn the_paused_thread_publishes_edits_and_single_steps() {
+    use crate::app::StepSet;
+    use crate::runner::Snapshot;
+    use std::time::{Duration, Instant};
+
+    let mut sim = sim(0, 0);
+    let shape = wood_crate();
+    sim.on_startup(move |w| {
+        w.spawn(BodyBundle::new(shape.clone(), 7, DVec3::new(0.0, 3.0, 0.0), Quat::IDENTITY));
+    });
+    // Manual ticks have no wall-clock deadline.
+    sim.on_step(StepSet::Control, |w| assert!(!w.has_resource::<crate::runner::RealTime>()));
+    let handle = SimHandle::spawn_paused(sim);
+    let first = handle.snapshot();
+    assert_eq!(first.step, 0);
+    assert_eq!(first.bodies.len(), 1);
+    assert_eq!(first.bodies[0].cur.pos.y, 3.0);
+    let shape = wood_crate();
+    handle.send(move |w| {
+        w.spawn(BodyBundle::new(shape, 12, DVec3::new(2.0, 4.0, 0.0), Quat::IDENTITY));
+    });
+    let wait_for = |predicate: fn(&Snapshot) -> bool| {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = handle.snapshot();
+            if predicate(&snap) {
+                return snap;
+            }
+            assert!(Instant::now() < until, "paused edit was never published");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let edited = wait_for(|snap| snap.bodies.len() == 2);
+    assert_eq!(edited.step, 0);
+    assert!(edited.at.is_none());
+    handle.send(|w| {
+        let drop = w.read::<crate::physics::RigidBody>().entities()[0];
+        w.despawn_later(drop);
+    });
+    let one = handle.step_once().unwrap();
+    assert_eq!((one.step, one.bodies.len(), one.bodies[0].model), (1, 1, 12));
+    assert!(one.bodies[0].cur.pos.y < 4.0);
+    assert_eq!(one.alpha(Instant::now()), 1.0);
+    let two = handle.step_once().unwrap();
+    assert_eq!(two.step, 2);
+    assert!(two.bodies[0].cur.pos.y < one.bodies[0].cur.pos.y);
+    // Editing after a manual tick publishes again at the same step.
+    handle.send(|w| {
+        let e = w.read::<crate::physics::RigidBody>().entities()[0];
+        w.despawn_later(e);
+    });
+    assert_eq!(wait_for(|snap| snap.bodies.is_empty()).step, 2);
+}
+
+#[test]
+fn a_resumed_worker_can_be_paused_and_stepped_again() {
+    use crate::runner::RealTime;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut sim = Sim::new(60.0);
+    let (clock, steps) = mpsc::channel();
+    sim.on_step(crate::app::StepSet::Control, move |w| {
+        clock.send(w.has_resource::<RealTime>()).unwrap();
+    });
+    let handle = SimHandle::spawn_paused(sim);
+    handle.set_paused(false);
+    assert!(steps.recv_timeout(Duration::from_secs(3)).unwrap());
+    handle.set_paused(true);
+    let (reply, response) = mpsc::channel();
+    handle.send(move |w| reply.send(w.resource::<crate::app::Time>().step).unwrap());
+    let paused_step = response.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(steps.try_iter().all(|realtime| realtime));
+
+    let manual = handle.step_once().unwrap();
+    assert_eq!(manual.step, paused_step + 1);
+    assert!(manual.at.is_none());
+    assert!(!steps.recv_timeout(Duration::from_secs(3)).unwrap());
+    handle.set_paused(false);
+    assert!(steps.recv_timeout(Duration::from_secs(3)).unwrap());
+}
+
 /// `cargo test --release -p voxel-sim pile -- --ignored --nocapture`
 #[test]
 #[ignore]

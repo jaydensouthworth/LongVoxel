@@ -502,6 +502,29 @@ mod tests {
             let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
             let scene = super::open(&project.scene("alpine"), &reg, over, Variant { seed, depth, no_placed, scene_forest, no_forest }).unwrap();
             assert!(scene.notes().is_empty(), "{:?}", scene.notes());
+            // Where its trees are built (`Scene::corners`): at the
+            // world's origin for a start within reach of a window there
+            // - every one of these that says no place: the scene's own
+            // start, whose worlds are the ones that were cached - and,
+            // for a place said beyond that, at the corner a window that
+            // followed the camera there would stand at, which the tag
+            // then says.
+            let corners = scene.corners();
+            match said_pos {
+                None if depth.is_none() => assert_eq!(corners, [[0; 3]; 2], "seed {seed:?}"),
+                // (a world asked for a quarter as wide has shift cells of
+                // 1,024 m, and seed -7's start is more than three
+                // quarters of one from its middle on x and on z)
+                None => assert_eq!(corners, [[16384, 0, -16384], [0; 3]], "seed {seed:?}, depth {depth:?}"),
+                // (0.92 of a shift cell north of the window's middle: a cell north)
+                Some(p) if p.z == 29000.0 => assert_eq!(corners, [[0, 0, -65536], [0; 3]]),
+                // (eight cells west and eight south of it, nearly)
+                Some(_) => assert_eq!(corners, [[-8 * 65536, 0, 8 * 65536], [0; 3]]),
+            }
+            let at = |tree: usize, asked: String| match corners[tree] {
+                [0, 0, 0] => asked,
+                c => format!("{asked} corner {},{},{}", c[0], c[1], c[2]),
+            };
 
             // main()'s lines, as they were
             let (seed, depth) = (seed.unwrap_or(1337), depth.unwrap_or(10));
@@ -530,12 +553,12 @@ mod tests {
                 )
             };
             for angle in [gen_angle, gen_angle * 4.0] {
-                let was = |what: &str, asked: String| {
-                    let asked = format!("{asked}|pack={:016x}", fingerprint());
+                let was = |tree: usize, what: &str, asked: String| {
+                    let asked = at(tree, format!("{asked}|pack={:016x}", fingerprint()));
                     (voxel_engine::cache::slot_path(what, &asked), voxel_engine::cache::content_key(&asked))
                 };
-                assert_eq!(scene.cache_file(&opt(None), "near", angle), was("near", near_asked(angle)), "{}", near_asked(angle));
-                assert_eq!(scene.cache_file(&opt(None), "far", angle), was("far", far_asked(angle)), "{}", far_asked(angle));
+                assert_eq!(scene.cache_file(&opt(None), "near", angle), was(0, "near", near_asked(angle)), "{}", near_asked(angle));
+                assert_eq!(scene.cache_file(&opt(None), "far", angle), was(1, "far", far_asked(angle)), "{}", far_asked(angle));
             }
         }
     }

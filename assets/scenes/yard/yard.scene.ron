@@ -1,6 +1,5 @@
 // A yard: 1,024 m of flat turf, made by hand, of nothing but the engine's own - no game's code is asked
-// for (no `needs`). What is built in it - walls, a pond, a crate on a spring - comes as the engine learns
-// to read each.
+// for (no `needs`). A crate hangs from a spring and a water source supplies 20 litres per second.
 //
 // This file is one the engine writes (`Scene::save`): a row a line, in one spelling, and of its comments
 // only these at its head are kept. So what its rows mean is said here.
@@ -68,6 +67,15 @@
             "Transform": (at: (0.0, 3.1, 0.0)),
             "Light": (color: (1.0, 0.72, 0.38), intensity: 60.0, radius_m: 12.0),
             "Emitter": (effect: "embers"),
+        }),
+        (id: "crate", name: "crate", parts: {
+            "Transform": (at: (510.0, 34.0, 510.0)),
+            "Body": (kind: "yard:crate"),
+        }),
+        (id: "crate.spring", name: "crate on a spring", parts: { "Joint": (kind: Spring(length: 2.0, stiffness: 6000.0, damping: 1200.0), a: "crate", on_a: (0.0, 0.375, 0.0), on_b: (510.0, 36.5, 510.0)) }),
+        (id: "pond.spring", name: "pond spring", parts: {
+            "Transform": (at: (519.0, 31.2, 511.0)),
+            "Spring": (m3_s: 0.02),
         }),
         (id: "gate.view", name: "from the gate", parts: {
             "Transform": (at: (498.0, 33.7, 512.0), rot: YawPitch(0.0, -4.0)),

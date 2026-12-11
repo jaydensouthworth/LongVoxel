@@ -38,7 +38,6 @@ use crate::stack::Stage;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use voxel_engine::edit::Edited;
 use voxel_engine::effects::Wind;
 use voxel_engine::material::MaterialRegistry;
 use voxel_sim::app::{Sim, Time};
@@ -251,6 +250,8 @@ pub fn gas_wind(wind: Option<&Wind>) -> [f32; 3] {
 /// A scene's simulation, made: not yet stepped, and nothing in it but
 /// the world.
 pub struct Simulation {
+    /// Authored rows already installed in this simulation, retained for live edits.
+    pub mirror: crate::mirror::Mirror,
     pub sim: Sim,
     /// The kinds of body there are to spawn, and the models they are
     /// drawn from (a copy of the simulation's own).
@@ -335,7 +336,7 @@ impl Asked {
         self.parts.iter().map(|(name, _, _)| name.as_str()).collect()
     }
 
-    pub(crate) fn build(&self, materials: &MaterialRegistry, voxels: &Arc<Edited>, sheet_liquid: Option<u8>) -> Result<Simulation> {
+    pub(crate) fn build(&self, stage: &Stage, reg: &Registry, materials: &MaterialRegistry, voxels: &Arc<voxel_engine::edit::Edited>, sheet_liquid: Option<u8>) -> Result<Simulation> {
         ensure!(self.any(), "it names no part of a simulation (it has no \"{TABLE}\" rows)");
         // What each material is to a body: as its look has it (clear is a
         // liquid, what sways is nothing) and as what was handed over says
@@ -353,7 +354,8 @@ impl Asked {
         for (name, part, row) in &self.parts {
             (part.add)(row, &mut sim, &build).map_err(|e| anyhow!("{TABLE} \"{name}\": {e}"))?;
         }
-        Ok(Simulation { sim, library, settled: changed })
+        let mirror = crate::mirror::Mirror::install_stage(stage, reg, &mut sim)?;
+        Ok(Simulation { sim, mirror, library, settled: changed })
     }
 }
 

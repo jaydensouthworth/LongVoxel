@@ -733,8 +733,10 @@ void main() {
         vec3 litAt = ro + dir * tw;
         vec3 cellMid = (floor(litAt / s) + 0.5) * s;
         uint lvl = uint(log2(s) + 0.5);
+        // (keyed by the world's cell, as in trace.comp)
+        ivec3 q = worldCell(ivec3(floor(cellMid / s)), 0u, lvl);
         bool claimed;
-        uint slot = lcFindOrInsert(ivec3(floor(cellMid / s)), lvl | (6u << 5), claimed);
+        uint slot = lcFindOrInsert(q, lvl | (6u << 5), claimed);
         light = slot;
         settled = 0u;
         if (slot != LC_NONE) {
@@ -744,7 +746,7 @@ void main() {
             bool seeded = (v.y & LC_SEEDED) != 0u;
             if (claimed) {
                 for (uint k = 1u; k <= 3u && !seeded; k++) {
-                    ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
+                    ivec3 qp = q >> int(k);
                     uint ps = lcFind(qp, (lvl + k) | (6u << 5));
                     if (ps == LC_NONE) continue;
                     uvec2 pv = lcValue(ps);

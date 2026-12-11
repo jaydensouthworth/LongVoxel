@@ -69,7 +69,6 @@ pub enum Home {
     /// (`world.rs`).
     Main,
     /// The simulation's world, on its thread: mirrored into it by id.
-    /// (Nothing is mirrored yet; such a part is kept as a row.)
     Sim,
     /// The voxel world.
     Voxels,
@@ -365,6 +364,7 @@ pub(crate) struct Rule {
 pub struct Registry {
     pub(crate) packs: BTreeMap<&'static str, CodeInfo>,
     pub(crate) parts: BTreeMap<&'static str, Kind>,
+    pub(crate) sim_parts: BTreeMap<&'static str, Arc<crate::mirror::Adapter>>,
     pub(crate) defs: BTreeMap<&'static str, Kind>,
     /// The order parts were registered in: the order an entity's are
     /// given to it in.
@@ -401,6 +401,7 @@ impl Registry {
         crate::sim::register(&mut reg);
         crate::kinds::register(&mut reg);
         crate::effects::register(&mut reg);
+        crate::mirror::register(&mut reg);
         reg
     }
 

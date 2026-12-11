@@ -153,9 +153,12 @@ void main() {
             // water's very edge some are always there.
             // (a front is not straight: it is ahead here and behind there
             // along the shore)
-            vec2 w = simFrames[pp.draw].origin.xz + p.posAge.xz;
+            // (two waves over the ground, which is the world's: `w` is
+            // from the tree's corner, and how far along each the corner
+            // is, is `phase.yz`)
+            vec2 w = simOrigin(pp.draw).xz + p.posAge.xz;
             float ph = fract(p.aux.y / fx.extra.y + simFrames[pp.draw].camTime.w * fx.extra.z
-                             + 0.16 * sin(w.x * 0.23 + w.y * 0.31) + 0.07 * sin(w.x * 0.9 - w.y * 0.7)
+                             + 0.16 * sin(w.x * 0.23 + w.y * 0.31 + pc.phase.y) + 0.07 * sin(w.x * 0.9 - w.y * 0.7 + pc.phase.z)
                              + float(own & 255u) * (0.06 / 255.0));
             float foam = max(exp(-5.0 * ph), p.aux.y < 0.045 ? 0.5 : 0.0);
             if (foam < 0.1 + 0.6 * float((own >> 8) & 255u) / 255.0) color.a = 0.0;
@@ -234,7 +237,8 @@ void main() {
             cull();
             return;
         }
-        land = uintBitsToFloat(l.x) - pc.pos.y;
+        // (kept as a height of the world: see landing.comp)
+        land = uintBitsToFloat(l.x) - (pc.pos.y + float(pc.corner[0].y) * VOXEL_M);
         water = (l.y & LAND_WATER) != 0u;
     }
 

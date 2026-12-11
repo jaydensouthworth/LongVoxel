@@ -22,7 +22,7 @@
 
 use crate::scene_sim::{self, Breaker, Change, Simulated, Undrawn};
 use anyhow::Result;
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use std::sync::Arc;
 use voxel_engine::bodies::BodyInstance;
 use voxel_engine::gas::GasPuff;
@@ -40,32 +40,40 @@ use voxel_sim::runner::{SimHandle, SnapshotOut};
 use voxel_sim::shape::VoxelShape;
 
 /// What draws the world, as far as a frame here has to do with it: it is
-/// asked what its rays met too coarse, and told where the content of the
-/// voxels has changed. (The window's renderer; and the one a run without
-/// a window has, which is that one with what is drawn over a frame about
-/// it.)
+/// asked what its rays met too coarse and where the frame is seen from,
+/// and told where the content of the voxels has changed. (The window's
+/// renderer; and the one a run without a window has, which is that one
+/// with what is drawn over a frame about it.)
 pub trait Picture {
     /// See [`TraceRenderer::take_seen`].
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>);
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2];
     /// See [`TraceRenderer::note_changed_box`].
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]);
+    /// See [`TraceRenderer::eye`].
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3;
 }
 
 impl Picture for TraceRenderer {
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
         TraceRenderer::take_seen(self, out)
     }
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         TraceRenderer::note_changed_box(self, lo, hi)
     }
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3 {
+        TraceRenderer::eye(self, camera, packets)
+    }
 }
 
 impl Picture for HeadlessRenderer {
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
         self.inner.take_seen(out)
     }
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         HeadlessRenderer::note_changed_box(self, lo, hi)
+    }
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3 {
+        self.inner.eye(camera, packets)
     }
 }
 
@@ -95,7 +103,10 @@ pub struct Options {
 ///   on its own thread the streamer comes first. (Neither order is
 ///   needed by anything read here: the streamer builds on its own
 ///   thread, and what it is asked in a frame is never ready in the same
-///   one. Each is kept so that neither path's frames move.)
+///   one. Each is kept so that neither path's frames move.) The lists
+///   of what is drawn are made last in both: they are laid from the
+///   eye the frame is drawn from, and that goes with where the trees'
+///   windows stand once the frame's writes are in ([`Picture::eye`]).
 /// - *Digs.* What a dig has done comes back from its thread some frames
 ///   on. Stepped here, a frame that steps waits for every dig that is
 ///   afoot before it does: a run without a window is to be the same
@@ -146,11 +157,7 @@ pub enum Who {
     /// asked about afresh, what lay near woken, the pieces that broke
     /// off put in: `Change::apply`.
     Breaker(Change),
-    /// Something written into the edit layer by hand, where no
-    /// simulation runs over it: the tests that dig for themselves
-    /// (`--sheet-truth`). There is no telling a simulation of a box
-    /// alone yet - what it has to hear is said by a `Change` - and one
-    /// that is running is not told, which is said in the log.
+    /// A direct edit, including a brush stroke in an editor.
     Hand,
 }
 
@@ -167,8 +174,8 @@ struct Held {
     /// what has broken off the world (by slot).
     models: Vec<Arc<VoxelShape>>,
     /// Where the eye was when a simulation on its own thread was last
-    /// told.
-    eye: Vec3,
+    /// told (metres of the world).
+    eye: DVec3,
 }
 
 enum Stepped {
@@ -248,7 +255,7 @@ impl Live {
                 Stepped::Apart(handle)
             }
         };
-        self.sim = Some(Held { run, library, breaker, settled, models, eye: Vec3::splat(f32::MAX) });
+        self.sim = Some(Held { run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
     }
 
     /// The streamer, to ask (how much room the camera has, whether it
@@ -349,27 +356,28 @@ impl Live {
                     self.land(true, renderer, landed)?;
                     if let Some(Held { run: Stepped::Here(sim), .. }) = &mut self.sim {
                         // (the gases are shown about the eye)
-                        let eye = [camera.pos.x, camera.pos.y, camera.pos.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        let eye = camera.pos.to_array().map(|c| c / voxel_sim::VOXEL_M as f64);
                         sim.world.insert_resource(voxel_sim::gas::GasEye(Some(eye)));
                     }
                     self.step(renderer);
                 } else {
                     self.settled(renderer);
                 }
-                self.lists(camera.pos, on);
-                Ok(self.stream(camera, renderer))
+                let writes = self.stream(camera, renderer);
+                self.lists(renderer.eye(camera, &writes), on);
+                Ok(writes)
             }
             Some(Stepped::Apart(_)) => {
                 let writes = self.stream(camera, renderer);
                 // ... and the simulation's bodies, where they are at this
                 // moment
-                self.lists(camera.pos, 0.0);
+                self.lists(renderer.eye(camera, &writes), 0.0);
                 if let Some(Held { run: Stepped::Apart(handle), eye, .. }) = &mut self.sim {
                     // (the gases are shown about the eye: said when it has moved)
                     let cam = camera.pos;
                     if cam.distance(*eye) > 1.0 {
                         *eye = cam;
-                        let at = [cam.x, cam.y, cam.z].map(|c| c as f64 / voxel_sim::VOXEL_M as f64);
+                        let at = cam.to_array().map(|c| c / voxel_sim::VOXEL_M as f64);
                         handle.send(move |world| world.insert_resource(voxel_sim::gas::GasEye(Some(at))));
                     }
                 }
@@ -387,25 +395,27 @@ impl Live {
     /// the streamer has ready is copied in at the top of the frame.
     fn stream<R: Picture>(&mut self, camera: &Camera, renderer: &mut R) -> Vec<Packet> {
         if self.options.streaming {
-            let p = camera.pos;
-            self.streamer.set_camera([p.x as f64, p.y as f64, p.z as f64]);
+            self.streamer.set_camera(camera.pos.to_array());
             let f = camera.basis().z_axis;
             self.streamer.set_view([f.x as f64, f.y as f64, f.z as f64]);
             // what the rays met that was too coarse (every fourth
             // frame's: the streamer makes a pass thirty times a second)
             self.seen_turn = self.seen_turn.wrapping_add(1);
             if self.options.seen && self.seen_turn % 4 == 0 {
-                renderer.take_seen(&mut self.seen);
-                self.streamer.set_seen(&self.seen);
+                // (cells of the trees as the frame that met them drew
+                // them: said with the corners it drew them at)
+                let drawn_at = renderer.take_seen(&mut self.seen);
+                self.streamer.set_seen(&self.seen, drawn_at);
             }
         }
         self.streamer.drain_some(UPLOAD_SEGMENT as usize / 2)
     }
 
     /// What the frame shows of the simulation: its bodies seen from
-    /// `cam`, its gases, its sheets, and what its last step cost. `on`:
-    /// see [`Pace::Here`].
-    fn lists(&mut self, cam: Vec3, on: f32) {
+    /// `cam` (the eye the frame is drawn from, metres of the world), its
+    /// gases, its sheets, and what its last step cost. `on`: see
+    /// [`Pace::Here`].
+    fn lists(&mut self, cam: DVec3, on: f32) {
         let Some(held) = &self.sim else { return };
         // (the step that is shown, how far between its two poses each
         // body is, and how far past it the gases are)
@@ -482,7 +492,7 @@ impl Live {
     /// where the picture is to be left alone); and the simulation, if it
     /// was not the simulation's own doing.
     pub fn changed<R: Picture>(&mut self, lo: [i64; 3], hi: [i64; 3], who: Who, renderer: Option<&mut R>) {
-        self.streamer.rebuild(0, lo, hi);
+        self.streamer.rebuild_world(lo, hi);
         if let Some(renderer) = renderer {
             renderer.note_changed_box(lo, hi);
         }
@@ -504,9 +514,8 @@ impl Live {
                 self.tell(change);
             }
             Who::Hand => {
-                if self.sim.is_some() {
-                    log::warn!("voxels changed by hand beside a simulation, which has not been told of it");
-                }
+                let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
+                self.act(move |world| edit.apply(world));
             }
         }
     }
@@ -539,9 +548,13 @@ mod tests {
     }
 
     impl Picture for Told {
-        fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+        fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
             out.clear();
             self.asked += 1;
+            [[0; 3]; 2]
+        }
+        fn eye(&self, camera: &Camera, _: &[Packet]) -> DVec3 {
+            camera.pos
         }
         fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
             self.noted.push((lo, hi));
@@ -552,11 +565,15 @@ mod tests {
     /// coarsely, with no GPU and nothing of the cache.
     fn yard(quiet_settle: bool) -> (Scene, Live, Camera) {
         let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        let mut scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        // These fixtures measure just the bodies made by the dig.
+        for name in ["crate.spring", "crate", "pond.spring"] {
+            scene.apply(voxel_scene::Change::SetOff { target: voxel_scene::Target::Entity(voxel_scene::IdText(name.into())), off: true }).unwrap();
+        }
         let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
         let at = scene.anchor().map(|m| m as f64);
         let gen_angle = 0.004;
-        let source: Arc<dyn VoxelSource + Send + Sync> = scene.voxels().unwrap();
+        let source: Arc<dyn VoxelSource + Send + Sync> = scene.streaming_voxels().unwrap();
         let world = build_world(
             source.as_ref(),
             &BuildParams { depth, anchor_vox: at.map(|m| m / voxel_m), gen_angle, prefabs: None },
@@ -572,6 +589,7 @@ mod tests {
                 root: 0,
                 depth,
                 source,
+                corner: [0; 3],
                 units_per_m: 1.0 / voxel_m,
                 offset: [0.0; 3],
                 prefabs: world.prefabs.clone(),
@@ -582,7 +600,7 @@ mod tests {
             built_for: at,
             hysteresis: None,
         });
-        let camera = Camera { pos: Vec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
+        let camera = Camera { pos: Vec3::from(scene.anchor()).as_dvec3(), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
         (scene, Live::new(streamer, Options { streaming: true, seen: true, quiet_settle }), camera)
     }
 
@@ -640,6 +658,19 @@ mod tests {
             // (what the rays met is asked for every fourth frame)
             assert!(picture.asked >= 150);
         }
+    }
+
+    #[test]
+    fn a_hand_edit_invalidates_the_running_simulations_collision_cache() {
+        let (scene, mut live, _) = yard(false);
+        live.simulate(scene_sim::simulation(&scene).unwrap(), Run::Here, Vec3::Y, Vec3::ZERO);
+        let p = [8080, 540, 8080];
+        let material = || live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1;
+        assert_eq!(material(), 0);
+        scene.voxels().unwrap().edit(|layer| layer.set(p, 2));
+        assert_eq!(material(), 0);
+        live.changed(p, p, Who::Hand, None::<&mut Told>);
+        assert_eq!(live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1, 2);
     }
 
     /// The viewer's frames, with the simulation on a thread of its own,

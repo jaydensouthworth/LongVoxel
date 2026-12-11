@@ -1414,6 +1414,9 @@ Alpine resolve build and pour materials from `extra.viewer`. The
   differences were 0.0423/255 at spawn, 0.0236/255 with effects and
   0.0440/255 in flight. The streaming flight took 2.84 ms steady on the
   GPU. Interactive fullscreen pacing is tracked in TODO.md.
+- The `one_motion.sh` benchmark path with an explicit `--pos` anchor
+  produced identical frames before and after. Across all four ground
+  paths in `ground_tests.sh`, the largest channel difference was 1/255.
 - A separate cold-cache run changed one rock albedo. The authored world used
   `near_b6b8f2c5f8b11b9f.lvw` and the edit rebuilt into
   `near_10950a0e977e9b85.lvw`. Repeating each configuration loaded its
@@ -1434,6 +1437,8 @@ The yard gains its crate, spring joint and water spring.
 - Removing the spring entity stops the water (a count of wet cells stops rising).
 - A body picked from a snapshot answers its scene id.
 - The alpine simulation tests print the golden counts; step times are inside the noise band.
+
+**Session implementation (2026-12-10).** The application test opens the yard, changes voxels through dig, pour and throw during play, stops, and compares the authored scene bytes and the packed tree with a fresh build. Old worker handles can write only to their detached play layer. The mirror tracks authored body and source IDs, including in paused snapshots. A snapshot pick resolves the actual occupied body voxel and returns its owner. In two 600-step headless runs the authored crate settled at 33.65 m on its spring. The dropped crates settled at 32.37 m. Changing a typed simulation part still serializes its row and rebuilds the affected mirror inputs. The windowed editor controls and on-disk voxel deltas have their own later steps.
 
 ### Step 9: The one step that touches fingerprinted files: the alpine crate, the new key, place.rs
 

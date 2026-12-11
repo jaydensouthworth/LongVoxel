@@ -80,7 +80,14 @@ struct PourTool(std::result::Result<(), String>);
 /// simulation. It takes what it must know of the scene's materials from
 /// the simulation just made, not from a second reading of anything.)
 pub fn simulation(scene: &Scene) -> Result<Simulated> {
-    let voxel_scene::Simulation { mut sim, library, settled } = scene.simulation()?;
+    let mut of = scene.simulation()?;
+    let breaker = prepare_tools(scene, &mut of)?;
+    Ok(Simulated { sim: of.sim, library: of.library, settled: of.settled, breaker })
+}
+
+/// Bind the viewer tools to this simulation before its stepping thread starts.
+pub fn prepare_tools(scene: &Scene, of: &mut voxel_scene::Simulation) -> Result<Breaker> {
+    let sim = &mut of.sim;
     let tools = ViewerTools::read(scene)?;
     let gas = |name: &str| {
         sim.world.has_resource::<GasKinds>().then(|| sim.world.resource::<GasKinds>().named(name)).flatten()
@@ -89,8 +96,7 @@ pub fn simulation(scene: &Scene) -> Result<Simulated> {
     sim.world.insert_resource(gases);
     let sheet = sim.world.has_resource::<voxel_sim::sheet::Sheeted>().then(|| sim.world.resource::<voxel_sim::sheet::Sheeted>().material);
     sim.world.insert_resource(PourTool(tools.check_pour(scene, sheet).map_err(|error| error.to_string())));
-    let breaker = Breaker::new(&mut sim, scene.voxels()?, scene.materials(), library.models.len())?;
-    Ok(Simulated { sim, library, settled, breaker })
+    Breaker::new(sim, scene.voxels()?, scene.materials(), of.library.models.len())
 }
 
 /// A change made to the world, for whoever draws it: the box of voxels
@@ -1501,7 +1507,7 @@ impl Undrawn {
 
 /// What to draw of a step, seen from `cam` (metres): each body `alpha`
 /// of the way from its last pose to this one.
-pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, undrawn: Undrawn, out: &mut Vec<BodyInstance>) {
+pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: DVec3, undrawn: Undrawn, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
         // (a model of the library's or of the run-time's, or one of the
@@ -1515,7 +1521,7 @@ pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: V
             continue;
         }
         let pose = b.at(alpha);
-        let rel = (pose.pos - cam.as_dvec3()).as_vec3();
+        let rel = (pose.pos - cam).as_vec3();
         // (too far to be a pixel: not drawn)
         if rel.length() > 4000.0 * b.radius {
             continue;
@@ -1675,6 +1681,14 @@ mod tests {
         assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
         let Simulated { mut sim, library, settled, breaker } = simulation(&scene).unwrap();
         assert_eq!(library.models.len(), 1);
+        let body_ids = |world: &World| {
+            let ids = world.read::<voxel_scene::Id>();
+            let mut bodies: Vec<_> = world.read::<RigidBody>().entities().iter().map(|&e| ids.get(e).copied()).collect();
+            bodies.sort_unstable();
+            bodies
+        };
+        let authored = body_ids(&sim.world);
+        assert!(authored.iter().all(Option::is_some));
         let edits = scene.voxels().unwrap();
         // (the turf's top is at 32 m: the voxel under it, and one a metre down)
         let (top, under) = ([8080, 511, 8080], [8080, 496, 8080]);
@@ -1694,7 +1708,7 @@ mod tests {
             }
             sim.step();
         }
-        assert_eq!(sim.world.read::<RigidBody>().len(), 0);
+        assert_eq!(body_ids(&sim.world), authored);
         assert_eq!(sim.world.resource::<voxel_sim::rubble::Census>().written[0] as usize, pieces);
         assert!(!settled.lock().unwrap().is_empty());
     }

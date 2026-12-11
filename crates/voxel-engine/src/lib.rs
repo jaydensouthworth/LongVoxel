@@ -1,6 +1,7 @@
 pub mod atmosphere;
 pub mod bodies;
 pub mod cache;
+pub mod corner;
 pub mod edit;
 pub mod effects;
 pub mod gas;

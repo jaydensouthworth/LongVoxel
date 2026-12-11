@@ -224,8 +224,8 @@ fn a_layer_is_written_in_one_spelling() {
 
 /// Every kind the engine registers: its default written out reads as
 /// itself, a row that says nothing reads as its default, and what a
-/// default says over a default is nothing. The four whose rows have to
-/// say what they are have no default, and are just those four.
+/// default says over a default is nothing. Kinds requiring an explicit
+/// source, shape or name are listed separately.
 #[test]
 fn every_registered_kinds_default_goes_round() {
     let reg = Registry::core();
@@ -250,12 +250,15 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["body", "layer", "material", "model", "role"]);
-    assert_eq!(seen, 16, "a kind was registered: is it one of these?");
+    assert_eq!(none, ["Body", "GasSource", "Joint", "Soft", "Spring", "body", "layer", "material", "model", "role"]);
+    assert_eq!(seen, 17, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
-    assert_eq!(parts, ["Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter"]);
+    assert_eq!(parts, [
+        "Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter",
+        "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
+    ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
-    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "particle", "role", "soft", "world"]);
+    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "role", "soft", "world"]);
 
     // What a kind's row is as a file writes it: its fields less the
     // ones that are the default's.
@@ -516,7 +519,7 @@ fn the_scenes_world_is_its_rows() {
     let scene = yard_in(&scratch);
     let world = scene.world();
     // every row is an entity, found by its id and by no other
-    assert_eq!(world.len(), 5);
+    assert_eq!(world.len(), 8);
     for row in scene.list() {
         let e = world.by_id(row.number).unwrap_or_else(|| panic!("{} is no entity", row.id));
         assert_eq!(world.get::<Name>(e).unwrap().0, row.name);
@@ -1279,4 +1282,131 @@ fn notes_are_said_once() {
     let scene = Scene::read(&file, &Registry::core(), &Overrides::default()).unwrap();
     assert!(scene.notes()[1].0.ends_with("the entity \"lantern\", its Emitter, names the effect \"ember\", and there is none - did you mean \"embers\"?"), "{:?}", scene.notes());
     assert!(scene.effects().emitters.is_empty());
+}
+
+#[test]
+fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
+    let scratch = Scratch::new("play-stop");
+    let mut scene = yard_in(&scratch);
+    let root = scene.stack().target();
+    let rename = |name: &str| Change::Rename { id: IdText("post".into()), name: name.into() };
+    let undo_edit = scene.apply(rename("editor post")).unwrap();
+    let start = scene.id("start").unwrap();
+    let edited = View { fov_deg: 69.0, ..Default::default() };
+    scene.set(start, &edited).unwrap();
+    let authored = scene.stack().layers()[root].text(Some(scene.registry()));
+    let before = *scene.start();
+    let point = [8080, 600, 8048];
+    scene.voxels().unwrap().edit(|layer| layer.set(point, 3));
+
+    scene.session(crate::SimMode::Paused).unwrap();
+    assert_eq!(scene.snapshot().unwrap().step, 0);
+    assert!(scene.step_once().is_err());
+    scene.session(crate::SimMode::Stepped).unwrap();
+    assert!(scene.playing());
+    assert_eq!(scene.name(), "yard");
+    assert_eq!(*scene.start(), before);
+    assert!(scene.apply(undo_edit.clone()).is_err());
+    let undo_play = scene.apply(rename("play post")).unwrap();
+    assert!(scene.set_target(root).is_err());
+    assert!(scene.write(scene.stack().target()).is_err());
+    scene.set(start, &View { fov_deg: 40.0, ..edited }).unwrap();
+    assert_eq!(scene.start().fov_deg, 40.0);
+    let saved = scene.save().unwrap();
+    assert_eq!(saved, [scratch.0.join("yard.scene.ron")]);
+    assert_eq!(scratch.read("yard.scene.ron"), authored);
+    let actor = scene.spawn(Record::new("", "play guest")).unwrap();
+    assert!(actor.session() && scene.typed::<Transform>(actor).is_none());
+    assert!(scene.world().by_id(actor).is_some());
+    scene.despawn(actor).unwrap();
+    scene.despawn(scene.id("lantern").unwrap()).unwrap();
+    assert!(!scene.list().find(|row| row.id.0 == "lantern").unwrap().in_use);
+    let voxels = scene.voxels().unwrap();
+    voxels.edit(|layer| layer.set(point, 0));
+    assert_eq!(voxels.voxel(point), 0);
+    assert_eq!(scene.step_once().unwrap().step, 1);
+
+    let boxes = scene.stop().unwrap();
+    assert!(boxes.iter().any(|(lo, hi)| (0..3).all(|i| lo[i] <= point[i] && point[i] <= hi[i])));
+    assert_eq!(scene.voxels().unwrap().voxel(point), 3);
+    assert_eq!(scene.snapshot().unwrap().step, 0);
+    assert_eq!(scene.stack().target(), root);
+    assert_eq!(*scene.start(), before);
+    assert!(scene.list().find(|row| row.id.0 == "lantern").unwrap().in_use);
+    assert_eq!(scene.stack().layers()[root].text(Some(scene.registry())), authored);
+    assert_eq!(scratch.read("yard.scene.ron"), authored);
+    assert!(scene.world().by_id(actor).is_none());
+    assert!(scene.save().unwrap().is_empty());
+
+    scene.session(crate::SimMode::Stepped).unwrap();
+    assert!(scene.apply(undo_play).is_err());
+    assert_eq!(scene.spawn(Record::new("", "repeatable ID")).unwrap(), actor);
+    assert!(scene.stop().unwrap().is_empty());
+    scene.apply(undo_edit).unwrap();
+    assert_eq!(scene.list().find(|row| row.id.0 == "post").unwrap().name, "lantern post");
+}
+
+#[test]
+fn play_validates_live_body_edits_and_rejects_them_atomically() {
+    let scratch = Scratch::new("live-body-edits");
+    let mut scene = yard_in(&scratch);
+    scene.session(crate::SimMode::Stepped).unwrap();
+    let id = scene.id("crate").unwrap();
+    let before = scene.typed::<Transform>(id).unwrap().clone();
+    let frame = scene.snapshot().unwrap();
+    let pick = scene.pick_body(&frame, [510.0, 34.0, 504.0], [0.0, 0.0, 1.0], 10.0, 1.0).unwrap();
+    assert_eq!(pick.scene, Some(id));
+    let original = scene.get(&entity("crate"), "Transform").unwrap();
+    assert!(scene.set(id, &Transform { scale: 2.0, ..before }).is_err());
+    assert_eq!(scene.typed::<Transform>(id).unwrap().scale, before.scale);
+    assert_eq!(scene.get(&entity("crate"), "Transform").unwrap(), original);
+    assert!(scene.set(id, &crate::mirror::Body { kind: "missing".into() }).is_err());
+    scene.despawn(scene.id("crate.spring").unwrap()).unwrap();
+    let moved = Transform { at: [513.0, 40.0, 514.0], ..before };
+    scene.set(id, &moved).unwrap();
+    let next = scene.step_once().unwrap();
+    let body = next.bodies.iter().find(|b| b.scene == id.0).unwrap();
+    assert_eq!(body.cur.pos.x, moved.at[0]);
+    assert_eq!(body.cur.pos.z, moved.at[2]);
+    assert!((body.cur.pos.y - moved.at[1]).abs() < 0.05);
+    scene.stop().unwrap();
+    assert_eq!(scene.get(&entity("crate"), "Transform").unwrap(), original);
+}
+
+#[test]
+fn changing_physics_settings_rebuilds_the_paused_preview() {
+    let scratch = Scratch::new("preview-physics");
+    let mut scene = yard_in(&scratch);
+    scene.session(crate::SimMode::Paused).unwrap();
+    let initial = scene.snapshot().unwrap();
+    assert_eq!(initial.stats.bodies, 1);
+    let undo = scene.apply(Change::Set {
+        target: Target::Def("sim".into(), "physics".into()), kind: String::new(),
+        field: "tick_hz".into(), value: Some(raw("120.0").unwrap()),
+    }).unwrap();
+    let changed = scene.snapshot().unwrap();
+    assert_eq!(changed.step, 0);
+    assert_eq!(changed.dt, 1.0 / 120.0);
+    assert_eq!(changed.bodies.len(), initial.bodies.len());
+    scene.apply(undo).unwrap();
+    assert_eq!(scene.snapshot().unwrap().dt, initial.dt);
+}
+
+
+#[test]
+fn removing_the_yards_support_releases_the_sleeping_crate() {
+    let scratch = Scratch::new("sleeping-joint");
+    let mut scene = yard_in(&scratch);
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
+    let id = scene.id("crate").unwrap();
+    let body = sim.world.by_id(id).unwrap();
+    for _ in 0..600 { sim.step(); }
+    let held = sim.world.get::<voxel_sim::physics::Pose>(body).unwrap().pos.y;
+    assert!((33.6..33.7).contains(&held), "crate hanging at {held} m");
+    assert!(sim.world.get::<voxel_sim::physics::Sleep>(body).unwrap().asleep);
+    scene.apply(Change::SetOff { target: entity("crate.spring"), off: true }).unwrap();
+    for command in mirror.sync(&scene).unwrap() { command.apply(&mut sim.world); }
+    for _ in 0..180 { sim.step(); }
+    let lowered = sim.world.get::<voxel_sim::physics::Pose>(body).unwrap().pos.y;
+    assert!((32.3..32.5).contains(&lowered), "crate on the ground at {lowered} m");
 }

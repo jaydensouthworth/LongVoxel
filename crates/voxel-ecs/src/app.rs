@@ -85,22 +85,35 @@ impl Sim {
         self.world.resource::<Time>().dt
     }
 
-    /// One step of simulated time, and what it left written down.
-    pub fn step(&mut self) {
-        fn run(world: &mut World, systems: &mut [System]) {
-            for system in systems {
-                system(world);
-                world.apply_deferred();
-            }
-        }
+    fn start(&mut self) {
         if !self.started {
             self.started = true;
             run(&mut self.world, &mut self.startup);
         }
+    }
+
+    /// Publish the current world without running a simulation step. Startup
+    /// runs once even if the scene is first opened in a paused editor.
+    pub fn extract(&mut self) {
+        self.world.apply_deferred();
+        self.start();
+        run(&mut self.world, &mut self.extract);
+    }
+
+    /// One step of simulated time, and what it left written down.
+    pub fn step(&mut self) {
+        self.start();
         for set in &mut self.step {
             run(&mut self.world, set);
         }
         self.world.resource_mut::<Time>().step += 1;
         run(&mut self.world, &mut self.extract);
+    }
+}
+
+fn run(world: &mut World, systems: &mut [System]) {
+    for system in systems {
+        system(world);
+        world.apply_deferred();
     }
 }

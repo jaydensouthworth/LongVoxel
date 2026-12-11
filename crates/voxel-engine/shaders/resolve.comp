@@ -317,7 +317,7 @@ float leanWhen(vec2 pv, float gone, float t) {
     float swell = 0.55 + 0.45 * sin(6.2831853 * (across * 0.37 + along * 0.21) - pc.wind2.w);
     float g = max(sin(6.2831853 * along - gone), 0.0);
     float a = 1.6 * pc.cloudN.y * swell * g * g * (3.0 - 2.0 * g);
-    float tremble = 0.5 + 0.5 * sin(6.2831853 * (along + across * 0.7) - 5.0 * gone);
+    float tremble = 0.5 + 0.5 * sin(6.2831853 * (along + across * 0.7 + pc.phase.x) - 5.0 * gone);
     float reach = pc.wind2.x;
     return 0.9 * (1.0 - 1.0 / (1.0 + a + 0.5 * a * a)) * (1.0 - 0.22 * tremble * min(a, 1.0))
         * smoothstep(0.0, 1.0, (reach - t) / (0.25 * reach));

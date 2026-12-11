@@ -4,7 +4,7 @@
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use std::collections::HashSet;
 use std::time::Instant;
 use voxel_engine::gpu::Gpu;
@@ -67,7 +67,7 @@ pub struct ViewerConfig {
     pub sheet_liquid: u8,
     pub env: Environment,
     pub light_budget: u32,
-    pub spawn: Vec3, // meters
+    pub spawn: DVec3, // metres of the world
     pub yaw: f32,
     pub pitch: f32,
 }
@@ -181,7 +181,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig) -> Result<(
         renderer: None,
         frame_idx: 0,
         cam: Camera {
-            pos: Vec3::ZERO,
+            pos: DVec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
             fov_y: 60f32.to_radians(),
@@ -195,6 +195,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig) -> Result<(
         last_report: Instant::now(),
         time0: Instant::now(),
         needs_recreate: false,
+        unapplied: Vec::new(),
+        shift_turn: 0,
         pending_present: None,
         governor,
         before_vista: None,
@@ -302,6 +304,15 @@ struct App {
     last_report: Instant,
     time0: Instant,
     needs_recreate: bool,
+    /// The streamer's packets taken for a frame that was then not drawn
+    /// (its swapchain image could not be had): the next frame's to
+    /// apply, ahead of its own. Dropped, their bytes were never in the
+    /// tree that is drawn - and a packet that is a window's move takes
+    /// the top of a tree with it.
+    unapplied: Vec<voxel_engine::stream::Packet>,
+    /// (N: which way the detailed tree's window is moved next - see the
+    /// key)
+    shift_turn: usize,
     /// The frame submitted last, not yet handed to the screen: its
     /// swapchain image, and whether acquiring it called the swapchain
     /// suboptimal (see `draw`).
@@ -310,7 +321,7 @@ struct App {
     /// frame, to hold the frame-rate floor (None: the share is fixed).
     governor: Option<crate::governor::Governor>,
     /// Where the camera was before V took it up to the long view.
-    before_vista: Option<(Vec3, f32)>,
+    before_vista: Option<(DVec3, f32)>,
     gpu_times: Vec<PassTimes>,
     exit_requested: bool,
 }
@@ -324,11 +335,11 @@ impl App {
         let dir = self.cam.basis().z_axis;
         let flat = glam::Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
         if code == KeyCode::KeyO {
-            live.lump(self.cam.pos + flat * 5.0 + glam::Vec3::Y * 2.0);
+            live.lump(self.cam.pos.as_vec3() + flat * 5.0 + glam::Vec3::Y * 2.0);
             log::info!("a lump of jelly, 5 m ahead");
             return;
         }
-        match live.look(self.cam.pos, dir, 40.0) {
+        match live.look(self.cam.pos.as_vec3(), dir, 40.0) {
             Some((_, before)) => {
                 live.cloth(before + glam::Vec3::Y * 3.0, -flat);
                 log::info!("a cloth hung over {:.1},{:.1},{:.1}", before.x, before.y, before.z);
@@ -343,7 +354,7 @@ impl App {
     /// from now on, three cubic metres a second (see `voxel_sim::sheet`).
     fn spring(&mut self) {
         let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
-        match live.look(self.cam.pos, self.cam.basis().z_axis, 300.0) {
+        match live.look(self.cam.pos.as_vec3(), self.cam.basis().z_axis, 300.0) {
             Some((_, before)) => {
                 live.spring(before + glam::Vec3::Y * 0.5, 3.0);
                 log::info!("a spring at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
@@ -354,7 +365,7 @@ impl App {
 
     fn smoke_pot(&mut self) {
         let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
-        match live.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
+        match live.look(self.cam.pos.as_vec3(), self.cam.basis().z_axis, 150.0) {
             Some((_, before)) => {
                 live.puff(self.cfg.dig.smoke.clone(), before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
                 log::info!("smoke let out at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
@@ -368,9 +379,9 @@ impl App {
     fn build_bridge(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match live.look(self.cam.pos, dir, 40.0) {
+            match live.look(self.cam.pos.as_vec3(), dir, 40.0) {
                 Some((_, before)) => {
-                    live.bridge(self.cam.pos, before + glam::Vec3::Y * 0.3);
+                    live.bridge(self.cam.pos.as_vec3(), before + glam::Vec3::Y * 0.3);
                     log::info!("a bridge of planks to {:.1},{:.1},{:.1}", before.x, before.y, before.z);
                 }
                 None => log::info!("nothing within 40 m to bridge to"),
@@ -387,7 +398,7 @@ impl App {
         // off. What was solid breaks into pieces the simulation takes.
         if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match live.look(self.cam.pos, dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
+            match live.look(self.cam.pos.as_vec3(), dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
                 Some((hit, before)) => {
                     // (a dig is a thread's work: what it changed comes
                     // back by `Breaker::fallen`, a few frames on)
@@ -670,12 +681,19 @@ impl App {
         // (a frame still waiting to be presented goes with its swapchain)
         self.pending_present = None;
         self.destroy_swapchain();
+        // (where the trees' windows stand is the renderer's to know, from
+        // the packets it has been given: the new one is told)
+        let mut window = None;
         if let Some(r) = self.renderer.take() {
+            window = Some(r.window());
             r.destroy(self.gpu.as_mut().unwrap());
         }
         // (the swapchain's particle pipeline is made for the renderer's
         // descriptor sets)
         self.create_renderer()?;
+        if let (Some(r), Some(window)) = (self.renderer.as_mut(), window) {
+            r.set_window(window);
+        }
         self.create_swapchain()?;
         self.needs_recreate = false;
         Ok(())
@@ -711,7 +729,7 @@ impl App {
             speed *= 0.15;
         }
         if v.length_squared() > 0.0 {
-            self.cam.pos += v.normalize() * speed * dt;
+            self.cam.pos += (v.normalize() * speed * dt).as_dvec3();
         }
     }
 
@@ -754,7 +772,7 @@ impl App {
                 let floor = (self.cfg.ground)(p.x as f64, p.z as f64) as f32 + 4.0 + 30.0 * (4.0 * u * (1.0 - u));
                 p.y = p.y.max(floor.min(from.0.y.max(to.0.y) + 60.0)).max(from.0.y.min(to.0.y));
                 let turn = (to.1 - from.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-                self.cam.pos = p;
+                self.cam.pos = p.as_dvec3();
                 self.cam.yaw = from.1 + turn * e;
                 self.cam.pitch = from.2 + (to.2 - from.2) * e;
                 self.tour_title(i, true);
@@ -763,7 +781,7 @@ impl App {
             t0 += travel;
             if t < t0 + s.stay_s {
                 let (p, yaw, pitch) = end(s, t - t0);
-                self.cam.pos = p;
+                self.cam.pos = p.as_dvec3();
                 self.cam.yaw = yaw;
                 self.cam.pitch = pitch;
                 self.tour_title(i, false);
@@ -840,7 +858,7 @@ impl App {
                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                         let ahead = self.cam.basis().z_axis;
                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                        live.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                        live.heap(40, self.cam.pos.as_vec3() + flat * 7.0 + glam::Vec3::Y * 2.0);
                     }
                 }
                 _ => self.change_world(code),
@@ -871,16 +889,16 @@ impl App {
             self.cam.yaw = self.cfg.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
             let heading = Vec3::new(cy, 0.0, sy);
-            self.cam.pos += heading * self.cfg.flight.speed_m_s * step;
+            self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
             // stay above the highest ground on the way ahead
             let p = self.cam.pos;
-            let mut g: f64 = (self.cfg.ground)(p.x as f64, p.z as f64);
+            let mut g: f64 = (self.cfg.ground)(p.x, p.z);
             for ahead in self.cfg.flight.look_ahead_m {
-                let q = p + heading * ahead;
-                g = g.max((self.cfg.ground)(q.x as f64, q.z as f64));
+                let q = p + (heading * ahead).as_dvec3();
+                g = g.max((self.cfg.ground)(q.x, q.z));
             }
-            let want = g as f32 + self.cfg.flight.over_ground_m;
-            self.cam.pos.y += (want - self.cam.pos.y) * (step * 1.5).min(1.0);
+            let want = g + self.cfg.flight.over_ground_m as f64;
+            self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
             self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
             if t > self.cfg.bench_secs {
                 self.exit_requested = true;
@@ -920,20 +938,12 @@ impl App {
             sixteenth: self.cfg.sixteenth,
             temporal_start: self.cfg.temporal_start,
             eye_submerged: {
-                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
-                self.live
-                    .as_ref()
-                    .unwrap()
-                    .streamer()
-                    .submerged([p.x as f64, p.y as f64, p.z as f64])
+                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M as f64;
+                self.live.as_ref().unwrap().streamer().submerged(p.to_array())
             },
             clearance_vox: {
-                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M;
-                self.live
-                    .as_ref()
-                    .unwrap()
-                    .streamer()
-                    .clearance_vox([p.x as f64, p.y as f64, p.z as f64])
+                let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M as f64;
+                self.live.as_ref().unwrap().streamer().clearance_vox(p.to_array())
             },
             time_s: self.time0.elapsed().as_secs_f64(),
         };
@@ -978,11 +988,17 @@ impl App {
         // frame throws up is to begin with the next frame's particles, as
         // it did - so these cannot come after it. Nothing they read is
         // the streamer's.)
+        // (From the eye the shaders have - `TraceRenderer::eye` - as the
+        // trees' windows stand before this frame's packets are taken:
+        // on the one frame that applies a window's move, the particles'
+        // boxes are laid from an eye that may be a step of the f32 off
+        // the frame's own, 2 mm at most. Where the tree is walked for
+        // them does not depend on it: particle_common.glsl, simOrigin.)
         let draws = self.swap.as_mut().unwrap().particles.prepare(
             renderer.next_parity(),
             &self.cfg.effects,
             &setup.camera,
-            [self.cam.pos.x as f64, self.cam.pos.y as f64, self.cam.pos.z as f64],
+            renderer.eye(&self.cam, &[]).to_array(),
             renderer.width as f32 / renderer.height as f32,
             setup.time_s,
             renderer.wind_speed(),
@@ -1021,6 +1037,22 @@ impl App {
                 Ok(())
             })?
         };
+        // (with what a frame that could not be drawn left unapplied, in
+        // order - as much as one frame's share of the staging buffer
+        // holds, which but for that is all of it)
+        let stream_writes = {
+            self.unapplied.extend(stream_writes);
+            let mut bytes = 0;
+            let fits = self
+                .unapplied
+                .iter()
+                .take_while(|p| {
+                    bytes += p.blob.len();
+                    bytes <= voxel_engine::gpu_world::UPLOAD_SEGMENT as usize
+                })
+                .count();
+            self.unapplied.drain(..fits.max(1).min(self.unapplied.len())).collect::<Vec<_>>()
+        };
         let upload_bytes: usize = stream_writes.iter().map(|p| p.blob.len()).sum();
         let by_liquid = live.bodies.iter().filter(|b| b.spare[1] > 0.5).count();
         self.bodies_most = (self.bodies_most.0.max(live.bodies.len()), self.bodies_most.1.max(by_liquid));
@@ -1032,23 +1064,17 @@ impl App {
                 st.bodies, st.awake, st.contacts, st.step_ms
             );
         }
-        let eye = self.cam.pos;
-        let body_count = self.swap.as_mut().unwrap().bodies.upload(
-            renderer.next_parity(),
-            [eye.x as f64, eye.y as f64, eye.z as f64],
-            &live.bodies,
-        );
-        let gas_view = voxel_engine::gas::GasView::of(&self.cam, renderer.width as f32 / renderer.height as f32);
+        // (everything laid over the tree from the eye is laid from the
+        // eye the shaders have, with the trees' windows where this
+        // frame's packets leave them)
+        let eye = renderer.eye(&self.cam, &stream_writes).to_array();
+        let body_count = self.swap.as_mut().unwrap().bodies.upload(renderer.next_parity(), eye, &live.bodies);
+        let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
         // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
         let gases = self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &live.gases);
         renderer.set_gases(gases);
-        let sheets = self.swap.as_mut().unwrap().sheet.prepare(
-            gas_parity,
-            [eye.x as f64, eye.y as f64, eye.z as f64],
-            &live.sheets,
-            self.cfg.sheet_liquid,
-        );
+        let sheets = self.swap.as_mut().unwrap().sheet.prepare(gas_parity, eye, &live.sheets, self.cfg.sheet_liquid);
         renderer.set_sheets(sheets);
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
@@ -1070,7 +1096,7 @@ impl App {
                             .iter()
                             .map(|(c, clr)| {
                                 format!(
-                                    "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                                    "{:016x} {:016x} {:016x} {:08x} {:08x} {:08x}",
                                     c.pos.x.to_bits(),
                                     c.pos.y.to_bits(),
                                     c.pos.z.to_bits(),
@@ -1101,6 +1127,9 @@ impl App {
                     Ok(v) => v,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                         self.needs_recreate = true;
+                        // (the frame is not drawn: what it was to apply
+                        // is the next one's, first)
+                        self.unapplied.splice(0..0, stream_writes);
                         return Ok(());
                     }
                     Err(e) => return Err(e.into()),
@@ -1118,8 +1147,13 @@ impl App {
                 .as_mut()
                 .unwrap()
                 .record_packets(d, cb, slot, &stream_writes)?;
-            if !stream_writes.is_empty() {
-                renderer.note_world_changed();
+            // (where the trees' windows stand goes with the bytes, and
+            // so does the renderer's hearing that the world it traces
+            // has been edited: this is where a packet is applied)
+            let corners = renderer.corners();
+            renderer.take_window(&stream_writes);
+            if renderer.corners() != corners {
+                log::info!("a window moved: the trees' corners {:?} (they were {:?})", renderer.corners(), corners);
             }
             let t_writes = Instant::now();
             // (the cells of the puffs of gas that have changed, before
@@ -1623,7 +1657,7 @@ impl ApplicationHandler for App {
         self.create_renderer().expect("renderer");
         self.create_swapchain().expect("swapchain");
         self.set_locked(true);
-        log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor");
+        log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1660,7 +1694,7 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyB => {
                                     // throw the scene's sparks, if it
                                     // has any, six metres ahead
-                                    let ahead = self.cam.pos + self.cam.basis().z_axis * 6.0;
+                                    let ahead = self.cam.pos.as_vec3() + self.cam.basis().z_axis * 6.0;
                                     if let (Some(sparks), Some(swap)) =
                                         (self.cfg.effects.effect_named("sparks"), self.swap.as_mut())
                                     {
@@ -1674,7 +1708,7 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyG => {
                                     // throw a body where the camera looks
                                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
-                                        let kind = live.throw(self.thrown, self.cam.pos, self.cam.basis().z_axis);
+                                        let kind = live.throw(self.thrown, self.cam.pos.as_vec3(), self.cam.basis().z_axis);
                                         self.thrown += 1;
                                         log::info!("thrown: {kind}");
                                     }
@@ -1684,7 +1718,7 @@ impl ApplicationHandler for App {
                                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                                         let ahead = self.cam.basis().z_axis;
                                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                                        live.heap(40, self.cam.pos + flat * 7.0 + glam::Vec3::Y * 2.0);
+                                        live.heap(40, self.cam.pos.as_vec3() + flat * 7.0 + glam::Vec3::Y * 2.0);
                                         log::info!("a heap of 40 bodies, 7 m ahead");
                                     }
                                 }
@@ -1712,11 +1746,43 @@ impl ApplicationHandler for App {
                                     } else {
                                         self.before_vista = Some((self.cam.pos, self.cam.pitch));
                                         let p = self.cam.pos;
-                                        let g = (self.cfg.ground)(p.x as f64, p.z as f64) as f32;
+                                        let g = (self.cfg.ground)(p.x, p.z);
                                         self.cam.pos.y = g + 4600.0;
                                         self.cam.pitch = (-6f32).to_radians();
                                         log::info!("vista: 4600 m over the ground (V to return)");
                                     }
+                                }
+                                KeyCode::KeyN => {
+                                    // The detailed tree's window moved a
+                                    // shift cell (4,096 m) with the camera
+                                    // where it is: east, back, south, back,
+                                    // down, back, by turns. Nothing is to
+                                    // be seen of it. (A window that follows
+                                    // the camera comes back by itself if
+                                    // the move leaves the camera more than
+                                    // three quarters of a cell from its
+                                    // middle: two moves, as little to be
+                                    // seen.)
+                                    const TURNS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0], [0, 1, 0]];
+                                    let by = TURNS[self.shift_turn % TURNS.len()];
+                                    self.shift_turn += 1;
+                                    if let Some(live) = self.live.as_ref() {
+                                        live.streamer().shift(0, by);
+                                        log::info!("the detailed tree's window asked to move {by:?} shift cells (it stands at {:?})", live.streamer().corner(0));
+                                    }
+                                }
+                                KeyCode::KeyP => {
+                                    // A shift cell on, the way the camera
+                                    // faces, as high over the ground as it
+                                    // is: the windows follow a camera that
+                                    // jumps as one that flies.
+                                    let ahead = self.cam.basis().z_axis;
+                                    let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero().as_dvec3();
+                                    let p = self.cam.pos;
+                                    let over = p.y - (self.cfg.ground)(p.x, p.z);
+                                    self.cam.pos += flat * 4096.0;
+                                    self.cam.pos.y = (self.cfg.ground)(self.cam.pos.x, self.cam.pos.z) + over;
+                                    log::info!("4,096 m on: at {:.1},{:.1},{:.1}", self.cam.pos.x, self.cam.pos.y, self.cam.pos.z);
                                 }
                                 KeyCode::KeyE => {
                                     // How much of the image is traced each
@@ -1938,7 +2004,7 @@ impl ApplicationHandler for App {
                         .iter()
                         .map(|(c, clr)| {
                             format!(
-                                "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                                "{:016x} {:016x} {:016x} {:08x} {:08x} {:08x}",
                                 c.pos.x.to_bits(),
                                 c.pos.y.to_bits(),
                                 c.pos.z.to_bits(),

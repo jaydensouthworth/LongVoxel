@@ -241,6 +241,20 @@ impl SoftBody {
         b
     }
 
+    /// Place or restore a soft body without stepping time. Both render poses
+    /// start at the new points, including when the editor is paused.
+    pub fn place_points(&mut self, mut place: impl FnMut(usize, DVec3) -> DVec3) {
+        for (i, point) in self.points.iter_mut().enumerate() {
+            point.pos = place(i, point.pos);
+            point.prev = point.pos;
+        }
+        for k in 0..self.pieces.len() {
+            let pose = self.pose_of(k);
+            self.pieces[k].prev = pose;
+            self.pieces[k].cur = pose;
+        }
+    }
+
     /// Where a piece is and how it is turned, as its points now are.
     fn pose_of(&self, k: usize) -> Pose {
         let p = &self.pieces[k];
@@ -421,12 +435,13 @@ fn extract(world: &mut World) {
         return;
     }
     let mut out = world.resource_mut::<SnapshotOut>();
+    let ids = world.try_read::<voxel_ecs::id::Id>();
     for (e, body) in soft.iter() {
+        let scene = ids.as_ref().and_then(|ids| ids.get(e)).map_or(0, |id| id.0);
         for (k, piece) in body.pieces.iter().enumerate() {
             out.0.bodies.push(BodyPose {
                 id: 0x2000_0000 | (e.index << 11) | (k as u32 & 0x7FF),
-                // (no soft thing is a scene's thing yet: `BodyPose::scene`)
-                scene: 0,
+                scene,
                 model: body.model,
                 prev: piece.prev,
                 cur: piece.cur,

@@ -38,7 +38,13 @@ void main() {
     float y = -1e30;
     uint flags = LAND_VALID;
     if (hit.valid) {
-        y = pc.pos.y + from.y + dir.y * hit.t * VOXEL_M;
+        // (As a height of the world, not of the tree's window: it is
+        // kept for as long as its line is rained down, and a window
+        // that moved up or down a cell in that time would have every
+        // drop land a cell too high or too low until it was found
+        // again. The corner's height is a whole number of metres, and
+        // nothing with no window moved.)
+        y = pc.pos.y + from.y + dir.y * hit.t * VOXEL_M + float(pc.corner[0].y) * VOXEL_M;
         if (hit.clear) flags |= LAND_WATER;
     }
     landings[uint(d.cell.y) + i] = uvec2(floatBitsToUint(y), line | flags);

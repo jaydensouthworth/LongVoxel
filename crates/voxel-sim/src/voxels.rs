@@ -11,6 +11,26 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use voxel_engine::source::{RegionClass, VoxelSource};
 
+/// An inclusive voxel box edited outside the simulation. Invalidate the
+/// collision queries before waking bodies and waking water at its rim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoxelsChanged {
+    pub lo: [i64; 3],
+    pub hi: [i64; 3],
+}
+
+impl VoxelsChanged {
+    pub fn apply(self, world: &mut crate::ecs::World) {
+        if world.has_resource::<WorldVoxels>() {
+            crate::fluid::world_changed(world, self.lo, self.hi);
+        }
+        if world.try_read::<crate::soft::SoftBody>().is_some_and(|bodies| !bodies.is_empty()) {
+            crate::soft::wake_near(world, self.lo, self.hi);
+        }
+        crate::gas::world_changed(world, self.lo, self.hi);
+    }
+}
+
 /// Edge of a chunk, voxels.
 pub const CHUNK: i64 = 16;
 

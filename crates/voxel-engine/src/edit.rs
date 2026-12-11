@@ -15,6 +15,9 @@
 //! been taken away is empty; one that has had a voxel put into it is
 //! filled.
 
+mod far;
+pub use far::{EditGrid, FarEdits};
+
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
 use std::collections::{HashMap, HashSet};
 
@@ -48,7 +51,7 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 pub type Keyed = std::hash::BuildHasherDefault<KeyHasher>;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Edge of the blocks edits are kept in, voxels.
@@ -207,6 +210,49 @@ impl Op {
         p[1] <= self.top && self.shape.holds(p)
     }
 
+    /// Actual voxel extent, including the cap of a partially raised fill.
+    fn written_bounds(&self) -> Option<([i64; 3], [i64; 3])> {
+        let (mut lo, mut hi) = (self.lo, self.hi);
+        hi[1] = hi[1].min(self.top);
+        if (0..3).any(|a| hi[a] < lo[a]) {
+            return None;
+        }
+        if let Shape::Ball { c, .. } = self.shape {
+            // On each axis the extreme attainable voxel has the other two
+            // coordinates nearest the centre (within the height cap).
+            let nearest = [0, 1, 2].map(|a| (c[a].floor() as i64).clamp(lo[a], hi[a]));
+            if !self.shape.holds(nearest) {
+                return None;
+            }
+            for a in 0..3 {
+                let inside = |v| {
+                    let mut p = nearest;
+                    p[a] = v;
+                    self.shape.holds(p)
+                };
+                let mut far = nearest[a];
+                while lo[a] < far {
+                    let mid = lo[a] + (far - lo[a]) / 2;
+                    if inside(mid) {
+                        far = mid;
+                    } else {
+                        lo[a] = mid + 1;
+                    }
+                }
+                let mut near = nearest[a];
+                while near < hi[a] {
+                    let mid = hi[a] - (hi[a] - near) / 2;
+                    if inside(mid) {
+                        near = mid;
+                    } else {
+                        hi[a] = mid - 1;
+                    }
+                }
+            }
+        }
+        Some((lo, hi))
+    }
+
     fn cover(&self, lo: [i64; 3], hi: [i64; 3]) -> Cover {
         if lo[1] > self.top {
             Cover::None
@@ -266,6 +312,17 @@ fn level_of(size: i64) -> Option<usize> {
     None
 }
 
+/// Index cells overlapped by the inclusive world-space box. A window
+/// slides in sixteenths of its size, so its upper levels can straddle
+/// the boundaries of the absolute edit index.
+fn cells_in(lo: [i64; 3], hi: [i64; 3], unit: i64) -> impl Iterator<Item = [i64; 3]> {
+    let lo = lo.map(|v| v.div_euclid(unit));
+    let hi = hi.map(|v| v.div_euclid(unit));
+    (lo[2]..=hi[2]).flat_map(move |z| {
+        (lo[1]..=hi[1]).flat_map(move |y| (lo[0]..=hi[0]).map(move |x| [x, y, z]))
+    })
+}
+
 /// What has been done to a box of voxels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Touch {
@@ -302,14 +359,80 @@ impl EditLayer {
         }
     }
 
+    /// The far and detailed grids need not line up. Look in the sparse
+    /// index at a scale at which this box covers at most eight buckets.
+    fn indexed_box(&self, (lo, hi): ([i64; 3], [i64; 3]), puts: bool) -> bool {
+        if self.chunks.is_empty() {
+            return false;
+        }
+        let span = (0..3).map(|a| hi[a].abs_diff(lo[a])).max().unwrap();
+        let mut unit = CHUNK;
+        let mut level = 0;
+        while level + 1 < LEVELS && (unit as u64) <= span {
+            unit *= 4;
+            level += 1;
+        }
+        let from = lo.map(|v| v.div_euclid(unit));
+        let to = hi.map(|v| v.div_euclid(unit));
+        if (0..3).any(|a| to[a] - from[a] > 1) {
+            let inside = |p: &[i64; 3]| (0..3).all(|a| from[a] <= p[a] && p[a] <= to[a]);
+            return if puts { self.put[level].keys().any(inside) } else { self.index[level].iter().any(inside) };
+        }
+        cells_in(lo, hi, unit).any(|p| {
+            if puts { self.put[level].contains_key(&p) } else { self.index[level].contains(&p) }
+        })
+    }
+
+    /// Find a solid voxel in this exact box, regardless of alignment. The
+    /// index skips empty space; a boundary chunk checks only its own rows.
+    fn added_in(&self, bounds @ (lo, hi): ([i64; 3], [i64; 3])) -> Option<u8> {
+        if !self.indexed_box(bounds, true) {
+            return None;
+        }
+        let kl = lo.map(|v| v.div_euclid(CHUNK));
+        let kh = hi.map(|v| v.div_euclid(CHUNK));
+        if kl == kh {
+            let chunk = self.chunks.get(&kl)?;
+            let low = lo.map(|v| v.rem_euclid(CHUNK) as usize);
+            let high = hi.map(|v| v.rem_euclid(CHUNK) as usize);
+            let xs = (u16::MAX << low[0]) & (u16::MAX >> (15 - high[0]));
+            for z in low[2]..=high[2] {
+                for y in low[1]..=high[1] {
+                    let row = y + 16 * z;
+                    let mut bits = chunk.set[row] & xs;
+                    while bits != 0 {
+                        let x = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let m = chunk.mat(x + 16 * row);
+                        if m != 0 {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        // Split the longest axis at a chunk edge, checking the lower half
+        // first. Each half rejects itself with the sparse index.
+        let a = (0..3).rev().max_by_key(|&a| kh[a] - kl[a]).unwrap();
+        let split = (kl[a] + (kh[a] - kl[a]) / 2 + 1) * CHUNK;
+        let mut lower_hi = hi;
+        lower_hi[a] = split - 1;
+        let mut upper_lo = lo;
+        upper_lo[a] = split;
+        self.added_in((lo, lower_hi)).or_else(|| self.added_in((upper_lo, hi)))
+    }
+
     /// What a voxel put in one by one somewhere in the cube at `origin`
-    /// is made of, if there is one (`size`: 16 * 4^n voxels, the cube
-    /// aligned to it): of those in it, the first by where it is - the
+    /// is made of, if there is one (`size`: 16 * 4^n voxels): of those in it, the first by where it is - the
     /// lowest block of each smaller size in z, then y, then x, and in its
     /// chunk the first voxel likewise. (By where, and not by when it was
     /// put: the same layer answers the same.)
     pub fn put_in(&self, origin: [i64; 3], size: i64) -> Option<u8> {
         let mut l = level_of(size)?;
+        if origin.iter().any(|v| v.rem_euclid(size) != 0) {
+            return self.added_in((origin, origin.map(|v| v + size - 1)));
+        }
         let mut k = origin.map(|v| v.div_euclid(size));
         if !self.put[l].contains_key(&k) {
             return None;
@@ -393,7 +516,7 @@ impl EditLayer {
         for l in 0..LEVELS {
             if !self.op_level[l].is_empty() {
                 let (kl, kh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
-                let blocks = (0..3).map(|a| kh[a] - kl[a] + 1).product::<i64>();
+                let blocks = (0..3).map(|a| (kh[a] - kl[a] + 1).min(9)).product::<i64>();
                 let mut take = |i: u32| {
                     let op = &self.ops[i as usize];
                     if !op.dead && (0..3).all(|a| hi[a] >= op.lo[a] && lo[a] <= op.hi[a]) {
@@ -439,25 +562,29 @@ impl EditLayer {
         self.op_at(p)
     }
 
-    /// Of the voxels of the cube at `origin` (an aligned one, `size` a
-    /// power of four up to 16): how many have been changed one by one to
-    /// something, how many to nothing, and one of the somethings.
+    /// Count positive and empty individual edits in a cube up to a chunk
+    /// across. Return one positive material if present.
     fn count(&self, origin: [i64; 3], size: i64) -> (u32, u32, u8) {
-        let Some(chunk) = self.chunks.get(&origin.map(|v| v.div_euclid(CHUNK))) else { return (0, 0, 0) };
-        let l = origin.map(|v| v.rem_euclid(CHUNK) as usize);
-        let s = size as usize;
+        let hi = origin.map(|v| v + size - 1);
         let (mut some, mut none, mut which) = (0, 0, 0u8);
-        for z in l[2]..l[2] + s {
-            for y in l[1]..l[1] + s {
-                let mut row = (chunk.set[y + 16 * z] >> l[0]) & (((1u32 << s) - 1) as u16);
-                while row != 0 {
-                    let x = l[0] + row.trailing_zeros() as usize;
-                    row &= row - 1;
-                    match chunk.mat(x + 16 * (y + 16 * z)) {
-                        0 => none += 1,
-                        m => {
-                            some += 1;
-                            which = m;
+        for key in cells_in(origin, hi, CHUNK) {
+            let Some(chunk) = self.chunks.get(&key) else { continue };
+            let base = key.map(|v| v * CHUNK);
+            let lo = [0, 1, 2].map(|a| (origin[a] - base[a]).max(0) as usize);
+            let end = [0, 1, 2].map(|a| (hi[a] - base[a] + 1).min(CHUNK) as usize);
+            let x_mask = ((1u32 << end[0]) - (1u32 << lo[0])) as u16;
+            for z in lo[2]..end[2] {
+                for y in lo[1]..end[1] {
+                    let mut row = chunk.set[y + 16 * z] & x_mask;
+                    while row != 0 {
+                        let x = row.trailing_zeros() as usize;
+                        row &= row - 1;
+                        match chunk.mat(x + 16 * (y + 16 * z)) {
+                            0 => none += 1,
+                            m => {
+                                some += 1;
+                                which = m;
+                            }
                         }
                     }
                 }
@@ -582,7 +709,7 @@ impl EditLayer {
     }
 
     /// Has any voxel of the cube at `origin` been changed by itself?
-    /// (`size`: a power of four, the cube aligned to it.)
+    /// (`size` is a power of four.)
     fn voxels_in(&self, origin: [i64; 3], size: i64) -> bool {
         if self.chunks.is_empty() {
             return false;
@@ -591,14 +718,11 @@ impl EditLayer {
             let (some, none, _) = self.count(origin, size);
             return some + none > 0;
         }
-        match level_of(size) {
-            Some(l) => self.index[l].contains(&origin.map(|v| v.div_euclid(size))),
-            None => true, // (larger than is noted, or no such block: assume so)
-        }
+        self.indexed_box((origin, origin.map(|v| v + size - 1)), false)
     }
 
     /// What has been done to the cube at `origin` (`size`: a power of
-    /// four, the cube aligned to it).
+    /// four).
     fn touch(&self, origin: [i64; 3], size: i64) -> Touch {
         if self.voxels_in(origin, size) {
             return Touch::Some;
@@ -640,15 +764,10 @@ impl EditLayer {
         let unit = size.max(CHUNK);
         if !self.chunks.is_empty() {
             let Some(l) = level_of(unit) else { return true };
-            let k = origin.map(|v| v.div_euclid(unit));
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if self.index[l].contains(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                            return true;
-                        }
-                    }
-                }
+            let lo = origin.map(|v| v - unit);
+            let hi = origin.map(|v| v + size - 1 + unit);
+            if cells_in(lo, hi, unit).any(|k| self.index[l].contains(&k)) {
+                return true;
             }
         }
         if self.op_bounds.is_some() {
@@ -846,6 +965,28 @@ impl EditLayer {
         self.fill(Shape::Ball { c: centre, r: radius }, mat)
     }
 
+    /// Inclusive bounds of the changes still present, in coordinate order.
+    /// Each sparse chunk contributes only its written extent. Kept shapes
+    /// contribute a box each, however far they reach.
+    fn regions(&self) -> Vec<([i64; 3], [i64; 3])> {
+        let mut regions = Vec::with_capacity(self.chunks.len() + self.ops.len());
+        for (key, chunk) in &self.chunks {
+            let (mut lo, mut hi) = ([CHUNK; 3], [-1; 3]);
+            for (i, &row) in chunk.set.iter().enumerate().filter(|(_, row)| **row != 0) {
+                let (y, z) = (i as i64 % CHUNK, i as i64 / CHUNK);
+                lo = [lo[0].min(row.trailing_zeros() as i64), lo[1].min(y), lo[2].min(z)];
+                hi = [hi[0].max(15 - row.leading_zeros() as i64), hi[1].max(y), hi[2].max(z)];
+            }
+            if hi[0] >= 0 {
+                regions.push(([0, 1, 2].map(|a| key[a] * CHUNK + lo[a]), [0, 1, 2].map(|a| key[a] * CHUNK + hi[a])));
+            }
+        }
+        regions.extend(self.ops.iter().filter(|op| !op.dead).filter_map(Op::written_bounds));
+        regions.sort_unstable();
+        regions.dedup();
+        regions
+    }
+
     /// How much there is of it: voxels changed one by one are kept in
     /// this many blocks (of which this many hold more than one thing),
     /// and this many shapes.
@@ -864,6 +1005,9 @@ pub struct Edited {
     layer: RwLock<EditLayer>,
     /// (so that a world with no edits pays nothing for the asking)
     any: AtomicBool,
+    /// A play handle wakes its stream on the first edit. The generation
+    /// keeps a late worker from waking a later session.
+    session: Option<(u64, Arc<AtomicU64>)>,
     /// Changes that are afoot (see [`Edited::begin`]): which, and the
     /// box of each.
     afoot: std::sync::Mutex<(u64, Vec<(u64, [i64; 3], [i64; 3])>)>,
@@ -875,6 +1019,7 @@ impl Edited {
             inner,
             layer: RwLock::new(EditLayer::default()),
             any: AtomicBool::new(false),
+            session: None,
             afoot: std::sync::Mutex::new((0, Vec::new())),
         }
     }
@@ -915,7 +1060,19 @@ impl Edited {
     pub fn edit<R>(&self, f: impl FnOnce(&mut EditLayer) -> R) -> R {
         let mut layer = self.layer.write().unwrap();
         let r = f(&mut layer);
-        self.any.store(!layer.is_empty(), Ordering::Release);
+        let any = !layer.is_empty();
+        if let Some((id, active)) = &self.session {
+            let was = self.any.load(Ordering::Relaxed);
+            if was != any {
+                let _ = active.compare_exchange(
+                    id | u64::from(was),
+                    id | u64::from(any),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        self.any.store(any, Ordering::Release);
         r
     }
 
@@ -1123,9 +1280,185 @@ impl VoxelSource for Edited {
     }
 }
 
+/// A streaming source held across Play and Stop. A play handle writes
+/// its own layer over the authored voxels. Once detached, outstanding
+/// references to that session can only change their private world.
+pub struct SessionVoxels {
+    authored: Arc<Edited>,
+    session: RwLock<Option<Arc<Edited>>>,
+    /// A generation counter, with bit zero set when the session holds edits.
+    /// Clean streaming needs neither a lock nor an extra sampled layer.
+    active: Arc<AtomicU64>,
+}
+
+impl SessionVoxels {
+    pub fn new(ground: Arc<dyn VoxelSource + Send + Sync>) -> Self {
+        Self {
+            authored: Arc::new(Edited::new(ground)),
+            session: RwLock::new(None),
+            active: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Begin a fresh session over the authored edits.
+    pub fn begin(&self) {
+        let mut slot = self.session.write().unwrap();
+        assert!(slot.is_none());
+        let id = self.active.load(Ordering::Relaxed) + 2;
+        let mut edits = Edited::new(self.authored.clone());
+        edits.session = Some((id, self.active.clone()));
+        *slot = Some(Arc::new(edits));
+        self.active.store(id, Ordering::Release);
+    }
+
+    /// The handle for new writers, both in edit mode and during play.
+    pub fn edits(&self) -> Arc<Edited> {
+        self.session.read().unwrap().as_ref().unwrap_or(&self.authored).clone()
+    }
+
+    /// Drop the session from the stream and return its changed regions,
+    /// before the streaming halo added by `Edited::reach`.
+    pub fn end(&self) -> Vec<([i64; 3], [i64; 3])> {
+        let retired = {
+            let mut slot = self.session.write().unwrap();
+            let Some(ended) = slot.take() else { return Vec::new() };
+            ended.edit(|layer| {
+                let generation = self.active.load(Ordering::Relaxed) & !1;
+                self.active.store(generation + 2, Ordering::Release);
+                std::mem::take(layer)
+            })
+        };
+        retired.regions()
+    }
+
+    /// A tree made through this source would contain authored or play edits.
+    pub fn has_edits(&self) -> bool {
+        self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0
+    }
+
+    #[inline]
+    fn sample<T>(&self, sample: impl FnOnce(&Edited) -> T) -> T {
+        if self.active.load(Ordering::Acquire) & 1 == 0 {
+            return sample(&self.authored);
+        }
+        let slot = self.session.read().unwrap();
+        sample(slot.as_ref().unwrap_or(&self.authored))
+    }
+}
+
+impl VoxelSource for SessionVoxels {
+    fn instance_block(&self) -> i64 {
+        self.authored.instance_block()
+    }
+
+    fn prefabs(&self) -> Vec<Arc<dyn Prefab>> {
+        self.authored.prefabs()
+    }
+
+    fn instance_at(&self, o: [i64; 3]) -> Option<InstanceRef> {
+        self.sample(|s| s.instance_at(o))
+    }
+
+    fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
+        self.sample(|s| s.classify(o, size))
+    }
+
+    fn child_mask(&self, o: [i64; 3], size: i64) -> u64 {
+        self.sample(|s| s.child_mask(o, size))
+    }
+
+    fn kept_empty(&self, o: [i64; 3], size: i64) -> bool {
+        self.authored.kept_empty(o, size)
+    }
+
+    fn kept_slots(&self, o: [i64; 3], size: i64) -> u64 {
+        self.authored.kept_slots(o, size)
+    }
+
+    fn keeps_from(&self) -> i64 {
+        self.authored.keeps_from()
+    }
+
+    fn keeps_to(&self) -> i64 {
+        self.authored.keeps_to()
+    }
+
+    fn grounded(&self, o: [i64; 3]) -> u64 {
+        self.sample(|s| s.grounded(o))
+    }
+
+    fn buried(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
+        self.sample(|s| s.buried(o, cell, mats))
+    }
+
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
+        self.sample(|s| s.sample_block(o, cell, mats, normal))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_follows_play_and_stop_while_old_writers_stay_in_their_session() {
+        let stream = SessionVoxels::new(Arc::new(Ground));
+        let at = [0, 4, 0];
+        let seen = || {
+            let mut mats = [0; 64];
+            let mask = stream.sample_block(at, 1, &mut mats, &mut [0.0; 3]);
+            if mask & 1 != 0 { mats[0] } else { 0 }
+        };
+        let authored = stream.edits();
+        authored.edit(|layer| layer.set(at, 8));
+        stream.begin();
+        let first = stream.edits();
+        assert_eq!(first.voxel(at), 8);
+        first.edit(|layer| layer.set(at, 0));
+        assert_eq!((seen(), authored.voxel(at)), (0, 8));
+        assert_eq!(stream.end(), [(at, at)]);
+        assert_eq!(seen(), 8);
+        assert!(first.read(EditLayer::is_empty));
+        assert!(Arc::ptr_eq(&authored, &stream.edits()));
+
+        stream.begin();
+        let never_used = stream.edits();
+        assert!(stream.end().is_empty());
+        stream.begin();
+        let next = stream.edits();
+        // Both an old writer and a worker making its very first edit late.
+        first.edit(|layer| layer.set(at, 4));
+        never_used.edit(|layer| layer.set(at, 7));
+        assert_eq!(stream.active.load(Ordering::Relaxed) & 1, 0);
+        assert_eq!(seen(), 8);
+        next.edit(|layer| layer.set(at, 6));
+        assert_eq!((seen(), authored.voxel(at)), (6, 8));
+        assert_eq!(stream.end(), [(at, at)]);
+        assert_eq!(seen(), 8);
+    }
+
+    #[test]
+    fn stop_bounds_are_local_sorted_and_follow_the_waterline_in_a_kept_shape() {
+        let stream = SessionVoxels::new(Arc::new(Ground));
+        stream.begin();
+        stream.edits().edit(|layer| {
+            layer.set([4097, 60, -1], 1);
+            layer.set([-3, 6, 8], 1);
+            layer.set([-8, 5, 10], 0);
+            layer.fill(Shape::Box { lo: [-400; 3], hi: [-300; 3] }, 1);
+            layer.fill(Shape::Box { lo: [-410; 3], hi: [-280; 3] }, 0);
+            layer.fill_from_below(Shape::Box { lo: [500; 3], hi: [800; 3] }, 2);
+            let lake = layer.fill_from_below(Shape::Ball { c: [200.5; 3], r: 100.0 }, 4);
+            layer.raise(lake, 120);
+        });
+        assert_eq!(stream.end(), [
+            ([-410; 3], [-280; 3]),
+            ([-8, 5, 8], [-3, 6, 10]),
+            ([140, 100, 140], [260, 120, 260]),
+            ([4097, 60, -1], [4097, 60, -1]),
+        ]);
+        assert!(!stream.has_edits());
+    }
 
     /// Stone below voxel height 0.
     struct Ground;
@@ -1182,6 +1515,27 @@ mod tests {
                 }
             }
             mask
+        }
+    }
+
+    #[test]
+    fn edit_queries_follow_a_shifted_window_across_index_cells() {
+        for start in [-96, 96] {
+            let origin = [start; 3];
+            let mut edits = EditLayer::default();
+            let outside = origin.map(|v| v - 1);
+            edits.set(outside, 3);
+            assert_eq!(edits.put_in(origin, 64), None);
+            let inside = origin.map(|v| v + 63);
+            edits.set(inside, 2);
+            assert!(edits.any_in(origin, 64));
+            assert_eq!(edits.put_in(origin, 64), Some(2));
+            let narrow = inside.map(|v| v - 6);
+            assert_eq!(edits.count(narrow, 16), (1, 0, 2));
+            edits.set(inside, 0);
+            assert_eq!(edits.put_in(origin, 64), None);
+            assert_eq!(edits.count(narrow, 16), (0, 1, 0));
+            assert!(edits.any_in(origin, 64));
         }
     }
 
