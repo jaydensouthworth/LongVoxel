@@ -1101,12 +1101,16 @@ impl TraceRenderer {
     /// available frame slot. Creating or growing a descriptor allocation
     /// waits for old submissions before replacing the binding.
     pub fn set_local_lights(&mut self, gpu: &mut Gpu, lights: &[crate::local_light::PointLight]) -> Result<()> {
-        let tree = crate::local_light::LightTree::build(lights)?;
-        if tree.len() == 0 && self.local_tree.len() == 0 { return Ok(()); }
-        let bytes = (tree.len() * size_of::<crate::local_light::GpuLightNode>()) as u64;
+        let update = self.local_tree.prepare(lights)?;
+        let node_count = update.node_count();
+        if node_count == 0 && self.local_tree.len() == 0 {
+            self.local_tree.apply(update);
+            return Ok(());
+        }
+        let bytes = node_count as u64 * size_of::<crate::local_light::GpuLightNode>() as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
-        if self.emissive_materials && tree.len() > 0 {
+        if self.emissive_materials && node_count > 0 {
             self.ensure_emission_cache(gpu)?;
         }
         if bytes > self.local_buffer.size / 2 {
@@ -1123,7 +1127,7 @@ impl TraceRenderer {
             }
             gpu.destroy_buffer(std::mem::replace(&mut self.local_buffer, buffer));
         }
-        self.local_tree = tree;
+        self.local_tree.apply(update);
         self.local_generation = self.local_generation.wrapping_add(1).max(1);
         self.local_uploaded = [None; 2];
         self.note_world_changed();
