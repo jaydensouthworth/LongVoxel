@@ -140,3 +140,52 @@ and translated fixture used `--no-ts`. The signed fixture is
 applied to the camera and every placed entity. Independent recompilation
 matched all 29 shader modules in the timed production executable and all
 31 in the direct-presentation trial. [Release shader verification](README.md#verify-the-release-shaders)
+
+## Same-adapter and cross-adapter flights
+
+Revision `09e5d25` passed the independent check of all 29 release shaders.
+These flights used the 2560×1440 fullscreen command above, the same cached
+world, native Wayland, six workers and the private 500 Hz compositor. The
+GPU rendering Alpine was the RTX 2080 SUPER throughout. The first four
+flights used the AMD adapter for the compositor. The remaining flights ran
+the compositor on the RTX card. This is a controlled virtual display, so
+the results should be checked again on a physical display.
+
+The default adaptive setting targets 280 fps. Fixed quarter uses
+`--quarter` and full uses `--no-cb`. Each row includes every measured wall
+interval after the three-second warmup. GPU pass times exclude setup and
+the output copy. The 1% low is 1,000 divided by the wall time in ms at
+zero-based sorted index `floor(0.99 × frames)`.
+
+| Compositor | Measured s | Rate | Frames | Avg fps | Trace p99 ms | GPU passes p99 ms | Wall p99 ms | 1% low fps | Over 4 ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AMD | 12 | Adaptive | 3,331 | 277.5 | 1.936 | 2.910 | 4.995 | 200.21 | 13.72% |
+| AMD | 12 | Quarter | 2,511 | 209.2 | 3.185 | 4.447 | 6.575 | 152.10 | 99.84% |
+| AMD | 12 | Quarter | 2,522 | 210.0 | 3.134 | 4.378 | 6.670 | 149.93 | 99.80% |
+| AMD | 12 | Adaptive | 3,304 | 275.3 | 2.096 | 3.077 | 5.174 | 193.27 | 15.44% |
+| NVIDIA | 12 | Adaptive | 5,904 | 491.9 | 1.522 | 2.569 | 3.219 | 310.62 | 0.10% |
+| NVIDIA | 12 | Quarter | 3,646 | 303.8 | 2.441 | 3.903 | 4.708 | 212.39 | 8.91% |
+| NVIDIA | 12 | Adaptive | 5,883 | 490.2 | 1.667 | 2.619 | 3.207 | 311.80 | 0.10% |
+| NVIDIA | 12 | Quarter | 3,640 | 303.3 | 2.477 | 3.967 | 4.719 | 211.90 | 8.74% |
+| NVIDIA | 12 | Adaptive | 5,800 | 483.3 | 1.778 | 2.672 | 3.345 | 298.92 | 0.29% |
+| NVIDIA | 40 | Quarter | 12,049 | 301.2 | 2.617 | 3.946 | 4.777 | 209.35 | 9.64% |
+| NVIDIA | 40 | Full | 5,635 | 140.8 | 7.154 | 8.942 | 9.613 | 104.03 | 100.00% |
+| NVIDIA | 40 | Full | 5,622 | 140.5 | 7.395 | 9.286 | 10.067 | 99.33 | 100.00% |
+| NVIDIA | 40 | Quarter | 12,045 | 301.1 | 2.667 | 3.948 | 4.772 | 209.54 | 9.17% |
+| NVIDIA | 40 | Adaptive | 19,751 | 493.8 | 1.356 | 2.497 | 3.245 | 308.19 | 0.12% |
+| NVIDIA | 40 | Adaptive | 19,571 | 489.2 | 1.352 | 2.513 | 3.266 | 306.21 | 0.12% |
+
+The adaptive setting met the 250 fps floor only in the same-adapter
+flights. In the two 40-second flights it traced one sixteenth of pixels
+on 94% of frames and one eighth on 6%. The corresponding share at one
+sixteenth was 81–82% for the shorter same-adapter flights and 78% for
+both cross-adapter flights. At full rate the ordinary pattern-ray walk
+alone took 6.138 and 6.249 ms p99. It exceeded the entire 4 ms frame
+budget at the median as well.
+
+Gamescope 3.16.23 on NVIDIA exited with signal 11 during shutdown after
+the viewer wrote its final report. From the first NVIDIA quarter-rate
+flight onward a separate wrapper recorded viewer exit status 0 before
+the compositor closed. The first NVIDIA flight has a full capture and
+summary but lacks the separate exit record. The subsequent two 12-second
+adaptive repeats and both 40-second repeats include it.
