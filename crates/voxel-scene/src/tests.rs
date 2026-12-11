@@ -1422,3 +1422,37 @@ fn removing_the_yards_support_releases_the_sleeping_crate() {
     let lowered = sim.world.get::<voxel_sim::physics::Pose>(body).unwrap().pos.y;
     assert!((32.3..32.5).contains(&lowered), "crate on the ground at {lowered} m");
 }
+
+#[test]
+fn overridden_model_and_edit_store_paths_resolve_beside_the_field() {
+    use voxel_engine::place::VoxelModel;
+
+    let scratch = Scratch::new("overridden-paths");
+    let weak = yard_text().replace("role: Scene", "role: Defs")
+        .replace(r#""props": (is: Placed(by: List)),"#,
+            r#""props": (is: Placed(by: List)), "sculpt": (is: Edits(store: "ground.edits")),"#);
+    let base = scratch.file("terrain/base.defs.ron", &weak);
+    let root = scratch.file("room.scene.ron", r#"
+        (format: 1, name: "room", role: Scene, layers: [File("terrain/base.defs.ron")],
+         over: (defs: {
+            "model": {"yard:post": (from: File("post.lvm"))},
+            "layer": {"sculpt": (is: Edits(store: "ground.edits"))},
+         }))
+    "#);
+    let reg = Registry::core();
+    let yard = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap().scene("yard");
+    let palette = Scene::read(&yard, &reg, &Overrides::default()).unwrap();
+    let model = VoxelModel::from_voxels([1; 3], 16, vec![palette.materials().id("stone").unwrap()]).unwrap().with_pivot([0.; 3]).unwrap();
+    model.write_lvm(palette.materials(), std::fs::File::create(scratch.0.join("post.lvm")).unwrap()).unwrap();
+    let mut scene = Scene::read(&root, &reg, &Overrides::default()).unwrap();
+    let source = scene.edit_layer("sculpt").unwrap();
+    // Unchanged model and ground fields are still written by the weak file.
+    assert_eq!(scene.stage().def_field_written_in("layer", "ground", "is"), Some(base.as_path()));
+    assert_eq!(scene.stage().def_defined_in("model", "yard:post"), Some(base.as_path()));
+    assert_eq!(scene.stage().def_field_written_in("model", "yard:post", "from"), Some(root.as_path()));
+    assert_eq!(source.voxel([515*16, 32*16, 507*16]), scene.materials().id("stone").unwrap());
+    source.edit(|l| l.set([0, 700, 0], 3));
+    scene.save().unwrap();
+    assert!(scratch.0.join("ground.edits/shapes.ron").is_file());
+    assert!(!scratch.0.join("terrain/ground.edits").exists());
+}

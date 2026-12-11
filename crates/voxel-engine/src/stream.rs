@@ -1072,6 +1072,7 @@ impl Streamer {
             content,
             offsets,
             trees: Arc::new(trees),
+            palette: Palette::new(&init.registry),
             registry: Arc::new(init.registry),
             flying: Default::default(),
             sends: 0,
@@ -1434,13 +1435,22 @@ fn sampled_cell(n: &GpuNode, size: i64) -> Option<i64> {
 /// a build writes. No ray takes a node of the top two levels whole, and
 /// `compare_trees` holds an interior node to its kind alone.)
 fn summed(kids: &[GpuNode], normals: &[u16], mask: u64) -> (u32, u16) {
-    let (mut acc, mut nsum) = ([0f32; 3], [0f32; 3]);
+    summed_with(kids, normals, mask, |n| meta_avg(n.meta))
+}
+
+/// Only the uppermost opaque cell in each column contributes to its colour.
+fn visible_colour(kids: &[GpuNode], mask: u64, colour: impl Fn(&GpuNode) -> [f32; 3]) -> Option<[f32; 3]> {
+    top_mean(mask, |bit| {
+        let rank = (mask & ((1u64 << bit) - 1)).count_ones() as usize;
+        let k = &kids[rank];
+        (k.meta & (2 << 24) == 0).then(|| colour(k))
+    })
+}
+
+fn summed_with(kids: &[GpuNode], normals: &[u16], mask: u64, colour: impl Fn(&GpuNode) -> [f32; 3]) -> (u32, u16) {
+    let mut nsum = [0f32; 3];
     let (mut foliage, mut clear, mut clear_mat) = (0u32, 0u32, 0u8);
-    let mut shown = [None::<[f32; 3]>; 64];
-    let mut left = mask;
     for (k, n) in kids.iter().zip(normals) {
-        let bit = left.trailing_zeros() as usize;
-        left &= left - 1;
         // (bit 24: mostly foliage; bit 25: mostly transparent, and then
         // the colour's low byte, or a solid block's `base`, is the
         // material that is - see world.rs)
@@ -1451,12 +1461,6 @@ fn summed(kids: &[GpuNode], normals: &[u16], mask: u64) -> (u32, u16) {
             if m != 0 || clear_mat == 0 {
                 clear_mat = m;
             }
-        } else {
-            let a = meta_avg(k.meta);
-            for c in 0..3 {
-                acc[c] += a[c];
-            }
-            shown[bit] = Some(a);
         }
         let d = oct_decode(*n);
         for c in 0..3 {
@@ -1466,16 +1470,69 @@ fn summed(kids: &[GpuNode], normals: &[u16], mask: u64) -> (u32, u16) {
     }
     let n = kids.len() as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
-    let opaque = (n - clear as f32).max(1.0);
     let avg = if mostly_clear {
         let v = clear_mat as f32 / 255.0;
         [v * v, 0.0, 0.0]
     } else {
-        top_mean(mask, |bit| shown[bit]).unwrap_or(acc.map(|a| a / opaque))
+        visible_colour(kids, mask, colour).unwrap_or([0.0; 3])
     };
     let class = (foliage as f32 * 2.0 > n) as u8 | (mostly_clear as u8) << 1;
     let len = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2]).sqrt().max(1e-6);
     (meta_of(avg, 0, class, 0), oct_encode(nsum.map(|v| v / len)))
+}
+
+/// Recover a material's original linear albedo from a packed colour where
+/// the registry defines one unambiguous answer. Mixed colours can fall
+/// between the encoded values of their children, particularly a sparse
+/// model over a flat ground material.
+struct Palette(HashMap<u32, [f32; 3]>);
+
+impl Palette {
+    fn new(registry: &MaterialRegistry) -> Self {
+        let mut colours = HashMap::new();
+        for id in 1..registry.len() {
+            let id = id as u8;
+            if registry.name(id).is_empty() || registry.is_transparent(id) {
+                continue;
+            }
+            let a = registry.albedo(id);
+            let key = meta_of(a, 0, 0, 0);
+            colours.entry(key).and_modify(|old| {
+                if *old != a { *old = meta_avg(key); }
+            }).or_insert(a);
+        }
+        Self(colours)
+    }
+
+    fn stored(&self, node: &GpuNode) -> [f32; 3] {
+        self.0.get(&(node.meta & 0x00ff_ffff)).copied().unwrap_or_else(|| meta_avg(node.meta))
+    }
+
+    fn child_colour(&self, nodes: &[GpuNode], node: &GpuNode, links: &std::ops::Range<u32>) -> [f32; 3] {
+        // The builder uses the packed value of a link to a prefab as-is.
+        if is_link(node, links) { return meta_avg(node.meta); }
+        if let Some(&colour) = self.0.get(&(node.meta & 0x00ff_ffff)) {
+            return colour;
+        }
+        if is_inner(node) {
+            // Look through the child's packed mean to the surface that
+            // made it. This uses at most sixteen grandchildren, even if
+            // the subtree covers kilometres.
+            let mask = mask_of(node);
+            let base = node.base as usize;
+            let kids = &nodes[base..base + mask.count_ones() as usize];
+            if let Some(colour) = visible_colour(kids, mask, |k| {
+                if is_link(k, links) { meta_avg(k.meta) } else { self.stored(k) }
+            }) {
+                // A child's own mean limits the linear values it could
+                // represent. Prefer it if its grandchildren disagree.
+                if meta_of(colour, 0, 0, 0) == node.meta & 0x00ff_ffff {
+                    return colour;
+                }
+            }
+        }
+        meta_avg(node.meta)
+    }
 }
 
 /// Path from a tree's root to the node covering exactly `(origin, size)`:
@@ -2023,6 +2080,7 @@ struct Worker {
     /// corner.
     offsets: Vec<[f64; 3]>,
     registry: Arc<MaterialRegistry>,
+    palette: Palette,
     gen_angle: f64,
     hysteresis: f64,
     /// What is being generated right now (see `run`): not handed out
@@ -4134,7 +4192,8 @@ impl Worker {
             let n = nodes[idx as usize];
             let mask = mask_of(&n);
             let range = n.base as usize..n.base as usize + mask.count_ones() as usize;
-            let (meta, normal) = summed(&nodes[range.clone()], &self.normals[range], mask);
+            let (meta, normal) = summed_with(&nodes[range.clone()], &self.normals[range], mask,
+                |k| self.palette.child_colour(nodes, k, &self.links));
             if n.meta != meta || self.normals[idx as usize] != normal {
                 nodes[idx as usize].meta = meta;
                 self.normals[idx as usize] = normal;

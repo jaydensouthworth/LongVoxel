@@ -144,3 +144,34 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 1% low. Both eighth-rate flights cleared it. This measures a single scene,
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
+
+The child-mask test and compact child rank in the ray traversal were
+compared on the same shots, tracing a fixed quarter of the image, with
+streaming and effects off. Two 1,200-frame Alpine flights at 40 m/s and
+300 simulated frames/s took 1.90/1.91 ms in trace before and 1.88/1.89 ms
+after choosing the mask half before shifting. Two ground strafes took
+1.47/1.48 ms before and 1.44/1.44 ms after. The 320-frame forest geometry
+pass gave a maximum RGB difference of 1/255 across the new and old builds,
+also seen when repeating the original. The flight's lit-image mean
+difference was 0.0221/255 across builds and 0.0228/255 between repeats of
+the original. These are headless RTX 2080 SUPER measurements at 2560×1440.
+
+## Yard edit layers
+
+`voxel-scene`'s ignored `time_one_and_two_nonempty_edit_layers` test measures a full CPU build of the shipped yard at generation angle 0.004, followed by three camera moves from the spawn to the pond, northeast and back. Each move drains streamer packets until settled. One case puts the pit and water shapes in the same file. The other stores the exact same shapes in separate nonempty layers. The test compares every initial node, material and packed normal byte and checks for streamer capacity misses.
+
+On the Ryzen 7 9800X3D, two runs with five samples per case after warm-up gave these elapsed times. The test alternated which case ran first. Other release builds shared the host during these measurements.
+
+| Nonempty edit layers | Full build median (range), ms | Three camera moves median (range), ms |
+| --- | ---: | ---: |
+| 1 | 240 (118–972) | 1,286 (1,279–2,526) |
+| 2 | 295 (113–1,173) | 1,341 (1,054–2,148) |
+
+The spread limits how precisely these runs isolate the second layer's overhead. In a separate run with the normal idle-priority streamer and unrestricted CPU affinity, the last three paired samples were 117.0–117.7 ms versus 115.9–118.0 ms for the build and 1,274–1,276 ms versus 1,267–1,272 ms for streaming. These times cover loading and streaming work across multiple frames.
+
+Reproduce the table inside `nix develop` on a Linux machine with CPUs 6 and 7 available. Run the command twice for ten timed samples of each configuration.
+
+```sh
+RAYON_NUM_THREADS=2 LV_GEN_THREADS=2 LV_NO_SCHED_IDLE=1 taskset -c 6,7 nice -n 10 \
+  cargo test --release -p voxel-scene --test yard_pond time_one_and_two_nonempty_edit_layers -- --ignored --nocapture
+```
