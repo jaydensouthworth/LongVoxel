@@ -223,7 +223,11 @@ that go with how threads fall.
    occlusion by a voxel, a placed model and a simulated body. Two fixed-quarter
    native 1440p Alpine flights with the inspector open measured 232 and 201 fps
    at the 1% low. A selected-object drag still needs its fullscreen timing check.
-   General HUD and debug drawing and rotation and scale handles remain open.
+   W, E and R select move, world-axis rotation and uniform scale for a
+   placed model. In the Vulkan viewer a drag around its authored pivot
+   changed the silhouette and the model could be picked again. The
+   parented arch also passed at X = −500 km and Z = +600 km with two
+   display scales. General HUD and debug drawing remain open.
 
 **Characters and gameplay queries.** F6 switches the viewer to a walking
 character with gravity, jumping and sliding along walls. Its swept box
