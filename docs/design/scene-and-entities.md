@@ -1414,6 +1414,9 @@ Alpine resolve build and pour materials from `extra.viewer`. The
   differences were 0.0423/255 at spawn, 0.0236/255 with effects and
   0.0440/255 in flight. The streaming flight took 2.84 ms steady on the
   GPU. Interactive fullscreen pacing is tracked in TODO.md.
+- The `one_motion.sh` benchmark path with an explicit `--pos` anchor
+  produced identical frames before and after. Across all four ground
+  paths in `ground_tests.sh`, the largest channel difference was 1/255.
 - A separate cold-cache run changed one rock albedo. The authored world used
   `near_b6b8f2c5f8b11b9f.lvw` and the edit rebuilt into
   `near_10950a0e977e9b85.lvw`. Repeating each configuration loaded its
