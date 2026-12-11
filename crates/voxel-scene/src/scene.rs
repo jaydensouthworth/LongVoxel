@@ -1022,6 +1022,22 @@ impl Scene {
     /// The scene's trees, loaded from the cache or built: the detailed
     /// one around [`Scene::anchor`], and the far one if the world has one.
     pub fn build_voxels(&self, opt: &OpenOptions) -> Result<Built> {
+        self.build_voxel_roots(opt, true)
+    }
+
+    /// Open procedural cache roots for a live streamer. Its tree descriptors
+    /// retain the full authored sources. Queue the returned boxes before
+    /// displaying the scene, nearest the current camera first.
+    pub fn build_streamed_voxels(&self, opt: &OpenOptions) -> Result<(Built, Vec<voxel_engine::place::VoxelBox>)> {
+        let built = self.build_voxel_roots(opt, false)?;
+        let near = self.near()?;
+        let boxes = near.hand.boxes().chain(
+            near.voxels.regions().into_iter().map(|(lo, hi)| voxel_engine::place::VoxelBox { lo, hi })
+        ).collect();
+        Ok((built, boxes))
+    }
+
+    fn build_voxel_roots(&self, opt: &OpenOptions, include_authored: bool) -> Result<Built> {
         ensure!(opt.gen_angle.is_finite() && opt.gen_angle >= 0.0, "generation angle must be finite and nonnegative");
         let near = self.near()?;
         let (world_def, registry) = (&self.world, &self.materials);
@@ -1060,7 +1076,7 @@ impl Scene {
         // edited scene needs a private build. Even a deferred build
         // started in a clean scene keeps only the immutable generator.
         let procedural = windowed(&near.ground.source, corners[0]);
-        let (mut world, near_quick) = if near.voxels.has_edits() || near.has_placements() {
+        let (mut world, near_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
             let world = voxel_engine::world::try_build_world(windowed(&world_src, corners[0]).as_ref(), &near_params(gen_angle), registry)
                 .map_err(|e| anyhow!("edited near world not built: {e}"))?;
             report_world_hash("near", &world);
@@ -1116,7 +1132,7 @@ impl Scene {
                     gen_angle: angle,
                     prefabs: None,
                 };
-                let (far_world, far_quick) = if near.voxels.has_edits() || near.has_placements() {
+                let (far_world, far_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
                     let world = voxel_engine::world::try_build_world(windowed(&far_src, corners[1]).as_ref(), &far_params(gen_angle), registry)
                         .map_err(|e| anyhow!("edited far world not built: {e}"))?;
                     report_world_hash("far", &world);

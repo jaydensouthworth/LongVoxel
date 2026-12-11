@@ -102,6 +102,10 @@ impl Hand {
         Ok((hand, live))
     }
 
+    pub fn boxes(&self) -> impl Iterator<Item = VoxelBox> + '_ {
+        self.instances.values().map(|row| row.bounds)
+    }
+
     pub fn populated(&self) -> bool {
         !self.instances.is_empty()
     }

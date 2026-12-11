@@ -209,6 +209,43 @@ pub struct Live {
     pub stats: PhysStats,
 }
 
+/// Coalesce authored changes whose corners occupy the same 64 m cell.
+pub(crate) fn placement_regions(
+    boxes: Vec<voxel_engine::place::VoxelBox>,
+    camera_m: [f64; 3],
+) -> Vec<voxel_engine::place::VoxelBox> {
+    use std::collections::BTreeMap;
+    use voxel_engine::place::VoxelBox;
+    if boxes.len() < 2 {
+        return boxes;
+    }
+    let cell = (64.0 / voxel_engine::VOXEL_SIZE_M) as i64;
+    let mut bins: BTreeMap<[i64; 3], VoxelBox> = BTreeMap::new();
+    for b in boxes {
+        bins.entry(b.lo.map(|v| v.div_euclid(cell)))
+            .and_modify(|total| {
+                for a in 0..3 {
+                    total.lo[a] = total.lo[a].min(b.lo[a]);
+                    total.hi[a] = total.hi[a].max(b.hi[a]);
+                }
+            })
+            .or_insert(b);
+    }
+    let eye = camera_m.map(|v| v / voxel_engine::VOXEL_SIZE_M as f64);
+    let distance = |b: &VoxelBox| {
+        (0..3).map(|a| (eye[a] - eye[a].clamp(b.lo[a] as f64, b.hi[a] as f64)).powi(2)).sum::<f64>()
+    };
+    let mut regions: Vec<_> = bins.into_values().collect();
+    regions.sort_by_cached_key(|b| distance(b).to_bits());
+    regions
+}
+
+pub(crate) fn queue_placements(stream: &Streamer, boxes: Vec<voxel_engine::place::VoxelBox>, camera_m: [f64; 3]) {
+    for b in placement_regions(boxes, camera_m) {
+        stream.rebuild_world(b.lo, b.hi);
+    }
+}
+
 impl Live {
     pub fn new(streamer: Streamer, options: Options) -> Self {
         Self {
@@ -256,6 +293,12 @@ impl Live {
             }
         };
         self.sim = Some(Held { run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
+    }
+
+    pub fn placements_changed<R: Picture>(&mut self, boxes: Vec<voxel_engine::place::VoxelBox>, camera_m: [f64; 3], renderer: &mut R) {
+        for b in placement_regions(boxes, camera_m) {
+            self.changed(b.lo, b.hi, Who::Hand, Some(renderer));
+        }
     }
 
     /// The streamer, to ask (how much room the camera has, whether it
@@ -542,7 +585,7 @@ mod tests {
 
     /// What a test has for a renderer: it keeps what it is told.
     #[derive(Default)]
-    struct Told {
+    pub(super) struct Told {
         noted: Vec<([i64; 3], [i64; 3])>,
         asked: usize,
     }
@@ -712,3 +755,6 @@ mod tests {
         assert!(live.bodies.is_empty(), "bodies are drawn after they were cleared");
     }
 }
+
+#[cfg(test)]
+mod placement_tests;

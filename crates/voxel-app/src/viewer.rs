@@ -163,13 +163,14 @@ struct Frame {
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
-pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig) -> Result<()> {
+pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene) -> Result<()> {
     let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
     let mut app = App {
         cfg,
+        scene,
         gpu: Some(gpu),
         world: Some(world),
         live: Some(live),
@@ -243,6 +244,7 @@ struct App {
     /// Which stop the window's title names.
     tour_shown: Option<usize>,
     cfg: ViewerConfig,
+    scene: voxel_scene::Scene,
     gpu: Option<Gpu>,
     world: Option<GpuWorld>,
     /// The streamer, and the scene's simulation if it runs one; with
@@ -1011,6 +1013,10 @@ impl App {
         // (`Live::frame`: the simulation goes by the clock, on its own
         // thread).
         let live = self.live.as_mut().unwrap();
+        let boxes = self.scene.take_placement_boxes();
+        if !boxes.is_empty() {
+            live.placements_changed(boxes, self.cam.pos.to_array(), renderer);
+        }
         let stream_writes = {
             let (swap, effects, dig) = (&mut self.swap, &self.cfg.effects, &self.cfg.dig);
             // (what a dig has made of the world, or has been found to
