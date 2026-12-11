@@ -160,8 +160,11 @@ that go with how threads fall.
    the worker reduced the 100,000-post upload p99 from 19.82 to 2.40 ms in
    the quieter run. With concurrent builds, the repeat went from 9.21 to
    7.51 ms. Both runs rebuilt the same 3,930 regions.
-   A grouped brush
-   stroke, undo and redo restore the packed near/far trees and saved bytes.
+   A grouped brush stroke, undo and redo restore the packed near/far trees
+   and saved bytes. The editor can stamp directly on visible surfaces. A
+   private window at +2,000 km X and −2,000 km Z saved and reopened a
+   seven-voxel-wide stamp. Foreground bodies and animated limbs blocked
+   the stroke. [Voxel brush controls](docs/editor.md#sculpt-authored-voxels).
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
    quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
@@ -406,7 +409,11 @@ fresh sessions. The walking game also restores the fixed clock, queued
 inputs, character and authored rigid bodies. Fresh processes resumed once
 in mid-jump at tick 25 and once in floor contact at tick 56. At tick 120,
 each produced the same save bytes as the uninterrupted run, including at
-signed 2,000 km sites. [Game loop and sample command](docs/game-loop.md).
+signed 2,000 km sites. Replacing a slot keeps its previous distinct
+generation. With the writing process interrupted immediately before the
+final rename, a new process restored tick 56. After the primary was
+damaged, restoring the previous generation reproduced the same bytes.
+[Game loop and sample command](docs/game-loop.md).
 
 **Graphics settings.** F2 opens project and player display settings in
 play and edit mode. Trace rate, adaptive fps target, presentation mode
