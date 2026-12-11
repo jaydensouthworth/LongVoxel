@@ -8,12 +8,12 @@ use rayon::prelude::*;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: u64 = 0x4C56_5758_0009;
+pub const FORMAT: u64 = 0x4C56_5758_000A;
 
-// v8 uses only packed material leaves. Its header, records and compressed pieces
-// are otherwise identical, so callers with a v8 file and its key can still read it.
+// v8 uses packed material leaves and v9 also supports inline single materials.
+// The header, node words and compressed pieces of both versions remain readable.
 fn can_read(format: u64) -> bool {
-    matches!(format, 0x4C56_5758_0008 | FORMAT)
+    matches!(format, 0x4C56_5758_0008 | 0x4C56_5758_0009 | FORMAT)
 }
 
 /// Files kept per kind of tree: the last sets of build parameters used.

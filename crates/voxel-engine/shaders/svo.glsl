@@ -55,10 +55,17 @@ const uint META_SWAY = 1u << 26;
 // the mask it holds is without the voxels the wind moves)
 const uint META_SWAYED = 1u << 27;
 const uint META_INLINE_MATERIAL = 1u << 28;
+const uint META_MATERIAL_PAIR = 1u << 29;
 
 // The occupancy mask still selects the occupied voxels of a single-material leaf.
 uint leafMaterial(uint base, uint meta, uint address) {
     if ((meta & META_INLINE_MATERIAL) != 0u) return base;
+    if ((meta & META_MATERIAL_PAIR) != 0u) {
+        uint rank = address - base;
+        uint group = mats[((base + 3u) >> 2) + (rank >> 4)];
+        uint choice = (group >> (16u + (rank & 15u))) & 1u;
+        return (group >> (8u * choice)) & 255u;
+    }
     return (mats[address >> 2] >> ((address & 3u) * 8u)) & 255u;
 }
 const int MAX_LEVELS = 12;
