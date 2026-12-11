@@ -120,6 +120,16 @@ that go with how threads fall.
 
 ## Editor readiness ledger
 
+| Area | Working in the engine | Still open |
+|---|---|---|
+| Scene and entities | Save and reopen authored scenes, create stable-ID entities, undo edits, checkpoint the walking game | Runtime voxel edits, spawned bodies and fluids in game saves. Structural edits on large layers. |
+| Placement and import | Place, rotate and scale VOX or OBJ assets. Reopened landmarks affect the skyline at 409.6 km. | Broader LOD measurements for imported models. |
+| Lighting | Local lights, emissive materials, shadows on moving bodies and terrain | Moving-body shadows on terrain seen in reflections or through transparent materials. |
+| Editor UI | Hierarchy, picking, transform handles, asset import, voxel brush and debug HUD | Fullscreen 1440p frame-time check during a selected-object drag. |
+| Characters and audio | Animated voxel rigs, walking, stairs, collision queries, navigation and spatial WAV playback on Linux | Skinned mesh characters. Crowded water reflections still exceed 4 ms GPU p99. |
+| Input and runtime | Rebindable keyboard and mouse, fixed simulation ticks and live graphics settings | Gamepad support. |
+| Full-quality performance | Full-rate 1440p Alpine flight measures about 124 FPS at the 1% low on the RTX 2080 SUPER | Minimum 250 FPS at the 1% low, including streaming, effects and simulation. |
+
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
    listed by stable id in the scene's ECS world. Alpine's authored content
