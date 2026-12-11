@@ -186,6 +186,7 @@ enum Stepped {
 
 /// What a frame is made with, between its camera and its renderer.
 pub struct Live {
+    walking: Option<(voxel_sim::voxels::WorldVoxels, f64)>,
     // (the streamer first: it is the first to go)
     streamer: Streamer,
     options: Options,
@@ -252,6 +253,7 @@ pub(crate) fn queue_placements(stream: &Streamer, boxes: Vec<voxel_engine::place
 impl Live {
     pub fn new(streamer: Streamer, options: Options) -> Self {
         Self {
+            walking: None,
             streamer,
             options,
             seen: Vec::new(),
@@ -300,6 +302,27 @@ impl Live {
         self.sim = Some(Held { mirror, run, library, breaker, settled, models, eye: DVec3::splat(f64::MAX) });
     }
 
+    pub fn walking(&mut self) -> Option<(&mut voxel_sim::voxels::WorldVoxels, f64)> {
+        self.walking.as_mut().map(|(world, gravity)| (world, *gravity))
+    }
+
+    pub fn enable_walking(&mut self, scene: &voxel_scene::Scene, eye: DVec3) -> anyhow::Result<voxel_sim::character::Character> {
+        let (mut world, gravity) = scene.character_world()?;
+        anyhow::ensure!(gravity.is_finite() && gravity <= 0., "walking requires downward or zero gravity");
+        // Walking queries a local neighbourhood while the player travels.
+        // Limit its private cache to 1024 one-metre chunks.
+        world.capacity = 1024;
+        let mut character = voxel_sim::character::Character::from_eye(eye);
+        let support = voxel_sim::character::sweep_box(&mut world, character.centre_m, character.half_m,
+            -DVec3::Y * f64::from(voxel_sim::VOXEL_M))?;
+        anyhow::ensure!(!support.is_some_and(|h| h.inside), "the player would begin inside solid voxels");
+        character.grounded = support.is_some_and(|h| h.fraction == 0. && h.normal[1] > 0);
+        self.walking = Some((world, gravity));
+        Ok(character)
+    }
+
+    pub fn disable_walking(&mut self) { self.walking = None; }
+
     pub fn placements_changed<R: Picture>(&mut self, boxes: Vec<voxel_engine::place::VoxelBox>, camera_m: [f64; 3], renderer: &mut R) {
         for b in placement_regions(boxes, camera_m) {
             self.changed(b.lo, b.hi, Who::Hand, Some(renderer));
@@ -340,6 +363,11 @@ impl Live {
 
     /// Apply authored changes to the existing simulation, including while paused.
     pub fn sync_scene(&mut self, scene: &voxel_scene::Scene) -> anyhow::Result<()> {
+        if let Some((old, _)) = &self.walking {
+            let (mut world, gravity) = scene.character_world()?;
+            world.capacity = old.capacity;
+            self.walking = Some((world, gravity));
+        }
         let Some(held) = &mut self.sim else { return Ok(()); };
         let commands = held.mirror.sync(scene)?;
         if commands.is_empty() { return Ok(()); }
@@ -633,6 +661,7 @@ impl Live {
     /// where the picture is to be left alone); and the simulation, if it
     /// was not the simulation's own doing.
     pub fn changed<R: Picture>(&mut self, lo: [i64; 3], hi: [i64; 3], who: Who, renderer: Option<&mut R>) {
+        if let Some((world, _)) = &mut self.walking { world.forget(lo, hi); }
         self.streamer.rebuild_world(lo, hi);
         if let Some(renderer) = renderer {
             renderer.note_changed_box(lo, hi);
@@ -897,6 +926,29 @@ mod tests {
             assert_eq!(wait_for(&mut live, origin), moved_body);
             live.edit_mode(false);
         }
+    }
+
+    #[test]
+    fn walking_reads_authored_and_play_edits_and_forgets_their_cached_solid_cells() {
+        use voxel_scene::SimMode;
+        let (mut scene, mut live, _) = yard(false);
+        let p = [8080, 540, 8080];
+        let eye = DVec3::new(505., 48., 505.);
+        live.enable_walking(&scene, eye).unwrap();
+        let solid = |live: &mut Live| live.walking().unwrap().0.any_solid(p, p);
+        assert!(!solid(&mut live));
+        scene.edit_layer("built").unwrap().edit(|e| e.set(p, 2));
+        live.changed(p, p, Who::Hand, None::<&mut Told>);
+        assert!(solid(&mut live));
+        scene.session(SimMode::Stepped).unwrap();
+        scene.voxels().unwrap().edit(|e| e.set(p, 0));
+        live.changed(p, p, Who::Simulation, None::<&mut Told>);
+        assert!(!solid(&mut live));
+        scene.stop().unwrap();
+        live.changed(p, p, Who::Hand, None::<&mut Told>);
+        assert!(solid(&mut live));
+        live.disable_walking();
+        assert!(live.walking().is_none());
     }
 
     #[test]

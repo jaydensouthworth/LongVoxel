@@ -195,6 +195,8 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
             pitch: 0.0,
             fov_y: 60f32.to_radians(),
         },
+        walking: None,
+        jump_pressed: false,
         keys: HashSet::new(),
         modifiers: ModifiersState::default(),
         locked: false,
@@ -276,6 +278,8 @@ struct App {
     renderer: Option<TraceRenderer>,
     frame_idx: u64,
     cam: Camera,
+    walking: Option<voxel_sim::character::Character>,
+    jump_pressed: bool,
     keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
@@ -733,7 +737,43 @@ impl App {
         Ok(())
     }
 
-    fn integrate_input(&mut self, dt: f32) {
+    fn leave_walk(&mut self) {
+        if self.walking.take().is_some() {
+            if let Some(window) = &self.window { window.set_title("LongVoxel"); }
+        }
+        self.jump_pressed = false;
+        if let Some(live) = &mut self.live { live.disable_walking(); }
+    }
+
+    fn toggle_walk(&mut self) {
+        if self.walking.is_some() {
+            self.leave_walk();
+        } else if let Some(live) = &mut self.live {
+            match live.enable_walking(&self.scene, self.cam.pos) {
+                Ok(character) => {
+                    self.walking = Some(character);
+                    if let Some(window) = &self.window { window.set_title("LongVoxel — Walk"); }
+                }
+                Err(e) => log::warn!("Walking unavailable at this camera position: {e:#}"),
+            }
+        }
+    }
+
+    fn integrate_input(&mut self, dt: f32) -> Result<()> {
+        if let Some(character) = self.walking.as_mut() {
+            let (world, gravity) = self.live.as_mut().and_then(Live::walking).context("walking collision world")?;
+            let (sin, cos) = f64::from(self.cam.yaw).sin_cos();
+            let pressed = |code| i32::from(self.keys.contains(&code));
+            let forward = f64::from(pressed(KeyCode::KeyW) - pressed(KeyCode::KeyS));
+            let right = f64::from(pressed(KeyCode::KeyD) - pressed(KeyCode::KeyA));
+            let direction = DVec3::new(cos * forward - sin * right, 0., sin * forward + cos * right);
+            let speed = if self.keys.contains(&KeyCode::ShiftLeft) { 7. } else { 4.5 };
+            if dt > 0. {
+                character.step(world, direction.normalize_or_zero() * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
+                self.cam.pos = character.eye();
+            }
+            return Ok(());
+        }
         let b = self.cam.basis();
         let mut v = Vec3::ZERO;
         let k = &self.keys;
@@ -765,6 +805,7 @@ impl App {
         if v.length_squared() > 0.0 {
             self.cam.pos += (v.normalize() * speed * dt).as_dvec3();
         }
+        Ok(())
     }
 
     /// The guided tour: where the camera is `self.time0` after its start.
@@ -901,7 +942,7 @@ impl App {
                 self.exit_requested = true;
             }
         } else {
-            self.integrate_input(dt.min(0.1));
+            self.integrate_input(dt.min(0.1))?;
             // (--exit-after: a window that closes itself, for checks run
             // from a script)
             if self.cfg.exit_after_s > 0.0 && self.time0.elapsed().as_secs_f32() > self.cfg.exit_after_s {
@@ -1640,6 +1681,7 @@ impl App {
             );
             self.editor
                 .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
+            self.leave_walk();
             self.editor.was_locked = self.locked;
             self.set_locked(false);
         } else {
@@ -1802,7 +1844,7 @@ impl ApplicationHandler for App {
             self.set_locked(true);
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform.");
-        log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
+        log::info!("controls: WASD + mouse, F6 toggles walking, Space jumps while walking, Space/C fly up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1857,6 +1899,8 @@ impl ApplicationHandler for App {
                             }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
+                                KeyCode::F6 if !event.repeat && self.cfg.bench_secs == 0. => self.toggle_walk(),
+                                KeyCode::Space if !event.repeat && self.walking.is_some() => self.jump_pressed = true,
                                 KeyCode::F11 => {
                                     if let Some(w) = &self.window {
                                         w.set_fullscreen(if w.fullscreen().is_some() {
@@ -1916,6 +1960,7 @@ impl ApplicationHandler for App {
                                     // valley the far world is hidden
                                     // behind the nearest ridge
                                     if let Some((pos, pitch)) = self.before_vista.take() {
+                                        self.leave_walk();
                                         self.cam.pos = pos;
                                         self.cam.pitch = pitch;
                                         log::info!("back from the vista");
@@ -1956,6 +2001,7 @@ impl ApplicationHandler for App {
                                     let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero().as_dvec3();
                                     let p = self.cam.pos;
                                     let over = p.y - (self.cfg.ground)(p.x, p.z);
+                                    self.leave_walk();
                                     self.cam.pos += flat * 4096.0;
                                     self.cam.pos.y = (self.cfg.ground)(self.cam.pos.x, self.cam.pos.z) + over;
                                     log::info!("4,096 m on: at {:.1},{:.1},{:.1}", self.cam.pos.x, self.cam.pos.y, self.cam.pos.z);
@@ -2001,6 +2047,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.jump_pressed = false;
                 self.modifiers = ModifiersState::default();
                 self.keys.clear();
                 self.set_locked(false);

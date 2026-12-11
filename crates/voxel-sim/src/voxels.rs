@@ -440,6 +440,36 @@ impl WorldVoxels {
         }
     }
 
+    /// Whether the inclusive voxel box contains any material with solid
+    /// physics phase. Uniform chunks terminate immediately and mixed chunks
+    /// test only the intersecting bits of their exact voxel rows.
+    pub fn any_solid(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+        if (0..3).any(|a| lo[a] > hi[a]) { return false; }
+        let (first, last) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
+        for z in first[2]..=last[2] {
+            for y in first[1]..=last[1] {
+                for x in first[0]..=last[0] {
+                    let origin = [x, y, z].map(|v| v * CHUNK);
+                    match &*self.chunk([x, y, z]) {
+                        Chunk::Empty | Chunk::Liquid(_) => {}
+                        Chunk::Solid(_) => return true,
+                        Chunk::Mixed(m) => {
+                            let a = [0, 1, 2].map(|i| lo[i].max(origin[i]) - origin[i]);
+                            let b = [0, 1, 2].map(|i| hi[i].min(origin[i] + CHUNK - 1) - origin[i]);
+                            let mask = (u16::MAX << a[0]) & (u16::MAX >> (15 - b[0]));
+                            for z in a[2]..=b[2] {
+                                for y in a[1]..=b[1] {
+                                    if m.solid[(y + 16*z) as usize] & mask != 0 { return true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Every liquid voxel of the box `lo..=hi`, given to `f`.
     pub fn liquid_in(&mut self, lo: [i64; 3], hi: [i64; 3], mut f: impl FnMut([i64; 3])) {
         let chunks = (0..3).map(|a| (hi[a].div_euclid(CHUNK) - lo[a].div_euclid(CHUNK) + 1).max(0) as u128).product::<u128>();

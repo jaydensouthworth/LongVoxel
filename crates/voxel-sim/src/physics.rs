@@ -66,6 +66,12 @@ impl Default for Matter {
 #[derive(Clone)]
 pub struct Matters(pub Box<[Matter; 256]>);
 
+impl Matters {
+    pub fn phases(&self) -> [Phase; 256] {
+        self.0.each_ref().map(|m| m.phase)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicsConfig {
     pub gravity: Vec3,

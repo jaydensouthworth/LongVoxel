@@ -43,7 +43,7 @@ use voxel_engine::material::MaterialRegistry;
 use voxel_sim::app::{Sim, Time};
 use voxel_sim::data::{BodyLibrary, LiquidDefs, PhysicsDefs};
 use voxel_sim::physics::Matter;
-use voxel_sim::voxels::{Phase, WorldVoxels};
+use voxel_sim::voxels::WorldVoxels;
 
 /// The table of a scene's definitions whose rows are the parts of its
 /// simulation.
@@ -166,12 +166,8 @@ fn physics(row: &Physics, sim: &mut Sim, build: &SimBuild) -> Result<()> {
     // clamps, and whatever else it comes to make of them)
     let own = PhysicsDefs { tick_hz: row.tick_hz, substeps: row.substeps, gravity: row.gravity, ..PhysicsDefs::default() };
     sim.world.insert_resource(Time { dt: 1.0 / own.tick_hz.clamp(10.0, 480.0), step: 0 });
-    let mut phase = [Phase::Solid; 256];
-    for (p, m) in phase.iter_mut().zip(build.matters.0.iter()) {
-        *p = m.phase;
-    }
     sim.world.insert_resource(build.library.clone());
-    let mut voxels = WorldVoxels::new(build.voxels.clone(), phase);
+    let mut voxels = WorldVoxels::new(build.voxels.clone(), build.matters.phases());
     // (liquid put into the world is not liquid the world gives: what
     // looks for lakes under a sheet is told which layer to ask)
     voxels.edits = Some(build.voxels.clone());
@@ -336,8 +332,7 @@ impl Asked {
         self.parts.iter().map(|(name, _, _)| name.as_str()).collect()
     }
 
-    pub(crate) fn build(&self, stage: &Stage, reg: &Registry, materials: &MaterialRegistry, voxels: &Arc<voxel_engine::edit::Edited>, sheet_liquid: Option<u8>) -> Result<Simulation> {
-        ensure!(self.any(), "it names no part of a simulation (it has no \"{TABLE}\" rows)");
+    pub(crate) fn matters(&self, materials: &MaterialRegistry) -> voxel_sim::physics::Matters {
         // What each material is to a body: as its look has it (clear is a
         // liquid, what sways is nothing) and as what was handed over says
         // by name - the simulation's own rule - and then, exactly, what a
@@ -346,6 +341,21 @@ impl Asked {
         for (id, matter) in &self.said {
             matters.0[*id as usize] = *matter;
         }
+        matters
+    }
+
+    pub(crate) fn vertical_gravity(&self) -> Result<f64> {
+        let row = self.parts.iter().find(|(name, _, _)| name == "physics");
+        let gravity = match row {
+            Some((_, _, fields)) => fields.to::<Physics>()?.gravity,
+            None => self.defs.gravity,
+        };
+        Ok(f64::from(gravity[1]))
+    }
+
+    pub(crate) fn build(&self, stage: &Stage, reg: &Registry, materials: &MaterialRegistry, voxels: &Arc<voxel_engine::edit::Edited>, sheet_liquid: Option<u8>) -> Result<Simulation> {
+        ensure!(self.any(), "it names no part of a simulation (it has no \"{TABLE}\" rows)");
+        let matters = self.matters(materials);
         let library = self.defs.library(materials, &matters);
         let changed = Changed::default();
         // (sixty steps a second, until its physics says its own rate)
