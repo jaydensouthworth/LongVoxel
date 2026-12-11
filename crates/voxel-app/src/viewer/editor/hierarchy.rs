@@ -486,7 +486,7 @@ impl Editor {
         true
     }
 
-    fn select_row(&mut self, scene: &Scene, live: Option<&Live>, row: usize) -> Result<()> {
+    pub(super) fn select_row(&mut self, scene: &Scene, live: Option<&Live>, row: usize) -> Result<()> {
         let stage = scene.stage();
         let rec = &stage.entities()[row];
         let id = stage.id(row);
@@ -500,12 +500,23 @@ impl Editor {
         } else {
             None
         };
+        let animated = stage.in_use(row) && rec.parts.get("Animated").is_some();
+        let geometry = if let Some((body, _, _)) = body {
+            Some(super::Geometry::Body(body))
+        } else if bounds.is_some() {
+            Some(super::Geometry::Placed)
+        } else {
+            animated.then_some(super::Geometry::Animated)
+        };
         let selected = Selected {
             id,
             name: name(stage, row).to_owned(),
             text: rec.id.0.clone(),
-            bounds: body.map(|(_, b, _)| b).or(bounds),
-            body: body.map(|(i, _, _)| i),
+            bounds: match geometry {
+                Some(super::Geometry::Animated) => live.and_then(|l| l.animation.bounds(id)),
+                _ => body.map(|(_, b, _)| b).or(bounds),
+            },
+            geometry,
             transform: body.map_or_else(|| stage.placed(row), |(_, _, t)| t),
         };
         let component_view = selected.bounds.is_none();

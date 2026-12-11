@@ -241,11 +241,11 @@ impl Grip {
         let dir = offset / reach;
         // A grip exactly on a supporting floor is visible up to that point.
         let reach = (reach - 1e-6).max(0.);
-        if live
-            .and_then(|l| l.pick_editor_body(eye, dir, reach))
-            .is_some()
-        {
-            return Ok(false);
+        if let Some(live) = live {
+            if live.pick_editor_body(eye, dir, reach).is_some()
+                || live.animation.pick(eye, dir, reach)?.is_some() {
+                return Ok(false);
+            }
         }
         Ok(scene
             .pick_world(eye.to_array(), dir.to_array(), reach)?
