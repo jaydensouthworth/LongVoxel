@@ -299,3 +299,60 @@ fn parallel_turn_keeps_source_order_at_colliding_materials() {
     assert!(collisions > 0);
     assert_eq!(actual.voxels(), expected.voxels());
 }
+
+#[test]
+fn dense_lods_equal_sampled_occupancy_exposure_and_calibration() {
+    // This adapter forces the independent procedural builder to sample the
+    // same grid. Compare every cell, including the padded edges.
+    struct Sampled<'a>(&'a VoxelModel);
+    impl Prefab for Sampled<'_> {
+        fn dims(&self) -> [u32; 3] {
+            self.0.dims()
+        }
+        fn sample_block(&self, o: [i64; 3], c: i64, m: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+            self.0.sample_block(o, c, m, n)
+        }
+    }
+    for (shape, size, block) in [
+        (0, [17, 33, 35], 16),
+        (1, [65, 79, 69], 16),
+        (2, [45, 47, 37], 16),
+        (3, [16, 16, 16], 16),
+        (4, [1, 1, 1], 16),
+        (5, [17, 23, 19], 64),
+    ] {
+        let model = VoxelModel::from_fn(size, block, |x, y, z| match shape {
+            0 => 251,
+            1 if (x * 3 + y * 13 + z * 7) % 173 == 1 => 203,
+            1 => 0,
+            2 | 5 if (x * y + y * z + x * z) % 7 > 2 => {
+                1 + ((x * 37 + y * 11 + z * 71) % 255) as u8
+            }
+            3 if x < 8 => 255,
+            3 => 1,
+            _ => 0,
+        });
+        let reference = ModelLod::build(&Sampled(&model), block);
+        model.prepare_lod();
+        let actual = model.lod.get().unwrap();
+        assert_eq!(actual.solid, reference.solid);
+        assert_eq!(actual.levels, reference.levels);
+        assert_eq!(actual.gain, reference.gain);
+        assert_eq!(actual.bands.len(), reference.bands.len());
+        for (aa, rr) in actual.bands.iter().zip(&reference.bands) {
+            assert_eq!(aa.len(), rr.len());
+            for (a, r) in aa.iter().zip(rr) {
+                assert_eq!(
+                    (a.area.to_bits(), a.mats, a.share),
+                    (r.area.to_bits(), r.mats, r.share)
+                );
+            }
+        }
+        for size in [64, 256] {
+            assert_eq!(
+                actual.cell([0, 0, 0], size),
+                reference.cell([0, 0, 0], size)
+            );
+        }
+    }
+}
