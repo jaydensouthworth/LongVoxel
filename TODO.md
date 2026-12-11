@@ -132,9 +132,15 @@ that go with how threads fall.
    resolves materials by name and loads decoded clean pages within a configurable
    byte budget. In a 64-site test with 16,384 mixed chunks, peak RSS fell
    from 93,664 to 20,008 KiB. A trip from −204.8 km to +204.8 km and back
-   restored the near-tree geometry and materials. Version 1 still reads the
-   compressed archive on open. Disk paging of that data, game-state saves and
-   the cost of structural changes to large layers remain open.
+   restored the near-tree geometry and materials. Opening an indexed region
+   now reads its chunk summaries. Exact voxel queries fetch compressed pages
+   on demand. On a 19.5 MB fixture, indexed startup read 152,355 bytes.
+   A private hard-link snapshot opened in 4.22 ms with zero payload reads.
+   A verified copy across filesystems took 23.56 ms. Both used zero idle
+   region descriptors. A 2,048-region test spanning 524 km opened and
+   recovered all sites under a 12-descriptor process limit. Legacy files
+   rebuild the index one page at a time. Game-state saves and structural edit costs on
+   large layers remain open. [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
    authored changes took 17.00 µs p99 and transient previews took 15.12 µs p99.
@@ -170,8 +176,15 @@ that go with how threads fall.
    still. A separate CPU test traces the packed far cells
    of reopened, pivoted file models at ±204.8 km and picks their stable
    entity IDs on arrival. A second Vulkan comparison opens two RON-authored
-   facades assembled from a shared file model. At 204.8 km they change
-   16 pixels east and 15 west in the same 1440p view. Live placement
+   facades assembled from a shared file model. Each facade is a single
+   voxel thick. At 409.6 km the original east view changed one pixel.
+   The far builder now combines the opaque projected faces of adjoining
+   and overlapping panels. At 204.8 km the facades change 21 pixels in
+   either direction. At 409.6 km they change six east and four west.
+   Saving and reopening after a material ID change reproduces all four
+   views byte for byte. Sampling a block of 64 coarse cells in the
+   128-panel fixture took 12.58–13.30 µs p99 with no warm allocations,
+   up from 7.84–7.93 µs before joining the faces. Live placement
    replay matches a fresh build’s packed material, colour and normal data
    on the yard, including the 100,000-placement case.
    The six-kilometre test checks that the detailed tree retains a wall of
@@ -249,7 +262,17 @@ that go with how threads fall.
    The hierarchy can frame a distant selection with F. A 1,100 by 620
    viewer jumped from spawn to a model at +2,000 km, then to another at
    −2,000 km and back, streaming each model into the space beside the inspector.
-   See [viewer controls](docs/editor.md).
+   **Ctrl+D** duplicates the selected hierarchy with fresh IDs and remaps
+   its internal entity references. **Delete** removes a locally authored
+   branch or disables an inherited one in the active layer. Each operation
+   has one undo step. A window test at signed 2,000 km verified the saved
+   copy and its ID, the hidden original and the weaker layer's original
+   bytes. A separate check duplicated, deleted and restored an animated
+   Walker. [Viewer controls](docs/editor.md).
+   Click a transform's position, rotation or scale to enter a world-space
+   value. A test moved an imported arch with an off-centre pivot across
+   signed 2,000 km under a rotated, 2× parent. It also applied a −72.5°
+   rotation and 1.125 world scale, then verified undo and the reopened pose.
    Arrow keys and Page Up/Down move the selection along world axes by a
    voxel, or by a metre with Shift. The window test moved the yard post to
    (515.0625, 33, 507), saved it, then exercised undo and both redo shortcuts.
@@ -357,7 +380,9 @@ project defaults and command-line overrides. [Graphics controls](docs/editor.md#
   foreground geometry and measured 123.32 and 124.09 fps. These flights
   included streaming, simulation and effects. On the previous two builds
   primary tracing alone took more than the 4.00 ms whole-frame budget
-  throughout all four measured full-rate flights.
+  throughout all four measured full-rate flights. Two empty-space
+  traversal variants lowered iteration counts but added 0.067 and 0.050 ms
+  to matched median trace times, so both stayed out of the renderer.
   [Full-rate and quarter-rate comparison](tools/measure/README.md#full-rate-tracing-at-25601440).
   Aligned 16-byte node
   reads brought the fixed-quarter native Alpine Play 1% lows to 237.69
