@@ -484,7 +484,7 @@ impl Editor {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
             self.picture = Some(if let Some(browser) = &self.browser {
-                browser.panel(scale)
+                browser.panel(scale, self.notice.as_deref())
             } else if let Some(palette) = &self.palette {
                 palette.panel(scale, self.notice.as_deref())
             } else {

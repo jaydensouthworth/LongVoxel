@@ -36,6 +36,10 @@ Click **Entities** or press **H** to browse the composed scene, including camera
 
 An entity without visible geometry opens its components. For a placed model or simulated body, **Components** or **C** switches between component fields and its world transform. The component inspector shows the parent ID, defining scene file and composed field values, including defaults and stronger layer overrides. Use the chevrons or left/right keys to change component and scroll for additional fields. **H** returns to the selected entity’s siblings.
 
+To edit a point light, select its **Light** component and click the colour, intensity or radius. The field editor shows the file that will receive the change. Type a value and click **Apply** or press **Enter**. The paused viewport updates its lighting. **Esc** discards the draft. Intensity is linear irradiance at one metre and zero switches the light off. Radius is a positive distance in metres. Colour accepts three non-negative linear RGB values (for example `1, 0.4, 0.1`) or an sRGB hex value such as `#FF8844`.
+
+Each applied field takes one undo step. **Ctrl+S** saves the current layer’s opinion. Editing a light inherited from another file preserves its definition there. If a stronger layer already supplies the field, the inspector identifies that after applying the edit and continues displaying the composed value.
+
 Terrain, voxel edits, and nearer objects occlude a selection. Click empty space to clear it. Press **Tab** to resume the viewer, or **Esc** to resume with the pointer released.
 
 The arrow keys translate the selected entity along world X (left/right) and Z (up/down). Page Up and Page Down move it along Y. Each press moves one scene voxel. Hold Shift for 1 m. These edits change the authored transform, including when the selected body has moved in the simulation.
