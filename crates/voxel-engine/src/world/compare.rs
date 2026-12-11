@@ -164,7 +164,7 @@ pub fn compare_trees(
             if ma != mb {
                 return Err(format!("block mask differs {}: {ma:016x} vs {mb:016x}", at()));
             }
-            if na.meta & META_HOMOG != 0 && na.base != nb.base {
+            if na.has_direct_material() && na.base != nb.base {
                 return Err(format!("material differs {}", at()));
             }
             continue;

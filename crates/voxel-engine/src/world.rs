@@ -27,10 +27,14 @@ pub const META_HOMOG: u32 = 1 << 30;
 /// said by a mask kept after the leaf's materials (see `BNode::Leaf`).
 /// (The bits of a homogeneous node's `res`, which a leaf has no use for.)
 pub const META_SWAY: u32 = 1 << 26;
+/// Only on leaves: each occupied cell has the material ID stored in `base`.
+pub const META_INLINE_MATERIAL: u32 = 1 << 28;
 
-/// How many bytes a leaf's materials take: one for each cell it has, and
-/// its sway mask if it has one.
+/// Bytes in the material buffer owned by this leaf. Inline leaves use none.
 pub fn leaf_bytes(mask: u64, meta: u32) -> usize {
+    if meta & META_INLINE_MATERIAL != 0 {
+        return 0;
+    }
     mask.count_ones() as usize + if meta & META_SWAY != 0 { 8 } else { 0 }
 }
 
@@ -40,6 +44,13 @@ pub struct GpuNode {
     pub mask: [u32; 2],
     pub base: u32,
     pub meta: u32,
+}
+
+impl GpuNode {
+    /// The base word is a material ID on a homogeneous block or a single-material leaf.
+    pub fn has_direct_material(&self) -> bool {
+        self.meta & META_HOMOG != 0 || self.meta & (META_LEAF | META_INLINE_MATERIAL) == (META_LEAF | META_INLINE_MATERIAL)
+    }
 }
 
 pub struct World {
@@ -165,8 +176,9 @@ pub(crate) enum BNode {
     Shared { link: SharedNode, avg: [f32; 3], normal: [f32; 3], class: u8 },
     /// `mats`: a material for each cell there is, in the order of the
     /// mask's bits - and, if `sway`, eight bytes more: the mask (little
-    /// end first) of the cells that move in the wind.
-    Leaf { mask: u64, mats: Vec<u8>, avg: [f32; 3], normal: [f32; 3], class: u8, sway: bool },
+    /// end first) of the cells that move in the wind. When all occupied
+    /// cells use one non-swaying material, `inline` holds it and `mats` is empty.
+    Leaf { mask: u64, mats: Vec<u8>, inline: Option<u8>, avg: [f32; 3], normal: [f32; 3], class: u8, sway: bool },
     /// `res`: see [`homog_res`]. A block that sampled as full at a coarse
     /// resolution may still have structure at a finer one.
     Homog { material: u8, avg: [f32; 3], normal: [f32; 3], class: u8, res: u8 },
@@ -432,8 +444,16 @@ pub(crate) fn sample_cut(
     if sway_mask != 0 {
         compact.extend_from_slice(&sway_mask.to_le_bytes());
     }
+    let inline = if sway_mask == 0 && compact.iter().all(|&m| m == compact[0]) {
+        let material = compact[0];
+        compact = Vec::new();
+        Some(material)
+    } else {
+        None
+    };
     Some(BNode::Leaf {
         mask,
+        inline,
         sway: sway_mask != 0,
         class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
             | if mostly_clear { CLASS_CLEAR } else { 0 },
@@ -626,6 +646,13 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
         | q(avg[0])
 }
 
+pub(crate) fn leaf_meta(avg: [f32; 3], class: u8, sway: bool, inline: Option<u8>) -> u32 {
+    let flags = META_LEAF
+        | if sway { META_SWAY } else { 0 }
+        | if inline.is_some() { META_INLINE_MATERIAL } else { 0 };
+    meta_of(avg, flags, class, 0)
+}
+
 /// Append a subtree's descendants to the arrays and return the record of
 /// its root (which the caller stores: in a parent's children, or as the
 /// tree's root).
@@ -647,13 +674,13 @@ fn emit(
                 normal = link.normal;
                 link.node
             }
-            BNode::Leaf { mask, mats: m, avg, class, sway, .. } => {
+            BNode::Leaf { mask, mats: m, inline, avg, class, sway, .. } => {
                 let base = mats.len() as u32;
                 mats.extend_from_slice(&m);
                 GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
-                    base,
-                    meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
+                    base: inline.map_or(base, u32::from),
+                    meta: leaf_meta(avg, class, sway, inline),
                 }
             }
             BNode::Homog { material, avg, class, res, .. } => GpuNode {
@@ -792,12 +819,12 @@ fn spread(node: BNode, t: &Tally, rec: &mut GpuNode, normal: &mut u16, span: Spa
             *normal = link.normal;
             *rec = link.node;
         }
-        BNode::Leaf { mask, mats: m, avg, class, sway, .. } => {
+        BNode::Leaf { mask, mats: m, inline, avg, class, sway, .. } => {
             span.mats.copy_from_slice(&m);
             *rec = GpuNode {
                 mask: [mask as u32, (mask >> 32) as u32],
-                base: span.mat_at as u32,
-                meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
+                base: inline.map_or(span.mat_at as u32, u32::from),
+                meta: leaf_meta(avg, class, sway, inline),
             };
         }
         BNode::Homog { material, avg, class, res, .. } => {
@@ -1336,11 +1363,9 @@ pub fn append_world(near: &mut World, far: &World) -> u32 {
     let mat_off = (near.materials_packed.len() * 4) as u32;
     for n in &far.nodes {
         let mut n = *n;
-        if n.meta & META_LEAF != 0 {
-            n.base += mat_off;
-        } else if n.meta & META_HOMOG == 0 {
-            n.base += node_off;
-        } // homogeneous: base is a material id, not an index
+        if !n.has_direct_material() {
+            n.base += if n.meta & META_LEAF != 0 { mat_off } else { node_off };
+        }
         near.nodes.push(n);
     }
     if far.nodes.len() % 2 == 1 {
@@ -1386,4 +1411,56 @@ pub fn empty_when_refined(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod leaf_material_tests {
+    use super::*;
+    use crate::material::Material;
+
+    struct TwoCells([u8; 2]);
+
+    impl VoxelSource for TwoCells {
+        fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+            RegionClass::Mixed
+        }
+
+        fn sample_block(&self, _: [i64; 3], _: i64, mats: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            mats[1] = self.0[0];
+            mats[61] = self.0[1];
+            (1 << 1) | (1 << 61)
+        }
+    }
+
+    #[test]
+    fn sparse_leaf_keeps_occupancy_and_only_owns_necessary_material_bytes() {
+        let params = BuildParams { depth: 1, anchor_vox: [0.0; 3], gen_angle: 0.0, prefabs: None };
+        let mut reg = MaterialRegistry::new();
+        let solid = Material::solid([0.4; 3], 0.0, 0.0);
+        reg.set(234, "stone", solid);
+        reg.set(235, "grass", solid.swaying());
+        let inline = build_world(&TwoCells([234, 234]), &params, &reg);
+        let mut mixed = build_world(&TwoCells([234, 235]), &params, &reg);
+        let grass = build_world(&TwoCells([235, 235]), &params, &reg);
+        for world in [&inline, &mixed, &grass] {
+            assert_eq!(world.nodes[0].mask, [2, 1 << 29]);
+            assert_ne!(world.nodes[0].meta & META_LEAF, 0);
+        }
+        assert_eq!(inline.material_count, 0);
+        assert_eq!(inline.nodes[0].base, 234);
+        assert!(inline.nodes[0].has_direct_material());
+        for (world, ids, sway) in [(&mixed, [234, 235], 1u64 << 61),
+                                    (&grass, [235, 235], (1u64 << 1) | (1u64 << 61))] {
+            assert!(!world.nodes[0].has_direct_material());
+            assert_eq!(world.material_count, 10);
+            let bytes: &[u8] = bytemuck::cast_slice(&world.materials_packed);
+            assert_eq!(bytes[..2], ids);
+            assert_eq!(bytes[2..10], sway.to_le_bytes());
+        }
+        let far = append_world(&mut mixed, &inline);
+        assert_eq!(mixed.nodes[far as usize].base, 234);
+        let prior_material_words = mixed.materials_packed.len();
+        let far = append_world(&mut mixed, &grass);
+        assert_eq!(mixed.nodes[far as usize].base as usize, prior_material_words * 4);
+    }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 use voxel_engine::stream::StreamInit;
-use voxel_engine::world::{leaf_bytes, GpuNode, META_HOMOG, META_LEAF};
+use voxel_engine::world::{leaf_bytes, GpuNode, META_LEAF};
 use voxel_scene::{IdText, Layer, OpenOptions, Overrides, Registry, Scene, Stack};
 
 fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<u8> {
@@ -15,7 +15,7 @@ fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<
         out.extend(bits.to_le_bytes());
         out.extend(n.meta.to_le_bytes());
         out.extend(normals[i as usize].to_le_bytes());
-        if n.meta & META_HOMOG != 0 {
+        if n.has_direct_material() {
             out.extend(n.base.to_le_bytes());
         } else if n.meta & META_LEAF != 0 {
             out.extend_from_slice(

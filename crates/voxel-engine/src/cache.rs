@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: u64 = 0x4C56_5758_0008;
+pub const FORMAT: u64 = 0x4C56_5758_0009;
 
 /// Files kept per kind of tree: the last sets of build parameters used.
 pub const KEEP: usize = 2;
@@ -186,7 +186,7 @@ pub fn geometry_shape(path: &Path, key: u64) -> Result<[u64; 2]> {
     let material_count = c.u64()?;
     let normal_words = c.u64()?;
     anyhow::ensure!(nodes > 0 && nodes <= u32::MAX as u64 && normal_words == nodes.div_ceil(2)
-        && material_count <= u32::MAX as u64 && material_words == material_count.div_ceil(4),
+        && material_count <= u32::MAX as u64 && material_words == material_count.div_ceil(4).max(1),
         "invalid cached geometry counts");
     Ok([normal_words * 2, material_words * 4])
 }
