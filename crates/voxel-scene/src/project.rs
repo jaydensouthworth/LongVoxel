@@ -23,6 +23,8 @@ struct ProjectFile {
     scenes: PathBuf,
     #[serde(default)]
     input: crate::input::Bindings,
+    #[serde(default)]
+    graphics: crate::graphics::Graphics,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +34,7 @@ pub struct Project {
     pub cache_dir: PathBuf,
     pub scenes_dir: PathBuf,
     pub input: crate::input::Bindings,
+    pub graphics: crate::graphics::Graphics,
 }
 
 impl Project {
@@ -47,7 +50,8 @@ impl Project {
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let read: ProjectFile = ron::from_str(&text).map_err(|e| anyhow!("{}:{e}", file.display()))?;
         ensure!(read.format == crate::file::FORMAT, "{}: format {}", file.display(), read.format);
-        Ok(Project { root: root.to_path_buf(), name: read.name, cache_dir: root.join(read.cache), scenes_dir: root.join(read.scenes), input: read.input })
+        read.graphics.validate().with_context(|| file.display().to_string())?;
+        Ok(Project { root: root.to_path_buf(), name: read.name, cache_dir: root.join(read.cache), scenes_dir: root.join(read.scenes), input: read.input, graphics: read.graphics })
     }
 
     /// The file of the scene of this name.

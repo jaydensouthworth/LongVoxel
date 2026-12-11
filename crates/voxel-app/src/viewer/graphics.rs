@@ -1,0 +1,154 @@
+//! Apply display choices to the live renderer and swapchain.
+use super::{editor, App, FRAMES_IN_FLIGHT};
+use crate::governor::Governor;
+use anyhow::{Context, Result};
+use ash::vk;
+use voxel_scene::graphics::{Graphics, Presentation, TraceRate};
+use winit::window::Fullscreen;
+
+pub(super) fn governor(settings: Graphics) -> Option<Governor> {
+    (settings.trace_rate == TraceRate::Adaptive).then(|| Governor::new(settings.target_fps))
+}
+
+pub(super) fn present_mode(
+    setting: Presentation,
+    diagnostic: Option<&str>,
+    supported: &[vk::PresentModeKHR],
+) -> vk::PresentModeKHR {
+    use vk::PresentModeKHR as Mode;
+    let setting = match diagnostic {
+        Some("fifo") => Presentation::VSync,
+        Some("mailbox") => Presentation::Mailbox,
+        Some("immediate") => Presentation::Uncapped,
+        _ => setting,
+    };
+    if setting == Presentation::Uncapped && supported.contains(&Mode::IMMEDIATE) {
+        Mode::IMMEDIATE
+    } else if setting != Presentation::VSync && supported.contains(&Mode::MAILBOX) {
+        Mode::MAILBOX
+    } else {
+        Mode::FIFO
+    }
+}
+
+pub(super) fn actual_mode(mode: vk::PresentModeKHR) -> &'static str {
+    match mode {
+        vk::PresentModeKHR::IMMEDIATE => "Immediate",
+        vk::PresentModeKHR::MAILBOX => "Mailbox",
+        _ => "FIFO",
+    }
+}
+
+impl App {
+    pub(super) fn open_graphics(&mut self) -> Result<()> {
+        let swap = self
+            .swap
+            .as_ref()
+            .context("graphics settings need an open window")?;
+        anyhow::ensure!(
+            editor::supports_format(swap.format),
+            "unsupported graphics menu format {:?}",
+            swap.format
+        );
+        self.editor
+            .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
+        self.editor.cancel_drag();
+        self.input.clear();
+        self.jump_pressed = false;
+        self.editor.show_graphics(
+            self.cfg.display.settings,
+            self.locked,
+            actual_mode(swap.present_mode),
+        );
+        self.set_locked(false);
+        Ok(())
+    }
+
+    pub(super) fn graphics_action(&mut self, action: editor::GraphicsAction) {
+        use editor::GraphicsAction::*;
+        match action {
+            Close => {
+                let locked = self.editor.close_graphics();
+                self.set_locked(locked);
+            }
+            Save => {
+                let result = self
+                    .cfg
+                    .display
+                    .preferences
+                    .as_ref()
+                    .context("No user configuration directory")
+                    .and_then(|path| self.cfg.display.settings.save(path));
+                let message = match result {
+                    Ok(()) => {
+                        log::info!(
+                            "saved graphics preferences to {}",
+                            self.cfg.display.preferences.as_ref().unwrap().display()
+                        );
+                        "Saved for next launch".to_owned()
+                    }
+                    Err(e) => {
+                        log::warn!("graphics settings: {e:#}");
+                        format!("Save failed: {e}")
+                    }
+                };
+                self.editor.graphics_status(message);
+            }
+            Change(settings) => self.apply_graphics(settings),
+        }
+    }
+
+    pub(super) fn apply_graphics(&mut self, settings: Graphics) {
+        let previous = self.cfg.display.settings;
+        if previous.trace_rate != settings.trace_rate || previous.target_fps != settings.target_fps
+        {
+            self.governor = governor(settings);
+        }
+        if previous.fullscreen != settings.fullscreen {
+            if let Some(w) = &self.window {
+                let target = settings
+                    .fullscreen
+                    .then(|| Fullscreen::Borderless(w.current_monitor()));
+                w.set_fullscreen(target);
+            }
+        }
+        if previous.presentation != settings.presentation {
+            self.needs_recreate = true;
+        }
+        self.cfg.display.settings = settings;
+        self.editor.graphics_changed(settings);
+        log::info!("graphics settings: {settings:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::PresentModeKHR as Mode;
+
+    #[test]
+    fn selects_available_modes_and_keeps_explicit_profiler_overrides() {
+        let all = [Mode::FIFO, Mode::MAILBOX, Mode::IMMEDIATE];
+        assert_eq!(
+            present_mode(Presentation::Uncapped, None, &all),
+            Mode::IMMEDIATE
+        );
+        assert_eq!(
+            present_mode(Presentation::Uncapped, None, &all[..2]),
+            Mode::MAILBOX
+        );
+        assert_eq!(present_mode(Presentation::VSync, None, &all), Mode::FIFO);
+        assert_eq!(
+            present_mode(Presentation::Mailbox, None, &all[..1]),
+            Mode::FIFO
+        );
+        assert_eq!(
+            present_mode(Presentation::Mailbox, Some("immediate"), &all),
+            Mode::IMMEDIATE
+        );
+        assert_eq!(
+            present_mode(Presentation::Uncapped, Some("fifo"), &all),
+            Mode::FIFO
+        );
+    }
+}
