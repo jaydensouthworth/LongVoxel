@@ -376,27 +376,27 @@ pub(crate) fn sample_cut(
         // streamer's planner, for the slots of a node that are empty.)
         return None;
     }
-    // Fully solid block -> homogeneous node. Interior material variation
-    // is invisible; keep the dominant material of the top layer (the one
-    // plausibly exposed).
-    // (A block of water over its bed is full too, and is no one thing:
-    // what light passes through and what it does not stay apart.)
-    let clear_cells = mats.iter().filter(|&&m| reg.is_transparent(m)).count();
-    if mask == u64::MAX && (clear_cells == 0 || clear_cells == 64) {
-        let mut counts = [0u16; 256];
-        for z in 0..4 {
-            for x in 0..4 {
-                counts[mats[x + 12 + z * 16] as usize] += 1; // y = 3 layer
+    // A full mask describes occupancy. A homogeneous node also promises
+    // one material on every face, including a vertical wall seen side-on.
+    if mask == u64::MAX {
+        let first = mats[0];
+        let material = if mats.iter().all(|&m| m == first) {
+            Some(first)
+        } else if src.allows_dominant_material(origin, size)
+            && mats.iter().all(|&m| reg.is_transparent(m) == reg.is_transparent(first)) {
+            let mut counts = [0u8; 256];
+            for z in 0..4 {
+                for x in 0..4 { counts[mats[x + 12 + z * 16] as usize] += 1; }
             }
+            Some((0..256).max_by_key(|&m| counts[m]).unwrap() as u8)
+        } else {
+            None
+        };
+        if let Some(material) = material {
+            return Some(BNode::Homog {
+                material, avg: albedo_f(reg, material), normal, class: class_of(reg, material), res: log4(cell),
+            });
         }
-        let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
-        return Some(BNode::Homog {
-            material: dominant,
-            avg: albedo_f(reg, dominant),
-            normal,
-            class: class_of(reg, dominant),
-            res: log4(cell),
-        });
     }
     let mut compact = Vec::with_capacity(mask.count_ones() as usize);
     let mut acc = [0f32; 3];
@@ -555,22 +555,13 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>, held_to: Option
         .max(1e-6);
     let normal = [nsum[0] / nlen, nsum[1] / nlen, nsum[2] / nlen];
     if children.len() == 64 {
-        // all solid -> collapse to dominant material (interior variation is
-        // invisible; exposed faces lose only sub-node strata detail). The
-        // result is only as exact as its coarsest part.
-        let all_homog = children
-            .iter()
-            .all(|c| matches!(c, BNode::Homog { .. }));
-        // (never across the line between what light passes through and
-        // what it does not: the dominant one would swallow the other)
-        let one_kind = clear == 0 || clear == 64;
-        if all_homog && one_kind {
-            let mut counts = [0u16; 256];
+        if let BNode::Homog { material, .. } = &children[0] {
+            let material = *material;
+            let same = children.iter().all(|child| matches!(child, BNode::Homog { material: m, .. } if *m == material));
             let mut res = 0u8;
             let mut exact = true;
             for c in &children {
-                if let BNode::Homog { material, res: r, .. } = c {
-                    counts[*material as usize] += 1;
+                if let BNode::Homog { res: r, .. } = c {
                     if *r != RES_EXACT {
                         exact = false;
                         res = res.max(*r);
@@ -580,13 +571,12 @@ fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>, held_to: Option
             // ... and only if, made one, it is fine enough for where it
             // is: `whole_is_fine`.
             let fine = exact || held_to.is_none_or(|(p, origin, size)| whole_is_fine(&p.anchor_vox, p.gen_angle, origin, size, res));
-            if fine {
-                let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
+            if same && fine {
                 return Some(BNode::Homog {
-                    material: dominant,
-                    avg: if mostly_clear { albedo_f(reg, dominant) } else { avg },
+                    material,
+                    avg: if mostly_clear { albedo_f(reg, material) } else { avg },
                     normal,
-                    class: class_of(reg, dominant),
+                    class: class_of(reg, material),
                     res: if exact { RES_EXACT } else { res },
                 });
             }

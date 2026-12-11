@@ -197,6 +197,10 @@ impl ListLayer {
 }
 
 impl VoxelSource for ListLayer {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.sampler.read().unwrap().allows_dominant_material(o, size)
+    }
+
     fn instance_block(&self) -> i64 {
         self.sampler.read().unwrap().base.instance_block()
     }

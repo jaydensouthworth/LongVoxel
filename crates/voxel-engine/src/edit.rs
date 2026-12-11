@@ -1204,6 +1204,10 @@ impl Edited {
 }
 
 impl VoxelSource for Edited {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.inner.allows_dominant_material(o, size) && self.touch(o, size) == Touch::None
+    }
+
     fn instance_block(&self) -> i64 {
         self.inner.instance_block()
     }
@@ -1488,6 +1492,10 @@ impl SessionVoxels {
 }
 
 impl VoxelSource for SessionVoxels {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.sample(|s| s.allows_dominant_material(o, size))
+    }
+
     fn instance_block(&self) -> i64 {
         self.authored.instance_block()
     }
@@ -1618,9 +1626,19 @@ mod tests {
         assert!(!stream.has_edits());
     }
 
+    #[test]
+    fn terrain_material_reduction_stops_where_an_author_paints() {
+        let edit = Edited::new(Arc::new(Ground));
+        assert!(edit.allows_dominant_material([0, -4, 0], 4));
+        edit.edit(|l| l.set([0, -3, 1], 9));
+        assert!(!edit.allows_dominant_material([0, -4, 0], 4));
+        assert!(edit.allows_dominant_material([16, -4, 0], 4));
+    }
+
     /// Stone below voxel height 0.
     struct Ground;
     impl VoxelSource for Ground {
+        fn allows_dominant_material(&self, _: [i64; 3], _: i64) -> bool { true }
         fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
             if o[1] + s <= 0 {
                 RegionClass::Solid(3)

@@ -1,5 +1,7 @@
 //! Click selection and the window-resolution inspector. GPU resources are lazy
 //! and the ordinary game path records no UI commands.
+mod commands;
+
 use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};
 use anyhow::{Context, Result};
@@ -14,7 +16,7 @@ use voxel_scene::{Bounds, Id, Scene, WorldTransform};
 
 const MAX_SCALE: f64 = 2.5;
 const WIDTH: u32 = 374;
-const HEIGHT: u32 = 167;
+const HEIGHT: u32 = 224;
 const MARK_PIXELS: usize = 1024;
 const SELECT_M: f64 = 512.0;
 const ACCENT: [u8; 3] = [255, 199, 107];
@@ -32,7 +34,7 @@ struct Selected {
     text: String,
     transform: WorldTransform,
     bounds: Bounds,
-    simulated: bool,
+    body: Option<u32>,
 }
 
 #[derive(Default)]
@@ -41,6 +43,8 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    history: commands::History,
+    notice: Option<String>,
     picture: Option<Panel>,
     revision: u64,
     slots: Vec<(Buffer, Option<(u64, vk::Format)>)>,
@@ -153,8 +157,18 @@ struct Panel {
 }
 
 impl Panel {
-    fn draw(selected: Option<&Selected>, scale: f64) -> Self {
-        let height = if selected.is_some() { HEIGHT } else { 73 };
+    fn draw(selected: Option<&Selected>, notice: Option<&str>, scale: f64) -> Self {
+        let height = if selected.is_some() {
+            if notice.is_some() {
+                HEIGHT
+            } else {
+                HEIGHT - 23
+            }
+        } else if notice.is_some() {
+            98
+        } else {
+            73
+        };
         let size = [WIDTH, height].map(|x| (f64::from(x) * scale).ceil() as u32);
         let mut img = Self {
             rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
@@ -187,6 +201,20 @@ impl Panel {
                 img.text(15., y, 15., label, [169, 182, 189]);
                 img.text(112., y, 15., value, [245, 246, 242]);
             }
+            img.text(
+                15.,
+                159.,
+                14.,
+                "Arrows X/Z   PgUp/Dn Y   Shift 1 m",
+                [200, 210, 215],
+            );
+            img.text(
+                15.,
+                178.,
+                14.,
+                "Ctrl+S save   Ctrl+Z undo   Ctrl+Y / Ctrl+Shift+Z redo",
+                [200, 210, 215],
+            );
         } else {
             img.text(
                 15.,
@@ -195,6 +223,9 @@ impl Panel {
                 "Click an object to inspect it.",
                 [245, 246, 242],
             );
+        }
+        if let Some(text) = notice {
+            img.text(15., height as f32 - 23., 14., text, ACCENT);
         }
         img
     }
@@ -281,11 +312,17 @@ fn encode(format: vk::Format, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
 }
 
 impl Editor {
-    pub(super) fn selected_id(&self) -> Option<Id> {
+    fn selected_id(&self) -> Option<Id> {
         self.selected.as_ref().map(|selected| selected.id)
     }
 
+    pub fn status(&mut self, text: Option<String>) {
+        self.notice = text;
+        self.picture = None;
+    }
+
     pub fn toggle(&mut self, active: bool) {
+        self.notice = None;
         self.active = active;
         self.selected = None;
         self.picture = None;
@@ -312,7 +349,7 @@ impl Editor {
         }
     }
 
-    pub fn refresh(&mut self, scene: &Scene) -> Result<()> {
+    pub fn refresh(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
         let Some(id) = self.selected_id() else {
             return Ok(());
         };
@@ -332,7 +369,15 @@ impl Editor {
             selected.name.clone_from(&record.name);
             self.picture = None;
         }
-        if !selected.simulated {
+        if let Some(body) = selected.body {
+            if let Some((bounds, transform)) = live.and_then(|live| live.editor_body(body)) {
+                if selected.bounds != bounds || selected.transform != transform {
+                    selected.bounds = bounds;
+                    selected.transform = transform;
+                    self.picture = None;
+                }
+            }
+        } else {
             let Some(bounds) = scene.placed_bounds(selected.id)? else {
                 self.selected = None;
                 self.picture = None;
@@ -351,7 +396,11 @@ impl Editor {
     pub fn update_scale(&mut self, scale: f64) {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
-            self.picture = Some(Panel::draw(self.selected.as_ref(), scale));
+            self.picture = Some(Panel::draw(
+                self.selected.as_ref(),
+                self.notice.as_deref(),
+                scale,
+            ));
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -386,7 +435,7 @@ impl Editor {
         let found = match world {
             Some((_, Some(p))) => scene.placed_bounds(p.id)?.map(|b| (p.id, b, None)),
             Some((_, None)) => None,
-            None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Some(t)))),
+            None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Some((h.body, t))))),
         };
         let selected = found.and_then(|(id, bounds, pose)| {
             let text = scene.id_text(id)?;
@@ -401,8 +450,8 @@ impl Editor {
                 name: record.name.clone(),
                 text: text.0.clone(),
                 bounds,
-                simulated: pose.is_some(),
-                transform: pose.unwrap_or_else(|| stage.placed(row)),
+                body: pose.map(|(body, _)| body),
+                transform: pose.map_or_else(|| stage.placed(row), |(_, t)| t),
             })
         });
         if self.selected != selected {
@@ -603,16 +652,16 @@ mod tests {
             id: IdText("post".into()),
             name: "marker".into(),
         })?;
-        editor.refresh(&scene)?;
+        editor.refresh(&scene, None)?;
         assert_eq!(editor.selected.as_ref().unwrap().name, "marker");
         scene.apply(restore)?;
-        editor.refresh(&scene)?;
+        editor.refresh(&scene, None)?;
         assert_eq!(editor.selected.as_ref().unwrap().name, "lantern post");
         let restored = scene.apply(Change::SetOff {
             target: Target::Entity(IdText("post".into())),
             off: true,
         })?;
-        editor.refresh(&scene)?;
+        editor.refresh(&scene, None)?;
         assert!(editor.selected.is_none());
         scene.apply(restored)?;
         editor.cursor = Some(mouse);

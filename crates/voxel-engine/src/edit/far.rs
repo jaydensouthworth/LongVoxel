@@ -186,6 +186,10 @@ impl FarEdits {
 }
 
 impl VoxelSource for FarEdits {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.terrain.allows_dominant_material(o, size) && self.touch(o, size) == Touch::None
+    }
+
     fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
         match self.touch(o, size) {
             Touch::None => match self.terrain.classify(o, size) {

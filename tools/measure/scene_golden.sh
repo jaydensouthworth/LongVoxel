@@ -61,7 +61,22 @@ say() { echo "$@" | tee -a "$G"; }
 bare() { sed -E 's/^\[[^]]*\] //'; }
 
 say "== 1. the cached world, loaded"
-$B --frames 2 --no-sim --out $D/plain.png 2>&1 | grep -E 'loaded cached (near|far) world' | bare \
+# A fresh checkout can start without this revision's cache. The first run
+# then populates it. Record the actual load on the following run.
+for attempt in 1 2; do
+  "$B" --frames 2 --no-sim --out "$D/plain.png" > "$D/cache_load.log" 2>&1 || {
+    tail -20 "$D/cache_load.log" >&2
+    exit 1
+  }
+  if grep -q 'loaded cached near world' "$D/cache_load.log" && grep -q 'loaded cached far world' "$D/cache_load.log"; then
+    break
+  fi
+  if [ "$attempt" = 2 ]; then
+    echo "Alpine did not load both cached trees on its second run" >&2
+    exit 1
+  fi
+done
+grep -E 'loaded cached (near|far) world' "$D/cache_load.log" | bare \
   | sed -E 's/ in [0-9.]+ s$//' | tee -a "$G"
 
 say "== 2. the world, built afresh (LV_WORLD_HASH)"
@@ -102,7 +117,8 @@ $B --hang-test --pitch -33 2>&1 | grep -E '^.*(ok:|FAILED)' | bare | cut -c1-240
 # and at 240 s one run in nine was caught still at it)
 $B --lake-test 300 --dig 12 2>&1 | grep -E ' 300 s:|kept up|fell behind|FAILED' | bare > $D/lake.txt
 cut -c1-400 $D/lake.txt >> "$V"
-sed -nE 's/^ *300 s: ([0-9]+) tiles \(([0-9]+) stepped, ([0-9]+) of the lake taken.*/   lake-test at 300 s: \1 tiles, \2 stepped, \3 of the lake taken/p' $D/lake.txt | tee -a "$G"
+# Stepped tiles and lake uptake depend on delivery of the dig. Both full counts are in the timing log.
+sed -nE 's/^ *300 s: ([0-9]+) tiles .*/   lake-test at 300 s: \1 tiles/p' $D/lake.txt | tee -a "$G"
 grep -oE 'it kept up|it fell behind' $D/lake.txt | sed 's/^/   lake-test: /' | tee -a "$G"
 $B --spring-test 120 --spring 400 --pitch -28 2>&1 | grep -E ' 120 s:|kept up|fell behind|FAILED' | bare > $D/spring.txt
 cut -c1-400 $D/spring.txt >> "$V"

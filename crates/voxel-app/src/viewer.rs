@@ -17,7 +17,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Something to be done once the streamer has first caught up with the
@@ -195,6 +195,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
             fov_y: 60f32.to_radians(),
         },
         keys: HashSet::new(),
+        modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
         speed: 40.0,
@@ -275,6 +276,7 @@ struct App {
     frame_idx: u64,
     cam: Camera,
     keys: HashSet<KeyCode>,
+    modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
     speed: f32, // m/s
@@ -1390,7 +1392,7 @@ impl App {
                     &vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&to_ui)),
                 );
-                self.editor.refresh(&self.scene)?;
+                self.editor.refresh(&self.scene, self.live.as_ref())?;
                 self.editor
                     .update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
                 self.editor
@@ -1856,6 +1858,7 @@ impl ApplicationHandler for App {
                     self.needs_recreate = true;
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
@@ -1875,6 +1878,18 @@ impl ApplicationHandler for App {
                                     return;
                                 }
                                 if code != KeyCode::F11 {
+                                    if !event.repeat {
+                                        let result = self.editor.key(&mut self.scene, code, self.modifiers).and_then(|changed| {
+                                            if changed && self.scene.drain().contains(&voxel_scene::Cost::Sim) {
+                                                if let Some(live) = &mut self.live { live.sync_scene(&self.scene)?; }
+                                            }
+                                            Ok(())
+                                        });
+                                        if let Err(err) = result {
+                                            self.editor.status(Some(err.to_string()));
+                                            log::error!("editor: {err:#}");
+                                        }
+                                    }
                                     return;
                                 }
                             }
@@ -2031,6 +2046,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::default();
                 self.keys.clear();
                 self.set_locked(false);
                 self.editor.cursor = None;

@@ -145,6 +145,18 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
 
+The same command on `6a6c072` includes the painted-material preservation,
+emissive lighting and editor inspector. The inspector was closed during
+the flight. Both runs loaded the full near and far trees from cache.
+
+| Trial | Measured frames | Average fps | 1% low fps | Frame p99 ms | GPU p99 ms | 0.1% low fps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3,236 | 270 | 226 | 4.43 | 3.69 | 176 |
+| 2 | 3,234 | 269 | 218 | 4.58 | 3.71 | 173 |
+
+Both flights averaged 2.13 ms in trace and 0.58 ms in resolve. The
+wall-clock p99 exceeded the 4.00 ms target by 0.43 and 0.58 ms.
+
 The child-mask test and compact child rank in the ray traversal were
 compared on the same shots, tracing a fixed quarter of the image, with
 streaming and effects off. Two 1,200-frame Alpine flights at 40 m/s and
@@ -263,3 +275,17 @@ p99 in the packed repeat exceeded the 4 ms budget during upload and after
 settling. These are headless CPU/GPU frame intervals on a stationary yard.
 The fullscreen Alpine flight measures the user's 250 fps floor with travel,
 simulation and presentation active.
+
+The Vulkan synchronization gate uses the same stationary 100,000-post scene,
+`LONGVOXEL_VALIDATE=1`, and a `vk_layer_settings.txt` containing
+`khronos_validation.validate_sync = true` in `VK_LAYER_SETTINGS_PATH`.
+The installed Khronos validation layer (1.4.363) reported ten
+`SYNC-HAZARD-WRITE-AFTER-WRITE` errors in the old uploader on `33a4c19`.
+The first 1,000-frame sleep-priority check of the integrated uploader ended
+before any packet arrived. The full check on `464e8f7` used 6,000 frames
+and `LV_NO_SCHED_IDLE=1`. All 3,930 region rebuilds settled at frame 338,
+the pending upload reached 62,504,405 bytes, and the enabled layer reported
+zero validation errors. A separate 1,000-frame run with the default worker
+priority also settled all 3,930 regions at frame 313. The CPU mirror checked
+the streamed tree against a fresh build, including reachable node records,
+material bytes and packed normals at 0, 1,000 and 100,000 extra placements.

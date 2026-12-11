@@ -76,6 +76,7 @@ layout(local_size_x = 64) in;
 
 #include "frame.glsl"
 #define SVO_CLEAR
+#define SVO_GROUP_STACK
 #include "svo.glsl"
 #include "lightcache.glsl"
 #include "water.glsl"
