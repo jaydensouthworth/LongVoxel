@@ -207,8 +207,8 @@ that go with how threads fall.
    its light on adjacent plaster. Closing a shutter removes the contribution.
    Diffuse bounce rays reach 16 m. A single-voxel opening showed the emitter
    directly but produced no measurable bounce on the tested plaster patch.
-   Cave and night scenes, mutual body shadows and full-scene timings with
-   many lights remain open.
+   Cave and night scenes, body shadows from local lights and full-scene
+   timings with many lights remain open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
@@ -239,7 +239,11 @@ opaque voxel bodies. Translation and rotation moved an asymmetric
 silhouette in the reflected image. An occluder blocked it and despawning
 the body cleared its 69,312 reflected pixels within four quarter-rate
 frames. In the crowded 1440p water room the highest GPU p99 was 4.867 ms.
-Animated voxel and mesh characters and mutual body shadows remain open.
+Opaque voxel bodies cast sun shadows on one another. At both signed
+204.8 km sites a rotating L-shaped caster shadowed 342 receiver voxels
+in its final pose and released them on the first frame after removal.
+Animated voxel and mesh characters and body shadows from local lights
+remain open.
 
 **Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
 clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and
@@ -428,9 +432,10 @@ Open:
   blinks as it is written; one search for what hangs at a time; walls a
   voxel thin are left standing; what was written is remembered without
   limit; the blast test passes when the simulation falls behind.
-- **Bodies as drawn.** Water reflects opaque moving voxel bodies. Mutual
-  shadows and anti-aliased edges remain open. Moving bodies use 2×2-pixel
-  fragment shading on supported hardware.
+- **Bodies as drawn.** Water reflects opaque moving voxel bodies. They also
+  cast direct sun shadows on other bodies using their current poses. Body
+  shadows from local lights and anti-aliased edges remain open. Moving
+  bodies use 2×2-pixel fragment shading on supported hardware.
 - **Shimmer where rubble settles** (suspected, not confirmed): every settled
   piece marks a box of the picture as just changed for 96 frames, and a
   fifth box is merged into the first (`renderer.rs`, `note_changed_box`).

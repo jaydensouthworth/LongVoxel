@@ -483,6 +483,62 @@ priority also settled all 3,930 regions at frame 313. The CPU mirror checked
 the streamed tree against a fresh build, including reachable node records,
 material bytes and packed normals at 0, 1,000 and 100,000 extra placements.
 
+## Body-to-body sunlight
+
+Each frame the body bounds hierarchy finds which casters can reach a
+receiver along the sun direction. A receiver with one possible caster
+tests its posed voxels directly. Multiple candidates use the hierarchy
+and stop on the first opaque voxel. The direct and reflected body shaders
+share the query. It runs only on sunlit faces, excludes the receiver, and
+uses the current geometry independently of the cached terrain lighting.
+Shadows are sampled at the centre of each visible voxel face. Moving
+prefabs retain the same coarse voxel representation used for their image.
+
+The real Vulkan fixture places its camera, terrain, and nearby rigid
+bodies at both signed 204.8 km sites. An independent CPU ray/box oracle
+predicts the shadow of a rotated L-shaped voxel model, including
+its missing quadrant. At both sites, 340 receiver voxels were dark in the
+first pose, 342 after moving, and 679 for two casters. All sampled voxels
+agreed with the oracle, including 199 rays through the holes in the two
+casters. Rotating the receiver agreed on all 2,037 sampled faces, 344
+of them shadowed. The next frame after removal restored all 2,160 samples.
+A transparent caster and a body in the terrain wall's existing shadow
+added zero dark samples. The previous renderer at `9e8e0af` darkened
+zero of the 340 expected initial samples. The release matched all 27 shader
+modules. Only the body fragment shader and the body-aware water shader
+changed. The fixture, the water-reflection regression and a 160-frame yard
+run with three simulated bodies passed Khronos synchronization validation.
+
+The 2560×1440 quarter-rate fixture timed 200 steady frames per case on
+the RTX 2080 SUPER. Cells show two runs in milliseconds. The crowd had a
+receiver, two nearby casters and 125 off-axis bodies.
+
+| Bodies | Original body pass p50 | Body shadows p50 | Original full GPU p99 | Body shadows full GPU p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty after removing the crowd | 0.000 / 0.000 | 0.000 / 0.000 | 1.473 / 1.472 | 1.464 / 1.474 |
+| Receiver alone | 0.163 / 0.163 | 0.163 / 0.163 | 1.653 / 1.683 | 1.905 / 1.894 |
+| One caster and receiver | 0.174 / 0.174 | 0.192 / 0.191 | 1.666 / 1.665 | 2.541 / 1.679 |
+| 128 bodies | 0.184 / 0.184 | 0.253 / 0.253 | 1.669 / 1.685 | 1.736 / 1.750 |
+
+On the CPU, the additional candidate selection took a median 3.05 µs
+for 128 scattered bodies and 420.50 µs for the renderer's 4,096-body
+limit. The corresponding p99s were 3.46 and 485.45 µs. Scenes with
+many overlapping casters can require more voxel queries per receiver. This CPU timing
+uses an already built hierarchy. The table measures the fixture's GPU
+time. The fullscreen benchmark measures presentation and the 250 fps
+1% low target.
+
+```sh
+cargo test --release -p voxel-engine --lib bodies::bounds::tests
+cargo test --release -p voxel-engine --lib time_sun_candidate_selection -- --ignored --nocapture
+cargo test --release -p voxel-scene --test body_sun_shadows -- --ignored --nocapture --test-threads=1
+```
+
+Run inside `nix develop`. Set `LV_BODY_SHADOW_IMAGES` to save the
+individual poses and controls. Use the Khronos synchronization settings
+documented above for the image test. Run the timing test separately with
+validation off.
+
 ## Moving voxel bodies in water
 
 The terrain mirror cache contains world-tree hits. The water shader now
