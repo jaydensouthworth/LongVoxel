@@ -597,39 +597,66 @@ impl Scene {
     }
 
     fn update_part<T: Part>(&mut self, row: usize, part: &T, fields: &Fields) -> Result<()> {
+        use crate::effects::Light;
         let id = self.stage.id(row);
         let moves_hand = T::NAME == Transform::NAME && self.hand_targets.contains(&id);
-        let check_pose = T::NAME == Transform::NAME && (self.session_state.active() || moves_hand || !self.audio.is_empty());
-        let previous_pose = check_pose.then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
+        let check_pose = T::NAME == Transform::NAME && (self.session_state.active() || moves_hand
+            || !self.audio.is_empty() || !self.local_lights().1.is_empty());
+        let light = (part as &dyn std::any::Any).downcast_ref::<Light>();
+        let previous = (check_pose || light.is_some()).then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
         let moved = self.stage.set_part(row, T::NAME, &fields)?;
         let mut costs: BTreeSet<Cost> = self.reg.part_kind(T::NAME).map(|kind| kind.cost).into_iter().collect();
         let mut starts = false;
+        let mut lights_only = light.is_some() || T::NAME == Transform::NAME;
         if T::NAME == Transform::NAME {
             for &at in &moved {
                 let parts = &self.stage.entities[at].parts;
-                costs.extend(parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
+                for (name, _) in parts.iter() {
+                    let Some(kind) = self.reg.part_kind(name) else { continue };
+                    costs.insert(kind.cost);
+                    if name != Light::NAME && matches!(kind.cost, Cost::Effects | Cost::CloudBake) {
+                        lights_only = false;
+                    }
+                }
                 starts |= parts.get(Spawn::NAME).is_some();
             }
         }
+        let effects = costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake);
         let changes = (|| -> Result<_> {
+            // Check every affected lamp before publishing geometry or a
+            // simulation update. A finite local offset can overflow after
+            // parent composition, even on a branch with no visible models.
+            let mut lamps = Vec::new();
+            if effects && (light.is_some() || T::NAME == Transform::NAME) {
+                for &at in &moved {
+                    let r = &self.stage.entities[at];
+                    if r.parts.get(Light::NAME).is_none() { continue; }
+                    let id = self.stage.id(at);
+                    let current = light.is_none().then(|| self.typed::<Light>(id)).flatten();
+                    let Some(lamp) = light.or(current.as_deref()) else { continue };
+                    let value = self.stage.in_use[at].then(|| lamp.checked_at(self.stage.placed[at].at, &r.id.0)).transpose()?;
+                    lamps.push((id, value));
+                }
+            }
             let audio = costs.contains(&Cost::Audio).then(|| crate::audio::sources(&self.stage)).transpose()?;
             let plan = if moves_hand { self.plan_moved(&moved)? } else { None };
             if check_pose && self.session_state.active() && costs.contains(&Cost::Sim) {
                 self.session_state.sync(&self.stage)?;
             }
-            Ok((plan, audio))
+            Ok((plan, audio, lamps))
         })();
-        match changes {
-            Ok((plan, audio)) => {
+        let lamps = match changes {
+            Ok((plan, audio, lamps)) => {
                 if let Some(plan) = plan { self.publish_placements(plan); }
                 if let Some(sources) = audio { self.set_audio(sources); }
+                lamps
             }
             Err(error) => {
-                *self.stage.entities[row].parts.entry(T::NAME) = previous_pose.expect("checked pose");
+                *self.stage.entities[row].parts.entry(T::NAME) = previous.expect("checked component");
                 self.stage.set_part(row, T::NAME, &Fields::default())?;
                 return Err(error);
             }
-        }
+        };
         for &at in &moved {
             let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
             if at == row { self.entities.insert(e, part.clone()); }
@@ -638,8 +665,9 @@ impl Scene {
                 self.entities.insert(e, placed);
             }
         }
-        if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
-            self.remake_effects()?;
+        if effects {
+            if lights_only && !lamps.is_empty() { self.move_lights(lamps); }
+            else { self.remake_effects()?; }
         }
         if T::NAME == View::NAME {
             self.update_spawn_lens(row)?;

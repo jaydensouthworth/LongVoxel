@@ -235,6 +235,107 @@ fn reparent_persists_only_adjusted_fields_and_removes_synthesized_poses_on_undo(
 }
 
 #[test]
+fn light_edits_follow_stable_entities_without_rebuilding_effects() -> Result<()> {
+    let dir = Scratch::new("incremental-light");
+    let path = fixture(&dir);
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let mount = s.id("mount").unwrap();
+    let child = s.id("early").unwrap();
+    let other = *s.local_lights().1.last().unwrap();
+    let version = s.local_lights().0;
+    let before = s.stage.clone();
+    let lamp = Change::Set {
+        target: Target::Entity(IdText("early".into())),
+        kind: "Light".into(),
+        field: "intensity".into(),
+        value: Some(raw("25.")?),
+    };
+    #[cfg(debug_assertions)]
+    let builds = crate::effects::build_count();
+    let undo = s.apply(lamp)?;
+    assert_eq!(s.local_lights().1[0].intensity, 25.);
+    assert_eq!(s.typed::<Light>(child).unwrap().intensity, 25.);
+    s.apply(undo)?;
+    assert_eq!(s.stage, before);
+    let pose = Transform {
+        at: [150., 1.25, 7.],
+        ..Default::default()
+    };
+    s.set(mount, &pose)?;
+    assert_eq!(
+        s.local_lights().1[0].position,
+        s.stage.placed(s.row_of(child).unwrap()).at
+    );
+    assert_eq!(s.local_lights().1[1], other);
+    assert_eq!(s.local_lights().0, version + 3);
+    s.set(mount, &pose)?;
+    s.set(s.id("shelved").unwrap(), &Light::default())?;
+    assert_eq!(s.local_lights().0, version + 3);
+    #[cfg(debug_assertions)]
+    assert_eq!(crate::effects::build_count(), builds);
+    compare_stage(&s)
+}
+
+#[test]
+fn invalid_composed_lamp_position_rolls_back_live_and_authored_parent_motion() -> Result<()> {
+    let dir = Scratch::new("invalid-lamp-motion");
+    let path = fixture(&dir);
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let frame = Record::new("frame", "").with(&Transform::default())?;
+    let id = frame.id.id()?;
+    let pose = Transform {
+        at: [f64::MAX, 0., 0.],
+        ..Default::default()
+    };
+    let mut leaf = Record::new("leaf", "")
+        .with(&pose)?
+        .with(&Light::default())?;
+    leaf.parent = Some(frame.id.clone());
+    edit(
+        &mut s,
+        Change::Group(vec![Change::Add(leaf), Change::Add(frame)]),
+        0,
+    )?;
+    s.save()?;
+    let original = s.stage.clone();
+    let lamps = s.local_lights().1.to_vec();
+    let version = (
+        s.inspection_revision,
+        s.effects_version(),
+        s.local_lights().0,
+    );
+    assert!(s
+        .set(id, &pose)
+        .unwrap_err()
+        .to_string()
+        .contains("light position"));
+    let change = Change::SetPart {
+        target: Target::Entity(IdText("frame".into())),
+        kind: "Transform".into(),
+        fields: Some(Fields::of(&pose)?),
+    };
+    assert!(s
+        .apply(change)
+        .unwrap_err()
+        .to_string()
+        .contains("light position"));
+    assert_eq!(s.stage, original);
+    assert_eq!(s.local_lights().1, lamps);
+    assert_eq!(
+        version,
+        (
+            s.inspection_revision,
+            s.effects_version(),
+            s.local_lights().0
+        )
+    );
+    assert!(s.stack.live.over.entities.is_empty());
+    assert!(s.drain().is_empty());
+    assert!(s.save()?.is_empty());
+    compare_stage(&s)
+}
+
+#[test]
 fn world_reparent_respects_authoring_precedence_and_live_pose_history() -> Result<()> {
     let dir = Scratch::new("placement-reparent-precedence");
     let path = fixture(&dir);

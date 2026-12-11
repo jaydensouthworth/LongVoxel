@@ -1142,8 +1142,15 @@ mod tests {
             "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))) }},
             entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#,
         );
+        let dense = std::env::var_os("LV_HIERARCHY_LIGHTS").is_some();
         for n in 1..99998 {
-            writeln!(text, r#"(id:"item.{n:06}",name:"Item {n}"),"#)?;
+            let parts = match (dense, n) {
+                (true, 49999) => r#",parts:{"Transform":(),"Light":()}"#,
+                (true, 99997) => r#",parent:Some("item.049999"),parts:{"Light":()}"#,
+                (true, _) => r#",parts:{"Light":()}"#,
+                _ => "",
+            };
+            writeln!(text, r#"(id:"item.{n:06}",name:"Item {n}"{parts}),"#)?;
         }
         text.push_str(r#"(id:"item.099998",parts:{"View":(fov_deg:55.,exposure:0.75)}),"#);
         text.push_str(r#"(id:"item.099999",name:"Item 99999",parts:{"Light":(intensity:7.0)})])"#);
@@ -1151,6 +1158,8 @@ mod tests {
             std::env::temp_dir().join(format!("lv-browse-large-{}.scene.ron", std::process::id()));
         fs::write(&file, text)?;
         let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let lamps = scene.local_lights().1.len();
+        assert_eq!(lamps, if dense { 99_998 } else { 1 });
         let mut editor = Editor::default();
         editor.toggle(true);
         editor.toggle_list(&scene);
@@ -1163,7 +1172,8 @@ mod tests {
         }
         let idle = start.elapsed();
         assert_eq!(editor.revision, initial);
-        assert_eq!(editor.browser.as_ref().unwrap().total, 100_000);
+        let roots = 100_000 - usize::from(dense);
+        assert_eq!(editor.browser.as_ref().unwrap().total, roots);
         editor.scroll_browser(&scene, isize::MAX);
         assert_eq!(
             editor.browser.as_ref().unwrap().lines.last().unwrap().value,
@@ -1180,7 +1190,7 @@ mod tests {
         eprintln!("100000 entities, 6 visible, idle {:.1} ns/frame across 100000 frames; 128 CPU page changes including raster p50 {:?} p99 {:?}",idle.as_nanos() as f64/100_000.,pages[64],pages[126]);
         editor.select_row(&scene, None, scene.stage().row("item.099999").unwrap())?;
         editor.toggle_list(&scene);
-        assert_eq!(editor.browser.as_ref().unwrap().offset, 99_994);
+        assert_eq!(editor.browser.as_ref().unwrap().offset, roots - 6);
         editor.toggle_parts(&scene);
         let mut edits = Vec::new();
         for _ in 0..256 {
@@ -1190,13 +1200,29 @@ mod tests {
                 editor.field_key(&mut scene, KeyCode::Enter, None, ModifiersState::empty()),
                 Some(true)
             );
-            assert_eq!(scene.local_lights().1[0].intensity, 15.25);
+            assert_eq!(scene.local_lights().1[lamps - 1].intensity, 15.25);
             assert!(editor.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?);
-            assert_eq!(scene.local_lights().1[0].intensity, 7.);
+            assert_eq!(scene.local_lights().1[lamps - 1].intensity, 7.);
             edits.push(tick.elapsed());
         }
         edits.sort();
-        eprintln!("100000 entities, 256 authored light commit+undo pairs including composed inspector refresh: p50 {:?} p99 {:?}",edits[128],edits[253]);
+        eprintln!("100000 entities, {lamps} lights, 256 authored light commit+undo pairs including composed inspector refresh: p50 {:?} p99 {:?}",edits[128],edits[253]);
+        if dense {
+            let root = scene.id("item.049999").unwrap();
+            let mut moves = Vec::with_capacity(256);
+            for i in 0..256 {
+                let at = [2_000_000.125 + i as f64, 0., -2_000_000.25];
+                let tick = Instant::now();
+                scene.set(root, &voxel_scene::kinds::Transform { at, ..Default::default() })?;
+                moves.push(tick.elapsed());
+                let lights = scene.local_lights().1;
+                assert_eq!(lights[49_998].position, at);
+                assert_eq!(lights[lamps - 2].position, at);
+                assert_eq!(lights[49_999].position, [0.; 3]);
+            }
+            moves.sort();
+            eprintln!("{lamps} lights, 256 live parent moves: p50 {:?} p99 {:?}", moves[128], moves[253]);
+        }
         let pairs = 128;
         for name in ["start", "item.099998"] {
             let row = scene.stage().row(name).unwrap();

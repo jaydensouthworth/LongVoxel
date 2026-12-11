@@ -122,6 +122,10 @@ Add `LV_STRUCTURE_REPARENT=1` to the branch profile to time the scene operation,
 
 #### Point lights
 
+Changing a point light updates its entry in the scene's light list. A parent transform updates its affected descendants in a single revision. Moving other effects, such as a particle emitter on that parent, still requires rebuilding their table. The scene checks every active light position before publishing any change.
+
+`LV_HIERARCHY_LIGHTS=1 cargo test --release -p voxel-app --bin voxel hierarchy_100k_profile -- --ignored --nocapture` exercises 99,998 lights. In four runs on the same four CPU cores in control, new, new, control order, an intensity edit and its undo including inspector refresh fell from 20.84–21.52 ms to 0.066–0.067 ms p99. A live parent transform moving two lights fell from 10.29–10.36 ms to 0.0099–0.0100 ms p99. Each operation had 256 samples. With a single light in the same number of entities, the edit and undo pair took 0.066 ms before and 0.059 ms after. These measurements end before renderer upload.
+
 Batching the light indices reduced median undo time for a 256-light deletion from 1.63–1.64 to 1.04–1.05 ms in four alternating runs. The p99 ranges overlapped at 1.69–1.71 and 1.09–1.75 ms respectively. With simultaneous world generation and a release build the new p99 was 5.02 ms with a 10.49 ms maximum.
 
 On the next rendered frame, an individual addition, removal or property change updates the affected branches of the light tree. A moving light is reinserted at its new position. Bulk changes and reordered lights rebuild the spatial tree. Each frame slot retains its encoded tree. The renderer writes changed leaves, affected ancestors and any rows shifted by a structural edit. A change of camera origin or buffer allocation refreshes the entire slot.
