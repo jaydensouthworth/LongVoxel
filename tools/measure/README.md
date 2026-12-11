@@ -902,6 +902,74 @@ These are GPU-command times for this scene. CPU extraction, uploads,
 no-change detection, a hard per-frame edit budget and publication of new
 geometry alongside the correct SVO generation are additional streaming work.
 
+#### Replaying subtree bounds in the actual primary walk
+
+An offline replay installed the exported hardware bounds into the ordinary
+ray list on frame 319 only. The scheduler kept its existing gaps and only
+raised starts in plain primary tiles. The original control went through
+the same buffer and scheduler operation. The `56dea48` control alternated ordinary and candidate starts in the same
+command buffer and timestamped each plain primary dispatch. Of 64 dispatches
+in ABBA order the first eight warmed up the GPU. Each of the 14 remaining
+quartets supplied one paired difference, averaging its two controls and
+its two candidates. These timings exclude scheduling and production of the
+starts. Commands and extraction code are available at `e870c8e`.
+
+| Start replay | Original walk median ms | Candidate walk median ms | Median paired difference ms |
+| --- | ---: | ---: | ---: |
+| Original replayed as candidate | 8.653 | 8.622 | -0.034 |
+| 16 m boxes | 8.704 | 8.627 | -0.050 |
+| 4 m boxes | 8.639 | 8.591 | -0.048 |
+| Observed hit minus 1 m | 8.611 | 7.204 | -1.398 |
+
+| Input on frame 319 | Iterations per ray | Descents | Descents before first step | Levels climbed | Lanes active |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original temporal start | 22.8 | 10.4 | 4.7 | 4.6 | 48% |
+| 16 m boxes | 22.8 | 10.4 | 4.7 | 4.6 | 48% |
+| 4 m boxes | 22.5 | 10.3 | 4.7 | 4.5 | 47% |
+| Observed hit minus 1 m | 11.4 | 6.8 | 5.2 | 1.0 | 76% |
+
+The 4 m query advanced 26.174% of the rays by more than one voxel, but
+removed just 0.3 traversal iterations per ray on average. As an
+optimistic offline reference, the separate recorded primary depth gave
+each ray a start one metre in front of its observed hit, clipped at the
+ordinary 17.96 km near/far handoff. This removed half the iterations and
+increased active lane occupancy by 28 percentage points. Initial descents
+still averaged 5.2. A start that accurate has to be found within the frame
+budget before these potential savings can translate into throughput.
+
+All 3,686,400 stored depth words matched the original when replaying either
+hardware bound and the saved-hit reference. The 16 m and 4 m material
+views at 2560×1440 matched the original in every output channel. A separate
+run of the standalone 16 m query with Vulkan synchronization validation
+enabled reproduced both bound buffers bit for bit and emitted zero
+synchronization diagnostics.
+
+The desktop's reported spare video memory fell to 1.25 GB during this
+series. A normal device-local replay ran out of memory. The RTX control
+above instead placed the SVO nodes, materials and normals in host-visible
+memory at `abde626`. It kept the complete 2560×1440 renderer and both
+unchanged world trees on the original GPU. Earlier fully device-local
+production flights measured about 4–5 ms for the primary stage; these
+host-backed walk times cannot establish an equivalent frame-time saving.
+
+A separate opt-in control at `8f7fe77` enabled the driver's Vulkan
+pageable device-local memory feature. On this same full geometry it could
+request all of the normal device-local world allocations and finish the
+320-frame run. On frames 32–318 the median GPU frame was 286.315 ms
+and p99 was 368.631 ms. The original control depth matched bit for bit.
+This establishes a startup route under pressure. The timing cost under
+pressure makes it unsuitable for qualifying the target. [Vulkan pageable
+device-local memory](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_pageable_device_local_memory.html)
+
+The measured walk savings for the two hardware covers were each about
+0.05 ms, close to the 0.034 ms null-control difference. The standalone
+queries added 0.431 and 0.635 ms above their ray-generation and I/O
+control. The portable SVO walk remains the production path. An end-to-end
+streaming flight with device-local resident trees, a different camera or
+active sway would require fresh validation and timing. This experiment
+demonstrates the value of locating a much tighter surface interval on the
+captured frame. It establishes no 250 FPS result.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
