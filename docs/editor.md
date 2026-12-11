@@ -1,5 +1,10 @@
 # Inspecting a scene
 
+Press **Tab** to pause the scene in the editor. Click a visible voxel limb to
+select its actor. The outline follows the current pose. A wall or body in
+front takes the click. Press **Tab** again to resume the animation.
+[Walker scene and rig authoring](voxel-animation.md).
+
 With the default project controls, **F6** switches between flying and walking. While walking, **WASD** moves along the ground, **Left Shift** runs and **Space** jumps. The player is 0.625 m wide and 1.75 m tall, with an eye height of 1.625 m. Walls, floors and ceilings use the scene's solid voxel materials. Liquids and foliage with no collision allow passage. Start walking from a camera position with room for the player. Entering the editor returns navigation to flight.
 
 While grounded, the player climbs a voxel riser when there is room for the full body above it and solid footing on the tread. Short downward steps keep the player grounded. Steeper drops use gravity. The default maximum rise or drop is 0.25 m (four voxels). Set `--walk-step-m 0.0625` to allow one voxel, or `--walk-step-m 0` to turn automatic stepping off. Games can set `Character::max_step_m` directly.

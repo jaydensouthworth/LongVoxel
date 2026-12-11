@@ -226,7 +226,11 @@ that go with how threads fall.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
-   select a paused simulation body. See [viewer controls](docs/editor.md).
+   select a paused simulation body. Clicking a visible limb of a paused
+   voxel character selects its actor. In the signed 204.8 km window test,
+   clicks selected the worker’s shin, a foreground post, a simulated cube
+   and the wall beside the worker. Clicking the ground cleared the selection.
+   See [viewer controls](docs/editor.md).
    Arrow keys and Page Up/Down move the selection along world axes by a
    voxel, or by a metre with Shift. The window test moved the yard post to
    (515.0625, 33, 507), saved it, then exercised undo and both redo shortcuts.
