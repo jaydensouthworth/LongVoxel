@@ -1611,7 +1611,7 @@ mod tests {
         assert!(said(yard_with(as_it_is, &bad("azimuth_deg", "(1.0"))).contains("Sun.azimuth_deg"));
         assert!(said(yard_with(as_it_is, &bad("azimuth", "1.0"))).contains("the entity \"sun\", its Sun"));
         // the ground hidden: a scene with no voxels is none
-        let bare = Overrides { hide: vec![("layer".into(), "ground".into()), ("layer".into(), "props".into())], ..Default::default() };
+        let bare = Overrides { hide: ["ground", "props", "built"].map(|name| ("layer".into(), name.into())).to_vec(), ..Default::default() };
         assert!(said(yard_with(as_it_is, &bare)).contains("this scene has 0"));
         // a material hidden that a kind of body is made of: the body is of nothing
         let no_oak = Overrides { hide: vec![("material".into(), "oak".into())], ..Default::default() };

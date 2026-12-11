@@ -198,6 +198,9 @@ mod tests {
         reg.rule("fixture:one", one);
         let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
         let mut layer = Layer::read(&project.scene("yard"))?;
+        // The fixture adds procedural placement rules underneath the pond.
+        let rows = layer.defs.get_mut("layer").unwrap();
+        let pond = rows.remove("built").unwrap();
         let (a, b) = ([16, 640, 16], [48, 640, 16]);
         for (name, material, at) in [("first", "stone", a), ("second", "oak", b)] {
             let model = crate::builtin::BoxAsk {
@@ -228,6 +231,7 @@ mod tests {
                 },
             )?;
         }
+        layer.defs.get_mut("layer").unwrap().0.push(("built".into(), pond));
         let read = |layer: Layer, over: &Overrides| -> Result<Scene> {
             Scene::of(Stack::open_layer(layer, &reg, over)?, &reg, over)
         };
