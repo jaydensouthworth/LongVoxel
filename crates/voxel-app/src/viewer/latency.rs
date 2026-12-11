@@ -4,6 +4,23 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+/// Mean, p99 and p99.9 of a nonempty span. Preserve the original frame
+/// order for diagnostics. Only the last 1% needs a second selection.
+pub(super) fn report(samples: &[f32], scratch: &mut Vec<f32>) -> (f32, f32, f32) {
+    let n = samples.len();
+    let avg = (samples.iter().map(|&dt| f64::from(dt)).sum::<f64>() / n as f64) as f32;
+    scratch.clear();
+    scratch.extend_from_slice(samples);
+    let (i, j) = (n * 99 / 100, n * 999 / 1000);
+    let (_, low, tail) = scratch.select_nth_unstable_by(i, f32::total_cmp);
+    let slow = if i == j {
+        *low
+    } else {
+        *tail.select_nth_unstable_by(j - i - 1, f32::total_cmp).1
+    };
+    (avg, *low, slow)
+}
+
 pub(super) struct LatencySample {
     pub clock_index: usize,
     pub draw: u64,
@@ -47,4 +64,17 @@ pub(super) fn write<'a>(
         }
     }
     out.flush()
+}
+
+#[test]
+fn running_and_final_reports_match_sorted_frames() {
+    let mut scratch = Vec::new();
+    for n in [20000, 1, 99, 100, 101, 211, 999, 1000, 1001, 1800, 11057] {
+        let mut samples: Vec<_> = (0..n).map(|i| (i * 91 % 307) as f32).collect();
+        let (avg, p99, p999) = report(&samples, &mut scratch);
+        assert_eq!(avg, samples.iter().sum::<f32>() / n as f32);
+        samples.sort_unstable_by(f32::total_cmp);
+        assert_eq!(p99, samples[n * 99 / 100]);
+        assert_eq!(p999, samples[n * 999 / 1000]);
+    }
 }

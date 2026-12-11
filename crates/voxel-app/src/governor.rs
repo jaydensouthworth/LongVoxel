@@ -96,6 +96,14 @@ impl Governor {
         self.since_switch_s = 0.0;
     }
 
+    // The report uses sorted[floor(0.99 * n)]. We only need to compare
+    // that sample to a bound. Counting fast enough frames leaves the
+    // history in time order without copying or sorting it.
+    fn holds(&self, fast_enough: impl Fn(f32) -> bool) -> bool {
+        let n = self.recent.len();
+        self.recent.iter().filter(|&&ms| fast_enough(ms)).count() > n * 99 / 100
+    }
+
     /// A frame took `dt_s`. Which rate is the next to be traced at (0: a
     /// quarter of the image, 1: an eighth, 2: a sixteenth)?
     pub fn frame(&mut self, dt_s: f32) -> usize {
@@ -115,12 +123,8 @@ impl Governor {
             return self.rate;
         }
         self.until_check_s = CHECK_S;
-        let mut sorted: Vec<f32> = self.recent.iter().copied().collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        // the slowest frame in a hundred: all but one in a hundred are
-        // no slower
-        let low = sorted[((sorted.len() * 99).div_ceil(100)).saturating_sub(1)];
-        let mean = sorted.iter().sum::<f32>() / sorted.len() as f32;
+        let mean = (self.recent.iter().map(|&ms| f64::from(ms)).sum::<f64>()
+            / self.recent.len() as f64) as f32;
         // what the last change of rate did to the mean frame, once the
         // frames since are enough to say
         if let Some((before, from)) = self.at_switch.take() {
@@ -129,7 +133,7 @@ impl Governor {
             // have changed meanwhile)
             self.step_ms[upper] = step.clamp(0.1, 3.0);
         }
-        if low > self.floor_ms && self.rate + 1 < RATES {
+        if self.rate + 1 < RATES && !self.holds(|ms| ms <= self.floor_ms) {
             // This rate does not hold the floor: the next one down. (If
             // this one was tried only just now, it is tried again later
             // than last time.)
@@ -142,7 +146,7 @@ impl Governor {
             self.switch(self.rate + 1, mean);
         } else if self.rate > 0
             && self.since_switch_s >= self.retry_s[self.rate - 1]
-            && low + 1.15 * self.step_ms[self.rate - 1] < 0.96 * self.floor_ms
+            && self.holds(|ms| ms + 1.15 * self.step_ms[self.rate - 1] < 0.96 * self.floor_ms)
         {
             // at the rate above, the slowest frames would still be inside
             // the floor, with a little to spare
@@ -155,6 +159,22 @@ impl Governor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn governor_matches_report_rank_including_whole_hundreds() {
+        let mut g = Governor::new(250.);
+        for n in [150, 199, 200, 201, 300, 1000, 1001] {
+            for slow in [n / 100 - 1, n / 100, n / 100 + 1] {
+                g.recent.clear();
+                g.recent.resize(n - slow, 4.);
+                g.recent.resize(n, 5.);
+                let expected = g.recent[n * 99 / 100] <= 4.;
+                g.recent.rotate_right(n / 2);
+                assert_eq!(g.holds(|ms| ms <= 4.), expected, "{slow} of {n}");
+                assert!(!g.holds(|ms| ms < 4.));
+            }
+        }
+    }
 
     /// Frames that take `ms[rate]` at the rate the governor chooses, one
     /// in fifty of them `spike_ms` slower, for `seconds`. Returns the

@@ -236,6 +236,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         speed: 40.0,
         last_frame: Instant::now(),
         dts: Vec::with_capacity(4096),
+        report_scratch: Vec::with_capacity(2048),
         clocks: Vec::with_capacity(4096),
         last_report: Instant::now(),
         report_begin: 0,
@@ -330,6 +331,7 @@ struct App {
     speed: f32, // m/s
     last_frame: Instant,
     dts: Vec<f32>,
+    report_scratch: Vec<f32>,
     /// When each of those frames began (seconds since the epoch).
     clocks: Vec<f64>,
     /// Per frame, in step with `dts`: CPU milliseconds spent before the
@@ -1703,16 +1705,13 @@ impl App {
             }
         }
         if self.last_report.elapsed().as_secs_f32() > 2.0 && self.dts.len() - self.report_begin > 100 {
-            let mut sorted = self.dts[self.report_begin..].to_vec();
+            let span = &self.dts[self.report_begin..];
+            let (avg, p99, p999) = latency::report(span, &mut self.report_scratch);
             self.report_begin = self.dts.len();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
-            let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
             self.low_fps = Some(p99.recip());
-            let p999 = sorted[((sorted.len() as f32 * 0.999) as usize).min(sorted.len() - 1)];
             log::info!(
                 "{} frames: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps | pos {:.0},{:.0},{:.0} speed {:.0} m/s",
-                sorted.len(),
+                span.len(),
                 1.0 / avg,
                 avg * 1e3,
                 1.0 / p99,
@@ -2389,15 +2388,11 @@ impl ApplicationHandler for App {
                         .collect();
                     let _ = std::fs::write(path, text);
                 }
-                let mut sorted = self.dts[skip..].to_vec();
-                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
-                let p99 = sorted[(sorted.len() as f32 * 0.99) as usize];
-                let p999 = sorted
-                    [((sorted.len() as f32 * 0.999) as usize).min(sorted.len() - 1)];
+                let span = &self.dts[skip..];
+                let (avg, p99, p999) = latency::report(span, &mut self.report_scratch);
                 log::info!(
                     "BENCH internal {}x{}: {} frames | avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps ({:.2} ms)",
-                    self.cfg.width, self.cfg.height, sorted.len(),
+                    self.cfg.width, self.cfg.height, span.len(),
                     1.0 / avg, avg * 1e3,
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
