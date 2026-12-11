@@ -15,6 +15,7 @@
 //! been taken away is empty; one that has had a voxel put into it is
 //! filled.
 
+pub mod archive;
 mod far;
 pub use far::{EditGrid, FarEdits};
 
@@ -192,6 +193,7 @@ impl EditChunk {
 
 /// A shape made one thing (`mat`; 0: nothing), and its box.
 struct Op {
+    seq: u64,
     shape: Shape,
     mat: u8,
     lo: [i64; 3],
@@ -293,6 +295,10 @@ pub struct EditLayer {
     /// the same world, however it came to be.
     put: [HashMap<[i64; 3], u32, Keyed>; LEVELS],
     ops: Vec<Op>,
+    next_seq: u64,
+    /// Only slowly rising fills need an external handle. Compact archives
+    /// preserve its sequence even after older overwritten shapes are gone.
+    fills: HashMap<u64, usize, Keyed>,
     /// By level: the shapes no larger than that level's blocks (and
     /// larger than the level's below), by the blocks they are in.
     op_blocks: [HashMap<[i64; 3], Vec<u32>, Keyed>; LEVELS],
@@ -864,6 +870,12 @@ impl EditLayer {
 
     /// Keep `shape` as a shape, made `mat` up to the height `top`.
     fn keep(&mut self, shape: Shape, mat: u8, top: i64) -> usize {
+        let seq = self.next_seq;
+        self.keep_at(seq, shape, mat, top);
+        seq as usize
+    }
+
+    fn keep_at(&mut self, seq: u64, shape: Shape, mat: u8, top: i64) {
         let (lo, hi) = shape.bounds();
         let widest = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap();
         let (mut level, mut block) = (0, CHUNK);
@@ -872,7 +884,11 @@ impl EditLayer {
             level += 1;
         }
         let i = self.ops.len() as u32;
-        self.ops.push(Op { shape, mat, lo, hi, top, dead: false });
+        self.next_seq = seq + 1;
+        self.ops.push(Op { seq, shape, mat, lo, hi, top, dead: false });
+        if top != i64::MAX {
+            self.fills.insert(seq, i as usize);
+        }
         self.op_level[level].push(i);
         let (bl, bh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
         for z in bl[2]..=bh[2] {
@@ -886,7 +902,6 @@ impl EditLayer {
             Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
             None => (lo, hi),
         });
-        i as usize
     }
 
     /// Begin filling `shape` with `mat` from the bottom: none of it is
@@ -905,15 +920,17 @@ impl EditLayer {
     /// it is of, are its own now. Returns the box of voxels changed, if
     /// any were.
     pub fn raise(&mut self, fill: usize, top: i64) -> Option<([i64; 3], [i64; 3])> {
+        let index = *self.fills.get(&(fill as u64))?;
         let (shape, mat, was, lo, hi) = {
-            let op = self.ops.get(fill)?;
+            let op = &self.ops[index];
+            if op.dead { return None; }
             (op.shape, op.mat, op.top, op.lo, op.hi)
         };
         let top = top.min(hi[1]);
         if top <= was {
             return None;
         }
-        self.ops[fill].top = top;
+        self.ops[index].top = top;
         let (lo, hi) = ([lo[0], (was + 1).max(lo[1]), lo[2]], [hi[0], top, hi[2]]);
         if !self.chunks.is_empty() {
             let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
