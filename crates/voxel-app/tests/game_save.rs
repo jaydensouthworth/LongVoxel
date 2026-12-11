@@ -459,12 +459,14 @@ fn released_walking_slots_resume_across_lossless_world_encodings() {
         "--game-save",
         &direct,
     ]);
-    // Unmodified release executables wrote these two tick-25 snapshots using
+    // Unmodified release executables wrote these tick-25 snapshots using
     // --scene walk-course --game .../walk.run.ron --game-for-ms 417.
     let v8 = include_bytes!("data/walking-v1/eeba886.lvsave");
     let v9 = include_bytes!("data/walking-v1/d40e3de.lvsave");
+    let forest_memo = include_bytes!("data/walking-v1/23c4e5b.lvsave");
     assert_ne!(&v8[..], &v9[..]);
-    for legacy in [&v8[..], &v9[..]] {
+    assert_ne!(&v8[..], &forest_memo[..]);
+    for legacy in [&v8[..], &v9[..], &forest_memo[..]] {
         fs::write(&slot, legacy).unwrap();
         ok(&[
             "--game-load",
@@ -506,6 +508,59 @@ fn released_walking_slots_resume_across_lossless_world_encodings() {
         "save and authored scene differ",
     );
     assert_eq!(fs::read(&slot).unwrap(), unknown);
+}
+
+#[test]
+fn alpine_fingerprint_changes_only_spare_core_worlds() {
+    use voxel_scene::{CodeInfo, Overrides, Registry, Scene};
+
+    let tmp = Files::new();
+    let src = fs::read_to_string(course().join("walk-course.scene.ron")).unwrap();
+    let root = tmp.0.join("course.scene.ron");
+    let mut old = Registry::core();
+    alpine::register(&mut old);
+    old.pack(
+        "alpine",
+        CodeInfo {
+            version: 1,
+            fingerprint: 0x16d5_a03a_4b29_8d21,
+        },
+    );
+    let mut updated = old.clone();
+    updated.pack(
+        "alpine",
+        CodeInfo {
+            version: 1,
+            fingerprint: 0x1234_5678_9abc_def0,
+        },
+    );
+    let open = |reg| Scene::read(&root, reg, &Overrides::default()).unwrap();
+
+    fs::write(&root, &src).unwrap();
+    let original = open(&old).game_save_basis().unwrap();
+    assert_eq!(
+        open(&updated)
+            .check_game_save_basis(Some(original))
+            .unwrap(),
+        original
+    );
+    for (before, after) in [
+        ("role: Scene,", "role: Scene, needs: [\"alpine\"],"),
+        ("\"Spawn\": ()", "\"viewer:flight\": (), \"Spawn\": ()"),
+        ("\"world\":", "\"model\": {\"stones\": (from: Made(by: \"alpine:boulders\", with: (count: 1)))}, \"world\":"),
+        ("\"core:flat\", with: (top_m: 0.0, surface: \"stone\")", "\"alpine:ground\", with: (seed: 1337)"),
+    ] {
+        let changed = src.replace(before, after);
+        assert_ne!(changed, src);
+        fs::write(&root, changed).unwrap();
+        let active = open(&old).game_save_basis().unwrap();
+        let newer = open(&updated);
+        let rejected = newer.check_game_save_basis(Some(active)).unwrap_err();
+        assert!(rejected.to_string().contains("save and authored scene differ"), "{after}: {rejected}");
+        let current = newer.game_save_basis().unwrap();
+        assert_ne!(active, current);
+        assert_eq!(newer.check_game_save_basis(Some(current)).unwrap(), current);
+    }
 }
 
 #[test]
