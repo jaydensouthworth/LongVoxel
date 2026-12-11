@@ -52,6 +52,7 @@ pub mod fluid;
 pub mod fracture;
 pub mod gas;
 pub mod joints;
+pub mod navigation;
 pub mod physics;
 pub mod rubble;
 pub mod runner;

@@ -109,6 +109,8 @@ pub enum Chunk {
 use voxel_engine::edit::Keyed;
 
 pub struct WorldVoxels {
+    // Distinguish scene replacement and collision edits from ordinary cache eviction.
+    pub(crate) collision_version: (u64, u64),
     source: Arc<dyn VoxelSource + Send + Sync>,
     /// The edit layer the source is read through, if it is one and
     /// whoever made this says so: what tells liquid the world gives - a
@@ -126,7 +128,9 @@ pub struct WorldVoxels {
 
 impl WorldVoxels {
     pub fn new(source: Arc<dyn VoxelSource + Send + Sync>, phase: [Phase; 256]) -> Self {
-        Self { source, edits: None, phase, chunks: HashMap::default(), capacity: 1 << 17, built: 0 }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_WORLD: AtomicU64 = AtomicU64::new(1);
+        Self { collision_version: (NEXT_WORLD.fetch_add(1, Ordering::Relaxed), 0), source, edits: None, phase, chunks: HashMap::default(), capacity: 1 << 17, built: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -144,11 +148,13 @@ impl WorldVoxels {
 
     /// Forget what was asked (the world changed).
     pub fn clear(&mut self) {
+        self.collision_version.1 = self.collision_version.1.wrapping_add(1);
         self.chunks.clear();
     }
 
     /// Forget what was asked of the voxels `lo..=hi`: they have changed.
     pub fn forget(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        self.collision_version.1 = self.collision_version.1.wrapping_add(1);
         let (k0, k1) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
         let boxed = (0..3).map(|a| (k1[a] - k0[a] + 1).max(0) as u128).product::<u128>();
         if boxed > self.chunks.len() as u128 {
@@ -416,7 +422,11 @@ impl WorldVoxels {
     /// chunk has the source asked for all of it again.)
     pub fn patch(&mut self, p: [i64; 3], mat: u8) {
         let phase = if mat == 0 { Phase::Nothing } else { self.phase[mat as usize] };
-        let Some(c) = self.chunks.get_mut(&p.map(|v| v.div_euclid(CHUNK))) else { return };
+        let Some(c) = self.chunks.get_mut(&p.map(|v| v.div_euclid(CHUNK))) else {
+            // A previous route may still refer to this evicted chunk.
+            self.collision_version.1 = self.collision_version.1.wrapping_add(1);
+            return;
+        };
         let chunk = Arc::make_mut(c);
         if !matches!(chunk, Chunk::Mixed(_)) {
             let mut mx = Mixed::empty();
@@ -452,6 +462,7 @@ impl WorldVoxels {
         // (what bears, only where something solid came or went: liquid
         // running, which this is for, changes none of it)
         if was != (phase == Phase::Solid) {
+            self.collision_version.1 = self.collision_version.1.wrapping_add(1);
             mx.bear();
         }
     }
