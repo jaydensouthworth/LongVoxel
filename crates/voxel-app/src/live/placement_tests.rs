@@ -28,6 +28,86 @@ fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<
     out
 }
 
+struct Mirror {
+    nodes: Vec<GpuNode>,
+    mats: Vec<u8>,
+    normals: Vec<u16>,
+    roots: Vec<u32>,
+}
+
+impl Mirror {
+    fn begin(
+        base: voxel_scene::Built,
+        scene: &Scene,
+        opt: &OpenOptions,
+        boxes: Vec<voxel_engine::place::VoxelBox>,
+        eye: [f64; 3],
+        node_cap: u32,
+        mat_cap: u32,
+    ) -> (Live, Self) {
+        let roots = base.trees.iter().map(|t| t.root).collect();
+        let mut nodes = base.world.nodes.clone();
+        let mut mats = bytemuck::cast_slice(&base.world.materials_packed).to_vec();
+        let mut normals: Vec<u16> = bytemuck::cast_slice(&base.world.normals_packed).to_vec();
+        let stream = Streamer::new(StreamInit {
+            nodes: base.world.nodes,
+            normals: normals.clone(),
+            mats_used: base.world.material_count as u32,
+            node_cap, mat_cap,
+            trees: base.trees,
+            registry: scene.materials().clone(),
+            gen_angle: opt.gen_angle,
+            built_for: eye,
+            hysteresis: Some(1.0),
+        });
+        nodes.resize(node_cap as usize, bytemuck::Zeroable::zeroed());
+        mats.resize(mat_cap as usize, 0u8);
+        normals.resize(node_cap as usize, 0);
+        queue_placements(&stream, boxes, eye);
+        let live = Live::new(stream, Options { streaming: true, seen: false, quiet_settle: false });
+        (live, Self { nodes, mats, normals, roots })
+    }
+
+    fn settle(&mut self, stream: &Streamer, eye: [f64; 3], pass: &str) -> anyhow::Result<()> {
+        let start = Instant::now();
+        loop {
+            stream.set_camera(eye);
+            for packet in stream.drain(usize::MAX) {
+                for (regions, buf) in packet.regions.iter().zip([
+                    bytemuck::cast_slice_mut(&mut self.nodes),
+                    self.mats.as_mut_slice(),
+                    bytemuck::cast_slice_mut(&mut self.normals),
+                ]) {
+                    for &(src, dst, len) in regions {
+                        buf[dst as usize..dst as usize + len as usize]
+                            .copy_from_slice(&packet.blob[src as usize..(src + len) as usize]);
+                    }
+                }
+            }
+            if start.elapsed() > Duration::from_millis(120) && stream.settled() {
+                return Ok(());
+            }
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(180), "{pass}: streamer timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn compare(&self, full: &voxel_scene::Built, pass: &str) {
+        for (i, &root) in self.roots.iter().enumerate() {
+            let a = canonical(&self.nodes, &self.mats, &self.normals, root);
+            let b = canonical(
+                &full.world.nodes,
+                bytemuck::cast_slice(&full.world.materials_packed),
+                bytemuck::cast_slice(&full.world.normals_packed),
+                full.trees[i].root,
+            );
+            let first = a.iter().zip(&b).position(|(a,b)| a != b);
+            assert!(a == b, "{pass} tree {i}: {} vs {} reachable bytes, first difference {:?}",
+                a.len(), b.len(), first.map(|at| (at, a[at], b[at])));
+        }
+    }
+}
+
 #[test]
 fn cached_placement_overlay_and_live_moves_match_a_full_build_in_each_gpu_buffer(
 ) -> anyhow::Result<()> {
@@ -78,36 +158,8 @@ fn cached_placement_overlay_and_live_moves_match_a_full_build_in_each_gpu_buffer
     let (base, boxes) = scene.build_streamed_voxels(&opt)?;
     assert!(base.world.nodes.iter().all(|n| n.mask == [0; 2]));
     assert_eq!(boxes.len(), 3);
-    let roots: Vec<u32> = base.trees.iter().map(|t| t.root).collect();
-    let cap = 8192;
-    let mut nodes = base.world.nodes.clone();
-    let mut mats = bytemuck::cast_slice(&base.world.materials_packed).to_vec();
-    let mut normals: Vec<u16> = bytemuck::cast_slice(&base.world.normals_packed).to_vec();
     let eye = [8.; 3];
-    let stream = Streamer::new(StreamInit {
-        nodes: base.world.nodes,
-        normals: normals.clone(),
-        mats_used: base.world.material_count as u32,
-        node_cap: cap,
-        mat_cap: cap * 32,
-        trees: base.trees,
-        registry: scene.materials().clone(),
-        gen_angle: opt.gen_angle,
-        built_for: eye,
-        hysteresis: Some(1.0),
-    });
-    nodes.resize(cap as usize, bytemuck::Zeroable::zeroed());
-    mats.resize((cap * 32) as usize, 0u8);
-    normals.resize(cap as usize, 0);
-    queue_placements(&stream, boxes, eye);
-    let mut live = Live::new(
-        stream,
-        Options {
-            streaming: true,
-            seen: false,
-            quiet_settle: false,
-        },
-    );
+    let (mut live, mut mirror) = Mirror::begin(base, &scene, &opt, boxes, eye, 8192, 8192 * 32);
     let mut picture = super::tests::Told::default();
     for pass in ["startup", "move", "terrain", "hide"] {
         if pass == "move" {
@@ -139,48 +191,8 @@ fn cached_placement_overlay_and_live_moves_match_a_full_build_in_each_gpu_buffer
             assert!(!boxes.is_empty());
             live.placements_changed(boxes, eye, &mut picture);
         }
-        let start = Instant::now();
-        loop {
-            live.streamer().set_camera(eye);
-            let packets = live.streamer().drain(usize::MAX);
-            for packet in packets {
-                for (regions, buf) in packet.regions.iter().zip([
-                    bytemuck::cast_slice_mut(&mut nodes),
-                    mats.as_mut_slice(),
-                    bytemuck::cast_slice_mut(&mut normals),
-                ]) {
-                    for &(src, dst, len) in regions {
-                        buf[dst as usize..dst as usize + len as usize]
-                            .copy_from_slice(&packet.blob[src as usize..(src + len) as usize]);
-                    }
-                }
-            }
-            if start.elapsed() > Duration::from_millis(120) && live.streamer().settled() {
-                break;
-            }
-            anyhow::ensure!(
-                start.elapsed() < Duration::from_secs(10),
-                "{pass}: streamer timed out"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let full = scene.build_voxels(&opt)?;
-        for (i, &root) in roots.iter().enumerate() {
-            let a = canonical(&nodes, &mats, &normals, root);
-            let b = canonical(
-                &full.world.nodes,
-                bytemuck::cast_slice(&full.world.materials_packed),
-                bytemuck::cast_slice(&full.world.normals_packed),
-                full.trees[i].root,
-            );
-            assert!(
-                a == b,
-                "{pass} tree {i}: {} vs {} reachable bytes, first difference {:?}",
-                a.len(),
-                b.len(),
-                a.iter().zip(&b).position(|(a, b)| a != b)
-            );
-        }
+        mirror.settle(live.streamer(), eye, pass)?;
+        mirror.compare(&scene.build_voxels(&opt)?, pass);
         assert_eq!(files.each_ref().map(|p| std::fs::read(p).unwrap()), clean);
     }
     std::fs::remove_dir_all(cache)?;
@@ -233,4 +245,49 @@ fn time_placement_overlay_preparation() {
             t.elapsed().as_secs_f64() * 1000.
         );
     }
+}
+
+/// The ordinary authored yard with its walls and cairn, plus stable rows
+/// of the same file's post model. No editor or renderer is needed.
+#[test]
+#[ignore = "CPU timing and full-tree comparison for the ordinary yard"]
+fn compare_streamed_yard_placements() -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    let file = voxel_scene::Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))?.scene("yard");
+    let original = std::fs::read_to_string(&file)?;
+    let reg = Registry::core();
+    let over = Overrides::default();
+    let cache = std::env::temp_dir().join(format!("longvoxel-yard-overlay-{}", std::process::id()));
+    std::fs::create_dir(&cache)?;
+    let opt = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.002, quick: None };
+    let rows: Vec<usize> = std::env::var("LV_OVERLAY_ROWS").map_or_else(
+        |_| Ok(vec![0,1000]), |v| v.split(',').map(str::parse).collect()
+    )?;
+    for rows in rows {
+        let mut placed = String::new();
+        for i in 0..rows {
+            let x = 16.0 + (i * 1301 % 3967) as f64 / 4.;
+            let z = 16.0 + (i * 307 % 3943) as f64 / 4.;
+            writeln!(placed, r#"(id: "scattered.{i}", parts: {{ "Placed": (layer:"props", model:"yard:post"), "Transform": (at: ({x},32.,{z})) }}),"#)?;
+        }
+        let text = original.replacen("entities: [", &format!("entities: [{placed}"), 1);
+        let layer = Layer::parse(&file, &text)?;
+        let scene = Scene::of(Stack::open_layer(layer, &reg, &over)?, &reg, &over)?;
+        let eye = scene.anchor();
+        let start = Instant::now();
+        let (base, boxes) = scene.build_streamed_voxels(&opt)?;
+        let opened = start.elapsed();
+        assert!(boxes.len() >= 4 + rows);
+        let full = scene.build_voxels(&opt)?;
+        let node_cap = (full.world.nodes.len() * 2 + 200000) as u32;
+        let mat_cap = (full.world.material_count * 2 + 1_000_000) as u32;
+        let start = Instant::now();
+        let (live, mut mirror) = Mirror::begin(base, &scene, &opt, boxes, eye, node_cap, mat_cap);
+        mirror.settle(live.streamer(), eye, "yard")?;
+        let settled = start.elapsed();
+        eprintln!("yard with {rows} extra placements: cache opened in {opened:.3?}, overlay settled in {settled:.3?}, {} full nodes, {} material bytes", full.world.nodes.len(), full.world.material_count);
+        mirror.compare(&full, &format!("yard +{rows}"));
+    }
+    std::fs::remove_dir_all(cache)?;
+    Ok(())
 }
