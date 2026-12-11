@@ -697,26 +697,34 @@ impl Scene {
         self.lamps = lamps;
     }
 
-    /// Publish the activity change of one Light leaf. The row and all current
-    /// lamp IDs still resolve while its table entry is inserted or removed.
-    pub(crate) fn splice_leaf_light(&mut self, row: usize, light: Option<voxel_engine::local_light::PointLight>) {
-        let slot = self.lamps.ids.binary_search_by_key(&row, |id| self.stage.number_rows[id]);
-        match (slot, light) {
-            (Ok(at), None) => {
-                self.lamps.ids.remove(at);
-                self.lamps.values.remove(at);
-                self.lamp_version = self.lamp_version.wrapping_add(1);
-            }
-            (Err(at), Some(light)) => {
-                self.lamps.ids.insert(at, self.stage.id(row));
-                self.lamps.values.insert(at, light);
-                self.lamp_version = self.lamp_version.wrapping_add(1);
-            }
-            (Err(_), None) => {} // An inactive leaf has no renderer entry.
-            (Ok(_), Some(_)) => unreachable!("active light already in the table"),
-        }
+    /// All changed light IDs still resolve here. Publish one revision for the
+    /// whole command even when several active lights move into or out of view.
+    pub(crate) fn splice_lights(
+        &mut self,
+        adding: bool,
+        mut changes: Vec<(Id, Option<voxel_engine::local_light::PointLight>)>,
+    ) {
+        use crate::stack::structural::Rows;
+        if changes.is_empty() { return; }
         self.effects_version += 1;
         self.touched.insert(Cost::Effects);
+        let row = |id: &Id| self.stage.number_rows[id];
+        changes.sort_unstable_by_key(|(id, _)| row(id));
+        if adding {
+            changes.retain(|(_, light)| light.is_some());
+            if changes.is_empty() { return; }
+            let slots = Rows::new(changes.iter().enumerate().map(|(i, (id, _))| {
+                self.lamps.ids.binary_search_by_key(&row(id), row).expect_err("new active light") + i
+            }));
+            slots.insert(&mut self.lamps.ids, changes.iter().map(|&(id, _)| id));
+            slots.insert(&mut self.lamps.values, changes.into_iter().map(|(_, light)| light.unwrap()));
+        } else {
+            let slots = Rows::new(changes.iter().filter_map(|(id, _)|
+                self.lamps.ids.binary_search_by_key(&row(id), row).ok()));
+            if slots.take(&mut self.lamps.ids).is_empty() { return; }
+            slots.take(&mut self.lamps.values);
+        }
+        self.lamp_version = self.lamp_version.wrapping_add(1);
     }
 
     /// The light and the start made again from the stage as it stands.

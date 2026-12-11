@@ -60,7 +60,7 @@ Click **Duplicate** or press **Ctrl+D** to copy the selected entity and its chil
 
 Click **Delete** or press **Delete** to remove a branch owned by the active layer. If the branch contains inherited entities, the editor switches its root off in that layer. The hierarchy keeps the inactive rows and the source file keeps its definitions. The parent becomes selected after deletion. Each branch operation takes one undo step. Undo and redo also restore selection. **Ctrl+S** saves the result.
 
-The editor updates affected rows directly when adding, duplicating, deleting or restoring an Empty, non-spawn Camera, Point Light or placed model with no children. A point light follows its resolved parent transform and keeps its authored position in the renderer’s light list across deletion and undo. Deleting a local leaf preserves the order of every other entity. Deleting an inherited leaf writes its enabled state in the active layer. Structural edits to branches with children, simulation components and lights with custom component limits use full scene composition.
+The editor updates affected rows directly when adding, duplicating, deleting or restoring Empty, non-spawn Camera, Point Light and placed model entities. A point light follows its resolved parent transform and keeps its authored position in the renderer’s light list across deletion and undo. Deleting a local leaf preserves the order of every other entity. Deleting an inherited leaf writes its enabled state in the active layer.
 
 Placing a model checks its layer, source, transform and bounds before publishing geometry to a running viewport. Inactive entities and hidden layers have no visible instances. A model keeps its parent in the transform index even when its last sibling goes away. The final user of a model slot releases its grid and coarse levels. Another live instance or a retained undo pose can still own that data.
 
@@ -80,6 +80,23 @@ The release profile below used 100 samples per operation after one warm-up, four
 | Undo middle deletion | 75.12 ms | 0.913 ms | 0.674 ms |
 | Disable inherited model | 72.80 ms | 0.172 ms | 0.270 ms |
 | Undo inherited change | 86.38 ms | 0.324 ms | 0.280 ms |
+
+#### Changing a branch
+
+Copies and removals of these entities can be applied in one batch. The engine resolves all parents, checks lights and prepares model grids before publishing. Undo restores the original row positions even when the children precede their parent or unrelated rows sit between them. An inherited branch can be switched off in the active layer. Children with their own disabled state remain disabled when that branch comes back. Custom reference rules, component limits, conflicting overrides, simulation components and mixed operations can require full composition.
+
+The following measurements used four pinned CPU cores, 100 samples per operation and the same 100,000 rows. In the first two rows every 64th entity and three test positions have a model. The other rows use the named component on every non-spawn entity. The timings cover one command, its selection change, inspector refresh and overlay drawing. A newly loaded grid and renderer work are outside these measurements.
+
+| Branch operation, p99 in ms | Copy | Delete | Undo delete | Disable inherited | Undo disable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 rows, full composition | 70.52 | 72.32 | 74.19 | 79.09 | 80.21 |
+| 32 rows, incremental, two runs | 0.21–0.22 | 0.48–0.49 | 0.58 | 0.07 | 0.17 |
+| 32 point lights | 0.30 | 0.52 | 0.68 | 0.11 | 0.38 |
+| 32 models | 0.42 | 0.52 | 0.76 | 0.10 | 0.35 |
+| 256 models | 1.23 | 0.79 | 1.46 | 0.34 | 0.81 |
+| 1,024 models | 4.16 | 1.80 | 4.27 | 0.96 | 1.68 |
+
+Batching the light indices reduced median undo time for a 256-light deletion from 1.63–1.64 to 1.04–1.05 ms in four alternating runs. The p99 ranges overlapped at 1.69–1.71 and 1.09–1.75 ms respectively. With simultaneous world generation and a release build the new p99 was 5.02 ms with a 10.49 ms maximum.
 
 On the next rendered frame, an individual addition, removal or property change updates the affected branches of the light tree. A moving light is reinserted at its new position. Bulk changes and reordered lights rebuild the spatial tree. Each frame slot retains its encoded tree. The renderer writes changed leaves, affected ancestors and any rows shifted by a structural edit. A change of camera origin or buffer allocation refreshes the entire slot.
 

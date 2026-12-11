@@ -224,3 +224,144 @@ fn placement_validation_precedes_history_ecs_lights_and_live_geometry() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn scattered_families_preserve_order_live_handles_and_independent_off_states() -> Result<()> {
+    let dir = Scratch::new("placement-branches");
+    let path = fixture(&dir);
+    let open = || Scene::read(&path, &Registry::core(), &Overrides::default());
+    let mut s = open()?;
+    let other = s.world().by_id(s.id("last").unwrap()).unwrap();
+    struct RuntimeOnly(u32);
+    s.entities.insert(other, RuntimeOnly(42));
+    let mut parent = cube("frame", "props", "mount")?.with(&Light::default())?;
+    let root = parent.id.id()?;
+    let mut child = cube("child", "other", "frame")?.with(&Light::default())?;
+    let child_id = child.id.id()?;
+    let mut hidden = cube("explicitly-off", "props", "frame")?.with(&Light::default())?;
+    hidden.off = true;
+    let asleep = cube("asleep", "props", "explicitly-off")?;
+    let asleep_id = asleep.id.id()?;
+    let external = cube("neighbour", "props", "pivot")?.with(&Light::default())?;
+    let extra = Record::new("also-external", "View").with(&View::default())?;
+    // A file may list a grandchild before its grandparent. Keep two
+    // unrelated rows between the rows that one delete will take out.
+    parent.tags.push("family".into());
+    child.tags.push("lamp".into());
+    let changes = vec![asleep, external, child, extra, hidden, parent];
+    let undo_insert = edit(
+        &mut s,
+        Change::Group(changes.into_iter().map(Change::Add).collect()),
+        3,
+    )?;
+    let original = s.stage.clone();
+    let child_at = centre(&s, child_id)?;
+    let root_at = centre(&s, root)?;
+    let lights = s.local_lights().0;
+    assert_eq!(s.pick_placed_at(child_at)?.unwrap().id, child_id);
+    let (duplicate, copied) = s.duplicate_branch(root)?;
+    let undo_copy = edit(&mut s, duplicate, 2)?;
+    assert_eq!(s.local_lights().0, lights + 1);
+    assert_eq!(s.placed_bounds(root)?, s.placed_bounds(copied)?);
+    let redo_copy = edit(&mut s, undo_copy, 2)?;
+    assert_eq!(s.stage, original);
+    let undo_copy = edit(&mut s, redo_copy, 2)?;
+    edit(&mut s, undo_copy, 2)?;
+    let delete = s.delete_branch(root)?;
+    let restore = edit(&mut s, delete, 2)?;
+    assert!(s.id("frame").is_none());
+    assert!(s.pick_placed_at(child_at)?.is_none());
+    assert!(s.pick_placed_at(root_at)?.is_none());
+    let delete = edit(&mut s, restore, 2)?;
+    assert_eq!(s.stage, original);
+    assert_eq!(s.pick_placed_at(child_at)?.unwrap().id, child_id);
+    let restore = edit(&mut s, delete, 2)?;
+    edit(&mut s, restore, 2)?;
+    assert_eq!(s.stage, original);
+    let disable = s.delete_branch(s.id("mount").unwrap())?;
+    let enable = edit(&mut s, disable, 3)?;
+    assert!(s.placed_bounds(child_id)?.is_none());
+    assert!(s.placed_bounds(asleep_id)?.is_none());
+    assert!(!s.hand_targets.contains(&root));
+    assert_eq!(s.save()?, vec![path.clone()]);
+    let reopened = open()?;
+    assert_eq!(reopened.stage, s.stage);
+    assert!(reopened.placed_bounds(child_id)?.is_none());
+    edit(&mut s, enable, 3)?;
+    assert!(s.placed_bounds(asleep_id)?.is_none());
+    assert_eq!(s.stage, original);
+    assert_eq!(s.world().get::<RuntimeOnly>(other).unwrap().0, 42);
+    s.save()?;
+    assert_eq!(open()?.pick_placed_at(child_at)?.unwrap().id, child_id);
+    edit(&mut s, undo_insert, 3)?;
+    assert!(s.id("child").is_none());
+    assert!(s.world().get::<RuntimeOnly>(other).is_some());
+    Ok(())
+}
+
+#[test]
+fn bad_last_member_does_not_publish_any_of_the_branch() -> Result<()> {
+    let dir = Scratch::new("placement-branch-errors");
+    let path = fixture(&dir);
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let source = s.voxels()?;
+    let stage = s.stage.clone();
+    let lights = s.local_lights().0;
+    let version = s.inspection_revision;
+    let valid = cube("frame", "props", "mount")?.with(&Light::default())?;
+    let mut invalid = cube("child", "props", "frame")?;
+    *invalid.parts.get_mut(Transform::NAME).unwrap() = Fields::of(&Transform {
+        at: [1e22, 0., 0.],
+        ..Default::default()
+    })?;
+    let mut bad_light = cube("child", "props", "frame")?;
+    bad_light = bad_light.with(&Light {
+        radius_m: -1.,
+        ..Default::default()
+    })?;
+    for broken in [
+        invalid,
+        bad_light,
+        cube("child", "absent", "frame")?,
+        valid.clone(),
+    ] {
+        let command = Change::Group(vec![Change::Add(valid.clone()), Change::Add(broken)]);
+        assert!(s.apply(command).is_err());
+        assert_eq!(s.stage, stage);
+        assert_eq!(s.local_lights().0, lights);
+        assert_eq!(s.inspection_revision, version);
+        assert!(Arc::ptr_eq(&source, &s.voxels()?));
+        assert!(s.take_placement_boxes().is_empty());
+        assert!(s.drain().is_empty());
+        assert!(s.save()?.is_empty());
+        compare_stage(&s)?;
+    }
+    // Reactivation must preflight every descendant before removing an override.
+    let mut inactive = valid;
+    inactive.off = true;
+    let child = cube("child", "absent", "frame")?;
+    edit(
+        &mut s,
+        Change::Group(vec![Change::Add(inactive), Change::Add(child)]),
+        0,
+    )?;
+    s.save()?;
+    let overlay = dir.file(
+        "enable.ron",
+        r#"(format:1,name:"enable",role:Scene,layers:[File("top.ron")])"#,
+    );
+    let mut s = Scene::read(&overlay, &Registry::core(), &Overrides::default())?;
+    s.voxels()?;
+    let before = s.stage.clone();
+    assert!(s
+        .apply(Change::SetOff {
+            target: Target::Entity(IdText("frame".into())),
+            off: false
+        })
+        .is_err());
+    assert_eq!(s.stage, before);
+    assert!(s.drain().is_empty());
+    assert!(s.take_placement_boxes().is_empty());
+    assert!(s.save()?.is_empty());
+    compare_stage(&s)
+}

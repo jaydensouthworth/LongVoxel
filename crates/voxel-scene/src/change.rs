@@ -4,7 +4,7 @@
 //! [`Scene::apply`] takes a [`Change`] - all of it text: ids, the names
 //! of kinds and fields, values as RON - writes it into the layer the
 //! stack is writing to (its *target*), composes the layers again, and
-//! hands back the change that undoes it. Indexed component and leaf edits
+//! hands back the change that undoes it. Indexed component and structural edits
 //! update the affected composed rows directly. Nothing of the scene is changed
 //! if the layers do not compose with it: the layer is put back as it was
 //! and the reason is the error.
@@ -45,7 +45,7 @@ use std::collections::{BTreeSet, HashMap};
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;
-mod leaf;
+mod structural;
 use voxel_ecs::id::Id;
 
 /// What a change is a change to.
@@ -257,7 +257,7 @@ impl Scene {
             _ => self.stack.target(),
         };
         if let Some(done) = self.apply_component(&change, layer)? { return Ok(done); }
-        if let Some(done) = self.apply_leaf(&change, layer)? { return Ok(done); }
+        if let Some(done) = self.apply_structure(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);
         let (was, live_was) = (self.stack.layers().get(layer).context("no such layer")?.clone(), self.stack.live.clone());
         let done = self.put(&change, layer).and_then(|()| self.restage());
