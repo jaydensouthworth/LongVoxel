@@ -460,7 +460,7 @@ mod tests {
             [scene.material("rock"), scene.material("dirt"), scene.material("bark"), scene.role(SHEET_LIQUID)],
             [Some(mat::ROCK), Some(mat::DIRT), Some(mat::BARK), Some(mat::WATER)]
         );
-        let voxel_scene::Simulation { sim: mut now, library, settled } = scene.simulation().unwrap();
+        let voxel_scene::Simulation { sim: mut now, library, settled, .. } = scene.simulation().unwrap();
 
         // scene_sim::build, as it was (the file it read: assets/physics.ron,
         // which is the copy compiled in) ...

@@ -113,6 +113,7 @@ enum Was {
 /// stood among the rows about it, or - none - that it was not there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Restore {
+    session: Option<u64>,
     layer: usize,
     rows: Vec<(Slot, Option<(usize, Was)>)>,
 }
@@ -139,7 +140,7 @@ fn rows_between<T: PartialEq + Clone>(was: &Table<T>, is: &Table<T>, slot: impl 
 impl Restore {
     /// What makes a layer that is now `is` (and the layer that is no
     /// file's, `live_is`) what it `was`.
-    fn between(layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
+    fn between(session: Option<u64>, layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
         let mut rows = Vec::new();
         for (at, record) in was.entities.iter().enumerate() {
             if is.entities.iter().find(|r| r.id == record.id) != Some(record) {
@@ -161,7 +162,7 @@ impl Restore {
                 rows_between(was.get(kind).unwrap_or(&none), is.get(kind).unwrap_or(&none), slot, Was::Fields, &mut rows);
             }
         }
-        Restore { layer, rows }
+        Restore { session, layer, rows }
     }
 }
 
@@ -220,7 +221,10 @@ impl Scene {
         // (what was put back goes back where it came from, whichever
         // layer is being written to now)
         let layer = match &change {
-            Change::Restore(restore) => restore.layer,
+            Change::Restore(restore) => {
+                ensure!(restore.session == self.stack.session_id(), "this undo belongs to a different session");
+                restore.layer
+            }
             _ => self.stack.target(),
         };
         let was_dirty = self.stack.dirty().contains(&layer);
@@ -235,7 +239,7 @@ impl Scene {
             self.stack.set_dirty(layer, was_dirty);
             return Err(e);
         }
-        Ok(Change::Restore(Restore::between(layer, &was, &live_was, &self.stack.layers()[layer], &self.stack.live)))
+        Ok(Change::Restore(Restore::between(self.stack.session_id(), layer, &was, &live_was, &self.stack.layers()[layer], &self.stack.live)))
     }
 
     /// Is this entity one the layers have, as they now stand? (The
@@ -508,7 +512,8 @@ impl Scene {
         let had = self.stage.entities[row].parts.get(T::NAME).is_some();
         let live_was = self.stack.live.over.entities.get(&name).cloned();
         *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
-        if !had {
+        let home = self.reg.part_kind(T::NAME).map(|k| k.home);
+        if !had || home == Some(crate::Home::Sim) {
             return self.restage().inspect_err(|_| {
                 let live = &mut self.stack.live.over.entities;
                 match live_was {
@@ -518,22 +523,35 @@ impl Scene {
             });
         }
 
+        let check_pose = T::NAME == Transform::NAME && self.session_state.active();
+        let previous_pose = check_pose.then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
         let moved = self.stage.set_part(row, T::NAME, &fields)?;
         let mut costs: BTreeSet<Cost> = self.reg.part_kind(T::NAME).map(|kind| kind.cost).into_iter().collect();
         let mut starts = false;
-        for &at in &moved {
-            let record = &self.stage.entities[at];
-            let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
-            if at == row {
-                self.entities.insert(e, part.clone());
+        if T::NAME == Transform::NAME {
+            for &at in &moved {
+                let parts = &self.stage.entities[at].parts;
+                costs.extend(parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
+                starts |= parts.get(Spawn::NAME).is_some();
             }
+        }
+        if let Some(previous) = previous_pose.filter(|_| costs.contains(&Cost::Sim)) {
+            if let Err(error) = self.session_state.sync(&self.stage) {
+                *self.stage.entities[row].parts.entry(T::NAME) = previous;
+                self.stage.set_part(row, T::NAME, &Fields::default())?;
+                match live_was {
+                    Some(was) => *self.stack.live.over.entities.entry(&name) = was,
+                    None => drop(self.stack.live.over.entities.remove(&name)),
+                }
+                return Err(error);
+            }
+        }
+        for &at in &moved {
+            let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
+            if at == row { self.entities.insert(e, part.clone()); }
             if T::NAME == Transform::NAME {
-                // (it, and what stands on it, are somewhere else: what
-                // each carries hears of it)
                 let placed: WorldTransform = self.stage.placed[at];
                 self.entities.insert(e, placed);
-                costs.extend(record.parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
-                starts |= record.parts.get(Spawn::NAME).is_some();
             }
         }
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {

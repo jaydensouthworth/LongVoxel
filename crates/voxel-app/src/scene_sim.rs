@@ -80,7 +80,14 @@ struct PourTool(std::result::Result<(), String>);
 /// simulation. It takes what it must know of the scene's materials from
 /// the simulation just made, not from a second reading of anything.)
 pub fn simulation(scene: &Scene) -> Result<Simulated> {
-    let voxel_scene::Simulation { mut sim, library, settled } = scene.simulation()?;
+    let mut of = scene.simulation()?;
+    let breaker = prepare_tools(scene, &mut of)?;
+    Ok(Simulated { sim: of.sim, library: of.library, settled: of.settled, breaker })
+}
+
+/// Bind the viewer tools to this simulation before its stepping thread starts.
+pub fn prepare_tools(scene: &Scene, of: &mut voxel_scene::Simulation) -> Result<Breaker> {
+    let sim = &mut of.sim;
     let tools = ViewerTools::read(scene)?;
     let gas = |name: &str| {
         sim.world.has_resource::<GasKinds>().then(|| sim.world.resource::<GasKinds>().named(name)).flatten()
@@ -89,8 +96,7 @@ pub fn simulation(scene: &Scene) -> Result<Simulated> {
     sim.world.insert_resource(gases);
     let sheet = sim.world.has_resource::<voxel_sim::sheet::Sheeted>().then(|| sim.world.resource::<voxel_sim::sheet::Sheeted>().material);
     sim.world.insert_resource(PourTool(tools.check_pour(scene, sheet).map_err(|error| error.to_string())));
-    let breaker = Breaker::new(&mut sim, scene.voxels()?, scene.materials(), library.models.len())?;
-    Ok(Simulated { sim, library, settled, breaker })
+    Breaker::new(sim, scene.voxels()?, scene.materials(), of.library.models.len())
 }
 
 /// A change made to the world, for whoever draws it: the box of voxels
@@ -1675,6 +1681,14 @@ mod tests {
         assert_eq!(scene.sim_parts(), ["physics", "rubble", "liquids", "sheets"]);
         let Simulated { mut sim, library, settled, breaker } = simulation(&scene).unwrap();
         assert_eq!(library.models.len(), 1);
+        let body_ids = |world: &World| {
+            let ids = world.read::<voxel_scene::Id>();
+            let mut bodies: Vec<_> = world.read::<RigidBody>().entities().iter().map(|&e| ids.get(e).copied()).collect();
+            bodies.sort_unstable();
+            bodies
+        };
+        let authored = body_ids(&sim.world);
+        assert!(authored.iter().all(Option::is_some));
         let edits = scene.voxels().unwrap();
         // (the turf's top is at 32 m: the voxel under it, and one a metre down)
         let (top, under) = ([8080, 511, 8080], [8080, 496, 8080]);
@@ -1694,7 +1708,7 @@ mod tests {
             }
             sim.step();
         }
-        assert_eq!(sim.world.read::<RigidBody>().len(), 0);
+        assert_eq!(body_ids(&sim.world), authored);
         assert_eq!(sim.world.resource::<voxel_sim::rubble::Census>().written[0] as usize, pieces);
         assert!(!settled.lock().unwrap().is_empty());
     }

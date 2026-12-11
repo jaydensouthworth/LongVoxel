@@ -129,6 +129,6 @@ $B --scene yard --stream-test 20,0,0 --no-sim 2>&1 | grep -E 'tree: streamed|FAI
 # seconds on - yard_bodies.png. What the steps cost is in the other file.)
 $B --scene yard --bodies 20 --frames 400 --out $D/yard_bodies.png 2>&1 | grep -E '^.*(simulation: |bodies between )|rror|panic' | bare > $D/yard_bodies.txt
 cut -c1-400 $D/yard_bodies.txt >> "$V"
-sed -nE 's/^simulation: ([0-9]+) bodies, .*; ([0-9]+) awake, .*/   yard, twenty crates let fall: \1 bodies, \2 awake/p; /^bodies between /s/^/   /p' $D/yard_bodies.txt | tee -a "$G"
+sed -nE 's/^simulation: ([0-9]+) bodies, .*; ([0-9]+) awake, .*/   yard, one suspended crate and twenty dropped: \1 bodies, \2 awake/p; /^bodies between /s/^/   /p' $D/yard_bodies.txt | tee -a "$G"
 grep -iE 'rror|panic' $D/yard_bodies.txt | cut -c1-200 | tee -a "$G"
 echo "block: $G   times and loose counts: $V   stills: $D"

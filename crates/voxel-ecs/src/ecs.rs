@@ -395,9 +395,15 @@ impl World {
 
     /// All components of a kind, to read.
     pub fn read<T: Send + 'static>(&self) -> Ref<'_, Storage<T>> {
-        let cell = self.cell::<T>();
+        self.try_read::<T>()
+            .unwrap_or_else(|| panic!("no component of kind {} has been registered", name::<T>()))
+    }
+
+    /// Read an optional component kind without creating an empty storage.
+    pub fn try_read<T: Send + 'static>(&self) -> Option<Ref<'_, Storage<T>>> {
+        let cell = self.storages.get(&TypeId::of::<T>())?;
         let guard = cell.try_borrow().unwrap_or_else(|_| panic!("{} is being written", name::<T>()));
-        Ref::map(guard, |s| s.as_any().downcast_ref::<Storage<T>>().unwrap())
+        Some(Ref::map(guard, |s| s.as_any().downcast_ref::<Storage<T>>().unwrap()))
     }
 
     /// All components of a kind, to change.

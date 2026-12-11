@@ -6,6 +6,8 @@ mod emitter_test;
 mod governor;
 mod live;
 mod scene_sim;
+#[cfg(test)]
+mod session_test;
 mod viewer;
 mod viewer_tools;
 
@@ -165,7 +167,7 @@ struct Args {
     /// A cloth hung, and a lump of jelly let fall, eight metres ahead.
     cloth: bool,
     lump: bool,
-    sim_steps: u32,
+    sim_steps: Option<u32>,
     settle: bool,
     exact_stream: bool,
     bench_speed: Option<f32>,
@@ -255,7 +257,7 @@ fn parse_args() -> Args {
         bridge: 0.0,
         cloth: false,
         lump: false,
-        sim_steps: 360,
+        sim_steps: None,
         settle: false,
         exact_stream: false,
         bench_speed: None,
@@ -366,7 +368,7 @@ fn parse_args() -> Args {
             "--bridge" => a.bridge = val().parse().unwrap(),
             "--cloth" => a.cloth = true,
             "--lump" => a.lump = true,
-            "--sim-steps" => a.sim_steps = val().parse().unwrap(),
+            "--sim-steps" => a.sim_steps = Some(val().parse().unwrap()),
             "--tour" => a.tour = true,
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
             "--settle" => a.settle = true,
@@ -3565,7 +3567,10 @@ fn main() -> Result<()> {
     // (what there is of a simulation is `live`'s: this is said where one
     // is taken for granted)
     const HERE: &str = "the simulation of a run without a window is stepped here";
-    if args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0 || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some() {
+    let requested_sim = args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0
+        || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some();
+    if requested_sim || (!args.no_sim && !args.emitter_test && scene.has_sim_entities()) {
+        let pre_steps = args.sim_steps.unwrap_or(if requested_sim { 360 } else { 0 });
         // (the breaker is one for every dig of the run: it keeps count of
         // the slots its pieces' models are in)
         live.simulate(scene_sim::simulation(&scene)?, Run::Here, env.sun_dir, scene_wind);
@@ -3662,9 +3667,10 @@ fn main() -> Result<()> {
             log::info!("a spring of {} m3/s at {:.0},{:.0},{:.0}", args.spring, at.x, at.y, at.z);
         }
         scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
+        if pre_steps == 0 { sim.extract(); }
         let began = std::time::Instant::now();
         let (mut worst, mut total) = (0f32, 0f32);
-        for _ in 0..args.sim_steps {
+        for _ in 0..pre_steps {
             // (a step, and what it changed of the world handed on)
             live.step(&mut renderer);
             let ms = live.sim().expect(HERE).world.resource::<voxel_sim::physics::PhysStats>().step_ms;
@@ -3672,11 +3678,11 @@ fn main() -> Result<()> {
             total += ms;
         }
         let sim = live.sim().expect(HERE);
-        let st = *sim.world.resource::<voxel_sim::physics::PhysStats>();
+        let st = sim.world.resource::<voxel_sim::runner::SnapshotOut>().0.stats;
         log::info!(
             "simulation: {} bodies, {} steps in {:.2} s ({:.2} ms a step, worst {:.2}); {} awake, {} contacts, {} chunks of the world asked for",
-            st.bodies, args.sim_steps, began.elapsed().as_secs_f32(),
-            total / args.sim_steps.max(1) as f32, worst, st.awake, st.contacts, st.chunks
+            st.bodies, pre_steps, began.elapsed().as_secs_f32(),
+            total / pre_steps.max(1) as f32, worst, st.awake, st.contacts, st.chunks
         );
         if sim.world.has_resource::<voxel_sim::fluid::Flow>() {
             let flow = sim.world.resource::<voxel_sim::fluid::Flow>();
