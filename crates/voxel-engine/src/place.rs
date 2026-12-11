@@ -1183,6 +1183,20 @@ impl Composed {
         }
     }
 
+    /// Put one of the procedural rule layers over another source. The live
+    /// stack uses this when a list layer is interleaved with its rules.
+    pub fn layer_on(&self, index: usize, base: Arc<dyn VoxelSource + Send + Sync>) -> Self {
+        let layer = &self.layers[index];
+        let first = layer.first as usize;
+        let end = self.layers.get(index + 1).map_or(self.models.len(), |l| l.first as usize);
+        let mut view = Self::over_base(base, self.block, self.seed);
+        view.models = self.models[first..end].to_vec();
+        view.sizes = self.sizes[first..end].to_vec();
+        view.lods = self.lods[first..end].to_vec();
+        view.layers.push(Layer { id: fresh_id(), placed: layer.placed.clone(), first: 0, reach: layer.reach });
+        view
+    }
+
     /// A base with one kind of thing placed over it.
     pub fn new(
         base: Arc<dyn VoxelSource + Send + Sync>,
