@@ -61,7 +61,22 @@ say() { echo "$@" | tee -a "$G"; }
 bare() { sed -E 's/^\[[^]]*\] //'; }
 
 say "== 1. the cached world, loaded"
-$B --frames 2 --no-sim --out $D/plain.png 2>&1 | grep -E 'loaded cached (near|far) world' | bare \
+# A fresh checkout can start without this revision's cache. The first run
+# then populates it. Record the actual load on the following run.
+for attempt in 1 2; do
+  "$B" --frames 2 --no-sim --out "$D/plain.png" > "$D/cache_load.log" 2>&1 || {
+    tail -20 "$D/cache_load.log" >&2
+    exit 1
+  }
+  if grep -q 'loaded cached near world' "$D/cache_load.log" && grep -q 'loaded cached far world' "$D/cache_load.log"; then
+    break
+  fi
+  if [ "$attempt" = 2 ]; then
+    echo "Alpine did not load both cached trees on its second run" >&2
+    exit 1
+  fi
+done
+grep -E 'loaded cached (near|far) world' "$D/cache_load.log" | bare \
   | sed -E 's/ in [0-9.]+ s$//' | tee -a "$G"
 
 say "== 2. the world, built afresh (LV_WORLD_HASH)"
