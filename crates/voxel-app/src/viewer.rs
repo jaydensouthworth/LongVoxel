@@ -54,6 +54,7 @@ pub struct ViewerConfig {
     pub tour: Vec<voxel_scene::kinds::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
+    pub effects_enabled: bool,
     pub world: WorldInfo,
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
@@ -169,6 +170,9 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
+    let emitter_ids = scene.emitters().to_vec();
+    let effects_version = scene.effects_version();
+    let env_version = scene.env_version();
     let mut app = App {
         cfg,
         scene,
@@ -225,6 +229,9 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         gap_frames: 0,
         presented_before: false,
         lamp_version: 0,
+        effects_version,
+        env_version,
+        emitter_ids,
         all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
@@ -302,6 +309,9 @@ struct App {
     gap_frames: u64,
     presented_before: bool,
     lamp_version: u64,
+    env_version: u64,
+    effects_version: u64,
+    emitter_ids: Vec<Option<voxel_scene::IdText>>,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
     present_calls: Vec<f32>,
@@ -996,6 +1006,27 @@ impl App {
         }
         if self.recent.len() > 12 {
             self.recent.pop_front();
+        }
+        let env_version = self.scene.env_version();
+        let effects_version = self.scene.effects_version();
+        if self.env_version != env_version || (self.cfg.effects_enabled && self.effects_version != effects_version) {
+            let renderer = self.renderer.as_mut().unwrap();
+            self.cfg.env = self.scene.env();
+            renderer.set_environment(self.cfg.env);
+            if self.cfg.effects_enabled {
+                if self.effects_version != effects_version {
+                    self.cfg.effects.clone_from(self.scene.effects());
+                    let emitters = self.scene.emitters();
+                    if emitters != self.emitter_ids {
+                        let mapping = voxel_scene::effects::emitters_moved(&self.emitter_ids, emitters);
+                        self.swap.as_mut().unwrap().particles.remap_emitters(&mapping, emitters.len())?;
+                        self.emitter_ids = emitters.to_vec();
+                    }
+                }
+                renderer.set_effects(self.gpu.as_mut().unwrap(), &self.cfg.effects)?;
+            }
+            self.env_version = env_version;
+            self.effects_version = effects_version;
         }
         let (version, lamps) = self.scene.local_lights();
         if version != self.lamp_version {

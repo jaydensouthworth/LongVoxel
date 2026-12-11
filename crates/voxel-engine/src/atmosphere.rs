@@ -12,7 +12,7 @@ const H_R: f32 = 8000.0;
 const HAZE_REF_ALT: f32 = 800.0;
 
 /// Sun and air. Content sets this; nothing about it is baked into shaders.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Environment {
     /// Unit vector toward the sun.
     pub sun_dir: Vec3,

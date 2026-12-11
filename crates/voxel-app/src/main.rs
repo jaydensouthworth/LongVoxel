@@ -3557,6 +3557,7 @@ fn main() -> Result<()> {
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
                 effects,
+                effects_enabled: !args.no_effects,
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,
