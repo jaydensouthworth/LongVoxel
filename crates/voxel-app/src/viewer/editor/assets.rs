@@ -1,4 +1,5 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
+mod import;
 use super::{
     area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, SELECT_M, WIDTH,
 };
@@ -37,6 +38,7 @@ struct Preview {
 
 pub(super) struct Palette {
     names: Vec<String>,
+    import: Option<import::Import>,
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
     layers: Vec<String>,
@@ -79,6 +81,7 @@ impl Palette {
             .into_owned();
         Ok(Self {
             names,
+            import: None,
             members: vec![],
             chosen: None,
             layers,
@@ -128,6 +131,7 @@ impl Palette {
     }
 
     pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
+        if let Some(ui) = &self.import { return ui.panel(scale, notice); }
         let height = if self.layers.is_empty() {
             115
         } else if self.chosen.is_some() {
@@ -142,6 +146,7 @@ impl Palette {
             scale,
         };
         panel.text(15., 8., 17., "Assets", ACCENT);
+        panel.text(117., 8., 14., "I   Import source", PREVIEW_COLOR);
         panel.text(260., 8., 14., "A  Close assets", [190, 205, 211]);
         if self.layers.is_empty() {
             panel.text(
@@ -336,6 +341,12 @@ impl Editor {
         let Some(p) = &mut self.palette else {
             return Ok(None);
         };
+        if code == KeyCode::KeyI && mods.is_empty() {
+            p.import = Some(import::Import::new(scene));
+            p.clear_query();
+            self.status(None);
+            return Ok(Some(false));
+        }
         if mods.control_key() {
             return Ok(None);
         }
@@ -363,6 +374,7 @@ impl Editor {
         let Some(p) = &mut self.palette else {
             return Ok(());
         };
+        if p.import.is_some() { return Ok(()); }
         let (Some(_), Some(panel), Some(cursor)) = (&p.chosen, &self.picture, self.cursor) else {
             p.clear_query();
             return Ok(());
@@ -423,6 +435,22 @@ impl Editor {
                 }
                 return Ok(Some(false));
             }
+            if self.palette.as_ref().is_some_and(|p| p.import.is_some()) {
+                let key = if y < 30. && x >= 247. { Some(KeyCode::Escape) }
+                    else if (78.0..108.0).contains(&y) { Some(if x < 155. { KeyCode::ArrowLeft } else { KeyCode::ArrowRight }) }
+                    else if (108.0..142.0).contains(&y) { Some(KeyCode::Enter) } else { None };
+                if let Some(key) = key {
+                    return self.import_key(scene, key, None, ModifiersState::empty()).transpose();
+                }
+                return Ok(Some(false));
+            }
+            if (100.0..247.0).contains(&x) && y < 29. {
+                let p = self.palette.as_mut().unwrap();
+                p.import = Some(import::Import::new(scene));
+                p.clear_query();
+                self.status(None);
+                return Ok(Some(false));
+            }
             if x >= 247. && y < 29. {
                 self.cancel_assets();
                 return Ok(Some(false));
@@ -452,7 +480,9 @@ impl Editor {
                             fields: Fields::of(&layer)?,
                         },
                     )?;
+                    let chosen = self.palette.as_ref().and_then(|p| p.chosen.clone());
                     self.refresh_asset_layers(scene)?;
+                    self.palette.as_mut().unwrap().chosen = chosen;
                     return Ok(Some(true));
                 }
                 return Ok(Some(false));
@@ -487,6 +517,7 @@ impl Editor {
         if !view.holds(cursor) {
             return Ok(Some(false));
         }
+        if p.import.is_some() { return Ok(Some(false)); }
         let Some((model, _)) = &p.chosen else {
             return Ok(Some(false));
         };

@@ -58,7 +58,7 @@ fn recipe(model: Option<u32>) -> Recipe {
 fn load(bytes: &[u8], recipe: Recipe) -> Result<VoxelModel> {
     let mut mats = MaterialRegistry::new();
     mats.set(71, "ink", Material::hard([0.; 3], 0., 0.));
-    decode(Cursor::new(bytes), &recipe, &mats, 16)
+    read_vox(Cursor::new(bytes), &recipe, &mats, 16, None)
 }
 
 fn error(bytes: &[u8], recipe: Recipe) -> String {

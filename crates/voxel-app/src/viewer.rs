@@ -877,6 +877,9 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
+        if self.editor.active {
+            if let Some(result) = self.editor.poll_import(&mut self.scene) { self.finish_editor_change(result); }
+        }
         let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
             let first = self.swap.is_none();
@@ -1956,6 +1959,9 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
+            WindowEvent::DroppedFile(path) if self.editor.active => {
+                if let Err(e) = self.editor.import_dropped(&self.scene, &path) { self.editor.status(Some(e.to_string())); }
+            }
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.editor.cancel_drag();
@@ -1969,6 +1975,10 @@ impl ApplicationHandler for App {
                     match event.state {
                         ElementState::Pressed => {
                             if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
+                            if let Some(result) = self.editor.import_key(&self.scene, code, event.text.as_deref(), self.modifiers) {
+                                self.finish_editor_change(result);
+                                return;
+                            }
                             if self.editor.graphics_open() {
                                 if !event.repeat {
                                     if let Some(action) = self.editor.graphics_key(code, self.modifiers) { self.graphics_action(action); }

@@ -146,11 +146,35 @@ fn mtl_names(path: &Path, names: &mut HashSet<String>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn raw(
+    path: &Path,
+    palette: &MaterialRegistry,
+    block: i64,
+    voxel_size: f64,
+    fallback: u8,
+) -> Result<VoxelModel> {
+    load(
+        path,
+        Recipe {
+            _format: 1,
+            _source: path.into(),
+            voxel_size,
+            materials: BTreeMap::new(),
+            pivot: None,
+            fill: Fill::Surface,
+        },
+        palette,
+        block,
+        Some(fallback),
+    )
+}
+
 pub(super) fn load(
     path: &Path,
     recipe: Recipe,
     palette: &MaterialRegistry,
     block: i64,
+    fallback: Option<u8>,
 ) -> Result<VoxelModel> {
     ensure!(
         recipe.voxel_size.is_finite() && recipe.voxel_size > 0.,
@@ -210,8 +234,12 @@ pub(super) fn load(
                     }
                 }
                 "f" => {
-                    let mat = *mapping
+                    let mat = mapping
                         .get(name.as_str())
+                        .copied()
+                        .or_else(|| {
+                            fallback.map(|id| palette.id(&name).filter(|&n| n != 0).unwrap_or(id))
+                        })
                         .with_context(|| format!("unmapped OBJ material {name:?}"))?;
                     used.insert(name.clone());
                     let face = args
@@ -284,7 +312,7 @@ mod tests {
         )?;
         let mut palette = MaterialRegistry::default();
         palette.try_set(12, "stone", Material::hard([0.3; 3], 0., 0.))?;
-        let mesh = load(&path, recipe(), &palette, 16)?;
+        let mesh = load(&path, recipe(), &palette, 16, None)?;
         assert_eq!(mesh.grid().size, [8, 8, 1]);
         for i in 0..8 {
             assert_eq!(mesh.voxels()[i + 8 * i], 12, "one-voxel diagonal at {i}");
@@ -297,10 +325,11 @@ mod tests {
         assert_eq!(mesh.voxels()[7], 0);
         let mut solid = recipe();
         solid.fill = Fill::Solid("stone".into());
-        assert!(
-            format!("{:#}", load(&path, solid, &palette, 16).err().unwrap())
-                .contains("closed mesh")
-        );
+        assert!(format!(
+            "{:#}",
+            load(&path, solid, &palette, 16, None).err().unwrap()
+        )
+        .contains("closed mesh"));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

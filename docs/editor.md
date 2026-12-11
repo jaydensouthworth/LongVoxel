@@ -85,6 +85,20 @@ The list includes models inherited from other scene files. For example, open `ya
 
 For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The inspector and outlined voxel bounds preview the result. Release to apply one edit, or press Escape to cancel.
 
+### Importing a source model
+
+In Edit mode, press **A** for Assets, then **I** or **Import source**. Type a path or drop a file onto the editor window. Relative paths start in the active authoring layer’s directory. Use `project://` for a path from the scene’s project root, such as `project://source models/door.obj`. Absolute paths work for external files. Left and Right choose the fallback scene material. Press **Enter** to convert, or **Esc** to cancel. Conversion and file writing run on a background thread.
+
+| Input | Conversion |
+| --- | --- |
+| Single-grid MagicaVoxel `.vox` | One occupied source cell becomes one scene voxel. The fallback material supplies all occupied cells. |
+| Wavefront `.obj` with optional `.mtl` | Coordinates are metres, and the scene voxel size sets the raster resolution. The importer builds a surface shell. Exact scene material names in `usemtl` retain their binding. Other faces use the fallback. Material libraries resolve beside the OBJ. |
+| `<name>.import.ron` | Uses the recipe’s existing material mappings, source grid selection, pivot, OBJ voxel size and surface or solid fill. Its source path resolves beside the recipe. |
+
+A successful import selects its model for surface placement. A scene without a manual placement layer offers **Create placement layer** first. Click a surface to place the model, then press **Ctrl+S** to save. The active authoring layer references `imports/<name>/model.lvm` relative to itself. A name or directory already in use receives a numeric suffix. The binary carries material names and the pivot, so reopening needs only the authored scene and the imported LVM.
+
+Registration and placement are separate undo steps. Undo preserves the generated file for redo. Reimporting a changed source creates a new asset. Failed conversions leave existing models and scene definitions intact.
+
 ## Camera lenses and preview
 
 Select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.
