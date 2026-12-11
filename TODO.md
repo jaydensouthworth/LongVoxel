@@ -377,6 +377,17 @@ walker’s helmet and jacket covered the same 5,591 pixels in both at 36°,
 and the same 1,771 pixels at 60°. Benchmarks use the
 project defaults and command-line overrides. [Graphics controls](docs/editor.md#graphics-settings).
 
+**GPU memory at startup.** At 2560×1440 the Alpine editor opened with
+1.24 GB free on the RTX 2080 SUPER. Its full cached geometry needed
+3.39 GB. The editor reserved 1.13 GB for rendering and loaded a coarser
+0.09 GB starting world. Both windows kept their full reach. The first
+streaming report counted 40,221 refinements and 33,135 still pending in
+the 0.11 GB geometry budget. With sufficient memory, ordinary and
+explicit full-detail Yard starts loaded identical trees. Full-quality
+Alpine still exceeded the available memory on the loaded card. A failed
+allocation now releases the partially created world, and a subsequent
+upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-with-limited-graphics-memory).
+
 ## Standing goals of the engine not yet met
 
 - **250 fps 1% low at 1440p at the best picture.** With every pixel traced,
