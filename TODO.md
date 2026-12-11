@@ -85,13 +85,9 @@ Put aside by step 6:
   scene runs: the viewer and a picture take the effects once, as they
   did. Only `voxel --emitter-test` (`tools/measure/emitter_remap.sh`)
   changes a scene under a renderer. Whoever comes to (the runtime, an
-  editor) sets the effects again when the count moves, and tells the
-  particles where each emitter has gone first (`effects::emitters_moved`,
-  `particles::remap_emitters`).
-- `particles::remap_emitters` is told through a list the whole program
-  shares, because `HeadlessRenderer` keeps its particles to itself and
-  headless.rs was another branch's at the time. To be a call on the
-  renderer that holds them, and the list to go.
+  editor) sets the effects again when the count moves, then carries its emitter
+  state to the new indices before the next frame (`effects::emitters_moved`,
+  `ParticleRenderer::remap_emitters`).
 - A change copies the layer it is written to, to say exactly which rows
   it left other than they were. Kilobytes for the yard; to be looked at
   before a place has thousands of rows.
