@@ -1,17 +1,13 @@
 // Opaque bodies in water use the same voxel walk as the visible mesh.
-bool bodyIsOpaque(uint mat) {
-#ifdef BODY_REFLECTIONS
-    return mat != 0u && (materials[mat].flags & MAT_TRANSPARENT) == 0u;
-#else
-    return true;
-#endif
+bool acceptBodyVoxel(uint mat, bool opaqueOnly) {
+    return !opaqueOnly || (mat != 0u && (materials[mat].flags & MAT_TRANSPARENT) == 0u);
 }
 
 // The first voxel of model `m` along a ray (grid coordinates, voxels;
 // `inv` = 1 / rd) from `t0` on, which is inside the grid. `axis`: the one
 // the ray last crossed a cell's side along (given for the first cell).
 bool march(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, inout int axis, out float tHit,
-           out ivec3 cell) {
+           out ivec3 cell, bool opaqueOnly) {
     cell = clamp(ivec3(floor(ro + rd * (t0 + 1e-3))), ivec3(0), dims - 1);
     ivec3 stp = ivec3(sign(rd));
     vec3 tNext = (vec3(cell) + max(vec3(stp), 0.0) - ro) * inv;
@@ -19,7 +15,7 @@ bool march(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, inout int a
     float t = t0;
     for (int i = 0; i < 200; i++) {
         uint material = modelVoxel(m, dims, cell);
-        if (material != 0u && bodyIsOpaque(material)) {
+        if (material != 0u && acceptBodyVoxel(material, opaqueOnly)) {
             tHit = t;
             return true;
         }
@@ -49,7 +45,7 @@ bool march(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, inout int a
 // their cells of four voxels, the voxels - and past whatever of it is
 // not of the body (`cutAway`). `mat`: what the voxel is of.
 bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyInst b, inout int axis,
-                 out float tHit, out ivec3 cell, out uint mat) {
+                 out float tHit, out ivec3 cell, out uint mat, bool opaqueOnly) {
     uint head = 4u + (m - PREFAB_BASE) * 4u;
     uint off = prefabData[head];
     int B = int(prefabData[0]);
@@ -103,7 +99,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                             } else {
                                 mat = (mats[cbase >> 2] >> ((cbase & 3u) * 8u)) & 0xFFu;
                             }
-                            if (bodyIsOpaque(mat)) return true;
+                            if (acceptBodyVoxel(mat, opaqueOnly)) return true;
                         }
                     }
                     float tv = tc;
@@ -123,7 +119,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                                     uint mi = cbase + popBelow(cm, vb);
                                     mat = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
                                 }
-                                if (bodyIsOpaque(mat)) return true;
+                                if (acceptBodyVoxel(mat, opaqueOnly)) return true;
                             }
                         }
                         vec3 tvn = (co + vec3(vc) + ahead - ro) * inv;
@@ -180,9 +176,9 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
 // The first voxel of a body along a ray, whatever kind of model it has,
 // and what it is of.
 bool marchBody(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyInst b, inout int axis,
-               out float tHit, out ivec3 cell, out uint mat) {
-    if (m >= PREFAB_BASE) return marchPrefab(m, dims, ro, rd, inv, t0, b, axis, tHit, cell, mat);
-    bool hit = march(m, dims, ro, rd, inv, t0, axis, tHit, cell);
+               out float tHit, out ivec3 cell, out uint mat, bool opaqueOnly) {
+    if (m >= PREFAB_BASE) return marchPrefab(m, dims, ro, rd, inv, t0, b, axis, tHit, cell, mat, opaqueOnly);
+    bool hit = march(m, dims, ro, rd, inv, t0, axis, tHit, cell, opaqueOnly);
     mat = hit ? modelVoxel(m, dims, cell) : 0u;
     return hit;
 }

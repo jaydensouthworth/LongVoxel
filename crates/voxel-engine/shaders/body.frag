@@ -35,6 +35,9 @@ layout(push_constant) uniform Pass {
     vec2 target;
     vec2 origin;
     uint mode;
+    uint nodeBase;
+    uint nodeCount;
+    uint instanceBase;
 } pp;
 
 layout(location = 0) flat in uint vInst;
@@ -47,6 +50,7 @@ layout(location = 0) out vec4 outColor;
 layout(depth_greater) out float gl_FragDepth;
 
 #include "body_walk.glsl"
+#include "body_tree.glsl"
 #include "body_surface.glsl"
 
 // The curve of atmo.glsl's tonemap() (without its exposure), and back.
@@ -82,7 +86,7 @@ void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
     float tHit;
     ivec3 hit;
     uint hitMat;
-    if (!marchBody(m, dims, from, sl, inv, t0, b, axis, tHit, hit, hitMat)) discard;
+    if (!marchBody(m, dims, from, sl, inv, t0, b, axis, tHit, hit, hitMat, false)) discard;
     // (where the world keeps the sun from the body, it keeps it from what
     // lies behind the body too: that shadow is in the picture already)
     ivec3 lc = clamp(ivec3(floor((vec3(hit) + 0.5) / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
@@ -136,7 +140,7 @@ void main() {
     // about, were 0.05 ms of a frame.
     bool dry = b.more.z < 0.5 && pc.light2.w < 0.5;
     if (dry && t0 > scene) discard;
-    if (!marchBody(m, dims, ro, rl, inv, t0, b, axis, tHit, cell, mat)) discard;
+    if (!marchBody(m, dims, ro, rl, inv, t0, b, axis, tHit, cell, mat, false)) discard;
     // Seen through water: the eye's ray is walked on from the surface
     // as far as the body. (Not bent at the surface as the frame's own
     // rays are: a body lying on the bed stands a little off where the
@@ -169,7 +173,7 @@ void main() {
     }
     gl_FragDepth = max(bodyDepth(tHit * VOXEL_M * dot(rd, pc.forward.xyz)), gl_FragCoord.z);
 
-    vec3 radiance = bodyRadiance(b, m, dims, ro, rl, axis, tHit, cell, mat, vSky,
+    vec3 radiance = bodyRadiance(b, vInst - pp.instanceBase, m, dims, ro, rl, axis, tHit, cell, mat, vSky,
                                  pc.pos.xyz / VOXEL_M + rd * tHit);
     vec3 col = aerialPerspective(radiance, rd, tHit * VOXEL_M);
     if (wet > 0.0) {

@@ -1,5 +1,5 @@
 // Linear radiance of the same posed body voxel in a direct or reflected ray.
-vec3 bodyRadiance(BodyInst b, uint m, ivec3 dims, vec3 ro, vec3 rl, int axis, float tHit,
+vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, int axis, float tHit,
                   ivec3 cell, uint mat, float skyVis, vec3 worldHit) {
     vec3 nl = vec3(0.0);
     nl[axis] = -sign(rl[axis]);
@@ -35,12 +35,23 @@ vec3 bodyRadiance(BodyInst b, uint m, ivec3 dims, vec3 ro, vec3 rl, int axis, fl
             float ts;
             ivec3 cs;
             uint ms;
-            own = marchBody(m, dims, from, sl, 1.0 / sl, 0.0, b, ax, ts, cs, ms);
+#ifdef BODY_REFLECTIONS
+            own = marchBody(m, dims, from, sl, 1.0 / sl, 0.0, b, ax, ts, cs, ms, true);
+#else
+            own = marchBody(m, dims, from, sl, 1.0 / sl, 0.0, b, ax, ts, cs, ms, false);
+#endif
         }
         if (!own) {
             ivec3 lc = clamp(ivec3(floor(from / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
             sunVis = float(bodyLight[uint(b.com.w) * LIGHT_WORDS + lightCell(dims, lc)] & 1u);
         }
+    }
+    // The other bodies move independently of the receiver's terrain lighting
+    // cache. Sample their current voxels at the centre of this voxel face.
+    if (sunVis > 0. && b.more.w != 0.) {
+        vec3 face = vec3(cell) + 0.5 + nl * 0.5;
+        vec3 origin = b.pos.xyz + turn(b.rot, face * VOXEL_M - b.com.xyz);
+        if (bodyBlocksSun(b, self, origin)) sunVis = 0.;
     }
     if (leaf) {
         sunVis = 0.8 * sunVis + (1.0 - 0.8 * sunVis) * 0.07;
