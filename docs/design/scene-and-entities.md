@@ -25,7 +25,7 @@ How it was arrived at: six readings of the code as it stands (`docs/notes/2026-1
 Five text files and no binary: the scene has no authored edits, and its 185 models are made by registered code in a few seconds. This is the form after the step that moves the alpine code out of the engine. Before that step, `layer` holds one row naming today's whole stack (see the steps).
 
 Conventions for every file:
-- Plain RON as ron 0.12.2 reads it, with no extensions, so an Option is written `Some(..)`. A part's text is parsed on its own with default options (ron-0.12.2/src/value/raw.rs:126-128), so an extension in the file header would not reach it.
+- Plain RON as ron 0.12.3 reads it, with no extensions, so an Option is written `Some(..)`. A part's text is parsed on its own with default options (ron-0.12.2/src/value/raw.rs:126-128), so an extension in the file header would not reach it.
 - Positions are f64 metres in the world's own space, y up. Rotations are degrees.
 - A field left out has its kind's default.
 - Heights marked /*H*/ come out of the terrain and I ran nothing, so they are stand-ins of the right size. `voxel --author alpine` writes the real ones with the same calls and the same f32/f64 arithmetic as today (main.rs:2289; alpine_effects.rs:29-31), and a test holds the file equal to its output.
@@ -533,7 +533,7 @@ pub struct MadeLayer { pub layer: Layer, pub built: Prebuilt }   // Prebuilt: en
 - Each engine struct is built from its file-side kind by an exhaustive literal (no `..Default`), so a field added to ParticleEffect or Material fails to compile until its kind has it.
 
 **How fields are read and written.**
-- A part's body is captured as (field name, RON text) pairs by a Deserialize impl that asks for a struct and reads keys as strings and values as RawValue. That is serde's public contract; ron is pinned at 0.12.2, and a test round-trips every kind's default. If it ever breaks, a 100-line splitter of one struct level replaces it.
+- A part's body is captured as (field name, RON text) pairs by a Deserialize impl that asks for a struct and reads keys as strings and values as RawValue. That is serde's public contract; ron is pinned at 0.12.3, and a test round-trips every kind's default. If it ever breaks, a 100-line splitter of one struct level replaces it.
 - Typed read is `ron::from_str::<T>` of the joined text: a missing field takes the default, an unknown one is an error naming file, record, kind and line.
 - Write is a small Serializer that takes a struct and emits each field with `ron::to_string`, leaving out fields equal to the default.
 - `schema()` is a probe Deserializer that records what `T::deserialize` asks for (field names, primitive types, enum variants, options). The inspector gets types and variant lists with no derive macro. It is built with the editor; the slot is in Kind now.
@@ -644,7 +644,7 @@ voxel_runtime::run(scene, settings, my_game)     // or headless: loop { runtime.
   - Gains: Serialize on data.rs; the scene id in what it publishes; SimCmd and the per-kind upsert/remove table; extract() and step_once(); Control-set systems that reconcile Spring and GasSource by Id (the first users of StepSet::Control).
   - Later takes Breaker, DigJob and Change from voxel-app/src/scene_sim.rs: they are the engine's break-the-world service, not the test scene's.
 
-- **crates/voxel-scene** (new; on voxel-ecs, voxel-engine, voxel-sim, serde, ron =0.12.2). The only crate that knows text formats.
+- **crates/voxel-scene** (new; on voxel-ecs, voxel-engine, voxel-sim, serde, ron =0.12.3). The only crate that knows text formats.
   - Layer, Stack, Stage, composition, ids, the canonical writer.
   - The file-side kinds and their conversion to the engine's (names to indices, in one place).
   - Registry and the engine's own registrations (core:flat, core:empty, core:box, core:ball), with a fingerprint of that file.

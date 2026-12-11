@@ -227,11 +227,28 @@ fn over_text(out: &mut String, over: &Over, reg: Option<&Registry>) {
 /// and then given its name - so that the file is the old one or the new
 /// one whatever happens meanwhile, and never part of either.
 pub fn write_file(path: &Path, text: &str) -> Result<()> {
+    write_bytes(path, text.as_bytes())
+}
+
+/// Replace a layer or generated model with a completely written sibling.
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| anyhow!("{} is no file's name", path.display()))?;
-    let beside = path.with_file_name(format!(".{}.{}.writing", name.to_string_lossy(), std::process::id()));
-    std::fs::write(&beside, text).with_context(|| format!("writing {}", beside.display()))?;
-    std::fs::rename(&beside, path).with_context(|| {
-        let _ = std::fs::remove_file(&beside);
-        format!("putting {} in the place of {}", beside.display(), path.display())
-    })
+    let (beside, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{}.{}.{n}.writing", name.to_string_lossy(), std::process::id()));
+        match std::fs::File::options().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|()| {
+        drop(file);
+        std::fs::rename(&beside, path)
+    });
+    if result.is_err() { let _ = std::fs::remove_file(&beside); }
+    result.with_context(|| format!("writing {}", path.display()))
 }

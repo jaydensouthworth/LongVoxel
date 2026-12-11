@@ -26,7 +26,7 @@ use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use voxel_ecs::id::Id;
 use voxel_engine::material::{GpuMaterial, MaterialRegistry};
@@ -617,6 +617,8 @@ impl Stack {
             made: self.slots.iter().map(|slot| slot.made).chain([false]).collect(),
             from: Vec::new(),
             def_from: BTreeMap::new(),
+            rows: HashMap::new(),
+            number_rows: HashMap::new(),
             ids: Vec::new(),
             parents: Vec::new(),
             placed: Vec::new(),
@@ -624,7 +626,6 @@ impl Stack {
         };
         // (which layer defined each thing: to name both files of a clash
         // - a place that is not resident among them, by its header)
-        let mut entity_from: BTreeMap<IdText, usize> = BTreeMap::new();
         let mut away_entities: BTreeMap<IdText, usize> = BTreeMap::new();
         let mut away_defs: BTreeMap<(String, String), usize> = BTreeMap::new();
         let file = |i: usize| self.layers.get(i).unwrap_or(&self.live).path.display();
@@ -645,7 +646,7 @@ impl Stack {
                     away_defs.insert(key, li);
                 }
                 for id in &place.head.entities {
-                    if let Some(first) = entity_from.get(id).or(away_entities.get(id)) {
+                    if let Some(first) = stage.row(&id.0).map(|row| &stage.from[row]).or(away_entities.get(id)) {
                         bail!("the entity \"{id}\" is defined twice: in {} and in {}", file(*first), file(li));
                     }
                     away_entities.insert(id.clone(), li);
@@ -663,10 +664,10 @@ impl Stack {
                 }
             }
             for record in &layer.entities {
-                if let Some(first) = entity_from.get(&record.id).or(away_entities.get(&record.id)) {
+                if let Some(first) = stage.row(&record.id.0).map(|row| &stage.from[row]).or(away_entities.get(&record.id)) {
                     bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(*first), file(li));
                 }
-                entity_from.insert(record.id.clone(), li);
+                stage.rows.insert(record.id.0.clone(), stage.entities.len());
                 stage.entities.push(record.clone());
                 stage.from.push(li);
             }
@@ -682,13 +683,14 @@ impl Stack {
                 }
             }
             for (id, change) in layer.over.entities.iter() {
-                let Some(record) = stage.entities.iter_mut().find(|r| r.id.0 == id) else {
+                let Some(row) = stage.row(id) else {
                     match away_entities.get(&IdText(id.to_string())) {
                         Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("the entity \"{id}\""), place: file(*away).to_string() }),
                         None => stage.notes.push(Note(format!("{}: changes the entity \"{id}\", which nothing under it defines: dropped", file(li)))),
                     }
                     continue;
                 };
+                let record = &mut stage.entities[row];
                 if let Some(name) = &change.name {
                     record.name = name.clone();
                 }
@@ -720,7 +722,7 @@ impl Stack {
         }
         for (target, kind, field, value) in &self.over.set {
             let at = match target.strip_prefix('?') {
-                None => stage.entities.iter().position(|r| r.id.0 == *target),
+                None => stage.row(target),
                 Some(carried) => {
                     let mut carriers = stage.entities.iter().enumerate().filter(|(_, r)| !r.off && r.parts.get(carried).is_some());
                     match (carriers.next(), carriers.next()) {
@@ -774,7 +776,7 @@ pub struct Stage {
     /// Definitions in use: kind -> name -> fields.
     pub defs: Table<Table<Fields>>,
     /// Entities, those that are off among them (marked).
-    pub entities: Vec<Record>,
+    pub(crate) entities: Vec<Record>,
     pub extra: BTreeMap<String, Box<RawValue>>,
     /// A hash of what decides the generated voxels, taken of values as
     /// they are once read - defaults filled in - and not of any text.
@@ -796,6 +798,9 @@ pub struct Stage {
     /// stands on reckoned in; and whether it is in use - neither it nor
     /// anything it stands on is off.
     pub(crate) ids: Vec<Id>,
+    /// Stable lookup by file spelling and by runtime number. Neither index sets row order.
+    rows: HashMap<String, usize>,
+    pub(crate) number_rows: HashMap<Id, usize>,
     pub(crate) parents: Vec<Option<usize>>,
     pub(crate) placed: Vec<WorldTransform>,
     pub(crate) in_use: Vec<bool>,
@@ -843,9 +848,12 @@ impl Stage {
             .transpose()
     }
 
+    /// Resolved entities in authored order. Use a scene change to edit a row.
+    pub fn entities(&self) -> &[Record] { &self.entities }
+
     /// Which row the entity of this id is.
     pub fn row(&self, id: &str) -> Option<usize> {
-        self.entities.iter().position(|record| record.id.0 == id)
+        self.rows.get(id).copied()
     }
 
     /// The entity of this id.
@@ -985,11 +993,11 @@ impl Stage {
         }
 
         // The number each id is: one thing's.
-        let mut numbers: BTreeMap<Id, usize> = BTreeMap::new();
+        self.number_rows = HashMap::with_capacity(self.entities.len());
         self.ids.clear();
         for (row, record) in self.entities.iter().enumerate() {
             let id = record.id.id().with_context(|| format!("{}", self.files[self.from[row]].display()))?;
-            if let Some(first) = numbers.insert(id, row) {
+            if let Some(first) = self.number_rows.insert(id, row) {
                 bail!(
                     "the ids \"{}\" ({}) and \"{}\" ({}) come to one number: one of them has to be called something else",
                     self.entities[first].id,
@@ -1018,38 +1026,33 @@ impl Stage {
                 })?),
             });
         }
-        for start in 0..self.entities.len() {
-            let (mut at, mut steps) = (start, 0);
-            while let Some(parent) = self.parents[at] {
-                at = parent;
-                steps += 1;
-                if at == start || steps > self.entities.len() {
-                    // (name the ring, from a row of it round to itself)
-                    let mut ring = vec![at];
-                    let mut next = self.parents[at].expect("a row of a ring stands on one");
-                    while next != at {
-                        ring.push(next);
-                        next = self.parents[next].expect("a row of a ring stands on one");
-                    }
-                    let said: Vec<String> = ring.iter().map(|&r| format!("\"{}\" ({})", self.entities[r].id, self.files[self.from[r]].display())).collect();
-                    bail!("the entities {} stand on one another in a ring: \"{}\" on \"{}\"", said.join(" and "), self.entities[ring[0]].id, self.entities[self.parents[ring[0]].unwrap()].id);
-                }
-            }
-        }
-        // Where each is, and whether it is in use: a row after the row
-        // it stands on. (No ring: every walk up ends.)
+        // Resolve each parent chain once. A second visit on the current
+        // chain identifies exactly the cycle, excluding any incoming tail.
         let n = self.entities.len();
-        let (mut placed, mut in_use): (Vec<Option<WorldTransform>>, Vec<bool>) = (vec![None; n], vec![false; n]);
+        let mut placed: Vec<Option<WorldTransform>> = vec![None; n];
+        let mut in_use = vec![false; n];
+        let mut visiting = vec![false; n];
+        let mut chain = Vec::new();
         for row in 0..n {
-            let mut chain = vec![row];
-            while let Some(parent) = self.parents[*chain.last().unwrap()].filter(|parent| placed[*parent].is_none()) {
-                chain.push(parent);
+            let mut next = Some(row);
+            while let Some(at) = next {
+                if placed[at].is_some() { break; }
+                if visiting[at] {
+                    let first = chain.iter().position(|&index| index == at).expect("visiting on this chain");
+                    let ring: &[usize] = &chain[first..];
+                    let said: Vec<String> = ring.iter().map(|&r| format!("\"{}\" ({})", self.entities[r].id, self.files[self.from[r]].display())).collect();
+                    bail!("the entities {} stand on one another in a ring: \"{}\" on \"{}\"", said.join(" and "), self.entities[at].id, self.entities[self.parents[at].unwrap()].id);
+                }
+                visiting[at] = true;
+                chain.push(at);
+                next = self.parents[at];
             }
-            for &at in chain.iter().rev() {
+            while let Some(at) = chain.pop() {
                 let own: Transform = self.part(&self.entities[at])?.unwrap_or_default();
-                let on = self.parents[at];
-                placed[at] = Some(WorldTransform::of(on.and_then(|p| placed[p].as_ref()), &own));
-                in_use[at] = !self.entities[at].off && on.is_none_or(|p| in_use[p]);
+                let parent = self.parents[at];
+                placed[at] = Some(WorldTransform::of(parent.and_then(|p| placed[p].as_ref()), &own));
+                in_use[at] = !self.entities[at].off && parent.is_none_or(|p| in_use[p]);
+                visiting[at] = false;
             }
         }
         self.placed = placed.into_iter().map(|at| at.expect("every row was reckoned")).collect();

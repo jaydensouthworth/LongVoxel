@@ -1,0 +1,8 @@
+// Map the original MagicaVoxel palette indices to engine material names.
+// The pivot is the lower corner after rotation from Z-up into engine Y-up.
+(
+    format: 1,
+    source: "arch.vox",
+    palette: { 1: "stone", 2: "oak" },
+    pivot: Some((0.0, 12.0, 0.0)),
+)

@@ -41,7 +41,7 @@ use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use voxel_ecs::id::Id;
 
 /// What a change is a change to.
@@ -129,13 +129,33 @@ fn take<T>(table: &mut Table<T>, key: &str) -> Option<(usize, T)> {
 /// The rows of one table that are not in the other as they are in it:
 /// each as `was` has it.
 fn rows_between<T: PartialEq + Clone>(was: &Table<T>, is: &Table<T>, slot: impl Fn(&str) -> Slot, wrap: impl Fn(T) -> Was, out: &mut Vec<(Slot, Option<(usize, Was)>)>) {
-    for (at, (key, value)) in was.0.iter().enumerate() {
-        if is.get(key) != Some(value) {
-            out.push((slot(key), Some((at, wrap(value.clone())))));
+    changed_rows(was.0.iter().map(|(k, v)| (k.as_str(), v)), is.0.iter().map(|(k, v)| (k.as_str(), v)), slot, wrap, out);
+}
+
+// A row's original position is part of its inverse. Compare matching rows
+// directly for the common case of a field edit. Insertions and removals
+// still produce inverses in original file order, using a temporary index.
+fn changed_rows<'a, T: PartialEq + Clone + 'a>(
+    was: impl Iterator<Item = (&'a str, &'a T)> + Clone,
+    is: impl Iterator<Item = (&'a str, &'a T)> + Clone,
+    slot: impl Fn(&str) -> Slot,
+    wrap: impl Fn(T) -> Was,
+    out: &mut Vec<(Slot, Option<(usize, Was)>)>,
+) {
+    if was.clone().map(|(k, _)| k).eq(is.clone().map(|(k, _)| k)) {
+        for (at, ((k, left), (_, right))) in was.zip(is).enumerate() {
+            if left != right { out.push((slot(k), Some((at, wrap(left.clone()))))); }
+        }
+        return;
+    }
+    let mut current: HashMap<&str, &T> = is.clone().collect();
+    for (at, (k, value)) in was.enumerate() {
+        if current.remove(k) != Some(value) {
+            out.push((slot(k), Some((at, wrap(value.clone())))));
         }
     }
-    for (key, _) in is.iter().filter(|(key, _)| was.get(key).is_none()) {
-        out.push((slot(key), None));
+    for (k, _) in is.filter(|(k, _)| current.contains_key(k)) {
+        out.push((slot(k), None));
     }
 }
 
@@ -144,14 +164,11 @@ impl Restore {
     /// file's, `live_is`) what it `was`.
     fn between(session: Option<u64>, layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
         let mut rows = Vec::new();
-        for (at, record) in was.entities.iter().enumerate() {
-            if is.entities.iter().find(|r| r.id == record.id) != Some(record) {
-                rows.push((Slot::Entity(record.id.0.clone()), Some((at, Was::Record(record.clone())))));
-            }
-        }
-        for record in is.entities.iter().filter(|record| !was.entities.iter().any(|r| r.id == record.id)) {
-            rows.push((Slot::Entity(record.id.0.clone()), None));
-        }
+        changed_rows(
+            was.entities.iter().map(|r| (r.id.0.as_str(), r)),
+            is.entities.iter().map(|r| (r.id.0.as_str(), r)),
+            |id| Slot::Entity(id.to_owned()), Was::Record, &mut rows,
+        );
         rows_between(&was.over.entities, &is.over.entities, |id| Slot::Over(id.to_string()), Was::Over, &mut rows);
         rows_between(&live_was.over.entities, &live_is.over.entities, |id| Slot::Live(id.to_string()), Was::Over, &mut rows);
         rows_between(&was.over.hide, &is.over.hide, |kind| Slot::Hide(kind.to_string()), Was::Names, &mut rows);
