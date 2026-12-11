@@ -235,3 +235,31 @@ RTX 2080 SUPER, 2026-12-11, before upload compaction:
 
 At 100,000 posts the longest upload frame took 22.83 ms wall and 1.34 ms of
 timed GPU passes. The two steady samples cover 5,992 and 23,684 frames.
+
+Worker-side packet compaction in `4734dda` sorts and combines writes before
+the render thread records the Vulkan copies. The following runs used the
+same camera, 6,000 frames for 1,000 posts and 24,000 frames for 100,000.
+Both upload paths rebuilt 1,044 and 3,930 regions respectively and reached
+the streamer's settled state. The repeat pair ran alongside release builds.
+
+| Run | Posts | Frames through settling, excluding first | Upload wall p99 ms | Steady wall p99 ms | Steady GPU p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, first | 1,000 | 7 | 15.44 | 3.21 | 1.44 |
+| Packed, first | 1,000 | 115 | 2.23 | 1.92 | 1.34 |
+| Original, repeat | 1,000 | 1,478 | 5.00 | 6.46 | 1.20 |
+| Packed, repeat | 1,000 | 1,052 | 5.43 | 6.20 | 1.20 |
+| Original, first | 100,000 | 315 | 19.82 | 2.10 | 1.45 |
+| Packed, first | 100,000 | 323 | 2.40 | 3.21 | 1.46 |
+| Original, repeat | 100,000 | 3,201 | 9.21 | 5.56 | 1.44 |
+| Packed, repeat | 100,000 | 2,710 | 7.51 | 5.33 | 1.44 |
+
+In the 100,000-post scene, selecting upload frames with at least 4 MiB of
+queued copies isolates the largest batches. In the first run, both paths
+had 40 such frames. Median / maximum wall time fell from 7.04 / 22.83 ms
+to 2.03 / 2.43 ms. In the repeat with CPU contention the original had 41
+samples at 10.08 / 84.83 ms, and the packed path had 38 at 2.96 / 8.52 ms.
+Medians average the two middle samples for even counts. Full-frame wall
+p99 in the packed repeat exceeded the 4 ms budget during upload and after
+settling. These are headless CPU/GPU frame intervals on a stationary yard.
+The fullscreen Alpine flight measures the user's 250 fps floor with travel,
+simulation and presentation active.
