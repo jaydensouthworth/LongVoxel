@@ -1262,6 +1262,23 @@ The audit it rests on is `docs/notes/2026-12-scene/window-audit.md` (2026-12-10;
 
 *The alpine generator away from its first window.* Nothing in these runs says it is the worse for it; whether its noise is as fine is a picture's to say, and part B's. The detailed window was taken to 156 km east, 119 km south and 33 km down, a cell west of where it began (to x = -4,096 m), and a cell up and down; the far one 262 km east (its content asked to 2,360 km) and 2,097 km down. Every comparison of a tree against a build of the same generator at that corner agreed, but for the fault above. A build of the detailed tree 20 km on holds 70.2 million nodes and 8.5 million placed blocks of trees, where the spawn's holds 63.6 and 3.9; where the flight ended it holds 57.3 million and no tree, the camera being 200 m over a lake four kilometres wide. Below y = 0 the generator says "mixed" of a region, fills cells of a kilometre and nothing finer, and nothing is built there. Asked directly (`LV_REGION`), a column 1,028 km east, one at -41 km on both axes, and one a million kilometres east each hold ground, water and forest in the same proportions as the spawn's. Nothing panicked.
 
+**Part B regression checks (2026-12-10).** The near tree moves in integer voxels relative to a drawing origin on a camera-aligned grid. The ray walk subtracts the root offset from the integer voxel containing the eye and preserves the subvoxel fraction. A camera at rest keeps its drawn position across a window shift, including at negative world coordinates. Body, particle, wind, water and lighting calculations use the same drawing coordinates.
+
+Six forced near-tree moves, one cell west and back, north and back, down and back, were compared with a stationary control. These were 1,500-frame captures with effects on at 2560×1440 and quarter tracing on the RTX 2080 SUPER. Each shift frame and the ten frames after it were compared against the corresponding frame-to-frame differences in the control. The image metric averages the largest RGB channel difference at each pixel.
+
+| View | Warm-up ticks per run | Largest excess in the mean | Largest excess share of pixels over 8/255 | Final still mean difference |
+| --- | ---: | ---: | ---: | ---: |
+| Forest at (30128.002, ground + 1.7, 30788.002) m | 3,000 | 0.0002/255 | 0.0005 percentage points | 0.1351/255 |
+| Lake at (29781.7, 1153.8, 30121.2) m | 9,000 | 0.0001/255 | 0.0001 percentage points | 0.2124/255 |
+
+The two stationary lake controls ended 0.2072/255 apart, with 0.3275% of pixels beyond 8/255. The shifted lake capture ended 0.2005 and 0.2124/255 from these two controls, with 0.3698% and 0.3685% of pixels beyond 8/255. Before the fix, the mean was 0.91/255 and 2.6% of pixels exceeded 8/255.
+
+The forest camera's westward shift measured 0.1136/255 against 0.1137/255 in the control. The northward shift measured 0.1211 against 0.1211. Previously these measured 0.1257 and 0.1433. The lake's downward shift measured 0.0397 against 0.0398, with 0.0022% of pixels beyond 8/255 in both runs. Set `LV_SETTLE_FRAMES` with `--settle-first` to fix the tick at which a capture begins. The command verifies that the streamer has settled at that tick. Different warm-up times advance weather and water animation to different phases.
+
+At (1026920, 1237.4, 29688) m, `--stream-test 60,10,-45 --edit-test --no-sim` matched fresh near and far trees across 70,677,764 and 43,637,882 node comparisons. The near tree retained the wall edit six kilometres away. The comparison descends through fully occupied retained subdivisions, checking each homogeneous child's material, class and sampling resolution against the reference. Its regression test rejects a missing cell, a different material and a coarser sample.
+
+The 200 km flight from the Alpine spawn completed with 45 window moves and zero out-of-space or incremental-planning misses. At the destination, 56,286,880 near nodes and 43,119,900 far nodes matched fresh builds. The streamer had resolved 546,593 and 429,126 blocks of coarse padding to empty. The live trees used 99,851,112 nodes and 1,379,063,657 material bytes against 101,092,551 and 1,379,288,422 in the fresh builds. With eight Rayon and six generation threads the test took 798.7 seconds, including 782.2 seconds waiting for streaming. Each move used 16.22 ms of the streamer's worker thread on average, with a 40.43 ms maximum.
+
 ### Step 5: voxel-ecs and identity
 
 ecs.rs and app.rs move to crates/voxel-ecs with re-exports.
