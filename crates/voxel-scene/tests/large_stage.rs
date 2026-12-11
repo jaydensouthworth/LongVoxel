@@ -1,7 +1,8 @@
 //! CPU profile of the editor's scene-file open, placement edit and undo paths.
 use anyhow::Result;
 use std::fmt::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use voxel_scene::kinds::Transform;
 use voxel_scene::{file::raw, Change, IdText, Layer, Overrides, Registry, Scene, Stack, Target};
 
 #[test]
@@ -80,6 +81,66 @@ fn edit_and_undo_one_of_many_authored_entities() -> Result<()> {
         scene.stage().placed(scene.stage().row(&id).unwrap()).at,
         [((n - 1) % 256) as f64, 34., ((n - 1) / 256) as f64]
     );
+    let number = IdText(id.clone()).id()?;
+    let canonical = Layer::read(&file)?.text(Some(&reg));
+    let mut first_inverse = None;
+    const SAMPLES: usize = 1000;
+    let positions = |i: usize| [350. + (i % 128) as f64 / 16., 42., 401.];
+    for live in [false, true] {
+        let mut durations = Vec::with_capacity(SAMPLES);
+        scene.take_placement_boxes();
+        for i in 0..SAMPLES {
+            let at = positions(i);
+            let pose = Transform {
+                at,
+                ..Default::default()
+            };
+            let tick = Instant::now();
+            if live {
+                scene.set(number, &pose)?;
+            } else {
+                let change = Change::Set {
+                    target: Target::Entity(IdText(id.clone())),
+                    kind: "Transform".into(),
+                    field: "at".into(),
+                    value: Some(raw(&ron::to_string(&at)?)?),
+                };
+                let undo = scene.apply(change)?;
+                if i == 0 {
+                    first_inverse = Some(undo);
+                }
+            }
+            let boxes = scene.take_placement_boxes();
+            assert_eq!(boxes.len(), 2, "old and new placement bounds for drag {i}");
+            let cell = at.map(|metres| (metres * 16.).floor() as i64);
+            let hit = scene.pick_placed_at(cell)?.expect("dragged post");
+            assert_eq!(hit.id, number);
+            assert!(scene.voxels()?.voxel(cell) != 0);
+            durations.push(tick.elapsed());
+        }
+        durations.sort_unstable();
+        let percentile = |p: usize| -> Duration { durations[(SAMPLES * p).div_ceil(100) - 1] };
+        eprintln!(
+            "rows={n} {} drag+pick samples={SAMPLES} median={:?} p99={:?} max={:?}",
+            if live { "typed preview" } else { "authored" },
+            percentile(50),
+            percentile(99),
+            durations.last().unwrap()
+        );
+        if live {
+            assert!(scene.save()?.is_empty());
+            assert_eq!(std::fs::read_to_string(&file)?, canonical);
+        } else {
+            scene.save()?;
+            let reopen = Scene::of(Stack::open(&file, &reg, &over)?, &reg, &over)?;
+            let row = reopen.stage().row(&id).unwrap();
+            assert_eq!(reopen.stage().placed(row).at, positions(SAMPLES - 1));
+            drop(reopen);
+            scene.apply(first_inverse.take().unwrap())?;
+            scene.save()?;
+            assert_eq!(std::fs::read_to_string(&file)?, canonical);
+        }
+    }
     std::fs::remove_file(file)?;
     Ok(())
 }
