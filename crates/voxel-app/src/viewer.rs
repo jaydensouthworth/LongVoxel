@@ -84,43 +84,41 @@ const BENCH_WARMUP_S: f32 = 3.0;
 const GAP_FROM_MS: f32 = 2.6;
 const GAP_BELOW_MS: f32 = 2.3;
 
-struct SwapCtx {
+// The WSI objects share one lifetime. Drop also cleans up a replacement
+// if creating any of its image views, semaphores or draw targets fails.
+struct SurfaceImages {
+    device: ash::Device,
     loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
     present_mode: vk::PresentModeKHR,
-    images: Vec<vk::Image>,
-    /// A view of each, for what is drawn onto the frame after it has
-    /// been copied there (particles).
-    views: Vec<vk::ImageView>,
-    particles: voxel_engine::particles::ParticleRenderer,
-    /// What draws the simulation's bodies onto the frame.
-    bodies: voxel_engine::bodies::BodyRenderer,
-    gas: voxel_engine::gas::GasRenderer,
-    sheet: voxel_engine::sheet::SheetRenderer,
     extent: vk::Extent2D,
-    render_done: Vec<vk::Semaphore>, // per swapchain image
-    /// Can two images be held at once - one being drawn to while the one
-    /// before it waits to be presented? (More images than the surface's
-    /// minimum.) If not, each frame is presented as soon as it is
-    /// submitted.
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    render_done: Vec<vk::Semaphore>,
     two_held: bool,
 }
 
-impl SwapCtx {
-    // The device is idle whenever a previously used surface is released.
-    unsafe fn release_images(&mut self, gpu: &Gpu) {
-        for semaphore in self.render_done.drain(..) {
-            gpu.device.destroy_semaphore(semaphore, None);
+impl Drop for SurfaceImages {
+    fn drop(&mut self) {
+        unsafe {
+            for view in self.views.drain(..) { self.device.destroy_image_view(view, None); }
+            for semaphore in self.render_done.drain(..) { self.device.destroy_semaphore(semaphore, None); }
+            self.loader.destroy_swapchain(self.swapchain, None);
         }
-        for view in self.views.drain(..) {
-            gpu.device.destroy_image_view(view, None);
-        }
-        self.loader.destroy_swapchain(self.swapchain, None);
     }
+}
 
-    fn destroy(mut self, gpu: &mut Gpu) {
-        unsafe { self.release_images(gpu); }
+struct SwapCtx {
+    surface: SurfaceImages,
+    particles: voxel_engine::particles::ParticleRenderer,
+    bodies: voxel_engine::bodies::BodyRenderer,
+    gas: voxel_engine::gas::GasRenderer,
+    sheet: voxel_engine::sheet::SheetRenderer,
+}
+
+impl SwapCtx {
+    fn destroy(self, gpu: &mut Gpu) {
         self.particles.destroy(gpu);
         self.gas.destroy(gpu);
         self.bodies.destroy(gpu);
@@ -155,11 +153,11 @@ fn shown_area(w: u32, h: u32, window: vk::Extent2D) -> vk::Rect2D {
 /// Hand a drawn image to the screen. True if the swapchain should be made
 /// anew.
 fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32) -> Result<bool> {
-    let swapchains = [swap.swapchain];
+    let swapchains = [swap.surface.swapchain];
     let indices = [idx];
-    let waits = [swap.render_done[idx as usize]];
+    let waits = [swap.surface.render_done[idx as usize]];
     match unsafe {
-        swap.loader.queue_present(
+        swap.surface.loader.queue_present(
             queue,
             &vk::PresentInfoKHR::default()
                 .wait_semaphores(&waits)
@@ -190,11 +188,10 @@ struct Frame {
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
-pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
+pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
     let governor = graphics::governor(cfg.display.settings);
     let cycle_adaptive = governor.is_some();
     log::info!("graphics settings: {:?}", cfg.display.settings);
-    let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
     let emitter_ids = scene.emitters().to_vec();
@@ -273,15 +270,17 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         gpu_expect: 0.0,
         dumped: false,
         exit_requested: false,
+        error: None,
         tour_on,
         tour_shown: None,
     };
     app.cam.pos = app.cfg.spawn;
     app.cam.yaw = app.cfg.yaw;
     app.cam.pitch = app.cfg.pitch;
-    event_loop.run_app(&mut app)?;
+    let result = event_loop.run_app(&mut app);
     app.cleanup();
-    Ok(())
+    result?;
+    match app.error.take() { Some(error) => Err(error), None => Ok(()) }
 }
 
 struct App {
@@ -386,6 +385,7 @@ struct App {
     before_vista: Option<(DVec3, f32)>,
     gpu_times: Vec<PassTimes>,
     exit_requested: bool,
+    error: Option<anyhow::Error>,
 }
 
 impl App {
@@ -523,7 +523,7 @@ impl App {
             }
         }
     }
-    fn create_swapchain(&mut self) -> Result<()> {
+    fn create_swapchain(&mut self) -> Result<bool> {
         let gpu = self.gpu.as_mut().unwrap();
         let window = self.window.as_ref().unwrap();
         let sl = self.surface_loader.as_ref().unwrap();
@@ -560,6 +560,9 @@ impl App {
                     ),
                 }
             };
+            if extent.width == 0 || extent.height == 0 || size.width == 0 || size.height == 0 {
+                return Ok(false);
+            }
             // Five images: one being drawn to, one waiting to be
             // presented, and three for the compositor to hold, so that one
             // is always free. With three (one for the compositor), taking
@@ -589,7 +592,7 @@ impl App {
             let swapchain = loader.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
-                    .old_swapchain(self.swap.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.swapchain))
+                    .old_swapchain(self.swap.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.surface.swapchain))
                     .min_image_count(count)
                     .image_format(format.format)
                     .image_color_space(format.color_space)
@@ -605,107 +608,60 @@ impl App {
                     .clipped(true),
                 None,
             )?;
-            let images = loader.get_swapchain_images(swapchain)?;
-            let render_done: Vec<vk::Semaphore> = images
-                .iter()
-                .map(|_| {
-                    gpu.device
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                        .unwrap()
-                })
-                .collect();
-            log::info!(
-                "swapchain {}x{} {:?} {:?} x{}",
-                extent.width,
-                extent.height,
-                format.format,
-                present_mode,
-                images.len()
-            );
-            let two_held = images.len() > caps.min_image_count as usize;
-            let views = images
-                .iter()
-                .map(|&image| {
-                    gpu.device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(format.format)
-                            .subresource_range(COLOR_SUBRANGE),
-                        None,
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            // Changing the presentation mode does not change any offscreen
-            // image, model buffer or particle simulation. Replace only the
-            // surface images when the existing draw targets still fit.
-            if let Some(old) = &mut self.swap {
-                if old.extent == extent && old.format == format.format {
-                    old.release_images(gpu);
-                    old.swapchain = swapchain;
-                    old.present_mode = present_mode;
-                    old.images = images;
-                    old.views = views;
-                    old.render_done = render_done;
-                    old.two_held = two_held;
-                    return Ok(());
-                }
-            }
-            if let Some(old) = self.swap.take() { old.destroy(gpu); }
-            let mut bodies = voxel_engine::bodies::BodyRenderer::new(
-                gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
-                format.format,
-                extent,
-            )?;
-            // (the gases are laid over what the bodies leave, and the
-            // particles veiled by the gases: each is told of the one
-            // before - gas.rs, `OverFrame`)
-            let gas = {
-                let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
-                voxel_engine::gas::GasRenderer::new(
-                    gpu,
-                    renderer.gas_image(),
-                    renderer.set_layout(),
-                    (renderer.width, renderer.height),
-                    format.format,
-                    bodies.depth_view(),
-                )?
+            let mut surface = SurfaceImages {
+                device: gpu.device.clone(), loader, swapchain, format: format.format,
+                present_mode, extent, images: Vec::new(), views: Vec::new(),
+                render_done: Vec::new(), two_held: false,
             };
-            let particles = voxel_engine::particles::ParticleRenderer::new(
-                gpu,
-                self.renderer.as_ref().context("renderer before swapchain")?.set_layout(),
-                gas.set_layout(),
-                format.format,
-            )?;
-            let (sheet_top, sheet_map) = self.renderer.as_ref().context("renderer before swapchain")?.sheet_images();
-            let sheet = voxel_engine::sheet::SheetRenderer::new(gpu, sheet_top, sheet_map)?;
-            if let Some(table) = &self.cfg.prefabs {
-                bodies.set_prefabs(gpu, table)?;
+            surface.images = surface.loader.get_swapchain_images(swapchain)?;
+            for &image in &surface.images {
+                surface.views.push(gpu.device.create_image_view(&vk::ImageViewCreateInfo::default()
+                    .image(image).view_type(vk::ImageViewType::TYPE_2D).format(format.format)
+                    .subresource_range(COLOR_SUBRANGE), None)?);
+                surface.render_done.push(gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             }
-            if let Some((live, library)) = self.live.as_ref().and_then(|live| Some((live, live.library()?))) {
-                bodies.set_models(&crate::scene_sim::models(library))?;
-                for (slot, shape) in live.broken_off() {
-                    bodies.set_dynamic(slot, shape.dims, &shape.mats)?;
+            surface.two_held = surface.images.len() > caps.min_image_count as usize;
+            log::info!("swapchain {}x{} {:?} {:?} x{}", extent.width, extent.height, format.format, present_mode, surface.images.len());
+            if let Some(old) = &mut self.swap {
+                if old.surface.format != format.format {
+                    old.bodies.set_surface_format(gpu, format.format)?;
+                    old.gas.set_surface_format(gpu, format.format)?;
+                    old.particles.set_surface_format(gpu, format.format)?;
                 }
+                if old.surface.extent != extent {
+                    old.bodies.resize_depth(gpu, extent)?;
+                    old.gas.set_body_depth(gpu, old.bodies.depth_view());
+                }
+                old.surface = surface;
+                return Ok(true);
             }
-            self.swap = Some(SwapCtx {
-                present_mode,
-                format: format.format,
-                loader,
-                swapchain,
-                images,
-                views,
-                particles,
-                bodies,
-                gas,
-                sheet,
-                extent,
-                render_done,
-                two_held,
-            });
+            let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
+            let mut bodies = voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format.format, extent)?;
+            let gas = (|| {
+                if let Some(table) = &self.cfg.prefabs { bodies.set_prefabs(gpu, table)?; }
+                if let Some((live, library)) = self.live.as_ref().and_then(|live| Some((live, live.library()?))) {
+                    bodies.set_models(&crate::scene_sim::models(library))?;
+                    for (slot, shape) in live.broken_off() { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
+                }
+                voxel_engine::gas::GasRenderer::new(gpu, renderer.gas_image(), renderer.set_layout(),
+                    (renderer.width, renderer.height), format.format, bodies.depth_view())
+            })();
+            let gas = match gas {
+                Ok(gas) => gas,
+                Err(error) => { bodies.destroy(gpu); return Err(error); }
+            };
+            let particles = match voxel_engine::particles::ParticleRenderer::new(gpu, renderer.set_layout(), gas.set_layout(), format.format) {
+                Ok(particles) => particles,
+                Err(error) => { gas.destroy(gpu); bodies.destroy(gpu); return Err(error); }
+            };
+            let (top, map) = renderer.sheet_images();
+            let sheet = match voxel_engine::sheet::SheetRenderer::new(gpu, top, map) {
+                Ok(sheet) => sheet,
+                Err(error) => { particles.destroy(gpu); gas.destroy(gpu); bodies.destroy(gpu); return Err(error); }
+            };
+            self.swap = Some(SwapCtx { surface, particles, bodies, gas, sheet });
         }
-        Ok(())
+        Ok(true)
     }
 
     fn destroy_swapchain(&mut self) {
@@ -716,7 +672,8 @@ impl App {
 
     fn create_renderer(&mut self) -> Result<()> {
         let gpu = self.gpu.as_mut().unwrap();
-        let mut renderer = TraceRenderer::new(gpu, self.cfg.width, self.cfg.height)?;
+        self.renderer = Some(TraceRenderer::new(gpu, self.cfg.width, self.cfg.height)?);
+        let renderer = self.renderer.as_mut().unwrap();
         renderer.bind_world(
             gpu,
             &self.world.as_ref().unwrap().nodes,
@@ -732,11 +689,12 @@ impl App {
         self.lamp_version = version;
         renderer.set_effects(gpu, &self.cfg.effects)?;
         renderer.light_budget = self.cfg.light_budget;
-        self.renderer = Some(renderer);
         Ok(())
     }
 
-    fn recreate(&mut self) -> Result<()> {
+    fn recreate(&mut self) -> Result<bool> {
+        let size = self.window.as_ref().unwrap().inner_size();
+        if size.width == 0 || size.height == 0 { return Ok(false); }
         let gpu = self.gpu.as_ref().unwrap();
         unsafe { gpu.device.device_wait_idle()? };
         // (a frame still waiting to be presented goes with its swapchain)
@@ -746,9 +704,9 @@ impl App {
         }
         // The internal render resolution is independent of the window.
         // Keep its temporal history, lighting and streamed world coordinates.
-        self.create_swapchain()?;
-        self.needs_recreate = false;
-        Ok(())
+        let ready = self.create_swapchain()?;
+        self.needs_recreate = !ready;
+        Ok(ready)
     }
 
     fn leave_walk(&mut self) {
@@ -912,7 +870,11 @@ impl App {
     fn draw(&mut self) -> Result<()> {
         let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
-            self.recreate()?;
+            let first = self.swap.is_none();
+            if !self.recreate()? { return Ok(()); }
+            if first {
+                if self.cfg.edit { self.set_editor(true)?; } else { self.set_locked(true); }
+            }
             if self.cfg.bench_secs > 0.0 {
                 // The compositor can change the fullscreen format after
                 // mapping the first surface. Measure one uninterrupted run.
@@ -920,12 +882,33 @@ impl App {
                 self.bench_skip = None;
             }
         }
+        let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
+        let t_begin = Instant::now();
+        let frame = &self.frames[slot];
+        let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
+        let device = &self.gpu.as_ref().unwrap().device;
+        unsafe { device.wait_for_fences(&[fence], true, u64::MAX)?; }
+        let t_fence = Instant::now();
+        let surface = &self.swap.as_ref().unwrap().surface;
+        let (img_idx, suboptimal) = match unsafe {
+            surface.loader.acquire_next_image(surface.swapchain, u64::MAX, acquire, vk::Fence::null())
+        } {
+            Ok(result) => result,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                log::debug!("swapchain out of date before preparing frame {}", self.frame_idx);
+                self.needs_recreate = true;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let t_acquire = Instant::now();
+        if self.scripted_acts() { self.exit_requested = true; }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         // (between the last frame's end and this one's start: the event
         // loop's turn)
-        let between = (now - self.draw_end).as_secs_f32() * 1e3;
+        let between = (t_begin - self.draw_end).as_secs_f32() * 1e3;
         if self.tour_on && self.cfg.bench_secs <= 0.0 {
             self.tour_step();
         } else if self.cfg.bench_secs > 0.0 {
@@ -985,7 +968,6 @@ impl App {
             }, self.editor.active);
         }
 
-        let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
         let setup = FrameSetup {
             camera: self.cam,
             lod_bias: self.cfg.lod_bias,
@@ -1067,8 +1049,6 @@ impl App {
         }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
-        let frame = &self.frames[slot];
-        let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
         let renderer = self.renderer.as_mut().unwrap();
         // the scene's particles for this frame: what is in reach and in view
         // (They are worked out before the streamer is told of the camera,
@@ -1175,10 +1155,8 @@ impl App {
         let swap = self.swap.as_ref().unwrap();
         let frame_no = self.frame_idx;
 
-        let t_begin = Instant::now();
+        let t_prepared = Instant::now();
         unsafe {
-            d.wait_for_fences(&[fence], true, u64::MAX)?;
-            let t_fence = Instant::now();
             // this slot's previous frame is done: collect its pass timings
             let mut completed_gpu = None;
             if let Some((submitted, parity)) = self.frames[slot].timings.take() {
@@ -1219,22 +1197,6 @@ impl App {
                     self.gpu_times.push(t);
                 }
             }
-            let (img_idx, suboptimal) =
-                match swap
-                    .loader
-                    .acquire_next_image(swap.swapchain, u64::MAX, acquire, vk::Fence::null())
-                {
-                    Ok(v) => v,
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                        self.needs_recreate = true;
-                        // (the frame is not drawn: what it was to apply
-                        // is the next one's, first)
-                        self.unapplied.splice(0..0, stream_writes);
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-            let t_acquire = Instant::now();
             d.reset_fences(&[fence])?;
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(
@@ -1278,7 +1240,7 @@ impl App {
 
             let out_img = renderer.output().raw;
 
-            let swap_img = swap.images[img_idx as usize];
+            let swap_img = swap.surface.images[img_idx as usize];
             let screen_transfer = vk::PipelineStageFlags2::BLIT | vk::PipelineStageFlags2::CLEAR;
             let barriers = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
@@ -1306,8 +1268,8 @@ impl App {
             // compositor that tiles gives a window what room it has: a
             // tall column, say) shows it as large as it fits, in the
             // middle, with black beside it - not stretched to the window.
-            let shown_at = shown_area(renderer.width, renderer.height, swap.extent);
-            if shown_at.extent != swap.extent {
+            let shown_at = shown_area(renderer.width, renderer.height, swap.surface.extent);
+            if shown_at.extent != swap.surface.extent {
                 d.cmd_clear_color_image(
                     cb,
                     swap_img,
@@ -1393,7 +1355,7 @@ impl App {
                     &vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&to_draw)),
                 );
-                over.record(d, cb, renderer.frame_set(parity), parity, swap.views[img_idx as usize], shown_at, mark);
+                over.record(d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize], shown_at, mark);
                 shown = (
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -1417,7 +1379,7 @@ impl App {
                 );
                 let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
                 if self.editor.graphics_open() {
-                    self.editor.graphics_mode(graphics::actual_mode(swap.present_mode));
+                    self.editor.graphics_mode(graphics::actual_mode(swap.surface.present_mode));
                     self.editor.update_scale(scale);
                 } else {
                     self.editor.refresh(&self.scene, self.live.as_ref())?;
@@ -1426,7 +1388,7 @@ impl App {
                     self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                 }
                 self.editor
-                    .record(d, cb, swap_img, slot, swap.format, &setup.camera, shown_at)?;
+                    .record(d, cb, swap_img, slot, swap.surface.format, &setup.camera, shown_at)?;
                 shown = (
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::PipelineStageFlags2::COPY,
@@ -1572,7 +1534,7 @@ impl App {
             }
             let t_presented = Instant::now();
 
-            let render_done = swap.render_done[img_idx as usize];
+            let render_done = swap.surface.render_done[img_idx as usize];
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(acquire)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
@@ -1595,7 +1557,7 @@ impl App {
                 let took = (t.total() as f32 + 0.12) * 1e-3;
                 self.gpu_expect = if self.gpu_expect == 0.0 { took } else { 0.8 * self.gpu_expect + 0.2 * took };
             }
-            if swap.two_held {
+            if swap.surface.two_held {
                 self.pending_present = Some((img_idx, suboptimal, frame_no));
             } else {
                 presented_frame = Some(frame_no);
@@ -1622,10 +1584,10 @@ impl App {
                     gpu: completed_gpu,
                 });
                 self.phases.push([
-                    ms(now, t_begin),
+                    ms(t_acquire, t_prepared),
                     ms(t_begin, t_fence),
                     ms(t_fence, t_acquire),
-                    ms(t_acquire, t_writes),
+                    ms(t_prepared, t_writes),
                     ms(t_writes, t_recorded),
                     ms(t_presented, Instant::now()),
                     upload_bytes as f32 / 1e6,
@@ -1651,7 +1613,7 @@ impl App {
         // A two-image pipeline presents the previously submitted frame.
         // A one-image pipeline presents its current frame before returning.
         if self.cfg.bench_secs > 0.0 && self.bench_present.is_none() && !self.needs_recreate
-            && (self.presented_before || self.swap.as_ref().is_some_and(|s| !s.two_held)) {
+            && (self.presented_before || self.swap.as_ref().is_some_and(|s| !s.surface.two_held)) {
             self.bench_present = Some(Instant::now());
             self.cam.pos = self.cfg.spawn;
             self.cam.yaw = self.cfg.yaw;
@@ -1733,7 +1695,7 @@ impl App {
                 .swap
                 .as_ref()
                 .context("editor needs an open window")?
-                .format;
+                .surface.format;
             anyhow::ensure!(
                 editor::supports_format(format),
                 "unsupported editor surface format {format:?}"
@@ -1787,7 +1749,7 @@ impl App {
         let Some(renderer) = self.renderer.as_ref() else {
             return Ok(false);
         };
-        let shown = shown_area(renderer.width, renderer.height, swap.extent);
+        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
         if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
@@ -1850,11 +1812,8 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+impl App {
+    fn open_window(&mut self, el: &ActiveEventLoop) -> Result<()> {
         let mut attrs = Window::default_attributes()
             .with_title("LongVoxel")
             .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height));
@@ -1874,19 +1833,20 @@ impl ApplicationHandler for App {
             }
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         }
-        let window = el.create_window(attrs).expect("create window");
+        let window = el.create_window(attrs).context("create window")?;
         let gpu = self.gpu.as_ref().unwrap();
         use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         let surface = unsafe {
             ash_window::create_surface(
                 &gpu.entry,
                 &gpu.instance,
-                window.display_handle().unwrap().as_raw(),
-                window.window_handle().unwrap().as_raw(),
+                window.display_handle()?.as_raw(),
+                window.window_handle()?.as_raw(),
                 None,
             )
         }
-        .expect("create surface");
+        .context("create surface")?;
+        self.window = Some(window);
         self.surface = surface;
         self.surface_loader = Some(ash::khr::surface::Instance::new(&gpu.entry, &gpu.instance));
         unsafe {
@@ -1899,35 +1859,31 @@ impl ApplicationHandler for App {
                             .level(vk::CommandBufferLevel::PRIMARY)
                             .command_buffer_count(1),
                     )
-                    .unwrap()[0];
-                self.frames.push(Frame {
-                    cb,
-                    acquire: gpu
-                        .device
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                        .unwrap(),
-                    fence: gpu
-                        .device
-                        .create_fence(
-                            &vk::FenceCreateInfo::default()
-                                .flags(vk::FenceCreateFlags::SIGNALED),
-                            None,
-                        )
-                        .unwrap(),
-                    timings: None,
-                });
+                    .context("allocate viewer command buffer")?[0];
+                self.frames.push(Frame { cb, acquire: vk::Semaphore::null(), fence: vk::Fence::null(), timings: None });
+                let slot = self.frames.last_mut().unwrap();
+                slot.acquire = gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                slot.fence = gpu.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
             }
         }
-        self.window = Some(window);
-        self.create_renderer().expect("renderer");
-        self.create_swapchain().expect("swapchain");
-        if self.cfg.edit {
-            self.set_editor(true).expect("editor overlay");
-        } else {
-            self.set_locked(true);
+        self.create_renderer().context("create renderer")?;
+        self.needs_recreate = !self.create_swapchain().context("create swapchain")?;
+        if !self.needs_recreate {
+            if self.cfg.edit { self.set_editor(true)?; }
+            else { self.set_locked(true); }
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
         log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none() && self.error.is_none() {
+            if let Err(error) = self.open_window(el) { self.error = Some(error); el.exit(); }
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -2160,7 +2116,7 @@ impl ApplicationHandler for App {
                 if self.editor.graphics_open() {
                     if button == winit::event::MouseButton::Left {
                         if let (Some(swap), Some(renderer)) = (&self.swap, &self.renderer) {
-                            let shown = shown_area(renderer.width, renderer.height, swap.extent);
+                            let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
                             if let Some(action) = self.editor.graphics_click(shown) { self.graphics_action(action); }
                         }
                     }
@@ -2200,12 +2156,9 @@ impl ApplicationHandler for App {
                 self.speed = (self.speed * 1.2f32.powf(y)).clamp(0.5, 5000.0);
             }
             WindowEvent::RedrawRequested => {
-                if self.swap.is_some() {
-                    if self.scripted_acts() {
-                        el.exit();
-                    }
+                if self.swap.is_some() || self.needs_recreate {
                     if let Err(e) = self.draw() {
-                        log::error!("draw failed: {e:#}");
+                        self.error = Some(e.context("drawing window"));
                         el.exit();
                     }
                     self.draw_end = Instant::now();
@@ -2423,7 +2376,13 @@ impl ApplicationHandler for App {
             return;
         }
         if let Some(w) = &self.window {
-            w.request_redraw();
+            let size = w.inner_size();
+            if size.width == 0 || size.height == 0 {
+                el.set_control_flow(ControlFlow::Wait);
+            } else {
+                el.set_control_flow(ControlFlow::Poll);
+                w.request_redraw();
+            }
         }
     }
 }
