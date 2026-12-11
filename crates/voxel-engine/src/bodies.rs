@@ -13,6 +13,8 @@
 //! (`bodylight.comp`), by the slot a body is given: worked out again for
 //! those that have moved, and for the rest in turn.
 
+mod bounds;
+
 use crate::gpu::{Buffer, Gpu, Image};
 use anyhow::{Context, Result};
 use ash::vk;
@@ -78,6 +80,11 @@ pub struct BodyRenderer {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     models: Buffer,
+    /// Camera-relative bounds for water rays, built from the same uploaded body instances.
+    bounds: bounds::Bounds,
+    bounds_buffer: Buffer,
+    bounds_count: [u32; 2],
+    reflected_shade: vk::Pipeline,
     /// The world's prefabs, for bodies that are one (body_common.glsl).
     prefabs: Buffer,
     /// This frame's bodies and last frame's (two frames may be in flight).
@@ -164,11 +171,17 @@ impl BodyRenderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
+        let bounds_buffer = gpu.create_buffer(
+            "body-reflection-bounds",
+            (2 * bounds::CAPACITY * size_of::<bounds::Node>()) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
         let raw_light = light.raw;
         gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3, 4].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4, 5].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -182,14 +195,14 @@ impl BodyRenderer {
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 5,
+                    descriptor_count: 6,
                 }]),
                 None,
             )?;
             let set = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]),
             )?[0];
-            let infos = [&models, &insts, &light, &relight, &prefabs]
+            let infos = [&models, &insts, &light, &relight, &prefabs, &bounds_buffer]
                 .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.raw).offset(0).range(vk::WHOLE_SIZE)]);
             let writes: Vec<_> = infos
                 .iter()
@@ -272,30 +285,31 @@ impl BodyRenderer {
                 d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
             d.destroy_shader_module(vert, None);
             d.destroy_shader_module(frag, None);
-            let comp = gpu.create_shader_module(crate::shaders::BODY_LIGHT)?;
-            let light_pipeline = d
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(comp)
-                                .name(entry),
-                        )
-                        .layout(layout)],
-                    None,
-                )
-                .map_err(|(_, e)| e)?[0];
-            d.destroy_shader_module(comp, None);
+            let compute = |code: &[u8]| -> Result<vk::Pipeline> {
+                let module = gpu.create_shader_module(code)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(entry);
+                let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+                let pipelines = d.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
+                d.destroy_shader_module(module, None);
+                Ok(pipelines.map_err(|(_, error)| error)?[0])
+            };
+            let light_pipeline = compute(crate::shaders::BODY_LIGHT)?;
+            let reflected_shade = compute(crate::shaders::SHADE_BODIES)?;
             Ok(Self {
+                bounds: bounds::Bounds::default(),
+                bounds_buffer,
+                bounds_count: [0; 2],
+                reflected_shade,
                 layout,
                 pipeline,
                 set_layout,
                 pool,
                 set,
                 models,
-            prefabs,
+                prefabs,
                 insts,
                 depth,
                 model_count: 0,
@@ -359,6 +373,8 @@ impl BodyRenderer {
                 &[],
             );
         }
+        self.bounds.prefabs = table.dims.iter()
+            .map(|dims| dims.map(|v| v * table.block as u32)).collect();
         gpu.destroy_buffer(std::mem::replace(&mut self.prefabs, fresh));
         Ok(())
     }
@@ -377,6 +393,7 @@ impl BodyRenderer {
             out[word * 4..word * 4 + n].copy_from_slice(mats);
             word += words;
         }
+        self.bounds.models = models.iter().map(|(dims, _)| *dims).collect();
         self.model_count = models.len();
         self.dyn_base = word;
         Ok(())
@@ -402,6 +419,10 @@ impl BodyRenderer {
         out[word * 4..word * 4 + n].copy_from_slice(mats);
         let head = [word as u32, dims[0], dims[1], dims[2]];
         out[index * 16..index * 16 + 16].copy_from_slice(bytemuck::cast_slice(&head));
+        if self.bounds.models.len() <= index {
+            self.bounds.models.resize(index + 1, [0; 3]);
+        }
+        self.bounds.models[index] = dims;
         Ok(index as u32)
     }
 
@@ -425,6 +446,14 @@ impl BodyRenderer {
         let Some(out) = self.insts.mapped_slice_mut() else { return 0 };
         let first = parity * MAX_BODIES;
         out[first * size..(first + count) * size].copy_from_slice(bytemuck::cast_slice(&bodies[..count]));
+
+        let nodes = self.bounds.build(&bodies[..count]);
+        self.bounds_count[parity] = nodes.len() as u32;
+        if !nodes.is_empty() {
+            let start = parity * bounds::CAPACITY * size_of::<bounds::Node>();
+            let bytes = bytemuck::cast_slice(nodes);
+            self.bounds_buffer.mapped_slice_mut().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
+        }
 
         // whose light is worked out this frame: those that are not where
         // they were lit, then those lit longest ago
@@ -465,6 +494,58 @@ impl BodyRenderer {
             self.relit[parity] = 0;
         }
         count as u32
+    }
+
+    pub(crate) fn has_bounds(&self, parity: usize) -> bool {
+        self.bounds_count[parity] != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shade_reflections(
+        &self, d: &ash::Device, cb: vk::CommandBuffer, frame: vk::DescriptorSet,
+        parity: usize, extent: [u32; 2], hole_base: u32, holes: vk::Buffer,
+    ) {
+        let params = |base, list| [
+            base, list, (parity * bounds::CAPACITY) as u32, self.bounds_count[parity],
+            (parity * MAX_BODIES) as u32,
+        ];
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.reflected_shade);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[frame, self.set], &[]);
+            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(0, 0)));
+            d.cmd_dispatch(cb, extent[0].div_ceil(16), extent[1].div_ceil(8), 1);
+            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(hole_base, 1)));
+            d.cmd_dispatch_indirect(cb, holes, 16);
+        }
+    }
+
+    pub(crate) fn record_lighting(
+        &self, d: &ash::Device, cb: vk::CommandBuffer, frame_set: vk::DescriptorSet, parity: usize,
+    ) {
+        if self.relit[parity] == 0 || std::env::var_os("LV_NO_BODY_LIGHT").is_some() {
+            return;
+        }
+        // Slots persist between frames. The previous frame's body and water
+        // shaders can both have read a slot that is about to be refreshed.
+        let light = [vk::BufferMemoryBarrier2::default()
+            .buffer(self.light.raw)
+            .size(vk::WHOLE_SIZE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::VERTEX_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::SHADER_STORAGE_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::SHADER_STORAGE_READ)];
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&light));
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout,
+                0, &[frame_set, self.set], &[]);
+            let pass = [(parity * RELIGHT_MAX) as u32, 0, 0, 0, 0, 0];
+            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
+            d.cmd_dispatch(cb, self.relit[parity] * 8, 1, 1);
+        }
     }
 
     /// The depths of the bodies drawn (`record`), a pixel of the target
@@ -513,6 +594,24 @@ impl BodyRenderer {
         area: vk::Rect2D,
         count: u32,
     ) -> bool {
+        if count == 0 {
+            return false;
+        }
+        self.record_lighting(d, cb, frame_set, parity);
+        self.record_lit(d, cb, frame_set, parity, target, area, count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_lit(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        count: u32,
+    ) -> bool {
         let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
             && area.offset.y as u32 + area.extent.height <= self.depth.height;
         if count == 0 || !fits {
@@ -520,20 +619,6 @@ impl BodyRenderer {
         }
         let first = parity * MAX_BODIES;
         unsafe {
-            if self.relit[parity] > 0 && std::env::var_os("LV_NO_BODY_LIGHT").is_none() {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
-                d.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.layout,
-                    0,
-                    &[frame_set, self.set],
-                    &[],
-                );
-                let pass = [(parity * RELIGHT_MAX) as u32, 0, 0, 0, 0, 0];
-                d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&pass));
-                d.cmd_dispatch(cb, self.relit[parity] * 8, 1, 1);
-            }
             let mem = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
@@ -634,10 +719,12 @@ impl BodyRenderer {
         unsafe {
             gpu.device.destroy_pipeline(self.pipeline, None);
             gpu.device.destroy_pipeline(self.light_pipeline, None);
+            gpu.device.destroy_pipeline(self.reflected_shade, None);
             gpu.device.destroy_pipeline_layout(self.layout, None);
             gpu.device.destroy_descriptor_pool(self.pool, None);
             gpu.device.destroy_descriptor_set_layout(self.set_layout, None);
         }
+        gpu.destroy_buffer(self.bounds_buffer);
         gpu.destroy_buffer(self.models);
         gpu.destroy_buffer(self.prefabs);
         gpu.destroy_buffer(self.insts);
