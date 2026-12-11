@@ -184,12 +184,59 @@ impl VoxelModel {
 
     /// Resample a uniform scale at voxel centres and scale the authored pivot.
     pub fn scaled(&self, scale: f32) -> Result<Self> {
-        let grid = self.grid().scaled(scale)?;
-        let factor = f64::from(scale);
-        Self::try_from_fn(grid.size, self.block, |x, y, z| {
-            let local = [x, y, z].map(|v| ((f64::from(v) + 0.5) / factor).floor() as i64);
-            self.at([0, 1, 2].map(|a| local[a].min(self.size[a] - 1)))
-        })?.with_pivot(grid.pivot)
+        self.resample_axes(AxisRotation::IDENTITY, scale)
+    }
+
+    fn resample_axes(&self, turn: AxisRotation, scale: f32) -> Result<Self> {
+        if scale == 1. {
+            return self.rotated(turn);
+        }
+        let axes = turn.axes();
+        let turned = self.grid().turned(axes);
+        let grid = turned.scaled(scale)?;
+        let [width, height, _] = grid.size.map(|n| n as usize);
+        let (first, strides) = self.turned_strides(axes);
+        let source = |v: usize, axis: usize| {
+            let cell = ((v as f64 + 0.5) / f64::from(scale)).floor() as i64;
+            cell.min(i64::from(turned.size[axis]) - 1) * strides[axis]
+        };
+        // Each output row uses the same X samples. Bound the scratch space
+        // even for long, one-voxel-wide assets imported along another axis.
+        let fill = |start_row: usize, rows: &mut [u8]| {
+            let mut offsets = [0i64; 512];
+            for x in (0..width).step_by(offsets.len()) {
+                let count = (width - x).min(offsets.len());
+                for (i, offset) in offsets[..count].iter_mut().enumerate() {
+                    *offset = source(x + i, 0);
+                }
+                for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+                    let r = start_row + i;
+                    let base = first + source(r / height, 2) + source(r % height, 1);
+                    for (dest, dx) in row[x..x + count].iter_mut().zip(&offsets[..count]) {
+                        *dest = self.vox[(base + dx) as usize];
+                    }
+                }
+            }
+        };
+        Self::from_rows(grid, fill)
+    }
+
+    /// Fill independent rows, keeping small models on the calling thread.
+    fn from_rows(grid: PrefabGrid, fill: impl Fn(usize, &mut [u8]) + Sync) -> Result<Self> {
+        let len = grid_len(grid.size, grid.block)?;
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(len).context("allocating transformed model")?;
+        vox.resize(len, 0);
+        if len < 256 * 1024 {
+            fill(0, &mut vox);
+        } else {
+            use rayon::prelude::*;
+            let width = grid.size[0] as usize;
+            let rows = (64 * 1024 / width).max(1);
+            vox.par_chunks_mut(rows * width).enumerate()
+                .for_each(|(i, chunk)| fill(i * rows, chunk));
+        }
+        Self::from_voxels(grid.size, grid.block, vox)?.with_pivot(grid.pivot)
     }
 
     /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.
@@ -262,24 +309,34 @@ impl VoxelModel {
     /// to leave the anchor fixed. Coarse views are built by `ModelLod` from the turned grid.
     pub fn rotated(&self, turn: AxisRotation) -> Result<Self> {
         let axes = turn.axes();
-        let source = axes.map(|a| a.unsigned_abs() as usize - 1);
         let grid = self.grid().turned(axes);
         let size = grid.size.map(i64::from);
         let pivot = grid.pivot;
-        let strides = [1, self.size[0], self.size[0] * self.size[1]];
-        let stride = std::array::from_fn::<_, 3, _>(|i| strides[source[i]] * i64::from(axes[i].signum()));
-        let first: i64 = (0..3).filter(|&i| axes[i] < 0).map(|i| (size[i] - 1) * strides[source[i]]).sum();
+        let (first, stride) = self.turned_strides(axes);
         let mut vox = Vec::new();
         vox.try_reserve_exact(self.vox.len()).context("allocating rotated model")?;
         for z in 0..size[2] {
             for y in 0..size[1] {
                 let row = first + z * stride[2] + y * stride[1];
-                for x in 0..size[0] {
-                    vox.push(self.vox[(row + x * stride[0]) as usize]);
+                if stride[0] == 1 {
+                    vox.extend_from_slice(&self.vox[row as usize..(row + size[0]) as usize]);
+                } else {
+                    for x in 0..size[0] {
+                        vox.push(self.vox[(row + x * stride[0]) as usize]);
+                    }
                 }
             }
         }
         Ok(Self { size, block: self.block, pivot, vox })
+    }
+
+    fn turned_strides(&self, axes: [i8; 3]) -> (i64, [i64; 3]) {
+        let source = axes.map(|a| a.unsigned_abs() as usize - 1);
+        let strides = [1, self.size[0], self.size[0] * self.size[1]];
+        let stride = std::array::from_fn(|i| strides[source[i]] * i64::from(axes[i].signum()));
+        let first = (0..3).filter(|&i| axes[i] < 0)
+            .map(|i| (self.size[source[i]] - 1) * strides[source[i]]).sum();
+        (first, stride)
     }
 
     #[inline]

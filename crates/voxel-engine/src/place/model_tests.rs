@@ -188,3 +188,114 @@ fn arbitrary_turn_stays_on_the_world_lattice_about_an_offset_pivot() {
     assert_ne!(turned.grid().size, m.grid().size);
     assert!(turned.voxels().contains(&211));
 }
+
+/// Release CPU timing for generating a new model variant during a transform drag.
+#[test]
+#[ignore]
+fn large_model_transform_profile() {
+    use std::{hint::black_box, time::Instant};
+    for (name, size) in [("gallery", [256, 128, 256]), ("striped", [96; 3])] {
+        let model = VoxelModel::from_fn(size, 16, |x, y, z| {
+            if name == "striped" { return if (x + y + z) % 2 == 0 { 21 } else { 42 }; }
+            if y % 32 < 2 || (x % 32 < 2 && z % 32 < 2) { 21 }
+            else if (x == 0 || z == 0) && y % 32 >= 18 { 42 } else { 0 }
+        }).with_pivot([2.5, 0., 4.5]).unwrap();
+        for (label, yaw, scale) in [("scale", 0., 1.125), ("quarter turn and scale", std::f32::consts::FRAC_PI_2, 1.125),
+            ("free turn", 0.25, 1.)] {
+            let mut samples = Vec::new();
+            let mut hash = 0;
+            for i in 0..13 {
+                let start = Instant::now();
+                let out = model.transformed(glam::Quat::from_rotation_y(yaw), scale, [0.25, 0., 0.5]).unwrap();
+                let elapsed = start.elapsed();
+                if i == 0 {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    out.voxels().hash(&mut h);
+                    hash = h.finish();
+                } else { samples.push(elapsed); }
+                black_box(&out);
+            }
+            samples.sort();
+            eprintln!("{name} {label} median {:?} worst {:?} hash {hash:016x}", samples[6], samples[11]);
+        }
+    }
+}
+
+#[test]
+fn turned_and_scaled_grids_match_cell_centre_sampling() {
+    let model = VoxelModel::from_fn([5, 9, 7], 16, |x, y, z| (x + 7 * y + 21 * z) as u8)
+        .with_pivot([-1.5, 4.25, 8.])
+        .unwrap();
+    for turn in AxisRotation::all() {
+        let turned = model.rotated(turn).unwrap();
+        for scale in [0.01, 0.6, 1., 1.125, 2.5] {
+            let grid = turned.grid().scaled(scale).unwrap();
+            let output = model.resample_axes(turn, scale).unwrap();
+            assert_eq!(output.grid(), grid);
+            let source = |i: u32, axis: usize| {
+                (((f64::from(i) + 0.5) / f64::from(scale)).floor() as i64).min(turned.size[axis] - 1)
+            };
+            let expected = VoxelModel::from_fn(grid.size, 16, |x, y, z| {
+                turned.at([source(x, 0), source(y, 1), source(z, 2)])
+            });
+            assert_eq!(output.voxels(), expected.voxels());
+        }
+    }
+    let wide = VoxelModel::from_fn([529, 31, 19], 16, |x, y, z| ((x + 7 * y + 19 * z) % 253) as u8);
+    let out = wide.scaled(1.125).unwrap();
+    for (i, &m) in out.voxels().iter().enumerate() {
+        let i = i as i64;
+        let [w, h, _] = out.size;
+        let xyz = [i % w, i / w % h, i / (w * h)];
+        let sample = std::array::from_fn(|a| {
+            (((xyz[a] as f64 + 0.5) / 1.125).floor() as i64).min(wide.size[a] - 1)
+        });
+        assert_eq!(m, wide.at(sample));
+    }
+
+}
+
+#[test]
+fn parallel_turn_keeps_source_order_at_colliding_materials() {
+    let model = VoxelModel::from_fn([513, 19, 31], 16, |x, y, z| {
+        if (x + 7 * y + 13 * z) % 5 < 2 { (1 + (x + z * 3) % 247) as u8 } else { 0 }
+    }).with_pivot([4.3, 0.2, -1.25]).unwrap();
+    let rotation = glam::Quat::from_rotation_x(-0.36) * glam::Quat::from_rotation_y(0.43);
+    let scale = 0.78;
+    let phase = glam::DVec3::new(0.03, 0.85, 0.25);
+    let actual = model.transformed(rotation, scale, phase.to_array()).unwrap();
+    // Independent scalar reference. Forward-sampled voxels fill holes in
+    // source order, including collisions across parallel job boundaries.
+    let q = rotation.as_dquat().normalize();
+    let pivot = glam::DVec3::from(model.pivot);
+    let low = (phase - glam::DVec3::from(actual.pivot)).round();
+    let size = actual.grid().size;
+    let mut expected = VoxelModel::from_fn(size, 16, |x, y, z| {
+        let centre = low + glam::DVec3::new(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5);
+        let v = pivot + (q.conjugate() * (centre - phase)) / f64::from(scale);
+        model.at(v.floor().as_i64vec3().to_array())
+    });
+    let mut claimed = std::collections::HashSet::new();
+    let mut collisions = 0;
+    for z in 0..model.size[2] {
+        for y in 0..model.size[1] {
+            for x in 0..model.size[0] {
+                let m = model.at([x, y, z]);
+                if m == 0 { continue; }
+                let centre = glam::DVec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+                let v = (phase + q * ((centre - pivot) * f64::from(scale)) - low).floor().as_i64vec3();
+                let [xx, yy, zz] = [0, 1, 2].map(|a| v[a].clamp(0, i64::from(size[a]) - 1));
+                let cell = (xx + expected.size[0] * (yy + expected.size[1] * zz)) as usize;
+                if expected.vox[cell] == 0 {
+                    expected.vox[cell] = m;
+                    claimed.insert(cell);
+                } else if claimed.contains(&cell) && expected.vox[cell] != m {
+                    collisions += 1;
+                }
+            }
+        }
+    }
+    assert!(collisions > 0);
+    assert_eq!(actual.voxels(), expected.voxels());
+}

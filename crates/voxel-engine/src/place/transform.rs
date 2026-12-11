@@ -88,12 +88,7 @@ impl VoxelModel {
     pub fn transformed(&self, rotation: Quat, scale: f32, phase: [f64; 3]) -> Result<Self> {
         let grid = self.grid().transformed(rotation, scale, phase)?;
         if let Some(axis) = AxisRotation::from_quat(rotation) {
-            let turned = self.rotated(axis)?;
-            return if scale == 1. {
-                Ok(turned)
-            } else {
-                turned.scaled(scale)
-            };
+            return self.resample_axes(axis, scale);
         }
         let turn: DQuat = rotation.as_dquat().normalize();
         let scale = f64::from(scale);
@@ -103,28 +98,65 @@ impl VoxelModel {
         let size = grid.size;
         let forward = |v: DVec3| phase + turn * ((v - pivot) * scale);
         let inverse = |v: DVec3| pivot + (turn.conjugate() * (v - phase)) / scale;
-        let mut out = Self::try_from_fn(size, self.block, |x, y, z| {
-            let centre =
-                low + DVec3::new(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5);
-            self.at(inverse(centre).floor().as_i64vec3().to_array())
-        })?;
+        let [width, height, _] = size.map(|n| n as usize);
+        let fill = |start_row: usize, rows: &mut [u8]| {
+            for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+                let r = start_row + i;
+                let y = (r % height) as f64 + 0.5;
+                let z = (r / height) as f64 + 0.5;
+                for (x, m) in row.iter_mut().enumerate() {
+                    let centre = low + DVec3::new(x as f64 + 0.5, y, z);
+                    *m = self.at(inverse(centre).floor().as_i64vec3().to_array());
+                }
+            }
+        };
+        let mut out = Self::from_rows(grid, fill)?;
         // Keep isolated voxels and one-voxel slivers whose transformed volume
         // falls between output centres. Inverse-sampled material has priority.
-        for (index, &m) in self.vox.iter().enumerate().filter(|(_, &m)| m != 0) {
-            let i = index as i64;
-            let coord = [
-                i % self.size[0],
-                i / self.size[0] % self.size[1],
-                i / (self.size[0] * self.size[1]),
-            ];
-            let centre = DVec3::from_array(coord.map(|n| n as f64 + 0.5));
+        // Source order breaks ties when several centres land on one empty cell.
+        let [sx, sy, _] = self.size.map(|n| n as usize);
+        let target = |centre| {
             let cell = (forward(centre) - low).floor().as_i64vec3().to_array();
             let [x, y, z] = [0, 1, 2].map(|a| cell[a].clamp(0, out.size[a] - 1));
-            let slot = (x + out.size[0] * (y + out.size[1] * z)) as usize;
-            if out.vox[slot] == 0 {
-                out.vox[slot] = m;
+            (x + out.size[0] * (y + out.size[1] * z)) as usize
+        };
+        if self.vox.len() < 256 * 1024 || sx > 1024 * 1024 {
+            visit_occupied(&self.vox, sx, sy, 0, |centre, m| {
+                let slot = target(centre);
+                if out.vox[slot] == 0 { out.vox[slot] = m; }
+            });
+        } else {
+            use rayon::prelude::*;
+            // Workers read the inverse grid and return only uncovered cells.
+            // Merge in source order and bound temporary memory to one batch.
+            let job_rows = (32 * 1024 / sx).max(1);
+            let batch_rows = job_rows * (1024 * 1024 / (sx * job_rows)).max(1);
+            for (batch_id, batch) in self.vox.chunks(batch_rows * sx).enumerate() {
+                let patches: Vec<_> = batch.par_chunks(job_rows * sx).enumerate().map(|(job, bytes)| {
+                    let mut patch = Vec::new();
+                    visit_occupied(bytes, sx, sy, batch_id * batch_rows + job * job_rows, |centre, m| {
+                        let slot = target(centre);
+                        if out.vox[slot] == 0 { patch.push((slot, m)); }
+                    });
+                    patch
+                }).collect();
+                for (slot, m) in patches.into_iter().flatten() {
+                    if out.vox[slot] == 0 { out.vox[slot] = m; }
+                }
             }
         }
-        out.with_pivot(grid.pivot)
+        Ok(out)
+    }
+}
+
+
+fn visit_occupied(rows: &[u8], sx: usize, sy: usize, start_row: usize, mut visit: impl FnMut(DVec3, u8)) {
+    for (i, row) in rows.chunks_exact(sx).enumerate() {
+        let r = start_row + i;
+        let y = (r % sy) as f64 + 0.5;
+        let z = (r / sy) as f64 + 0.5;
+        for (x, &m) in row.iter().enumerate().filter(|(_, &m)| m != 0) {
+            visit(DVec3::new(x as f64 + 0.5, y, z), m);
+        }
     }
 }
