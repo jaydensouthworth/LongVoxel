@@ -201,11 +201,11 @@ impl VoxelModel {
         Ok(self)
     }
 
-    /// Bake a prefab to its dense fine voxels, sampling aligned 4³ blocks.
+    /// Read a prefab’s voxel extent and pivot without sampling its contents.
     /// The source that placed the prefab supplies its instance block edge.
     /// Legacy procedural prefabs declare a block box and use its base centre
     /// as their pivot. Exact grid metadata preserves partial blocks and pivots.
-    pub fn bake(prefab: &dyn Prefab, block: i64) -> Result<Self> {
+    pub fn prefab_grid(prefab: &dyn Prefab, block: i64) -> Result<PrefabGrid> {
         validate_block(block)?;
         let blocks = prefab.dims();
         let marked = prefab.voxel_grid();
@@ -225,6 +225,14 @@ impl VoxelModel {
             };
             [extent(blocks[0])?, extent(blocks[1])?, extent(blocks[2])?]
         };
+        let pivot = marked.map_or([size[0] as f64 * 0.5, 0., size[2] as f64 * 0.5], |g| g.pivot);
+        Ok(PrefabGrid { size, block, pivot })
+    }
+
+    /// Sample a prefab at the true voxel resolution, retaining its exact pivot.
+    pub fn bake(prefab: &dyn Prefab, block: i64) -> Result<Self> {
+        let grid = Self::prefab_grid(prefab, block)?;
+        let size = grid.size;
         let len = grid_len(size, block)?;
         let mut vox = Vec::new();
         vox.try_reserve_exact(len).context("allocating dense prefab voxels")?;
@@ -249,11 +257,7 @@ impl VoxelModel {
                 }
             }
         }
-        let model = Self::from_voxels(size, block, vox)?;
-        match marked {
-            Some(grid) => model.with_pivot(grid.pivot),
-            None => Ok(model),
-        }
+        Self::from_voxels(size, block, vox)?.with_pivot(grid.pivot)
     }
 
     /// Make an exact grid for a cube rotation. Place it at `anchor - grid.pivot`

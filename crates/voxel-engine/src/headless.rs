@@ -256,7 +256,7 @@ impl HeadlessRenderer {
         gpu.one_shot(|d, cb| {
             gas.record_sends(d, cb, gas_parity);
             sheet.record_sends(d, cb, gas_parity);
-            recorded = inner.record_beside(d, cb, setup, true, |parity, set| {
+            recorded = inner.record_scene(d, cb, setup, true, Some(bodies), |parity, set| {
                 particles.record_sim(d, cb, set, parity, frame, &draws);
                 over.record_beside(d, cb, set, parity);
             });
@@ -316,7 +316,7 @@ impl HeadlessRenderer {
             recorded = world
                 .record_packets(d, cb, 0, packets)
                 .and_then(|()| {
-                    inner.record_beside(d, cb, setup, true, |parity, set| {
+                    inner.record_scene(d, cb, setup, true, Some(bodies), |parity, set| {
                         particles.record_sim(d, cb, set, parity, frame, &draws);
                         over.record_beside(d, cb, set, parity);
                     })

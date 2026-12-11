@@ -383,7 +383,14 @@ void main() {
         vec3 cur = ray.rgb;
         tEst = pattern ? imageLoad(tRay, gbufCell(pix)).r : imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
+#ifdef BODY_REFLECTIONS
+        // Bodies are sampled in their current pose. Leave zero weight
+        // in history so the next ray also replaces a body that has left.
+        bool freshBody = ray.a >= 8.;
+        if (haveHistory && !freshBody) {
+#else
         if (haveHistory) {
+#endif
             if (tImage > 0.0) {
                 h = fetchMirror(dir, tEst, tImage, 0.5, pixCenter, res, motion);
                 // What stands in rippled water changes as the water goes
@@ -463,7 +470,11 @@ void main() {
             count = min(h.a + 1.0, MAX_SAMPLES);
         } else {
             col = cur;
+#ifdef BODY_REFLECTIONS
+            count = freshBody ? 0.0 : 1.0;
+#else
             count = 1.0;
+#endif
         }
     } else {
         // not traced this frame: its content is one of the surfaces its

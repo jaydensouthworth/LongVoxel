@@ -1,0 +1,56 @@
+// Linear radiance of the same posed body voxel in a direct or reflected ray.
+vec3 bodyRadiance(BodyInst b, uint m, ivec3 dims, vec3 ro, vec3 rl, int axis, float tHit,
+                  ivec3 cell, uint mat, float skyVis, vec3 worldHit) {
+    vec3 nl = vec3(0.0);
+    nl[axis] = -sign(rl[axis]);
+    vec3 n = turn(b.rot, nl);
+    MaterialDef md = materials[mat];
+    // (a grain to each voxel, as the world's have: svo.glsl, voxelShade)
+    uint vh = pcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ uint(cell.z) * 83492791u
+                      ^ (m + 1u) * 2654435761u);
+    float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
+    vec3 albedo = md.albedo * max(1.0 + md.variation * grain * 1.6, 0.2);
+
+    // The sun: past the body's own voxels, here; past the world's, as
+    // bodylight.comp found for the cell of the body's box this is in. (A
+    // ray toward the sun from every pixel of a body, every frame, was
+    // 1.6 ms of a frame with a heap of thirty in a forest clearing; the
+    // world's own surfaces are not lit that way either.)
+    float ndl = dot(n, pc.sun.xyz);
+    // (leaves, as the world's are lit - shade.comp: light wraps round
+    // them and leaks through from behind, they pass some of it on to
+    // what they shade, and they are not shaded voxel by voxel by the
+    // rest of their own crown, which the world lights as a medium. A
+    // tree come down as a body was half as bright as those standing
+    // round it.)
+    bool leaf = (md.flags & MAT_FOLIAGE) != 0u;
+    float diff = leaf ? clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0) : max(ndl, 0.0);
+    float sunVis = 0.0;
+    if ((leaf || ndl > 0.0) && pc.sun.y > 0.0) {
+        vec3 from = ro + rl * tHit + nl * 0.5;
+        vec3 sl = nonzero(unturn(b.rot, pc.sun.xyz));
+        bool own = false;
+        if (!leaf && all(greaterThanEqual(from, vec3(0.0))) && all(lessThan(from, vec3(dims)))) {
+            int ax = 0;
+            float ts;
+            ivec3 cs;
+            uint ms;
+            own = marchBody(m, dims, from, sl, 1.0 / sl, 0.0, b, ax, ts, cs, ms);
+        }
+        if (!own) {
+            ivec3 lc = clamp(ivec3(floor(from / vec3(dims) * 8.0)), ivec3(0), ivec3(7));
+            sunVis = float(bodyLight[uint(b.com.w) * LIGHT_WORDS + lightCell(dims, lc)] & 1u);
+        }
+    }
+    if (leaf) {
+        sunVis = 0.8 * sunVis + (1.0 - 0.8 * sunVis) * 0.07;
+        skyVis += (1.0 - skyVis) * 0.22;
+    }
+    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
+    vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
+    if (pc.localLights.x > 0u)
+        light += sampleLocalLights(worldHit, n, n, 1., false, leaf);
+    vec3 radiance = albedo * light;
+    if (md.emission > 0.) radiance += emittedRadiance(md.albedo, md.emission);
+    return radiance;
+}

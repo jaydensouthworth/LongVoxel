@@ -822,7 +822,12 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             node = nodes[nodeIdx];
         }
     }
+#ifdef BODY_REFLECTIONS
+    // A finite segment to a body is visible only once it is proved clear.
+    return 0.0;
+#else
     return 1.0;
+#endif
 }
 #undef OCC_PAST_SLIGHT
 
