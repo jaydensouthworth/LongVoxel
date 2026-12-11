@@ -1,0 +1,24 @@
+// An original two-material MagicaVoxel arch in the yard, with a quarter-metre far window.
+(
+    format: 1,
+    name: "yard-import",
+    role: Scene,
+    layers: [File("../yard/yard.scene.ron")],
+    defs: {
+        "layer": {
+            "imported-props": (is: Placed(by: List)),
+        },
+        "model": {
+            "yard:arch": (from: File("models/arch.lvm")),
+        },
+    },
+    entities: [
+        (id: "imported.arch", name: "stone and oak arch", parts: {
+            "Placed": (layer: "imported-props", model: "yard:arch"),
+            "Transform": (at: (511.0, 32.0, 506.0)),
+        }),
+    ],
+    over: (
+        defs: { "world": { "main": (far: Some((voxel_m: 0.25, depth: 7))) } },
+    ),
+)
