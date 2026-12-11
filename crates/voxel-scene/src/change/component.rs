@@ -48,7 +48,58 @@ fn only_component(left: &Option<(usize, Was)>, right: &Option<(usize, Was)>, kin
     without(left, kind) == without(right, kind)
 }
 
+/// Restores the live Transform opinion that preceded a viewport gesture.
+pub struct TransformPreview {
+    id: Id,
+    before: Option<Fields>,
+}
+
+impl TransformPreview {
+    /// Return this entity to the current authored layers and its prior live opinion.
+    pub fn restore(&self, scene: &mut Scene) -> Result<()> {
+        let Some(row) = scene.row_of(self.id) else { return Ok(()) };
+        let name = scene.stage.entities[row].id.0.clone();
+        let live = &mut scene.stack.live.over.entities;
+        let current = live.get(&name).and_then(|r| r.parts.get(Transform::NAME)).cloned();
+        if current == self.before { return Ok(()); }
+        let replace = |scene: &mut Scene, fields: Option<&Fields>| {
+            if let Some(fields) = fields {
+                *scene.stack.live.over.entities.entry(&name).parts.entry(Transform::NAME) = fields.clone();
+            } else {
+                scene.no_longer_live(&name, Transform::NAME);
+            }
+        };
+        replace(scene, self.before.as_ref());
+        let resolved = scene.stack.resolve_component(&scene.stage, row, Transform::NAME);
+        let result = match resolved {
+            Some(fields) if !scene.stack.has_cli_field_overrides() => scene.refresh_transform(row, fields),
+            _ => scene.restage(),
+        };
+        if result.is_err() { replace(scene, current.as_ref()); }
+        result
+    }
+}
+
 impl Scene {
+    /// Capture the live opinion before applying temporary poses with `Scene::set`.
+    pub fn begin_transform_preview(&self, id: Id) -> Result<TransformPreview> {
+        let name = self.id_text(id).context("preview entity is missing")?;
+        let before = self.stack.live.over.entities.get(&name.0)
+            .and_then(|r| r.parts.get(Transform::NAME)).cloned();
+        Ok(TransformPreview { id, before })
+    }
+
+    fn refresh_transform(&mut self, row: usize, fields: Fields) -> Result<()> {
+        if self.stage.entities[row].parts.get(Transform::NAME) != Some(&fields) {
+            let pose: Transform = fields.to().with_context(|| {
+                format!("the entity {:?}, its Transform", self.stage.entities[row].id.0)
+            })?;
+            self.update_part(row, &pose, &Fields::of(&pose)?)?;
+            *self.stage.entities[row].parts.entry(Transform::NAME) = fields;
+        }
+        Ok(())
+    }
+
     fn component_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
         let (origin, at) = self.stage.defining_row(row);
         let target = &self.stack.layers()[layer];
@@ -175,10 +226,8 @@ impl Scene {
                     .with_context(|| format!("the entity {name:?}, its View"))?;
                 self.update_part(row, &view, &Fields::of(&view)?)?;
             } else {
-                let pose: Transform = fields
-                    .to()
-                    .with_context(|| format!("the entity {name:?}, its Transform"))?;
-                self.update_part(row, &pose, &Fields::of(&pose)?)?;
+                self.refresh_transform(row, fields)?;
+                return Ok(true);
             }
             *self.stage.entities[row].parts.entry(kind) = fields;
             Ok(true)

@@ -1077,6 +1077,40 @@ fn a_part_set_as_its_own_type() {
     assert_eq!(scene.effects().emitters[1].pos, [540.0, 35.1, 507.0]);
 }
 
+#[test]
+fn closing_a_pose_preview_preserves_authored_rows_and_existing_live_components() -> Result<()> {
+    let scratch = Scratch::new("restore-pose-preview");
+    let mut scene = yard_in(&scratch);
+    let post = scene.id("post").unwrap();
+    let original = scene.typed::<Transform>(post).unwrap().clone();
+    let mut live = original.clone();
+    live.at[0] -= 4.;
+    scene.set(post, &live)?;
+    let preview = scene.begin_transform_preview(post)?;
+    let baseline = target_text(&scene);
+    let mut pose = live.clone();
+    pose.at[0] += 2.;
+    scene.set(post, &pose)?;
+    // Another live component on the same entity survives a cancelled transform.
+    let view = View { fov_deg: 43., exposure: 1.3 };
+    scene.set(post, &view)?;
+    preview.restore(&mut scene)?;
+    assert_eq!(*scene.typed::<Transform>(post).unwrap(), live);
+    assert_eq!(scene.typed::<View>(post).unwrap().fov_deg, 43.);
+    assert_eq!(target_text(&scene), baseline);
+    assert!(scene.save()?.is_empty());
+
+    let id = IdText("empty-preview-target".into());
+    let empty = id.id()?;
+    scene.apply(Change::Add(Record::new(&id.0, "Empty")))?;
+    assert!(scene.typed::<Transform>(empty).is_none());
+    let preview = scene.begin_transform_preview(empty)?;
+    scene.set(empty, &pose)?;
+    preview.restore(&mut scene)?;
+    assert!(scene.typed::<Transform>(empty).is_none());
+    Ok(())
+}
+
 /// Where each emitter has gone when the effects are made again: what the
 /// engine's particles are told, so that each keeps what it was in the
 /// middle of.

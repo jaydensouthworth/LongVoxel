@@ -70,6 +70,7 @@ pub(super) struct Editor {
     tool: handles::Tool,
     handles: handles::Handles,
     drag: Option<handles::Drag>,
+    drag_preview: Option<handles::PosePreview>,
     history: commands::History,
     graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
@@ -738,7 +739,7 @@ impl Editor {
             self.selected
                 .as_ref()
                 .and_then(|s| s.bounds)
-                .and_then(|bounds| self.drag.map_or(Some(bounds), |d| d.bounds(bounds)))
+                .and_then(|bounds| self.drag.map_or(Some(bounds), |d| d.bounds(d.initial_bounds)))
         };
         if let Some(mut rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
             if self.brush.is_some() {

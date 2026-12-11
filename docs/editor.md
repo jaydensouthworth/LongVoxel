@@ -73,7 +73,7 @@ Click **Position (m)** in the transform inspector to type an absolute world X, Y
 
 Use **Ctrl+Z** to undo, **Ctrl+Shift+Z** or **Ctrl+Y** to redo, and **Ctrl+S** to save the edited scene. The history stays available when switching between edit mode and the viewer in the same session.
 
-Drag the coloured X, Y or Z square beside a selected object's bounds for continuous movement on that world axis. The outlined bounds and inspector preview the new position. Releasing the left button applies the move as one undo step. Escape cancels a drag and keeps edit mode open. Leaving the rendered viewport, losing focus or resizing the window also cancels it.
+Drag the coloured X, Y or Z square beside a selected object's bounds for continuous movement on that world axis. The model moves while the button is held. Its children, lights and emitters follow the transient pose. The voxel stream updates the old and new bounds. Releasing the left button applies the move as one undo step. Escape cancels a drag and keeps edit mode open. Leaving the rendered viewport, losing focus or resizing the window also cancels it.
 
 Handles use the same 512-metre reach as picking. The viewer hides a handle when terrain, placed geometry or a simulated body blocks the view to its centre. Handles that fall behind the inspector, cross the viewport edge or point almost directly at the camera are hidden. The keyboard can still move the selection on those axes.
 
@@ -83,7 +83,7 @@ The list includes models inherited from other scene files. For example, open `ya
 
 **Layer** chooses the manual placement layer when the scene defines several. **File** shows which scene file will receive the entity. Each placement receives a persistent ID and takes one undo step. Press **Ctrl+S** to write it. In a procedural-only scene, click **Create placement layer**, then choose a model from the list. Creating the layer and placing the model are separate undo steps. Existing painted voxels continue to override placed models.
 
-For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The inspector and outlined voxel bounds preview the result. Release to apply one edit, or press Escape to cancel.
+For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The model turns or scales in the viewport around its pivot. Release to apply one edit, or press Escape to cancel.
 
 ### Importing a source model
 

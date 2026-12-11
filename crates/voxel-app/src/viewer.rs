@@ -876,7 +876,16 @@ impl App {
         false
     }
 
+    fn sync_drag_preview(&mut self) {
+        let result = self.editor.sync_drag_preview(&mut self.scene);
+        if result.is_err() { self.editor.cancel_drag(); }
+        self.finish_editor_change(result);
+    }
+
     fn draw(&mut self) -> Result<()> {
+        if self.editor.active || self.editor.has_cancelled_drag_preview() {
+            self.sync_drag_preview();
+        }
         if self.editor.active {
             if let Some(result) = self.editor.poll_import(&mut self.scene) { self.finish_editor_change(result); }
         }
@@ -1758,6 +1767,7 @@ impl App {
         self.input.state.clear();
         self.tour_on = false;
         self.editor.toggle(on);
+        if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         self.sync_editor_camera()?;
         if let Some(live) = &mut self.live {
             live.edit_mode(on);
@@ -1773,22 +1783,22 @@ impl App {
     }
 
     fn finish_editor_change(&mut self, result: Result<bool>) {
-        let result = result.and_then(|changed| {
-            if changed {
-                self.editor.invalidate_handles();
-                let costs = self.scene.drain();
-                if let Some(live) = &mut self.live {
-                    if costs.contains(&voxel_scene::Cost::Reupload) {
-                        live.animation.actors.sync_instances(&self.scene)?;
-                    }
-                    if costs.contains(&voxel_scene::Cost::Sim) {
-                        live.sync_scene(&self.scene)?;
-                    }
+        if matches!(result, Ok(false)) { return; }
+        // A rejected release can still have removed the last transient pose.
+        let sync = (|| -> Result<()> {
+            self.editor.invalidate_handles();
+            let costs = self.scene.drain();
+            if let Some(live) = &mut self.live {
+                if costs.contains(&voxel_scene::Cost::Reupload) {
+                    live.animation.actors.sync_instances(&self.scene)?;
+                }
+                if costs.contains(&voxel_scene::Cost::Sim) {
+                    live.sync_scene(&self.scene)?;
                 }
             }
             Ok(())
-        });
-        if let Err(err) = result {
+        })();
+        if let Err(err) = result.and(sync) {
             self.editor.status(Some(err.to_string()));
             log::error!("editor: {err:#}");
         }
@@ -1960,6 +1970,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         match event {
             WindowEvent::DroppedFile(path) if self.editor.active => {
                 if let Err(e) = self.editor.import_dropped(&self.scene, &path) { self.editor.status(Some(e.to_string())); }

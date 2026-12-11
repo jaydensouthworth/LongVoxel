@@ -282,8 +282,14 @@ pub(super) struct Drag {
     tool: Tool,
     amount: f64,
     initial: WorldTransform,
+    pub(super) initial_bounds: Bounds,
     source: Option<PrefabGrid>,
     voxel_m: f64,
+}
+
+pub(super) struct PosePreview {
+    before: voxel_scene::change::TransformPreview,
+    pose: WorldTransform,
 }
 
 impl Drag {
@@ -436,6 +442,7 @@ impl Editor {
         let Some(id) = self.selected_id() else {
             return Ok(false);
         };
+        let Some(initial_bounds) = self.selected.as_ref().and_then(|s| s.bounds) else { return Ok(false) };
         self.drag = Some(Drag {
             view: View::new(cam, area(shown)),
             grip,
@@ -444,6 +451,7 @@ impl Editor {
             delta: DVec3::ZERO,
             tool: self.tool(),
             initial: self.selected.as_ref().unwrap().transform,
+            initial_bounds,
             source: if self.tool() == Tool::Move {
                 None
             } else {
@@ -506,22 +514,49 @@ impl Editor {
         true
     }
 
+    /// Apply at most one pointer pose per draw, through the same live scene
+    /// that feeds the near/far streamers, children, emitters and picker.
+    pub fn sync_drag_preview(&mut self, scene: &mut Scene) -> Result<bool> {
+        let Some(drag) = self.drag else { return self.restore_drag_preview(scene) };
+        let pose = drag.pose();
+        if pose == drag.initial { return self.restore_drag_preview(scene); }
+        if self.drag_preview.as_ref().is_some_and(|preview| preview.pose == pose) {
+            return Ok(false);
+        }
+        let local = super::commands::local_pose(scene, drag.id, drag.tool, pose)?;
+        if let Some(preview) = &mut self.drag_preview {
+            scene.set(drag.id, &local)?;
+            preview.pose = pose;
+        } else {
+            let before = scene.begin_transform_preview(drag.id)?;
+            scene.set(drag.id, &local)?;
+            self.drag_preview = Some(PosePreview { before, pose });
+        }
+        Ok(true)
+    }
+
+    pub fn has_cancelled_drag_preview(&self) -> bool {
+        self.drag.is_none() && self.drag_preview.is_some()
+    }
+
+    fn restore_drag_preview(&mut self, scene: &mut Scene) -> Result<bool> {
+        let Some(preview) = &self.drag_preview else { return Ok(false) };
+        preview.before.restore(scene)?;
+        self.drag_preview = None;
+        Ok(true)
+    }
+
     pub fn release_drag(&mut self, scene: &mut Scene) -> Result<bool> {
-        let Some(drag) = self.drag.take() else {
-            return Ok(false);
-        };
+        let drag = self.drag.take();
+        let restored = self.restore_drag_preview(scene)?;
+        let Some(drag) = drag else { return Ok(restored) };
         self.picture = None;
-        if self.selected_id() != Some(drag.id) {
-            return Ok(false);
-        }
-        if drag.tool == Tool::Move && drag.delta != DVec3::ZERO {
-            return self.translate_selection(scene, drag.delta);
-        }
-        if drag.tool != Tool::Move && drag.amount != 0. {
-            self.commit_pose(scene, drag.id, drag.tool, drag.pose())?;
+        let pose = drag.pose();
+        if self.selected_id() == Some(drag.id) && pose != drag.initial {
+            self.commit_pose(scene, drag.id, drag.tool, pose)?;
             return Ok(true);
         }
-        Ok(false)
+        Ok(restored)
     }
 
     pub(super) fn drawn_grips(&self, view: Rect, panel: Rect, scale: f64) -> [Option<Grip>; 3] {
@@ -615,6 +650,12 @@ mod tests {
                 .delta
                 .abs_diff_eq(grip.direction * 0.5, 1e-6));
             assert_eq!(pos(&scene), start);
+            let lamp = scene.effects().emitters[0].pos;
+            assert!(editor.sync_drag_preview(&mut scene)?);
+            assert!(!editor.sync_drag_preview(&mut scene)?);
+            assert!(pos(&scene).abs_diff_eq(start + grip.direction * 0.5, 1e-6));
+            assert!(DVec3::from(scene.effects().emitters[0].pos)
+                .abs_diff_eq(DVec3::from(lamp) + grip.direction * 0.5, 1e-6));
             assert!(editor.release_drag(&mut scene)?);
             assert!(pos(&scene).abs_diff_eq(start + grip.direction * 0.5, 1e-6));
             assert_eq!(editor.selected_id(), scene.id("post"));
@@ -629,11 +670,14 @@ mod tests {
             editor.move_pointer(grip.pixel.into());
             editor.click(&scene, None, &camera, shown)?;
             editor.move_pointer((grip.pixel + grip.screen_direction * 14.).into());
+            assert!(editor.sync_drag_preview(&mut scene)?);
+            assert_ne!(pos(&scene), start);
             if leave_viewport {
                 editor.move_pointer([900., 12.]);
             } else {
                 assert!(editor.cancel_drag());
             }
+            assert!(editor.sync_drag_preview(&mut scene)?);
             assert!(!editor.release_drag(&mut scene)?);
             assert_eq!(pos(&scene), start);
             editor.update_scale(1.5);
@@ -824,10 +868,16 @@ mod tests {
                     let drag = e.drag.unwrap();
                     let predicted = drag.bounds(e.selected.as_ref().unwrap().bounds.unwrap()).unwrap();
                     let expected = drag.pose();
-                    assert_eq!(get(&scene, "imported.arch"), before);
+                    assert!(e.sync_drag_preview(&mut scene)?);
+                    assert_eq!(Some(predicted), scene.placed_bounds(id)?);
+                    let visible = get(&scene, "imported.arch");
+                    assert!(visible.rot.abs_diff_eq(expected.rot, 1e-5));
+                    assert!((visible.scale - expected.scale).abs() < 1e-5);
                     if cancel {
                         assert!(e.cancel_drag());
+                        assert!(e.sync_drag_preview(&mut scene)?);
                         assert!(!e.release_drag(&mut scene)?);
+                        assert_eq!(get(&scene, "imported.arch"), before);
                         continue;
                     }
                     assert!(e.release_drag(&mut scene)?);

@@ -69,11 +69,10 @@ pub(super) fn local_position(parent: voxel_scene::WorldTransform, at: [f64; 3]) 
     Ok(local.to_array())
 }
 
-pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Change> {
+pub(super) fn local_pose(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Transform> {
     let text = scene
         .id_text(id)
-        .context("selection has no authored ID")?
-        .clone();
+        .context("selection has no authored ID")?;
     let stage = scene.stage();
     let record = stage.entity(&text.0).context("missing selected entity")?;
     let parent = record
@@ -82,20 +81,16 @@ pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene:
         .and_then(|p| stage.row(&p.0))
         .map(|i| stage.placed(i))
         .unwrap_or_default();
-    let own = scene.typed::<Transform>(id).as_deref().cloned();
-    let has_transform = own.is_some();
-    let mut local = own.unwrap_or_default();
-    let (field, value) = match tool {
+    let mut local = scene.typed::<Transform>(id).as_deref().cloned().unwrap_or_default();
+    match tool {
         Tool::Move => {
             local.at = local_position(parent, world.at)?;
-            ("at", raw_of(&local.at)?)
         }
         Tool::Rotate => {
             let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.rot)
                 .normalize()
                 .to_array();
             local.rot = Rot::Quat(x, y, z, w);
-            ("rot", raw_of(&local.rot)?)
         }
         Tool::Scale => {
             local.scale = world.scale / parent.scale;
@@ -103,7 +98,6 @@ pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene:
                 local.scale.is_finite() && local.scale > 0.,
                 "scale must be finite and positive"
             );
-            ("scale", raw_of(&local.scale)?)
         }
     };
     if tool != Tool::Move {
@@ -126,8 +120,18 @@ pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene:
             );
         }
     }
-    let target = Target::Entity(text);
-    Ok(if has_transform {
+    Ok(local)
+}
+
+pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Change> {
+    let local = local_pose(scene, id, tool, world)?;
+    let (field, value) = match tool {
+        Tool::Move => ("at", raw_of(&local.at)?),
+        Tool::Rotate => ("rot", raw_of(&local.rot)?),
+        Tool::Scale => ("scale", raw_of(&local.scale)?),
+    };
+    let target = Target::Entity(scene.id_text(id).context("selection has no authored ID")?.clone());
+    Ok(if scene.typed::<Transform>(id).is_some() {
         Change::Set {
             target,
             kind: "Transform".into(),
@@ -244,10 +248,6 @@ impl Editor {
         }
         self.refresh(scene, None)?;
         Ok(true)
-    }
-
-    pub(super) fn translate_selection(&mut self, scene: &mut Scene, delta: DVec3) -> Result<bool> {
-        self.command(scene, Command::Translate(delta))
     }
 
     pub(super) fn commit_pose(
