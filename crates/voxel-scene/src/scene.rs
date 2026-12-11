@@ -667,6 +667,18 @@ impl Scene {
         Ok(())
     }
 
+    /// A lens edit on the active spawn changes two derived values. The camera
+    /// pose, sun and air do not depend on either lens field.
+    pub(crate) fn update_spawn_lens(&mut self, row: usize) -> Result<()> {
+        let record = &self.stage.entities[row];
+        if self.stage.in_use(row) && record.parts.get(Spawn::NAME).is_some() {
+            let lens: View = self.stage.part(record)?.unwrap_or_default();
+            self.start.fov_deg = lens.fov_deg;
+            self.new_env(Environment { exposure: lens.exposure, ..self.env });
+        }
+        Ok(())
+    }
+
     pub fn name(&self) -> &str {
         &self.stage.name
     }

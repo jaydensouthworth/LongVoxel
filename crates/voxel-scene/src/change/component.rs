@@ -110,6 +110,7 @@ impl Scene {
                 let kind = match self.reg.called(kind) {
                     Transform::NAME => Transform::NAME,
                     Light::NAME => Light::NAME,
+                    View::NAME => View::NAME,
                     _ => return Ok(None),
                 };
                 (&id.0, kind)
@@ -168,6 +169,11 @@ impl Scene {
                     .with_context(|| format!("the entity {name:?}, its Light"))?;
                 light.at(self.stage.placed(row).at).validate()?;
                 self.update_part(row, &light, &Fields::of(&light)?)?;
+            } else if kind == View::NAME {
+                let view: View = fields
+                    .to()
+                    .with_context(|| format!("the entity {name:?}, its View"))?;
+                self.update_part(row, &view, &Fields::of(&view)?)?;
             } else {
                 let pose: Transform = fields
                     .to()

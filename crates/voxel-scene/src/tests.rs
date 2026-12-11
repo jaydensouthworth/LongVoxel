@@ -50,6 +50,67 @@ impl Drop for Scratch {
     }
 }
 
+#[test]
+fn authored_view_fields_and_undo_match_a_full_recomposition() -> Result<()> {
+    let dir = Scratch::new("view-edits");
+    dir.file("studio.layer.ron", r#"(format:1,name:"studio",role:Layer,
+        defs:{"world":{"frame":(depth:5,block:16,voxel_m:0.0625)},
+            "material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+            "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock")))}},
+        entities:[(id:"start",parts:{"Spawn":(),"View":()}),
+            (id:"shot",parts:{"View":(fov_deg:55.,exposure:0.75)})])"#);
+    let upper = dir.file("camera.scene.ron", r#"(format:1,name:"camera",role:Scene,layers:[File("studio.layer.ron")],
+        entities:[(id:"off-camera",off:true,parts:{"Spawn":(),"View":()})])"#);
+    let reg = Registry::core();
+    let reference = |s: &mut Scene, edit: Change| s.apply(Change::Group(vec![edit]));
+    let check = |a: &Scene, b: &Scene| {
+        assert_eq!(a.stack().layers(), b.stack().layers());
+        assert_eq!(a.stack().live, b.stack().live);
+        assert_eq!(a.stack().dirty(), b.stack().dirty());
+        assert_eq!(a.start(), b.start());
+        assert_eq!(a.env().exposure, b.env().exposure);
+        assert_eq!(a.env_version(), b.env_version());
+        for text in ["start", "shot", "off-camera"] {
+            let id = a.id(text).unwrap();
+            assert_eq!(a.stage().entity(text), b.stage().entity(text));
+            assert_eq!(a.typed::<View>(id).as_deref(), b.typed::<View>(id).as_deref());
+        }
+    };
+    for over in [Overrides::default(), Overrides {
+        set: vec![("?Spawn".into(), "View".into(), "fov_deg".into(), "37.0".into())], ..Default::default()
+    }] {
+        // The CLI selector is resolved during full composition and remains stronger than authored edits.
+        let open = || Scene::read(&upper, &reg, &over);
+        let (mut indexed, mut full) = (open()?, open()?);
+        for text in ["start", "shot", "off-camera"] {
+            let entity = Target::Entity(IdText(text.into()));
+            let id = indexed.id(text).unwrap();
+            for scene in [&mut indexed, &mut full] { scene.set(id, &View { fov_deg: 51., exposure: 0.6 })?; }
+            check(&indexed, &full);
+            for edit in [
+                Change::Set { target: entity.clone(), kind: "View".into(), field: "exposure".into(), value: Some(raw("1.75")?) },
+                Change::SetPart { target: entity.clone(), kind: "View".into(), fields: Some(ron::from_str("(fov_deg:26.5)")?) },
+                Change::Set { target: entity.clone(), kind: "View".into(), field: "fov_deg".into(), value: None },
+            ] {
+                let undo = indexed.apply(edit.clone())?;
+                let revert = reference(&mut full, edit)?;
+                check(&indexed, &full);
+                let redo = indexed.apply(undo)?;
+                let forward = full.apply(revert)?;
+                check(&indexed, &full);
+                indexed.apply(redo)?;
+                full.apply(forward)?;
+                check(&indexed, &full);
+            }
+            let bad = Change::Set { target: entity, kind: "View".into(), field: "exposure".into(), value: Some(raw(r#""bright""#)?) };
+            assert!(indexed.apply(bad.clone()).is_err());
+            assert!(reference(&mut full, bad).is_err());
+            check(&indexed, &full);
+        }
+    }
+    Ok(())
+}
+
 fn yard_text() -> String {
     let file = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap().scene("yard");
     std::fs::read_to_string(file).unwrap()
