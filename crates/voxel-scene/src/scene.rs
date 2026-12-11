@@ -1095,13 +1095,50 @@ impl Scene {
         stores.iter().map(|s| Ok((s.store.load(materials, self.clean_edit_budget)?, s.ground, s.standing))).collect()
     }
 
+    /// Old walking writers included every installed pack, even for worlds
+    /// made entirely by the core registry. Only substitute a historical
+    /// dormant-pack stamp when we can identify all code this scene uses.
+    fn walking_uses_only_core(&self) -> Result<bool> {
+        use crate::file::LayerRef;
+        use crate::kinds::{LayerDef, LayerIs, ModelDef, ModelRef, PlacementBy};
+        use crate::registry::pack_of;
+
+        // An unloaded place's header doesn't list all its dependencies.
+        if self.stack.places().any(|(_, place)| !place.resident)
+            || self.stage.needs.iter().any(|pack| pack != "core")
+            || self.stack.layers().iter().flat_map(|layer| &layer.layers)
+                .any(|layer| matches!(layer, LayerRef::Made { by, .. } if pack_of(by) != "core")) {
+            return Ok(false);
+        }
+        static CORE: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+        let core = CORE.get_or_init(Registry::core);
+        let same_kind = |a: Option<&crate::Kind>, b: Option<&crate::Kind>|
+            matches!((a, b), (Some(a), Some(b)) if a.type_name == b.type_name);
+        // "sim" is a table of named subsystems, not a registered definition type.
+        if self.stage.defs.iter().any(|(kind, _)| kind != crate::sim::TABLE && !same_kind(self.reg.def_kind(kind), core.def_kind(kind)))
+            || self.stage.entities().iter().flat_map(|row| row.parts.iter())
+                .any(|(kind, _)| !same_kind(self.reg.part_kind(kind), core.part_kind(kind)))
+            || self.sim.parts().iter().any(|name| !core.subsystems.contains_key(name)) {
+            return Ok(false);
+        }
+        for (_, layer) in self.stage.defs_of::<LayerDef>()? {
+            match layer.is {
+                LayerIs::Generator { kind, .. } | LayerIs::Placed { by: PlacementBy::Rule { kind, .. }, .. }
+                    if pack_of(&kind) != "core" => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(self.stage.defs_of::<ModelDef>()?.iter().all(|(_, model)|
+            !matches!(&model.from, ModelRef::Made { by, .. } if pack_of(by) != "core")))
+    }
+
     /// Canonical walking-game compatibility key for the freshly opened scene.
     pub fn game_save_basis(&self) -> Result<u64> {
         self.check_game_save_basis(None)
     }
 
     /// Validate a saved key before Play and return the key for future saves.
-    /// Both candidate hashes consume the same external model and edit inputs.
+    /// All candidate hashes consume the same external model and edit inputs.
     pub fn check_game_save_basis(&self, saved: Option<u64>) -> Result<u64> {
         // Stable walking-world epoch. Changing collision, world sampling or
         // solver semantics incompatibly requires a new epoch and a migration
@@ -1111,17 +1148,29 @@ impl Scene {
         const WALKING_WORLD: [u64; 2] = [0x4c56_5758_0008, 0xd51e_1519_e0e5_4b92];
         const LEGACY_SPARSE_WORLD: [u64; 2] = [0x4c56_5758_0009, 0x8dd4_507b_9de2_9584];
         ensure!(!self.playing(), "compute the save basis before starting Play");
-        let mut keys = Vec::with_capacity(if saved.is_some() { 2 } else { 1 });
+        // v1 installed Alpine in every CLI registry. Keep its original wire
+        // value on core-only scenes, plus the one later value we shipped.
+        const ORIGINAL_ALPINE: u64 = 0x16d5_a03a_4b29_8d21;
+        const FOREST_MEMO_ALPINE: u64 = 0x07ee_ef5c_56e5_faf6;
+        let dormant_alpine = self.reg.packs.contains_key("alpine") && self.walking_uses_only_core()?;
+        let mut keys = Vec::new();
         for prefix in [WALKING_WORLD].into_iter().chain(saved.map(|_| LEGACY_SPARSE_WORLD)) {
             let mut key = KeyHasher::new();
             key.str(self.name());
             key.u64(self.stage.what_decides_voxels(&self.reg, self.stack.built.materials.as_ref(), prefix)?);
             self.sim.hash_walking_physics(&self.materials, &mut key)?;
-            for (name, pack) in &self.reg.packs {
-                key.str(name);
-                key.u64(pack.fingerprint);
+            let mut add_pack_rows = |alpine_stamp: Option<u64>| {
+                let mut candidate = key.clone();
+                for (&name, pack) in &self.reg.packs {
+                    candidate.str(name);
+                    candidate.u64(if name == "alpine" { alpine_stamp.unwrap_or(pack.fingerprint) } else { pack.fingerprint });
+                }
+                keys.push(candidate);
+            };
+            add_pack_rows(dormant_alpine.then_some(ORIGINAL_ALPINE));
+            if dormant_alpine && saved.is_some() && prefix == WALKING_WORLD {
+                add_pack_rows(Some(FOREST_MEMO_ALPINE));
             }
-            keys.push(key);
         }
         for (kind, defs) in self.stage.defs.iter() {
             for key in &mut keys { key.str(kind); key.u64(defs.len() as u64); }
