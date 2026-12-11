@@ -59,8 +59,13 @@ vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, i
     }
     vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
     vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
-    if (pc.localLights.x > 0u)
-        light += sampleLocalLights(worldHit, n, n, 1., false, leaf);
+    if (pc.localLights.x > 0u) {
+        // Stable within a voxel face as the camera or the light moves. Bias
+        // just outside the face, leaving neighbouring voxels able to occlude.
+        vec3 face = vec3(cell) + 0.5 + nl * 0.501;
+        vec3 origin = b.pos.xyz + turn(b.rot, face * VOXEL_M - b.com.xyz);
+        light += sampleBodyLocalLights(worldHit, n, leaf, origin, leaf ? self : 0xFFFFFFFFu);
+    }
     vec3 radiance = albedo * light;
     if (md.emission > 0.) radiance += emittedRadiance(md.albedo, md.emission);
     return radiance;

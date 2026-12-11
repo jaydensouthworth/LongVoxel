@@ -22,7 +22,6 @@
 #include "frame.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
-#include "local_sample.glsl"
 #include "body_common.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
@@ -51,6 +50,8 @@ layout(depth_greater) out float gl_FragDepth;
 
 #include "body_walk.glsl"
 #include "body_tree.glsl"
+#define BODY_POINT_SHADOWS
+#include "local_sample.glsl"
 #include "body_surface.glsl"
 
 // The curve of atmo.glsl's tonemap() (without its exposure), and back.

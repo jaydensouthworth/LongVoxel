@@ -3,6 +3,7 @@
 #include "body_common.glsl"
 #include "body_walk.glsl"
 #include "body_tree.glsl"
+#define BODY_POINT_SHADOWS
 #include "local_sample.glsl"
 #include "body_surface.glsl"
 

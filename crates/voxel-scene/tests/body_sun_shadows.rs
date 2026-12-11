@@ -1,4 +1,4 @@
-//! Posed voxel bodies casting sunlight shadows on one another.
+//! Posed voxel bodies casting sun and point-light shadows on one another.
 use anyhow::Result;
 use glam::{DVec3, Quat, Vec3};
 use voxel_engine::{
@@ -43,6 +43,7 @@ struct Fixture {
     setup: FrameSetup,
     world: GpuWorld,
     scene: Scene,
+    lamp: Option<Vec3>,
 }
 
 impl Fixture {
@@ -120,6 +121,7 @@ impl Fixture {
             setup,
             world,
             scene,
+            lamp: None,
         })
     }
 
@@ -133,6 +135,23 @@ impl Fixture {
         r.inner
             .bind_world(gpu, &world.nodes, &world.mats, &world.normals, built.info);
         Ok(world)
+    }
+
+    fn point_light(&mut self, gpu: &mut Gpu, lamp: Vec3) -> Result<()> {
+        let mut env = self.scene.env();
+        env.sun_dir = -Vec3::Y;
+        env.haze = 0.;
+        self.renderer.inner.set_environment(env);
+        self.lamp = Some(lamp);
+        self.renderer.inner.set_local_lights(
+            gpu,
+            &[voxel_engine::local_light::PointLight {
+                position: (self.setup.camera.pos + lamp.as_dvec3()).to_array(),
+                color: [1., 0.15, 0.04],
+                intensity: 75.,
+                radius_m: 18.,
+            }],
+        )
     }
 
     fn snap(
@@ -237,21 +256,26 @@ fn check_shadow(
                 (px as f32 + 0.5) - w as f32 * 0.5,
             )
             .normalize();
-            // Eye visibility is sampled at the pixel centre. Sun visibility is
-            // sampled at the centre of the receiver's voxel face.
+            // The eye ray starts at the pixel centre. The shadow ray starts
+            // at the centre of the receiver's voxel face.
             if bodies.iter().any(|b| {
                 hits(b, Vec3::ZERO, eye_ray, at.x / eye_ray.x, true)
                     || (b.model == 2. && hits(b, Vec3::ZERO, eye_ray, at.x / eye_ray.x, false))
             }) {
                 continue;
             }
+            let (dir, limit) = if let Some(lamp) = f.lamp {
+                ((lamp - at).normalize(), (lamp - at).length())
+            } else {
+                (sun(), 1e4)
+            };
             let expected = bodies
                 .iter()
-                .any(|b| b.model == 1. && hits(b, at, sun(), 1e4, true));
+                .any(|b| b.model == 1. && hits(b, at, dir, limit, true));
             if !expected
                 && bodies
                     .iter()
-                    .any(|b| b.model == 1. && hits(b, at, sun(), 1e4, false))
+                    .any(|b| b.model == 1. && hits(b, at, dir, limit, false))
             {
                 hole += 1;
             }
@@ -350,9 +374,100 @@ fn posed_bodies_cast_current_sun_shadows_at_both_signed_sites() -> Result<()> {
 
 #[test]
 #[ignore = "requires a Vulkan GPU"]
+fn moving_bodies_shadow_the_segment_to_a_local_light_at_signed_sites() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    for site in [-204_800., 204_800.] {
+        let mut f = Fixture::new(&mut gpu, site, 640, 400)?;
+        let r = receiver();
+        let lamp = Vec3::new(2., 3.5, 0.);
+        f.point_light(&mut gpu, lamp)?;
+        let lit = f.snap(&gpu, "point-lit", vec![r], 24)?;
+        let a = caster(-0.4, 0., 1);
+        let shadow = f.snap(&gpu, "point-shadow", vec![r, a], 1)?;
+        let (n, hole, _) = check_shadow(&f, &r, &lit, &shadow, &[a], "point light");
+        assert!(n > 100 && hole > 20);
+
+        // A second posed caster and a different light location change the
+        // projected shadow and preserve both models' holes.
+        let b = caster(0.65, 0.8, 2);
+        let moved_lamp = lamp + Vec3::new(0., 0.2, -1.);
+        f.point_light(&mut gpu, moved_lamp)?;
+        let next = f.snap(&gpu, "point-moved", vec![r], 1)?;
+        let both = f.snap(&gpu, "point-two", vec![r, b, a], 1)?;
+        assert!(
+            check_shadow(
+                &f,
+                &r,
+                &next,
+                &both,
+                &[a, b],
+                "moving light and two casters"
+            )
+            .0 > n
+        );
+        let gone = f.snap(&gpu, "point-removed", vec![r], 1)?;
+        assert_eq!(check_shadow(&f, &r, &next, &gone, &[], "removed").0, 0);
+        let center = Vec3::from(r.pos);
+        let behind = BodyInstance {
+            pos: (moved_lamp + 0.3 * (moved_lamp - center)).into(),
+            ..a
+        };
+        let ray = (moved_lamp - center).normalize();
+        assert!(
+            hits(&behind, center, ray, 100., true),
+            "control caster intersects an unbounded ray"
+        );
+        assert!(!hits(
+            &behind,
+            center,
+            ray,
+            center.distance(moved_lamp),
+            true
+        ));
+        let clear = BodyInstance { model: 2., ..b };
+        let controls = f.snap(&gpu, "point-controls", vec![r, behind, clear], 1)?;
+        assert_eq!(
+            check_shadow(
+                &f,
+                &r,
+                &next,
+                &controls,
+                &[behind, clear],
+                "beyond lamp and transparent"
+            )
+            .0,
+            0
+        );
+        let tilted = BodyInstance {
+            rot: Quat::from_rotation_x(0.25).into(),
+            ..r
+        };
+        let tilted_lit = f.snap(&gpu, "point-tilted-lit", vec![tilted], 1)?;
+        let tilted_dark = f.snap(&gpu, "point-tilted-shadow", vec![tilted, a], 1)?;
+        assert!(
+            check_shadow(
+                &f,
+                &tilted,
+                &tilted_lit,
+                &tilted_dark,
+                &[a],
+                "rotated local-light receiver"
+            )
+            .0 > 100
+        );
+        f.destroy(&mut gpu);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
 fn body_shadow_gpu_times() -> Result<()> {
     let mut gpu = Gpu::new(false)?;
     let mut f = Fixture::new(&mut gpu, 204_800., 2560, 1440)?;
+    if std::env::var_os("LV_BODY_POINT_BENCH").is_some() {
+        f.point_light(&mut gpu, Vec3::new(2., 3.5, 0.))?;
+    }
     let r = receiver();
     let a = caster(-0.65, 0., 1);
     let mut crowd = vec![r, a, caster(0.65, 0.8, 2)];
