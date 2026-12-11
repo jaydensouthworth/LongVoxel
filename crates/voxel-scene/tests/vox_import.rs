@@ -18,6 +18,66 @@ fn expected(x: i32, y: i32, z: i32, stone: u8, oak: u8) -> u8 {
     }
 }
 
+/// Run with --ignored --nocapture. Times exclude fixture generation and initial scene parsing.
+#[test]
+#[ignore]
+fn file_model_browse_and_first_placement_profile() -> Result<()> {
+    use std::time::Instant;
+    use voxel_engine::material::{Material, MaterialRegistry};
+    let dir = std::env::temp_dir().join(format!("lv-lvm-load-profile-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../voxel-app/tests/data/camera-preview.layer.ron");
+    let mut palette = MaterialRegistry::new();
+    // File palette bytes intentionally differ from the material IDs in the scene.
+    for (id, name) in [(21, "floor"), (42, "red")] {
+        palette.set(id, name, Material::hard([0.5; 3], 0., 0.));
+    }
+    for (label, size) in [("gallery", [256, 128, 256]), ("striped", [96, 96, 96])] {
+        let sample = |x: u32, y: u32, z: u32| -> u8 {
+            if label == "striped" { return if (x+y+z)%2 == 0 { 21 } else { 42 }; }
+            if y%32 <= 1 || (x%32 <= 1 && z%32 <= 1) { 21 }
+            else if (x == 0 || z == 0) && y%32 >= 18 { 42 } else { 0 }
+        };
+        let path = dir.join("asset.lvm");
+        let model = VoxelModel::from_fn(size, 16, sample).with_pivot([2.5, 0., 4.5])?;
+        model.write_lvm(&palette, fs::File::create(&path)?)?;
+        drop(model);
+        let file = dir.join("asset.scene.ron");
+        fs::write(&file, format!(r#"(format:1,name:"Asset",role:Scene,layers:[File({base:?})],
+            defs:{{"model":{{"asset":(from:File("asset.lvm"))}}}},
+            entities:[(id:"item",parts:{{"Transform":(at:(128,128,128)),"Placed":(model:"asset",layer:"props")}})])"#))?;
+        let mut browse = Vec::new();
+        let mut load = Vec::new();
+        for n in 0..13 {
+            let scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+            let start = Instant::now();
+            let grids = scene.placement_models("asset")?;
+            let picked = start.elapsed();
+            let start = Instant::now();
+            let source = scene.voxels()?;
+            let placed = start.elapsed();
+            assert_eq!(grids[0].1.size, size);
+            assert_eq!(grids[0].1.pivot, [2.5, 0., 4.5]);
+            // Include the asymmetrical rim and both sides of the internal floor/column boundaries.
+            for x in [0, 1, 2, 31, 32, 33, size[0]-1] {
+                for y in 0..size[1] {
+                    for z in [0, 1, 2, 31, 32, 33, size[2]-1] {
+                        let expected = match sample(x,y,z) { 21 => 1, 42 => 2, _ => 0 };
+                        assert_eq!(source.voxel([2046+i64::from(x),2048+i64::from(y),2044+i64::from(z)]), expected);
+                    }
+                }
+            }
+            if n != 0 { browse.push(picked); load.push(placed); }
+        }
+        browse.sort();
+        load.sort();
+        eprintln!("{label}: {} voxel bytes, {} LVM bytes, browse median {:?} worst {:?}, first placement median {:?} worst {:?} (12 repeats)",
+            size.into_iter().product::<u32>(), fs::metadata(path)?.len(), browse[6], browse[11], load[6], load[11]);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[test]
 fn original_vox_matches_lvm_near_voxels_and_far_silhouette() -> Result<()> {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/yard-import");

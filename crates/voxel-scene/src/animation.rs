@@ -198,23 +198,7 @@ impl Scene {
                         m
                     } else {
                         let (source, member) = crate::hand::model_member(stage, &b.model)?;
-                        let build = self.build();
-                        let mut candidates = source.resolve(self.registry(), &build)?;
-                        let prefab = if let Some(name) = member {
-                            candidates
-                                .into_iter()
-                                .find(|(n, _)| n == name)
-                                .with_context(|| format!("no model member {name}"))?
-                                .1
-                        } else {
-                            ensure!(
-                                candidates.len() == 1,
-                                "choose a member of model set {:?}",
-                                b.model
-                            );
-                            candidates.pop().unwrap().1
-                        };
-                        let grid = VoxelModel::bake(prefab.as_ref(), build.block)?;
+                        let grid = source.dense_member(&b.model, member, self.registry(), &self.build())?;
                         let [sx, sy, _] = grid.grid().size.map(|v| v as usize);
                         let mut lo = DVec3::splat(f64::INFINITY);
                         let mut hi = DVec3::splat(f64::NEG_INFINITY);

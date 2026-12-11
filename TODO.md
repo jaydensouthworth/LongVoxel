@@ -225,8 +225,14 @@ that go with how threads fall.
    in the same session.
    Its near and far streamers and existing collision readers see the edit.
    Painted voxels keep precedence across placement, undo, redo and reopen.
-   Direct rendering of low-poly characters and broader imported-asset memory
-   and LOD measurements remain open.
+   Browsing a file-backed model validates its palette and runs without
+   expanding the grid. Placement and voxel animation use the decoded grid
+   directly. On an 8 MiB gallery fixture, browsing took 0.22 ms and loading
+   the first placement took 0.48–0.49 ms median. On a smaller fixture with
+   a material change every voxel, first placement took 3.38–3.39 ms median
+   and up to 4.77 ms. The combined CPU benchmark peaked at 16,752 KiB RSS,
+   down from 24,772–24,776 KiB. Direct rendering of low-poly characters and
+   broader LOD measurements remain open. [File-model measurements](docs/design/scene-and-entities.md#file-model-loading).
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
    The Vulkan room test checks two receivers with independent blockers, a third
    receiver in the clear, cutoff radius and switching the lamp off. Results

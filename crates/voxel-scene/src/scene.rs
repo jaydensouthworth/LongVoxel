@@ -1066,14 +1066,7 @@ impl Scene {
     /// Placeable names in a model definition, including individual members of
     /// generated model sets. Read through the same source and pivot as placement.
     pub fn placement_models(&self, name: &str) -> Result<Vec<(String, voxel_engine::source::PrefabGrid)>> {
-        let build = self.build();
-        let members = self.stage.model_ref(name)?.resolve(&self.reg, &build)?;
-        let single = members.len() == 1;
-        members.into_iter().map(|(member, prefab)| {
-            let key = if single { name.to_owned() } else { format!("{name}/{member}") };
-            let grid = voxel_engine::place::VoxelModel::prefab_grid(prefab.as_ref(), build.block)?;
-            Ok((key, grid))
-        }).collect()
+        self.stage.model_ref(name)?.placement_grids(name, &self.reg, &self.build())
     }
 
     /// Report an I/O or integrity failure recorded by the streaming voxel source.

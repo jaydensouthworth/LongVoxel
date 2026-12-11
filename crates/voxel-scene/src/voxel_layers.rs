@@ -18,13 +18,52 @@ struct Placed<'a> {
     with: Box<RawValue>,
 }
 
-fn read_model(path: &Path, palette: &MaterialRegistry) -> Result<VoxelModel> {
+fn open_model(path: &Path) -> Result<(std::fs::File, usize)> {
     let file = std::fs::File::open(path).with_context(|| format!("opening model {}", path.display()))?;
     let budget = voxel_engine::world::memory_left().and_then(|(free, _)| usize::try_from(free).ok()).unwrap_or(isize::MAX as usize);
+    Ok((file, budget))
+}
+
+fn read_model(path: &Path, palette: &MaterialRegistry) -> Result<VoxelModel> {
+    let (file, budget) = open_model(path)?;
     VoxelModel::read_lvm(file, palette, budget).with_context(|| format!("decoding model {}", path.display()))
 }
 
 impl ModelRef {
+    pub(crate) fn placement_grids(&self, name: &str, reg: &Registry, build: &Build) -> Result<Vec<(String, voxel_engine::source::PrefabGrid)>> {
+        if let Self::File(path) = self {
+            let (file, budget) = open_model(path)?;
+            let grid = VoxelModel::read_lvm_grid(file, build.materials, budget, build.block)
+                .with_context(|| format!("inspecting model {}", path.display()))?;
+            return Ok(vec![(name.to_owned(), grid)]);
+        }
+        let members = self.resolve(reg, build)?;
+        let single = members.len() == 1;
+        members.into_iter().map(|(member, prefab)| {
+            let key = if single { name.to_owned() } else { format!("{name}/{member}") };
+            Ok((key, VoxelModel::prefab_grid(prefab.as_ref(), build.block)?))
+        }).collect()
+    }
+
+    /// File-backed models already carry exact, dense voxels. Generated
+    /// prefabs supply their true-resolution grid through the sampling API.
+    pub(crate) fn dense_member(&self, name: &str, member: Option<&str>, reg: &Registry, build: &Build) -> Result<VoxelModel> {
+        if let Self::File(path) = self {
+            ensure!(member.unwrap_or("").is_empty(), "file model has no member {name:?}");
+            return read_model(path, build.materials)?.with_block(build.block);
+        }
+        let mut set = self.resolve(reg, build)?;
+        let index = match member {
+            Some(member) => set.iter().position(|(n, _)| n == member)
+                .with_context(|| format!("model set does not contain {name:?}"))?,
+            None => {
+                ensure!(set.len() == 1, "model {name:?} is a set of {} models; name a member", set.len());
+                0
+            }
+        };
+        VoxelModel::bake(set.swap_remove(index).1.as_ref(), build.block)
+    }
+
     pub(crate) fn resolve(&self, reg: &Registry, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
         match self {
             Self::Made { by, with } => reg.make_models(by, with, build),

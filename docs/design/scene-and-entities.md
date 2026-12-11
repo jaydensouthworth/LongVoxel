@@ -1494,6 +1494,19 @@ The yard gains its walls, post and cairn.
 
 The far projector now counts occupied lines along each axis of the model's clipped voxel grid. When every line in a projection meets material, its rectangle can contribute to a fully covered coarse face. A sweep over clipped rectangle edges combines adjoining and overlapping projections, including pieces from different placement layers. A gap disqualifies the combined face. The worker reuses the per-cell rectangles and sweep buffers. In the signed 1440p Vulkan tests the saved facades change 21 pixels on both 204.8 km skylines and six east and four west at 409.6 km, with a 3/255 minimum channel difference. Reopening after a material ID change reproduces the four complete images. Run `cargo test -p voxel-scene --test distant_landmarks reopened_file_models_change_the_skyline -- --ignored --nocapture --test-threads=1` on a Vulkan device. The source test `adjoining_panels_cover_a_far_cell_face_for_every_sample_seed` splits the wall across two placement layers and checks it across 16 seeds on both sides of the origin.
 
+#### File model loading
+
+The asset browser validates the material names, run lengths, grid size, pivot and end of an LVM file while retaining just the grid metadata. A first placement or animated rig part decodes the voxel grid once. Generated models still sample their prefab at the scene’s instance block size.
+
+The CPU profile opens a fresh scene for each observation. The first operation obtains the bounds and pivot through the asset browser's scene API. The second initializes the scene's live voxel source, including the first placed instance. Setup, test file generation, rendering and subsequent coarse LOD construction are outside the timed regions. The checks sample both materials and holes after remapping the source palette. The comparison used four runs in baseline, candidate, candidate, baseline order on one Ryzen 7 9800X3D core. Each run gathered twelve observations after a warm-up.
+
+| Synthetic file model | LVM bytes | Browse median before / after | First placement median before / after |
+| --- | ---: | ---: | ---: |
+| 256 × 128 × 256 gallery with floors, columns and two walls | 1,245 | 2.58–2.65 / 0.22 ms | 16.58–17.49 / 0.48–0.49 ms |
+| 96 × 96 × 96 alternating materials | 19,769 | 25.47–25.53 / 2.86–2.87 ms | 28.39–28.51 / 3.38–3.39 ms |
+
+The alternating grid's slowest first placement took 4.77 ms. Across separate fresh processes running the entire fixture, peak RSS fell from 24,772–24,776 KiB to 16,752 KiB. Run `cargo test -p voxel-scene --test vox_import file_model_browse_and_first_placement_profile -- --ignored --nocapture --test-threads=1` to repeat it.
+
 ### Step 11: Stored edits and undo for voxels
 
 In edit.rs: shapes with seq (the liquid's handles follow seq), region packs of 256 m with 16 m sub-blocks, dirty regions, capture/restore, as_ground.

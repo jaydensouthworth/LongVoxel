@@ -61,6 +61,19 @@ impl VoxelModel {
     /// Resolve file material names against the scene palette. The caller's
     /// voxel budget bounds decoded memory before any run is expanded.
     pub fn read_lvm(reader: impl Read, palette: &MaterialRegistry, voxel_budget: usize) -> Result<Self> {
+        let (grid, vox) = Self::decode_lvm(reader, palette, voxel_budget, true)?;
+        Self::from_voxels(grid.size, grid.block, vox)?.with_pivot(grid.pivot)
+    }
+
+    /// Validate the same palette, voxel runs and end marker as a placement,
+    /// returning just the bounds needed by the editor's placement preview.
+    pub fn read_lvm_grid(reader: impl Read, palette: &MaterialRegistry, voxel_budget: usize, block: i64) -> Result<PrefabGrid> {
+        let (grid, _) = Self::decode_lvm(reader, palette, voxel_budget, false)?;
+        grid_len(grid.size, block)?;
+        Ok(PrefabGrid { block, ..grid })
+    }
+
+    fn decode_lvm(reader: impl Read, palette: &MaterialRegistry, voxel_budget: usize, expand: bool) -> Result<(PrefabGrid, Vec<u8>)> {
         let mut input = BufReader::new(reader);
         ensure!(&bytes::<4>(&mut input)? == MAGIC, "unsupported LVM header or version");
         let mut size = [0; 3];
@@ -94,19 +107,38 @@ impl VoxelModel {
         }
         let mut stream = ZlibDecoder::new(input);
         let mut vox = Vec::new();
-        vox.try_reserve_exact(len).context("allocating voxel model")?;
-        while vox.len() < len {
-            let [id] = bytes(&mut stream)?;
-            let mat = remap[id as usize].with_context(|| format!("unmapped LVM palette byte {id}"))?;
-            let run = u32::from_le_bytes(bytes(&mut stream)?) as usize;
-            ensure!(run > 0 && run <= len - vox.len(), "LVM run exceeds model dimensions");
-            vox.resize(vox.len() + run, mat);
+        if expand { vox.try_reserve_exact(len).context("allocating voxel model")?; }
+        let mut remaining = len;
+        // Detailed assets can have one run per voxel. Inflate a batch and
+        // keep any partial five-byte record for the next read.
+        let mut runs = [0; 5 * 2048];
+        let mut pending = 0;
+        loop {
+            let count = match stream.read(&mut runs[pending..]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 { break; }
+            let filled = pending + count;
+            let (records, tail) = runs[..filled].as_chunks::<5>();
+            for &[id, a, b, c, d] in records {
+                let mat = remap[id as usize].with_context(|| format!("unmapped LVM palette byte {id}"))?;
+                let run = u32::from_le_bytes([a, b, c, d]) as usize;
+                ensure!(run > 0 && run <= remaining, "LVM run exceeds model dimensions");
+                if expand {
+                    if run == 1 { vox.push(mat); }
+                    else { vox.resize(vox.len() + run, mat); }
+                }
+                remaining -= run;
+            }
+            pending = tail.len();
+            runs.copy_within(filled-pending..filled, 0);
         }
-        ensure!(stream.read(&mut [0])? == 0, "extra voxel runs after LVM grid");
+        ensure!(remaining == 0 && pending == 0, "incomplete LVM voxel runs");
         let mut input = stream.into_inner();
         ensure!(&bytes::<4>(&mut input)? == b"END1", "missing LVM end marker");
         ensure!(input.fill_buf()?.is_empty(), "trailing bytes after LVM stream");
-        Self::from_voxels(size, block, vox)?.with_pivot(pivot)
+        Ok((PrefabGrid { size, block, pivot }, vox))
     }
 
     /// The same dense grid in a world with a different instance block size.
@@ -138,11 +170,45 @@ mod tests {
         assert_eq!(decoded.voxels(), &[0, 202, 202, 0, 202, 0]);
         assert!(VoxelModel::read_lvm(&bytes[..], &palette(7), 5).is_err());
         assert!(VoxelModel::read_lvm(&bytes[..], &MaterialRegistry::new(), 6).is_err());
+        let grid = VoxelModel::read_lvm_grid(&bytes[..], &palette(202), 6, 64).unwrap();
+        assert_eq!(grid, PrefabGrid { block: 64, ..m.grid() });
+        assert!(VoxelModel::read_lvm_grid(&bytes[..], &palette(202), 5, 16).is_err());
+        assert!(VoxelModel::read_lvm_grid(&bytes[..], &MaterialRegistry::new(), 6, 16).is_err());
         let mut again = Vec::new();
         VoxelModel::read_lvm(&bytes[..], &palette(7), 6).unwrap().write_lvm(&palette(7), &mut again).unwrap();
         assert_eq!(bytes, again);
         assert!(VoxelModel::read_lvm(&bytes[..bytes.len() - 1], &palette(7), 6).is_err());
         bytes.extend_from_slice(b"extra");
         assert!(VoxelModel::read_lvm(&bytes[..], &palette(7), 6).is_err());
+        assert!(VoxelModel::read_lvm_grid(&bytes[..], &palette(7), 6, 16).is_err());
+    }
+
+    #[test]
+    fn both_readers_validate_runs_across_short_reads_and_reject_partial_records() {
+        struct Short<'a>(&'a [u8]);
+        impl Read for Short<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let take = buf.len().min(7);
+                self.0.read(&mut buf[..take])
+            }
+        }
+        let palette = palette(7);
+        let grid = VoxelModel::from_fn([65, 17, 23], 16, |x, y, z| if (x+y+z)%2 == 0 { 7 } else { 0 });
+        let mut file = Vec::new();
+        grid.write_lvm(&palette, &mut file).unwrap();
+        let size = grid.voxels().len();
+        let read = VoxelModel::read_lvm(Short(&file), &palette, size).unwrap();
+        assert_eq!(read.voxels(), grid.voxels());
+        assert_eq!(VoxelModel::read_lvm_grid(Short(&file), &palette, size, 16).unwrap(), grid.grid());
+        // Replace the compressed payload, keeping the original single four-byte palette name.
+        let header = 4 + 12 + 8 + 24 + 2 + 1 + 2 + 4;
+        for bad in [vec![7, 0, 0, 0, 0], vec![7, 1, 0], vec![7, 1, 0, 0, 0], vec![3, 1, 0, 0, 0], vec![7, 255, 255, 255, 255]] {
+            let mut writer = ZlibEncoder::new(file[..header].to_vec(), Compression::default());
+            writer.write_all(&bad).unwrap();
+            let mut damaged = writer.finish().unwrap();
+            damaged.extend_from_slice(b"END1");
+            assert!(VoxelModel::read_lvm(&damaged[..], &palette, size).is_err());
+            assert!(VoxelModel::read_lvm_grid(&damaged[..], &palette, size, 16).is_err());
+        }
     }
 }

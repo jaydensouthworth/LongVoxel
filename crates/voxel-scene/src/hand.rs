@@ -222,23 +222,7 @@ impl Hand {
                     let (from, member) = model_member(stage, &part.model)?;
                     let key = Asset { name: Arc::from(part.model.as_str()), from: Arc::from(ron::to_string(&from)?) };
                     if !self.assets.original.contains_key(&key) && !assets.original.contains_key(&key) {
-                        let mut set = from.resolve(reg, build)?;
-                        let index = match member {
-                            Some(member) => set
-                                .iter()
-                                .position(|(n, _)| n == member)
-                                .with_context(|| format!("model set does not contain {:?}", part.model))?,
-                            None => {
-                                ensure!(
-                                    set.len() == 1,
-                                    "Placed model {:?} is a set of {} models; name a member",
-                                    part.model,
-                                    set.len()
-                                );
-                                0
-                            }
-                        };
-                        let base = VoxelModel::bake(set.swap_remove(index).1.as_ref(), build.block)?;
+                        let base = from.dense_member(&part.model, member, reg, build)?;
                         assets.original.insert(key.clone(), Arc::new(base));
                     }
                     named.entry(part.model).or_insert(key)
