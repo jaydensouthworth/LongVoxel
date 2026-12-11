@@ -25,6 +25,7 @@ use crate::source::{InstanceRef, Prefab, PrefabGrid, RegionClass, VoxelSource};
 use anyhow::{ensure, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// One model, standing somewhere.
@@ -1052,8 +1053,8 @@ struct Near {
 
 thread_local! {
     /// Stands lately asked for: by whose placements, over which stretch.
-    static STOOD: RefCell<Vec<(usize, [i64; 2], [i64; 2], Option<Stand>)>> =
-        RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], None)).collect());
+    static STOOD: RefCell<Vec<(usize, usize, [i64; 2], [i64; 2], Option<Stand>)>> =
+        RefCell::new((0..256).map(|_| (0, 0, [i64::MIN; 2], [0; 2], None)).collect());
 }
 
 /// A number no other layer of any world in this process has: what a
@@ -1078,14 +1079,13 @@ struct Layer {
 
 /// A base source with models placed over it, as one source.
 pub struct Composed {
-    /// (see `fresh_id`)
-    id: usize,
+    generation: AtomicUsize,
     base: Arc<dyn VoxelSource + Send + Sync>,
     layers: Vec<Layer>,
     models: Vec<Arc<dyn Prefab>>,
     /// Each model's box, voxels.
     sizes: Vec<[i64; 3]>,
-    lods: Vec<OnceLock<ModelLod>>,
+    lods: Vec<Arc<OnceLock<ModelLod>>>,
     /// How many prefabs the base has of its own (theirs come first).
     base_prefabs: u32,
     block: i64,
@@ -1101,7 +1101,7 @@ impl Composed {
         assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
         assert!(validate_block(block).is_ok(), "block of {block}");
         Self {
-            id: fresh_id(),
+            generation: AtomicUsize::new(fresh_id()),
             base_prefabs: base.prefabs().len() as u32,
             lods: Vec::new(),
             base,
@@ -1124,10 +1124,37 @@ impl Composed {
             }
         }
         self.layers.push(Layer { id: fresh_id(), placed, first: self.models.len() as u32, reach });
-        self.lods.extend(models.iter().map(|_| OnceLock::new()));
+        self.lods.extend(models.iter().map(|_| Arc::new(OnceLock::new())));
         self.sizes.extend(models.iter().map(|m| m.dims().map(|d| d as i64 * self.block)));
         self.models.extend(models);
+        self.bump();
         self
+    }
+
+    /// Invalidate worker-local placements and stands after a change in a layer.
+    pub fn bump(&self) {
+        self.generation.store(fresh_id(), Ordering::Release);
+    }
+
+    /// A second view of this source with independent placements for each layer.
+    /// Both views share terrain, models, and their lazily built coarse tables.
+    pub fn sibling(&self, wrap: impl Fn(usize, Arc<dyn Placements>) -> Arc<dyn Placements>) -> Self {
+        Self {
+            generation: AtomicUsize::new(fresh_id()),
+            base: self.base.clone(),
+            layers: self.layers.iter().enumerate().map(|(i, layer)| Layer {
+                id: fresh_id(),
+                placed: wrap(i, layer.placed.clone()),
+                first: layer.first,
+                reach: layer.reach,
+            }).collect(),
+            models: self.models.clone(),
+            sizes: self.sizes.clone(),
+            lods: self.lods.clone(),
+            base_prefabs: self.base_prefabs,
+            block: self.block,
+            seed: self.seed,
+        }
     }
 
     /// A base with one kind of thing placed over it.
@@ -1148,7 +1175,7 @@ impl Composed {
 
     /// The layer's stand over the cube's ground, if cubes of this size go
     /// by it.
-    fn stand_of(layer: &Layer, origin: [i64; 3], size: i64) -> Option<Stand> {
+    fn stand_of(&self, layer: &Layer, origin: [i64; 3], size: i64) -> Option<Stand> {
         if size <= layer.placed.list_most() {
             return None;
         }
@@ -1157,16 +1184,17 @@ impl Composed {
         // column: the last answers are kept)
         let (min, max) = ([origin[0], origin[2]], [origin[0] + size, origin[2] + size]);
         let who = layer.id;
+        let generation = self.generation.load(Ordering::Acquire);
         let slot = (hash3([min[0], size, min[1]], who as u64) & 255) as usize;
         if let Some(st) = STOOD.with(|c| {
             let c = c.borrow();
             let e = &c[slot];
-            (e.0 == who && e.1 == min && e.2 == max).then(|| e.3.clone())
+            (e.0 == generation && e.1 == who && e.2 == min && e.3 == max).then(|| e.4.clone())
         }) {
             return st;
         }
         let st = layer.placed.stand(min, max);
-        STOOD.with(|c| c.borrow_mut()[slot] = (who, min, max, st.clone()));
+        STOOD.with(|c| c.borrow_mut()[slot] = (generation, who, min, max, st.clone()));
         st
     }
 
@@ -1187,7 +1215,7 @@ impl Composed {
             // again: `f` is given the placements and looks at models)
             let mut near = cell.borrow_mut();
             let near = &mut *near;
-            let me = self.id;
+            let me = self.generation.load(Ordering::Acquire);
             if near.squares.is_empty() {
                 near.squares.resize_with(KEPT, Default::default);
                 near.wides.resize_with(KEPT, Default::default);
@@ -1202,7 +1230,7 @@ impl Composed {
                 let square = &mut squares[slot];
                 square.3.clear();
                 for (i, layer) in self.layers.iter().enumerate() {
-                    if Self::stand_of(layer, origin, size).is_some() {
+                    if self.stand_of(layer, origin, size).is_some() {
                         continue;
                     }
                     // the widest square this layer lists that this one
@@ -1288,7 +1316,7 @@ impl Composed {
     /// world's), and whether any of them can reach into the cube.
     fn stands(&self, origin: [i64; 3], size: i64, mut f: impl FnMut(&Stand, bool)) {
         for layer in &self.layers {
-            let Some(mut st) = Self::stand_of(layer, origin, size) else { continue };
+            let Some(mut st) = self.stand_of(layer, origin, size) else { continue };
             for m in &mut st.models {
                 m.0 += layer.first;
             }
@@ -1402,28 +1430,26 @@ impl VoxelSource for Composed {
     }
 
     fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
-        self.over(origin, self.block, |list| {
-            // the models that have a voxel in the block (not all whose
-            // boxes it is in: in a forest the boxes of neighbours overlap)
+        // A nested base can itself be a Composed. Release this view's
+        // worker-local list before asking the base for its link or occupancy.
+        let candidate = self.over(origin, self.block, |list| {
+            if list.is_empty() {
+                return None;
+            }
             let mut here = list.iter().filter(|p| self.reaches(p, origin, self.block));
-            match (here.next(), here.next()) {
-                (None, _) if list.is_empty() => self.base.instance_at(origin),
-                // one model's block, set on the blocks, with nothing of
-                // the ground in it: that model's own
-                (Some(p), None)
-                    if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0)
-                        && self.base.classify(origin, self.block) == RegionClass::Empty =>
-                {
-                    let b = [
-                        (origin[0] - p.origin[0]) / self.block,
-                        (origin[1] - p.origin[1]) / self.block,
-                        (origin[2] - p.origin[2]) / self.block,
-                    ];
-                    Some(InstanceRef { prefab: self.base_prefabs + p.model, block: b.map(|v| v as u32) })
+            Some(match (here.next(), here.next()) {
+                (Some(p), None) if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0) => {
+                    let block = [0, 1, 2].map(|a| ((origin[a] - p.origin[a]) / self.block) as u32);
+                    Some(InstanceRef { prefab: self.base_prefabs + p.model, block })
                 }
                 _ => None,
-            }
-        })
+            })
+        });
+        match candidate {
+            None => self.base.instance_at(origin),
+            Some(Some(link)) if self.base.classify(origin, self.block) == RegionClass::Empty => Some(link),
+            _ => None,
+        }
     }
 
     fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
@@ -1473,7 +1499,7 @@ impl VoxelSource for Composed {
         // times a node, and did not come to the end of one in a flight.)
         let cell = size / 4;
         self.layers.iter().any(|layer| {
-            let Some(st) = Self::stand_of(layer, origin, size) else { return false };
+            let Some(st) = self.stand_of(layer, origin, size) else { return false };
             st.per_area > 0.0
                 && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
@@ -1525,7 +1551,7 @@ impl VoxelSource for Composed {
             // nine seconds long)
             let mut band: Option<(f64, f64)> = None;
             for layer in &self.layers {
-                let b = match Self::stand_of(layer, origin, size) {
+                let b = match self.stand_of(layer, origin, size) {
                     Some(st) if st.per_area > 0.0 => (st.ground[0] - self.block as f64, st.ground[1] + layer.reach[1] as f64),
                     Some(_) => continue,
                     None => (f64::MIN, f64::MAX),
@@ -1614,7 +1640,7 @@ impl VoxelSource for Composed {
             // at this height, and a model whose box is in the block is
             // given the cell its corner is in.
             for layer in &self.layers {
-                let Some(st) = Self::stand_of(layer, origin, 4 * cell) else { continue };
+                let Some(st) = self.stand_of(layer, origin, 4 * cell) else { continue };
                 let may = st.per_area > 0.0
                     && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                     && (origin[1] + 4 * cell) as f64 > st.ground[0] - self.block as f64;
@@ -1707,11 +1733,23 @@ impl VoxelSource for Composed {
     }
 }
 
+/// Identity of an individual scatter rule's worker-local plot memo.
+#[derive(Debug)]
+pub struct ScatterMemo(usize);
+
+impl Default for ScatterMemo {
+    fn default() -> Self {
+        Self(fresh_id())
+    }
+}
+
 /// Models strewn over the ground by rule: a grid of plots, in each of
 /// which one model stands, or none, as a density says. The scene gives
 /// the density and the ground's height; where each model stands, which
 /// it is, and how the whole looks from any distance follow from that.
 pub struct Scatter {
+    /// Start with `Default::default()` for each new or revised rule.
+    pub memo: ScatterMemo,
     /// The edge of a plot, in instance blocks (at least the widest model).
     pub plot: i64,
     /// The models that may stand, and how often each against the others.
@@ -1736,21 +1774,21 @@ pub struct Scatter {
 thread_local! {
     /// Plots lately asked about, by scatter and plot: the same few are
     /// asked about by every block near them, at every level.
-    static PLOTS: RefCell<Vec<(u64, i64, i64, Option<Placement>)>> = RefCell::new(vec![(0, i64::MIN, 0, None); 4096]);
+    static PLOTS: RefCell<Vec<(usize, i64, i64, Option<Placement>)>> = RefCell::new(vec![(0, i64::MIN, 0, None); 4096]);
 }
 
 impl Scatter {
     /// What stands in the plot at `(px, pz)` (in plots), if anything.
     fn plot_at(&self, px: i64, pz: i64) -> Option<Placement> {
-        let slot = (hash3([px, 1, pz], self.seed) & 4095) as usize;
+        let slot = (hash3([px, 1, pz], self.memo.0 as u64) & 4095) as usize;
         if let Some(found) = PLOTS.with(|c| {
             let e = c.borrow()[slot];
-            (e.0 == self.seed && e.1 == px && e.2 == pz).then_some(e.3)
+            (e.0 == self.memo.0 && e.1 == px && e.2 == pz).then_some(e.3)
         }) {
             return found;
         }
         let p = self.plot_new(px, pz);
-        PLOTS.with(|c| c.borrow_mut()[slot] = (self.seed, px, pz, p));
+        PLOTS.with(|c| c.borrow_mut()[slot] = (self.memo.0, px, pz, p));
         p
     }
 
@@ -1913,6 +1951,59 @@ mod tests {
     }
 
     #[test]
+    fn sibling_models_share_lods_and_keep_independent_worker_memos() {
+        use std::sync::atomic::AtomicBool;
+        struct Switch(AtomicBool);
+        impl Placements for Switch {
+            fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+                if self.0.load(Ordering::Relaxed) && (0..3).all(|a| min[a] <= 0 && max[a] > 0) {
+                    out.push(Placement { model: 0, origin: [0; 3] });
+                }
+            }
+            fn stand(&self, _: [i64; 2], _: [i64; 2]) -> Option<Stand> {
+                Some(Stand { per_area: self.0.load(Ordering::Relaxed) as u8 as f32, ..Default::default() })
+            }
+        }
+        let switched = Arc::new(Switch(AtomicBool::new(false)));
+        let original = world(vec![Placement { model: 0, origin: [0; 3] }]);
+        let sibling = original.sibling(|_, _| switched.clone());
+        assert!(std::ptr::eq(original.lod(0), sibling.lod(0)));
+        assert_eq!(voxel(&original, [7, 0, 7]), BARK);
+        let (warm, observed) = std::sync::mpsc::channel();
+        let (changed, proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let view = &sibling;
+            let worker = scope.spawn(move || {
+                let sample = || (
+                    voxel(view, [7, 0, 7]),
+                    view.stand_of(&view.layers[0], [0; 3], 256).unwrap().per_area,
+                );
+                warm.send(sample()).unwrap();
+                proceed.recv().unwrap();
+                sample()
+            });
+            assert_eq!(observed.recv().unwrap(), (0, 0.));
+            switched.0.store(true, Ordering::Relaxed);
+            sibling.bump();
+            changed.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), (BARK, 1.));
+        });
+    }
+
+    #[test]
+    fn same_seed_scatters_memoize_their_own_rules() {
+        let make = |height| Scatter {
+            memo: Default::default(), plot: 1, models: vec![(0, 1.)], seed: 7,
+            density: Box::new(|_, _| 1.), ground: Box::new(move |_, _| height),
+            sunk: 0, whole_blocks: false, block: 16,
+        };
+        let (a, b) = (make(4.), make(37.));
+        for s in [&a, &b, &a] {
+            assert_eq!(s.plot_at(2, -3), s.plot_new(2, -3));
+        }
+    }
+
+    #[test]
     fn a_model_knows_itself_at_every_size() {
         let lod = ModelLod::build(&Bush, 16);
         // the block the ball is in: the lines through it that meet a
@@ -2064,6 +2155,7 @@ mod tests {
     #[test]
     fn a_wide_stretch_goes_by_how_thickly_they_stand() {
         let scatter = || Scatter {
+            memo: Default::default(),
             plot: 2,
             models: vec![(0, 1.0)],
             seed: 11,
@@ -2350,6 +2442,7 @@ mod tests {
     #[test]
     fn strewn_by_rule() {
         let s = Scatter {
+            memo: Default::default(),
             plot: 2,
             models: vec![(0, 1.0)],
             seed: 3,

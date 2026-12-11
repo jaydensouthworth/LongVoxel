@@ -157,6 +157,7 @@ fn boulders(src: Arc<AlpineSource>) -> (Vec<Arc<dyn Prefab>>, Arc<dyn Placements
     let v = src.voxel_m();
     let (for_density, for_ground) = (src.clone(), src.clone());
     let scatter = Scatter {
+        memo: Default::default(),
         plot: 6,
         models: (0..5).map(|k| (k, 1.0)).collect(),
         seed: 0xB01D,
