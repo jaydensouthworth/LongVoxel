@@ -361,3 +361,36 @@ for byte. Independent compilation of the production primary and wind
 shaders reproduced the profiled binaries. This saves around 0.06 ms
 median at full rate. The quarter GPU p99 was effectively unchanged.
 Windowed presentation and streaming can still put a frame over 4 ms.
+
+### Integrated run with templates and mesh actors
+
+Release `74cae2e` included the primary traversal change, the percentile
+fix, mesh actors, cached voxel actor draws and linked templates. All 34
+shader modules matched an independent build. The Alpine scene has its
+usual vegetation, effects, streaming and simulation. No extra characters
+or template instances were added to the benchmark. Each 40-second flight
+used 2560×1440 native Wayland fullscreen, the same private 500 Hz
+compositor on the RTX 2080 SUPER, the full starting world and six Rayon
+workers. Every viewer exited successfully. As in the earlier series the
+compositor exited 139 on shutdown. The table follows execution order.
+The 1% low uses the complete measured wall-clock trace.
+
+| Rate | Frames | Average fps | Primary p99 ms | Trace p99 ms | GPU passes p99 ms | Wall p99 ms | 1% low fps | Over 4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quarter | 12,953 | 323.8 | 2.032 | 2.267 | 3.685 | 4.523 | 221.11 | 5.97% |
+| Eighth | 16,530 | 413.2 | 1.559 | 1.754 | 3.159 | 3.889 | 257.16 | 0.62% |
+| Adaptive | 20,603 | 515.0 | 0.633 | 1.023 | 2.325 | 3.112 | 321.33 | 0.03% |
+| Full | 6,417 | 160.4 | 5.202 | 6.266 | 8.034 | 8.651 | 115.59 | 100.00% |
+| Full | 6,417 | 160.4 | 5.222 | 6.297 | 8.038 | 8.619 | 116.02 | 100.00% |
+| Adaptive | 20,517 | 512.9 | 0.630 | 1.031 | 2.331 | 3.122 | 320.28 | 0.04% |
+| Eighth | 16,491 | 412.2 | 1.567 | 1.753 | 3.162 | 3.893 | 256.84 | 0.68% |
+| Quarter | 12,877 | 321.9 | 2.049 | 2.296 | 3.741 | 4.572 | 218.72 | 6.10% |
+
+Both adaptive runs targeted 280 fps, spent 94% of frames at sixteenth
+and the rest at eighth. Fixed eighth cleared the 250 fps goal over each
+whole flight. In the first run, restricting the measurement to seconds
+12–16 gives a 4.24 ms p99. The heavier forest still needs work. Full
+rate's p99.9 wall intervals were 9.40 and 9.37 ms. Its previous clusters
+of 15–18 ms spikes did not recur in this pair. This comparison spans
+several changes and sessions, so it cannot attribute the difference to
+one patch. Physical display performance remains unmeasured here.
