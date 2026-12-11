@@ -164,7 +164,10 @@ that go with how threads fall.
    and saved bytes. The editor can stamp directly on visible surfaces. A
    private window at +2,000 km X and −2,000 km Z saved and reopened a
    seven-voxel-wide stamp. Foreground bodies and animated limbs blocked
-   the stroke. [Voxel brush controls](docs/editor.md#sculpt-authored-voxels).
+   the stroke. The brush now casts moving previews on a worker. All 160
+   Alpine targets matched synchronous casts. At spawn the UI submitted
+   a query in 0.071 ms p99 and received the exact result in 5.46 ms p99
+   end to end. [Voxel brush controls](docs/editor.md#sculpt-authored-voxels).
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
    quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
@@ -417,6 +420,9 @@ signed 2,000 km sites. Replacing a slot keeps its previous distinct
 generation. With the writing process interrupted immediately before the
 final rename, a new process restored tick 56. After the primary was
 damaged, restoring the previous generation reproduced the same bytes.
+The upgraded host read walking checkpoints from before and after the voxel
+material layout change, reproduced both airborne and grounded continuations,
+and rejected changes to gravity or model contents.
 [Game loop and sample command](docs/game-loop.md).
 
 **Graphics settings.** F2 opens project and player display settings in
