@@ -82,6 +82,7 @@ impl Placements for RwLock<Index> {
 /// The editable list owns its model slots. Only prefab links belonging to the
 /// underlying procedural source can enter a world built from this layer.
 pub struct ListLayer {
+    base: Arc<dyn VoxelSource + Send + Sync>,
     sampler: RwLock<Composed>,
     index: Arc<RwLock<Index>>,
     count: AtomicUsize,
@@ -90,11 +91,22 @@ pub struct ListLayer {
 impl ListLayer {
     pub fn new(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let index = Arc::new(RwLock::new(Index::default()));
-        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0) }
+        Self { base: base.clone(), sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0) }
+    }
+
+    /// Empty lists are transparent to procedural readers. No sampler or index lock
+    /// is needed until the first entity publishes its occupied bounds.
+    fn sample<R>(&self, f: impl FnOnce(&dyn VoxelSource) -> R) -> R {
+        if self.count.load(Ordering::Acquire) == 0 {
+            f(self.base.as_ref())
+        } else {
+            f(&*self.sampler.read().unwrap())
+        }
     }
 
     /// The highest-ID entity contributing a true voxel at this position.
     pub fn entity_at(&self, voxel: [i64; 3]) -> Option<(u64, u8)> {
+        if self.count.load(Ordering::Acquire) == 0 { return None; }
         let sampler = self.sampler.read().unwrap();
         let reach = sampler.layers[0].reach;
         let lo = [0, 1, 2].map(|a| voxel[a].saturating_sub(reach[a] - 1));
@@ -198,17 +210,18 @@ impl ListLayer {
 
 impl VoxelSource for ListLayer {
     fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
-        self.sampler.read().unwrap().allows_dominant_material(o, size)
+        self.sample(|source| source.allows_dominant_material(o, size))
     }
 
     fn instance_block(&self) -> i64 {
-        self.sampler.read().unwrap().base.instance_block()
+        self.base.instance_block()
     }
     fn prefabs(&self) -> Vec<Arc<dyn Prefab>> {
-        self.sampler.read().unwrap().base.prefabs()
+        self.base.prefabs()
     }
 
     fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
+        if self.count.load(Ordering::Acquire) == 0 { return self.base.instance_at(origin); }
         let sampler = self.sampler.read().unwrap();
         if sampler.over(origin, sampler.block, |list| list.iter().any(|p| sampler.reaches(p, origin, sampler.block))) {
             return None;
@@ -217,31 +230,31 @@ impl VoxelSource for ListLayer {
     }
 
     fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
-        self.sampler.read().unwrap().classify(o, size)
+        self.sample(|source| source.classify(o, size))
     }
     fn child_mask(&self, o: [i64; 3], size: i64) -> u64 {
-        self.sampler.read().unwrap().child_mask(o, size)
+        self.sample(|source| source.child_mask(o, size))
     }
     fn kept_empty(&self, o: [i64; 3], size: i64) -> bool {
-        self.sampler.read().unwrap().kept_empty(o, size)
+        self.sample(|source| source.kept_empty(o, size))
     }
     fn keeps_from(&self) -> i64 {
-        self.sampler.read().unwrap().keeps_from()
+        self.sample(|source| source.keeps_from())
     }
     fn keeps_to(&self) -> i64 {
-        self.sampler.read().unwrap().keeps_to()
+        self.sample(|source| source.keeps_to())
     }
     fn kept_slots(&self, o: [i64; 3], size: i64) -> u64 {
-        self.sampler.read().unwrap().kept_slots(o, size)
+        self.sample(|source| source.kept_slots(o, size))
     }
     fn buried(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
-        self.sampler.read().unwrap().buried(o, cell, mats)
+        self.sample(|source| source.buried(o, cell, mats))
     }
     fn grounded(&self, o: [i64; 3]) -> u64 {
-        self.sampler.read().unwrap().grounded(o)
+        self.sample(|source| source.grounded(o))
     }
     fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
-        self.sampler.read().unwrap().sample_block(o, cell, mats, n)
+        self.sample(|source| source.sample_block(o, cell, mats, n))
     }
 }
 

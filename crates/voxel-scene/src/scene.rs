@@ -321,7 +321,10 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
             rows.map(|rows| rows.iter().map(|(name, _)| name).collect()).unwrap_or_default()
         }
         if names(was) != names(is) {
-            costs.insert(whole);
+            let cost = if kind == crate::kinds::LayerDef::NAME && crate::hand::toggles_first_list(old, new) {
+                Cost::Boxes
+            } else { whole };
+            costs.insert(cost);
         }
         for (name, fields) in is.iter().flat_map(|rows| rows.iter()) {
             match was.and_then(|rows| rows.get(name)) {
@@ -1326,7 +1329,7 @@ impl Scene {
                 let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
                 let far_terrain = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
                 let grid = voxel_engine::edit::EditGrid { fine_per_cell: far_m / world_def.voxel_m, offset: [far_offset, 0.0, far_offset] };
-                let lists: Vec<_> = near.hand.layers.iter().map(|(_, layer)| layer.clone()).collect();
+                let lists = near.hand.layers.clone();
                 let displayed: Arc<dyn VoxelSource + Send + Sync> = if lists.is_empty() { far_terrain.clone() }
                     else { Arc::new(voxel_engine::place::FarListLayer::new(far_terrain.clone(), lists, grid)) };
                 let far_src: Arc<dyn VoxelSource + Send + Sync> = Arc::new(voxel_engine::edit::FarEdits {
