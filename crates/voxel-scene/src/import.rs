@@ -1,4 +1,5 @@
-//! Convert a MagicaVoxel model grid to a named-palette LVM for a scene.
+//! Convert a local model asset to a named-palette LVM for a scene.
+mod obj;
 use crate::{Registry, Stack};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -12,8 +13,10 @@ use voxel_engine::place::VoxelModel;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recipe {
-    format: u32,
-    source: PathBuf,
+    #[serde(rename = "format")]
+    _format: u32,
+    #[serde(rename = "source")]
+    _source: PathBuf,
     /// Zero-based XYZI model index in file order. Required for multiple grids.
     model: Option<u32>,
     palette: BTreeMap<u8, String>,
@@ -21,9 +24,20 @@ struct Recipe {
     pivot: Option<[f64; 3]>,
 }
 
+#[derive(Deserialize)]
+struct Source {
+    format: u32,
+    source: PathBuf,
+}
+
+/// Compatibility entry point for MagicaVoxel recipes.
+pub fn vox(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<PathBuf> {
+    model(recipe_path, stack, registry)
+}
+
 /// Write the sibling `.lvm` using the palette and instance block of the
 /// receiving scene. This can run before the scene's placed model file exists.
-pub fn vox(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<PathBuf> {
+pub fn model(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<PathBuf> {
     let stem = recipe_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -32,7 +46,7 @@ pub fn vox(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<Pat
         .context("the recipe must be named <model>.import.ron")?;
     let text = std::fs::read_to_string(recipe_path)
         .with_context(|| format!("reading {}", recipe_path.display()))?;
-    let recipe: Recipe =
+    let recipe: Source =
         ron::from_str(&text).with_context(|| format!("reading {}", recipe_path.display()))?;
     ensure!(
         recipe.format == 1,
@@ -46,14 +60,24 @@ pub fn vox(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<Pat
         .parent()
         .unwrap_or(Path::new(""))
         .join(&recipe.source);
-    let file = File::open(&source).with_context(|| format!("opening {}", source.display()))?;
-    let model = decode(
-        BufReader::new(file),
-        &recipe,
-        &palette,
-        stage.world()?.block,
-    )
-    .with_context(|| {
+    let block = stage.world()?.block;
+    let ext = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let imported = || -> Result<VoxelModel> {
+        match ext.as_str() {
+            "vox" => {
+                let recipe: Recipe = ron::from_str(&text)?;
+                let file = File::open(&source)?;
+                decode(BufReader::new(file), &recipe, &palette, block)
+            }
+            "obj" => obj::load(&source, ron::from_str(&text)?, &palette, block),
+            _ => anyhow::bail!("unsupported model source extension {ext:?}"),
+        }
+    };
+    let model = imported().with_context(|| {
         format!(
             "importing {} using {}",
             source.display(),
