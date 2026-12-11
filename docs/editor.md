@@ -65,6 +65,8 @@ Terrain, voxel edits, and nearer objects occlude a selection. Click empty space 
 
 The arrow keys translate the selected entity along world X (left/right) and Z (up/down). Page Up and Page Down move it along Y. Each press moves one scene voxel. Hold Shift for 1 m. These edits change the authored transform, including when the selected body has moved in the simulation.
 
+Click **Position (m)** in the transform inspector to type an absolute world X, Y and Z. For a placed asset, click **Rotation (°)** to enter XYZ Euler angles in degrees, or **Scale** to enter a positive uniform world scale. Separate coordinates with commas or spaces. **Enter** applies the field as one undo step and **Esc** cancels. The editor converts the world value back to the parent’s local coordinates in the active authoring layer. Position refers to the authored pivot, including for imported models. A simulated body’s draft opens at its authored position.
+
 Use **Ctrl+Z** to undo, **Ctrl+Shift+Z** or **Ctrl+Y** to redo, and **Ctrl+S** to save the edited scene. The history stays available when switching between edit mode and the viewer in the same session.
 
 Drag the coloured X, Y or Z square beside a selected object's bounds for continuous movement on that world axis. The outlined bounds and inspector preview the new position. Releasing the left button applies the move as one undo step. Escape cancels a drag and keeps edit mode open. Leaving the rendered viewport, losing focus or resizing the window also cancels it.

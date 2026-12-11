@@ -583,6 +583,20 @@ impl Editor {
         let x = (cursor[0] - f64::from(rect.x)) / picture.scale;
         let y = (cursor[1] - f64::from(rect.y)) / picture.scale;
         let Some(b) = &mut self.browser else {
+            if (10.0..364.).contains(&x) && (84.0..150.).contains(&y) && self.drag.is_none() {
+                if let Some(selected) = &self.selected {
+                    let tool = [handles::Tool::Move, handles::Tool::Rotate, handles::Tool::Scale]
+                        [((y - 84.) / 22.) as usize];
+                    if tool == handles::Tool::Move || selected.placed() {
+                        if let Some(row) = row_of(scene, selected.id) {
+                            let mut browser = Browser::parts(scene, row);
+                            browser.draft = field::Draft::pose(scene, selected.id, tool);
+                            self.show_browser(scene, browser);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
             if (167.0..268.).contains(&x) && y < 29. {
                 self.toggle_list(scene);
                 return Ok(true);
@@ -839,6 +853,73 @@ mod tests {
             editor.field_key(scene, KeyCode::Digit1, Some(text), ModifiersState::empty()),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_placement_preserves_a_distant_imports_pivot_parent_and_history() -> Result<()> {
+        use voxel_scene::kinds::Transform;
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let base = project.scene("yard-import").canonicalize()?;
+        let file = std::env::temp_dir().join(format!("lv-numeric-pose-{}.ron", std::process::id()));
+        let weak = fs::read(&base)?;
+        fs::write(&file, format!(r#"(format:1,name:"precision",role:Scene,layers:[File({base:?})],
+            entities:[(id:"parent",parts:{{"Transform":(at:(-2000000.125,10.1,2000000.375),rot:YawPitch(43,12),scale:1.25)}})],
+            over:(entities:{{"imported.arch":(parent:Some(Some("parent")),parts:{{"Transform":(at:(1,2,3))}})}}))"#))?;
+        let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+        let mut scene = open()?;
+        let arch = scene.id("imported.arch").unwrap();
+        let row = scene.stage().row("imported.arch").unwrap();
+        let grid = scene.placed_model_grid(arch)?.unwrap();
+        assert_ne!(grid.pivot, [f64::from(grid.size[0]) / 2., 0., f64::from(grid.size[2]) / 2.]);
+        let pose = |s: &Scene| s.stage().placed(s.stage().row("imported.arch").unwrap());
+        let mut ed = Editor::default();
+        ed.toggle(true);
+        ed.select_row(&scene, None, row)?;
+        let plain = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let edit = |ed: &mut Editor, s: &mut Scene, y, value: &str, accept| -> Result<Option<bool>> {
+            click(ed, s, 127., y)?;
+            assert!(ed.browser.as_ref().unwrap().draft.is_some());
+            assert_eq!(ed.field_key(s, KeyCode::Digit1, Some(value), plain), Some(false));
+            Ok(ed.field_key(s, if accept { KeyCode::Enter } else { KeyCode::Escape }, None, plain))
+        };
+        let initial = pose(&scene);
+        assert_eq!(edit(&mut ed, &mut scene, 94., "1, 2", true)?, Some(false));
+        assert!(ed.browser.as_ref().unwrap().draft.is_some());
+        ed.field_key(&mut scene, KeyCode::Escape, None, plain);
+        assert_eq!(edit(&mut ed, &mut scene, 94., "0 0 0", false)?, Some(false));
+        assert_eq!(pose(&scene), initial);
+        let target = [2000000.15625, 11.09375, -2000000.28125];
+        assert_eq!(edit(&mut ed, &mut scene, 94., "2000000.15625, 11.09375, -2000000.28125", true)?, Some(true));
+        assert!(DVec3::from(pose(&scene).at).abs_diff_eq(target.into(), 2e-9));
+        assert_eq!(pose(&scene).rot, initial.rot);
+        assert!(ed.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(pose(&scene), initial);
+        assert!(ed.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        let local = scene.typed::<Transform>(arch).unwrap().at;
+        assert_eq!(edit(&mut ed, &mut scene, 117., "24.5 -38.75 81.25", true)?, Some(true));
+        let q = glam::Quat::from_euler(EulerRot::XYZ, 24.5f32.to_radians(), -38.75f32.to_radians(), 81.25f32.to_radians());
+        assert!(pose(&scene).rot.dot(q).abs() > 1. - 1e-6);
+        assert_eq!(pose(&scene).scale, initial.scale);
+        assert_eq!(edit(&mut ed, &mut scene, 137., "-2", true)?, Some(false));
+        ed.field_key(&mut scene, KeyCode::Escape, None, plain);
+        let rotated = pose(&scene);
+        assert_eq!(edit(&mut ed, &mut scene, 137., "1.875", true)?, Some(true));
+        assert_eq!(pose(&scene).scale, 1.875);
+        assert_eq!(scene.typed::<Transform>(arch).unwrap().scale, 1.5);
+        assert_eq!(scene.typed::<Transform>(arch).unwrap().at, local);
+        assert!(ed.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert_eq!(pose(&scene), rotated);
+        assert!(ed.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        let bounds = scene.placed_bounds(arch)?;
+        ed.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        let reopened = open()?;
+        assert_eq!(pose(&reopened), pose(&scene));
+        assert_eq!(bounds, reopened.placed_bounds(arch)?);
+        assert_eq!(ed.selected_id(), Some(arch));
+        assert_eq!(fs::read(&base)?, weak);
+        fs::remove_file(file)?;
         Ok(())
     }
 

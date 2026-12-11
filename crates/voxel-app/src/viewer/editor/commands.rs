@@ -50,50 +50,93 @@ impl Command {
 }
 
 fn translate(scene: &Scene, selected: Id, delta: DVec3) -> Result<Change> {
-    let id = scene
-        .id_text(selected)
-        .context("selected entity has no authored ID")?;
+    let text = scene.id_text(selected).context("selected entity has no authored ID")?;
+    let row = scene.stage().row(&text.0).context("missing selected entity")?;
+    let mut world = scene.stage().placed(row);
+    world.at = (DVec3::from(world.at) + delta).to_array();
+    pose_change(scene, selected, Tool::Move, world)
+}
+
+pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Change> {
+    let text = scene
+        .id_text(id)
+        .context("selection has no authored ID")?
+        .clone();
     let stage = scene.stage();
-    let record = stage
-        .entity(&id.0)
-        .context("selected entity no longer exists")?;
-    let parent = record.parent.as_ref().and_then(|id| stage.row(&id.0));
-    // Positions are stored relative to the parent. Invert its world rotation
-    // and scale for a displacement, which has no translation component.
-    let local_delta = if let Some(row) = parent {
-        let t = stage.placed(row);
-        ensure!(
-            t.scale.is_finite() && t.scale != 0.,
-            "the parent transform has zero or invalid scale"
-        );
-        t.rot.as_dquat().normalize().conjugate() * delta / f64::from(t.scale)
-    } else {
-        delta
+    let record = stage.entity(&text.0).context("missing selected entity")?;
+    let parent = record
+        .parent
+        .as_ref()
+        .and_then(|p| stage.row(&p.0))
+        .map(|i| stage.placed(i))
+        .unwrap_or_default();
+    let own = scene.typed::<Transform>(id).as_deref().cloned();
+    let has_transform = own.is_some();
+    let mut local = own.unwrap_or_default();
+    let (field, value) = match tool {
+        Tool::Move => {
+            let delta = DVec3::from(world.at) - DVec3::from(parent.at);
+            // WorldTransform::of multiplies by the stored f32 quaternion in f64.
+            // Invert that very map, including its small normalization error over long baselines.
+            ensure!(parent.scale.is_finite() && parent.scale != 0., "The parent has no invertible scale.");
+            let q = parent.rot.as_dquat();
+            let basis = glam::DMat3::from_cols(q * DVec3::X, q * DVec3::Y, q * DVec3::Z);
+            let at = basis.inverse() * delta / f64::from(parent.scale);
+            ensure!(at.is_finite(), "The local position is outside the supported range.");
+            local.at = at.to_array();
+            ("at", raw_of(&local.at)?)
+        }
+        Tool::Rotate => {
+            let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.rot)
+                .normalize()
+                .to_array();
+            local.rot = Rot::Quat(x, y, z, w);
+            ("rot", raw_of(&local.rot)?)
+        }
+        Tool::Scale => {
+            local.scale = world.scale / parent.scale;
+            ensure!(
+                local.scale.is_finite() && local.scale > 0.,
+                "scale must be finite and positive"
+            );
+            ("scale", raw_of(&local.scale)?)
+        }
     };
-    let own = scene.typed::<Transform>(selected);
-    let at = own
-        .as_deref()
-        .map_or(DVec3::ZERO, |t| DVec3::from_array(t.at))
-        + local_delta;
-    ensure!(at.is_finite(), "the resulting position must be finite");
-    let target = Target::Entity(id.clone());
-    if own.is_some() {
-        Ok(Change::Set {
-            target,
-            kind: "Transform".into(),
-            field: "at".into(),
-            value: Some(raw_of(&at.to_array())?),
-        })
-    } else {
-        Ok(Change::SetPart {
-            target,
-            kind: "Transform".into(),
-            fields: Some(voxel_scene::Fields::of(&Transform {
-                at: at.to_array(),
-                ..Default::default()
-            })?),
-        })
+    if tool != Tool::Move {
+        let grid = scene
+            .placed_model_grid(id)?
+            .context("selection is no longer a placed model")?;
+        let phase = world
+            .at
+            .map(|at| (at / scene.frame().voxel_m).rem_euclid(1.) % 1.);
+        let grid = grid.transformed(world.rot, world.scale, phase)?;
+        let bytes = grid
+            .size
+            .into_iter()
+            .try_fold(1_u64, |n, size| n.checked_mul(u64::from(size)))
+            .context("model grid exceeds addressable memory")?;
+        if let Some((available, _)) = voxel_engine::world::memory_left() {
+            ensure!(
+                bytes <= available,
+                "transformed model requires {bytes} voxel bytes, {available} are available"
+            );
+        }
     }
+    let target = Target::Entity(text);
+    Ok(if has_transform {
+        Change::Set {
+            target,
+            kind: "Transform".into(),
+            field: field.into(),
+            value: Some(value),
+        }
+    } else {
+        Change::SetPart {
+            target,
+            kind: "Transform".into(),
+            fields: Some(voxel_scene::Fields::of(&local)?),
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -205,72 +248,7 @@ impl Editor {
         tool: Tool,
         world: voxel_scene::WorldTransform,
     ) -> Result<()> {
-        let text = scene
-            .id_text(id)
-            .context("placed model has no authored ID")?
-            .clone();
-        let stage = scene.stage();
-        let record = stage.entity(&text.0).context("missing placed model")?;
-        let parent = record
-            .parent
-            .as_ref()
-            .and_then(|p| stage.row(&p.0))
-            .map(|i| stage.placed(i))
-            .unwrap_or_default();
-        let own = scene.typed::<Transform>(id).as_deref().cloned();
-        let has_transform = own.is_some();
-        let mut local = own.unwrap_or_default();
-        let (field, value) = match tool {
-            Tool::Move => unreachable!("translation uses its displacement"),
-            Tool::Rotate => {
-                let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.rot)
-                    .normalize()
-                    .to_array();
-                local.rot = Rot::Quat(x, y, z, w);
-                ("rot", raw_of(&local.rot)?)
-            }
-            Tool::Scale => {
-                local.scale = world.scale / parent.scale;
-                ensure!(
-                    local.scale.is_finite() && local.scale > 0.,
-                    "scale must be finite and positive"
-                );
-                ("scale", raw_of(&local.scale)?)
-            }
-        };
-        let grid = scene
-            .placed_model_grid(id)?
-            .context("selection is no longer a placed model")?;
-        let phase = world
-            .at
-            .map(|at| (at / scene.frame().voxel_m).rem_euclid(1.) % 1.);
-        let grid = grid.transformed(world.rot, world.scale, phase)?;
-        let bytes = grid
-            .size
-            .into_iter()
-            .try_fold(1_u64, |n, size| n.checked_mul(u64::from(size)))
-            .context("model grid exceeds addressable memory")?;
-        if let Some((available, _)) = voxel_engine::world::memory_left() {
-            ensure!(
-                bytes <= available,
-                "transformed model requires {bytes} voxel bytes, {available} are available"
-            );
-        }
-        let target = Target::Entity(text);
-        let change = if has_transform {
-            Change::Set {
-                target,
-                kind: "Transform".into(),
-                field: field.into(),
-                value: Some(value),
-            }
-        } else {
-            Change::SetPart {
-                target,
-                kind: "Transform".into(),
-                fields: Some(voxel_scene::Fields::of(&local)?),
-            }
-        };
+        let change = pose_change(scene, id, tool, world)?;
         self.apply_edit(scene, change)?;
         self.refresh(scene, None)
     }

@@ -1,5 +1,6 @@
 //! Numeric component fields edit a draft. Commit one field into the current authoring
 //! target so stronger/weaker opinions and the normal undo stack still apply.
+use super::super::{commands::pose_change, handles::Tool};
 use super::*;
 use voxel_scene::{file::raw_of, Change};
 
@@ -129,11 +130,102 @@ impl Field {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Property {
+    Component(Field),
+    Pose(Tool),
+}
+
+impl Property {
+    fn value(self, scene: &Scene, owner: Id) -> Result<String> {
+        let id = scene.id_text(owner).context("This entity was removed.")?;
+        match self {
+            Self::Component(f) => scene
+                .get(&Target::Entity(id.clone()), f.kind())
+                .and_then(|fields| fields.get(f.key()).map(|v| v.get_ron().to_owned()))
+                .context("This field was removed."),
+            Self::Pose(tool) => {
+                let row = scene
+                    .stage()
+                    .row(&id.0)
+                    .context("This entity was removed.")?;
+                let world = scene.stage().placed(row);
+                Ok(match tool {
+                    Tool::Move => world.at.map(|v| v.to_string()).join(", "),
+                    Tool::Rotate => {
+                        let (x, y, z) = world.rot.to_euler(EulerRot::XYZ);
+                        [x, y, z].map(|v| v.to_degrees().to_string()).join(", ")
+                    }
+                    Tool::Scale => world.scale.to_string(),
+                })
+            }
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Component(f) => f.title(),
+            Self::Pose(Tool::Move) => "World position (m)",
+            Self::Pose(Tool::Rotate) => "World rotation (°)",
+            Self::Pose(Tool::Scale) => "World scale",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Self::Component(f) => f.help(),
+            Self::Pose(Tool::Move) => "Enter X, Y, Z in world metres.",
+            Self::Pose(Tool::Rotate) => "Enter Euler X, Y, Z in degrees (XYZ order).",
+            Self::Pose(Tool::Scale) => "Enter a positive, uniform world scale.",
+        }
+    }
+}
+
+fn entered_pose(tool: Tool, input: &str, mut current: WorldTransform) -> Result<WorldTransform> {
+    if tool == Tool::Scale {
+        let scale: f32 = input
+            .trim()
+            .parse()
+            .context("Enter a positive finite scale.")?;
+        anyhow::ensure!(
+            scale.is_finite() && scale > 0.,
+            "Enter a positive finite scale."
+        );
+        current.scale = scale;
+    } else {
+        let input = input.trim();
+        let input = input
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(input);
+        let mut parts = input
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
+        let mut v = [0f64; 3];
+        for n in &mut v {
+            *n = parts
+                .next()
+                .context("Enter three numbers for X, Y and Z.")?
+                .parse()
+                .context("Enter three finite numbers.")?;
+            anyhow::ensure!(n.is_finite(), "Enter three finite numbers.");
+        }
+        anyhow::ensure!(parts.next().is_none(), "Enter exactly three numbers.");
+        if tool == Tool::Move {
+            current.at = v;
+        } else {
+            let [x, y, z] = v.map(|n| (n % 360.).to_radians() as f32);
+            current.rot = glam::Quat::from_euler(EulerRot::XYZ, x, y, z);
+        }
+    }
+    Ok(current)
+}
+
 pub(super) struct Draft {
     owner: Id,
     layer: usize,
     file: String,
-    field: Field,
+    field: Property,
     original: String,
     input: String,
     caret: usize,
@@ -143,9 +235,19 @@ pub(super) struct Draft {
 
 impl Draft {
     pub(super) fn open(scene: &Scene, owner: Id, kind: &str, field: &str) -> Option<Self> {
-        let id = scene.id_text(owner)?;
-        let fields = scene.get(&Target::Entity(id.clone()), kind)?;
-        let value = fields.get(field)?.get_ron();
+        Self::new(
+            scene,
+            owner,
+            Property::Component(Field::from_key(kind, field)?),
+        )
+    }
+
+    pub(super) fn pose(scene: &Scene, owner: Id, tool: Tool) -> Option<Self> {
+        Self::new(scene, owner, Property::Pose(tool))
+    }
+
+    fn new(scene: &Scene, owner: Id, field: Property) -> Option<Self> {
+        let value = field.value(scene, owner).ok()?;
         let layer = scene.stack().target();
         let file = scene
             .stack()
@@ -159,10 +261,10 @@ impl Draft {
             owner,
             layer,
             file,
-            field: Field::from_key(kind, field)?,
-            original: value.to_owned(),
-            input: value.to_owned(),
+            field,
+            original: value.clone(),
             caret: value.len(),
+            input: value,
             replace: true,
             error: None,
         })
@@ -172,10 +274,10 @@ impl Draft {
             15.,
             8.,
             17.,
-            if self.field.kind() == "View" {
-                "Edit camera"
-            } else {
-                "Edit light"
+            match self.field {
+                Property::Pose(_) => "Edit transform",
+                Property::Component(f) if f.kind() == "View" => "Edit camera",
+                Property::Component(_) => "Edit light",
             },
             ACCENT,
         );
@@ -189,17 +291,33 @@ impl Draft {
             MUTED,
         );
         p.text(15., 88., 15., self.field.title(), MUTED);
+        let font_px = if matches!(self.field, Property::Pose(Tool::Move | Tool::Rotate)) {
+            16.
+        } else {
+            20.
+        };
         let value = if self.replace {
             self.input.clone()
         } else {
             let (head, tail) = self.input.split_at(self.caret);
-            format!("{head}|{tail}")
+            // Leave the caret on screen even for three long world coordinates.
+            let font = FONT.as_scaled(font_px);
+            let mut width = 0.;
+            let mut start = self.caret;
+            for (i, ch) in head.char_indices().rev() {
+                width += font.h_advance(font.glyph_id(ch));
+                if width > 335. {
+                    break;
+                }
+                start = i;
+            }
+            format!("{}|{tail}", &head[start..])
         };
         p.column(
             15.,
             362.,
             110.,
-            20.,
+            font_px,
             &value,
             if self.replace { LINK } else { LIGHT },
         );
@@ -285,21 +403,28 @@ impl Draft {
             self.layer == scene.stack().target(),
             "The edit layer changed. Cancel and reopen this field."
         );
-        let id = scene
-            .id_text(self.owner)
-            .context("This entity was removed.")?;
-        let fields = scene
-            .get(&Target::Entity(id.clone()), self.field.kind())
-            .context("This component was removed.")?;
-        let current = fields
-            .get(self.field.key())
-            .context("This field was removed.")?
-            .get_ron();
+        let current = self.field.value(scene, self.owner)?;
         anyhow::ensure!(
             current == self.original,
             "This field changed. Cancel and reopen it."
         );
-        let change = self.field.change(id.clone(), &self.input)?;
+        if self.input == current {
+            return Ok(None);
+        }
+        let change = match self.field {
+            Property::Component(f) => {
+                f.change(scene.id_text(self.owner).unwrap().clone(), &self.input)?
+            }
+            Property::Pose(tool) => {
+                let row = row_of(scene, self.owner).context("This entity was removed.")?;
+                let world = scene.stage().placed(row);
+                let desired = entered_pose(tool, &self.input, world)?;
+                if world == desired {
+                    return Ok(None);
+                }
+                return pose_change(scene, self.owner, tool, desired).map(Some);
+            }
+        };
         if let Change::Set {
             value: Some(value), ..
         } = &change
@@ -317,8 +442,11 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return false;
         };
-        if b.draft.take().is_none() {
+        let Some(draft) = b.draft.take() else {
             return false;
+        };
+        if matches!(draft.field, Property::Pose(_)) {
+            self.browser = None;
         }
         self.picture = None;
         true
@@ -334,17 +462,12 @@ impl Editor {
                 Some(change) => {
                     self.apply_edit(scene, change)?;
                     let draft = self.browser.as_ref().unwrap().draft.as_ref().unwrap();
-                    if let Some(id) = scene.id_text(draft.owner) {
-                        let composed = scene.get(&Target::Entity(id.clone()), draft.field.kind());
-                        if composed
-                            .as_ref()
-                            .and_then(|f| f.get(draft.field.key()))
-                            .is_some_and(|v| v.get_ron() == draft.original)
-                        {
-                            self.status(Some(
-                                "Edited layer. A stronger value is displayed.".into(),
-                            ));
-                        }
+                    if draft
+                        .field
+                        .value(scene, draft.owner)
+                        .is_ok_and(|v| v == draft.original)
+                    {
+                        self.status(Some("Edited layer. A stronger value is displayed.".into()));
                     }
                     Ok(true)
                 }

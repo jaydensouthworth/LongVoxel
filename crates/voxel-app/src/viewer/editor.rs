@@ -247,7 +247,8 @@ impl Panel {
             {
                 let y = 88. + 22. * i as f32;
                 img.text(15., y, 15., label, [169, 182, 189]);
-                img.text(112., y, 15., value, [245, 246, 242]);
+                let editable = i == 0 || s.placed();
+                img.text(112., y, 15., value, if editable { assets::PREVIEW_COLOR } else { [245, 246, 242] });
             }
             if s.placed() {
                 for (x, label, mode) in [
