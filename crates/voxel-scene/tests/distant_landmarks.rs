@@ -659,3 +659,146 @@ fn compare_saved_facades(label: &str, distance_m: i64) {
         scene
     });
 }
+
+/// At two million metres a world-space float32 cannot distinguish adjacent
+/// 6.25 cm voxels. Translate the camera and target together, then compare the
+/// actual GPU silhouettes against the same two views close to the origin.
+#[test]
+#[ignore = "requires Vulkan"]
+fn a_reopened_single_voxel_renders_at_subvoxel_camera_offsets_at_signed_2000_km(
+) -> anyhow::Result<()> {
+    use glam::DVec3;
+    use voxel_engine::{
+        gpu::Gpu,
+        gpu_world::GpuWorld,
+        headless::HeadlessRenderer,
+        types::{Camera, FrameSetup},
+    };
+    use voxel_scene::Change;
+    const W: usize = 321;
+    const H: usize = 181;
+    let dir = std::env::temp_dir().join(format!("lv-local-edit-images-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("sparse.scene.ron");
+    let sites = [0i64, -2_000_000, 2_000_000].map(|x| [16 * x + 1, 192, 16 * (-x) + 3]);
+    let eye = |cell: [i64; 3]| {
+        let centre = cell.map(|v| (v as f64 + 0.5) / 16.);
+        [centre[0] - 0.53125, centre[1], centre[2]]
+    };
+    let base = authored_scene(eye(sites[0]), false);
+    let reg = Registry::core();
+    std::fs::write(&path, base.stack().layers()[0].text(Some(&reg)))?;
+    let open = |pos| {
+        Scene::read(
+            &path,
+            &reg,
+            &Overrides {
+                anchor: Some(pos),
+                ..Default::default()
+            },
+        )
+    };
+    let opts = OpenOptions {
+        cache_dir: dir.join("cache"),
+        gen_angle: 0.001,
+        quick: None,
+    };
+    let mut gpu = Gpu::new(false)?;
+    let mut image_pair = |scene: &Scene, pos: [f64; 3]| -> anyhow::Result<Vec<Vec<u8>>> {
+        let built = scene.build_voxels(&opts)?;
+        let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+        let result = (|| {
+            let mut images = Vec::new();
+            for dz in [0., 0.0625] {
+                let mut renderer = HeadlessRenderer::new(&mut gpu, W as u32, H as u32)?;
+                let capture = (|| -> anyhow::Result<_> {
+                    renderer.inner.bind_world(
+                        &gpu,
+                        &world.nodes,
+                        &world.mats,
+                        &world.normals,
+                        built.info,
+                    );
+                    renderer.inner.set_materials(&mut gpu, scene.materials())?;
+                    renderer.inner.set_environment(scene.env());
+                    let mut frame = FrameSetup {
+                        camera: Camera {
+                            pos: DVec3::from_array(pos) + DVec3::Z * dz,
+                            yaw: 0.,
+                            pitch: 0.,
+                            fov_y: 60f32.to_radians(),
+                        },
+                        lod_bias: 1.,
+                        beam: false,
+                        debug: 8.,
+                        checkerboard: false,
+                        quarter: false,
+                        eighth: false,
+                        sixteenth: false,
+                        temporal_start: false,
+                        eye_submerged: false,
+                        clearance_vox: 0.,
+                        time_s: 0.,
+                    };
+                    for tick in 0..4 {
+                        frame.time_s = tick as f64 / 250.;
+                        renderer.render(&gpu, &frame)?;
+                    }
+                    Ok(renderer.read_pixels(&gpu)?)
+                })();
+                renderer.destroy(&mut gpu);
+                images.push(capture?);
+            }
+            Ok(images)
+        })();
+        world.destroy(&mut gpu);
+        result
+    };
+    let mut scene = open(eye(sites[0]))?;
+    let sky = image_pair(&scene, eye(sites[0]))?;
+    for cell in sites {
+        scene.apply(Change::Voxels {
+            layer: "edits".into(),
+            brush: Shape::Box { lo: cell, hi: cell },
+            material: "stone".into(),
+        })?;
+    }
+    scene.save()?;
+    drop(scene);
+    reassign_stone(&path);
+    let mut reference = None;
+    for cell in sites {
+        let pos = eye(cell);
+        let images = image_pair(&open(pos)?, pos)?;
+        let mut masks = Vec::new();
+        for (offset, (image, empty)) in images.iter().zip(&sky).enumerate() {
+            let mask: Vec<_> = image
+                .chunks_exact(4)
+                .zip(empty.chunks_exact(4))
+                .map(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) >= 8))
+                .collect();
+            let changed = mask.iter().filter(|&&p| p).count();
+            assert!(
+                (250..550).contains(&changed),
+                "a 6.25 cm cell seen from 0.5 m, got {changed} pixels"
+            );
+            assert_eq!(
+                mask[W / 2 + (H / 2) * W],
+                offset == 0,
+                "centre ray at {pos:?}, offset {offset}"
+            );
+            eprintln!("cell {cell:?}, strafe {offset} voxel: {changed} foreground pixels");
+            masks.push(mask);
+        }
+        if let Some(expected) = reference.as_ref() {
+            assert!(
+                &masks == expected,
+                "translation changed a single-voxel silhouette at {pos:?}"
+            );
+        } else {
+            reference = Some(masks);
+        }
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
