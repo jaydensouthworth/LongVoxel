@@ -35,7 +35,7 @@ const SCENE: &str = r#"(
     ],
 )"#;
 
-fn open(file: &Path, anchor: [f32; 3]) -> anyhow::Result<Scene> {
+fn open(file: &Path, anchor: [f64; 3]) -> anyhow::Result<Scene> {
     let reg = Registry::core();
     let over = Overrides {
         anchor: Some(anchor),
@@ -136,7 +136,7 @@ fn ron_placed_models_on_both_horizons_reopen_and_pick_the_same_entity_up_close(
         }
     }
     for (label, model_name, x, base, mat) in targets {
-        let scene = open(&file, [x as f32, (base + 1.) as f32, -32.5])?;
+        let scene = open(&file, [x, base + 1., -32.5])?;
         let built = scene.build_voxels(&opts)?;
         // In the file model this is inside its upright, 1 m above the
         // off-centre pivot, after both the parent's and child's rotation.

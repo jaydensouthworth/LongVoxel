@@ -36,6 +36,11 @@
             "oak": (id: 3, look: Hard(albedo: (0.20, 0.13, 0.07), vary: 0.30, drift: 0.10), matter: Solid(density: 700.0, friction: 0.55, restitution: 0.10)),
             "water": (id: 4, look: Clear(scatter: (0.03, 0.12, 0.13), absorb: (1.0, 0.2, 0.15), f0: 0.02)),
         },
+        "model": {
+            "yard:wall": (from: Made(by: "core:box", with: (size: (96, 40, 8), material: "stone"))),
+            "yard:post": (from: Made(by: "core:box", with: (size: (4, 48, 4), material: "oak"))),
+            "yard:cairn": (from: Made(by: "core:ball", with: (radius: 14.0, material: "stone"))),
+        },
         "body": {
             "yard:crate": (shape: Box(12, 12, 12), material: "oak"),
         },
@@ -44,6 +49,7 @@
         },
         "layer": {
             "ground": (is: Generator(kind: "core:flat", with: (top_m: 32.0, surface: "turf", depth_m: 0.5, under: "stone"))),
+            "props": (is: Placed(by: List)),
         },
         "sim": {
             "physics": (),
@@ -62,7 +68,10 @@
             "View": (fov_deg: 60.0),
             "Spawn": (),
         }),
-        (id: "post", name: "lantern post", parts: { "Transform": (at: (515.0, 32.0, 507.0)) }),
+        (id: "post", name: "lantern post", parts: {
+            "Transform": (at: (515.0, 32.0, 507.0)),
+            "Placed": (model: "yard:post", layer: "props"),
+        }),
         (id: "lantern", name: "lantern", parent: Some("post"), parts: {
             "Transform": (at: (0.0, 3.1, 0.0)),
             "Light": (color: (1.0, 0.72, 0.38), intensity: 60.0, radius_m: 12.0),
@@ -76,6 +85,18 @@
         (id: "pond.spring", name: "pond spring", parts: {
             "Transform": (at: (519.0, 31.2, 511.0)),
             "Spring": (m3_s: 0.02),
+        }),
+        (id: "wall.north", name: "north wall", parts: {
+            "Transform": (at: (519.0, 32.0, 516.0)),
+            "Placed": (model: "yard:wall", layer: "props"),
+        }),
+        (id: "wall.east", name: "east wall", parts: {
+            "Transform": (at: (524.0, 32.0, 511.0), rot: Yaw(90.0)),
+            "Placed": (model: "yard:wall", layer: "props"),
+        }),
+        (id: "cairn", name: "cairn", tags: ["landmark"], parts: {
+            "Transform": (at: (509.0, 32.0, 515.0)),
+            "Placed": (model: "yard:cairn", layer: "props"),
         }),
         (id: "gate.view", name: "from the gate", parts: {
             "Transform": (at: (498.0, 33.7, 512.0), rot: YawPitch(0.0, -4.0)),

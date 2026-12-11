@@ -1143,7 +1143,7 @@ impl Stage {
         h.str(&kind);
         h.u64(pack.fingerprint);
         h.u64((generator.key)(&with).with_context(|| format!("layer \"{row}\""))?);
-        self.hash_placements(reg, &mut h)?;
+        self.hash_placements(reg, &table, &mut h)?;
         Ok(h.finish())
     }
 
