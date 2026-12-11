@@ -192,8 +192,9 @@ that go with how threads fall.
    Press A in the inspector to choose an imported model. The preview follows
    the surface under the pointer and uses the model’s pivot. Both the arch
    and the buttress passed placement, cancellation, save, undo and redo in
-   the Vulkan viewer. The saved scene retains the entity ID. A procedural scene can now create
-   its first manual placement layer and place a model in the same session.
+   the Vulkan viewer. The saved scene retains the entity ID. A procedural
+   scene can create its first manual placement layer and place a model
+   in the same session.
    Its near and far streamers and existing collision readers see the edit.
    Painted voxels keep precedence across placement, undo, redo and reopen.
    Direct rendering of low-poly characters and broader imported-asset memory
@@ -247,8 +248,15 @@ the CLI renders the same scene to WAV. In a private output device, 47,834
 aligned frames matched the offline mix within one signed 16-bit unit.
 Scene usage and measured mixer costs are in [the audio guide](docs/audio.md).
 
-Also pending are input mapping, a game loop outside the test viewer, voxel
-navigation and graphics settings.
+**Input.** A project can remap keyboard movement, jump, speed and flight
+in its project file. Multiple keys can hold the same action. In the viewer,
+default and remapped controls both walked at 4.50 m/s, ran at 7.00 m/s and
+jumped 1.274 m. Focus changes and entering the inspector released held
+actions. Mouse and gamepad bindings and an in-window settings UI remain open.
+See [project input bindings](docs/editor.md).
+
+A game loop outside the test viewer, voxel navigation and graphics
+settings remain open.
 
 ## Standing goals of the engine not yet met
 
