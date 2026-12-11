@@ -12,7 +12,7 @@ use voxel_engine::place::Composed;
 
 struct Placed<'a> {
     name: &'a str,
-    models: Vec<ModelRef>,
+    models: Vec<(String, ModelRef)>,
     kind: String,
     with: Box<RawValue>,
 }
@@ -55,7 +55,8 @@ impl Stage {
             ensure!(!models.is_empty(), "placement layer {name:?} has no models");
             let mut sets = Vec::with_capacity(models.len());
             for model in models {
-                sets.push(self.model_ref(&model).with_context(|| format!("placement layer {name:?}"))?);
+                let from = self.model_ref(&model).with_context(|| format!("placement layer {name:?}"))?;
+                sets.push((model, from));
             }
             placed.push(Placed {
                 name,
@@ -89,7 +90,8 @@ impl Stage {
             include_code(hash, &placed.kind)?;
             hash.u64((rule.key)(&placed.with)?);
             hash.u64(placed.models.len() as u64);
-            for model in placed.models {
+            for (name, model) in placed.models {
+                hash.str(&name);
                 match model {
                     ModelRef::Made { by, with } => {
                         let maker = reg.model_makers.get(by.as_str()).with_context(|| format!("unregistered model maker {by:?}"))?;
@@ -131,7 +133,7 @@ impl Stage {
         let mut composed = Composed::over_base(ground.source.clone(), block, seed);
         for placed in layers {
             let mut models = Vec::new();
-            for model in placed.models {
+            for (_, model) in placed.models {
                 models.extend(model.resolve(reg, build)?.into_iter().map(|(_, m)| m));
             }
             ensure!(
@@ -184,7 +186,6 @@ mod tests {
             CodeInfo {
                 version: 1,
                 fingerprint: 7,
-                legacy_cache_tag: None,
             },
         );
         reg.rule("fixture:one", one);

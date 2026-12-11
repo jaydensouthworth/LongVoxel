@@ -54,7 +54,7 @@ pub use file::{Fields, IdText, Layer, LayerRef, Over, OverRec, Record, Role, Tab
 pub use ron::value::RawValue;
 pub use place::{Place, PlaceHead};
 pub use project::Project;
-pub use registry::{Build, Changed, Class, CodeInfo, Cost, Ground, Home, Kind, MadeLayer, Part, Prebuilt, RefTo, Registry, SimBuild, TagAsk, Terrain, Tree};
+pub use registry::{Build, Changed, Class, CodeInfo, Cost, Ground, Home, Kind, MadeLayer, Part, Prebuilt, RefTo, Registry, SimBuild, Terrain, Tree};
 pub use scene::{Built, OpenOptions, Row, Scene, Start};
 pub use sim::Simulation;
 pub use session::{BodyHit, SimMode};

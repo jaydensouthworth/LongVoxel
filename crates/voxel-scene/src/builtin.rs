@@ -13,7 +13,7 @@ use voxel_engine::place::VoxelModel;
 use voxel_engine::source::{Prefab, RegionClass, VoxelSource};
 
 pub(crate) fn register(reg: &mut Registry) {
-    reg.pack("core", CodeInfo { version: 1, fingerprint: fingerprint(), legacy_cache_tag: None });
+    reg.pack("core", CodeInfo { version: 1, fingerprint: fingerprint() });
     reg.def::<WorldDef>();
     reg.def::<LayerDef>();
     reg.def::<crate::kinds::ModelDef>();

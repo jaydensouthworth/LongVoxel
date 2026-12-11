@@ -25,7 +25,7 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
         ],
     )"#;
     let reg = Registry::core();
-    let over = Overrides { anchor: Some(anchor), ..Default::default() };
+    let over = Overrides { anchor: Some(anchor.map(f64::from)), ..Default::default() };
     let layer = Layer::parse(Path::new("landmark.scene.ron"), text).unwrap();
     let scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
     if !towers { return scene; }

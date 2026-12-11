@@ -5,6 +5,7 @@
 use anyhow::{anyhow, ensure, Result};
 use crate::author;
 use std::path::Path;
+#[cfg(test)]
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -12,7 +13,7 @@ use crate::terrain::AlpineSource;
 use voxel_engine::VOXEL_SIZE_M;
 use voxel_scene::file::raw_of;
 use voxel_scene::kinds::{FarDef, LayerDef, LayerIs, ModelDef, ModelRef, PlacementBy, RoleDef, Transform, WorldDef, SHEET_LIQUID};
-use voxel_scene::{sim, Build, CodeInfo, Layer, LayerRef, MadeLayer, Prebuilt, RawValue, Registry, Scene, Stack, Stage, TagAsk};
+use voxel_scene::{sim, Build, CodeInfo, Layer, LayerRef, MadeLayer, Prebuilt, RawValue, Registry, Scene, Stack};
 use voxel_sim::data::PhysicsDefs;
 
 const FAR_VOXEL_M: f64 = 16.0;
@@ -70,7 +71,6 @@ pub fn register(reg: &mut Registry) {
         CodeInfo {
             version: 1,
             fingerprint: fingerprint(),
-            legacy_cache_tag: Some(cache_tag),
         },
     );
     reg.part::<author::Flight>();
@@ -260,41 +260,6 @@ fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
 
 /// What this scene's worlds were asked for under before scenes were
 /// files: the text is the cache's key, and is not to change by a letter
-/// while those worlds are to be found.
-fn cache_tag(stage: &Stage, ask: &TagAsk) -> Option<String> {
-    let world = stage.world().ok()?;
-    let (_, kind, with) = stage.generator().ok()?;
-    if kind != GROUND {
-        return None;
-    }
-    let ground: GroundAsk = with.into_rust().ok()?;
-    let layers = stage.defs.get("layer")?;
-    let only_ground = layers.len() == 1;
-    let (angle, pos) = (ask.gen_angle, Vec3::from(ask.anchor));
-    let mut tag = if ask.far {
-        format!(
-            "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-            ground.seed, angle, pos.x, pos.y, pos.z, ask.far_offset
-        )
-    } else {
-        format!(
-            "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
-            ground.seed, world.depth, angle, pos.x, pos.y, pos.z,
-            if only_ground {
-                "|scene alone"
-            } else if ground.own_forest {
-                "|scene forest"
-            } else if layers.get("forest").is_none() {
-                "|placed, no forest"
-            } else {
-                "|placed"
-            }
-        )
-    };
-    tag.push_str(&format!("|scene={:016x}", stage.procedural_hash));
-    Some(tag)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,7 +320,7 @@ mod tests {
         }
         assert_eq!(format!("{:?}", scene.effects()), format!("{effects:?}"));
         assert_eq!(format!("{:?}", scene.tour().unwrap()), format!("{tour:?}"));
-        assert_eq!(scene.anchor().map(f32::to_bits), pos.to_array().map(f32::to_bits));
+        assert_eq!(scene.anchor().map(f64::to_bits), pos.as_dvec3().to_array().map(f64::to_bits));
         assert_eq!(scene.start().at.map(f64::to_bits), [pos.x as f64, pos.y as f64, pos.z as f64].map(f64::to_bits));
         assert_eq!([scene.start().yaw_deg, scene.start().pitch_deg, scene.start().fov_deg].map(f32::to_bits), [180.0f32, -6.0, 60.0].map(f32::to_bits));
 
@@ -403,14 +368,11 @@ mod tests {
         }
     }
 
-    /// The scene's worlds are looked for in the files, and under the
-    /// keys, that main() looked for them in: its two texts as they were,
-    /// for the scene as its file has it and for what each flag makes of
-    /// it.
     #[test]
-    fn its_worlds_are_asked_for_as_they_were_cached() {
-        let gen_angle = (2.0 * (60f32.to_radians() * 0.5).tan() / 1440.0 * 1.0) as f64;
-        let opt = |quick: Option<f64>| OpenOptions { cache_dir: PathBuf::from("unused"), gen_angle, quick };
+    fn resolved_files_follow_each_variant_angle_and_tree() {
+        let gen_angle = 0.001;
+        let opt = OpenOptions { cache_dir: PathBuf::from("custom"), gen_angle, quick: None };
+        let mut keys = std::collections::HashSet::new();
         // (seed, depth, --pos, --no-placed, --scene-forest, --no-forest)
         let cases: [(Option<i32>, Option<u32>, Option<Vec3>, bool, bool, bool); 8] = [
             (None, None, None, false, false, false),
@@ -424,7 +386,7 @@ mod tests {
             (Some(42), None, Some(Vec3::new(100.0, 2000.0, 64000.04)), false, true, false),
         ];
         for (seed, depth, said_pos, no_placed, scene_forest, no_forest) in cases {
-            let over = Overrides { anchor: said_pos.map(|p| p.to_array()), ..Default::default() };
+            let over = Overrides { anchor: said_pos.map(|p| p.as_dvec3().to_array()), ..Default::default() };
             let mut reg = Registry::core();
             register(&mut reg);
             let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -449,44 +411,18 @@ mod tests {
                 // (eight cells west and eight south of it, nearly)
                 Some(_) => assert_eq!(corners, [[-8 * 65536, 0, 8 * 65536], [0; 3]]),
             }
-            let at = |tree: usize, asked: String| match corners[tree] {
-                [0, 0, 0] => asked,
-                c => format!("{asked} corner {},{},{}", c[0], c[1], c[2]),
-            };
-
-            // main()'s lines, as they were
-            let (seed, depth) = (seed.unwrap_or(1337), depth.unwrap_or(10));
-            let pos = said_pos.unwrap_or_else(|| spawn_as_it_was(&AlpineSource::new(seed as u64), depth));
-            let world_m = 4i64.pow(depth) as f32 * VOXEL_SIZE_M;
-            let near_asked = |angle: f64| {
-                format!(
-                    "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
-                    seed, depth, angle, pos.x, pos.y, pos.z,
-                    if no_placed {
-                        "|scene alone"
-                    } else if scene_forest {
-                        "|scene forest"
-                    } else if no_forest {
-                        "|placed, no forest"
+            for what in ["near", "far"] {
+                for angle in [gen_angle, gen_angle * 4.0] {
+                    let (file, key) = scene.cache_file(&opt, what, angle);
+                    assert_eq!(file, opt.cache_dir.join("alpine").join(format!("{what}_{key:016x}.lvw")));
+                    assert_eq!(key, scene.cache_key(what, angle));
+                    // All three flags together describe exactly --no-placed.
+                    if no_placed && scene_forest && no_forest {
+                        assert!(keys.contains(&key));
                     } else {
-                        "|placed"
+                        assert!(keys.insert(key), "same key for {what}, {angle}");
                     }
-                )
-            };
-            let far_offset: f64 = (4_194_304.0 - world_m as f64) / 2.0 / FAR_VOXEL_M;
-            let far_asked = |angle: f64| {
-                format!(
-                    "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-                    seed, angle, pos.x, pos.y, pos.z, far_offset
-                )
-            };
-            for angle in [gen_angle, gen_angle * 4.0] {
-                let was = |tree: usize, what: &str, asked: String| {
-                    let asked = at(tree, format!("{asked}|scene={:016x}", scene.stage().procedural_hash));
-                    (voxel_engine::cache::slot_path(what, &asked), voxel_engine::cache::content_key(&asked))
-                };
-                assert_eq!(scene.cache_file(&opt(None), "near", angle), was(0, "near", near_asked(angle)), "{}", near_asked(angle));
-                assert_eq!(scene.cache_file(&opt(None), "far", angle), was(1, "far", far_asked(angle)), "{}", far_asked(angle));
+                }
             }
         }
     }
