@@ -1194,9 +1194,10 @@ impl App {
             let out_img = renderer.output().raw;
 
             let swap_img = swap.images[img_idx as usize];
+            let screen_transfer = vk::PipelineStageFlags2::BLIT | vk::PipelineStageFlags2::CLEAR;
             let barriers = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                .dst_stage_mask(screen_transfer)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -1229,6 +1230,18 @@ impl App {
                     &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
                     &[COLOR_SUBRANGE],
                 );
+                // The central blit overwrites part of the cleared image.
+                let cleared = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(COLOR_SUBRANGE);
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&cleared)));
             }
             d.cmd_blit_image(
                 cb,
