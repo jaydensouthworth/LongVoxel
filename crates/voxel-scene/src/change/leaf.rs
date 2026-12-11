@@ -1,12 +1,11 @@
-//! Append or pop a leaf whose authored position is also the last composed row.
-//! Stable row positions let the rest of the scene and its ECS world stay in place.
+//! Edit a plain leaf in authored order while retaining unrelated ECS entities and derived state.
 use super::*;
 use crate::Home;
 use voxel_ecs::id::Parent;
 
 enum Leaf<'a> {
-    Append(&'a Record),
-    Pop(&'a str),
+    Insert(usize, &'a Record),
+    Remove(&'a str),
 }
 
 fn single_leaf(change: &Change, file_len: usize) -> Option<Leaf<'_>> {
@@ -18,14 +17,14 @@ fn single_leaf(change: &Change, file_len: usize) -> Option<Leaf<'_>> {
         other => other,
     };
     match change {
-        Change::Add(record) => Some(Leaf::Append(record)),
-        Change::Remove(id) => Some(Leaf::Pop(&id.0)),
+        Change::Add(record) => Some(Leaf::Insert(file_len, record)),
+        Change::Remove(id) => Some(Leaf::Remove(&id.0)),
         Change::Restore(restore) => match restore.rows.as_slice() {
-            [(Slot::Entity(id), None)] => Some(Leaf::Pop(id)),
+            [(Slot::Entity(id), None)] => Some(Leaf::Remove(id)),
             [(Slot::Entity(id), Some((at, Was::Record(record))))]
-                if *at == file_len && id == &record.id.0 =>
+                if *at <= file_len && id == &record.id.0 =>
             {
-                Some(Leaf::Append(record))
+                Some(Leaf::Insert(*at, record))
             }
             _ => None,
         },
@@ -49,7 +48,12 @@ impl Scene {
     }
 
     pub(super) fn apply_leaf(&mut self, change: &Change, layer: usize) -> Result<Option<Change>> {
-        let Some(len) = self.stack.layers().get(layer).map(|file| file.entities.len()) else {
+        let Some(len) = self
+            .stack
+            .layers()
+            .get(layer)
+            .map(|file| file.entities.len())
+        else {
             return Ok(None);
         };
         if let Some(result) = self.inherited_leaf_off(change, layer)? {
@@ -59,20 +63,20 @@ impl Scene {
             return Ok(None);
         };
         let stage = &self.stage;
-        let last = stage.entities.len().checked_sub(1);
-        let record = match edit {
-            Leaf::Append(record) => record,
-            Leaf::Pop(id) => {
-                let Some(row) = last else { return Ok(None) };
-                let record = &stage.entities[row];
-                if record.id.0 != id
-                    || stage.defining_row(row) != (layer, len.saturating_sub(1))
+        let (record, file_row, existing) = match edit {
+            Leaf::Insert(at, record) => (record, at, None),
+            Leaf::Remove(id) => {
+                let Some(row) = stage.row(id) else {
+                    return Ok(None);
+                };
+                let (origin, at) = stage.defining_row(row);
+                if origin != layer
                     || !stage.child_rows(Some(row)).is_empty()
                     || stage.referenced_entities.contains(&stage.id(row))
                 {
                     return Ok(None);
                 }
-                record
+                (&stage.entities[row], at, Some(row))
             }
         };
         // A full compose resolves cross-layer opinions, missing references and nonresident headers.
@@ -81,7 +85,6 @@ impl Scene {
             || self.stack.has_cli_field_overrides()
             || !stage.notes.is_empty()
             || !self.stack.live.over.entities.0.is_empty()
-            || last.is_some_and(|row| stage.defining_row(row).0 > layer)
             || self.stack.places().any(|(_, place)| !place.resident)
             || self.stack.layers()[layer..]
                 .iter()
@@ -95,7 +98,7 @@ impl Scene {
         self.stack.writable(layer)?;
         let slot = Slot::Entity(record.id.0.clone());
         let saved = match edit {
-            Leaf::Append(record) => {
+            Leaf::Insert(_, record) => {
                 let id = record.id.id()?;
                 if stage.row(&record.id.0).is_some() || stage.number_rows.contains_key(&id) {
                     return Ok(None);
@@ -134,23 +137,22 @@ impl Scene {
                         .expect("existing scene parent");
                     self.entities.insert(e, Parent(linked));
                 }
-                self.stack.layer_mut(layer)?.entities.push(record.clone());
-                self.stage
-                    .append_leaf(layer, len, record.clone(), id, parent, world, active);
-                None
-            }
-            Leaf::Pop(_) => {
-                let id = stage.id(last.unwrap());
-                let e = self.entities.by_id(id).expect("existing scene entity");
-                self.entities.despawn(e);
-                self.stage.pop_leaf();
-                let old = self
-                    .stack
+                self.stack
                     .layer_mut(layer)?
                     .entities
-                    .pop()
-                    .expect("validated last file row");
-                Some((len - 1, Was::Record(old)))
+                    .insert(file_row, record.clone());
+                self.stage
+                    .insert_leaf(layer, file_row, record.clone(), id, parent, world, active);
+                None
+            }
+            Leaf::Remove(_) => {
+                let row = existing.expect("validated existing leaf");
+                let id = stage.id(row);
+                let e = self.entities.by_id(id).expect("existing scene entity");
+                self.entities.despawn(e);
+                self.stage.remove_leaf(row);
+                let old = self.stack.layer_mut(layer)?.entities.remove(file_row);
+                Some((file_row, Was::Record(old)))
             }
         };
         self.inspection_revision = self.inspection_revision.wrapping_add(1);

@@ -1719,3 +1719,157 @@ fn structural_leaf_falls_back_for_referrers_order_and_stronger_opinions() -> Res
     assert_eq!(cli.start().fov_deg, 43.);
     Ok(())
 }
+
+#[test]
+fn interior_leaf_splices_keep_every_layer_and_derived_row_addressable() -> Result<()> {
+    let dir = Scratch::new("interior-rows");
+    let lower = dir.file("base.layer.ron",r#"(format:1,name:"base",role:Layer,
+        defs:{"world":{"frame":(depth:5,block:16,voxel_m:0.0625)},
+            "material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+            "model":{"block":(from:Made(by:"core:box",with:(size:(4,4,4),material:"rock")))},
+            "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))),"props":(is:Placed(by:List))}},
+        entities:[(id:"start",parts:{"Spawn":(),"View":()}),
+          (id:"early",parent:Some("mount"),parts:{"Transform":(at:(2.,0.,0.))}),
+          (id:"middle",parent:Some("mount"),parts:{"View":(fov_deg:48.)}),
+          (id:"lamp",parent:Some("early"),parts:{"Light":(intensity:3.)}),
+          (id:"root-leaf"),(id:"mount",parts:{"Transform":(at:(1000.,4.,-1000.),rot:Yaw(37),scale:2)}),
+          (id:"later-leaf",parent:Some("early")),
+          (id:"box",parent:Some("mount"),parts:{"Placed":(layer:"props",model:"block")})])"#);
+    let upper_text = r#"(format:1,name:"top",role:Scene,layers:[File("base.layer.ron")],
+        entities:[(id:"upper-leaf",parent:Some("mount")),(id:"upper-lamp",parent:Some("early"),parts:{"Light":(intensity:7.)})])"#;
+    let upper = dir.file("top.scene.ron", upper_text);
+    let reg = Registry::core();
+    let open = || Scene::read(&upper, &reg, &Overrides::default());
+    let mut scene = open()?;
+    let original = scene.stage.entities().to_vec();
+    // The scene writer normalizes RON whitespace. Compare parsed authored parts
+    // and stable row order when crossing the on-disk boundary.
+    let authored = |s: &Scene| -> Result<Vec<_>> {
+        s.stage
+            .entities()
+            .iter()
+            .map(|record| {
+                Ok((
+                    record.id.clone(),
+                    record.name.clone(),
+                    record.parent.clone(),
+                    record.off,
+                    record.tags.clone(),
+                    s.stage.part::<Transform>(record)?,
+                    s.stage.part::<View>(record)?,
+                    s.stage.part::<Light>(record)?,
+                    s.stage.part::<crate::kinds::Placed>(record)?,
+                ))
+            })
+            .collect()
+    };
+    let initial_authored = authored(&scene)?;
+    let lower_id = scene
+        .stage
+        .defining_row(scene.stage.row("middle").unwrap())
+        .0;
+    let lamp = scene.id("lamp").unwrap();
+    let box_id = scene.id("box").unwrap();
+    let source = scene.voxels()?;
+    let bounds = scene.placed_bounds(box_id)?;
+    let lamp_handle = scene.world().by_id(lamp);
+    let verify = |s: &Scene| -> Result<()> {
+        let expected = s.stack.compose(&reg)?;
+        let w = crate::world::build(&expected, &reg)?;
+        let made = crate::effects::build(&expected, &w, &s.stack.built)?;
+        assert_eq!(s.stage.entities(), expected.entities());
+        assert_eq!(s.stage.child_rows(None), expected.child_rows(None));
+        assert_eq!(s.stage.effects_rows, expected.effects_rows);
+        assert_eq!(s.local_lights().1, made.lamps);
+        assert_eq!(s.placed_bounds(box_id)?, bounds);
+        assert!(s.stage.child_rows(Some(usize::MAX)).is_empty());
+        for (row, record) in expected.entities().iter().enumerate() {
+            let id = expected.id(row);
+            assert_eq!(s.id_text(id), Some(&record.id));
+            assert_eq!(s.stage.row(&record.id.0), Some(row));
+            assert_eq!(s.stage.defining_row(row), expected.defining_row(row));
+            assert_eq!(
+                s.stage.child_rows(Some(row)),
+                expected.child_rows(Some(row))
+            );
+            assert_eq!(s.stage.parents[row], expected.parents[row]);
+            assert_eq!(s.stage.placed(row), expected.placed(row));
+            assert_eq!(s.stage.in_use(row), expected.in_use(row));
+            let e = s.world().by_id(id).unwrap();
+            assert_eq!(
+                *s.world().get::<WorldTransform>(e).unwrap(),
+                expected.placed(row)
+            );
+            let parent = s
+                .world()
+                .get::<Parent>(e)
+                .map(|parent| *s.world().get::<Id>(parent.0).unwrap());
+            assert_eq!(parent, record.parent.as_ref().map(|id| id.id().unwrap()));
+        }
+        Ok(())
+    };
+    scene.set_target(lower_id)?;
+    let bad = Change::Group(vec![
+        Change::Remove(IdText("middle".into())),
+        Change::Reparent {
+            id: IdText("mount".into()),
+            parent: Some(IdText("lamp".into())),
+        },
+    ]);
+    let dirty = scene.stack.dirty();
+    assert!(scene.apply(bad).is_err());
+    assert_eq!(scene.stack.dirty(), dirty);
+    assert_eq!(scene.stage.entities(), original);
+    verify(&scene)?;
+    let mut inverse = Vec::new();
+    for name in ["middle", "root-leaf", "later-leaf"] {
+        inverse.push(scene.apply(Change::Remove(IdText(name.into())))?);
+        assert!(scene.id(name).is_none());
+        verify(&scene)?;
+    }
+    assert_eq!(scene.world().by_id(lamp), lamp_handle);
+    assert!(std::sync::Arc::ptr_eq(&source, &scene.voxels()?));
+    // Moving a later parent uses its stable child lookup after the splice. The
+    // light and model on its descendants must also update through the normal edit path.
+    let early = scene.stage.row("early").unwrap();
+    let before = scene.stage.placed(early).at;
+    let undo_move = scene.apply(Change::Set {
+        target: Target::Entity(IdText("mount".into())),
+        kind: "Transform".into(),
+        field: "at".into(),
+        value: Some(raw("(1001., 4., -1000.)")?),
+    })?;
+    let moved = scene.stage.placed(early).at;
+    assert!((moved[0] - before[0] - 1.).abs() < 1e-7);
+    assert!(!scene.take_placement_boxes().is_empty());
+    assert_ne!(scene.placed_bounds(box_id)?, bounds);
+    scene.apply(undo_move)?;
+    verify(&scene)?;
+    let undo_light = scene.apply(Change::Set {
+        target: Target::Entity(IdText("lamp".into())),
+        kind: "Light".into(),
+        field: "intensity".into(),
+        value: Some(raw("12.")?),
+    })?;
+    verify(&scene)?;
+    scene.apply(undo_light)?;
+    assert_eq!(scene.save()?, vec![lower.clone()]);
+    let reopened = open()?;
+    verify(&reopened)?;
+    assert_eq!(authored(&reopened)?, authored(&scene)?);
+    // No trailing owner or row may lose its file position as the three holes close.
+    while let Some(change) = inverse.pop() {
+        let redo = scene.apply(change)?;
+        verify(&scene)?;
+        let undo = scene.apply(redo)?;
+        verify(&scene)?;
+        scene.apply(undo)?;
+        verify(&scene)?;
+    }
+    assert_eq!(scene.stage.entities(), original);
+    assert_eq!(scene.world().by_id(lamp), lamp_handle);
+    assert_eq!(scene.save()?, vec![lower]);
+    assert_eq!(authored(&open()?)?, initial_authored);
+    assert_eq!(dir.read("top.scene.ron"), upper_text);
+    Ok(())
+}

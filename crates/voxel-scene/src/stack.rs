@@ -838,7 +838,7 @@ pub struct Stage {
     rows: HashMap<String, usize>,
     pub(crate) number_rows: HashMap<Id, usize>,
     pub(crate) parents: Vec<Option<usize>>,
-    children: HashMap<usize, Vec<usize>>,
+    children: HashMap<Id, Vec<usize>>,
     roots: Vec<usize>,
     /// Rows contributing scene effects, in authored order, including temporarily hidden rows.
     pub(crate) effects_rows: Vec<usize>,
@@ -849,43 +849,97 @@ pub struct Stage {
 }
 
 impl Stage {
-    /// Append a validated leaf to the authored order and the same indices used by full composition.
-    pub(crate) fn append_leaf(&mut self, layer: usize, file_row: usize, record: Record,
-        id: Id, parent: Option<usize>, world: WorldTransform, active: bool) {
-        let row = self.entities.len();
-        self.rows.insert(record.id.0.clone(), row);
-        self.number_rows.insert(id, row);
-        self.entities.push(record);
-        self.from.push(layer);
-        self.file_rows.push(file_row);
-        self.ids.push(id);
-        self.parents.push(parent);
-        self.placed.push(world);
-        self.in_use.push(active);
-        match parent {
-            Some(p) => self.children.entry(p).or_default().push(row),
-            None => self.roots.push(row),
-        }
+    fn leaf_position(&self, layer: usize, file_row: usize) -> usize {
+        self.from.partition_point(|&owner| owner < layer) + file_row
     }
 
-    pub(crate) fn pop_leaf(&mut self) {
-        let row = self.entities.len() - 1;
-        debug_assert!(self.child_rows(Some(row)).is_empty());
-        self.rows.remove(&self.entities.pop().unwrap().id.0);
-        self.number_rows.remove(&self.ids.pop().unwrap());
-        self.from.pop();
-        self.file_rows.pop();
-        self.placed.pop();
-        self.in_use.pop();
-        match self.parents.pop().unwrap() {
-            Some(p) => {
-                let siblings = self.children.get_mut(&p).expect("indexed parent");
-                let last = siblings.pop();
-                debug_assert_eq!(last, Some(row));
-                if siblings.is_empty() { self.children.remove(&p); }
-            }
-            None => { let last = self.roots.pop(); debug_assert_eq!(last, Some(row)); }
+    /// Remap only row positions at or above the splice. The children table is keyed by
+    /// stable parent ID and each sibling list stays sorted in authored row order.
+    fn shift_leaf_rows<const INSERT: bool>(&mut self, first: usize, layer: usize) {
+        if first == self.entities.len() {
+            return;
         }
+        let shift = |at: &mut usize| {
+            if INSERT {
+                *at += 1;
+            } else {
+                *at -= 1;
+            }
+        };
+        let adjust = |at: &mut usize| {
+            if INSERT {
+                *at += usize::from(*at >= first);
+            } else {
+                *at -= usize::from(*at >= first);
+            }
+        };
+        self.rows.values_mut().for_each(adjust);
+        self.number_rows.values_mut().for_each(adjust);
+        self.parents.iter_mut().flatten().for_each(adjust);
+        for siblings in self
+            .children
+            .values_mut()
+            .chain([&mut self.roots, &mut self.effects_rows])
+        {
+            let pivot = siblings.partition_point(|&r| r < first);
+            siblings[pivot..].iter_mut().for_each(shift);
+        }
+        let end = self.from.partition_point(|&owner| owner <= layer);
+        self.file_rows[first..end].iter_mut().for_each(shift);
+    }
+
+    pub(crate) fn insert_leaf(
+        &mut self,
+        layer: usize,
+        file_row: usize,
+        record: Record,
+        id: Id,
+        parent: Option<usize>,
+        world: WorldTransform,
+        active: bool,
+    ) {
+        let at = self.leaf_position(layer, file_row);
+        self.shift_leaf_rows::<true>(at, layer);
+        let parent = parent.map(|p| p + usize::from(p >= at));
+        self.rows.insert(record.id.0.clone(), at);
+        self.number_rows.insert(id, at);
+        self.entities.insert(at, record);
+        self.from.insert(at, layer);
+        self.file_rows.insert(at, file_row);
+        self.ids.insert(at, id);
+        self.parents.insert(at, parent);
+        self.placed.insert(at, world);
+        self.in_use.insert(at, active);
+        let siblings = match parent {
+            Some(p) => self.children.entry(self.ids[p]).or_default(),
+            None => &mut self.roots,
+        };
+        siblings.insert(siblings.partition_point(|&r| r < at), at);
+    }
+
+    pub(crate) fn remove_leaf(&mut self, row: usize) {
+        debug_assert!(self.child_rows(Some(row)).is_empty());
+        let parent = self.parents[row].map(|p| self.ids[p]);
+        let siblings = match parent {
+            Some(p) => self.children.get_mut(&p).expect("indexed parent"),
+            None => &mut self.roots,
+        };
+        siblings.remove(siblings.binary_search(&row).expect("indexed child"));
+        if siblings.is_empty() {
+            if let Some(p) = parent {
+                self.children.remove(&p);
+            }
+        }
+        self.rows.remove(&self.entities[row].id.0);
+        self.number_rows.remove(&self.ids[row]);
+        self.shift_leaf_rows::<false>(row + 1, self.from[row]);
+        self.entities.remove(row);
+        self.ids.remove(row);
+        self.from.remove(row);
+        self.file_rows.remove(row);
+        self.parents.remove(row);
+        self.placed.remove(row);
+        self.in_use.remove(row);
     }
 
     fn hide(&mut self, kind: &str, name: &str, who: &str) {
@@ -940,7 +994,7 @@ impl Stage {
     pub fn child_rows(&self, parent: Option<usize>) -> &[usize] {
         match parent {
             None => &self.roots,
-            Some(row) => self.children.get(&row).map_or(&[], Vec::as_slice),
+            Some(row) => self.ids.get(row).and_then(|id| self.children.get(id)).map_or(&[], Vec::as_slice),
         }
     }
 
@@ -1136,7 +1190,7 @@ impl Stage {
         self.children.clear();
         self.roots.clear();
         for (row, &parent) in self.parents.iter().enumerate() {
-            if let Some(parent) = parent { self.children.entry(parent).or_default().push(row); } else { self.roots.push(row); }
+            if let Some(parent) = parent { self.children.entry(self.ids[parent]).or_default().push(row); } else { self.roots.push(row); }
         }
         // Resolve each parent chain once. A second visit on the current
         // chain identifies exactly the cycle, excluding any incoming tail.
@@ -1299,7 +1353,7 @@ impl Stage {
         let mut at = 0;
         while at < moved.len() {
             let on = moved[at];
-            if let Some(children) = self.children.get(&on) { moved.extend_from_slice(children); }
+            moved.extend_from_slice(self.child_rows(Some(on)));
             at += 1;
         }
         for &r in &moved {
