@@ -159,3 +159,59 @@ fn consecutive_additions_keep_a_bounded_traversal_depth() -> Result<()> {
     assert!(depth <= 24, "tree depth {depth}");
     Ok(())
 }
+
+#[test]
+fn slots_missing_edits_match_a_fresh_upload_after_rebasing_and_resizing() -> Result<()> {
+    let light = |i: usize| PointLight {
+        position: [i as f64, 15., -400_000. + i as f64],
+        color: [0.8, 0.2, 0.5],
+        intensity: 5.,
+        radius_m: 8.,
+    };
+    let mut lights: Vec<_> = (0..300).map(light).collect();
+    let mut tree = LightTree::build(&lights)?;
+    let mut pending: [LightWrites; 2] = Default::default();
+    let mut slots = [(); 2].map(|_| vec![0; 1000 * size_of::<GpuLightNode>()]);
+    let mut origins = [[0.; 3]; 2];
+    for dst in &mut slots {
+        tree.write(origins[0], dst);
+    }
+    for i in 0..520 {
+        // Multiple changes (including a rebuild) can arrive before a slot is available.
+        let at = (i * 719) % lights.len();
+        match i % 8 {
+            0 => lights.insert(at, light(i + 1000)),
+            1 => lights[at].position[1] += 400_000.,
+            2 => lights[at].intensity += 2.,
+            3 => {
+                lights.remove(at);
+            }
+            4 => lights[at].radius_m *= 1.25,
+            5 => lights[at].color = [0.; 3],
+            6 if i % 32 == 6 => lights.swap(at, 2),
+            _ => lights[at].color = [0.1, 1., 0.],
+        }
+        let writes = tree.apply(tree.prepare(&lights)?);
+        for updates in &mut pending {
+            updates.merge(&writes);
+        }
+        let slot = i % 2;
+        if slot == 0 && i < 350 {
+            continue;
+        }
+        if i % 197 == 0 {
+            origins[slot][0] += 100_000.;
+            pending[slot].mark_suffix(0);
+        }
+        pending[slot].upload(&tree, origins[slot], &mut slots[slot]);
+        let mut expected = vec![0; tree.len() * size_of::<GpuLightNode>()];
+        tree.write(origins[slot], &mut expected);
+        assert_eq!(
+            &slots[slot][..expected.len()],
+            expected,
+            "frame {i}, slot {slot}"
+        );
+        assert!(pending[slot].is_empty());
+    }
+    Ok(())
+}

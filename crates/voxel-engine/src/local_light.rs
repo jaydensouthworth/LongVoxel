@@ -5,6 +5,8 @@ use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 mod edit;
+mod upload;
+pub(crate) use upload::LightWrites;
 #[cfg(test)]
 mod profile;
 #[cfg(test)]
@@ -155,12 +157,18 @@ impl LightTree {
     /// Rebase in f64 before uploading any f32 metres. The CPU keeps the
     /// absolute positions when a drawing window crosses its grid boundary.
     pub fn write(&self, origin: [f64; 3], dst: &mut [u8]) {
-        for (at, (n, out)) in self
-            .nodes
+        self.write_range(origin, dst, 0..self.nodes.len());
+    }
+
+    fn write_range(&self, origin: [f64; 3], dst: &mut [u8], range: std::ops::Range<usize>) {
+        let start = range.start;
+        let size = size_of::<GpuLightNode>();
+        for (offset, (n, out)) in self.nodes[range]
             .iter()
-            .zip(dst.chunks_exact_mut(size_of::<GpuLightNode>()))
+            .zip(dst[start * size..].chunks_exact_mut(size))
             .enumerate()
         {
+            let at = start + offset;
             let relative = |p: [f64; 3], w| {
                 [
                     (p[0] - origin[0]) as f32,

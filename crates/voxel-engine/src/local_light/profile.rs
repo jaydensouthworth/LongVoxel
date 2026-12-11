@@ -31,14 +31,18 @@ fn measure(
         tree.write(ORIGIN, slot);
     }
     let mut times = [(); 4].map(|_| Vec::new());
+    let mut pending: [LightWrites; 2] = Default::default();
     for i in 0..=120 {
         edit(&mut lights, i);
         let start = Instant::now();
-        tree.apply(tree.prepare(black_box(&lights))?);
+        let changes = tree.apply(tree.prepare(black_box(&lights))?);
+        for slot in &mut pending {
+            slot.merge(&changes);
+        }
         let updated = start.elapsed();
-        tree.write(ORIGIN, black_box(&mut slots[0]));
+        pending[0].upload(&tree, ORIGIN, black_box(&mut slots[0]));
         let first_frame = start.elapsed();
-        tree.write(ORIGIN, black_box(&mut slots[1]));
+        pending[1].upload(&tree, ORIGIN, black_box(&mut slots[1]));
         let both = start.elapsed();
         if i > 0 {
             for (samples, elapsed) in times.iter_mut().zip([

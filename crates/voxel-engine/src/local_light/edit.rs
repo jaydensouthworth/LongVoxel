@@ -58,11 +58,13 @@ impl LightTree {
         })
     }
 
-    pub fn apply(&mut self, update: LightUpdate) {
+    pub fn apply(&mut self, update: LightUpdate) -> LightWrites {
+        let mut writes = LightWrites::default();
         let (row, old, new) = match update {
             LightUpdate::Rebuild(tree) => {
                 *self = tree;
-                return;
+                writes.mark_suffix(0);
+                return writes;
             }
             LightUpdate::Splice { row, old, new, .. } => (row, old, new),
         };
@@ -72,7 +74,7 @@ impl LightTree {
             (Some(_), None) => {
                 self.authored.remove(row);
             }
-            (None, None) => return,
+            (None, None) => return writes,
         }
         let new = new.filter(emits);
         let mut path = Vec::new();
@@ -82,17 +84,23 @@ impl LightTree {
                 .expect("an authored emitting light is indexed");
             if let Some(l) = new.filter(|l| l.position == old.position) {
                 self.nodes[leaf] = Node::Light(l);
+                writes.mark_node(leaf);
                 if l.radius_m != old.radius_m {
                     self.refit(&path);
+                    writes.mark_ancestors(&path);
                 }
-                return;
+                return writes;
             }
+            writes.mark_suffix(path.last().copied().unwrap_or(0));
             self.remove_leaf(leaf, &mut path);
+            writes.mark_ancestors(&path);
             path.clear();
         }
         if let Some(l) = new {
-            self.insert_leaf(l, &mut path);
+            writes.mark_suffix(self.insert_leaf(l, &mut path));
+            writes.mark_ancestors(&path);
         }
+        writes
     }
 
     fn find_leaf(&self, at: usize, light: PointLight, path: &mut Vec<usize>) -> Option<usize> {
@@ -140,11 +148,11 @@ impl LightTree {
         self.refit(path);
     }
 
-    fn insert_leaf(&mut self, light: PointLight, path: &mut Vec<usize>) {
+    fn insert_leaf(&mut self, light: PointLight, path: &mut Vec<usize>) -> usize {
         let leaf = Node::Light(light);
         if self.nodes.is_empty() {
             self.nodes.push(leaf);
-            return;
+            return 0;
         }
         let (lo, hi) = leaf.bounds();
         let growth = |node: Node| -> f64 {
@@ -175,5 +183,6 @@ impl LightTree {
         self.nodes
             .splice(at..=at, [Node::parent(previous, leaf), previous, leaf]);
         self.refit(path);
+        at
     }
 }

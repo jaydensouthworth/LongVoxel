@@ -235,6 +235,8 @@ pub struct TraceRenderer {
     local_generation: u32,
     emissive_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
+    // Each in-flight slot accumulates its own writes until it can be reused.
+    local_pending: [crate::local_light::LightWrites; 2],
     req_buf: Buffer,
     pyr_buf: Buffer,
     ray_buf: Buffer,
@@ -924,6 +926,7 @@ impl TraceRenderer {
                 local_generation: 0,
                 emissive_materials: false,
                 local_uploaded: [None; 2],
+                local_pending: Default::default(),
                 req_buf,
                 pyr_buf,
                 ray_buf,
@@ -1126,10 +1129,11 @@ impl TraceRenderer {
                 }
             }
             gpu.destroy_buffer(std::mem::replace(&mut self.local_buffer, buffer));
+            self.local_uploaded = [None; 2];
         }
-        self.local_tree.apply(update);
+        let writes = self.local_tree.apply(update);
+        for slot in &mut self.local_pending { slot.merge(&writes); }
         self.local_generation = self.local_generation.wrapping_add(1).max(1);
-        self.local_uploaded = [None; 2];
         self.note_world_changed();
         Ok(())
     }
@@ -1820,10 +1824,11 @@ impl TraceRenderer {
         let ts = self.temporal_start_active(setup);
         self.wet_frames += setup.eye_submerged as u64;
         self.unstarted_frames += !ts as u64;
-        if self.local_tree.len() > 0 && self.local_uploaded[parity] != Some(origin) {
+        if self.local_tree.len() > 0 && (self.local_uploaded[parity] != Some(origin) || !self.local_pending[parity].is_empty()) {
             let slot = self.local_buffer.size as usize / 2;
             let dst = self.local_buffer.mapped_slice_mut().context("local light buffer not mapped")?;
-            self.local_tree.write(origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
+            if self.local_uploaded[parity] != Some(origin) { self.local_pending[parity].mark_suffix(0); }
+            self.local_pending[parity].upload(&self.local_tree, origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
             self.local_uploaded[parity] = Some(origin);
         }
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
