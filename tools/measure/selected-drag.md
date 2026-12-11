@@ -73,3 +73,5 @@ On the Ryzen 7 9800X3D, the release profile ran each new pose 12 times after war
 | Striped solid | Free turn | 14.10 | 2.41 | 2.72 |
 
 All six before/after output hashes matched. The test suite also compares the parallel path with a single-thread reference when several materials compete for a transformed cell. Reproduce the profile with `cargo test --release -p voxel-engine --lib large_model_transform_profile -- --ignored --nocapture`.
+
+Through a real file-backed scene, scaling the gallery took 1.070 ms median and applying its free turn took 16.465 ms median (19.451 ms worst). Releasing the displayed turn wrote the layer change in 0.023 ms median, without publishing geometry a second time. For the striped model the scene turn took 3.459 ms median and 9.263 ms worst, and release took 0.013 ms median. Each undo restored the original pose. These CPU measurements cover the scene, ECS and placement updates before streaming or drawing. The release test is `cargo test --release -p voxel-scene --test vox_import file_model_browse_and_first_placement_profile -- --ignored --nocapture`.

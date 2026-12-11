@@ -24,6 +24,7 @@ fn expected(x: i32, y: i32, z: i32, stone: u8, oak: u8) -> u8 {
 fn file_model_browse_and_first_placement_profile() -> Result<()> {
     use std::time::Instant;
     use voxel_engine::material::{Material, MaterialRegistry};
+    use voxel_scene::kinds::{Rot, Transform};
     let dir = std::env::temp_dir().join(format!("lv-lvm-load-profile-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../voxel-app/tests/data/camera-preview.layer.ron");
@@ -73,6 +74,40 @@ fn file_model_browse_and_first_placement_profile() -> Result<()> {
         load.sort();
         eprintln!("{label}: {} voxel bytes, {} LVM bytes, browse median {:?} worst {:?}, first placement median {:?} worst {:?} (12 repeats)",
             size.into_iter().product::<u32>(), fs::metadata(path)?.len(), browse[6], browse[11], load[6], load[11]);
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let _source = scene.voxels()?;
+        let id = scene.id("item").unwrap();
+        let original = scene.typed::<Transform>(id).unwrap().clone();
+        let mut scaled = original.clone();
+        scaled.scale = 1.125;
+        let mut rotated = original.clone();
+        rotated.rot = Rot::Yaw(0.25_f32.to_degrees());
+        for (label, field, pose) in [("scale", "scale", scaled), ("free turn", "rot", rotated)] {
+            let mut preview_times = Vec::new();
+            let mut release_times = Vec::new();
+            for i in 0..13 {
+                let gesture = scene.begin_transform_preview(id)?;
+                let start = Instant::now();
+                scene.set(id, &pose)?;
+                let display = start.elapsed();
+                scene.take_placement_boxes();
+                let start = Instant::now();
+                let undo = gesture.commit_field(&mut scene, field)?;
+                let release = start.elapsed();
+                assert!(scene.take_placement_boxes().is_empty(), "releasing a displayed pose rebuilt geometry");
+                assert_eq!(*scene.typed::<Transform>(id).unwrap(), pose);
+                scene.apply(undo)?;
+                assert_eq!(*scene.typed::<Transform>(id).unwrap(), original);
+                if i > 0 {
+                    preview_times.push(display);
+                    release_times.push(release);
+                }
+            }
+            preview_times.sort();
+            release_times.sort();
+            eprintln!("{size:?} {label}: scene preview median {:?} worst {:?}, field release median {:?} worst {:?}",
+                preview_times[6], preview_times[11], release_times[6], release_times[11]);
+        }
     }
     fs::remove_dir_all(dir)?;
     Ok(())
