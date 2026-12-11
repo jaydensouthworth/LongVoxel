@@ -211,11 +211,13 @@ pub struct GasView {
 }
 
 impl GasView {
-    pub fn of(camera: &crate::types::Camera, aspect: f32) -> Self {
+    /// `eye`: where the frame is seen from, metres of the world - the
+    /// eye the shaders have (`TraceRenderer::eye`), which is not quite
+    /// where the camera was told to be.
+    pub fn of(camera: &crate::types::Camera, eye: [f64; 3], aspect: f32) -> Self {
         let m = camera.basis();
-        let p = camera.pos;
         Self {
-            eye: [p.x as f64, p.y as f64, p.z as f64],
+            eye,
             right: m.x_axis.to_array(),
             up: m.y_axis.to_array(),
             forward: m.z_axis.to_array(),

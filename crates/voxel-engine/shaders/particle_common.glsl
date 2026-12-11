@@ -99,7 +99,7 @@ struct SimEntry {
 struct SimFrame {
     vec4 shiftDt;  // xyz = how far the origin has moved (to add to every place); w = the frame's time step (s)
     vec4 camTime;  // xyz = the camera, from the origin (m); w = time (s)
-    vec4 origin;   // xyz = the origin (world m); w = the wind's speed (m/s)
+    vec4 origin;   // xyz = the origin (bits: voxels of the world, whole, in 32 bits - simOrigin has it in metres); w = the wind's speed (m/s)
     uvec4 window;  // x = how many of the ring's newest particles may be alive, y = how many are to begin, z = the ring's size less one, w = the frame's number
     SimEntry entries[64];
     uint spawn[8192]; // for each particle to begin: which entry
@@ -110,6 +110,19 @@ const uint SUB_CAP = 1024u;
 
 layout(std430, set = 1, binding = 2) readonly buffer EffectTable { EffectParams effectTable[]; };
 layout(std430, set = 1, binding = 3) readonly buffer SimFrames { SimFrame simFrames[2]; };
+
+// The particles' origin, in metres from the detailed tree's corner: where
+// the tree is walked for them, and where the wind is asked. It is the
+// world's own place - the camera's, to the nearest 256 m - and is handed
+// over as that, in whole voxels: what it is from the tree's corner is
+// worked out here, from the corner the frame is drawn with, which the
+// particles' frame was made without knowing. (A whole number of voxels
+// less a whole number of them, both in 32 bits: the difference is within
+// the window, and exact however far out both are. With the corner at the
+// world's origin it is the number that was handed over as metres.)
+vec3 simOrigin(uint which) {
+    return vec3(floatBitsToInt(simFrames[which].origin.xyz) - pc.corner[0].xyz) * VOXEL_M;
+}
 // The ring, and how far it has been filled: `simHead` particles have
 // begun in all (each took the next place, round and round); `simSnap` is
 // that number as the frame's work on the ring began; `simSubs` counts

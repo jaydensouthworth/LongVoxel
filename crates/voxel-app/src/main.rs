@@ -15,8 +15,8 @@ mod viewer_tools;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use anyhow::Result;
-use glam::Vec3;
+use anyhow::{Context, Result};
+use glam::{DVec3, Vec3};
 use live::{Live, Pace, Run, Who};
 use std::sync::Arc;
 use voxel_engine::alpine::AlpineSource;
@@ -40,10 +40,10 @@ struct Args {
     /// `--scene <name|path>`: the scene to open - one of the project's by
     /// its name, or a scene file.
     scene: String,
-    pos: Option<Vec3>,
+    pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
     /// (the streamer brings the detail there).
-    view_pos: Option<Vec3>,
+    view_pos: Option<DVec3>,
     /// Put the camera this many meters above the ground under it.
     agl: Option<f32>,
     yaw_deg: f32,
@@ -179,6 +179,25 @@ struct Args {
     shift_test: bool,
     /// `--sheet-truth x,z[,r[,dip[,under]]]`: see `sheet_truth`.
     sheet_truth: Option<Vec<f32>>,
+    /// `--follow`: the trees' windows follow the camera
+    /// (`Streamer::follow`). Not unless asked, yet.
+    follow: bool,
+    /// `--shift-at <frame>:<dx>,<dy>,<dz>[:<tree>]`, as often as wanted:
+    /// before that frame of a run without a window, tree `tree`'s window
+    /// (0, the detailed one, if not said) is moved that many shift cells
+    /// (`Streamer::shift`) - and from a dozen frames before the first of
+    /// them, how far each frame is from the one before it is said, with
+    /// the frame each move's packet was applied in: a shift is not to be
+    /// seen.
+    shift_at: Vec<(u32, [i32; 3], usize)>,
+    /// `--watch <from>:<upto>`: how far each of those frames is from the
+    /// one before it, said as `--shift-at` says it and with no window
+    /// moved: what two frames at rest differ by, to set a shift against.
+    watch: Option<(u32, u32)>,
+    /// `--settle-first`: the first view held until the streamer has
+    /// caught up with it - and on to a whole number of times three
+    /// thousand frames - before the run's frames begin (and are counted).
+    settle_first: bool,
 }
 
 fn parse_args() -> Args {
@@ -265,10 +284,14 @@ fn parse_args() -> Args {
         edit_test: false,
         shift_test: false,
         sheet_truth: None,
+        follow: false,
+        shift_at: Vec::new(),
+        watch: None,
+        settle_first: false,
     };
     let vec3 = |s: String| {
-        let v: Vec<f32> = s.split(',').map(|s| s.parse().unwrap()).collect();
-        Vec3::new(v[0], v[1], v[2])
+        let v: Vec<f64> = s.split(',').map(|s| s.parse().unwrap()).collect();
+        DVec3::new(v[0], v[1], v[2])
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -381,11 +404,26 @@ fn parse_args() -> Args {
                 (a.yaw_said, a.pitch_said) = (false, false);
                 a.bench_agl = Some(VISTA_AGL_M);
             }
-            "--stream-test" => a.stream_test = Some(vec3(val())),
+            "--stream-test" => a.stream_test = Some(vec3(val()).as_vec3()),
             // (with --stream-test: then change the world, and compare again)
             "--edit-test" => a.edit_test = true,
             "--shift-test" => a.shift_test = true,
             "--sheet-truth" => a.sheet_truth = Some(val().split(',').map(|s| s.parse().unwrap()).collect()),
+            "--follow" => a.follow = true,
+            "--settle-first" => a.settle_first = true,
+            "--watch" => {
+                let v = val();
+                let (from, upto) = v.split_once(':').expect("--watch <from>:<upto>");
+                a.watch = Some((from.parse().unwrap(), upto.parse().unwrap()));
+            }
+            "--shift-at" => {
+                let v = val();
+                let mut parts = v.split(':');
+                let frame: u32 = parts.next().and_then(|f| f.parse().ok()).expect("--shift-at <frame>:<dx>,<dy>,<dz>[:<tree>]");
+                let by: Vec<i32> = parts.next().expect("--shift-at: how far").split(',').map(|c| c.parse().unwrap()).collect();
+                let tree: usize = parts.next().map_or(0, |t| t.parse().unwrap());
+                a.shift_at.push((frame, [by[0], by[1], by[2]], tree));
+            }
             other => panic!("unknown flag {other}"),
         }
     }
@@ -415,7 +453,7 @@ fn find_scene(asked: &str) -> Result<(Project, std::path::PathBuf)> {
 fn overrides(args: &Args) -> Result<Overrides> {
     let mut over = Overrides {
         // (--pos: the world is built around it, and the camera starts there)
-        anchor: args.pos.map(|p| p.to_array()),
+        anchor: args.pos.map(|p| p.as_vec3().to_array()),
         no_far: args.no_far,
         ..Default::default()
     };
@@ -517,16 +555,23 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
     let step = speed / 250.0 * frame as f32;
     let b = base.basis();
     let mut cam = base;
+    // (How far it has moved is worked out in f32, as it was when the
+    // camera was one, and added to where it started in f64: within the
+    // window the world was built in that is the place it was - an f32
+    // sum, rounded as the renderer rounds it - and a thousand kilometres
+    // out it is still a smooth flight, where the sum of two f32 went in
+    // steps of 6 cm.)
+    let mut moved = Vec3::ZERO;
     match name {
-        "strafe" => cam.pos += b.x_axis * step,
+        "strafe" => moved = b.x_axis * step,
         // walking sideways and standing still by turns, 300 frames of
         // each: what it costs to come to rest
         "stopgo" => {
             let walked = (frame / 600) * 300 + (frame % 600).min(300);
-            cam.pos += b.x_axis * (speed / 250.0 * walked as f32);
+            moved = b.x_axis * (speed / 250.0 * walked as f32);
         }
-        "forward" => cam.pos += b.z_axis * step,
-        "rise" => cam.pos += Vec3::Y * step,
+        "forward" => moved = b.z_axis * step,
+        "rise" => moved = Vec3::Y * step,
         "pan" => cam.yaw += 0.3f32.to_radians() * frame as f32,
         // a whip of the mouse: `speed` degrees a frame
         "turn" => cam.yaw += speed.to_radians() * frame as f32,
@@ -540,18 +585,19 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
             let f = frame as f32;
             cam.yaw += 0.6 * (f * 0.05).sin();
             cam.pitch += 0.12 * (f * 0.037).sin();
-            cam.pos += Vec3::Y * step + b.x_axis * step * 0.5;
+            moved = Vec3::Y * step + b.x_axis * step * 0.5;
         }
         "fly" => {
             // forward flight with a slow turn and a gentle weave
             let f = frame as f32;
             cam.yaw += 0.08f32.to_radians() * f;
             cam.pitch += 0.02f32.to_radians() * (f * 0.05).sin();
-            cam.pos += b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
+            moved = b.z_axis * step + b.x_axis * (f * 0.03).sin() * 0.6
                 + Vec3::Y * (f * 0.02).sin() * 0.8;
         }
         other => panic!("unknown path {other} (strafe|stopgo|forward|rise|pan|turn|turnstop|sweep|fly)[:speed]"),
     }
+    cam.pos += moved.as_dvec3();
     cam
 }
 
@@ -1727,7 +1773,7 @@ fn stream_test(
         .map(|t| {
             let a = vec_f64(to);
             (
-                t.source.clone(),
+                t.window(),
                 BuildParams {
                     depth: t.depth,
                     anchor_vox: [0, 1, 2].map(|i| a[i] * t.units_per_m + t.offset[i]),
@@ -2188,7 +2234,9 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
             content: t.source.clone(),
             depth: t.depth,
             units_per_m: t.units_per_m,
-            offset: t.offset,
+            // (as it would be with the tree's corner at its content's
+            // origin: a corner the streamer says is counted from there)
+            offset: [0, 1, 2].map(|a| t.offset[a] + t.corner[a] as f64),
             root: t.root,
             prefabs: t.prefabs.clone(),
         })
@@ -2868,7 +2916,7 @@ fn sheet_truth(
             }
             let to = aim - pos;
             let pitch = to.y.atan2((to.x * to.x + to.z * to.z).sqrt());
-            cams.push((dist, down, Camera { pos, yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
+            cams.push((dist, down, Camera { pos: pos.as_dvec3(), yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
         }
     }
     let only: Option<Vec<usize>> =
@@ -2891,12 +2939,12 @@ fn sheet_truth(
                 log::warn!("a picture taken with the tree still changing after two minutes: its figures are not to be trusted");
                 break;
             }
-            streamer.set_camera(vec_f64(camera.pos));
+            streamer.set_camera(camera.pos.to_array());
             streamer.set_view(vec_f64(camera.basis().z_axis));
             made += 1;
             if made % 4 == 0 {
-                renderer.inner.take_seen(&mut seen);
-                streamer.set_seen(&seen);
+                let drawn_at = renderer.inner.take_seen(&mut seen);
+                streamer.set_seen(&seen, drawn_at);
             }
             let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
             let setup = FrameSetup {
@@ -2909,8 +2957,8 @@ fn sheet_truth(
                 eighth: args.eighth,
                 sixteenth: args.sixteenth,
                 temporal_start: !args.no_ts,
-                eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-                clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+                clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
                 time_s: made as f64 / 250.0,
             };
             let still = writes.is_empty() && streamer.settled();
@@ -2933,8 +2981,8 @@ fn sheet_truth(
                     eighth: args.eighth,
                     sixteenth: args.sixteenth,
                     temporal_start: !args.no_ts,
-                    eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-                    clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+                    eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+                    clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
                     time_s: made as f64 / 250.0,
                 };
                 renderer.render_streamed(gpu, gpu_world, &writes, &setup)?;
@@ -3005,8 +3053,8 @@ fn sheet_truth(
                 if dir.y >= -1e-4 {
                     continue;
                 }
-                let t = (level as f32 - cam.pos.y) / dir.y;
-                let p = cam.pos + dir * t;
+                let t = (level as f32 - cam.pos.y as f32) / dir.y;
+                let p = cam.pos.as_vec3() + dir * t;
                 if ((p.x as f64 - x).powi(2) + (p.z as f64 - z).powi(2)).sqrt() > reach {
                     continue;
                 }
@@ -3118,18 +3166,56 @@ fn main() -> Result<()> {
     if args.probe {
         // grid of ground height / forest density around world center,
         // for choosing camera and tour positions
+        // (about `--pos`, if one is said: the ground is asked wherever
+        // the world goes, and a place a thousand kilometres out is
+        // chosen as one at its middle is. Lakes are where the ground is
+        // under the water's level, which is said; and with it the place
+        // the scene's own start would be looked for from here - the
+        // most forested near 1,350 m - and how far the nearest water is.)
         let near_src = alpine_of(&near_src, "--probe")?;
         let c = world_m as f64 * 0.5;
+        let (cx, cz) = args.pos.map_or((c, c), |p| (p.x as f64, p.z as f64));
+        let level = near_src.water_level();
+        log::info!("about {cx:.0},{cz:.0}: ground height / forest density (%), every 500 m; water stands at {level:.1} m");
         for dz in (-16..=16).step_by(2) {
             let mut row = String::new();
             for dx in (-16..=16).step_by(2) {
-                let (x, z) = (c + dx as f64 * 250.0, c + dz as f64 * 250.0);
+                let (x, z) = (cx + dx as f64 * 250.0, cz + dz as f64 * 250.0);
                 let h = near_src.height_m(x, z, 0.5).0;
                 let d = near_src.forest_density(x, z, h);
                 row.push_str(&format!("{:5.0}/{:3.0} ", h, d * 100.0));
             }
             log::info!("z{:+05}: {}", dz * 250, row);
         }
+        let (mut best, mut wet) = ((cx, cz, f64::MIN), None::<(f64, f64, f64)>);
+        for dz in -14..=14 {
+            for dx in -14..=14 {
+                let (x, z) = (cx + dx as f64 * 220.0, cz + dz as f64 * 220.0);
+                let h = near_src.height_m(x, z, 2.0).0;
+                let score = near_src.forest_density(x, z, h) * 3.0 - (h - 1350.0).abs() / 1500.0;
+                if score > best.2 {
+                    best = (x, z, score);
+                }
+            }
+        }
+        for dz in -40..=40 {
+            for dx in -40..=40 {
+                let (x, z) = (best.0 + dx as f64 * 50.0, best.1 + dz as f64 * 50.0);
+                let far = ((dx * dx + dz * dz) as f64).sqrt() * 50.0;
+                if near_src.height_m(x, z, 2.0).0 < level - 1.0 && wet.is_none_or(|w| far < w.2) {
+                    wet = Some((x, z, far));
+                }
+            }
+        }
+        let y = near_src.height_m(best.0, best.1, 0.1).0 + 24.0;
+        log::info!(
+            "the most forested place near 1,350 m within 3 km: --pos {:.0},{:.1},{:.0} (forest {:.0}%); the nearest water within 2 km of it: {}",
+            best.0,
+            y,
+            best.1,
+            near_src.forest_density(best.0, best.1, y - 24.0) * 100.0,
+            wet.map_or("none".to_string(), |w| format!("{:.0} m off, at {:.0},{:.0}", w.2, w.0, w.1))
+        );
         return Ok(());
     }
 
@@ -3189,26 +3275,27 @@ fn main() -> Result<()> {
             "tour stop: {} (--view-pos {:.1},{:.1},{:.1} --yaw {:.1} --pitch {:.1})",
             stop.caption, stop.pos[0], stop.pos[1], stop.pos[2], stop.yaw_deg, stop.pitch_deg
         );
-        args.view_pos = Some(Vec3::new(stop.pos[0] as f32, stop.pos[1] as f32, stop.pos[2] as f32));
+        args.view_pos = Some(DVec3::from(stop.pos));
         args.yaw_deg = stop.yaw_deg;
         args.pitch_deg = stop.pitch_deg;
     }
     let args = args;
     // where the camera starts: the build anchor unless told otherwise
-    let cam_pos = {
-        let mut p = args.view_pos.unwrap_or(pos);
+    let camera_world_pos = {
+        let mut p = args.view_pos.or(args.pos).unwrap_or_else(|| DVec3::from(scene.start().at));
         if let Some(agl) = args.agl {
-            p.y = height(p.x as f64, p.z as f64, 0.1, "--agl")? as f32 + agl;
+            p.y = height(p.x, p.z, 0.1, "--agl")? + agl as f64;
         }
         if args.vista {
             if let Some(view) = vista.filter(|_| args.view_pos.is_none()) {
-                p = Vec3::from(view.at.map(|x| x as f32));
+                p = DVec3::from(view.at);
             } else {
-                p.y = height(p.x as f64, p.z as f64, 0.1, "--vista")? as f32 + VISTA_AGL_M;
+                p.y = height(p.x, p.z, 0.1, "--vista")? + VISTA_AGL_M as f64;
             }
         }
         p
     };
+    let cam_pos = camera_world_pos.as_vec3();
 
     // The world at full detail, if the cache has it. If it has not, and a
     // person is waiting rather than a measurement: one built `quick_bias`
@@ -3383,6 +3470,15 @@ fn main() -> Result<()> {
         hysteresis: args.exact_stream.then_some(1.0),
     });
     drop(world);
+    // The trees are windows on the world, and follow the camera where
+    // that is asked for (`--follow`), of a scene whose world has no edge
+    // (`Scene::follows`). What draws them takes where each stands with
+    // the streamer's packets (`TraceRenderer::take_window`).
+    if scene.follows() && args.follow {
+        for tree in 0..1 + far_root.is_some() as usize {
+            streamer.follow(tree, true);
+        }
+    }
     let streaming = !args.no_stream;
 
     #[cfg(debug_assertions)]
@@ -3452,7 +3548,7 @@ fn main() -> Result<()> {
                 sheet_liquid,
                 env,
                 light_budget: args.light_budget,
-                spawn: cam_pos,
+                spawn: camera_world_pos,
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
             },
@@ -3715,33 +3811,27 @@ fn main() -> Result<()> {
     }
 
     let cam = Camera {
-        pos: cam_pos,
+        pos: camera_world_pos,
         yaw: args.yaw_deg.to_radians(),
         pitch: args.pitch_deg.to_radians(),
         fov_y,
     };
     // diagnostic: LV_REPLAY=file renders the exact cameras a viewer run
-    // recorded (hex f32 bits: pos xyz, yaw, pitch, clearance per line)
+    // recorded (hex bits: pos xyz in f64, then yaw, pitch and clearance
+    // in f32, per line)
     let replay: Vec<(Camera, f32)> = std::env::var("LV_REPLAY")
         .ok()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|t| {
             t.lines()
                 .filter_map(|l| {
-                    let v: Vec<f32> = l
-                        .split_whitespace()
-                        .filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits))
-                        .collect();
-                    (v.len() == 6).then(|| {
-                        (
-                            Camera {
-                                pos: Vec3::new(v[0], v[1], v[2]),
-                                yaw: v[3],
-                                pitch: v[4],
-                                fov_y,
-                            },
-                            v[5],
-                        )
+                    let words: Vec<&str> = l.split_whitespace().collect();
+                    let at: Vec<f64> =
+                        words.iter().take(3).filter_map(|h| u64::from_str_radix(h, 16).ok().map(f64::from_bits)).collect();
+                    let v: Vec<f32> =
+                        words.iter().skip(3).filter_map(|h| u32::from_str_radix(h, 16).ok().map(f32::from_bits)).collect();
+                    (at.len() == 3 && v.len() == 3).then(|| {
+                        (Camera { pos: glam::DVec3::new(at[0], at[1], at[2]), yaw: v[0], pitch: v[1], fov_y }, v[2])
                     })
                 })
                 .collect()
@@ -3758,8 +3848,8 @@ fn main() -> Result<()> {
                 eighth: args.eighth,
         sixteenth: args.sixteenth,
         temporal_start: !args.no_ts,
-        eye_submerged: streamer.submerged(vec_f64(camera.pos / VOXEL_SIZE_M)),
-        clearance_vox: streamer.clearance_vox(vec_f64(camera.pos / VOXEL_SIZE_M)),
+        eye_submerged: streamer.submerged((camera.pos / VOXEL_SIZE_M as f64).to_array()),
+        clearance_vox: streamer.clearance_vox((camera.pos / VOXEL_SIZE_M as f64).to_array()),
         // (a frame is 1/250 s: the same run draws the same particles)
         time_s: {
             frames_set_up.set(frames_set_up.get() + 1);
@@ -3946,7 +4036,43 @@ fn main() -> Result<()> {
             let n: Vec<u32> = v.split(',').filter_map(|c| c.parse().ok()).collect();
             (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]])
         });
+        // (`--path bench`: where its f32 steps are counted from)
+        let bench_from = glam::DVec3::from(world_info.corners[0].map(|c| c as f64 * VOXEL_SIZE_M as f64));
+        // (`--shift-at`: the frames each forced move's packet was applied
+        // in, and - from a dozen frames before the first - how far each
+        // frame is from the one before it)
+        let watch_from = args.shift_at.iter().map(|s| s.0).min().map(|f| f.saturating_sub(12)).or(args.watch.map(|w| w.0));
+        // (... to sixty frames past the last: a picture read back every
+        // frame is forty milliseconds of each)
+        let watch_upto = args.shift_at.iter().map(|s| s.0).max().map_or(args.watch.map_or(0, |w| w.1), |f| f + 60);
+        if args.settle_first && streaming {
+            // For frame-for-frame captures, both runs must finish warm-up
+            // at the same simulation tick even if their streamers land
+            // the last work at different times.
+            let fixed = std::env::var("LV_SETTLE_FRAMES").ok()
+                .map(|value| value.parse::<u32>()).transpose()
+                .context("LV_SETTLE_FRAMES must be a positive frame count")?;
+            anyhow::ensure!(fixed != Some(0), "LV_SETTLE_FRAMES must be positive");
+            let mut held = 0u32;
+            let limit = fixed.unwrap_or(60_000);
+            while held < limit {
+                frame(&mut live, &mut renderer, camera)?;
+                held += 1;
+                if fixed.is_none() && held % 3000 == 0 && live.streamer().settled() {
+                    break;
+                }
+            }
+            anyhow::ensure!(live.streamer().settled(), "streamer still busy after {held} warm-up frames");
+            log::info!("--settle-first: the streamer caught up with the first view in {held} frames");
+        }
+        let mut watched: Option<Vec<u8>> = None;
+        let mut moved_at: Vec<u32> = Vec::new();
         for i in 0..args.frames.max(1) {
+            for (_, by, tree) in args.shift_at.iter().filter(|s| s.0 == i) {
+                log::info!("frame {i}: tree {tree}'s window asked to move {by:?} shift cells");
+                live.streamer().shift(*tree, *by);
+            }
+            let corners_before = renderer.inner.corners();
             if let Some(p) = &args.path {
                 if let Some(speed) = p.strip_prefix("bench:") {
                     // The viewer's benchmark flight: forward with a slow
@@ -3963,15 +4089,23 @@ fn main() -> Result<()> {
                     camera.yaw = cam.yaw + flight.weave_rad * (t * 0.17).sin();
                     let (sy, cy) = camera.yaw.sin_cos();
                     let heading = Vec3::new(cy, 0.0, sy);
-                    camera.pos += heading * speed * step;
-                    let q = camera.pos;
-                    let mut g = height(q.x as f64, q.z as f64, 1.0, "--path bench")?;
+                    // (Each frame's place is the last one's and a step,
+                    // rounded to f32 as it was when the camera was one:
+                    // the flight this is measured against is that one,
+                    // frame for frame. In f32 from where the detailed
+                    // tree was built, which at the scene's own start is
+                    // the world's origin, as it was - and a thousand
+                    // kilometres out is still a step of millimetres.)
+                    let mut at = (camera.pos - bench_from).as_vec3();
+                    at += heading * speed * step;
+                    let q = at;
+                    let mut g = height(q.x as f64 + bench_from.x, q.z as f64 + bench_from.z, 1.0, "--path bench")?;
                     for ahead in flight.look_ahead_m {
                         let a = q + heading * ahead;
-                        g = g.max(height(a.x as f64, a.z as f64, 1.0, "--path bench")?);
+                        g = g.max(height(a.x as f64 + bench_from.x, a.z as f64 + bench_from.z, 1.0, "--path bench")?);
                     }
-                    camera.pos.y +=
-                        (g as f32 + flight.over_ground_m - camera.pos.y) * (step * 1.5).min(1.0);
+                    at.y += ((g - bench_from.y) as f32 + flight.over_ground_m - at.y) * (step * 1.5).min(1.0);
+                    camera.pos = bench_from + at.as_dvec3();
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);
@@ -3988,6 +4122,42 @@ fn main() -> Result<()> {
             }
             times.push(frame(&mut live, &mut renderer, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
+            let corners = renderer.inner.corners();
+            if corners != corners_before {
+                moved_at.push(i);
+                log::info!(
+                    "frame {i}: a window's move applied: the trees' corners {:?} (shift cells: {:?}, {:?}); the frame {:.2} ms of the GPU, {:.2} ms by the clock",
+                    corners,
+                    corners[0].map(|c| c / (world_info.root_size_vox as i64 / 16).max(1)),
+                    corners[1].map(|c| c / (world_info.far_size as i64 / 16).max(1)),
+                    times.last().unwrap().total(),
+                    walls.last().unwrap()
+                );
+            }
+            if watch_from.is_some_and(|from| i >= from && i <= watch_upto) {
+                let px = renderer.read_pixels(&gpu)?;
+                if let Some(before) = &watched {
+                    let n = (args.width * args.height) as f64;
+                    let (mut sum, mut over, mut most) = (0u64, 0u64, 0u8);
+                    for (a, b) in before.chunks_exact(4).zip(px.chunks_exact(4)) {
+                        let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+                        sum += d as u64;
+                        over += (d > 8) as u64;
+                        most = most.max(d);
+                    }
+                    // (at rest N: the frame was drawn as the Nth with
+                    // neither the camera moved nor the world edited
+                    // within sight; 0: as one in which either was)
+                    log::info!(
+                        "frame {i} against the one before: mean {:.4}/255, {:.4}% of pixels beyond 8, most {most}, at rest {}{}",
+                        sum as f64 / n,
+                        over as f64 * 100.0 / n,
+                        renderer.inner.at_rest(),
+                        if corners != corners_before { "  <- the move" } else { "" }
+                    );
+                }
+                watched = Some(px);
+            }
             if let Some((prefix, every, from)) = &seq {
                 if i >= *from && (i - *from) % *every == 0 {
                     let px = renderer.read_pixels(&gpu)?;
@@ -4035,10 +4205,28 @@ fn main() -> Result<()> {
                     / 1000.0,
             );
         }
+        for &at in &moved_at {
+            // (a window's move in a flight: its frame and the ten after,
+            // against the flight's own slowest hundredth)
+            let mut all: Vec<f64> = times.iter().map(|t| t.total()).collect();
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p99 = all[(all.len() * 99 / 100).min(all.len() - 1)];
+            let mut by_clock = walls.clone();
+            by_clock.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let clock99 = by_clock[(by_clock.len() * 99 / 100).min(by_clock.len() - 1)];
+            let upto = (at as usize + 11).min(times.len());
+            let span: Vec<String> = times[at as usize..upto].iter().map(|t| format!("{:.2}", t.total())).collect();
+            let clock: Vec<String> = walls[at as usize..upto].iter().map(|w| format!("{w:.2}")).collect();
+            log::info!(
+                "the move applied in frame {at}: that frame and the ten after, ms of the GPU: {}; by the clock: {}; the run's slowest hundredth is from {p99:.2} ms of the GPU, {clock99:.2} ms by the clock",
+                span.join(" "),
+                clock.join(" ")
+            );
+        }
         if args.path.is_some() && streaming {
             // how far behind the LOD ran while the camera moved
             let secs = t_path.elapsed().as_secs_f32();
-            let moved = (camera.pos - cam.pos).length();
+            let moved = (camera.pos - cam.pos).length() as f32;
             let mut w = worst_px[worst_px.len() / 4..].to_vec();
             w.sort_by(|a, b| a.partial_cmp(b).unwrap());
             log::info!(

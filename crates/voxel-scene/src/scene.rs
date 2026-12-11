@@ -43,7 +43,8 @@ use voxel_engine::effects::Effects;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::renderer::WorldInfo;
 use voxel_engine::source::VoxelSource;
-use voxel_engine::stream::TreeDesc;
+use voxel_engine::stream::{follow_by, TreeDesc};
+use voxel_engine::window::Windowed;
 use voxel_engine::world::{BuildParams, World};
 
 /// How the voxels are to be built.
@@ -869,16 +870,55 @@ impl Scene {
     }
 
     /// Where the detailed tree's corner stands in the far one, in the
-    /// far tree's voxels.
+    /// far tree's voxels, with both trees' corners at the world's origin.
     fn far_offset(&self) -> Option<f64> {
         far_offset(&self.world)
+    }
+
+    /// Do the trees' windows follow the camera? A world with no `bounds`
+    /// has no edge: its trees are windows on it, moved as the camera
+    /// goes (`Streamer::follow`). One that says where it ends is all
+    /// inside the window it was built in, and that never moves.
+    pub fn follows(&self) -> bool {
+        self.world.bounds.is_none()
+    }
+
+    /// Where the trees are built: each one's corner, in its own voxels -
+    /// the detailed tree's, the far one's (zero if there is none). The
+    /// corner a window that had followed the camera from the world's
+    /// origin to [`Scene::anchor`] would stand at
+    /// (`voxel_engine::stream::follow_by`), so that a scene which starts
+    /// a thousand kilometres out starts with its windows about it, and
+    /// none is moved as it begins. Where the anchor is within the
+    /// window at the origin's reach - the alpine scene's start is -
+    /// that is the origin's corner, and the worlds built there are the
+    /// ones that always were.
+    pub fn corners(&self) -> [[i64; 3]; 2] {
+        if !self.follows() {
+            return [[0; 3]; 2];
+        }
+        let pos = self.anchor().map(|m| m as f64);
+        let at = |units_per_m: f64, offset: f64, depth: u32| {
+            let size = 4i64.pow(depth);
+            let by = follow_by([pos[0] * units_per_m + offset, pos[1] * units_per_m, pos[2] * units_per_m + offset], size, units_per_m);
+            by.map(|cells| cells as i64 * (size / 16))
+        };
+        let near = at(1.0 / self.world.voxel_m, 0.0, self.world.depth);
+        let far = match (&self.world.far, self.far_offset()) {
+            (Some(far), Some(offset)) => at(1.0 / far.voxel_m, offset, far.depth),
+            _ => [0; 3],
+        };
+        [near, far]
     }
 
     /// Where the tree `what` ("near", "far") built to `angle` is kept.
     fn slot(&self, opt: &OpenOptions, what: &str, angle: f64) -> Slot {
         let ask = TagAsk { far: what == "far", gen_angle: angle, anchor: self.anchor(), far_offset: self.far_offset().unwrap_or(0.0) };
+        let corner = self.corners()[(what == "far") as usize];
         if let Some(asked) = self.legacy_cache_tag.and_then(|tag| tag(&self.stage, &ask)) {
-            return Slot::Tag(asked);
+            // (a tree built at the world's origin is kept as it always
+            // was; one built at another corner says which)
+            return Slot::Tag(if corner == [0; 3] { asked } else { format!("{asked} corner {},{},{}", corner[0], corner[1], corner[2]) });
         }
         let key = self.cache_key(what, angle);
         // (a folder to a scene, so that one scene's worlds do not push
@@ -896,13 +936,20 @@ impl Scene {
 
     /// What a built tree of this scene is keyed by: what decides its
     /// voxels ([`Stage::procedural_hash`]) and what the build is asked -
-    /// which tree, around where, how finely.
+    /// which tree, around where, how finely, and with its corner where
+    /// ([`Scene::corners`]: said only when that is not the world's
+    /// origin, so that a tree built there keeps the key it had).
     pub fn cache_key(&self, what: &str, gen_angle: f64) -> u64 {
         let mut h = KeyHasher::new();
         h.u64(self.stage.procedural_hash);
         h.str(what);
         h.value(&self.anchor());
         h.value(&gen_angle);
+        let corner = self.corners()[(what == "far") as usize];
+        if corner != [0; 3] {
+            h.str("corner");
+            h.value(&corner);
+        }
         h.finish()
     }
 
@@ -932,12 +979,20 @@ impl Scene {
                 _ => None,
             }
         };
+        // Where each tree is built: a window on the world with its
+        // corner here ([`Scene::corners`]). The builder works in the
+        // tree's own coordinates and asks its content through the
+        // window; at the world's origin the window is the content.
+        let corners = self.corners();
+        let windowed = |content: &Arc<dyn VoxelSource + Send + Sync>, corner: [i64; 3]| -> Arc<dyn VoxelSource + Send + Sync> {
+            if corner == [0; 3] { content.clone() } else { Arc::new(Windowed::new(content.clone(), corner)) }
+        };
         let near_params = |angle: f64| BuildParams {
             depth: world_def.depth,
             anchor_vox: [
-                pos[0] as f64 / world_def.voxel_m,
-                pos[1] as f64 / world_def.voxel_m,
-                pos[2] as f64 / world_def.voxel_m,
+                pos[0] as f64 / world_def.voxel_m - corners[0][0] as f64,
+                pos[1] as f64 / world_def.voxel_m - corners[0][1] as f64,
+                pos[2] as f64 / world_def.voxel_m - corners[0][2] as f64,
             ],
             gen_angle: angle,
             prefabs: None,
@@ -945,6 +1000,7 @@ impl Scene {
         // The tree, the simulation and everything else that reads the
         // world read it through the voxels that have been changed since.
         let world_src: Arc<dyn VoxelSource + Send + Sync> = near.edits.clone();
+        let near_window = windowed(&world_src, corners[0]);
         let mut world = match load_cached(&self.slot(opt, "near", gen_angle), "near") {
             Some(w) => w,
             None => match quick("near") {
@@ -953,15 +1009,15 @@ impl Scene {
                         kind: "near",
                         asked: full,
                         instead_of: Some(coarse.clone()),
-                        source: world_src.clone(),
+                        source: near_window.clone(),
                         params: near_params(gen_angle),
                     });
-                    cached_world(&Slot::Tag(coarse), "near", world_src.as_ref(), &near_params(quick_angle), registry)?
+                    cached_world(&Slot::Tag(coarse), "near", near_window.as_ref(), &near_params(quick_angle), registry)?
                 }
                 None => cached_world(
                     &self.slot(opt, "near", gen_angle),
                     "near",
-                    world_src.as_ref(),
+                    near_window.as_ref(),
                     &near_params(gen_angle),
                     registry,
                 )?,
@@ -977,8 +1033,9 @@ impl Scene {
             root: 0,
             depth: world_def.depth,
             source: world_src.clone(),
+            corner: corners[0],
             units_per_m: 1.0 / world_def.voxel_m,
-            offset: [0.0; 3],
+            offset: corners[0].map(|c| -(c as f64)),
             prefabs: world.prefabs.clone(),
         }];
 
@@ -986,6 +1043,7 @@ impl Scene {
         // fine ones they summarise, so leave room for the streamer coarsening.
         let near_top_vox = world.top_vox() as f32 + 2048.0;
         let mut far_top = 0.0;
+        let (mut far_size, mut far_origin) = (0.0, [0.0; 3]);
         let mut far_root = None;
         // Far field: the same generator at the far tree's voxels, the
         // detailed tree centred inside it; rays continue there once the
@@ -995,12 +1053,13 @@ impl Scene {
                 let far_m = far_def.voxel_m;
                 let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
                 let far_src = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
+                let far_window = windowed(&far_src, corners[1]);
                 let far_params = |angle: f64| BuildParams {
                     depth: far_def.depth,
                     anchor_vox: [
-                        pos[0] as f64 / far_m + far_offset,
-                        pos[1] as f64 / far_m,
-                        pos[2] as f64 / far_m + far_offset,
+                        pos[0] as f64 / far_m + far_offset - corners[1][0] as f64,
+                        pos[1] as f64 / far_m - corners[1][1] as f64,
+                        pos[2] as f64 / far_m + far_offset - corners[1][2] as f64,
                     ],
                     gen_angle: angle,
                     prefabs: None,
@@ -1015,15 +1074,15 @@ impl Scene {
                                 kind: "far",
                                 asked: full,
                                 instead_of: Some(coarse.clone()),
-                                source: far_src.clone(),
+                                source: far_window.clone(),
                                 params: far_params(gen_angle),
                             });
-                            cached_world(&Slot::Tag(coarse), "far", far_src.as_ref(), &far_params(quick_angle), registry)?
+                            cached_world(&Slot::Tag(coarse), "far", far_window.as_ref(), &far_params(quick_angle), registry)?
                         }
                         None => cached_world(
                             &self.slot(opt, "far", gen_angle),
                             "far",
-                            far_src.as_ref(),
+                            far_window.as_ref(),
                             &far_params(gen_angle),
                             registry,
                         )?,
@@ -1038,24 +1097,27 @@ impl Scene {
                     root: idx,
                     depth: far_def.depth,
                     source: far_src,
+                    corner: corners[1],
                     units_per_m: 1.0 / far_m,
-                    offset: [far_offset, 0.0, far_offset],
+                    offset: [far_offset - corners[1][0] as f64, -(corners[1][1] as f64), far_offset - corners[1][2] as f64],
                     prefabs: None,
                 });
-                [
-                    f32::from_bits(idx),
-                    far_offset as f32,
-                    (far_m / world_def.voxel_m) as f32,
-                    1.0,
-                ]
+                far_size = 4f32.powi(far_def.depth as i32);
+                far_origin = [far_offset, 0.0, far_offset];
+                [f32::from_bits(idx), 0.0, (far_m / world_def.voxel_m) as f32, 1.0]
             }
             _ => [0.0; 4],
         };
         let info = WorldInfo {
             root_size_vox: world.root_size_vox as f32,
             far,
+            far_size,
+            far_origin,
             near_top_vox,
             far_top,
+            // (the room left over each tree's content, above)
+            top_room: [2048.0, 64.0],
+            corners,
         };
         Ok(Built { world, trees, far_root, info, room, deferred })
     }

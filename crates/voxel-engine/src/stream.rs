@@ -59,21 +59,35 @@ pub struct TreeDesc {
     pub root: u32,
     /// The root covers `4^depth` tree units per axis.
     pub depth: u32,
-    /// What is in the tree, asked in the tree's own coordinates as it is
-    /// handed to the streamer. (The streamer keeps it behind a
-    /// [`Windowed`], and asks it that much further on for every shift
-    /// cell it has moved the tree since.)
+    /// What is in the tree: its content, asked in the content's own
+    /// coordinates, in which the tree is a window with its corner at
+    /// `corner`. (The streamer keeps it behind a [`Windowed`] at that
+    /// corner, and at each corner it moves the tree to.)
     pub source: Arc<dyn VoxelSource + Send + Sync>,
+    /// Where the tree's window stands as it is handed over: its corner
+    /// in `source`'s coordinates (the tree's units), a whole number of
+    /// shift cells. The tree's own place `p` is the content's
+    /// `p + corner`. (Zero for a tree built where its content begins,
+    /// as every tree was before windows moved.)
+    pub corner: [i64; 3],
     /// Tree units per meter (16 for 6.25 cm voxels).
     pub units_per_m: f64,
-    /// Tree coordinates of the world origin. (As the tree is handed
-    /// over; a tree the streamer has moved has it less its corner.)
+    /// Tree coordinates of the world origin, as the tree is handed over
+    /// - at `corner`. (A tree the streamer has moved has it less how far
+    /// its corner has gone.)
     pub offset: [f64; 3],
     /// Shared subtrees this tree links to (see `PrefabTable`).
     pub prefabs: Option<Arc<PrefabTable>>,
 }
 
 impl TreeDesc {
+    /// The tree's content as the tree itself asks it: in the tree's own
+    /// coordinates, through the window it is handed over as (`corner`).
+    /// What a fresh build of the same tree is to be made from.
+    pub fn window(&self) -> Arc<dyn VoxelSource + Send + Sync> {
+        if self.corner == [0; 3] { self.source.clone() } else { Arc::new(Windowed::new(self.source.clone(), self.corner)) }
+    }
+
     fn anchor(&self, cam_m: [f64; 3]) -> [f64; 3] {
         [0, 1, 2].map(|a| cam_m[a] * self.units_per_m + self.offset[a])
     }
@@ -107,6 +121,24 @@ pub struct Packet {
     /// with the corner it had before is the world a shift cell out of
     /// place.
     pub corners: Option<Vec<[i64; 3]>>,
+    /// Some: the streamer has built something that stands higher than
+    /// anything it had built before - among this packet's bytes, or
+    /// those of the packets that follow it from the same pass. Each
+    /// tree's highest such, as a height of the world in the tree's own
+    /// units (its corner's with it), in the order of `StreamInit::trees`
+    /// (`i64::MIN`: nothing yet). Whoever draws the trees cuts its rays
+    /// off above their content, and has to know when that is higher than
+    /// it was (`TraceRenderer::take_window`).
+    pub tops: Option<Vec<i64>>,
+    /// How near the camera the nearest thing is that this packet's pass
+    /// changed in the detailed tree (that tree's units, from where the
+    /// camera was when the pass was taken in) - or 0, for a pass that
+    /// changed anything of another tree, and for whatever is not known
+    /// to be far. What draws the trees looks into the detailed one only
+    /// as far as the far one takes over, and a change beyond that is no
+    /// change to its picture: it need not take a frame at rest for one
+    /// in which the world was edited (`TraceRenderer::take_window`).
+    pub nearest: f32,
 }
 
 /// Largest packet: a frame takes whole packets, so this is the grain of
@@ -203,6 +235,8 @@ impl Packer {
             blob: std::mem::take(&mut self.blob),
             regions: Default::default(),
             corners: None,
+            tops: None,
+            nearest: 0.0,
         };
         for t in 0..3 {
             p.regions[t] = std::mem::take(&mut self.spans[t])
@@ -903,18 +937,21 @@ struct Shared {
     /// Unit view direction, if the application gives one.
     view: Mutex<Option<[f64; 3]>>,
     /// Cells rays have met too coarse since the worker last looked (see
-    /// `Streamer::set_seen`), as the renderer packs them.
-    seen: Mutex<Vec<[u32; 2]>>,
+    /// `Streamer::set_seen`), as the renderer packs them - and, for
+    /// each lot of them, from which cell on it is and the corners the
+    /// trees were drawn at when rays met them.
+    seen: Mutex<(Vec<[u32; 2]>, Vec<(usize, [[i64; 3]; 2])>)>,
     /// Boxes of a tree's voxels whose content has changed since the
     /// worker last looked (`Streamer::rebuild`): the tree, both corners
     /// - as they were said, in the world's coordinates: the worker turns
     /// them into the tree's with the corner the tree has when it takes
     /// them, which the caller cannot know.
     edits: Mutex<Vec<(u8, [i64; 3], [i64; 3])>>,
-    /// Each tree's corner (its own units): how far its window has been
-    /// moved since it was handed over. Changed only while `nodes` is
-    /// held for writing, so whoever holds `nodes` reads the corner of
-    /// the tree it sees.
+    /// Each tree's corner (its own units, in its content's coordinates):
+    /// where its window stands - where it was handed over
+    /// (`TreeDesc::corner`), and as far on as it has been moved since.
+    /// Changed only while `nodes` is held for writing, so whoever holds
+    /// `nodes` reads the corner of the tree it sees.
     corners: Vec<[AtomicI64; 3]>,
     /// Shifts asked for and not yet made (`Streamer::shift`): the tree,
     /// and how many shift cells on each axis.
@@ -973,14 +1010,17 @@ impl Streamer {
     pub fn new(init: StreamInit) -> Self {
         let near_root_size = init.trees[0].size() as u64;
         // Each tree's content goes behind a window with its corner where
-        // the tree was built: nothing has moved, and it answers as the
-        // content itself does. From here on the trees' sources are these.
+        // the tree was built. From here on the trees' sources are these.
         let content: Vec<Arc<dyn VoxelSource + Send + Sync>> = init.trees.iter().map(|t| t.source.clone()).collect();
-        let offsets: Vec<[f64; 3]> = init.trees.iter().map(|t| t.offset).collect();
+        // (where the world's origin would be in each tree with its
+        // corner at its content's origin: a tree at any corner has it
+        // that much less)
+        let offsets: Vec<[f64; 3]> = init.trees.iter().map(|t| [0, 1, 2].map(|a| t.offset[a] + t.corner[a] as f64)).collect();
+        let built_at: Vec<[i64; 3]> = init.trees.iter().map(|t| t.corner).collect();
         let trees: Vec<TreeDesc> = init
             .trees
             .into_iter()
-            .map(|t| TreeDesc { source: Arc::new(Windowed::new(t.source.clone(), [0; 3])), ..t })
+            .map(|t| TreeDesc { source: Arc::new(Windowed::new(t.source.clone(), t.corner)), ..t })
             .collect();
         let mut nodes = init.nodes;
         let used = nodes.len() as u32;
@@ -993,9 +1033,9 @@ impl Streamer {
             motion: Mutex::new(Motion::default()),
             submerged: AtomicBool::new(false),
             view: Mutex::new(None),
-            seen: Mutex::new(Vec::new()),
+            seen: Mutex::new((Vec::new(), Vec::new())),
             edits: Mutex::new(Vec::new()),
-            corners: trees.iter().map(|_| Default::default()).collect(),
+            corners: built_at.iter().map(|c| c.map(AtomicI64::new)).collect(),
             shifts: Mutex::new(VecDeque::new()),
             follow: trees.iter().map(|_| AtomicBool::new(false)).collect(),
             cam_gen: AtomicU64::new(0),
@@ -1021,7 +1061,8 @@ impl Streamer {
             mat_alloc: MatAlloc::new(init.mats_used, init.mat_cap),
             lists: Default::default(),
             mats_per_node: init.mat_cap as f64 / init.node_cap as f64,
-            corners: vec![[0; 3]; trees.len()],
+            tops: vec![i64::MIN; trees.len()],
+            corners: built_at,
             content,
             offsets,
             trees: Arc::new(trees),
@@ -1116,7 +1157,15 @@ impl Streamer {
     /// those blocks go first: what is on screen and wrong, before what
     /// is behind a hill, or would be on screen if the trees in front of
     /// it were not.
-    pub fn set_seen(&self, cells: &[[u32; 2]]) {
+    ///
+    /// `drawn_at`: the corner each tree had in the frame whose rays met
+    /// them (what `take_seen` returns: the detailed tree's, the far
+    /// one's). They are cells of the trees as that frame drew them, two
+    /// frames ago and as many packets behind what the streamer's own
+    /// trees are by now: a window moved since has every one of them a
+    /// shift cell from where it says, and the streamer puts them where
+    /// they are.
+    pub fn set_seen(&self, cells: &[[u32; 2]], drawn_at: [[i64; 3]; 2]) {
         if cells.is_empty() {
             return;
         }
@@ -1126,10 +1175,13 @@ impl Streamer {
         let mut seen = self.shared.seen.lock().unwrap();
         // (a pass of the worker takes them; if it is long in coming, the
         // oldest are of no more use)
-        if seen.len() > 1 << 19 {
-            seen.clear();
+        if seen.0.len() > 1 << 19 {
+            seen.0.clear();
+            seen.1.clear();
         }
-        seen.extend_from_slice(cells);
+        let from = seen.0.len();
+        seen.1.push((from, drawn_at));
+        seen.0.extend_from_slice(cells);
     }
 
     /// Tell the streamer which way the camera looks (a unit vector).
@@ -1185,11 +1237,11 @@ impl Streamer {
     /// between may be of either world, and is put right by this.
     ///
     /// The voxels are said as the tree's source is asked about them: in
-    /// the coordinates the tree was handed over with, which for the
-    /// detailed tree are the world's. Where the tree's window is now is
-    /// the streamer's to know (a box outside it is no part of the tree,
-    /// and nothing is done for it: it is built from the source as it
-    /// then is when the window comes to hold it).
+    /// its content's coordinates, which for the detailed tree are the
+    /// world's. Where the tree's window is now is the streamer's to
+    /// know (a box outside it is no part of the tree, and nothing is
+    /// done for it: it is built from the source as it then is when the
+    /// window comes to hold it).
     pub fn rebuild(&self, tree: usize, lo: [i64; 3], hi: [i64; 3]) {
         self.shared.edits.lock().unwrap().push((tree as u8, lo, hi));
         // (not settled until a plan has seen it)
@@ -1218,7 +1270,7 @@ impl Streamer {
     /// it has been done and what it asked to be built is in the tree.
     ///
     /// For tests, and for whoever places a window by its own rule: a
-    /// tree that is to keep the camera in its middle is told so once
+    /// tree that is to go where the camera goes is told so once
     /// (`follow`).
     pub fn shift(&self, tree: usize, by: [i32; 3]) {
         assert!(tree < self.shared.follow.len(), "the streamer has no tree {tree}");
@@ -1229,9 +1281,9 @@ impl Streamer {
     }
 
     /// Let tree `tree`'s window follow the camera, or hold it where it
-    /// is: when the camera is more than `FOLLOW_PAST` of a shift cell
-    /// from the middle of the window on an axis, the streamer moves the
-    /// window to have it in the middle cell again.
+    /// is: the streamer moves the window when the camera has gone as
+    /// far from its middle, or come as near its top or bottom, as
+    /// [`follow_by`] says.
     ///
     /// Off until asked for, for every tree. Whoever draws a tree must
     /// take its corner with the bytes (`Packet::corners`); a renderer
@@ -1245,10 +1297,11 @@ impl Streamer {
         self.shared.idle.store(false, Ordering::Relaxed);
     }
 
-    /// Where tree `tree`'s window is: its corner, in the tree's units,
-    /// counted from where the tree was handed over - as the streamer's
-    /// own copy of the tree has it now. (What has been drained and drawn
-    /// has the corner of the last shift among the packets applied.)
+    /// Where tree `tree`'s window is: its corner, in the tree's units
+    /// and its content's coordinates (`TreeDesc::corner`, and as far on
+    /// as the window has been moved) - as the streamer's own copy of
+    /// the tree has it now. (What has been drained and drawn has the
+    /// corner of the last shift among the packets applied.)
     pub fn corner(&self, tree: usize) -> [i64; 3] {
         self.shared.corner(tree)
     }
@@ -1937,12 +1990,14 @@ struct Worker {
     /// where the window is now. Made anew by a shift, whole - the
     /// generation threads hold the one they were sent off with.
     trees: Arc<Vec<TreeDesc>>,
-    /// Each tree's corner (its own units), ...
+    /// Each tree's corner (its own units, in its content's
+    /// coordinates), ...
     corners: Vec<[i64; 3]>,
-    /// ... its content as it was handed over, asked in the coordinates
-    /// it was handed over with, ...
+    /// ... its content, asked in its own coordinates, ...
     content: Vec<Arc<dyn VoxelSource + Send + Sync>>,
-    /// ... and its offset then.
+    /// ... and where the world's origin would be in the tree with its
+    /// corner at its content's origin: a tree's offset is this less its
+    /// corner.
     offsets: Vec<[f64; 3]>,
     registry: Arc<MaterialRegistry>,
     gen_angle: f64,
@@ -2054,23 +2109,110 @@ struct Worker {
     last_walk: std::time::Instant,
     /// To the thread that packs writes into GPU packets (see `run`):
     /// writes in the order they were applied, and - for a shift's, which
-    /// are to be one packet - the trees' corners once they are.
-    pack_tx: Option<std::sync::mpsc::Sender<(Vec<Write>, Option<Vec<[i64; 3]>>)>>,
+    /// are to be one packet - the trees' corners once they are; or, for
+    /// a pass that built something higher than anything before it, the
+    /// trees' tops (`Packet::tops`).
+    pack_tx: Option<std::sync::mpsc::Sender<Packing>>,
+    /// The highest anything built into each tree since it was handed
+    /// over has reached: a height of the world, in the tree's units
+    /// (`i64::MIN`: nothing built yet). See `Packet::tops`.
+    tops: Vec<i64>,
+}
+
+/// What the packing thread is sent: a pass's writes, a shift's corners
+/// with them, a pass's new tops, and how near the camera the pass came
+/// (`Packet::nearest`).
+type Packing = (Vec<Write>, Option<Vec<[i64; 3]>>, Option<Vec<i64>>, f32);
+
+/// How high the content of a built region reaches, from the region's
+/// floor, in its own units: `size` is the region's edge.
+fn top_of(node: &BNode, size: i64) -> i64 {
+    // highest y layer with any cell (bit = x + 4y + 16z)
+    const LAYER0: u64 = 0x000F_000F_000F_000F;
+    let cell = size / 4;
+    let layer = |mask: u64| (0..4i64).rev().find(|cy| mask & (LAYER0 << (cy * 4)) != 0);
+    match node {
+        BNode::Homog { .. } | BNode::Shared { .. } => size,
+        BNode::Leaf { mask, .. } => layer(*mask).map_or(0, |cy| (cy + 1) * cell),
+        BNode::Inner { mask, children, .. } => {
+            let Some(cy) = layer(*mask) else { return 0 };
+            let mut best = 0;
+            let mut rank = 0;
+            for bit in 0..64 {
+                if mask & (1u64 << bit) == 0 {
+                    continue;
+                }
+                if (bit >> 2) & 3 == cy {
+                    best = best.max(top_of(&children[rank], cell));
+                }
+                rank += 1;
+            }
+            cy * cell + best
+        }
+    }
 }
 
 /// How far from the middle of its window, in shift cells, the camera goes
-/// on an axis before a window that follows it is moved: half a cell, and
-/// a sixteenth.
+/// on x or z before a window that follows it is moved: three quarters
+/// of a cell.
 ///
-/// (Half a cell is the design's rule, and by itself has a camera that
-/// stands at the line move the window with every step it takes across
-/// it: moved one cell at half a cell out, the camera is half a cell out
-/// on the other side. Each move is a slab of the tree given up, one built
-/// and a plan of everything from scratch. With the sixteenth it has to
-/// come back an eighth of a cell - 512 m, for the detailed tree - before
-/// the window comes back with it. The camera is then never nearer the
-/// window's edge than 30.5 km where half a cell alone keeps it 30.7.)
-const FOLLOW_PAST: f64 = 0.5 + 1.0 / 16.0;
+/// (Half a cell is the design's first rule, and by itself has a camera
+/// that stands at the line move the window with every step it takes
+/// across it: moved one cell at half a cell out, the camera is half a
+/// cell out on the other side. Each move is a slab of the tree given up,
+/// one built and a plan of everything from scratch. Part A added a
+/// sixteenth. At nine sixteenths the test scene, whose spawn is 2,640 m
+/// from the middle of a window at the world's origin - 0.64 of a cell -
+/// was moved at every start, and the worlds built and cached there were
+/// never the ones it began with. At three quarters the camera has to
+/// come back half a cell, 2 km for the detailed tree, before the window
+/// comes back with it, and is never nearer the window's edge than
+/// 29.7 km: the far tree takes over at 18.)
+pub const FOLLOW_PAST: f64 = 0.75;
+
+/// On y a window is not kept about the camera at all. It is as tall as
+/// it is wide - 65 km of it for the detailed tree - and nothing is seen
+/// through kilometres of ground, or looked for kilometres overhead: it
+/// is moved only when the camera has come this near (metres) its top or
+/// its bottom, or a quarter of a shift cell if that is less, and then
+/// far enough to leave a whole cell between them.
+///
+/// (Kept in the middle on y as on x and z, a camera 1.35 km up in worlds
+/// built at the origin - whose content lies in the bottom sixteenth of
+/// windows 65 km and 4,194 km high - had both windows moved eight cells
+/// down at every start; and its height in the window, good to 0.12 mm
+/// at 1,354 m, was then 2 to 4 mm coarse for good.)
+pub const FOLLOW_NEAR_Y_M: f64 = 1024.0;
+
+/// How far a window that follows the camera is to be moved, in whole
+/// shift cells on each axis (all zero: it stands well): for a camera at
+/// `at` in the tree - the tree's own units, from the window's corner as
+/// it stands - a root `size` units wide and `units_per_m` of them to a
+/// metre. By as many cells as it takes, at once: one for a camera that
+/// flies, all of them for one that has jumped.
+///
+/// It is the streamer's rule for a tree it has been told to let follow
+/// (`Streamer::follow`), and the rule by which a scene that starts far
+/// from its world's origin says where its trees are to be built: the
+/// corner a window that had followed the camera there from the origin
+/// would stand at, so that nothing is moved when the scene begins.
+pub fn follow_by(at: [f64; 3], size: i64, units_per_m: f64) -> [i32; 3] {
+    let (root, cell) = (size as f64, (size / 16) as f64);
+    let whole = |cells: f64| cells.clamp(-1e9, 1e9) as i32;
+    let level = |a: usize| {
+        let off = (at[a] - root * 0.5) / cell;
+        if off.abs() > FOLLOW_PAST { whole(off.round()) } else { 0 }
+    };
+    let near = (FOLLOW_NEAR_Y_M * units_per_m).min(cell * 0.25);
+    let up = if at[1] < near {
+        -whole(((cell - at[1]) / cell).ceil())
+    } else if at[1] > root - near {
+        whole(((at[1] - (root - cell)) / cell).ceil())
+    } else {
+        0
+    };
+    [level(0), up, level(2)]
+}
 
 /// The camera moves this far (metres) before the trees are walked again
 /// for it, or keeps still this long: a walk costs the same however little
@@ -2148,19 +2290,28 @@ impl Worker {
         // What a pass changed is packed for the render thread on a thread
         // of its own, in the order it was applied: a tenth of this
         // thread's time at speed, and nothing here waits for it.
-        let (pack_tx, pack_rx) = std::sync::mpsc::channel::<(Vec<Write>, Option<Vec<[i64; 3]>>)>();
+        let (pack_tx, pack_rx) = std::sync::mpsc::channel::<Packing>();
         self.pack_tx = Some(pack_tx);
         let packer_shared = self.shared.clone();
         let packer = std::thread::Builder::new()
             .name("lod-pack".into())
             .spawn(move || {
-                for (writes, corners) in pack_rx {
+                for (writes, corners, tops, nearest) in pack_rx {
                     let t0 = std::time::Instant::now();
                     let mut packer = Packer { whole: corners.is_some(), ..Default::default() };
                     for w in &writes {
                         packer.push(w);
                     }
                     packer.close();
+                    // (what stands higher than anything before it is
+                    // somewhere among these packets: said with the first,
+                    // so that it is known no later than it is drawn)
+                    if let (Some(first), Some(tops)) = (packer.done.first_mut(), tops) {
+                        first.tops = Some(tops);
+                    }
+                    for p in &mut packer.done {
+                        p.nearest = nearest;
+                    }
                     if let Some(corners) = corners {
                         // A shift: one packet, with the corners the trees
                         // have once it is applied. (Its writes are blocks
@@ -2446,6 +2597,7 @@ impl Worker {
                                     o,
                                     cs,
                                     t.levels,
+                                    None,
                                 );
                                 (kid, node)
                             })
@@ -2465,6 +2617,7 @@ impl Worker {
                             t.key.origin,
                             t.key.size,
                             t.levels,
+                            None,
                         ),
                         Kind::Coarsen => {
                             sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
@@ -2481,6 +2634,7 @@ impl Worker {
                             t.key.origin,
                             t.key.size,
                             t.levels,
+                            None,
                         ),
                     };
                     vec![(t, node)]
@@ -2525,10 +2679,9 @@ impl Worker {
 
     /// The window to move now, if there is one: a shift that was asked
     /// for (`Streamer::shift`), else a tree that follows the camera and
-    /// has it more than `FOLLOW_PAST` of a shift cell from the middle of
-    /// its window - by as many whole cells as put it in the middle cell
-    /// again (one, for a camera that flies; all of them at once for one
-    /// that has jumped).
+    /// has it where [`follow_by`] moves a window - by as many whole
+    /// cells as that says (one, for a camera that flies; all of them at
+    /// once for one that has jumped).
     fn shift_wanted(&mut self, eye: [f64; 3]) -> Option<(usize, [i32; 3])> {
         if let Some((tree, by)) = self.shared.shifts.lock().unwrap().pop_front() {
             return Some((tree as usize, by));
@@ -2540,12 +2693,7 @@ impl Worker {
             if tree.depth < 2 || !self.shared.follow[ti].load(Ordering::Relaxed) {
                 continue;
             }
-            let (size, cell) = (tree.size() as f64, (tree.size() / 16) as f64);
-            let at = tree.anchor(eye);
-            let by = [0, 1, 2].map(|a| {
-                let off = (at[a] - size * 0.5) / cell;
-                if off.abs() > FOLLOW_PAST { off.round().clamp(-1e9, 1e9) as i32 } else { 0 }
-            });
+            let by = follow_by(tree.anchor(eye), tree.size(), tree.units_per_m);
             if by != [0; 3] {
                 return Some((ti, by));
             }
@@ -2788,6 +2936,7 @@ impl Worker {
                     root: t.root,
                     depth: t.depth,
                     source: if i == ti { Arc::new(Windowed::new(self.content[i].clone(), corner)) } else { t.source.clone() },
+                    corner: if i == ti { corner } else { t.corner },
                     units_per_m: t.units_per_m,
                     offset: if i == ti { [0, 1, 2].map(|a| self.offsets[i][a] - corner[a] as f64) } else { t.offset },
                     prefabs: t.prefabs.clone(),
@@ -2824,11 +2973,13 @@ impl Worker {
         self.recheck_moved.retain(|(k, _)| k.tree != t);
         self.rebuild.retain(|k| k.tree != t);
         self.slots = SlotCache::new();
-        // (what rays met too coarse, they met in the tree as it lay -
-        // and so will those still to come from frames drawn before this
-        // packet is: they name the wrong blocks, for an order of work)
+        // (What rays met too coarse and has been made keys of, was met
+        // in the tree as it lay: an order of work, and found again from
+        // the next frames' rays. What is still on its way - from frames
+        // drawn before this shift's packet is - says the corner it was
+        // drawn at, and is put where it is when it is taken:
+        // `set_seen`.)
         self.seen = Arc::new([KeySet::default(), KeySet::default()]);
-        shared.seen.lock().unwrap().clear();
         // (LV_SHIFT_FORGETS: the slots a coarsening emptied dropped with
         // the rest, to see what they are kept for)
         let forgets = std::env::var_os("LV_SHIFT_FORGETS").is_some();
@@ -2911,7 +3062,7 @@ impl Worker {
         let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
         self.shared.packing.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = &self.pack_tx {
-            let _ = tx.send((writes, Some(self.corners.clone())));
+            let _ = tx.send((writes, Some(self.corners.clone()), None, 0.0));
         }
         self.say_room();
         let us = t0.elapsed().as_micros() as u64;
@@ -2950,6 +3101,13 @@ impl Worker {
         let mut writes = Vec::new();
         let shared = self.shared.clone();
         let mut results = results.into_iter().peekable();
+        // (does anything taken in stand higher than all that was before?)
+        let mut higher = false;
+        // (how near the camera does the nearest of it lie? - of the
+        // detailed tree; anything of another tree is taken for near:
+        // `Packet::nearest`)
+        let eye_in_near = self.trees[0].anchor(cam);
+        let mut nearest = f64::MAX;
         // the tree is locked for a few dozen patches at a time, so a
         // reader (the renderer's clearance query) is never held off
         // for more than a fraction of a millisecond
@@ -2976,6 +3134,23 @@ impl Worker {
                 {
                     continue;
                 }
+                // How high what is put where the tree had nothing, or
+                // other content, reaches: whoever draws the trees cuts
+                // its rays off above the highest of it, and was told
+                // that height once, when the trees were built
+                // (`Packet::tops`). A slab that a window's move brings
+                // in may hold a higher mountain than the window did; so
+                // may something built. (Detail made finer or coarser
+                // where content was is under what was there, by the room
+                // the drawer leaves over it.)
+                if let (Some(n), Kind::Probe | Kind::Rebuild) = (&node, t.kind) {
+                    let tree = t.key.tree as usize;
+                    let top = self.corners[tree][1] + t.key.origin[1] + top_of(n, t.key.size);
+                    if top > self.tops[tree] {
+                        self.tops[tree] = top;
+                        higher = true;
+                    }
+                }
                 // where does the new content reach the edge of its region?
                 let touched = match (&node, t.kind) {
                     (Some(n), Kind::Refine | Kind::Probe | Kind::Rebuild) => n.faces(),
@@ -2994,7 +3169,16 @@ impl Worker {
                     Some(BNode::Homog { .. }) => "homog",
                     Some(BNode::Shared { .. }) => "prefab link",
                 };
+                let written = writes.len();
                 let applied = self.apply(&mut nodes, &t, node, &mut writes);
+                // (Only what changed the tree: a region looked into and
+                // found empty is no change, however near it is - and a
+                // window's move has whole second-level places of sky
+                // looked into, sixteen kilometres wide, that reach to
+                // within sight of a camera six kilometres up.)
+                if writes.len() > written {
+                    nearest = nearest.min(if t.key.tree == 0 { aabb_dist(&eye_in_near, t.key.origin, t.key.size) } else { 0.0 });
+                }
                 if traced {
                     log::info!(
                         "trace: {:?} {:?} size {} levels {} -> {what}, applied {applied}",
@@ -3187,7 +3371,8 @@ impl Worker {
         if !writes.is_empty() {
             self.shared.packing.fetch_add(1, Ordering::Relaxed);
             if let Some(tx) = &self.pack_tx {
-                let _ = tx.send((writes, None));
+                let nearest = if nearest == f64::MAX { 0.0 } else { nearest as f32 };
+                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest));
             }
         }
         self.say_room();
@@ -3544,10 +3729,20 @@ impl Worker {
         let view = *shared.view.lock().unwrap();
         // what rays have met too coarse since the last pass
         {
-            let fresh = std::mem::take(&mut *shared.seen.lock().unwrap());
+            let (fresh, lots) = std::mem::take(&mut *shared.seen.lock().unwrap());
             if !fresh.is_empty() {
                 let mut now = KeySet::default();
-                for [w0, w1] in fresh {
+                let mut lots = lots.into_iter().peekable();
+                // (how far each tree's window has moved since the frame
+                // the cells in hand were met in: they are cells of the
+                // tree as it was drawn)
+                let mut since = [[0i64; 3]; 2];
+                for (i, [w0, w1]) in fresh.into_iter().enumerate() {
+                    while let Some((_, drawn_at)) = lots.next_if(|lot| lot.0 <= i) {
+                        for (t, c) in self.corners.iter().take(2).enumerate() {
+                            since[t] = [0, 1, 2].map(|a| drawn_at[t][a] - c[a]);
+                        }
+                    }
                     let c = [
                         (w0 & 0x3FFFF) as i64,
                         ((w0 >> 18) | ((w1 & 0xF) << 14)) as i64,
@@ -3555,13 +3750,20 @@ impl Worker {
                     ];
                     let lv = (w1 >> 22) & 31;
                     let tree = ((w1 >> 27) & 1) as u8;
+                    let Some(size) = trees.get(tree as usize).map(|t| t.size()) else { continue };
+                    // (where it is in the tree now - or nowhere, if
+                    // that part of the world has left the window)
+                    let at = [0, 1, 2].map(|a| (c[a] << lv) + since[tree as usize][a]);
+                    if at.iter().any(|&v| v < 0 || v >= size) {
+                        continue;
+                    }
                     // the block the cell is one of, and the node that
                     // block is in: a task is one or the other
                     // (`Kind::RefineKids`)
                     for up in [2, 4] {
                         now.insert(Key {
                             tree,
-                            origin: c.map(|v| (v >> up) << (up + lv)),
+                            origin: at.map(|v| (v >> (up + lv)) << (up + lv)),
                             size: 1i64 << (lv + up),
                         });
                     }
@@ -4505,6 +4707,8 @@ mod shift_tests {
         normals: Vec<u8>,
         /// The corners the last shift's packet said.
         corners: Vec<[i64; 3]>,
+        /// The highest tops any packet has said.
+        tops: Vec<i64>,
         shifts: usize,
     }
 
@@ -4516,7 +4720,7 @@ mod shift_tests {
             mats.resize(mat_cap as usize, 0);
             let mut normals: Vec<u8> = bytemuck::cast_slice(&world.normals_packed).to_vec();
             normals.resize(node_cap as usize * 2, 0);
-            Self { nodes, mats, normals, corners: vec![[0; 3]], shifts: 0 }
+            Self { nodes, mats, normals, corners: vec![[0; 3]], tops: Vec::new(), shifts: 0 }
         }
 
         fn apply(&mut self, p: &Packet) {
@@ -4530,6 +4734,9 @@ mod shift_tests {
                     let (src, dst, len) = (src as usize, dst as usize, len as usize);
                     buf[dst..dst + len].copy_from_slice(&p.blob[src..src + len]);
                 }
+            }
+            if let Some(tops) = &p.tops {
+                self.tops = tops.clone();
             }
             if let Some(c) = &p.corners {
                 self.corners = c.clone();
@@ -4625,6 +4832,7 @@ mod shift_tests {
                     root: 0,
                     depth: DEPTH,
                     source: content.clone(),
+                    corner: [0; 3],
                     units_per_m: UNITS,
                     offset: [0.0; 3],
                     prefabs: None,
@@ -4844,10 +5052,13 @@ mod shift_tests {
         assert_eq!(rig.corner(), [0; 3]);
         rig.streamer.follow(0, true);
         rig.settle();
-        // (The camera is 252 voxels above the middle of the window, which
-        // is nearly a cell: the window comes up one. On the other axes it
-        // is in the middle cell already.)
-        assert_eq!(rig.corner(), [0, CELL, 0]);
+        // And when it is told to, with the camera where it stands well:
+        // within three quarters of a cell of the window's middle on x
+        // and z, and - 252 voxels above the middle, which is nearly a
+        // cell - nowhere near its top or its bottom. (Kept in the middle
+        // on y too, the window came up a cell here.)
+        assert_eq!(rig.corner(), [0; 3]);
+        assert_eq!(rig.streamer.stats().shifts.load(Ordering::Relaxed), 0);
         rig.check(true);
         // A straight flight of thirty cells, a third of a cell at a time
         // and not waited for: batches are in flight when a window comes
@@ -4868,16 +5079,33 @@ mod shift_tests {
         }
         rig.settle();
         let corner = rig.corner();
-        // the camera is in the middle cell of the window, on every axis
+        // the camera is within three quarters of a cell of the window's
+        // middle on x and z, and the window has not moved on y: two
+        // cells up is nowhere near its top
         let at = anchor(rig.cam, corner);
-        for a in 0..3 {
+        for a in [0, 2] {
             assert!((at[a] - ROOT as f64 / 2.0).abs() <= CELL as f64 * FOLLOW_PAST, "axis {a}: {at:?} in a window at {corner:?}");
         }
-        assert_eq!(corner, [31 * CELL, 3 * CELL, -17 * CELL]);
+        assert_eq!(corner, [31 * CELL, 0, -17 * CELL]);
         // (how many moves that was goes with how the threads fell: one
         // for each cell crossed, if the streamer saw the camera in each)
         assert!(rig.streamer.stats().shifts.load(Ordering::Relaxed) >= 2);
         rig.check(false);
+        // Up, to within a quarter of a cell of the window's top: the
+        // window comes up, far enough to leave a whole cell over the
+        // camera. And down again to as near its bottom: it comes down.
+        let near = CELL / 4;
+        rig.cam[1] = (ROOT - near + 24) as f64 / UNITS;
+        rig.settle();
+        assert_eq!(rig.corner(), [31 * CELL, CELL, -17 * CELL]);
+        assert!(anchor(rig.cam, rig.corner())[1] <= (ROOT - CELL) as f64);
+        rig.check(false);
+        rig.cam[1] = (CELL + near - 24) as f64 / UNITS;
+        rig.settle();
+        assert_eq!(rig.corner(), corner);
+        assert!(anchor(rig.cam, rig.corner())[1] >= CELL as f64);
+        rig.check(false);
+        rig.cam[1] = from[1] + step[1] * 100.0;
         // ... and held where it is when told to: the camera goes back,
         // and the window does not
         rig.streamer.follow(0, false);
@@ -4889,9 +5117,96 @@ mod shift_tests {
         let before = rig.drawn.shifts;
         rig.streamer.follow(0, true);
         rig.settle();
-        assert_eq!(rig.corner(), [0, CELL, 0]);
+        assert_eq!(rig.corner(), [0; 3]);
         assert_eq!(rig.drawn.shifts, before + 1);
         rig.check(false);
+    }
+
+    /// The rule a window follows by, as the design has it for the test
+    /// scene's two trees: where the scene starts, neither is moved; and
+    /// each is moved when the camera is three quarters of a cell out, or
+    /// within 1,024 m of the top or the bottom.
+    #[test]
+    fn the_rule_a_window_follows_by() {
+        // (the detailed tree: 6.25 cm voxels, a root of 65.5 km, cells
+        // of 4,096 m; the far one: 16 m, 4,194 km, 262 km)
+        let (near, far) = ((1048576i64, 16.0), (262144i64, 1.0 / 16.0));
+        let spawn_m = [30128.0, 1354.2, 30788.0];
+        let far_offset = 129024.0;
+        let in_near = |m: [f64; 3]| m.map(|c| c * 16.0);
+        let in_far = |m: [f64; 3]| [m[0] / 16.0 + far_offset, m[1] / 16.0, m[2] / 16.0 + far_offset];
+        assert_eq!(follow_by(in_near(spawn_m), near.0, near.1), [0; 3]);
+        assert_eq!(follow_by(in_far(spawn_m), far.0, far.1), [0; 3]);
+        // (the spawn is 0.64 of a cell from the middle on x: at nine
+        // sixteenths it was moved)
+        assert!(((spawn_m[0] - 32768.0) / 4096.0f64).abs() > 9.0 / 16.0);
+        // three quarters of a cell out, and no sooner
+        let mid = 32768.0;
+        assert_eq!(follow_by(in_near([mid + 3071.0, 5000.0, mid]), near.0, near.1), [0; 3]);
+        assert_eq!(follow_by(in_near([mid + 3073.0, 5000.0, mid - 3073.0]), near.0, near.1), [1, 0, -1]);
+        // ... and by all the cells it takes, for a camera that has jumped
+        assert_eq!(follow_by(in_near([mid + 4096.0 * 7.4, 5000.0, mid]), near.0, near.1), [7, 0, 0]);
+        // where the window then stands, it stands well
+        assert_eq!(follow_by(in_near([mid + 4096.0 * 0.4, 5000.0, mid]), near.0, near.1), [0; 3]);
+        // on y: within 1,024 m of the bottom, a cell down - for both
+        // trees, each by its own cell - and of the top, a cell up
+        assert_eq!(follow_by(in_near([mid, 1025.0, mid]), near.0, near.1), [0; 3]);
+        assert_eq!(follow_by(in_near([mid, 1023.0, mid]), near.0, near.1), [0, -1, 0]);
+        assert_eq!(follow_by(in_far([mid, 1023.0, mid]), far.0, far.1), [0, -1, 0]);
+        assert_eq!(follow_by(in_near([mid, 65536.0 - 1023.0, mid]), near.0, near.1), [0, 1, 0]);
+        // (a camera below the window altogether: as many as leave a cell)
+        assert_eq!(follow_by(in_near([mid, -5000.0, mid]), near.0, near.1), [0, -3, 0]);
+        // moved so, the camera has a whole cell under it and is not
+        // moved again; nor back, until it is as near the top
+        let moved = follow_by(in_near([mid, 1023.0, mid]), near.0, near.1);
+        let then = [mid, 1023.0 - moved[1] as f64 * 4096.0, mid];
+        assert!(then[1] >= 4096.0);
+        assert_eq!(follow_by(in_near(then), near.0, near.1), [0; 3]);
+    }
+
+    /// How high what a pass built reaches is said with its packets, when
+    /// it is higher than anything built before: a tower put up in the
+    /// air over the hills, and the streamer told.
+    #[test]
+    fn what_is_built_higher_is_said_with_its_packets() {
+        let edits = Arc::new(Edited::new(Arc::new(Hills)));
+        let mut rig = Rig::new(edits.clone(), start());
+        let eye = rig.cam.map(|m| m * UNITS);
+        let said = |rig: &Rig| rig.drawn.tops.first().copied().unwrap_or(i64::MIN);
+        let before = said(&rig);
+        let at = [eye[0] as i64 + 40, 3900, eye[2] as i64 - 30];
+        edits.edit(|layer| layer.set(at, STONE));
+        let (lo, hi) = Edited::reach(at, at);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.settle();
+        // (the voxel's own top, or its cell's)
+        assert!(said(&rig) > before && said(&rig) > at[1], "said {} after {before}", said(&rig));
+        assert!(said(&rig) <= at[1] + 64);
+        rig.check(false);
+    }
+
+    #[test]
+    fn an_empty_world_accepts_its_first_edited_voxel() {
+        struct Air;
+        impl VoxelSource for Air {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+                RegionClass::Empty
+            }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                0
+            }
+        }
+
+        let edits = Arc::new(Edited::new(Arc::new(Air)));
+        let mut rig = Rig::new(edits.clone(), start());
+        assert_eq!(rig.drawn.node(0).mask, [0; 2]);
+        let at = start().map(|m| (m * UNITS) as i64);
+        edits.edit(|layer| layer.set(at, STONE));
+        let (lo, hi) = Edited::reach(at, at);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.settle();
+
+        assert!(rig.check(true).iter().any(|p| p.block.as_ref().is_some_and(|b| b.2 == [STONE])));
     }
 
     #[test]
