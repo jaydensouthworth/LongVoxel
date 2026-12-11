@@ -1478,6 +1478,11 @@ impl Composed {
 }
 
 impl VoxelSource for Composed {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.base.allows_dominant_material(o, size) && (self.hand_models.is_empty()
+            || !self.over(o, size, |rows| rows.iter().any(|p| self.reaches(p, o, size))))
+    }
+
     fn instance_block(&self) -> i64 {
         self.block
     }

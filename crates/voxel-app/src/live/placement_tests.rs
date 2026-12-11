@@ -291,3 +291,33 @@ fn compare_streamed_yard_placements() -> anyhow::Result<()> {
     std::fs::remove_dir_all(cache)?;
     Ok(())
 }
+
+#[test]
+fn a_painted_face_survives_streaming_and_remerges_when_repainted() -> anyhow::Result<()> {
+    use voxel_engine::edit::Shape;
+    let project = voxel_scene::Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default())?;
+    let cache = std::env::temp_dir().join(format!("lv-stream-painted-face-{}", std::process::id()));
+    let opt = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
+    let lo = [8128, 640, 8064];
+    let hi = lo.map(|v| v + 15);
+    let stone = scene.materials().id("stone").unwrap();
+    let oak = scene.materials().id("oak").unwrap();
+    let edited = scene.voxels()?;
+    edited.edit(|l| l.fill(Shape::Box { lo, hi }, stone));
+    let base = scene.build_voxels(&opt)?;
+    let nodes = (base.world.nodes.len() + 200_000) as u32;
+    let materials = (base.world.material_count + 1_000_000) as u32;
+    let eye = scene.anchor();
+    let (live, mut mirror) = Mirror::begin(base, &scene, &opt, vec![], eye, nodes, materials);
+    for (width, material) in [(1, oak), (4, oak), (4, stone)] {
+        let end = [lo[0] + width - 1, hi[1], hi[2]];
+        edited.edit(|l| l.fill(Shape::Box { lo, hi: end }, material));
+        live.streamer().rebuild_world(lo, end);
+        mirror.settle(live.streamer(), eye, "repaint")?;
+        mirror.compare(&scene.build_voxels(&opt)?, "repaint");
+    }
+    drop(live);
+    if cache.is_dir() { std::fs::remove_dir_all(cache)?; }
+    Ok(())
+}

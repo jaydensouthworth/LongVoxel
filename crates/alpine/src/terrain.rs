@@ -2433,6 +2433,10 @@ impl Column {
 }
 
 impl VoxelSource for AlpineSource {
+    fn allows_dominant_material(&self, _o: [i64; 3], _size: i64) -> bool {
+        true
+    }
+
     fn classify(&self, origin_vox: [i64; 3], size_vox: i64) -> RegionClass {
         let v = self.voxel_m;
         let x0 = origin_vox[0] as f64 * v + self.off_m.0;
