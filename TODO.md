@@ -171,10 +171,12 @@ that go with how threads fall.
    16 pixels east and 15 west in the same 1440p view. Live placement
    replay matches a fresh build’s packed material, colour and normal data
    on the yard, including the 100,000-placement case.
-   The six-kilometre wall test exercises detailed-tree LOD. Alpine's moving
+   The six-kilometre test checks that the detailed tree retains a wall of
+   nine 6.25 cm voxels when the camera is 6 km away. The 204.8 km test
+   measures a rendered landmark against the empty skyline. Visibility
+   depends on projected size, occlusion and atmosphere. Alpine's moving
    detailed window is 65.536 km wide and its far window is 4,194.304 km
-   wide. These are window dimensions. The measured sight distance is from
-   the camera to a visible landmark.
+   wide. Both figures give the full width of the window.
    Viewer and headless dig, fill and effect tools now keep world positions
    in double precision. A gameplay regression places, targets and removes
    one 6.25 cm voxel at X coordinates of ±204.8 km and ±2,000 km and
