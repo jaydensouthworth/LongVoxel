@@ -218,75 +218,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 continue;
             }
 #ifdef SVO_WALK_CLEAR
-            if (occupied) {
+            if (occupied)
 #endif
-            int axis = 1;
-            if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
-            h.valid = true;
-            h.t = tc;
-            h.normal = vec3(0.0);
-            h.normal[axis] = flip[axis] ? -1.0 : 1.0;
-            h.cellSize = cV;
-            h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
-            h.normalIdx = nodeIdx;
-            if (isHomog) {
-                h.matId = node.base;
-                uint fl = materials[h.matId].flags;
-                h.color = materials[h.matId].albedo;
-                h.foliage = (fl & MAT_FOLIAGE) != 0u;
-                h.clear = (fl & MAT_TRANSPARENT) != 0u;
-            } else if (oct) {
-                // an octant of mixed content: the node's own average
-                h.color = metaColor(node.meta);
-                h.foliage = ((node.meta >> 24) & 1u) != 0u;
-                h.clear = (node.meta & META_CLEAR) != 0u;
-                if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
-            } else if (isLeaf) {
-                uint rank = popBelow(node.mask, bit);
-#ifdef SVO_WALK_SWAY
-                // (its materials are in the order of the leaf as stored)
-                if ((node.meta & META_SWAYED) != 0u) rank = popBelow(readNode(nodeIdx).mask, bit);
-#endif
-                h.matId = leafMaterial(node.base, node.meta, rank);
-                uint fl = materials[h.matId].flags;
-                h.color = materials[h.matId].albedo;
-                h.foliage = (fl & MAT_FOLIAGE) != 0u;
-                h.clear = (fl & MAT_TRANSPARENT) != 0u;
-                // (Tried, 2026-12-08: a cell twice the ray's footprint and
-                // more - one the tree has not refined yet - drawn as its
-                // block's mean, `metaColor(node.meta)`, and not as the one
-                // material it was given to stand for many. A meadow
-                // waiting for its detail at 300 m/s then has no squares
-                // of straw and flower where there will be specks. But
-                // those four lines cost the trace pass 0.09 ms on the
-                // benchmark flight, and a settled picture has such cells
-                // too: 28% of a still's pixels changed. Not kept: it is
-                // for content to give a coarse cell the colour of what
-                // it stands for - the test scene's meadows do, see
-                // alpine.rs, `GRASS_SWARD`.)
-            } else {
-                // (A node of its own, taken whole. It may be a block the
-                // tree keeps with nothing drawn in it - world.rs,
-                // sample_cut: clear, and of no material. It is returned
-                // as the clear thing it says it is, and whoever walks on
-                // through what is clear - traceThrough - passes it as
-                // empty. Tried, 2026-12-09, was telling it apart here and
-                // walking on: asked before the hit is written, 0.05 ms on
-                // the benchmark flight for every ray; as a return only
-                // if it is a hit, 0.2 ms; and such a block not gone into
-                // but passed at its parent's level, 0.15.)
-                uint childIdx = node.base + popBelow(node.mask, bit);
-                uint cm = readNode(childIdx).meta;
-                h.color = metaColor(cm);
-                h.foliage = ((cm >> 24) & 1u) != 0u;
-                h.clear = (cm & META_CLEAR) != 0u;
-                if (h.clear) h.matId = cm & 0xFFu;
-                h.normalIdx = childIdx;
+            {
+                h.valid = true;
+                break;
             }
-            return h;
-#ifdef SVO_WALK_CLEAR
-            }
-#endif
         }
         // on, out through the low sides of this cell
         vec3 sd = -rel * inv;
@@ -313,10 +250,90 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             node = readNode(nodeIdx);
         }
     }
-    h.iters = 0xFFFFFFFFu;
+    if (!h.valid) {
+        h.iters = 0xFFFFFFFFu;
 #ifdef SVO_WALK_CLEAR
-    h.t = t;
+        h.t = t;
 #endif
+        return h;
+    }
+
+    // Decode hits after traversal. Rays in a subgroup now look up
+    // materials together even when their walks finish on different turns.
+    // An occupied cell cannot be in an empty octant. Its extent is
+    // therefore determined by the level and the octant LOD choice alone.
+    ivec3 c3 = (ip >> e) & 3;
+    uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+    int cell = 1 << (e + int(oct));
+    ivec3 cminI = ip & -cell;
+    float cV = float(cell);
+    vec3 rel = vec3(omI - cminI) + omF;
+    vec3 te = (cV - rel) * inv;
+    float tc = max(max(te.x, te.y), max(te.z, 0.0));
+    bool isLeaf = (node.meta & META_LEAF) != 0u;
+    bool isHomog = (node.meta & META_HOMOG) != 0u;
+    int axis = 1;
+    if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
+    h.t = tc;
+    h.normal = vec3(0.0);
+    h.normal[axis] = flip[axis] ? -1.0 : 1.0;
+    h.cellSize = cV;
+    h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
+    h.normalIdx = nodeIdx;
+    if (isHomog) {
+        h.matId = node.base;
+        uint fl = materials[h.matId].flags;
+        h.color = materials[h.matId].albedo;
+        h.foliage = (fl & MAT_FOLIAGE) != 0u;
+        h.clear = (fl & MAT_TRANSPARENT) != 0u;
+    } else if (oct) {
+        // an octant of mixed content: the node's own average
+        h.color = metaColor(node.meta);
+        h.foliage = ((node.meta >> 24) & 1u) != 0u;
+        h.clear = (node.meta & META_CLEAR) != 0u;
+        if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
+    } else if (isLeaf) {
+        uint rank = popBelow(node.mask, bit);
+#ifdef SVO_WALK_SWAY
+        // (its materials are in the order of the leaf as stored)
+        if ((node.meta & META_SWAYED) != 0u) rank = popBelow(readNode(nodeIdx).mask, bit);
+#endif
+        h.matId = leafMaterial(node.base, node.meta, rank);
+        uint fl = materials[h.matId].flags;
+        h.color = materials[h.matId].albedo;
+        h.foliage = (fl & MAT_FOLIAGE) != 0u;
+        h.clear = (fl & MAT_TRANSPARENT) != 0u;
+        // (Tried, 2026-12-08: a cell twice the ray's footprint and
+        // more - one the tree has not refined yet - drawn as its
+        // block's mean, `metaColor(node.meta)`, and not as the one
+        // material it was given to stand for many. A meadow
+        // waiting for its detail at 300 m/s then has no squares
+        // of straw and flower where there will be specks. But
+        // those four lines cost the trace pass 0.09 ms on the
+        // benchmark flight, and a settled picture has such cells
+        // too: 28% of a still's pixels changed. Not kept: it is
+        // for content to give a coarse cell the colour of what
+        // it stands for - the test scene's meadows do, see
+        // alpine.rs, `GRASS_SWARD`.)
+    } else {
+        // (A node of its own, taken whole. It may be a block the
+        // tree keeps with nothing drawn in it - world.rs,
+        // sample_cut: clear, and of no material. It is returned
+        // as the clear thing it says it is, and whoever walks on
+        // through what is clear - traceThrough - passes it as
+        // empty. Tried, 2026-12-09, was telling it apart here and
+        // walking on: asked before the hit is written, 0.05 ms on
+        // the benchmark flight for every ray; as a return only
+        // if it is a hit, 0.2 ms; and such a block not gone into
+        // but passed at its parent's level, 0.15.)
+        uint childIdx = node.base + popBelow(node.mask, bit);
+        uint cm = readNode(childIdx).meta;
+        h.color = metaColor(cm);
+        h.foliage = ((cm >> 24) & 1u) != 0u;
+        h.clear = (cm & META_CLEAR) != 0u;
+        if (h.clear) h.matId = cm & 0xFFu;
+        h.normalIdx = childIdx;
+    }
     return h;
 }
 
