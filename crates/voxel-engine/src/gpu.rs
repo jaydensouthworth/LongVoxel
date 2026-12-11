@@ -330,15 +330,16 @@ impl Gpu {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
-        self.create_image_2d(name, width, height, format, usage, vk::ImageAspectFlags::COLOR)
+        self.create_image(name, vk::ImageType::TYPE_2D, vk::Extent3D { width, height, depth: 1 },
+            format, usage, vk::ImageAspectFlags::COLOR)
     }
 
     /// A depth buffer to draw into.
     pub fn create_depth_image(&mut self, name: &str, width: u32, height: u32) -> Result<Image> {
-        self.create_image_2d(
+        self.create_image(
             name,
-            width,
-            height,
+            vk::ImageType::TYPE_2D,
+            vk::Extent3D { width, height, depth: 1 },
             vk::Format::D32_SFLOAT,
             // (and to read from: the gases are laid over what is drawn
             // into it - gas.rs)
@@ -347,25 +348,29 @@ impl Gpu {
         )
     }
 
-    fn create_image_2d(
+    fn create_image(
         &mut self,
         name: &str,
-        width: u32,
-        height: u32,
+        image_type: vk::ImageType,
+        extent: vk::Extent3D,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Image> {
-        unsafe {
+        let vk::Extent3D { width, height, depth } = extent;
+        let (view_type, limit) = if image_type == vk::ImageType::TYPE_3D {
+            (vk::ImageViewType::TYPE_3D, self.props.limits.max_image_dimension3_d)
+        } else {
+            (vk::ImageViewType::TYPE_2D, self.props.limits.max_image_dimension2_d)
+        };
+        anyhow::ensure!([width, height, depth].iter().all(|&n| n > 0 && n <= limit),
+            "invalid dimensions for image {name:?}: {width} × {height} × {depth} (device limit {limit})");
+        let result = (|| unsafe {
             let image = self.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
+                    .image_type(image_type)
                     .format(format)
-                    .extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })
+                    .extent(extent)
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
@@ -375,103 +380,75 @@ impl Gpu {
                 None,
             )?;
             let requirements = self.device.get_image_memory_requirements(image);
-            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+            let allocation = match self.allocator.allocate(&AllocationCreateDesc {
                 name,
                 requirements,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })?;
-            self.device
-                .bind_image_memory(image, allocation.memory(), allocation.offset())?;
-            let view = self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }),
-                None,
-            )?;
-            Ok(Image {
-                raw: image,
-                view,
-                allocation: Some(allocation),
-                width,
-                height,
-                format,
-            })
-        }
+            }) {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    return Err(anyhow::Error::new(error));
+                }
+            };
+            let view = self.device.bind_image_memory(image, allocation.memory(), allocation.offset())
+                .and_then(|()| self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(view_type)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspect).level_count(1).layer_count(1)),
+                    None,
+                ));
+            match view {
+                Ok(view) => Ok(Image { raw: image, view, allocation: Some(allocation), width, height, format }),
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    self.allocator.free(allocation).context("releasing failed image allocation")?;
+                    Err(error.into())
+                }
+            }
+        })();
+        result.with_context(|| format!(
+            "creating image {name:?} ({width} × {height} × {depth}, {format:?}), available device-local memory: {}",
+            self.device_memory_left()))
     }
 
     /// A 3D image of `dims` cells holding `data` (rgba8), to be sampled:
     /// left in the layout SHADER_READ_ONLY_OPTIMAL.
     pub fn create_volume_rgba8(&mut self, name: &str, dims: [u32; 3], data: &[u8]) -> Result<Image> {
-        anyhow::ensure!(data.len() == (dims[0] * dims[1] * dims[2] * 4) as usize, "volume data size");
-        let format = vk::Format::R8G8B8A8_UNORM;
-        let extent = vk::Extent3D {
-            width: dims[0],
-            height: dims[1],
-            depth: dims[2],
-        };
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
+        let bytes = dims.iter().try_fold(4usize, |size, &n| size.checked_mul(n as usize));
+        anyhow::ensure!(!dims.contains(&0) && bytes == Some(data.len()),
+            "invalid RGBA8 volume {name:?}: {dims:?} with {} bytes", data.len());
+        let extent = vk::Extent3D { width: dims[0], height: dims[1], depth: dims[2] };
+        let image = self.create_image(name, vk::ImageType::TYPE_3D, extent, vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
+        if let Err(error) = self.upload_volume_rgba8(image.raw, extent, data) {
+            self.destroy_image(image);
+            return Err(error).with_context(|| format!("uploading RGBA8 volume {name:?} {dims:?}"));
+        }
+        Ok(image)
+    }
+
+    fn upload_volume_rgba8(&mut self, image: vk::Image, extent: vk::Extent3D, data: &[u8]) -> Result<()> {
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1).layer_count(1);
         let mut staging = self.create_buffer(
             "volume-staging",
             data.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
-        staging
-            .mapped_slice_mut()
-            .ok_or_else(|| anyhow::anyhow!("staging not mapped"))?[..data.len()]
-            .copy_from_slice(data);
-        let (image, allocation, view) = unsafe {
-            let image = self.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_3D)
-                    .format(format)
-                    .extent(extent)
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?;
-            let requirements = self.device.get_image_memory_requirements(image);
-            let allocation = self.allocator.allocate(&AllocationCreateDesc {
-                name,
-                requirements,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })?;
-            self.device
-                .bind_image_memory(image, allocation.memory(), allocation.offset())?;
-            let view = self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_3D)
-                    .format(format)
-                    .subresource_range(range),
-                None,
-            )?;
-            (image, allocation, view)
+        let Some(mapped) = staging.mapped_slice_mut().and_then(|bytes| bytes.get_mut(..data.len())) else {
+            self.destroy_buffer(staging);
+            anyhow::bail!("staging mapping is smaller than the volume");
         };
+        mapped.copy_from_slice(data);
         let src = staging.raw;
-        self.one_shot(|d, cb| unsafe {
+        let upload = self.one_shot(|d, cb| unsafe {
             let to = |old, new, sa, da, ss, ds| {
                 let b = [vk::ImageMemoryBarrier2::default()
                     .old_layout(old)
@@ -519,16 +496,9 @@ impl Gpu {
                 vk::PipelineStageFlags2::COPY,
                 vk::PipelineStageFlags2::ALL_COMMANDS,
             );
-        })?;
+        });
         self.destroy_buffer(staging);
-        Ok(Image {
-            raw: image,
-            view,
-            allocation: Some(allocation),
-            width: dims[0],
-            height: dims[1],
-            format,
-        })
+        upload
     }
 
     pub fn destroy_buffer(&mut self, mut buf: Buffer) {
@@ -542,11 +512,11 @@ impl Gpu {
 
     pub fn destroy_image(&mut self, mut img: Image) {
         unsafe {
+            self.device.destroy_image_view(img.view, None);
+            self.device.destroy_image(img.raw, None);
             if let Some(a) = img.allocation.take() {
                 let _ = self.allocator.free(a);
             }
-            self.device.destroy_image_view(img.view, None);
-            self.device.destroy_image(img.raw, None);
         }
     }
 
@@ -731,6 +701,43 @@ pub struct Image {
 mod tests {
     use super::*;
     use crate::{gpu_world::GpuWorld, world::{GpuNode, World}};
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn failed_image_construction_allows_a_new_volume_and_depth_target() -> Result<()> {
+        let mut gpu = Gpu::new(false)?;
+        let live = |gpu: &Gpu| gpu.allocator.generate_report().allocations.len();
+        let before = live(&gpu);
+        for dims in [[0, 1, 1], [65_536, 65_536, 1], [u32::MAX; 3], [2, 1, 1]] {
+            let error = gpu.create_volume_rgba8("invalid volume", dims, &[]).err()
+                .context("accepted invalid volume")?;
+            assert!(error.to_string().contains("invalid RGBA8 volume"));
+        }
+        assert!(gpu.create_depth_image("empty", 0, 64).is_err());
+        if gpu.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            && gpu.props.limits.max_image_dimension2_d >= 16_384
+            && gpu.memory_available().is_some_and(|free| free < 3 << 30)
+        {
+            match gpu.create_storage_image("large target", 16_384, 16_384,
+                vk::Format::R32G32B32A32_SFLOAT, vk::ImageUsageFlags::STORAGE)
+            {
+                Ok(overcommitted) => gpu.destroy_image(overcommitted),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("large target") && message.contains("16384"), "{message}");
+                    eprintln!("driver image allocation failure: {message}");
+                }
+            }
+        }
+        assert_eq!(live(&gpu), before);
+        let volume = gpu.create_volume_rgba8("cloud", [2, 3, 1], &[47; 24])?;
+        let depth = gpu.create_depth_image("depth", 32, 16)?;
+        assert_eq!(live(&gpu), before + 2);
+        gpu.destroy_image(depth);
+        gpu.destroy_image(volume);
+        assert_eq!(live(&gpu), before);
+        Ok(())
+    }
 
     // Run with LONGVOXEL_VALIDATE=1 cargo test -p voxel-engine --lib
     // failed_world_construction_releases_buffers_for_the_next_upload -- --ignored --nocapture

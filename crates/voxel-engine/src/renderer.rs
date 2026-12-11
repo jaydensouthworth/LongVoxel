@@ -1165,17 +1165,11 @@ impl TraceRenderer {
     /// The clouds are worked out here, once, for the sun as it stands: to
     /// be called after `set_environment`, and when nothing is being drawn.
     pub fn set_effects(&mut self, gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
-        let had_clouds = self.clouds.n[0] > 0.;
-        self.clouds = effects.cloud_params();
-        if had_clouds != (self.clouds.n[0] > 0.) { self.note_world_changed(); }
-        self.cloud_bases = [[0.0; 3]; 2];
-        for (kept, c) in self.cloud_bases.iter_mut().zip(&effects.clouds) {
-            *kept = c.base;
-        }
         let active = &effects.clouds[..effects.clouds.len().min(crate::effects::MAX_CLOUDS)];
         let sun = self.env.sun_dir.to_array();
         if !active.is_empty() && self.baked_clouds.as_ref().is_none_or(|(clouds, direction)| clouds != active || *direction != sun) {
             let volume = effects.cloud_volume(sun);
+            unsafe { gpu.device.device_wait_idle()?; }
             let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
             let info = [vk::DescriptorImageInfo::default()
                 .sampler(self.volume_sampler)
@@ -1188,13 +1182,17 @@ impl TraceRenderer {
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&info)
             });
-            unsafe {
-                gpu.device.device_wait_idle()?;
-                gpu.device.update_descriptor_sets(&writes, &[]);
-            }
+            unsafe { gpu.device.update_descriptor_sets(&writes, &[]); }
             gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
             self.baked_clouds = Some((active.to_vec(), sun));
             self.note_world_changed();
+        }
+        let had_clouds = self.clouds.n[0] > 0.;
+        self.clouds = effects.cloud_params();
+        if had_clouds != (self.clouds.n[0] > 0.) { self.note_world_changed(); }
+        self.cloud_bases = [[0.0; 3]; 2];
+        for (kept, c) in self.cloud_bases.iter_mut().zip(&effects.clouds) {
+            *kept = c.base;
         }
         self.wind = effects.wind.filter(|w| w.strength > 0.0);
         self.wind_zones = (0, [[0.0; 4]; 2]);
