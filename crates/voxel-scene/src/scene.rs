@@ -145,6 +145,7 @@ pub struct Scene {
     /// What they come to: the truth everything below is made from, and
     /// made again from when a layer changes.
     pub(crate) stage: Stage,
+    pub(crate) inspection_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
     world: WorldDef,
@@ -395,6 +396,7 @@ impl Scene {
             session_state: Default::default(),
             hand_targets: made.hand_targets,
             reg: reg.clone(),
+            inspection_revision: 1,
             entities: made.entities,
             world: made.world,
             sim: made.sim,
@@ -596,6 +598,7 @@ impl Scene {
         }
         self.hand_targets = made.hand_targets;
         self.stage = stage;
+        self.inspection_revision = self.inspection_revision.wrapping_add(1);
         self.entities = made.entities;
         self.world = made.world;
         self.sim = made.sim;
@@ -735,6 +738,9 @@ impl Scene {
             }
         })
     }
+
+    /// Advances when composed entity rows or their component fields change.
+    pub fn inspection_revision(&self) -> u64 { self.inspection_revision }
 
     /// The definitions of a kind that are in use, in their order.
     pub fn defs(&self, kind: &str) -> impl Iterator<Item = (&str, &Fields)> {

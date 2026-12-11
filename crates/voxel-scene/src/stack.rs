@@ -644,6 +644,7 @@ impl Stack {
             ids: Vec::new(),
             parents: Vec::new(),
             children: HashMap::new(),
+            roots: Vec::new(),
             effects_rows: Vec::new(),
             placed: Vec::new(),
             in_use: Vec::new(),
@@ -836,6 +837,7 @@ pub struct Stage {
     pub(crate) number_rows: HashMap<Id, usize>,
     pub(crate) parents: Vec<Option<usize>>,
     children: HashMap<usize, Vec<usize>>,
+    roots: Vec<usize>,
     /// Rows contributing scene effects, in authored order, including temporarily hidden rows.
     pub(crate) effects_rows: Vec<usize>,
     pub(crate) placed: Vec<WorldTransform>,
@@ -890,6 +892,14 @@ impl Stage {
 
     /// Resolved entities in authored order. Use a scene change to edit a row.
     pub fn entities(&self) -> &[Record] { &self.entities }
+
+    /// Direct children in authored row order. `None` names the scene roots.
+    pub fn child_rows(&self, parent: Option<usize>) -> &[usize] {
+        match parent {
+            None => &self.roots,
+            Some(row) => self.children.get(&row).map_or(&[], Vec::as_slice),
+        }
+    }
 
     /// Which row the entity of this id is.
     pub fn row(&self, id: &str) -> Option<usize> {
@@ -1081,8 +1091,9 @@ impl Stage {
             });
         }
         self.children.clear();
+        self.roots.clear();
         for (row, &parent) in self.parents.iter().enumerate() {
-            if let Some(parent) = parent { self.children.entry(parent).or_default().push(row); }
+            if let Some(parent) = parent { self.children.entry(parent).or_default().push(row); } else { self.roots.push(row); }
         }
         // Resolve each parent chain once. A second visit on the current
         // chain identifies exactly the cycle, excluding any incoming tail.

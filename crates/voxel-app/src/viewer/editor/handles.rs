@@ -321,14 +321,14 @@ impl Drag {
 
 impl Editor {
     pub(super) fn set_tool(&mut self, tool: Tool) {
-        if self.drag.is_none() && self.selected.as_ref().is_some_and(|s| s.body.is_none()) {
+        if self.drag.is_none() && self.selected.as_ref().is_some_and(|s| s.placed()) {
             self.tool = tool;
             self.invalidate_handles();
             self.status(None);
         }
     }
     pub(super) fn tool(&self) -> Tool {
-        if self.selected.as_ref().is_some_and(|s| s.body.is_none()) {
+        if self.selected.as_ref().is_some_and(|s| s.placed()) {
             self.tool
         } else {
             Tool::Move
@@ -349,17 +349,21 @@ impl Editor {
         cam: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
-        if self.drag.is_some() || self.palette.is_some() {
+        if self.drag.is_some() || self.palette.is_some() || self.browser.is_some() {
             return Ok(());
         }
         let (Some(selected), Some(panel)) = (&self.selected, &self.picture) else {
             self.handles = Handles::default();
             return Ok(());
         };
+        let Some(bounds) = selected.bounds else {
+            self.handles = Handles::default();
+            return Ok(());
+        };
         let view = View::new(cam, area(shown));
         let key = LayoutKey {
             id: selected.id,
-            bounds: selected.bounds,
+            bounds,
             view,
             scale: panel.scale,
             panel: panel.rect(view.rect),
@@ -817,7 +821,7 @@ mod tests {
                     e.move_pointer((grip.pixel + motion * 0.3).into());
                     e.move_pointer((grip.pixel + motion).into());
                     let drag = e.drag.unwrap();
-                    let predicted = drag.bounds(e.selected.as_ref().unwrap().bounds).unwrap();
+                    let predicted = drag.bounds(e.selected.as_ref().unwrap().bounds.unwrap()).unwrap();
                     let expected = drag.pose();
                     assert_eq!(get(&scene, "imported.arch"), before);
                     if cancel {

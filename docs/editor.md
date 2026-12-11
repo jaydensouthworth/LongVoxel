@@ -4,6 +4,10 @@ In the normal viewer, **F6** switches between flying and walking. While walking,
 
 Open the yard with `nix develop -c cargo run --release -p voxel-app -- --edit --scene yard`. In a running viewer, press **Tab** to release the pointer and pause the simulation. Left-click a placed model or a simulated body within 512 metres. Amber corner marks show its extent. The inspector shows its name, scene ID and world transform. Position is in metres and rotation is in degrees about X, Y and Z.
 
+Click **Entities** or press **H** to browse the composed scene, including cameras, lights, particle or audio emitters, and inactive entities. Click a name to select it. The adjacent ID stays stable when the name or parent changes. Click **›** to browse a row’s children and **Up** to return to its siblings. The mouse wheel and arrow keys scroll, Page Up/Down move six rows, and Home/End jump to either end. **Find ID** or **Ctrl+F** accepts an exact scene ID. Press Enter to select it.
+
+An entity without visible geometry opens its components. For a placed model or simulated body, **Components** or **C** switches between component fields and its world transform. The component inspector shows the parent ID, defining scene file and composed field values, including defaults and stronger layer overrides. Use the chevrons or left/right keys to change component and scroll for additional fields. **H** returns to the selected entity’s siblings.
+
 Terrain, voxel edits, and nearer objects occlude a selection. Click empty space to clear it. Press **Tab** to resume the viewer, or **Esc** to resume with the pointer released.
 
 The arrow keys translate the selected entity along world X (left/right) and Z (up/down). Page Up and Page Down move it along Y. Each press moves one scene voxel. Hold Shift for 1 m. These edits change the authored transform, including when the selected body has moved in the simulation.

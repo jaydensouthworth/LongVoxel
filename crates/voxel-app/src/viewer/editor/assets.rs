@@ -299,6 +299,7 @@ impl Editor {
             self.palette = None;
         } else {
             self.cancel_drag();
+            self.browser = None;
             self.palette = Some(Palette::open(scene)?);
         }
         self.status(None);
@@ -417,7 +418,7 @@ impl Editor {
                     } else {
                         super::handles::Tool::Scale
                     });
-                } else if (83.0..178.0).contains(&x) && y < 29. {
+                } else if (83.0..167.0).contains(&x) && y < 29. {
                     self.toggle_assets(scene)?;
                 }
                 return Ok(Some(false));
@@ -513,7 +514,7 @@ impl Editor {
             id,
             name,
             text: text.0,
-            bounds: preview.bounds,
+            bounds: Some(preview.bounds),
             body: None,
             transform: scene.stage().placed(row),
         });

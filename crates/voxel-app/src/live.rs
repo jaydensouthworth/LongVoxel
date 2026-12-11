@@ -407,10 +407,25 @@ impl Live {
         Some((hit, bounds, transform))
     }
 
+    /// Resolve an authored body selected by scene ID against the frozen edit snapshot.
+    pub fn editor_authored_body(&self, id: voxel_scene::Id) -> Option<(u32, voxel_scene::Bounds, voxel_scene::WorldTransform)> {
+        let (frame, _) = self.editor_frame.as_ref()?;
+        let body = frame.bodies.iter().find(|b| b.scene == id.0)?;
+        let (bounds, pose) = self.editor_body(body.id)?;
+        Some((body.id, bounds, pose))
+    }
+
     /// World bounds and transform from the same frozen snapshot drawn on screen.
     pub fn editor_body(&self, id: u32) -> Option<(voxel_scene::Bounds, voxel_scene::WorldTransform)> {
+        self.editor_body_at(id, &mut None)
+    }
+
+    pub fn editor_body_at(&self, id: u32, index: &mut Option<usize>) -> Option<(voxel_scene::Bounds, voxel_scene::WorldTransform)> {
         let (frame, alpha) = self.editor_frame.as_ref()?;
-        let body = frame.bodies.iter().find(|b| b.id == id)?;
+        if !index.is_some_and(|i| frame.bodies.get(i).is_some_and(|body| body.id == id)) {
+            *index = frame.bodies.iter().position(|body| body.id == id);
+        }
+        let body = frame.bodies.get((*index)?)?;
         let model = self.sim.as_ref()?.models.get(body.model as usize)?;
         let pose = body.at(*alpha);
         let size = DVec3::from_array(model.dims.map(f64::from)) * f64::from(model.cell);

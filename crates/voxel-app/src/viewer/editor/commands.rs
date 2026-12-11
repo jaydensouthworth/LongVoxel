@@ -232,6 +232,7 @@ impl Editor {
         if self.drag.is_some() {
             return Ok(false);
         }
+        if self.browse_key(scene, code, mods) { return Ok(false); }
         if let Some(changed) = self.asset_key(scene, code, mods)? {
             return Ok(changed);
         }

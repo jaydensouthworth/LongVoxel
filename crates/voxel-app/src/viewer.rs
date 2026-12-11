@@ -1745,7 +1745,9 @@ impl App {
             return Ok(false);
         };
         let shown = shown_area(renderer.width, renderer.height, swap.extent);
+        self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+        if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
             return Ok(changed);
         }
@@ -1881,7 +1883,7 @@ impl ApplicationHandler for App {
         } else {
             self.set_locked(true);
         }
-        log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens the asset list.");
+        log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens assets. H opens the entity hierarchy.");
         log::info!("controls: WASD + mouse, F6 toggles walking, Space jumps while walking, Space/C fly up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
     }
 
@@ -1908,8 +1910,13 @@ impl ApplicationHandler for App {
                                 return;
                             }
                             if self.editor.active {
+                                match self.editor.id_input(&self.scene, self.live.as_ref(), code, event.text.as_deref(), self.modifiers) {
+                                    Ok(true) => return,
+                                    Err(e) => { self.editor.status(Some(e.to_string())); return; }
+                                    Ok(false) => {}
+                                }
                                 if code == KeyCode::Escape {
-                                    if event.repeat || self.editor.cancel_drag() || self.editor.cancel_assets() {
+                                    if event.repeat || self.editor.cancel_drag() || self.editor.close_browser() || self.editor.cancel_assets() {
                                         return;
                                     }
                                     let _ = self.set_editor(false);
@@ -2123,7 +2130,10 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(p) => p.y,
                 };
-                if y != 0. { self.editor.scroll_assets(if y > 0. { -1 } else { 1 }); }
+                if y != 0. {
+                    let lines = if y > 0. { -1 } else { 1 };
+                    if !self.editor.scroll_browser(&self.scene, lines) { self.editor.scroll_assets(lines); }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {

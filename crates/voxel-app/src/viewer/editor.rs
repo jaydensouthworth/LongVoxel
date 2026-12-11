@@ -3,6 +3,7 @@
 mod assets;
 mod commands;
 mod handles;
+mod hierarchy;
 
 use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};
@@ -35,8 +36,12 @@ struct Selected {
     name: String,
     text: String,
     transform: WorldTransform,
-    bounds: Bounds,
+    bounds: Option<Bounds>,
     body: Option<u32>,
+}
+
+impl Selected {
+    fn placed(&self) -> bool { self.bounds.is_some() && self.body.is_none() }
 }
 
 #[derive(Default)]
@@ -45,11 +50,13 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    body_row: Option<usize>,
     tool: handles::Tool,
     handles: handles::Handles,
     drag: Option<handles::Drag>,
     history: commands::History,
     palette: Option<assets::Palette>,
+    browser: Option<hierarchy::Browser>,
     notice: Option<String>,
     picture: Option<Panel>,
     revision: u64,
@@ -171,7 +178,7 @@ impl Panel {
         tool: handles::Tool,
     ) -> Self {
         let height = if let Some(model) = selected {
-            let selected_height = if model.body.is_some() {
+            let selected_height = if !model.placed() {
                 HEIGHT - 23
             } else {
                 HEIGHT
@@ -194,10 +201,12 @@ impl Panel {
         };
         img.text(15., 9., 14., "EDIT MODE", ACCENT);
         img.text(96., 9., 14., "Assets  A", assets::PREVIEW_COLOR);
-        img.text(231., 9., 14., "Tab   Return to game", [171, 186, 193]);
+        img.text(175., 9., 14., "Entities  H", assets::PREVIEW_COLOR);
+        img.text(295., 9., 14., "Tab  Play", [171, 186, 193]);
         if let Some(s) = selected {
             img.text(15., 32., 23., &s.name, [245, 246, 242]);
-            img.text(15., 61., 14., &s.text, [169, 182, 189]);
+            img.column(15., 254., 61., 14., &s.text, [169, 182, 189]);
+            img.text(263., 61., 14., "Components  C", assets::PREVIEW_COLOR);
             let t = drag.map_or(s.transform, |d| d.pose());
             let ang = t.rot.to_euler(EulerRot::XYZ);
             let r = [ang.0, ang.1, ang.2].map(f32::to_degrees);
@@ -219,7 +228,7 @@ impl Panel {
                 img.text(15., y, 15., label, [169, 182, 189]);
                 img.text(112., y, 15., value, [245, 246, 242]);
             }
-            if s.body.is_none() {
+            if s.placed() {
                 for (x, label, mode) in [
                     (15., "W  Move", handles::Tool::Move),
                     (115., "E  Rotate", handles::Tool::Rotate),
@@ -243,8 +252,10 @@ impl Panel {
                 handles::Tool::Rotate => "Drag an axis in the direction shown on its grip.",
                 handles::Tool::Scale => "Drag S out or in to resize around the pivot.",
             };
-            let help_y = if s.body.is_some() { 159. } else { 179. };
-            img.text(15., help_y, 14., help, [200, 210, 215]);
+            let help_y = if !s.placed() { 159. } else { 179. };
+            img.text(15., help_y, 14., if s.bounds.is_none() {
+                "Arrows X/Z   PgUp/Dn Y   Shift 1 m"
+            } else { help }, [200, 210, 215]);
             img.text(
                 15.,
                 help_y + 19.,
@@ -288,6 +299,10 @@ impl Panel {
     }
 
     fn text(&mut self, x: f32, y: f32, px: f32, txt: &str, color: [u8; 3]) {
+        self.column(x, self.size[0] as f32 / self.scale as f32, y, px, txt, color);
+    }
+
+    fn column(&mut self, x: f32, right: f32, y: f32, px: f32, txt: &str, color: [u8; 3]) {
         let scale = self.scale as f32;
         let font = FONT.as_scaled(px * scale);
         let mut pen = point(x * scale, y * scale + font.ascent());
@@ -301,7 +316,7 @@ impl Panel {
             if let Some(p) = prev {
                 pen.x += font.kern(p, id);
             }
-            if pen.x + font.h_advance(id) > w as f32 {
+            if pen.x + font.h_advance(id) > right * scale {
                 break;
             }
             let mut glyph = font.scaled_glyph(ch);
@@ -381,6 +396,7 @@ impl Editor {
     pub fn toggle(&mut self, active: bool) {
         self.cancel_drag();
         self.palette = None;
+        self.browser = None;
         self.handles = handles::Handles::default();
         self.notice = None;
         self.active = active;
@@ -411,38 +427,42 @@ impl Editor {
     }
 
     pub fn refresh(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
+        self.refresh_browser(scene);
         let Some(id) = self.selected_id() else {
             return Ok(());
         };
         let stage = scene.stage();
-        let row = scene
-            .id_text(id)
-            .and_then(|id| stage.row(&id.0))
-            .filter(|&r| stage.in_use(r));
+        let row = scene.id_text(id).and_then(|id| stage.row(&id.0));
         let Some(row) = row else {
             self.selected = None;
+            self.cancel_drag();
+            self.invalidate_handles();
             self.picture = None;
             return Ok(());
         };
         let selected = self.selected.as_mut().unwrap();
         let record = &stage.entities()[row];
-        if selected.name != record.name {
-            selected.name.clone_from(&record.name);
+        let name = if record.name.is_empty() { &record.id.0 } else { &record.name };
+        if &selected.name != name {
+            selected.name.clone_from(name);
             self.picture = None;
         }
+        if selected.body.is_some() && (!stage.in_use(row) || record.parts.get("Body").is_none()) {
+            selected.body = None;
+        }
         if let Some(body) = selected.body {
-            if let Some((bounds, transform)) = live.and_then(|live| live.editor_body(body)) {
-                if selected.bounds != bounds || selected.transform != transform {
-                    selected.bounds = bounds;
+            if let Some((bounds, transform)) = live.and_then(|live| live.editor_body_at(body, &mut self.body_row)) {
+                if selected.bounds != Some(bounds) || selected.transform != transform {
+                    selected.bounds = Some(bounds);
                     selected.transform = transform;
                     self.picture = None;
                 }
             }
         } else {
-            let Some(bounds) = scene.placed_bounds(selected.id)? else {
-                self.selected = None;
-                self.picture = None;
-                return Ok(());
+            let bounds = if stage.in_use(row) && record.parts.get("Placed").is_some() {
+                scene.placed_bounds(selected.id)?
+            } else {
+                None
             };
             let transform = stage.placed(row);
             if transform != selected.transform || bounds != selected.bounds {
@@ -457,7 +477,9 @@ impl Editor {
     pub fn update_scale(&mut self, scale: f64) {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
-            self.picture = Some(if let Some(palette) = &self.palette {
+            self.picture = Some(if let Some(browser) = &self.browser {
+                browser.panel(scale)
+            } else if let Some(palette) = &self.palette {
                 palette.panel(scale, self.notice.as_deref())
             } else {
                 Panel::draw(
@@ -519,7 +541,7 @@ impl Editor {
                 id,
                 name: record.name.clone(),
                 text: text.0.clone(),
-                bounds,
+                bounds: Some(bounds),
                 body: pose.map(|(body, _)| body),
                 transform: pose.map_or_else(|| stage.placed(row), |(_, t)| t),
             })
@@ -546,7 +568,7 @@ impl Editor {
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);
-        let grips = if self.palette.is_some() {
+        let grips = if self.palette.is_some() || self.browser.is_some() {
             [None; 3]
         } else {
             self.drawn_grips(view, panel_rect, panel.scale)
@@ -652,7 +674,8 @@ impl Editor {
         } else {
             self.selected
                 .as_ref()
-                .and_then(|s| self.drag.map_or(Some(s.bounds), |d| d.bounds(s.bounds)))
+                .and_then(|s| s.bounds)
+                .and_then(|bounds| self.drag.map_or(Some(bounds), |d| d.bounds(bounds)))
         };
         if let Some(rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
             let line = ((2. * panel.scale).round() as u32).max(1);
@@ -761,7 +784,7 @@ mod tests {
         );
         assert_eq!(editor.selected.as_ref().unwrap().name, "lantern post");
         let boxed =
-            screen_bounds(&cam, area(shown), editor.selected.as_ref().unwrap().bounds).unwrap();
+            screen_bounds(&cam, area(shown), editor.selected.as_ref().unwrap().bounds.unwrap()).unwrap();
         assert!(boxed.holds(mouse));
         editor.update_scale(1.5);
         let panel = editor.picture.as_ref().unwrap();
