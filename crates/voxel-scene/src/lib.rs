@@ -43,6 +43,8 @@ pub mod stack;
 mod tests;
 pub mod text;
 mod voxel_layers;
+mod hand;
+pub use hand::PlacedHit;
 pub mod world;
 pub mod write;
 

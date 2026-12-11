@@ -76,7 +76,7 @@ pub enum LayerIs {
         #[serde(deserialize_with = "crate::file::trimmed")]
         with: Box<RawValue>,
     },
-    Placed { models: Vec<String>, by: PlacementBy },
+    Placed { #[serde(default)] models: Vec<String>, by: PlacementBy },
 
 }
 
@@ -87,6 +87,7 @@ impl Part for LayerDef {
 /// A registered placement rule, with its typed parameters.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum PlacementBy {
+    List,
     Rule {
         kind: String,
         #[serde(deserialize_with = "crate::file::trimmed")]
@@ -107,11 +108,24 @@ impl Part for ModelDef {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ModelRef {
+    File(std::path::PathBuf),
     Made {
         by: String,
         #[serde(deserialize_with = "crate::file::trimmed")]
         with: Box<RawValue>,
     },
+}
+
+/// Hand placement anchored at the entity's composed world transform.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Placed {
+    pub model: String,
+    pub layer: String,
+}
+
+impl Part for Placed {
+    const NAME: &'static str = "Placed";
 }
 
 /// A material: the byte a voxel of it is, and how it looks.
@@ -649,7 +663,9 @@ pub(crate) fn register(reg: &mut Registry) {
     // albedo and its flags are baked into a built tree, and are in the
     // key a built world is kept under.) What a material is to a body is
     // the simulation's alone.
-    for name in [WorldDef::NAME, LayerDef::NAME, ModelDef::NAME, MaterialDef::NAME] {
+    reg.part::<Placed>().cost = Cost::Boxes;
+    reg.def_kind_mut(ModelDef::NAME).unwrap().cost = Cost::Boxes;
+    for name in [WorldDef::NAME, LayerDef::NAME, MaterialDef::NAME] {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");

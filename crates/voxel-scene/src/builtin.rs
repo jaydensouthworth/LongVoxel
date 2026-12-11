@@ -25,6 +25,7 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.part::<Spawn>();
     reg.generator::<FlatAsk>("core:flat", flat);
     reg.models::<BoxAsk>("core:box", a_box);
+    reg.models::<BallAsk>("core:ball", a_ball);
 }
 
 /// FNV-1a of this file.
@@ -176,9 +177,28 @@ fn a_box(ask: &BoxAsk, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> 
     ensure!(ask.size.iter().all(|&s| s > 0), "core:box: a box of {:?} voxels", ask.size);
     ensure!(build.block >= 16, "core:box: models are placed in the world's blocks, and it has none ({})", build.block);
     let material = build.material(&ask.material)?;
-    let model: Arc<dyn Prefab> = Arc::new(VoxelModel::from_fn(ask.size, build.block, |_, _, _| material));
+    let model: Arc<dyn Prefab> = Arc::new(VoxelModel::try_from_fn(ask.size, build.block, |_, _, _| material)?);
     // (one model, which has no name of its own beside its row's)
     Ok(vec![(String::new(), model)])
+}
+
+/// Radius in true voxels. The ball sits on its base pivot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BallAsk {
+    pub radius: f64,
+    pub material: String,
+}
+
+fn a_ball(ask: &BallAsk, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
+    let edge = (2. * ask.radius).ceil();
+    ensure!(ask.radius.is_finite() && ask.radius > 0. && edge <= f64::from(u32::MAX), "invalid core:ball radius {}", ask.radius);
+    let mat = build.material(&ask.material)?;
+    let model = VoxelModel::try_from_fn([edge as u32; 3], build.block, |x, y, z| {
+        let r2 = [x, y, z].map(|v| (f64::from(v) + 0.5 - edge / 2.).powi(2)).iter().sum::<f64>();
+        if r2 <= ask.radius.powi(2) { mat } else { 0 }
+    })?;
+    Ok(vec![(String::new(), Arc::new(model))])
 }
 
 #[cfg(test)]

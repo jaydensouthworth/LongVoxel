@@ -5,6 +5,9 @@ use crate::kinds::{LayerDef, LayerIs, ModelDef, ModelRef, PlacementBy};
 use crate::registry::{pack_of, Build, Ground, Registry};
 use crate::{RawValue, Stage};
 use anyhow::{ensure, Context, Result};
+use std::{path::Path, sync::Arc};
+use voxel_engine::source::Prefab;
+use voxel_engine::place::VoxelModel;
 use voxel_engine::place::Composed;
 
 struct Placed<'a> {
@@ -14,7 +17,31 @@ struct Placed<'a> {
     with: Box<RawValue>,
 }
 
+impl ModelRef {
+    pub(crate) fn resolve(&self, reg: &Registry, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
+        match self {
+            Self::Made { by, with } => reg.make_models(by, with, build),
+            Self::File(path) => {
+                let file = std::fs::File::open(path).with_context(|| format!("opening model {}", path.display()))?;
+                let model = VoxelModel::read_lvm(file, build.materials, isize::MAX as usize)
+                    .with_context(|| format!("decoding model {}", path.display()))?.with_block(build.block)?;
+                Ok(vec![(String::new(), Arc::new(model))])
+            }
+        }
+    }
+}
+
 impl Stage {
+    pub(crate) fn model_ref(&self, name: &str) -> Result<ModelRef> {
+        let row = self.defs.get("model").and_then(|t| t.get(name)).with_context(|| format!("missing model {name:?}"))?;
+        let mut from = row.to::<ModelDef>()?.from;
+        if let ModelRef::File(path) = &mut from {
+            let file = self.def_defined_in("model", name).context("missing model's defining file")?;
+            *path = file.parent().unwrap_or(Path::new("")).join(&*path);
+        }
+        Ok(from)
+    }
+
     fn placement_layers(&self) -> Result<Vec<Placed<'_>>> {
         let mut placed = Vec::new();
         for (name, layer) in self.defs_of::<LayerDef>()? {
@@ -28,14 +55,7 @@ impl Stage {
             ensure!(!models.is_empty(), "placement layer {name:?} has no models");
             let mut sets = Vec::with_capacity(models.len());
             for model in models {
-                let row = self
-                    .defs
-                    .get("model")
-                    .and_then(|table| table.get(&model))
-                    .with_context(|| {
-                        format!("placement layer {name:?} names missing model {model:?}")
-                    })?;
-                sets.push(row.to::<ModelDef>()?.from);
+                sets.push(self.model_ref(&model).with_context(|| format!("placement layer {name:?}"))?);
             }
             placed.push(Placed {
                 name,
@@ -69,13 +89,17 @@ impl Stage {
             include_code(hash, &placed.kind)?;
             hash.u64((rule.key)(&placed.with)?);
             hash.u64(placed.models.len() as u64);
-            for ModelRef::Made { by, with } in placed.models {
-                let maker = reg
-                    .model_makers
-                    .get(by.as_str())
-                    .with_context(|| format!("unregistered model maker {by:?}"))?;
-                include_code(hash, &by)?;
-                hash.u64((maker.key)(&with)?);
+            for model in placed.models {
+                match model {
+                    ModelRef::Made { by, with } => {
+                        let maker = reg.model_makers.get(by.as_str()).with_context(|| format!("unregistered model maker {by:?}"))?;
+                        include_code(hash, &by)?;
+                        hash.u64((maker.key)(&with)?);
+                    }
+                    ModelRef::File(path) => {
+                        hash.bytes(&std::fs::read(&path).with_context(|| format!("reading rule model {}", path.display()))?);
+                    }
+                }
             }
         }
         Ok(())
@@ -89,10 +113,10 @@ impl Stage {
         reg: &Registry,
         build: &Build,
         seed: u64,
-    ) -> Result<Ground> {
+    ) -> Result<(Ground, Option<Arc<Composed>>)> {
         let layers = self.placement_layers()?;
         if layers.is_empty() {
-            return Ok(ground);
+            return Ok((ground, None));
         }
         let block = build.block;
         ensure!(
@@ -107,12 +131,8 @@ impl Stage {
         let mut composed = Composed::over_base(ground.source.clone(), block, seed);
         for placed in layers {
             let mut models = Vec::new();
-            for ModelRef::Made { by, with } in placed.models {
-                models.extend(
-                    reg.make_models(&by, &with, build)?
-                        .into_iter()
-                        .map(|(_, model)| model),
-                );
+            for model in placed.models {
+                models.extend(model.resolve(reg, build)?.into_iter().map(|(_, m)| m));
             }
             ensure!(
                 !models.is_empty(),
@@ -127,8 +147,9 @@ impl Stage {
                 .with_context(|| format!("placement layer {:?}", placed.name))?;
             composed = composed.with(models, where_to);
         }
-        ground.source = std::sync::Arc::new(composed);
-        Ok(ground)
+        let composed = Arc::new(composed);
+        ground.source = composed.clone();
+        Ok((ground, Some(composed)))
     }
 }
 
