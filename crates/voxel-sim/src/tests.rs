@@ -121,6 +121,26 @@ fn shape_of_a_crate() {
 }
 
 #[test]
+fn gameplay_rays_filter_liquid_and_follow_patched_collision_voxels() {
+    let mut world = WorldVoxels::new(Arc::new(Layers { ground: 0, water: 2 }), phases());
+    for x in [-2_000_000.0, 2_000_000.0] {
+        let start = DVec3::new(x + 0.09375, 0.1875, -x + 0.03125);
+        let down = DVec3::NEG_Y;
+        let first = world.raycast(start, down, 1.0, |_, _| true).unwrap().unwrap();
+        assert_eq!((first.distance_m, first.value), (0.0625, WATER));
+        assert_eq!(first.entry_normal, [0, 1, 0]);
+        let solid = |phase, _| phase == Phase::Solid;
+        let floor = world.raycast(start, down, 1.0, solid).unwrap().unwrap();
+        assert_eq!((floor.voxel[1], floor.distance_m, floor.value), (-1, 0.1875, STONE));
+        world.patch(first.voxel, WOOD);
+        let patched = world.raycast(start, down, 1.0, solid).unwrap().unwrap();
+        assert_eq!((patched.voxel, patched.distance_m, patched.value), (first.voxel, 0.0625, WOOD));
+        world.forget(first.voxel, first.voxel);
+        assert_eq!(world.raycast(start, down, 1.0, solid).unwrap().unwrap(), floor);
+    }
+}
+
+#[test]
 fn window_is_the_source() {
     let mut w = WorldVoxels::new(Arc::new(Layers { ground: 3, water: 9 }), phases());
     let win = w.window([-20, -20, -20], [30, 30, 30]);

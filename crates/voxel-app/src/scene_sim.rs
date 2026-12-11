@@ -616,27 +616,30 @@ impl Breaker {
     /// within `reach` metres: where it is entered, and the last empty
     /// place before it.
     pub fn look(&self, from: DVec3, dir: Vec3, reach: f32) -> Option<(DVec3, DVec3)> {
-        let dir = dir.as_dvec3();
-        let step = f64::from(VOXEL_M) * 0.5;
-        let (mut block, mut mask) = ([i64::MAX; 3], 0u64);
-        let mut mats = [0u8; 64];
-        let mut normal = [0f32; 3];
-        let mut t = 0.0;
-        while t < f64::from(reach) {
-            let p = from + dir * t;
-            let v = [p.x, p.y, p.z].map(|c| (c / f64::from(VOXEL_M)).floor() as i64);
-            let o = v.map(|c| c.div_euclid(4) * 4);
-            if o != block {
-                block = o;
-                mask = self.edits.sample_block(o, 1, &mut mats, &mut normal);
+        let dir = dir.as_dvec3().try_normalize()?;
+        let voxel_m = f64::from(VOXEL_M);
+        let mut block = None;
+        let mut mask = 0;
+        let mut mats = [0; 64];
+        let hit = voxel_engine::ray::cast(from, dir, f64::from(reach), voxel_m, |voxel| {
+            let low = voxel.map(|c| c.div_euclid(4) * 4);
+            if block != Some(low) {
+                block = Some(low);
+                mask = self.edits.sample_block(low, 1, &mut mats, &mut [0.0; 3]);
             }
-            let bit = (v[0] - o[0]) + 4 * (v[1] - o[1]) + 16 * (v[2] - o[2]);
-            if (mask >> bit) & 1 != 0 && self.matters.0[mats[bit as usize] as usize].phase != Phase::Nothing {
-                return Some((p, from + dir * (t - 2.0 * step).max(0.0)));
-            }
-            t += step;
-        }
-        None
+            let bit = (voxel[0] - low[0]) + 4 * (voxel[1] - low[1]) + 16 * (voxel[2] - low[2]);
+            let visible = mask & (1 << bit) != 0 && self.matters.0[mats[bit as usize] as usize].phase != Phase::Nothing;
+            visible.then_some(())
+        }).ok()??;
+
+        // Keep the tool's half-voxel contact spacing when that point lands
+        // inside the cell. A grazing ray can cross it between two samples.
+        let step = voxel_m * 0.5;
+        let sample = (hit.distance_m / step).ceil() * step;
+        let p = from + dir * sample;
+        let inside = sample <= hit.exit_m && (p / voxel_m).floor().as_i64vec3().to_array() == hit.voxel;
+        let t = if inside { sample } else { (hit.distance_m + hit.exit_m) * 0.5 };
+        Some((from + dir * t, from + dir * (t - voxel_m).max(0.0)))
     }
 
     /// Take everything within `radius` (metres) of `centre` out of the
@@ -1684,6 +1687,11 @@ mod tests {
             let neighbour = [cell[0] + 1, cell[1], cell[2]];
             breaker.fill(centre, VOXEL_M * 0.4, 1).apply(&mut sim.world);
             assert_eq!((edits.voxel(cell), edits.voxel(neighbour)), (1, 0));
+            // The diagonal crosses the corner for less than two millimetres.
+            let low = centre - DVec3::splat(voxel_m * 0.5);
+            let from = low + DVec3::new(-1.2, 0.5, -0.21) * voxel_m;
+            let (grazed, _) = breaker.look(from, Vec3::new(1.0, 0.0, 1.0), 1.0).unwrap();
+            assert_eq!((grazed / voxel_m).floor().as_i64vec3().to_array(), cell);
             let (hit, before) = breaker.look(centre + DVec3::Y, -Vec3::Y, 2.0).unwrap();
             assert_eq!((hit / voxel_m).floor().as_i64vec3().to_array(), cell);
             assert!(before.y >= centre.y + voxel_m * 0.5);
