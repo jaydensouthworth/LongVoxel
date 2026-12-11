@@ -5,7 +5,6 @@ use crate::viewer::input::{BindingEdit, Control};
 use ash::vk;
 use voxel_scene::graphics::{Graphics, Presentation, TraceRate};
 use voxel_scene::input::Action;
-use winit::event::MouseButton;
 use winit::keyboard::{KeyCode, ModifiersState};
 
 const RATES: [TraceRate; 6] = [
@@ -222,11 +221,11 @@ impl Editor {
         }
     }
 
-    pub(in crate::viewer) fn capture_button(
+    pub(in crate::viewer) fn capture_control(
         &mut self,
-        button: MouseButton,
+        control: Control,
     ) -> Option<GraphicsAction> {
-        let event = self.graphics.as_mut()?.controls.as_mut()?.mouse(button)?;
+        let event = self.graphics.as_mut()?.controls.as_mut()?.assign(control)?;
         self.picture = None;
         Some(event)
     }

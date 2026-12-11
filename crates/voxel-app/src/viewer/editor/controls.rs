@@ -1,4 +1,4 @@
-//! Keyboard and mouse binding editor inside the viewer settings panel.
+//! Gameplay binding editor inside the viewer settings panel.
 use super::graphics::GraphicsAction;
 use super::{Panel, ACCENT, WIDTH};
 use crate::viewer::input::{BindingEdit, Control, CONTROLS};
@@ -81,7 +81,7 @@ impl ControlsMenu {
         GraphicsAction::Bind(CONTROLS[self.row].0, change)
     }
 
-    fn assign(&mut self, control: Control) -> Option<GraphicsAction> {
+    pub(super) fn assign(&mut self, control: Control) -> Option<GraphicsAction> {
         let mode = self.capture?;
         if let Err(error) = control.check_bindable() {
             self.status = error.to_string();
@@ -93,11 +93,6 @@ impl ControlsMenu {
             Capture::Replace => BindingEdit::Replace(self.current(), control),
             Capture::Add => BindingEdit::Add(control),
         }))
-    }
-
-    /// Capture a mouse button even if the pointer is outside the panel.
-    pub(super) fn mouse(&mut self, button: winit::event::MouseButton) -> Option<GraphicsAction> {
-        self.assign(Control::Mouse(button))
     }
 
     pub(super) fn key(&mut self, key: KeyCode, mods: ModifiersState) -> Option<GraphicsAction> {
@@ -198,7 +193,7 @@ impl ControlsMenu {
         let help = if !self.status.is_empty() {
             &self.status
         } else if self.capture.is_some() {
-            "Press a key or mouse button. Esc cancels."
+            "Press a key/button or move a stick. Esc cancels."
         } else {
             "Up/down select action   Left/right select binding"
         };
@@ -232,7 +227,7 @@ mod tests {
         assert!(menu.capture.is_some());
         assert!(menu.status.contains("reserved"));
         let Some(GraphicsAction::Bind(action, BindingEdit::Replace(Some(old), next))) =
-            menu.mouse(winit::event::MouseButton::Middle)
+            menu.assign(Control::Mouse(winit::event::MouseButton::Middle))
         else {
             panic!("expected a replacement")
         };
@@ -250,7 +245,7 @@ mod tests {
         );
         menu.key(KeyCode::Insert, ModifiersState::empty());
         menu.key(KeyCode::Escape, ModifiersState::empty());
-        assert!(menu.mouse(winit::event::MouseButton::Left).is_none());
+        assert!(menu.assign(Control::Mouse(winit::event::MouseButton::Left)).is_none());
         assert!(matches!(
             menu.key(KeyCode::Tab, ModifiersState::empty()),
             Some(GraphicsAction::GraphicsPage)

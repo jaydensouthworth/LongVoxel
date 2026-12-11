@@ -54,6 +54,7 @@ impl App {
             .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
         self.editor.cancel_drag();
         self.input.state.clear();
+        self.gamepads.invalidate();
         self.jump_pressed = false;
         if let Some(w) = &self.window {
             self.cfg.display.settings.fullscreen = w.fullscreen().is_some();
@@ -86,6 +87,7 @@ impl App {
                 self.editor.graphics_status(message);
             }
             Close => {
+                self.gamepads.invalidate();
                 let locked = self.editor.close_graphics();
                 self.set_locked(locked);
             }

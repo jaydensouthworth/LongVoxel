@@ -1776,6 +1776,7 @@ dependencies = [
  "env_logger",
  "glam",
  "gpu-allocator",
+ "libc",
  "log",
  "mimalloc",
  "raw-window-handle",
