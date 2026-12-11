@@ -172,9 +172,9 @@ struct Args {
     shift_test: bool,
     /// `--sheet-truth x,z[,r[,dip[,under]]]`: see `sheet_truth`.
     sheet_truth: Option<Vec<f32>>,
-    /// `--follow`: the trees' windows follow the camera
-    /// (`Streamer::follow`). Not unless asked, yet.
-    follow: bool,
+    /// `--no-follow`: the trees' windows stay where the world was built,
+    /// wherever the camera goes (`Streamer::follow` is not asked for).
+    no_follow: bool,
     /// `--shift-at <frame>:<dx>,<dy>,<dz>[:<tree>]`, as often as wanted:
     /// before that frame of a run without a window, tree `tree`'s window
     /// (0, the detailed one, if not said) is moved that many shift cells
@@ -276,7 +276,7 @@ fn parse_args() -> Args {
         edit_test: false,
         shift_test: false,
         sheet_truth: None,
-        follow: false,
+        no_follow: false,
         shift_at: Vec::new(),
         watch: None,
         settle_first: false,
@@ -400,7 +400,8 @@ fn parse_args() -> Args {
             "--edit-test" => a.edit_test = true,
             "--shift-test" => a.shift_test = true,
             "--sheet-truth" => a.sheet_truth = Some(val().split(',').map(|s| s.parse().unwrap()).collect()),
-            "--follow" => a.follow = true,
+            "--follow" => a.no_follow = false,
+            "--no-follow" => a.no_follow = true,
             "--settle-first" => a.settle_first = true,
             "--watch" => {
                 let v = val();
@@ -3459,11 +3460,11 @@ fn main() -> Result<()> {
         hysteresis: args.exact_stream.then_some(1.0),
     });
     drop(world);
-    // The trees are windows on the world, and follow the camera where
-    // that is asked for (`--follow`), of a scene whose world has no edge
-    // (`Scene::follows`). What draws them takes where each stands with
-    // the streamer's packets (`TraceRenderer::take_window`).
-    if scene.follows() && args.follow {
+    // The trees are windows on the world, and follow the camera: of a
+    // scene whose world has no edge (`Scene::follows`), and unless told
+    // not to. What draws them takes where each stands with the
+    // streamer's packets (`TraceRenderer::take_window`).
+    if scene.follows() && !args.no_follow {
         for tree in 0..1 + far_root.is_some() as usize {
             streamer.follow(tree, true);
         }
