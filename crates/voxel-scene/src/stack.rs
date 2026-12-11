@@ -1125,6 +1125,8 @@ impl Stage {
         let baked: &[GpuMaterial] = bytemuck::cast_slice(table.gpu_bytes());
         for (id, m) in baked.iter().enumerate() {
             h.u64(id as u64);
+            // A generator or rule can resolve a material name to this byte.
+            h.str(table.name(id as u8));
             h.value(&m.albedo);
             h.u64(m.flags as u64);
         }
