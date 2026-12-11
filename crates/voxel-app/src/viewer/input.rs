@@ -1,7 +1,17 @@
 //! Translate the project's physical keyboard names at the window boundary.
 use anyhow::Result;
+use std::collections::BTreeSet;
 use voxel_scene::input::{Action, ActionInput, Bindings};
 use winit::keyboard::KeyCode;
+
+/// X11 can report the first auto-repeat after focus restoration as an
+/// ordinary key-down. Suppress the entire restored hold until physical key-up.
+pub(super) fn restored_press(keys: &mut BTreeSet<KeyCode>, key: KeyCode, synthetic: bool) -> bool {
+    if synthetic {
+        keys.insert(key);
+    }
+    keys.contains(&key)
+}
 
 pub fn gameplay_bindings(settings: &Bindings) -> Result<ActionInput<KeyCode>> {
     use serde::de::value::StrDeserializer;
@@ -50,6 +60,16 @@ pub(super) fn control_labels(input: &ActionInput<KeyCode>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restored_hold_stays_inactive_through_an_unmarked_repeat() {
+        let mut restored = BTreeSet::new();
+        assert!(restored_press(&mut restored, KeyCode::KeyI, true));
+        assert!(restored_press(&mut restored, KeyCode::KeyI, false));
+        assert!(!restored_press(&mut restored, KeyCode::KeyW, false));
+        restored.remove(&KeyCode::KeyI);
+        assert!(!restored_press(&mut restored, KeyCode::KeyI, false));
+    }
 
     #[test]
     fn defaults_and_project_overrides_resolve_to_real_physical_keys() {

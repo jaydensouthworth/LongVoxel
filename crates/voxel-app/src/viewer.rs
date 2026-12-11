@@ -6,7 +6,7 @@ mod input;
 mod latency;
 use latency::LatencySample;
 mod tour;
-use input::control_labels;
+use input::{control_labels, restored_press};
 pub use input::gameplay_bindings;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
@@ -204,6 +204,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         walking: None,
         jump_pressed: false,
         input,
+        restored_keys: Default::default(),
         modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
@@ -289,6 +290,7 @@ struct App {
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
     input: ActionInput<KeyCode>,
+    restored_keys: std::collections::BTreeSet<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
@@ -1933,8 +1935,7 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
-                            // Focus restoration can replay held keys without a physical press.
-                            if is_synthetic { return; }
+                            if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
                             if code == KeyCode::Tab {
                                 if !event.repeat {
                                     if let Err(e) = self.set_editor(!self.editor.active) {
@@ -2115,12 +2116,14 @@ impl ApplicationHandler for App {
                             }
                         }
                         ElementState::Released => {
+                            self.restored_keys.remove(&code);
                             self.input.release(code);
                         }
                     }
                 }
             }
             WindowEvent::Focused(false) => {
+                self.restored_keys.clear();
                 self.jump_pressed = false;
                 self.editor.cancel_drag();
                 self.modifiers = ModifiersState::default();
