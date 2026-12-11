@@ -7,9 +7,12 @@
 //! looks like from across the valley are the engine's business.
 
 use crate::terrain::{mat, tree_prefabs, AlpineSource, INST_VOX, TREE_GRID_M};
-use voxel_engine::place::{chance_of, Composed, Placement, Placements, Scatter, Stand, VoxelModel};
+use voxel_engine::place::{chance_of, Placement, Placements, Scatter, Stand, VoxelModel};
 use voxel_engine::source::Prefab;
 use std::sync::Arc;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use voxel_scene::{Build, Ground};
 
 /// A boulder: a few lumps run together, mossed over on top. `which`
 /// makes each its own.
@@ -58,8 +61,6 @@ fn boulder(which: u32) -> VoxelModel {
     })
 }
 
-/// How far a boulder sits in the ground, voxels.
-const SUNK: i64 = 6;
 
 /// The scene's forest, as the placement layer takes it: where the trees
 /// stand, and how thickly. (The scene's own rule for that - a tree to a
@@ -125,61 +126,80 @@ impl Placements for Forest {
     }
 }
 
-/// The scene's ground alone, with everything that stands on it placed by
-/// the engine: boulders, and the forest.
-pub fn compose_all(seed: u64, forest: bool) -> Composed {
-    compose_ground(Arc::new(AlpineSource::new(seed).ground_only()), forest)
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BoulderModels { pub count: u32 }
+
+impl Default for BoulderModels {
+    fn default() -> Self { Self { count: 5 } }
 }
 
-/// Place the alpine boulders and trees over this ground-only source. Its
-/// water level and terrain are shared with the scene's height queries.
-pub fn compose_ground(ground: Arc<AlpineSource>, forest: bool) -> Composed {
-    let trees = tree_prefabs();
-    let widest = trees.iter().map(|m| m.dims()[0].max(m.dims()[2])).max().unwrap_or(1) as f64
-        * INST_VOX as f64
-        * ground.voxel_m();
-    let (models, scatter) = boulders(ground.clone());
-    let all = Composed::over_base(ground.clone(), INST_VOX, 0x51A6).with(models, scatter);
-    // (`forest: false`: the ground bare of trees, to look at)
-    if forest { all.with(trees, Arc::new(Forest { src: ground, widest })) } else { all }
+pub(crate) fn boulder_models(ask: &BoulderModels, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
+    ensure!(build.block == INST_VOX, "boulders require {INST_VOX}-voxel placement blocks");
+    Ok((0..ask.count).map(|k| (k.to_string(), Arc::new(boulder(k)) as Arc<dyn Prefab>)).collect())
 }
 
-/// The scene's ground - with its forest, as the scene itself draws it -
-/// and the boulders laid over it.
-pub fn compose(src: Arc<AlpineSource>) -> Composed {
-    let (models, scatter) = boulders(src.clone());
-    Composed::new(src, models, scatter, INST_VOX, 0x51A6)
+pub(crate) fn tree_models(_: &(), build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
+    ensure!(build.block == INST_VOX, "forest models require {INST_VOX}-voxel placement blocks");
+    Ok(tree_prefabs().into_iter().enumerate().map(|(i, prefab)| {
+        (crate::terrain::tree_model_name(i), prefab)
+    }).collect())
 }
 
-/// The boulders: their models, and where they lie.
-fn boulders(src: Arc<AlpineSource>) -> (Vec<Arc<dyn Prefab>>, Arc<dyn Placements>) {
-    let models: Vec<Arc<dyn Prefab>> = (0..5).map(|k| Arc::new(boulder(k)) as Arc<dyn Prefab>).collect();
+fn terrain(ground: &Ground) -> Result<Arc<AlpineSource>> {
+    ground.terrain.clone().and_then(crate::ground::as_source).context("this placement rule requires Alpine terrain")
+}
+
+pub(crate) fn forest(_: &(), ground: &Ground, models: &[Arc<dyn Prefab>], _: &Build) -> Result<Arc<dyn Placements>> {
+    let ground = terrain(ground)?;
+    ensure!(models.len() == crate::terrain::TREE_MODEL_COUNT, "forest rule requires the complete tree model set");
+    let widest = models.iter().map(|m| m.dims()[0].max(m.dims()[2])).max().unwrap_or(1) as f64
+        * INST_VOX as f64 * ground.voxel_m();
+    Ok(Arc::new(Forest { src: ground, widest }))
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BoulderRule {
+    seed: u64, plot: i64, sunk: i64, whole_blocks: bool,
+    base: f64, high: f64, from_m: f64, over_m: f64, dry_m: f64,
+}
+
+impl Default for BoulderRule {
+    fn default() -> Self {
+        Self { seed: 0xB01D, plot: 6, sunk: 6, whole_blocks: false, base: 0.03, high: 0.22, from_m: 1250.0, over_m: 700.0, dry_m: 0.5 }
+    }
+}
+
+pub(crate) fn boulders(ask: &BoulderRule, ground: &Ground, models: &[Arc<dyn Prefab>], build: &Build) -> Result<Arc<dyn Placements>> {
+    let ask = *ask;
+    ensure!(ask.plot > 0 && ask.over_m > 0.0 && [ask.base, ask.high, ask.from_m, ask.over_m, ask.dry_m].iter().all(|v| v.is_finite()),
+            "boulder plot and over_m must be positive and all parameters finite");
+    let src = terrain(ground)?;
     let v = src.voxel_m();
-    let (for_density, for_ground) = (src.clone(), src.clone());
+    let for_density = src.clone();
     let scatter = Scatter {
         memo: Default::default(),
-        plot: 6,
-        models: (0..5).map(|k| (k, 1.0)).collect(),
-        seed: 0xB01D,
-        // Boulders lie on open ground: few in the valleys, more with
-        // height, none under water or where the forest is thick.
+        plot: ask.plot,
+        models: (0..models.len() as u32).map(|k| (k, 1.0)).collect(),
+        seed: ask.seed,
         density: Box::new(move |x, z| {
             let (mx, mz) = for_density.metres(x, z);
             let h = for_density.height_m(mx, mz, 2.0).0;
-            if h < for_density.water_level() + 0.5 {
+            if h < for_density.water_level() + ask.dry_m {
                 return 0.0;
             }
-            let high = ((h - 1250.0) / 700.0).clamp(0.0, 1.0);
+            let high = ((h - ask.from_m) / ask.over_m).clamp(0.0, 1.0);
             let open = 1.0 - for_density.forest_density(mx, mz, h).clamp(0.0, 1.0);
-            ((0.03 + 0.22 * high * high) * open * open) as f32
+            ((ask.base + ask.high * high * high) * open * open) as f32
         }),
         ground: Box::new(move |x, z| {
-            let (mx, mz) = for_ground.metres(x, z);
-            for_ground.height_m(mx, mz, 0.5).0 / v
+            let (mx, mz) = src.metres(x, z);
+            src.height_m(mx, mz, 0.5).0 / v
         }),
-        sunk: SUNK,
-        whole_blocks: false,
-        block: INST_VOX,
+        sunk: ask.sunk,
+        whole_blocks: ask.whole_blocks,
+        block: build.block,
     };
-    (models, Arc::new(scatter))
+    Ok(Arc::new(scatter))
 }

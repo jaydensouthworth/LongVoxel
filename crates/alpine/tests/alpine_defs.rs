@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use voxel_scene::kinds::{material_table, BodyDef, GasDef, MaterialDef, SoftDef};
 use voxel_scene::{sim, Layer, Part};
-use voxel_sim::data::{LiquidDefs, MatterDef, PhysicsDefs, BUILTIN};
+use voxel_sim::data::{LiquidDefs, MatterDef, PhysicsDefs};
 
 fn layer(path: &str) -> Layer {
     Layer::read(
@@ -78,7 +78,7 @@ fn alpine_physics_definitions_match_the_source_file() {
         soft: kinds(&library, SoftDef::def),
         gases: kinds(&library, GasDef::kind),
     };
-    let expected = PhysicsDefs::parse(BUILTIN).unwrap();
+    let expected = PhysicsDefs::parse(alpine::SAMPLE_PHYSICS).unwrap();
     let registry = alpine::terrain::materials();
     for name in expected.materials.keys() {
         assert!((1..registry.len()).any(|id| registry.name(id as u8) == name), "no material {name}");
