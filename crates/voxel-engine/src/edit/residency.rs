@@ -18,6 +18,9 @@ pub trait EditPage: Send + Sync {
     fn file_bytes(&self) -> usize {
         0
     }
+    fn copied_file_bytes(&self) -> usize {
+        0
+    }
     /// Return a view of the same immutable revision under a new material table.
     /// A source without this capability can be exported through exact records.
     fn rebind(&self, _ids: &[Option<u8>; 256]) -> Option<Arc<dyn EditPage>> {
@@ -57,7 +60,9 @@ pub struct EditResidency {
     pub packed_bytes: usize,
     /// Compressed payload available in immutable files.
     pub file_bytes: u64,
-    /// Payload bytes read while validating legacy regions and faulting pages.
+    /// Compressed payload duplicated into private snapshot files when linking was unavailable.
+    pub copied_file_bytes: u64,
+    /// Payload bytes read while copying snapshots, validating legacy regions and faulting pages.
     pub payload_read_bytes: u64,
     pub clean_bytes: usize,
     pub clean_budget: usize,
@@ -122,6 +127,7 @@ pub(super) struct Archive {
     pages: Vec<Page>,
     packed: usize,
     file_bytes: u64,
+    copied_file_bytes: u64,
     open_read_bytes: u64,
     generation: Option<u64>,
     changed: HashSet<RegionKey, Keyed>,
@@ -161,6 +167,7 @@ impl Archive {
             pages: Vec::new(),
             packed: 0,
             file_bytes: 0,
+            copied_file_bytes: 0,
             open_read_bytes: 0,
             generation: None,
             changed: HashSet::default(),
@@ -252,6 +259,7 @@ impl EditLayer {
             entry.solid = id(entry.solid)?;
         }
         archive.file_bytes = old.file_bytes;
+        archive.copied_file_bytes = old.copied_file_bytes;
         archive.packed = old.packed;
         archive.generation = old.generation;
         archive.changed = old.changed.clone();
@@ -329,6 +337,7 @@ impl EditLayer {
             stats.page_loads = cache.loads;
             stats.packed_bytes = archive.packed;
             stats.file_bytes = archive.file_bytes;
+            stats.copied_file_bytes = archive.copied_file_bytes;
             stats.payload_read_bytes = archive.open_read_bytes + cache.payload_read_bytes;
             stats.clean_budget = archive.budget;
         }
@@ -402,6 +411,7 @@ impl EditLayer {
         archive.entries.extend(entries);
         archive.packed += page.backing_bytes();
         archive.file_bytes += page.file_bytes() as u64;
+        archive.copied_file_bytes += page.copied_file_bytes() as u64;
         archive.open_read_bytes += open_read_bytes;
         let decoded_bytes = records.len()
             * (std::mem::size_of::<EditChunk>() + 3 * std::mem::size_of::<usize>())

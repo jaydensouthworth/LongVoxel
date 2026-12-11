@@ -159,10 +159,13 @@ impl EditStore {
             .collect::<Result<Vec<_>>>()?;
         let mut layer = EditLayer::from_records(&shapes, &BTreeMap::new())?;
         layer.set_clean_budget(clean_budget);
-        for (&key, &hash) in &index.regions {
-            let path = self.region(key, hash);
-            region::open(&path, key, hash, &index.over, materials, &mut layer)
-                .with_context(|| format!("reading {}", path.display()))?;
+        if !index.regions.is_empty() {
+            let snapshot = region::SnapshotDir::new()?;
+            for (&key, &hash) in &index.regions {
+                let path = self.region(key, hash);
+                region::open(&path, &snapshot, key, hash, &index.over, materials, &mut layer)
+                    .with_context(|| format!("reading {}", path.display()))?;
+            }
         }
         layer.mark_archive_saved(self.generation.unwrap());
         Ok(layer)

@@ -37,6 +37,7 @@ fn immutable_file_readers_survive_eviction_replacement_and_copy() -> Result<()> 
     let readers = Arc::new(store.load(&table(21), 0)?);
     assert_eq!(readers.residency().payload_read_bytes, 0);
     assert_eq!(readers.residency().packed_bytes, 0);
+    assert_eq!(readers.residency().copied_file_bytes, 0);
     for x in [-4096, 0, 4096] {
         assert_eq!(readers.put_in([x, 0, 0], 4096), Some(21));
     }
@@ -101,8 +102,8 @@ fn immutable_file_readers_survive_eviction_replacement_and_copy() -> Result<()> 
             std::fs::read(store.dir.join(e.file_name()))?
         );
     }
-    // Replace/unlink every old pathname. The handles still refer to the
-    // already-open immutable files, even for pages never yet requested.
+    // Replacing every published path leaves the private revision readable,
+    // even for pages never requested before.
     std::fs::rename(&store.dir, root.join("previous"))?;
     std::fs::rename(&copy.dir, &store.dir)?;
     std::fs::remove_dir_all(root.join("previous"))?;
@@ -202,6 +203,26 @@ fn legacy_readonly_and_corrupt_index_recover_and_payload_fault_is_fallible() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn footprint(stage: &str) -> Result<usize> {
+    let all = std::fs::read_dir("/proc/self/fd")?.collect::<std::io::Result<Vec<_>>>()?;
+    let regions = all
+        .iter()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter(|p| p.extension().is_some_and(|x| x == "lvr"))
+        .count();
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let rss = status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .unwrap_or("");
+    eprintln!(
+        "{stage}: {regions} region descriptors, {} total including diagnostic directory, {rss}",
+        all.len()
+    );
+    Ok(regions)
+}
+
 #[test]
 #[ignore = "file-backed edit memory and I/O measurement"]
 fn measured_file_pages() -> Result<()> {
@@ -244,22 +265,6 @@ fn measured_file_pages() -> Result<()> {
                 .unwrap_or(0)
         };
         #[cfg(target_os = "linux")]
-        fn footprint(stage: &str) -> Result<()> {
-            let all = std::fs::read_dir("/proc/self/fd")?.collect::<std::io::Result<Vec<_>>>()?;
-            let regions = all
-                .iter()
-                .filter_map(|e| std::fs::read_link(e.path()).ok())
-                .filter(|p| p.extension().is_some_and(|x| x == "lvr"))
-                .count();
-            let status = std::fs::read_to_string("/proc/self/status")?;
-            let rss = status
-                .lines()
-                .find(|l| l.starts_with("VmRSS:"))
-                .unwrap_or("");
-            eprintln!("{stage}: {regions} region descriptors, {} total including diagnostic directory, {rss}",all.len());
-            Ok(())
-        }
-        #[cfg(target_os = "linux")]
         footprint("before")?;
         let before = io();
         let start = std::time::Instant::now();
@@ -294,5 +299,92 @@ fn measured_file_pages() -> Result<()> {
         #[cfg(target_os = "linux")]
         footprint("dropped")?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_device_snapshot_survives_readonly_source_removal() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let other = Path::new("/dev/shm");
+    let Ok(meta) = other.metadata() else {
+        return Ok(());
+    };
+    if meta.dev() == std::env::temp_dir().metadata()?.dev() {
+        return Ok(());
+    }
+    let root = other.join(format!("longvoxel-copy-fallback-{}", std::process::id()));
+    let store = sample_store(root.clone())?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
+    let pinned = store.load(&table(13), 0);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
+    let pinned = pinned?;
+    let stats = pinned.residency();
+    assert!(stats.file_bytes > 0);
+    assert_eq!(stats.copied_file_bytes, stats.file_bytes);
+    assert_eq!(stats.payload_read_bytes, stats.file_bytes);
+    std::fs::remove_dir_all(root)?;
+    for x in [-4096, 0, 256, 4096] {
+        assert_eq!(pinned.try_get([x, 0, 0])?, Some(13));
+    }
+    assert_eq!(pinned.residency().clean_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn truncated_linked_revision_reports_a_page_error_without_losing_the_other_regions() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lv-truncated-snapshot-{}", std::process::id()));
+    let store = sample_store(root.clone())?;
+    let pinned = store.load(&table(9), 0)?;
+    let file = store.region([0; 3], store.index.as_ref().unwrap().regions[&[0; 3]]);
+    File::options().write(true).open(file)?.set_len(0)?;
+    let message = format!("{:#}", pinned.try_get([256, 0, 0]).unwrap_err());
+    assert!(message.contains(".lvr") && message.contains("block [1, 0, 0]"));
+    assert_eq!(pinned.try_get([-4096, 0, 0])?, Some(9));
+    drop(pinned);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "sparse edit descriptor scaling under an externally set ulimit"]
+fn measured_distributed_regions() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("LV_EDIT_FD_DIR").expect("LV_EDIT_FD_DIR"));
+    let mut store = EditStore::open(dir)?;
+    const REGIONS: i64 = 2048;
+    let keys = -(REGIONS / 2)..REGIONS / 2;
+    if !store.exists() {
+        let mut edits = EditLayer::default();
+        for x in keys.clone() {
+            edits.set([x * 4096, 0, 0], 9);
+            edits.set([x * 4096 + 1, 0, 0], 0);
+        }
+        store.save(vec![], edits.stored_regions(), &stamp(), &table(9), false)?;
+    }
+    let before = footprint("before")?;
+    let start = std::time::Instant::now();
+    let layer = store.load(&table(17), 0)?;
+    let opened = start.elapsed();
+    assert_eq!(footprint("opened")?, before);
+    for x in keys.clone() {
+        assert_eq!(layer.put_in([x * 4096, 0, 0], 4096), Some(17));
+    }
+    assert_eq!(layer.residency().page_loads, 0);
+    let coarse = start.elapsed() - opened;
+    let first = std::time::Instant::now();
+    for x in keys {
+        assert_eq!(layer.try_get([x * 4096, 0, 0])?, Some(17));
+    }
+    let exact = first.elapsed();
+    assert_eq!(layer.residency().page_loads, REGIONS as u64);
+    assert_eq!(layer.residency().clean_bytes, 0);
+    let close = std::time::Instant::now();
+    drop(layer);
+    eprintln!(
+        "{REGIONS} regions open {opened:?}, coarse all {coarse:?}, exact all {exact:?}, drop {:?}",
+        close.elapsed()
+    );
+    assert_eq!(footprint("dropped")?, before);
     Ok(())
 }
