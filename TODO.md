@@ -241,6 +241,10 @@ navigation and graphics settings.
   On the integrated painted-material, emissive-light and inspector build
   (`6a6c072`), the full 12 s quarter-rate repeats measured 226 and 218 fps
   at the 1% low (4.43 and 4.58 ms wall clock). The inspector was closed.
+  The traversal and resolve changes (`cecb665`) lowered GPU p99 to 3.42
+  and 3.46 ms from 3.68 and 3.70 ms. Wall-clock 1% lows were 165 and
+  234 fps versus 225 and 225 in the interleaved controls. Post-fence
+  presentation reached 2.24 ms p99 in the 165 fps run. [Four-flight comparison](tools/measure/README.md#fullscreen-traversal-and-resolve-comparison).
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made

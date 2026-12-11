@@ -259,6 +259,27 @@ spirv-opt --set-spec-const-default-value "0:32 1:4" --freeze-spec-const \
 spirv-val --target-env vulkan1.3 /tmp/resolve-32x4.spv
 ```
 
+### Fullscreen traversal and resolve comparison
+
+The native 1440p Alpine flight above ran twice on each integrated build,
+in the order shown. Each used fixed-quarter tracing, the default effects,
+streaming and threaded simulation. The inspector was closed. The old build
+was `6a6c072`. The new build was `cecb665`, including the validated
+workgroup stack and resolve changes. All 25 embedded shader modules in
+each executable matched a fresh compile.
+
+| Build | Frames | Average fps | 1% low fps | Frame p99 ms | GPU p99 ms | Present-call p99 ms after fence |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Old, first | 3,259 | 272 | 225 | 4.45 | 3.68 | 0.08 |
+| New, first | 3,385 | 282 | 165 | 6.07 | 3.42 | 2.24 |
+| New, second | 3,486 | 290 | 234 | 4.27 | 3.46 | 0.21 |
+| Old, second | 3,238 | 270 | 225 | 4.44 | 3.70 | 0.14 |
+
+The new build reduced GPU p99 in both flights. The first new flight also
+had a much longer presentation tail after the GPU fence had signalled.
+The cause of that variation remains open. Neither new flight achieved the
+4.00 ms wall-clock p99 target.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
