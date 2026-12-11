@@ -432,7 +432,13 @@ impl Editor {
             return Ok(());
         };
         let stage = scene.stage();
-        let row = scene.id_text(id).and_then(|id| stage.row(&id.0));
+        let row = scene.id_text(id).and_then(|id| stage.row(&id.0)).filter(|&r| {
+            // A picked object that disappears releases its viewport selection.
+            // An inactive row explicitly opened in the hierarchy has no bounds.
+            let selected = self.selected.as_ref().unwrap();
+            selected.bounds.is_none() || (stage.in_use(r)
+                && stage.entities()[r].parts.get(if selected.body.is_some() { "Body" } else { "Placed" }).is_some())
+        });
         let Some(row) = row else {
             self.selected = None;
             self.cancel_drag();
