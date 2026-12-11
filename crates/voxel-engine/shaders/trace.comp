@@ -562,11 +562,8 @@ void main() {
     // to be ones a shift does not change.)
     uint lvl = uint(log2(s) + 0.5);
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
-    uint face = 6u;
-    if (perFace) {
-        face = hit.normal.x != 0.0 ? 0u : (hit.normal.y != 0.0 ? 2u : 4u);
-        if (hit.normal.x + hit.normal.y + hit.normal.z > 0.0) face += 1u;
-    }
+    bool localFace = pc.localLights.x > 0u && clearT <= 0.0 && !hit.foliage;
+    uint face = (perFace || localFace) ? lcFace(hit.normal) : 6u;
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
     // what the shade pass is to light the pixel with: the texel's slot,
@@ -592,6 +589,7 @@ void main() {
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                     LC_X(slot) = pv.x;
+                    if (pc.localLights.x > 0u) LC_LOCAL(slot) = LC_LOCAL(ps);
                     LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                     seeded = true;
                 }
@@ -605,7 +603,7 @@ void main() {
         // for good. light.comp begins a texel again if a sample says the
         // opposite of what it holds.)
         if (((pix.x * 7u + pix.y * 13u + uint(pc.misc.x)) & 1023u) == 0u) want = 300.0;
-        if (float(cnt) >= want) {
+        if (float(cnt) >= want && pc.localLights.x == 0u) {
             // nothing more will be asked of the lighting pass for it this
             // frame: the value just read is the one to shade with, and the
             // shade pass is spared reading it again
@@ -637,7 +635,7 @@ void main() {
                     r.slot = slot;
                     r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u);
                     r.seed = rng;
-                    r.pad = 0u;
+                    r.pad = localFace ? (face + 1u) | (hard ? 8u : 0u) : 0u;
                     reqs[idx] = r;
                 }
             }

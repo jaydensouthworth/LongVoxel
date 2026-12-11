@@ -3615,6 +3615,7 @@ fn main() -> Result<()> {
         world_info,
     );
     renderer.inner.set_materials(&mut gpu, &registry)?;
+    renderer.inner.set_local_lights(&mut gpu, scene.local_lights().1)?;
     renderer.inner.set_environment(env);
     // (what a dig throws up is looked for by name, further down)
     let thrown: Vec<(String, usize)> =

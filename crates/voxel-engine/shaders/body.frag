@@ -22,6 +22,7 @@
 #include "frame.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
+#include "local_sample.glsl"
 #include "body_common.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
@@ -396,6 +397,8 @@ void main() {
     }
     vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
     vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
+    if (pc.localLights.x > 0u)
+        light += sampleLocalLights(pc.pos.xyz / VOXEL_M + rd * tHit, n, n, 1., false, leaf);
     vec3 col = aerialPerspective(albedo * light, rd, tHit * VOXEL_M);
     if (wet > 0.0) {
         // Under water: what reaches the eye of it is what the water lets

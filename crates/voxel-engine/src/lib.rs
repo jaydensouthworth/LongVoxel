@@ -9,6 +9,7 @@ pub mod sheet;
 pub mod gpu;
 pub mod gpu_world;
 pub mod headless;
+pub mod local_light;
 pub mod material;
 pub mod particles;
 pub mod place;

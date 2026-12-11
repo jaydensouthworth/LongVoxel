@@ -81,6 +81,10 @@ layout(local_size_x = 64) in;
 #include "water.glsl"
 #define MIRROR_LIST
 #include "mirror.glsl"
+#include "atmo.glsl"
+#include "weather.glsl"
+#include "mirror_light.glsl"
+#include "local_light.glsl"
 
 layout(binding = 34, rg32ui) uniform writeonly uimage2D gbufMirror;
 layout(binding = 36, r32f) uniform writeonly image2D mirrorFar;
@@ -208,8 +212,11 @@ void main() {
     uint lvl = uint(log2(s) + 0.5);
     // (keyed by the world's cell, as in trace.comp)
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
+    bool localFace = pc.localLights.x > 0u && !h.foliage;
+    uint face = localFace ? lcFace(h.normal) : 6u;
+    bool hard = h.matId != 0u && (materials[h.matId].flags & MAT_HARD_FACES) != 0u;
     bool claimed;
-    uint slot = lcFindOrInsert(q, lvl | (6u << 5) | (tree << 8), claimed);
+    uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
     // (with no texel to be had: most of the sun, most of the sky)
     uint light = 39321u | (49151u << 16);
     if (slot != LC_NONE) {
@@ -227,6 +234,7 @@ void main() {
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                     LC_X(slot) = pv.x;
+                    if (pc.localLights.x > 0u) LC_LOCAL(slot) = LC_LOCAL(ps);
                     LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                     v.x = pv.x;
                     seeded = true;
@@ -251,12 +259,20 @@ void main() {
                     q.slot = slot;
                     q.flags = tree | (volumetric ? 4u : 0u);
                     q.seed = rng;
-                    q.pad = 0u;
+                    q.pad = localFace ? (face + 1u) | (hard ? 8u : 0u) : 0u;
                     reqs[idx] = q;
                 }
             }
         }
     }
-    imageStore(gbufMirror, ivec2(pix),
-               uvec4(packMirror(albedo, n, light, (h.t * scale - tS) * VOXEL_M, h.foliage), 0u, 0u));
+    uvec2 reflected = packMirror(albedo, n, light, (h.t * scale - tS) * VOXEL_M, h.foliage);
+    if (pc.localLights.x > 0u && slot != LC_NONE) {
+        uint local = LC_LOCAL(slot);
+        if (local != 0u) {
+            vec3 at = (tree == 0u ? hp : hp - pc.farAt.xyz) * (scale * VOXEL_M);
+            reflected.x = localPack(albedo * (mirrorDaylight(reflected, at) + localUnpack(local)));
+            reflected.y = (reflected.y & ~0x3FFFu) | MIRROR_RADIANCE;
+        }
+    }
+    imageStore(gbufMirror, ivec2(pix), uvec4(reflected, 0u, 0u));
 }

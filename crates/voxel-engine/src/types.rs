@@ -120,6 +120,8 @@ pub struct FrameParams {
     /// swash is bent by, at the detailed tree's corner (radians:
     /// particle.vert)
     pub phase: [f32; 4],
+    /// Active local-light BVH node count and cache generation.
+    pub local_lights: [u32; 4],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

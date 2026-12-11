@@ -12,7 +12,7 @@
 //         y = sample count (lo 8) | last-used stamp (next 16) | seeded (bit 24).
 //
 // A bucket is 64 bytes: its four keys, then its four values (and a
-// quarter left over). Looking a texel up reads its bucket's keys and then
+// fourth word per slot for local irradiance). Looking a texel up reads its bucket's keys and then
 // its value - both in the one cache line. (As two tables, keys in one and
 // values in the other, every hit of every ray missed the cache twice:
 // a fifth of the trace pass at rest.)
@@ -26,6 +26,7 @@ layout(std430, binding = 10) buffer LightCache { uint lc[]; };
 #define LC_KEY(slot) lc[((slot) >> 2) * 16u + ((slot) & 3u)]
 #define LC_X(slot) lc[((slot) >> 2) * 16u + 4u + ((slot) & 3u) * 2u]
 #define LC_Y(slot) lc[((slot) >> 2) * 16u + 5u + ((slot) & 3u) * 2u]
+#define LC_LOCAL(slot) lc[((slot) >> 2) * 16u + 12u + ((slot) & 3u)]
 uvec2 lcValue(uint slot) {
     return uvec2(LC_X(slot), LC_Y(slot));
 }
@@ -46,8 +47,21 @@ uint lcStamp(uint slot) {
     return ((uint(pc.light.x) + (slot & 7u)) >> 3) & 0xFFFFu;
 }
 
+// The normal of the voxel face the primary or reflected ray entered.
+// Keep it separately from a smoothed normal so that a shadow ray starts
+// on the empty side of a thin wall even in a coarse lighting texel.
+uint lcFace(vec3 n) {
+    uint axis = n.x != 0.0 ? 0u : (n.y != 0.0 ? 2u : 4u);
+    return axis + uint(n.x + n.y + n.z > 0.0);
+}
+vec3 lcFaceNormal(uint face) {
+    vec3 n = vec3(0);
+    n[face >> 1u] = (face & 1u) == 0u ? -1.0 : 1.0;
+    return n;
+}
+
 void lcHash(ivec3 q, uint tag, out uint bucket, out uint fp) {
-    uint h = pcgHash(uint(q.x) + pcgHash(uint(q.y) + pcgHash(uint(q.z) + pcgHash(tag))));
+    uint h = pcgHash(uint(q.x) + pcgHash(uint(q.y) + pcgHash(uint(q.z) + pcgHash(tag ^ (pc.localLights.y * 0x9E3779B9u)))));
     bucket = h & LC_BUCKET_MASK;
     fp = max(pcgHash(h ^ 0x9E3779B9u), 1u);
 }
@@ -85,6 +99,7 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
         uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
             LC_X(base + i) = 0u;
+            if (pc.localLights.x > 0u) LC_LOCAL(base + i) = 0u;
             LC_Y(base + i) = lcStamp(base + i) << 8;
             claimed = true;
             return base + i;

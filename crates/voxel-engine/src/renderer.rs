@@ -223,6 +223,10 @@ pub struct TraceRenderer {
     frame_ubo: Buffer,
     materials_buf: Option<Buffer>,
     lc_buf: Buffer,
+    local_buffer: Buffer,
+    local_tree: crate::local_light::LightTree,
+    local_generation: u32,
+    local_uploaded: [Option<[i64; 3]>; 2],
     req_buf: Buffer,
     pyr_buf: Buffer,
     ray_buf: Buffer,
@@ -438,6 +442,8 @@ impl TraceRenderer {
                 storage,
                 MemoryLocation::GpuOnly,
             )?;
+            // Both in-flight frames have their own host-visible copy.
+            let local_buffer = gpu.create_buffer("local lights", 2 * UBO_SLOT, storage, MemoryLocation::CpuToGpu)?;
             let frame_ubo = gpu.create_buffer(
                 "frame-uniforms",
                 UBO_SLOT * 2,
@@ -543,7 +549,7 @@ impl TraceRenderer {
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39];
             // which tiles of the ray list each of the trace pass's two
             // walks takes (raystart.glsl): two counts, two lists
             let tile_lists = gpu.create_buffer(
@@ -706,6 +712,7 @@ impl TraceRenderer {
                 let buffers = [
                     (3u32, buf(&beam_buf)),
                     (10, buf(&lc_buf)),
+                    (39, [vk::DescriptorBufferInfo::default().buffer(local_buffer.raw).offset(s as u64 * UBO_SLOT).range(UBO_SLOT)]),
                     (13, buf(&req_buf)),
                     (15, buf(&pyr_buf)),
                     (16, buf(&ray_buf)),
@@ -884,6 +891,10 @@ impl TraceRenderer {
                 frame_ubo,
                 materials_buf: None,
                 lc_buf,
+                local_buffer,
+                local_tree: Default::default(),
+                local_generation: 0,
+                local_uploaded: [None; 2],
                 req_buf,
                 pyr_buf,
                 ray_buf,
@@ -1014,6 +1025,35 @@ impl TraceRenderer {
         if let Some(old) = self.materials_buf.replace(buf) {
             gpu.destroy_buffer(old);
         }
+        Ok(())
+    }
+
+    /// Replace the resolved scene lights. A moving light writes to the next
+    /// available frame slot. Only growing the descriptor allocation waits
+    /// for old submissions and replaces the two bindings.
+    pub fn set_local_lights(&mut self, gpu: &mut Gpu, lights: &[crate::local_light::PointLight]) -> Result<()> {
+        let tree = crate::local_light::LightTree::build(lights)?;
+        let bytes = (tree.len() * size_of::<crate::local_light::GpuLightNode>()) as u64;
+        let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
+        anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
+        if bytes > self.local_buffer.size / 2 {
+            let align = gpu.props.limits.min_storage_buffer_offset_alignment.max(1);
+            let slot = bytes.next_power_of_two().min(max_range).div_ceil(align) * align;
+            unsafe { gpu.device.device_wait_idle()?; }
+            let buffer = gpu.create_buffer("local lights", slot * 2, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::CpuToGpu)?;
+            for (i, set) in self.dsets.iter().enumerate() {
+                let info = [vk::DescriptorBufferInfo::default().buffer(buffer.raw).offset(i as u64 * slot).range(slot.min(max_range))];
+                unsafe {
+                    gpu.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(39)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)], &[]);
+                }
+            }
+            gpu.destroy_buffer(std::mem::replace(&mut self.local_buffer, buffer));
+        }
+        self.local_tree = tree;
+        self.local_generation = self.local_generation.wrapping_add(1).max(1);
+        self.local_uploaded = [None; 2];
+        self.note_world_changed();
         Ok(())
     }
 
@@ -1175,6 +1215,10 @@ impl TraceRenderer {
     /// The voxels are the world's, as the streamer is told them
     /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        let m = f64::from(crate::VOXEL_SIZE_M);
+        if self.local_tree.reaches(lo.map(|x| x as f64 * m), hi.map(|x| (x as f64 + 1.) * m)) {
+            self.local_generation = self.local_generation.wrapping_add(1).max(1);
+        }
         const FRAMES: u32 = 96;
         let hi = hi.map(|v| v + 1);
         let meets = |b: &([i64; 3], [i64; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16 && b.1[a] + 16 >= lo[a]);
@@ -1457,6 +1501,7 @@ impl TraceRenderer {
                 Self::trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
+            local_lights: [self.local_tree.len() as u32, if self.local_tree.len() == 0 { 0 } else { self.local_generation }, 0, 0],
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {
@@ -1651,6 +1696,12 @@ impl TraceRenderer {
         let ts = self.temporal_start_active(setup);
         self.wet_frames += setup.eye_submerged as u64;
         self.unstarted_frames += !ts as u64;
+        if self.local_tree.len() > 0 && self.local_uploaded[parity] != Some(origin) {
+            let slot = self.local_buffer.size as usize / 2;
+            let dst = self.local_buffer.mapped_slice_mut().context("local light buffer not mapped")?;
+            self.local_tree.write(origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
+            self.local_uploaded[parity] = Some(origin);
+        }
         let fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
@@ -2231,6 +2282,7 @@ impl TraceRenderer {
             self.beam_buf,
             self.frame_ubo,
             self.lc_buf,
+            self.local_buffer,
             self.req_buf,
             self.mirror_buf,
             self.pyr_buf,
