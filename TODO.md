@@ -192,6 +192,9 @@ that go with how threads fall.
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
    select a paused simulation body. See [viewer controls](docs/editor.md).
+   Arrow keys and Page Up/Down move the selection along world axes by a
+   voxel, or by a metre with Shift. The window test moved the yard post to
+   (515.0625, 33, 507), saved it, then exercised undo and both redo shortcuts.
    General HUD and debug drawing, interactive gizmos and the fullscreen
    250 fps frame-time check with UI visible remain open.
 
@@ -219,6 +222,9 @@ navigation and graphics settings.
   The later eight-second quarter-rate control runs measured 225 and 224 fps
   with effects, streaming and simulation enabled. Disabling all three gave
   251 fps. [Fullscreen timings](tools/measure/README.md#fullscreen-present-stage-control).
+  On the integrated painted-material, emissive-light and inspector build
+  (`6a6c072`), the full 12 s quarter-rate repeats measured 226 and 218 fps
+  at the 1% low (4.43 and 4.58 ms wall clock). The inspector was closed.
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made

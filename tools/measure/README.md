@@ -145,6 +145,18 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
 
+The same command on `6a6c072` includes the painted-material preservation,
+emissive lighting and editor inspector. The inspector was closed during
+the flight. Both runs loaded the full near and far trees from cache.
+
+| Trial | Measured frames | Average fps | 1% low fps | Frame p99 ms | GPU p99 ms | 0.1% low fps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3,236 | 270 | 226 | 4.43 | 3.69 | 176 |
+| 2 | 3,234 | 269 | 218 | 4.58 | 3.71 | 173 |
+
+Both flights averaged 2.13 ms in trace and 0.58 ms in resolve. The
+wall-clock p99 exceeded the 4.00 ms target by 0.43 and 0.58 ms.
+
 The child-mask test and compact child rank in the ray traversal were
 compared on the same shots, tracing a fixed quarter of the image, with
 streaming and effects off. Two 1,200-frame Alpine flights at 40 m/s and
