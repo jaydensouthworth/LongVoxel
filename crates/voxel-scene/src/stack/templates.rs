@@ -229,6 +229,19 @@ impl Prototype {
     }
 }
 
+/// Exercise the on-disk spelling and every game component's reference
+/// remapping hook before publishing a standalone, flattened template.
+pub(crate) fn validate_snapshot(path: &Path, text: &str, reg: &Registry) -> Result<()> {
+    let mut layer = Layer::parse(path, text)?;
+    prepare(&mut layer, reg)?;
+    let path = Arc::new(path.to_owned());
+    let mut prototype = Prototype::default();
+    for record in layer.entities {
+        prototype.add(record, Arc::clone(&path))?;
+    }
+    prototype.instantiate(&IdText::mint(), reg, |_, _, _| Ok(()))
+}
+
 pub(crate) struct Compiler<'a> {
     reg: &'a Registry,
     files: &'a Sources,

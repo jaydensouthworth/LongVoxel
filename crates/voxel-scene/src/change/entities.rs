@@ -3,6 +3,7 @@ use crate::{kinds::Transform, Change, Fields, Id, IdText, Part, Scene, Target, W
 use anyhow::{ensure, Context, Result};
 
 mod linked;
+mod templates;
 use std::collections::HashMap;
 
 /// Which coordinate frame to preserve when moving a branch in the hierarchy.

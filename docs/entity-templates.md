@@ -67,8 +67,44 @@ still follow the shared template.
 Files must be entity layers. Cycles, missing links, duplicate members and
 unresolved local parents fail validation. A template can use other entity
 files through `File` layers. Define data shared between projects in a
-scene dependency. Source editing and automatic file watching are separate
-from these scene operations.
+scene dependency.
+
+## Capture, reset and unpack
+
+Use these operations outside the frame loop. Saving a new source writes
+one file immediately. Apply the returned registration in the same layer
+and keep its inverse for undo. Save the scene to persist the definition.
+
+```rust
+let (path, register) = scene.export_template(selected, "entrance")?;
+let undo_registration = scene.apply(register)?;
+let (add, instance) = scene.instantiate("entrance", None, transform)?;
+let undo_add = scene.apply(add)?;
+```
+
+The new file is `templates/entrance.layer.ron` beside the active layer.
+The export refuses to overwrite an existing file. Undoing registration
+leaves the file available to other scenes. The selection stays as it was.
+The snapshot uses the selected root as its origin, including its rotation
+and scale in the placement you supply when instantiating. Each selected
+descendant keeps its local transform. Existing links and variants in this
+hierarchy become ordinary records in the new source. Internal component
+references follow the new instance. References outside the hierarchy
+keep pointing to the same scene IDs. The copy includes the current
+composed authored values, so finish any preview drags before exporting.
+
+- `scene.apply(scene.reset_template_overrides(id)?)` clears local changes
+  on one member. Give it the authored instance root to reset all inherited
+  members, including those parented elsewhere. The root keeps its placement.
+  Other layers and live values stay in effect.
+- `scene.apply(scene.unpack_instance(instance)?)` detaches a complete link
+  in its defining layer. This bakes its variants, nested links and local
+  changes into ordinary records, retaining all IDs, parents and references.
+  Stronger layers and live poses stay separate. An unpacked gate no longer
+  changes when the original lamp template is reloaded.
+
+Each operation has one inverse. Both may recompose the scene. Source
+replacement and automatic file watching are separate from these operations.
 
 ## Large-scene check
 

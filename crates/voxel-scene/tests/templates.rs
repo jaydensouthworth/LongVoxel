@@ -711,3 +711,271 @@ fn asset_queries_follow_nested_sources_variants_and_live_changes() -> Result<()>
     assert_eq!(missing[0].1.role, FileRole::Template);
     Ok(())
 }
+
+#[test]
+fn reset_one_member_then_the_instance_restores_source_and_full_undo() -> Result<()> {
+    let f = Fixture::new("reset")?;
+    let mut s = f.open()?;
+    let first = s.id("first").unwrap();
+    let member = "first/lamp/light";
+    let light = s.id(member).unwrap();
+    let glass = "first/lamp/glass";
+    let west = s.id("first/west");
+    let start = at(&s, member);
+    s.apply(s.reparent_branch(light, west, ReparentMode::KeepLocal)?)?;
+    s.apply(set(glass, "Placed", "model", r#""azure""#))?;
+    s.apply(Change::SetOff {
+        target: Target::Entity(IdText("first/lamp/cap".into())),
+        off: true,
+    })?;
+    s.apply(Change::SetPart {
+        target: Target::Entity(IdText("first/lamp/hook".into())),
+        kind: "Placed".into(),
+        fields: None,
+    })?;
+    s.apply(set("first", "Transform", "at", "(27,8,32)"))?;
+    let before = s.stage().clone();
+    let layered = s.stack().layers().to_vec();
+    let undo_one = s.apply(s.reset_template_overrides(light)?)?;
+    assert_eq!(lamp(&s, member).intensity, 13.);
+    assert_eq!(at(&s, member)[0], start[0] + 1.);
+    assert_eq!(s.stage().entity(member).unwrap().name, "");
+    assert!(s.reset_template_overrides(light).is_err());
+    assert_eq!(
+        s.typed::<Placed>(s.id(glass).unwrap()).unwrap().model,
+        "azure"
+    );
+    let undo = s.apply(s.reset_template_overrides(first)?)?;
+    assert!(s.reset_template_overrides(first).is_err());
+    assert!(s.reset_template_overrides(s.id("sun").unwrap()).is_err());
+    assert_eq!(
+        s.typed::<Placed>(s.id(glass).unwrap()).unwrap().model,
+        "amber"
+    );
+    assert!(s
+        .stage()
+        .entity("first/lamp/hook")
+        .unwrap()
+        .parts
+        .get("Placed")
+        .is_some());
+    assert!(!s.stage().entity("first/lamp/cap").unwrap().off);
+    check_composition(&s)?;
+    let redo = s.apply(undo)?;
+    let redo_one = s.apply(undo_one)?;
+    assert_eq!(s.stage(), &before);
+    assert_eq!(s.stack().layers(), layered);
+    s.apply(redo_one)?;
+    s.apply(redo)?;
+    s.save()?;
+    assert_eq!(lamp(&f.open()?, member).intensity, 13.);
+    assert!(!f.text()?.contains("first/lamp/"));
+    Ok(())
+}
+
+#[test]
+fn unpack_keeps_ids_external_parents_and_selection_through_save_and_history() -> Result<()> {
+    let f = Fixture::new("unpack")?;
+    let mut s = f.open()?;
+    let first = s.id("first").unwrap();
+    let member = "first/lamp/light";
+    let light = s.id(member).unwrap();
+    let parent = s.id("second/west");
+    s.apply(s.reparent_branch(light, parent, ReparentMode::KeepWorld)?)?;
+    let mut attached = Record::new("attachment", "Unrelated");
+    attached.parent = Some(IdText(member.into()));
+    s.apply(Change::Add(attached))?;
+    let prior = s.stage().clone();
+    let layers = s.stack().layers().to_vec();
+    let pos = at(&s, member);
+    assert!(s.unpack_instance(s.id("first/lamp").unwrap()).is_err());
+    let undo = s.apply(s.unpack_instance(first)?)?;
+    assert_eq!(s.id(member), Some(light));
+    assert_eq!(s.id("first"), Some(first));
+    assert_eq!(at(&s, "attachment"), pos);
+    assert_eq!(
+        s.stage().entity(member).unwrap().parent.as_ref().unwrap().0,
+        "second/west"
+    );
+    for id in ["first", "first/lamp", "first/lamp/glass", member] {
+        assert!(s
+            .stage()
+            .template_member(s.stage().row(id).unwrap())
+            .is_none());
+        assert!(s.stage().entity(id).unwrap().from.is_none());
+    }
+    assert!(s.unpack_instance(first).is_err());
+    check_composition(&s)?;
+    let after = s.stage().clone();
+    let redo = s.apply(undo)?;
+    assert_eq!(s.stage(), &prior);
+    assert_eq!(s.stack().layers(), layers);
+    s.apply(redo)?;
+    assert_eq!(s.stage(), &after);
+    s.apply(set(member, "Light", "radius_m", "9.0"))?;
+    s.save()?;
+    assert!(f.text()?.contains(r#"id: "first/lamp/light""#));
+    fs::write(
+        f.0.join("lantern.layer.ron"),
+        LAMP.replace("intensity: 13.0", "intensity: 18.0"),
+    )?;
+    let reopened = f.open()?;
+    assert_eq!(reopened.id(member), Some(light));
+    assert_eq!(lamp(&reopened, member).intensity, 17.);
+    assert_eq!(lamp(&reopened, member).radius_m, 9.);
+    assert_eq!(lamp(&reopened, "third/lamp/light").intensity, 18.);
+    assert_eq!(at(&reopened, "attachment"), pos);
+    check_composition(&reopened)
+}
+
+#[test]
+fn unpack_does_not_copy_stronger_layer_or_live_pose_into_the_source() -> Result<()> {
+    let f = Fixture::new("unpack-layer")?;
+    fs::write(
+        f.0.join("under.ron"),
+        r#"(format:1,name:"under",role:Layer,
+        entities:[(id:"local",from:"blue-gate"),(id:"sibling")],
+        over:(entities:{"local/lamp/light":(parts:{"Light":(intensity:21.)})}))"#,
+    )?;
+    fs::write(
+        f.0.join("scene.ron"),
+        SCENE.replace("role: Scene,", "role: Scene, layers:[File(\"under.ron\")],"),
+    )?;
+    let mut s = f.open()?;
+    let local = s.id("local").unwrap();
+    let member = "local/lamp/light";
+    let id = s.id(member).unwrap();
+    s.apply(set(member, "Light", "intensity", "34.0"))?;
+    let strong = s.stack().target();
+    assert!(s.unpack_instance(local).is_err());
+    s.set(
+        id,
+        &Transform {
+            at: [0.25, 1., -2.],
+            ..Default::default()
+        },
+    )?;
+    let live = at(&s, member);
+    let base = s
+        .stack()
+        .layers()
+        .iter()
+        .position(|l| l.name == "under")
+        .unwrap();
+    s.set_target(base)?;
+    s.apply(s.unpack_instance(local)?)?;
+    assert_eq!(lamp(&s, member).intensity, 34.);
+    assert_eq!(at(&s, member), live);
+    s.save()?;
+    let under = fs::read_to_string(f.0.join("under.ron"))?;
+    assert!(under.contains("intensity: 21."));
+    assert!(!under.contains("intensity: 34."));
+    let mut reopened = f.open()?;
+    assert_ne!(at(&reopened, member), live);
+    assert_eq!(lamp(&reopened, member).color, [0.15, 0.55, 1.]);
+    assert_eq!(lamp(&reopened, member).intensity, 34.);
+    reopened.set_target(strong)?;
+    reopened.apply(Change::Set {
+        target: Target::Entity(IdText(member.into())),
+        kind: "Light".into(),
+        field: "intensity".into(),
+        value: None,
+    })?;
+    assert_eq!(lamp(&reopened, member).intensity, 21.);
+    check_composition(&reopened)
+}
+
+#[test]
+fn snapshot_export_is_portable_flattened_and_remaps_only_internal_references() -> Result<()> {
+    let f = Fixture::new("export")?;
+    let with_joint=LAMP.replace("entities: [",r#"entities: [
+        (id:"joint",off:true,parts:{"Joint":(a:"cap",b:Some("view"),kind:Spring(length:1., stiffness:1., damping:2.))}),"#);
+    fs::write(f.0.join("lantern.layer.ron"), with_joint)?;
+    let mut s = f.open()?;
+    let second = s.id("second").unwrap();
+    let before = s.stage().clone();
+    let name = "blue entrance";
+    for invalid in ["", "gate", "..", "../save", "nested/f", r#"C:\newfile"#] {
+        assert!(s.export_template(second, invalid).is_err());
+    }
+    let (file, register) = s.export_template(second, name)?;
+    assert_eq!(s.stage(), &before);
+    let text = fs::read_to_string(&file)?;
+    assert!(!text.contains("from:"));
+    assert!(!text.contains("blue-gate"));
+    assert!(s.export_template(s.id("first").unwrap(), name).is_err());
+    assert_eq!(fs::read_to_string(&file)?, text);
+    let undo = s.apply(register)?;
+    let redo = s.apply(undo)?;
+    assert!(s.template_entities(name).is_err());
+    assert!(file.is_file());
+    s.apply(redo)?;
+    let (add, root) = s.instantiate(
+        name,
+        None,
+        Transform {
+            at: [1000.25, 10., 32.],
+            ..Default::default()
+        },
+    )?;
+    s.apply(add)?;
+    let label = s.id_text(root).unwrap().0.clone();
+    assert_eq!(at(&s, &format!("{label}/second")), [1000.25, 10., 32.]);
+    let lamp_root = format!("{label}/second/lamp");
+    let joint = s
+        .stage()
+        .part::<Joint>(s.stage().entity(&format!("{lamp_root}/joint")).unwrap())?
+        .unwrap();
+    assert_eq!(joint.a.0, format!("{lamp_root}/cap"));
+    assert_eq!(joint.b.unwrap().0, "view");
+    let id = format!("{lamp_root}/light");
+    assert_eq!(lamp(&s, &id).color, [0.15, 0.55, 1.]);
+    check_composition(&s)?;
+    s.save()?;
+    assert!(f.text()?.contains("templates/blue entrance.layer.ron"));
+    assert!(!f.text()?.contains(&f.0.display().to_string()));
+    let mut restored = f.open()?;
+    assert_eq!(restored.id(&id), s.id(&id));
+    assert_eq!(lamp(&restored, &id).color, [0.15, 0.55, 1.]);
+    restored.play()?;
+    assert!(restored.export_template(second, "playing").is_err());
+    restored.stop()?;
+    assert!(!f.0.join("templates/playing.layer.ron").exists());
+    Ok(())
+}
+
+#[test]
+fn capture_and_unpack_preserve_new_game_component_versions() -> Result<()> {
+    use serde::{Deserialize, Serialize};
+    use voxel_scene::Part;
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    struct Door {
+        key: String,
+    }
+    impl Part for Door {
+        const NAME: &'static str = "game:door";
+        const VERSION: u32 = 3;
+    }
+    // Loading a new row as version one would fail. There is intentionally
+    // no legacy migration hook.
+    let f = Fixture::new("versioned")?;
+    let mut reg = Registry::core();
+    reg.part::<Door>();
+    let open = || Scene::read(&f.0.join("scene.ron"), &reg, &Overrides::default());
+    let mut s = open()?;
+    let remove = s.apply(Change::Add(Record::new("lock", "Lock").with(&Door {
+        key: "crypt".into(),
+    })?))?;
+    let (path, register) = s.export_template(s.id("lock").unwrap(), "door")?;
+    assert!(fs::read_to_string(&path)?.contains(r#""game:door": 3"#));
+    s.apply(remove)?;
+    s.apply(register)?;
+    let (add, id) = s.instantiate("door", None, Transform::default())?;
+    s.apply(add)?;
+    let lock = s.id(&format!("{}/lock", s.id_text(id).unwrap())).unwrap();
+    s.apply(s.unpack_instance(id)?)?;
+    s.save()?;
+    assert!(f.text()?.contains(r#""game:door": 3"#));
+    assert_eq!(open()?.typed::<Door>(lock).unwrap().key, "crypt");
+    Ok(())
+}

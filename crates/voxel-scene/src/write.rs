@@ -98,8 +98,26 @@ impl Layer {
         if !self.needs.is_empty() {
             out.push_str(&format!("    needs: {},\n", strings(&self.needs)));
         }
-        if !self.kinds.is_empty() {
-            let kinds: Vec<String> = self.kinds.iter().map(|(kind, version)| format!("{}: {version}", quoted(kind))).collect();
+        // A newly added part, an override or an unpacked template can be
+        // the first use of a versioned kind in an existing layer. Preserve
+        // unknown kinds and avoid running a legacy migration on new rows.
+        let mut versions = self.kinds.clone();
+        if let Some(reg) = reg {
+            for (&name, part) in &reg.parts {
+                if part.version > 1 && part.class == Class::Authored && !versions.contains_key(name)
+                    && (self.entities.iter().any(|r| r.parts.get(name).is_some())
+                        || self.over.entities.iter().any(|(_, o)| o.parts.get(name).is_some())) {
+                    versions.insert(name.to_owned(), part.version);
+                }
+            }
+            for (&name, def) in &reg.defs {
+                if def.version > 1 && (self.defs.get(name).is_some() || self.over.defs.get(name).is_some()) {
+                    versions.insert(name.to_owned(), def.version);
+                }
+            }
+        }
+        if !versions.is_empty() {
+            let kinds: Vec<String> = versions.iter().map(|(kind, version)| format!("{}: {version}", quoted(kind))).collect();
             out.push_str(&format!("    kinds: {{{}}},\n", kinds.join(", ")));
         }
         if let Some(region) = &self.region {
@@ -235,7 +253,13 @@ pub fn write_file(path: &Path, text: &str) -> Result<()> {
 
 /// Replace a layer or generated model with a completely written sibling.
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    replace_bytes(path, false, |f| Ok(std::io::Write::write_all(f, bytes)?))
+    publish(path, Publish::Replace, |f| Ok(std::io::Write::write_all(f, bytes)?))
+}
+
+/// Publish a complete, new source file without clobbering an existing
+/// asset, even when another author chooses the same name concurrently.
+pub(crate) fn create_file(path: &Path, text: &str) -> Result<()> {
+    publish(path, Publish::Create, |f| Ok(std::io::Write::write_all(f, text.as_bytes())?))
 }
 
 /// Atomic slot replacement with file and (on Unix) directory durability.
@@ -244,11 +268,18 @@ pub fn write_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn write_checkpoint_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
-    replace_bytes(path, true, write)
+    publish(path, Publish::Checkpoint, write)
 }
 
-fn replace_bytes(path: &Path, durable: bool, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
+enum Publish {
+    Replace,
+    Create,
+    Checkpoint,
+}
+
+fn publish(path: &Path, how: Publish, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
+    let durable = matches!(how, Publish::Checkpoint);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| anyhow!("{} is no file's name", path.display()))?;
     let (beside, mut file) = loop {
@@ -270,7 +301,12 @@ fn replace_bytes(path: &Path, durable: bool, write: impl FnOnce(&mut std::fs::Fi
     let result = write(&mut file).and_then(|()| {
         if durable { file.sync_all()?; }
         drop(file);
-        std::fs::rename(&beside, path)?;
+        if matches!(how, Publish::Create) {
+            std::fs::hard_link(&beside, path)?;
+            let _ = std::fs::remove_file(&beside);
+        } else {
+            std::fs::rename(&beside, path)?;
+        }
         #[cfg(unix)]
         if durable {
             let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
