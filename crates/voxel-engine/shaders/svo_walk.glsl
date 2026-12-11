@@ -101,6 +101,17 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             nodeIdx = rootIdx;
             node = readNode(nodeIdx);
         }
+#if defined(PRIMARY_TRACE) && !defined(SVO_WALK_CLEAR)
+        // Both kinds of cell use the same address within their 4³ parent.
+        // The octant has the three high bits of that address. Bit five
+        // selects the mask word, leaving bits one and three for its shift.
+        ivec3 c3 = (ip >> e) & 3;
+        uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+        uint word = bit < 32u ? node.mask.x : node.mask.y;
+        bool wholeOctantEmpty = (word & (0x00330033u << (bit & 10u))) == 0u;
+        bool occupied = oct ? !wholeOctantEmpty : ((word >> (bit & 31u)) & 1u) != 0u;
+        int ae = e + int(oct || wholeOctantEmpty);
+#else
         int ae = e + int(oct); // the cells being walked are 2^ae voxels
         bool occupied;
         uint bit = 0u;
@@ -133,6 +144,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             uint w = bit < 32u ? node.mask.x : node.mask.y;
             if ((w & (0x00330033u << (g & 31u))) == 0u) ae = e + 1;
         }
+#endif
         int cell = 1 << ae;
         ivec3 cminI = ip & -cell;
         float cV = float(cell);

@@ -5,7 +5,7 @@ struct Node {
     uint base;
     uint meta;
 };
-#ifdef TRACE_VECTOR_NODES
+#ifdef PRIMARY_TRACE
 // GpuNode already occupies four consecutive words. Loading them together
 // gives the primary walk one aligned vector read per dependent tree fetch.
 layout(std430, binding = 1) readonly buffer Nodes { uvec4 nodeWords[]; };
