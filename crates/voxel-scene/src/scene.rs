@@ -840,6 +840,7 @@ impl Scene {
     /// writer's one spelling (`write.rs`); the files written. A layer
     /// nothing has changed is not touched.
     pub fn save(&mut self) -> Result<Vec<PathBuf>> {
+        self.edit_storage_status()?;
         let mut written = Vec::new();
         if let Some(near) = self.near.get() {
             for (source, slot) in near.voxels.authored_layers().zip(&mut self.stores) {
@@ -847,10 +848,11 @@ impl Scene {
                 let stamp = near.stamp(&self.stage, &self.reg)?;
                 let base = slot.store.generation(stamp);
                 let (revision, shapes, regions, changed_only) = source.read(|edits| {
-                    let changes = base.and_then(|g| edits.stored_changes(g));
+                    let changes = base.map(|g| edits.try_stored_changes(g)).transpose()?.flatten();
                     let changed_only = changes.is_some();
-                    (source.revision(), edits.stored_shapes(), changes.unwrap_or_else(|| edits.stored_regions()), changed_only)
-                });
+                    let regions = match changes { Some(regions) => regions, None => edits.try_stored_regions()? };
+                    Ok::<_, anyhow::Error>((source.revision(), edits.stored_shapes(), regions, changed_only))
+                })?;
                 // Compression and I/O run after releasing the streaming source.
                 written.extend(slot.store.save(shapes, regions, stamp, &self.materials, changed_only)?);
                 if let Some(g) = slot.store.generation(stamp) { source.mark_archive_saved(revision, g); }
@@ -859,7 +861,7 @@ impl Scene {
         }
         while let Some(mut entry) = self.detached_edits.first_entry() {
             let held = entry.get_mut();
-            written.extend(held.store.save(held.edits.stored_shapes(), held.edits.stored_regions(), &held.stamp, &held.materials, false)?);
+            written.extend(held.store.save(held.edits.stored_shapes(), held.edits.try_stored_regions()?, &held.stamp, &held.materials, false)?);
             entry.remove();
         }
         written.extend(self.stack.save(&self.reg)?);
@@ -1060,6 +1062,15 @@ impl Scene {
             let grid = voxel_engine::place::VoxelModel::prefab_grid(prefab.as_ref(), build.block)?;
             Ok((key, grid))
         }).collect()
+    }
+
+    /// Report an I/O or integrity failure recorded by the streaming voxel source.
+    /// Does not open or read pages that have not been requested.
+    pub fn edit_storage_status(&self) -> Result<()> {
+        if let Some(near) = self.near.get() {
+            for source in near.voxels.authored_layers() { source.read(EditLayer::archive_status)?; }
+        }
+        Ok(())
     }
 
     /// Limit retained decoded clean authored pages per edit layer (default 32 MiB). Applies immediately
@@ -1400,6 +1411,7 @@ impl Scene {
             top_room: [2048.0, 64.0],
             corners,
         };
+        self.edit_storage_status()?;
         Ok(Built { world, trees, far_root, info, room, deferred })
     }
 }

@@ -45,10 +45,10 @@ impl Scene {
                     .id(&material)
                     .with_context(|| format!("unknown brush material {material:?}"))?;
                 source.edit(|l| {
-                    let was = l.capture(shape).expect("brush was validated");
+                    let was = l.capture(shape)?;
                     l.fill(shape, mat);
-                    was
-                })
+                    Ok::<_, anyhow::Error>(was)
+                })?
             }
             Change::RestoreVoxels(mut saved) => {
                 ensure!(
@@ -64,7 +64,7 @@ impl Scene {
                 for mat in saved.patch.materials_mut() {
                     *mat = mapping[usize::from(*mat)];
                 }
-                source.edit(|l| l.restore(&saved.patch))
+                source.edit(|l| l.try_restore(&saved.patch))?
             }
             _ => unreachable!(),
         };

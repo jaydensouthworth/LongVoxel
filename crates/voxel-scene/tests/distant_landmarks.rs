@@ -303,12 +303,15 @@ fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
     let mut scene = open();
     let source = scene.edit_layer("edits").unwrap();
     source.read(|edits| {
-        assert_eq!(edits.residency().clean_bytes, 0);
+        let start = edits.residency();
+        assert_eq!((start.clean_bytes, start.packed_bytes, start.payload_read_bytes), (0, 0, 0));
+        assert!(start.file_bytes > 0);
         for site in sites {
             let cell = site.map(|v| v.div_euclid(4096) * 4096);
             assert_eq!(edits.put_in(cell, 4096), Some(STONE));
         }
         assert_eq!(edits.residency().page_loads, 0, "coarse material lives in the index");
+        assert_eq!(edits.residency().payload_read_bytes, 0);
         for site in [sites[0], sites[1], sites[0]] {
             assert_eq!(edits.get(site), Some(STONE));
             assert_eq!(edits.get(next(site)), Some(0));

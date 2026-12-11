@@ -17,7 +17,7 @@
 
 pub mod archive;
 mod residency;
-pub use residency::{EditPage, EditResidency};
+pub use residency::{ChunkSummary, EditPage, EditResidency};
 mod patch;
 pub use patch::EditPatch;
 mod far;
@@ -495,7 +495,7 @@ impl EditLayer {
     pub fn set(&mut self, p: [i64; 3], mat: u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));
         let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
-        self.promote(&key);
+        if !self.promote(&key) { return; }
         let chunk = self
             .chunks
             .entry(key)
@@ -578,13 +578,18 @@ impl EditLayer {
 
     /// What the voxel at `p` has been made, if it has been changed.
     pub fn get(&self, p: [i64; 3]) -> Option<u8> {
-        if let Some(chunk) = self.chunk(&p.map(|v| v.div_euclid(CHUNK))) {
+        self.try_get(p).ok().flatten()
+    }
+
+    /// Exact read with an error for an unreadable or damaged authored page.
+    pub fn try_get(&self, p: [i64; 3]) -> anyhow::Result<Option<u8>> {
+        if let Some(chunk) = self.try_chunk(&p.map(|v| v.div_euclid(CHUNK)))? {
             let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
             if (chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0 {
-                return Some(chunk.mat(l[0] + 16 * (l[1] + 16 * l[2])));
+                return Ok(Some(chunk.mat(l[0] + 16 * (l[1] + 16 * l[2]))));
             }
         }
-        self.op_at(p)
+        Ok(self.op_at(p))
     }
 
     /// Count positive and empty individual edits in a cube up to a chunk
@@ -869,7 +874,7 @@ impl EditLayer {
                     self.unindex_chunk(key);
                 }
                 Cover::Some => {
-                    self.promote(&key);
+                    if !self.promote(&key) { continue; }
                     let chunk = self.chunks.get_mut(&key).unwrap();
                     let had = chunk.put > 0;
                     for z in 0..16 {
@@ -975,7 +980,7 @@ impl EditLayer {
                 if shape.cover(o, o.map(|v| v + CHUNK - 1)) == Cover::None {
                     continue;
                 }
-                self.promote(&key);
+                if !self.promote(&key) { continue; }
                 let chunk = self.chunks.get_mut(&key).unwrap();
                 let had = chunk.put > 0;
                 for z in 0..16usize {
