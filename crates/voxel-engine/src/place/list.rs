@@ -4,6 +4,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
+mod far;
+pub use far::FarListLayer;
+
 /// Inclusive world-voxel bounds accepted by the streamer's changed-box API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoxelBox {
@@ -70,12 +73,13 @@ impl Placements for RwLock<Index> {
 pub struct ListLayer {
     sampler: RwLock<Composed>,
     index: Arc<RwLock<Index>>,
+    count: AtomicUsize,
 }
 
 impl ListLayer {
     pub fn new(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let index = Arc::new(RwLock::new(Index::default()));
-        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index }
+        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0) }
     }
 
     /// Add an asset or an axis-rotated copy. Slots remain valid for the life of the layer.
@@ -110,6 +114,7 @@ impl ListLayer {
         let mut index = self.index.write().unwrap();
         ensure!(!index.by_id.contains_key(&id), "list entity {id} already exists");
         index.insert(id, placement);
+        self.count.store(index.by_id.len(), Ordering::Release);
         sampler.bump();
         Ok(bounds)
     }
@@ -133,6 +138,7 @@ impl ListLayer {
         let sampler = self.sampler.write().unwrap();
         let mut index = self.index.write().unwrap();
         let old = index.remove(id).with_context(|| format!("unknown list entity {id}"))?;
+        self.count.store(index.by_id.len(), Ordering::Release);
         sampler.bump();
         Self::bounds(&sampler, old)
     }
