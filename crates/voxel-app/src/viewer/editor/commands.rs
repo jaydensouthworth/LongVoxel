@@ -137,7 +137,14 @@ impl Editor {
         Ok(true)
     }
 
+    pub(super) fn translate_selection(&mut self, scene: &mut Scene, delta: DVec3) -> Result<bool> {
+        self.command(scene, Command::Translate(delta))
+    }
+
     pub fn key(&mut self, scene: &mut Scene, code: KeyCode, mods: ModifiersState) -> Result<bool> {
+        if self.drag.is_some() {
+            return Ok(false);
+        }
         match Command::key(code, mods, scene.frame().voxel_m) {
             Some(command) => self.command(scene, command),
             None => Ok(false),

@@ -1079,6 +1079,7 @@ impl App {
         let live = self.live.as_mut().unwrap();
         let boxes = self.scene.take_placement_boxes();
         if !boxes.is_empty() {
+            self.editor.invalidate_handles();
             live.placements_changed(boxes, self.cam.pos.to_array(), renderer);
         }
         let stream_writes = {
@@ -1389,6 +1390,7 @@ impl App {
                 self.editor.refresh(&self.scene, self.live.as_ref())?;
                 self.editor
                     .update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+                self.editor.update_handles(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
                 self.editor
                     .record(d, cb, swap_img, slot, swap.format, &setup.camera, shown_at)?;
                 shown = (
@@ -1700,6 +1702,24 @@ impl App {
         Ok(())
     }
 
+    fn finish_editor_change(&mut self, result: Result<bool>) {
+        let result = result.and_then(|changed| {
+            if changed {
+                self.editor.invalidate_handles();
+                if self.scene.drain().contains(&voxel_scene::Cost::Sim) {
+                    if let Some(live) = &mut self.live {
+                        live.sync_scene(&self.scene)?;
+                    }
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            self.editor.status(Some(err.to_string()));
+            log::error!("editor: {err:#}");
+        }
+    }
+
     fn select_pointer(&mut self) -> Result<()> {
         let Some(swap) = self.swap.as_ref() else {
             return Ok(());
@@ -1847,7 +1867,8 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.editor.cancel_drag();
                 if self.swap.is_some() {
                     self.needs_recreate = true;
                 }
@@ -1867,22 +1888,17 @@ impl ApplicationHandler for App {
                             }
                             if self.editor.active {
                                 if code == KeyCode::Escape {
+                                    if event.repeat || self.editor.cancel_drag() {
+                                        return;
+                                    }
                                     let _ = self.set_editor(false);
                                     self.set_locked(false);
                                     return;
                                 }
                                 if code != KeyCode::F11 {
                                     if !event.repeat {
-                                        let result = self.editor.key(&mut self.scene, code, self.modifiers).and_then(|changed| {
-                                            if changed && self.scene.drain().contains(&voxel_scene::Cost::Sim) {
-                                                if let Some(live) = &mut self.live { live.sync_scene(&self.scene)?; }
-                                            }
-                                            Ok(())
-                                        });
-                                        if let Err(err) = result {
-                                            self.editor.status(Some(err.to_string()));
-                                            log::error!("editor: {err:#}");
-                                        }
+                                        let result = self.editor.key(&mut self.scene, code, self.modifiers);
+                                        self.finish_editor_change(result);
                                     }
                                     return;
                                 }
@@ -2040,6 +2056,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.editor.cancel_drag();
                 self.modifiers = ModifiersState::default();
                 self.keys.clear();
                 self.set_locked(false);
@@ -2047,9 +2064,10 @@ impl ApplicationHandler for App {
                 self.editor.was_locked = false;
             }
             WindowEvent::CursorMoved { position, .. } if !self.locked => {
-                self.editor.cursor = Some([position.x, position.y]);
+                self.editor.move_pointer([position.x, position.y]);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.editor.cancel_drag();
                 self.editor.cursor = None;
             }
             WindowEvent::MouseInput {
@@ -2066,6 +2084,14 @@ impl ApplicationHandler for App {
                 } else if !self.locked {
                     self.set_locked(true);
                 }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } if self.editor.active => {
+                let result = self.editor.release_drag(&mut self.scene);
+                self.finish_editor_change(result);
             }
             WindowEvent::MouseWheel { delta, .. } if !self.editor.active => {
                 let y = match delta {

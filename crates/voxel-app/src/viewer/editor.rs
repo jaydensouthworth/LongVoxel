@@ -1,6 +1,7 @@
 //! Click selection and the window-resolution inspector. GPU resources are lazy
 //! and the ordinary game path records no UI commands.
 mod commands;
+mod handles;
 
 use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};
@@ -43,6 +44,8 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    handles: handles::Handles,
+    drag: Option<handles::Drag>,
     history: commands::History,
     notice: Option<String>,
     picture: Option<Panel>,
@@ -157,7 +160,7 @@ struct Panel {
 }
 
 impl Panel {
-    fn draw(selected: Option<&Selected>, notice: Option<&str>, scale: f64) -> Self {
+    fn draw(selected: Option<&Selected>, notice: Option<&str>, scale: f64, delta: DVec3) -> Self {
         let height = if selected.is_some() {
             if notice.is_some() {
                 HEIGHT
@@ -180,7 +183,8 @@ impl Panel {
         if let Some(s) = selected {
             img.text(15., 32., 23., &s.name, [245, 246, 242]);
             img.text(15., 61., 14., &s.text, [169, 182, 189]);
-            let t = s.transform;
+            let mut t = s.transform;
+            t.at = (DVec3::from(t.at) + delta).to_array();
             let ang = t.rot.to_euler(EulerRot::XYZ);
             let r = [ang.0, ang.1, ang.2].map(f32::to_degrees);
             for (i, (label, value)) in [
@@ -205,7 +209,7 @@ impl Panel {
                 15.,
                 159.,
                 14.,
-                "Arrows X/Z   PgUp/Dn Y   Shift 1 m",
+                "Drag X/Y/Z   Arrows X/Z   PgUp/Dn Y   Shift 1 m",
                 [200, 210, 215],
             );
             img.text(
@@ -244,7 +248,7 @@ impl Panel {
             if let Some(p) = prev {
                 pen.x += font.kern(p, id);
             }
-            if pen.x + font.h_advance(id) > w as f32 - 8. * scale {
+            if pen.x + font.h_advance(id) > w as f32 {
                 break;
             }
             let mut glyph = font.scaled_glyph(ch);
@@ -322,6 +326,8 @@ impl Editor {
     }
 
     pub fn toggle(&mut self, active: bool) {
+        self.cancel_drag();
+        self.handles = handles::Handles::default();
         self.notice = None;
         self.active = active;
         self.selected = None;
@@ -331,10 +337,11 @@ impl Editor {
     pub fn allocate(&mut self, gpu: &mut Gpu, count: usize) -> Result<()> {
         let max = (f64::from(WIDTH) * MAX_SCALE).ceil() as u64
             * (f64::from(HEIGHT) * MAX_SCALE).ceil() as u64;
+        let grip_pixels = u64::from(handles::tile_size(MAX_SCALE)).pow(2);
         while self.slots.len() < count {
             let buf = gpu.create_buffer(
                 "editor inspector",
-                4 * (max + MARK_PIXELS as u64),
+                4 * (max + MARK_PIXELS as u64 + 3 * grip_pixels),
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 gpu_allocator::MemoryLocation::CpuToGpu,
             )?;
@@ -400,6 +407,7 @@ impl Editor {
                 self.selected.as_ref(),
                 self.notice.as_deref(),
                 scale,
+                self.drag.map_or(DVec3::ZERO, |drag| drag.delta),
             ));
             self.revision = self.revision.wrapping_add(1);
         }
@@ -424,6 +432,9 @@ impl Editor {
             .as_ref()
             .is_some_and(|p| p.rect(view).holds(pos))
         {
+            return Ok(());
+        }
+        if self.start_drag(scene, live, camera, shown, pos)? {
             return Ok(());
         }
         let Some(dir) = ray(camera, view, pos) else {
@@ -474,6 +485,12 @@ impl Editor {
         shown: vk::Rect2D,
     ) -> Result<()> {
         let panel = self.picture.as_ref().context("missing inspector layout")?;
+        let view = area(shown);
+        let panel_rect = panel.rect(view);
+        let grips = self.drawn_grips(view, panel_rect, panel.scale);
+        let grip_side = handles::tile_size(panel.scale);
+        let grip_bytes = (grip_side * grip_side * 4) as usize;
+        let grip_offset = panel.rgba.len() + MARK_PIXELS * 4;
         let (buf, version) = &mut self.slots[slot];
         let mark_offset = panel.rgba.len();
         anyhow::ensure!(
@@ -496,10 +513,24 @@ impl Editor {
             for pixel in dest[mark_offset..mark_offset + MARK_PIXELS * 4].chunks_exact_mut(4) {
                 pixel.copy_from_slice(&mark);
             }
+            for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
+                let [r, g, b] = handles::COLORS[axis];
+                let mut label = Panel {
+                    rgba: [r, g, b, 255].repeat(grip_bytes / 4),
+                    size: [grip_side; 2],
+                    scale: panel.scale,
+                };
+                label.text(3., 0., 16., name, [18, 26, 32]);
+                let start = grip_offset + axis * grip_bytes;
+                for (to, from) in dest[start..start + grip_bytes]
+                    .chunks_exact_mut(4)
+                    .zip(label.rgba.chunks_exact(4))
+                {
+                    to.copy_from_slice(&encode(format, from.try_into().unwrap()));
+                }
+            }
             *version = key;
         }
-        let view = area(shown);
-        let panel_rect = panel.rect(view);
         let copy = |r: Rect, source: usize, stride: u32| {
             vk::BufferImageCopy::default()
                 .buffer_offset(source as u64)
@@ -521,17 +552,23 @@ impl Editor {
                     depth: 1,
                 })
         };
-        let mut copies = [vk::BufferImageCopy::default(); 9];
+        let mut copies = [vk::BufferImageCopy::default(); 12];
         let mut count = 0;
         if panel_rect.w > 0 && panel_rect.h > 0 {
             copies[0] = copy(panel_rect, 0, panel.size[0]);
             count = 1;
         }
-        if let Some(rect) = self
-            .selected
-            .as_ref()
-            .and_then(|s| screen_bounds(camera, view, s.bounds))
-        {
+        if let Some(rect) = self.selected.as_ref().and_then(|s| {
+            let d = self.drag.map_or(DVec3::ZERO, |drag| drag.delta);
+            screen_bounds(
+                camera,
+                view,
+                Bounds {
+                    lo: (DVec3::from(s.bounds.lo) + d).into(),
+                    hi: (DVec3::from(s.bounds.hi) + d).into(),
+                },
+            )
+        }) {
             let line = ((2. * panel.scale).round() as u32).max(1);
             let len = ((18. * panel.scale).round() as u32)
                 .min(rect.w / 2)
@@ -557,7 +594,9 @@ impl Editor {
                             h: len - line,
                         };
                         for mark in [horizontal, vertical] {
-                            if !mark.overlaps(panel_rect) {
+                            if !mark.overlaps(panel_rect)
+                                && !grips.iter().flatten().any(|g| mark.overlaps(g.rect))
+                            {
                                 copies[count] = copy(mark, mark_offset, 0);
                                 count += 1;
                             }
@@ -565,6 +604,10 @@ impl Editor {
                     }
                 }
             }
+        }
+        for grip in grips.into_iter().flatten() {
+            copies[count] = copy(grip.rect, grip_offset + grip.axis * grip_bytes, grip_side);
+            count += 1;
         }
         if count > 0 {
             unsafe {
