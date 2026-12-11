@@ -18,10 +18,11 @@
 //! simulation has another, on its thread; the two share an id for a
 //! thing and no memory.
 
-use crate::kinds::Transform;
+use crate::kinds::{Rot, Transform};
 use crate::registry::{Home, Registry};
 use crate::stack::Stage;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
+use glam::{DMat3, DVec3, Quat};
 use voxel_ecs::ecs::World;
 use voxel_ecs::id::{Name, Parent};
 
@@ -43,6 +44,38 @@ impl Default for WorldTransform {
 }
 
 impl WorldTransform {
+    /// World metres in this frame's local coordinates. Invert the actual
+    /// f64 map used by `of`. A stored f32 quaternion's tiny normalization
+    /// error becomes a visible displacement over a long baseline.
+    pub fn local_position(&self, at: [f64; 3]) -> Result<[f64; 3]> {
+        ensure!(self.scale.is_finite() && self.scale != 0., "The parent has no invertible scale.");
+        let q = self.rot.as_dquat();
+        ensure!(q.is_finite() && q.length_squared() > 0., "The parent has no invertible rotation.");
+        let basis = DMat3::from_cols(q * DVec3::X, q * DVec3::Y, q * DVec3::Z);
+        let delta = DVec3::from(at) - DVec3::from(self.at);
+        let local = basis.inverse() * delta / f64::from(self.scale);
+        ensure!(local.is_finite(), "The local position is outside the supported range.");
+        Ok(local.to_array())
+    }
+
+    /// Turn from this frame to the given world orientation, including roll.
+    pub fn local_rotation(&self, world: Quat) -> Result<Rot> {
+        ensure!(self.rot.is_finite() && world.is_finite() && self.rot.length_squared() > 0.
+            && world.length_squared() > 0., "The parent and world rotations must be valid.");
+        let rotation = (self.rot.normalize().conjugate() * world).normalize();
+        ensure!(rotation.is_finite(), "The local rotation is outside the supported range.");
+        let [x, y, z, w] = rotation.to_array();
+        Ok(Rot::Quat(x, y, z, w))
+    }
+
+    /// The local transform of a world pose under this parent.
+    pub fn to_local(&self, world: WorldTransform) -> Result<Transform> {
+        let at = self.local_position(world.at)?;
+        let scale = world.scale / self.scale;
+        ensure!(scale.is_finite() && (scale != 0. || world.scale == 0.), "The local scale is outside the supported range.");
+        Ok(Transform { at, rot: self.local_rotation(world.rot)?, scale })
+    }
+
     /// Where a thing whose own transform is `own` is, standing on
     /// `parent` (on nothing: in the world's own space).
     ///

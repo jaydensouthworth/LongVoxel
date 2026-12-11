@@ -27,25 +27,36 @@ pub(super) fn put_over(id: &str, rows: &mut Table<OverRec>, value: &Option<(usiz
 
 // If another edit changed the rest of this row, the ordinary row restore also
 // has to update those components, their costs and any structural dependencies.
-fn only_component(left: &Option<(usize, Was)>, right: &Option<(usize, Was)>, kind: &str) -> bool {
-    fn without(value: &Option<(usize, Was)>, kind: &str) -> Option<Was> {
+pub(super) fn only_component(
+    left: &Option<(usize, Was)>,
+    right: &Option<(usize, Was)>,
+    kind: &str,
+    include_parent: bool,
+) -> bool {
+    let without = |value: &Option<(usize, Was)>| -> Option<Was> {
         match value {
             Some((_, Was::Record(row))) => {
                 let mut row = row.clone();
                 row.parts.remove(kind);
+                if include_parent {
+                    row.parent = None;
+                }
                 Some(Was::Record(row))
             }
             Some((_, Was::Over(over))) => {
                 let mut over = over.clone();
                 over.parts.remove(kind);
                 over.without.retain(|k| k != kind);
+                if include_parent {
+                    over.parent = None;
+                }
                 (!over.is_empty()).then_some(Was::Over(over))
             }
             None => None,
             _ => unreachable!("component row"),
         }
-    }
-    without(left, kind) == without(right, kind)
+    };
+    without(left) == without(right)
 }
 
 /// Restores the live Transform opinion that preceded a viewport gesture.
@@ -157,7 +168,7 @@ impl Scene {
         Ok(())
     }
 
-    fn component_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
+    pub(super) fn component_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
         let (origin, at) = self.stage.defining_row(row);
         let target = &self.stack.layers()[layer];
         let authored = if origin == layer {
@@ -180,7 +191,7 @@ impl Scene {
         ]
     }
 
-    fn put_component_rows(&mut self, layer: usize, rows: &[SavedRow]) -> Result<()> {
+    pub(super) fn put_component_rows(&mut self, layer: usize, rows: &[SavedRow]) -> Result<()> {
         for (slot, was) in rows {
             match slot {
                 Slot::Entity(_) => {
@@ -252,7 +263,7 @@ impl Scene {
                 };
                 if matches!(slot, Slot::Entity(_))
                     && now.as_ref().map(|(p, _)| p) != saved.as_ref().map(|(p, _)| p)
-                    || !only_component(now, saved, kind)
+                    || !only_component(now, saved, kind, false)
                 {
                     return Ok(None);
                 }

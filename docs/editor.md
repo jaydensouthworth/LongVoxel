@@ -106,6 +106,22 @@ The engine now reads each built-in component once when preparing a branch, then 
 
 Use `LV_STRUCTURE_BRANCH=1 LV_STRUCTURE_MODELS=1 LV_STRUCTURE_FAMILY=1024 LV_STRUCTURE_SAMPLES=200` with the release test. Add `LV_STRUCTURE_GRID=1` for the final row. That case places families around (+2,000 km, −2,000 km) in X and Z with two-metre intervals between children, fractional offsets and eight yaw angles. These tests reuse small resident models. They measure an edit in isolation from the subsequent frame.
 
+#### Attaching and detaching a branch
+
+An editor command or a game can use `Scene::reparent_branch` and `Scene::apply` to change a hierarchy in one undo step. `ReparentMode::KeepLocal` preserves the offset, rotation and scale relative to the new parent. `KeepWorld` adjusts those fields to preserve the composed pose. Pass `None` as the parent to move the entity to the root.
+
+```rust
+let change = scene.reparent_branch(camera, Some(vehicle), ReparentMode::KeepWorld)?;
+let undo = scene.apply(change)?;
+let redo = scene.apply(undo)?;
+```
+
+Apply a prepared change before making other changes. The operation retains IDs, sibling order and the disabled state of individual children. A disabled parent also disables the attached branch. The engine checks for cycles, conflicting overrides, invalid lights and unusable model placements before publishing. Local positions use double precision. Turns and uniform scale retain the precision of the scene's single-precision representation.
+
+Add `LV_STRUCTURE_REPARENT=1` to the branch profile to time the scene operation, selection refresh and inspector drawing for a translated parent. In 180 samples per operation with 1,024 spaced models and 100,000 rows, keeping world coordinates took 0.610 ms p99, with 0.576 ms for undo. Moving the models with the parent took 1.382 ms p99, with 1.438 ms for undo. For inherited branches the respective pairs were 0.440/0.409 ms and 1.149/1.136 ms. The latter mode invalidated both the old and new boxes of all 1,024 models. Voxel streaming and GPU costs follow on subsequent frames.
+
+#### Point lights
+
 Batching the light indices reduced median undo time for a 256-light deletion from 1.63–1.64 to 1.04–1.05 ms in four alternating runs. The p99 ranges overlapped at 1.69–1.71 and 1.09–1.75 ms respectively. With simultaneous world generation and a release build the new p99 was 5.02 ms with a 10.49 ms maximum.
 
 On the next rendered frame, an individual addition, removal or property change updates the affected branches of the light tree. A moving light is reinserted at its new position. Bulk changes and reordered lights rebuild the spatial tree. Each frame slot retains its encoded tree. The renderer writes changed leaves, affected ancestors and any rows shifted by a structural edit. A change of camera origin or buffer allocation refreshes the entire slot.

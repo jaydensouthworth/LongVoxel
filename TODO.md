@@ -127,7 +127,7 @@ work from the later editor design and game-specific systems.
 | Area | Working in the engine | Still open |
 |---|---|---|
 | Scene format | Authored scenes, edited terrain, places, simulation definitions, undo and walking checkpoints survive reopening | Runtime-spawned bodies and fluids in saved games |
-| Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows. Model and light hierarchies support incremental duplication, deletion and undo. | Large branch edits under load, reparenting and structural changes to simulation components |
+| Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows. Model and light hierarchies support incremental duplication, deletion, reparenting in world or local coordinates, and undo. | Large branches during live streaming and structural changes to simulation components |
 | Free placement | Arbitrary position, rotation, pivot and uniform scale. Saved models and edited landmarks affect the skyline at 409.6 km. | Reduce latency when transforming large or nested models |
 | Import and storage | VOX and OBJ/MTL import, named materials, averaged coarse levels, compressed models, paged regions and compact edit palettes | Blocks with more than 16 materials still use 4,608 bytes for masks and materials |
 | Local lights | Point lights, emissive voxels, night and interior tests, incremental updates for one light among 100,000 | Moving-body shadows on terrain in reflections and through transparent materials |
@@ -172,6 +172,9 @@ work from the later editor design and game-specific systems.
    reduced a 1,024-model restore to 2.67–2.77 ms p99. With distinct
    positions and eight rotations, restoring took 3.40 ms and duplicating
    took 3.74 ms. [Structural edit timings](docs/editor.md#changing-a-branch).
+   [Reparenting](docs/editor.md#attaching-and-detaching-a-branch) kept
+   the same 1,024 models in place in 0.61 ms p99 or moved them to their
+   new parent in 1.38 ms, including inspector drawing on the CPU.
    [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,

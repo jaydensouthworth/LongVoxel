@@ -17,7 +17,7 @@
 //! for what a running scene says of its things from moment to moment
 //! (`Scene::set`).
 
-use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, Record, Role, Spot, Table};
+use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, OverRec, Record, Role, Spot, Table};
 use crate::key::KeyHasher;
 use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, PlacementBy, Transform, WorldDef};
 use crate::place::{hash_of, Place, PlaceHead, PlaceIndex};
@@ -108,6 +108,18 @@ pub struct Stack {
     notes: Vec<Note>,
     index: PlaceIndex,
     opened: Opened,
+}
+
+impl OverRec {
+    fn apply_to(&self, record: &mut Record) {
+        if let Some(name) = &self.name { record.name = name.clone(); }
+        if let Some(parent) = &self.parent { record.parent = parent.clone(); }
+        if let Some(off) = self.off { record.off = off; }
+        for (kind, fields) in self.parts.iter() {
+            record.parts.entry(kind).overlay(fields);
+        }
+        for kind in &self.without { record.parts.remove(kind); }
+    }
 }
 
 /// How many rows a layer holds.
@@ -606,6 +618,33 @@ impl Stack {
         !self.over.set.is_empty()
     }
 
+    /// A CLI field wins even over the live layer. A new Transform can
+    /// itself become the carrier selected by a kind-based override.
+    pub(crate) fn overrides_pose(&self, stage: &Stage, row: usize, fields: &Fields) -> bool {
+        let record = &stage.entities[row];
+        self.over.set.iter().any(|(target, kind, field, _)| {
+            if kind != Transform::NAME || fields.get(field).is_none() { return false; }
+            match target.strip_prefix('?') {
+                None => *target == record.id.0,
+                Some(carried) => !record.off && (carried == kind || record.parts.get(carried).is_some())
+                    && !stage.entities.iter().enumerate().any(|(i, r)| i != row && !r.off && r.parts.get(carried).is_some()),
+            }
+        })
+    }
+
+    /// Recompose a single row when neither residency nor CLI overrides can
+    /// change the set of entities or the carrier of an override.
+    pub(crate) fn resolve_record(&self, stage: &Stage, row: usize) -> Record {
+        let (layer, at) = stage.defining_row(row);
+        let mut record = self.layers[layer].entities[at].clone();
+        for layer in self.layers[layer..].iter().chain([&self.live]) {
+            if let Some(over) = layer.over.entities.get(&record.id.0) {
+                over.apply_to(&mut record);
+            }
+        }
+        record
+    }
+
     pub(crate) fn resolve_component(&self, stage: &Stage, row: usize, kind: &str) -> Option<Fields> {
         let (layer, at) = stage.defining_row(row);
         let record = &self.layers[layer].entities[at];
@@ -722,22 +761,7 @@ impl Stack {
                     }
                     continue;
                 };
-                let record = &mut stage.entities[row];
-                if let Some(name) = &change.name {
-                    record.name = name.clone();
-                }
-                if let Some(parent) = &change.parent {
-                    record.parent = parent.clone();
-                }
-                if let Some(off) = change.off {
-                    record.off = off;
-                }
-                for (kind, fields) in change.parts.iter() {
-                    record.parts.entry(kind).overlay(fields);
-                }
-                for kind in &change.without {
-                    record.parts.remove(kind);
-                }
+                change.apply_to(&mut stage.entities[row]);
             }
             for (kind, names) in layer.over.hide.iter() {
                 for name in names {

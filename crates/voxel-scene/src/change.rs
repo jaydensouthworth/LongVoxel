@@ -45,6 +45,7 @@ use std::collections::{BTreeSet, HashMap};
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;
+pub use entities::ReparentMode;
 mod structural;
 use voxel_ecs::id::Id;
 
@@ -525,9 +526,10 @@ impl Scene {
     /// else laid over it from there.
     fn entity_said(&mut self, layer: usize, id: &IdText, own: impl FnOnce(&mut Record), over: impl FnOnce(&mut OverRec)) -> Result<()> {
         ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
+        let local = self.entity_in_layer(layer, id);
         let l = self.stack.layer_mut(layer)?;
-        match l.entities.iter_mut().find(|r| r.id == *id) {
-            Some(record) => own(record),
+        match local {
+            Some(at) => own(&mut l.entities[at]),
             None => over(l.over.entities.entry(&id.0)),
         }
         Ok(())

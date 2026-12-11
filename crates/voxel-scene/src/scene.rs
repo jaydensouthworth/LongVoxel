@@ -729,6 +729,22 @@ impl Scene {
         self.lamp_version = self.lamp_version.wrapping_add(1);
     }
 
+    /// Active light membership and file order have stayed the same.
+    pub(crate) fn move_lights(&mut self, values: Vec<(Id, Option<voxel_engine::local_light::PointLight>)>) {
+        if values.is_empty() { return; }
+        let row = |id: &Id| self.stage.number_rows[id];
+        let mut changed = false;
+        for (id, light) in values {
+            let Some(light) = light else { continue };
+            let i = self.lamps.ids.binary_search_by_key(&row(&id), row).expect("existing active light");
+            changed |= self.lamps.values[i] != light;
+            self.lamps.values[i] = light;
+        }
+        if changed { self.lamp_version = self.lamp_version.wrapping_add(1); }
+        self.effects_version += 1;
+        self.touched.insert(Cost::Effects);
+    }
+
     /// The light and the start made again from the stage as it stands.
     pub(crate) fn remake_lights(&mut self) -> Result<()> {
         let (env, start) = Self::lights(&self.stage)?;

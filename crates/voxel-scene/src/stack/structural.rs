@@ -164,6 +164,41 @@ pub(crate) struct Added<'a> {
 }
 
 impl Stage {
+    pub(crate) fn check_parent(&self, row: usize, parent: Option<usize>) -> Result<()> {
+        let mut at = parent;
+        while let Some(p) = at {
+            ensure!(
+                p != row,
+                "the entities would stand on one another in a ring at \"{}\"",
+                self.entities[p].id
+            );
+            at = self.parents[p];
+        }
+        Ok(())
+    }
+
+    /// Row numbers and sibling order follow the file even after reparenting.
+    pub(crate) fn move_parent(&mut self, row: usize, parent: Option<usize>) {
+        if self.parents[row] == parent {
+            return;
+        }
+        let old = self.parents[row].map(|p| self.ids[p]);
+        let siblings = match old {
+            Some(id) => self.children.get_mut(&id).expect("existing parent"),
+            None => &mut self.roots,
+        };
+        siblings.remove(siblings.binary_search(&row).expect("existing child"));
+        if let Some(id) = old.filter(|_| siblings.is_empty()) {
+            self.children.remove(&id);
+        }
+        self.parents[row] = parent;
+        let siblings = match parent {
+            Some(p) => self.children.entry(self.ids[p]).or_default(),
+            None => &mut self.roots,
+        };
+        siblings.insert(siblings.partition_point(|&r| r < row), row);
+    }
+
     fn shift<const ADD: bool>(&mut self, slots: &Rows) {
         let shift = Shift::<ADD>::new(slots);
         if shift.first < self.entities.len() {

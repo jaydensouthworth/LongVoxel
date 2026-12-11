@@ -39,7 +39,12 @@ fn structural_100k_profile() -> Result<()> {
         );
         assert_eq!(lights_every, 0, "measure lights and models separately");
     }
-    text.push_str(r#"}},entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#);
+    let reparent = std::env::var_os("LV_STRUCTURE_REPARENT").is_some();
+    if reparent {
+        text.push_str(r#"}},entities:[(id:"start",parts:{"Spawn":(),"View":(),"Transform":(at:(-3.75,12.5,371.125))}),"#);
+    } else {
+        text.push_str(r#"}},entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#);
+    }
     eprintln!(
         "structural profile rows={total} family size={siblings} light spacing={lights_every} model spacing={models_every} grid={grid}"
     );
@@ -112,6 +117,49 @@ fn structural_100k_profile() -> Result<()> {
             editor.select_row(&scene, None, root)?;
             let selected = editor.selected_id();
             let ctrl = ModifiersState::CONTROL;
+            if reparent {
+                use voxel_scene::ReparentMode::{KeepLocal, KeepWorld};
+                let id = selected.unwrap();
+                let parent = scene.id("start").unwrap();
+                let before = scene.stage().placed(root);
+                for mode in [KeepWorld, KeepLocal] {
+                    let mut costs = [Vec::new(), Vec::new()];
+                    for sample in 0..=count {
+                        for (op, samples) in costs.iter_mut().enumerate() {
+                            let start = Instant::now();
+                            if op == 0 {
+                                let change = scene.reparent_branch(id, Some(parent), mode)?;
+                                editor.apply_edit(&mut scene, change)?;
+                            } else {
+                                assert!(editor.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+                            }
+                            editor.refresh(&scene, None)?;
+                            editor.update_scale(1.);
+                            let elapsed = start.elapsed();
+                            if sample > 0 {
+                                samples.push(elapsed);
+                            }
+                            let after = scene.stage().placed(root);
+                            let moved = mode == KeepLocal && op == 0;
+                            assert_eq!(before != after, moved);
+                            assert_eq!(
+                                scene.take_placement_boxes().len(),
+                                if mode == KeepLocal { 2 * boxes } else { 0 }
+                            );
+                            assert_eq!(scene.stage().entities()[root].parent.is_some(), op == 0);
+                            assert_eq!(editor.selected_id(), selected);
+                        }
+                    }
+                    for (step, mut samples) in ["apply", "undo"].into_iter().zip(costs) {
+                        samples.sort();
+                        eprintln!(
+                            "structural parent {label} {mode:?} {step} len={} n={count} p50={:?} p99={:?} max={:?}",
+                            range.len(),samples[count.div_ceil(2)-1],samples[(99*count).div_ceil(100)-1],samples[count-1]
+                        );
+                    }
+                }
+                continue;
+            }
             let steps = [
                 ("duplicate", KeyCode::KeyD, ctrl),
                 ("undo duplicate", KeyCode::KeyZ, ctrl),

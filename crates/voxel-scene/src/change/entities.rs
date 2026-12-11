@@ -1,8 +1,138 @@
-use crate::{Change, Id, IdText, RefTo, Scene, Target};
+use crate::{
+    kinds::Transform, Change, Fields, Id, IdText, Part, RefTo, Scene, Target, WorldTransform,
+};
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 
+/// Which coordinate frame to preserve when moving a branch in the hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReparentMode {
+    /// Keep the same offset, orientation and scale relative to the new parent.
+    KeepLocal,
+    /// Recalculate local coordinates so the branch remains in place.
+    KeepWorld,
+}
+
 impl Scene {
+    /// Prepare one undoable hierarchy edit for the current scene. Passing
+    /// `None` as the parent detaches the branch to the root. As for other
+    /// prepared edits, apply it before changing the scene again.
+    pub fn reparent_branch(
+        &self,
+        id: Id,
+        parent: Option<Id>,
+        mode: ReparentMode,
+    ) -> Result<Change> {
+        let row = self
+            .row_of(id)
+            .context("selected entity no longer exists")?;
+        let record = &self.stage.entities[row];
+        let parent = parent
+            .map(|id| self.row_of(id).context("parent no longer exists"))
+            .transpose()?;
+        self.stage.check_parent(row, parent)?;
+        ensure!(
+            self.stage.parents[row] != parent,
+            "{} already has that parent",
+            record.id
+        );
+        let layer = self.stack.target();
+        let origin = self.stage.defining_row(row).0;
+        ensure!(
+            layer >= origin,
+            "select the defining layer or a stronger one to reparent {}",
+            record.id
+        );
+        let first = if layer == origin { layer } else { layer + 1 };
+        let above = || {
+            self.stack.layers()[first..]
+                .iter()
+                .filter_map(|l| l.over.entities.get(&record.id.0))
+        };
+        ensure!(
+            !above().any(|o| o.parent.is_some()),
+            "another layer overrides the parent of {}",
+            record.id
+        );
+        let change = Change::Reparent {
+            id: record.id.clone(),
+            parent: parent.map(|r| self.stage.entities[r].id.clone()),
+        };
+        if mode == ReparentMode::KeepLocal {
+            return Ok(change);
+        }
+
+        let frame = parent.map(|p| self.stage.placed(p)).unwrap_or_default();
+        let world = self.stage.placed(row);
+        let local = self.stage.part::<Transform>(record)?;
+        let original = local.clone().unwrap_or_default();
+        let unadjusted = WorldTransform::of(Some(&frame), &original);
+        if unadjusted == world {
+            return Ok(change);
+        }
+        let mut next = frame.to_local(world)?;
+        // Preserve original angles, units and any future edits in a weaker
+        // layer for fields that do not need compensation.
+        if unadjusted.at == world.at {
+            next.at = original.at;
+        }
+        if unadjusted.rot == world.rot || unadjusted.rot == -world.rot {
+            next.rot = original.rot;
+        }
+        if unadjusted.scale == world.scale {
+            next.scale = original.scale;
+        }
+        let kind = Transform::NAME;
+        let target = Target::Entity(record.id.clone());
+        let mut changes = vec![change];
+        let live = self
+            .stack
+            .live
+            .over
+            .entities
+            .get(&record.id.0)
+            .and_then(|o| o.parts.get(kind));
+        let whole = local.is_none() || live.is_some();
+        let mut fields = Fields::of(&next)?;
+        if !whole {
+            if next.at == original.at {
+                fields.remove("at");
+            }
+            if next.rot == original.rot {
+                fields.remove("rot");
+            }
+            if next.scale == original.scale {
+                fields.remove("scale");
+            }
+        }
+        ensure!(
+            !self.stack.overrides_pose(&self.stage, row, &fields)
+                && !above().any(|o| o.without.iter().any(|k| k == kind)
+                    || o.parts
+                        .get(kind)
+                        .is_some_and(|p| p.0.iter().any(|(f, _)| fields.get(f).is_some()))),
+            "a stronger override controls the local transform needed to keep {} in place",
+            record.id
+        );
+        if whole {
+            changes.push(Change::SetPart {
+                target,
+                kind: kind.into(),
+                fields: Some(fields),
+            });
+        } else {
+            for (field, value) in fields.0 {
+                changes.push(Change::Set {
+                    target: target.clone(),
+                    kind: kind.into(),
+                    field,
+                    value: Some(value),
+                });
+            }
+        }
+        Ok(Change::Group(changes))
+    }
+
     // Parent before child, independent of source-file row order or scene depth.
     fn branch_rows(&self, root: Id) -> Result<Vec<usize>> {
         let text = self
@@ -83,9 +213,13 @@ impl Scene {
         {
             ensure!(!record.off, "{} is already inactive", record.id);
             ensure!(
-                !self.stack.layers()[target + 1..].iter().any(|l|
-                    l.over.entities.get(&record.id.0).is_some_and(|o| o.off == Some(false))),
-                "a stronger layer explicitly enables {}; select that layer to delete the branch", record.id
+                !self.stack.layers()[target + 1..].iter().any(|l| l
+                    .over
+                    .entities
+                    .get(&record.id.0)
+                    .is_some_and(|o| o.off == Some(false))),
+                "a stronger layer explicitly enables {}; select that layer to delete the branch",
+                record.id
             );
             return Ok(Change::SetOff {
                 target: Target::Entity(record.id.clone()),

@@ -1,6 +1,7 @@
 //! Structural placement edits must update the already connected voxel source.
 use super::*;
 use crate::kinds::{Placed, Rot};
+use crate::ReparentMode::{KeepLocal, KeepWorld};
 use std::sync::Arc;
 
 fn fixture(dir: &Scratch) -> PathBuf {
@@ -84,6 +85,12 @@ fn compare_stage(s: &Scene) -> Result<()> {
 }
 
 fn edit(scene: &mut Scene, change: Change, boxes: usize) -> Result<Change> {
+    let (undo, count) = checked_edit(scene, change)?;
+    assert_eq!(count, boxes);
+    Ok(undo)
+}
+
+fn checked_edit(scene: &mut Scene, change: Change) -> Result<(Change, usize)> {
     let before = scene.stage.clone();
     let source = scene.voxels()?;
     let other = scene.id("last").unwrap();
@@ -99,11 +106,233 @@ fn edit(scene: &mut Scene, change: Change, boxes: usize) -> Result<Change> {
             .filter(|c| *c != Cost::Nothing)
             .collect::<Vec<_>>()
     );
-    assert_eq!(scene.take_placement_boxes().len(), boxes);
+    let count = scene.take_placement_boxes().len();
     assert!(Arc::ptr_eq(&source, &scene.voxels()?));
     assert_eq!(scene.world().by_id(other), handle);
     compare_stage(scene)?;
-    Ok(undo)
+    Ok((undo, count))
+}
+
+#[test]
+fn reparent_preserves_the_selected_space_handles_and_authored_order() -> Result<()> {
+    let dir = Scratch::new("placement-reparent");
+    let path = fixture(&dir);
+    let open = || Scene::read(&path, &Registry::core(), &Overrides::default());
+    let mut s = open()?;
+    let frame = Record::new("vehicle", "Vehicle").with(&Transform {
+        at: [-2_000_000.125, 145., 2_000_000.25],
+        rot: Rot::YawPitch(21., -33.),
+        scale: 2.,
+    })?;
+    let vehicle = frame.id.id()?;
+    let prop = cube("prop", "other", "mount")?.with(&Light::default())?;
+    let prop_id = prop.id.id()?;
+    let mut camera = Record::new("camera", "Camera").with(&View::default())?;
+    camera.parent = Some(prop.id.clone());
+    let lens = camera.id.id()?;
+    let mut off = cube("off", "other", "prop")?.with(&Light::default())?;
+    off.off = true;
+    edit(
+        &mut s,
+        Change::Group(
+            vec![frame, camera, off, prop]
+                .into_iter()
+                .map(Change::Add)
+                .collect(),
+        ),
+        1,
+    )?;
+    let mount = s.id("mount").unwrap();
+    let early = s.id("early").unwrap();
+    let original = s.stage.clone();
+    let handles = [mount, early, prop_id, lens].map(|id| s.world().by_id(id).unwrap());
+    struct LiveOnly;
+    s.entities.insert(handles[2], LiveOnly);
+    let start = centre(&s, prop_id)?;
+    let keep = s.reparent_branch(mount, Some(vehicle), KeepWorld)?;
+    let (undo, _) = checked_edit(&mut s, keep)?;
+    for (id, handle) in [mount, early, prop_id, lens].into_iter().zip(handles) {
+        assert_eq!(s.world().by_id(id), Some(handle));
+        let row = s.row_of(id).unwrap();
+        let (old, new) = (original.placed(row), s.stage.placed(row));
+        assert!((glam::DVec3::from(old.at) - glam::DVec3::from(new.at)).length() < 0.00001);
+        assert!(new.rot.dot(old.rot).abs() > 0.999999);
+        assert_eq!(new.scale, old.scale);
+    }
+    assert_eq!(s.pick_placed_at(start)?.unwrap().id, prop_id);
+    assert!(s.hand_targets.contains(&vehicle));
+    assert!(!s.hand_targets.contains(&s.id("pivot").unwrap()));
+    assert_eq!(s.save()?, vec![path.clone()]);
+    let saved = open()?;
+    assert_eq!(saved.stage, s.stage);
+    assert_eq!(saved.pick_placed_at(start)?.unwrap().id, prop_id);
+    let (redo, _) = checked_edit(&mut s, undo)?;
+    assert_eq!(s.stage, original);
+    let (undo, _) = checked_edit(&mut s, redo)?;
+    assert_eq!(s.stage, saved.stage);
+    checked_edit(&mut s, undo)?;
+    let disabled = s.reparent_branch(prop_id, s.id("inactive"), KeepLocal)?;
+    let restore = edit(&mut s, disabled, 1)?;
+    assert!(s.placed_bounds(prop_id)?.is_none());
+    assert!(s.world().get::<Off>(handles[3]).is_some());
+    edit(&mut s, restore, 1)?;
+    let detached = s.reparent_branch(prop_id, None, KeepLocal)?;
+    let restore = edit(&mut s, detached, 2)?;
+    assert_eq!(
+        s.stage.placed(s.row_of(prop_id).unwrap()).at,
+        [0., 2.125, -2.]
+    );
+    assert!(s.world().get::<Parent>(handles[2]).is_none());
+    edit(&mut s, restore, 2)?;
+    assert_eq!(s.stage, original);
+    assert!(s.world().get::<LiveOnly>(handles[2]).is_some());
+    Ok(())
+}
+
+#[test]
+fn reparent_persists_only_adjusted_fields_and_removes_synthesized_poses_on_undo() -> Result<()> {
+    let dir = Scratch::new("placement-reparent-sparse");
+    let path = fixture(&dir);
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let mut marker = Record::new("marker", "Marker");
+    marker.parent = Some(IdText("mount".into()));
+    let id = marker.id.id()?;
+    edit(&mut s, Change::Add(marker), 0)?;
+    let original = s.stage.clone();
+    let change = s.reparent_branch(id, None, KeepWorld)?;
+    let undo = edit(&mut s, change, 0)?;
+    assert!(s.typed::<Transform>(id).is_some());
+    assert_eq!(
+        s.stage.placed(s.row_of(id).unwrap()).at,
+        original.placed(s.row_of(id).unwrap()).at
+    );
+    edit(&mut s, undo, 0)?;
+    assert!(s.typed::<Transform>(id).is_none());
+    assert_eq!(s.stage, original);
+    let change = s.reparent_branch(s.id("mount").unwrap(), None, KeepWorld)?;
+    let undo = edit(&mut s, change, 0)?;
+    let over = s
+        .stack
+        .layers()
+        .last()
+        .unwrap()
+        .over
+        .entities
+        .get("mount")
+        .unwrap();
+    let fields = over.parts.get(Transform::NAME).unwrap();
+    assert_eq!(fields.0.len(), 1);
+    assert!(fields.get("at").is_some());
+    assert_eq!(over.parent, Some(None));
+    s.save()?;
+    assert_eq!(
+        Scene::read(&path, &Registry::core(), &Overrides::default())?.stage,
+        s.stage
+    );
+    edit(&mut s, undo, 0)?;
+    assert_eq!(s.stage, original);
+    Ok(())
+}
+
+#[test]
+fn world_reparent_respects_authoring_precedence_and_live_pose_history() -> Result<()> {
+    let dir = Scratch::new("placement-reparent-precedence");
+    let path = fixture(&dir);
+    let mut s = Scene::read(
+        &path,
+        &Registry::core(),
+        &Overrides {
+            set: vec![(
+                "mount".into(),
+                "Transform".into(),
+                "at".into(),
+                "(3.,0.,1.)".into(),
+            )],
+            ..Default::default()
+        },
+    )?;
+    let mount = s.id("mount").unwrap();
+    assert!(s.reparent_branch(mount, None, KeepWorld).is_err());
+    assert!(s.reparent_branch(mount, None, KeepLocal).is_ok());
+    assert!(s.save()?.is_empty());
+
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let mount = s.id("mount").unwrap();
+    let pose = Transform {
+        at: [5., 9., 7.],
+        rot: Rot::Yaw(15.),
+        scale: 2.,
+    };
+    s.set(mount, &pose)?;
+    let before = s.stage.clone();
+    let change = s.reparent_branch(mount, None, KeepWorld)?;
+    let undo = s.apply(change)?;
+    assert_eq!(
+        s.stage.placed(s.row_of(mount).unwrap()),
+        before.placed(s.row_of(mount).unwrap())
+    );
+    s.set_target(0)?;
+    assert!(s.reparent_branch(mount, s.id("pivot"), KeepWorld).is_err());
+    s.apply(undo)?;
+    assert_eq!(s.stage, before);
+    assert_eq!(*s.typed::<Transform>(mount).unwrap(), pose);
+    assert!(s.stack.live.over.entities.get("mount").is_some());
+    Ok(())
+}
+
+#[test]
+fn invalid_parent_or_newly_active_content_leaves_the_entire_scene_alone() -> Result<()> {
+    let dir = Scratch::new("placement-reparent-errors");
+    let path = fixture(&dir);
+    let mut s = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let zero = Record::new("zero", "No scale").with(&Transform {
+        scale: 0.,
+        ..Default::default()
+    })?;
+    let hidden = cube("unavailable", "missing", "inactive")?;
+    let mut bad = Record::new("unlit", "Light").with(&Light {
+        radius_m: -1.,
+        ..Default::default()
+    })?;
+    bad.parent = Some(IdText("inactive".into()));
+    edit(
+        &mut s,
+        Change::Group(
+            vec![bad, hidden, zero]
+                .into_iter()
+                .map(Change::Add)
+                .collect(),
+        ),
+        0,
+    )?;
+    s.save()?;
+    let original = s.stage.clone();
+    let lights = s.local_lights().0;
+    let rev = s.inspection_revision;
+    let mount = s.id("mount").unwrap();
+    assert!(s.reparent_branch(mount, Some(mount), KeepLocal).is_err());
+    assert!(s.reparent_branch(mount, s.id("early"), KeepWorld).is_err());
+    assert!(s.reparent_branch(mount, s.id("zero"), KeepWorld).is_err());
+    for (name, parent) in [
+        ("mount", Some("early")),
+        ("mount", Some("zero")),
+        ("unavailable", None),
+        ("unlit", None),
+    ] {
+        let change = Change::Reparent {
+            id: IdText(name.into()),
+            parent: parent.map(|p| IdText(p.into())),
+        };
+        assert!(s.apply(change).is_err());
+        assert_eq!(s.stage, original);
+        assert!(s.drain().is_empty());
+        assert_eq!(s.inspection_revision, rev);
+        assert_eq!(s.local_lights().0, lights);
+        assert!(s.take_placement_boxes().is_empty());
+        assert!(s.save()?.is_empty());
+        compare_stage(&s)?;
+    }
+    Ok(())
 }
 
 #[test]

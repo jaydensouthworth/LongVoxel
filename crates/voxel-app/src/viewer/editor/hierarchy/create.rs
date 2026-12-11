@@ -121,16 +121,13 @@ impl CreateMenu {
             self.eye.pos + 2. * self.eye.basis().z_axis.as_dvec3()
         };
         let mut pose = Transform {
-            at: commands::local_position(parent, at.to_array())?,
+            at: parent.local_position(at.to_array())?,
             ..Default::default()
         };
         if kind == Kind::Camera {
             let world = Rot::YawPitch(self.eye.yaw.to_degrees(), self.eye.pitch.to_degrees());
-            let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.quat())
-                .normalize()
-                .to_array();
             pose.rot = if self.parent.is_some() {
-                Rot::Quat(x, y, z, w)
+                parent.local_rotation(world.quat())?
             } else {
                 world
             };

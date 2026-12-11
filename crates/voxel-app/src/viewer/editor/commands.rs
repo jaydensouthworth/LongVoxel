@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use glam::DVec3;
 use voxel_scene::{
     file::raw_of,
-    kinds::{Rot, Transform},
+    kinds::Transform,
     Change, Id, Scene, Target,
 };
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -57,18 +57,6 @@ fn translate(scene: &Scene, selected: Id, delta: DVec3) -> Result<Change> {
     pose_change(scene, selected, Tool::Move, world)
 }
 
-pub(super) fn local_position(parent: voxel_scene::WorldTransform, at: [f64; 3]) -> Result<[f64; 3]> {
-    // Invert the same f64 map as WorldTransform::of, including the small
-    // normalization error of the stored f32 quaternion over long baselines.
-    ensure!(parent.scale.is_finite() && parent.scale != 0., "The parent has no invertible scale.");
-    let q = parent.rot.as_dquat();
-    let basis = glam::DMat3::from_cols(q * DVec3::X, q * DVec3::Y, q * DVec3::Z);
-    let delta = DVec3::from(at) - DVec3::from(parent.at);
-    let local = basis.inverse() * delta / f64::from(parent.scale);
-    ensure!(local.is_finite(), "The local position is outside the supported range.");
-    Ok(local.to_array())
-}
-
 pub(super) fn local_pose(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::WorldTransform) -> Result<Transform> {
     let text = scene
         .id_text(id)
@@ -84,13 +72,10 @@ pub(super) fn local_pose(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::
     let mut local = scene.typed::<Transform>(id).as_deref().cloned().unwrap_or_default();
     match tool {
         Tool::Move => {
-            local.at = local_position(parent, world.at)?;
+            local.at = parent.local_position(world.at)?;
         }
         Tool::Rotate => {
-            let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.rot)
-                .normalize()
-                .to_array();
-            local.rot = Rot::Quat(x, y, z, w);
+            local.rot = parent.local_rotation(world.rot)?;
         }
         Tool::Scale => {
             local.scale = world.scale / parent.scale;

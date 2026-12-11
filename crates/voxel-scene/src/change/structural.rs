@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use voxel_ecs::ecs::{Entity, World};
 use voxel_ecs::id::Parent;
 
+mod reparent;
+
 type Saved = Vec<(Slot, Option<(usize, Was)>)>;
 
 /// Only for the exact built-ins admitted by indexed_record. Validation,
@@ -142,6 +144,9 @@ impl Scene {
             return Ok(None);
         }
         if let Some(result) = self.inherited_off(change, layer)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.apply_parent(change, layer)? {
             return Ok(Some(result));
         }
         let Some(batch) = batch(change, file_len) else {
@@ -346,26 +351,36 @@ impl Scene {
         enabling: bool,
         rows: &[usize],
     ) -> Result<Option<crate::hand::Delta>> {
+        self.placements_at(
+            enabling,
+            rows.iter().map(|&row| {
+                (
+                    row,
+                    self.stage.placed(row),
+                    enabling || self.stage.in_use[row],
+                )
+            }),
+        )
+    }
+
+    fn placements_at(
+        &self,
+        enabling: bool,
+        rows: impl Iterator<Item = (usize, WorldTransform, bool)>,
+    ) -> Result<Option<crate::hand::Delta>> {
         let stage = &self.stage;
         let parts: Vec<_> = rows
-            .iter()
-            .filter_map(|&row| {
+            .filter_map(|(row, pose, active)| {
                 stage.entities[row].parts.get(Placed::NAME)?;
                 let id = stage.id(row);
                 let part = self.typed::<Placed>(id).expect("indexed placement");
-                Some((id, row, part))
+                Some((id, row, pose, active, part))
             })
             .collect();
         self.plan_list_delta(
             enabling,
-            parts.iter().map(|&(id, row, ref part)| {
-                (
-                    id,
-                    &stage.entities[row],
-                    stage.placed(row),
-                    &**part,
-                    enabling || stage.in_use[row],
-                )
+            parts.iter().map(|&(id, row, pose, active, ref part)| {
+                (id, &stage.entities[row], pose, &**part, active)
             }),
         )
     }
