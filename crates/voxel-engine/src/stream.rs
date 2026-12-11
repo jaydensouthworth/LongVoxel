@@ -2407,7 +2407,7 @@ impl Worker {
             // what has changed in the world since the last pass
             let edits = std::mem::take(&mut *self.shared.edits.lock().unwrap());
             if !edits.is_empty() {
-                self.changed(&edits);
+                self.changed(&edits, eye);
             }
             if self.shared.stats.queued_bytes.load(Ordering::Relaxed) > QUEUE_HIGH_WATER {
                 std::thread::sleep(nap);
@@ -2672,7 +2672,7 @@ impl Worker {
     /// The content of these boxes has changed: queue what the trees hold
     /// of them to be built again, and take in nothing that touches them
     /// from a batch already sent off.
-    fn changed(&mut self, edits: &[(u8, [i64; 3], [i64; 3])]) {
+    fn changed(&mut self, edits: &[(u8, [i64; 3], [i64; 3])], eye: [f64; 3]) {
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
         let mut keys = Vec::new();
@@ -2686,12 +2686,17 @@ impl Worker {
             self.edit_boxes.push((self.sends, tree, lo, hi));
             keys.clear();
             touched_by(&nodes, &self.links, desc.root, desc.size(), lo, hi, &mut keys);
+            let anchor = desc.anchor(eye);
             for &(origin, size) in &keys {
+                // The pending map discards enqueue order. Score edits in
+                // metres across both trees, ahead of window slabs (1e30).
+                let metres = aabb_dist(&anchor, origin, size) / desc.units_per_m;
+                let prio = (1e38 / (1.0 + metres.ln_1p())) as f32;
                 let key = Key { tree, origin, size };
                 self.pending_coarsen.remove(&key);
                 self.pending.insert(
                     key,
-                    Task { key, kind: Kind::Rebuild, prio: f32::MAX, levels: u32::MAX, cell: 0.0, kids: 0 },
+                    Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0 },
                 );
                 self.fresh.push(key);
             }
@@ -4122,6 +4127,22 @@ impl Worker {
         });
     }
 
+    /// A rebuilt child can change the material and normal seen at coarser
+    /// levels. Refresh the surviving parents from the deepest one upwards.
+    fn refresh_ancestors(&mut self, nodes: &mut [GpuNode], path: &[u32], writes: &mut Vec<Write>) {
+        for &idx in path.iter().rev() {
+            let n = nodes[idx as usize];
+            let mask = mask_of(&n);
+            let range = n.base as usize..n.base as usize + mask.count_ones() as usize;
+            let (meta, normal) = summed(&nodes[range.clone()], &self.normals[range], mask);
+            if n.meta != meta || self.normals[idx as usize] != normal {
+                nodes[idx as usize].meta = meta;
+                self.normals[idx as usize] = normal;
+                self.push_block(nodes, idx, 1, writes);
+            }
+        }
+    }
+
     /// Merge fully solid interior nodes above the region `key` into single
     /// homogeneous nodes, as the builder does: an interior node whose 64
     /// children are all solid blocks is one solid block.
@@ -4311,6 +4332,10 @@ impl Worker {
             nodes[pidx as usize].base = nb;
             self.push_block(nodes, pidx, 1, writes);
             self.node_alloc.free(p.base, count);
+            if t.kind == Kind::Rebuild {
+                let path = locate(nodes, root, root_size, so, ss).expect("just inserted the slot");
+                self.refresh_ancestors(nodes, &path[..path.len() - 1], writes);
+            }
             return true;
         }
         let Some(path) = locate(nodes, root, root_size, t.key.origin, t.key.size) else {
@@ -4328,6 +4353,7 @@ impl Worker {
         // its parent's slot empty: that is a removal, handled below
         Self::collect(nodes, &self.links, idx, old_nodes, old_mats);
 
+        let mut surviving_parents = path.len() - 1;
         match new {
             Some(node) => {
                 let mark = writes.len();
@@ -4388,7 +4414,9 @@ impl Worker {
                     }
                     if level == 0 {
                         // the root has nothing left
-                        nodes[root as usize].mask = [0, 0];
+                        nodes[root as usize] = GpuNode { mask: [0, 0], base: 0, meta: 0 };
+                        self.normals[root as usize] = oct_encode([0.0, 1.0, 0.0]);
+                        surviving_parents = 0;
                         self.push_block(nodes, root, 1, writes);
                         break;
                     }
@@ -4427,9 +4455,13 @@ impl Worker {
                     nodes[pidx as usize].base = nb;
                     self.push_block(nodes, pidx, 1, writes);
                     old_nodes.push((p.base, count));
+                    surviving_parents = level;
                     break;
                 }
             }
+        }
+        if t.kind == Kind::Rebuild {
+            self.refresh_ancestors(nodes, &path[..surviving_parents], writes);
         }
         // only now may the replaced blocks be reused (see module docs)
         for &(o, n) in old_nodes.iter() {

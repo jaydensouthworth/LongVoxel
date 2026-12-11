@@ -173,7 +173,7 @@ pub struct Scene {
     generator: Arc<Generator>,
     generator_with: Box<RawValue>,
     near: OnceCell<Near>,
-    placement_boxes: Vec<voxel_engine::place::VoxelBox>,
+    pub(crate) placement_boxes: Vec<voxel_engine::place::VoxelBox>,
 }
 
 /// Everything of a scene that is made from its stage, made: what an
@@ -985,6 +985,10 @@ impl Scene {
         Ok(self.near()?.voxels.edits())
     }
 
+    pub(crate) fn edit_store_path(&self, name: &str) -> Option<&Path> {
+        self.stores.iter().find(|slot| slot.name == name).map(|slot| slot.store.path())
+    }
+
     /// Change a named authored edit layer in edit mode. During play,
     /// gameplay and tools write to the session through `voxels()`.
     pub fn edit_layer(&self, name: &str) -> Result<Arc<Edited>> {
@@ -1019,7 +1023,7 @@ impl Scene {
         Ok(near.hand.pick(voxel))
     }
 
-    /// Boxes a streamer must regenerate after changing authored placements.
+    /// Inclusive boxes a streamer must regenerate after moving a placement or painting voxels.
     pub fn take_placement_boxes(&mut self) -> Vec<voxel_engine::place::VoxelBox> {
         std::mem::take(&mut self.placement_boxes)
     }
@@ -1120,6 +1124,22 @@ impl Scene {
     /// The scene's trees, loaded from the cache or built: the detailed
     /// one around [`Scene::anchor`], and the far one if the world has one.
     pub fn build_voxels(&self, opt: &OpenOptions) -> Result<Built> {
+        self.build_voxel_roots(opt, true)
+    }
+
+    /// Open procedural cache roots for a live streamer. Its tree descriptors
+    /// retain the full authored sources. Queue the returned boxes before
+    /// displaying the scene, nearest the current camera first.
+    pub fn build_streamed_voxels(&self, opt: &OpenOptions) -> Result<(Built, Vec<voxel_engine::place::VoxelBox>)> {
+        let built = self.build_voxel_roots(opt, false)?;
+        let near = self.near()?;
+        let boxes = near.hand.boxes().chain(
+            near.voxels.regions().into_iter().map(|(lo, hi)| voxel_engine::place::VoxelBox { lo, hi })
+        ).collect();
+        Ok((built, boxes))
+    }
+
+    fn build_voxel_roots(&self, opt: &OpenOptions, include_authored: bool) -> Result<Built> {
         ensure!(opt.gen_angle.is_finite() && opt.gen_angle >= 0.0, "generation angle must be finite and nonnegative");
         let near = self.near()?;
         let (world_def, registry) = (&self.world, &self.materials);
@@ -1158,7 +1178,7 @@ impl Scene {
         // edited scene needs a private build. Even a deferred build
         // started in a clean scene keeps only the immutable generator.
         let procedural = windowed(&near.ground.source, corners[0]);
-        let (mut world, near_quick) = if near.voxels.has_edits() || near.has_placements() {
+        let (mut world, near_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
             let world = voxel_engine::world::try_build_world(windowed(&world_src, corners[0]).as_ref(), &near_params(gen_angle), registry)
                 .map_err(|e| anyhow!("edited near world not built: {e}"))?;
             report_world_hash("near", &world);
@@ -1214,7 +1234,7 @@ impl Scene {
                     gen_angle: angle,
                     prefabs: None,
                 };
-                let (far_world, far_quick) = if near.voxels.has_edits() || near.has_placements() {
+                let (far_world, far_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
                     let world = voxel_engine::world::try_build_world(windowed(&far_src, corners[1]).as_ref(), &far_params(gen_angle), registry)
                         .map_err(|e| anyhow!("edited far world not built: {e}"))?;
                     report_world_hash("far", &world);
@@ -1354,6 +1374,7 @@ mod tests {
         let mut layer = Layer::parse(&file, &text).unwrap();
         // This fixture isolates caching of the procedural world and temporary writes.
         for entity in &mut layer.entities { entity.parts.remove("Placed"); }
+        layer.defs.get_mut("layer").unwrap().remove("built");
         let reg = Registry::core();
         let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
         let opt = OpenOptions {

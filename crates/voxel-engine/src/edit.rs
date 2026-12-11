@@ -16,6 +16,8 @@
 //! filled.
 
 pub mod archive;
+mod patch;
+pub use patch::EditPatch;
 mod far;
 pub use far::{EditGrid, FarEdits};
 
@@ -811,12 +813,43 @@ impl EditLayer {
             }
             return (lo, hi);
         }
-        // voxels changed one by one that are now the shape's: forgotten
-        let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
-        let within = |k: &[i64; 3]| (0..3).all(|a| k[a] >= kl[a] && k[a] <= kh[a]);
-        let keys: Vec<[i64; 3]> = self.chunks.keys().filter(|k| within(k)).copied().collect();
-        let mut gone = false;
-        for key in keys {
+        self.clear_overrides(shape);
+        // shapes that are now all inside this one: forgotten too
+        for i in 0..self.ops.len() {
+            if !self.ops[i].dead && shape.holds_all(&self.ops[i].shape) {
+                self.ops[i].dead = true;
+            }
+        }
+        self.keep(shape, mat, i64::MAX);
+        (lo, hi)
+    }
+
+    /// Present one-metre chunks in the brush bounds. A local brush probes
+    /// only local buckets. A continent-sized brush scans the sparse map.
+    fn chunk_keys_in(&self, shape: Shape) -> Vec<[i64; 3]> {
+        let (lo, hi) = shape.bounds();
+        let (kl, kh) = (lo.map(|x| x.div_euclid(CHUNK)), hi.map(|x| x.div_euclid(CHUNK)));
+        let count = (0..3).fold(1u128, |n, a| n.saturating_mul((kh[a] - kl[a] + 1) as u128));
+        if count <= self.chunks.len() as u128 {
+            return cells_in(lo, hi, CHUNK).filter(|k| self.chunks.contains_key(k)).collect();
+        }
+        self.chunks.keys().filter(|k| (0..3).all(|a| kl[a] <= k[a] && k[a] <= kh[a])).copied().collect()
+    }
+
+    fn unindex_chunk(&mut self, mut key: [i64; 3]) {
+        self.index[0].remove(&key);
+        for level in 1..LEVELS {
+            key = key.map(|x| x.div_euclid(4));
+            let lo = key.map(|x| x * 4);
+            if cells_in(lo, lo.map(|x| x + 3), 1).any(|k| self.index[level - 1].contains(&k)) {
+                break;
+            }
+            self.index[level].remove(&key);
+        }
+    }
+
+    fn clear_overrides(&mut self, shape: Shape) {
+        for key in self.chunk_keys_in(shape) {
             let o = key.map(|v| v * CHUNK);
             match shape.cover(o, o.map(|v| v + CHUNK - 1)) {
                 Cover::None => continue,
@@ -824,7 +857,7 @@ impl EditLayer {
                     if self.chunks.remove(&key).is_some_and(|c| c.put > 0) {
                         self.put_crossed(key, false);
                     }
-                    gone = true;
+                    self.unindex_chunk(key);
                 }
                 Cover::Some => {
                     let chunk = self.chunks.get_mut(&key).unwrap();
@@ -848,32 +881,11 @@ impl EditLayer {
                     }
                     if !any {
                         self.chunks.remove(&key);
-                        gone = true;
+                        self.unindex_chunk(key);
                     }
                 }
             }
         }
-        if gone {
-            // (the note of where voxels are changed, made again)
-            self.index.iter_mut().for_each(|l| l.clear());
-            for key in self.chunks.keys() {
-                let mut k = *key;
-                for level in self.index.iter_mut() {
-                    if !level.insert(k) {
-                        break;
-                    }
-                    k = k.map(|v| v.div_euclid(4));
-                }
-            }
-        }
-        // shapes that are now all inside this one: forgotten too
-        for i in 0..self.ops.len() {
-            if !self.ops[i].dead && shape.holds_all(&self.ops[i].shape) {
-                self.ops[i].dead = true;
-            }
-        }
-        self.keep(shape, mat, i64::MAX);
-        (lo, hi)
     }
 
     /// Keep `shape` as a shape, made `mat` up to the height `top`.
@@ -1431,6 +1443,17 @@ impl SessionVoxels {
             && self.session.read().unwrap().as_ref().is_some_and(written))
     }
 
+    /// Inclusive world-space regions required to layer the current authored
+    /// and play voxels over a procedural cache. The base and session may
+    /// both contribute in the same region.
+    pub fn regions(&self) -> Vec<([i64; 3], [i64; 3])> {
+        let mut regions = self.authored_layers().flat_map(|layer| layer.read(EditLayer::regions)).collect::<Vec<_>>();
+        if let Some(session) = self.session.read().unwrap().as_ref() {
+            regions.extend(session.read(EditLayer::regions));
+        }
+        regions
+    }
+
     /// A tree made through this source would contain authored or play edits.
     pub fn has_edits(&self) -> bool {
         self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0 || self.lower.iter().any(|s| s.any.load(Ordering::Acquire))
@@ -1508,8 +1531,10 @@ mod tests {
         let stream = SessionVoxels::from_layers(Arc::new(Ground), vec![(lower, false, false), (upper, false, false)]);
         assert!(stream.written_at([3,4,5]) && stream.written_at([7,8,9]));
         assert!(!stream.written_at([3,4,6]));
+        assert_eq!(stream.regions(), vec![([3,4,5], [3,4,5]), ([7,8,9], [7,8,9])]);
         stream.begin();
         stream.edits().edit(|l| l.set([3,4,6], 0));
+        assert!(stream.regions().contains(&([3,4,6], [3,4,6])));
         assert!(stream.written_at([3,4,6]));
         stream.end();
         assert!(!stream.written_at([3,4,6]) && stream.written_at([3,4,5]));
