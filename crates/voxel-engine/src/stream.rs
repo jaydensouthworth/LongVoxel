@@ -154,10 +154,6 @@ struct Packer {
     blob: Vec<u8>,
     /// per target: destination offset -> (length, offset in blob)
     spans: [std::collections::BTreeMap<u64, (u32, u32)>; 3],
-    /// Material writes, which are most of them, never overlap in part:
-    /// each is one leaf's whole allocation, and an address is only ever
-    /// reused for the same size. A hash of their starts is all they need.
-    mats: HashMap<u64, (u32, u32)>,
     done: Vec<Packet>,
     /// All of it is to be one packet, whatever its size (a shift: see
     /// `Packet::corners`).
@@ -171,81 +167,60 @@ impl Packer {
             Target::Mats => 1,
             Target::Normals => 2,
         };
-        let (lo, n) = (w.offset, w.data.len() as u64);
+        if w.data.is_empty() {
+            return;
+        }
         if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() && !self.whole {
             self.close();
         }
-        if t == 1 {
-            match self.mats.get(&lo) {
-                Some(&(len, src)) if len as u64 == n => {
-                    let at = src as usize;
-                    self.blob[at..at + w.data.len()].copy_from_slice(&w.data);
-                }
-                Some(_) => {
-                    // same start, another size: cannot happen with exact-size
-                    // reuse, but a new packet is always right
-                    self.close();
-                    let src = self.blob.len() as u32;
-                    self.blob.extend_from_slice(&w.data);
-                    self.mats.insert(lo, (n as u32, src));
-                }
-                None => {
-                    let src = self.blob.len() as u32;
-                    self.blob.extend_from_slice(&w.data);
-                    self.mats.insert(lo, (n as u32, src));
-                }
+        let lo = w.offset;
+        let hi = lo + w.data.len() as u64;
+        let spans = &mut self.spans[t];
+        if let Some((&dst, &(len, src))) = spans.range(..=lo).next_back() {
+            let end = dst + len as u64;
+            if hi <= end {
+                let offset = src as usize + (lo - dst) as usize;
+                self.blob[offset..offset + w.data.len()].copy_from_slice(&w.data);
+                return;
             }
-            return;
-        }
-        // an earlier region that covers the start of this one?
-        if let Some((&d, &(len, src))) = self.spans[t].range(..=lo).next_back() {
-            if lo < d + len as u64 {
-                if lo + n <= d + len as u64 {
-                    // inside it: replace those bytes
-                    let at = src as usize + (lo - d) as usize;
-                    self.blob[at..at + w.data.len()].copy_from_slice(&w.data);
-                    return;
-                }
-                self.close(); // straddles its end: start afresh
+            if dst < lo && lo < end {
+                spans.insert(dst, ((lo - dst) as u32, src));
             }
         }
-        // earlier regions that start inside this one
-        let inside: Vec<(u64, u32)> = self.spans[t]
-            .range(lo..lo + n)
-            .map(|(&d, &(len, _))| (d, len))
-            .collect();
-        if inside.iter().any(|&(d, len)| d + len as u64 > lo + n) {
-            self.close();
-        } else {
-            for (d, _) in inside {
-                self.spans[t].remove(&d); // superseded: its bytes are dead
+        // Keep any uncovered suffix. All other bytes with addresses in
+        // [lo, hi) are superseded, including a smaller write with this start.
+        while let Some((&dst, &(len, src))) = spans.range(lo..hi).next() {
+            spans.remove(&dst);
+            let end = dst + len as u64;
+            if end > hi {
+                spans.insert(hi, ((end - hi) as u32, src + (hi - dst) as u32));
             }
         }
         let src = self.blob.len() as u32;
         self.blob.extend_from_slice(&w.data);
-        self.spans[t].insert(lo, (n as u32, src));
+        spans.insert(lo, (w.data.len() as u32, src));
     }
 
     fn close(&mut self) {
         if self.blob.is_empty() {
-            self.mats.clear();
             return;
         }
-        let mut p = Packet {
-            blob: std::mem::take(&mut self.blob),
-            regions: Default::default(),
-            corners: None,
-            tops: None,
-            nearest: 0.0,
-        };
-        for t in 0..3 {
-            p.regions[t] = std::mem::take(&mut self.spans[t])
-                .into_iter()
-                .map(|(d, (len, src))| (src, d, len))
-                .collect();
+        let mut packet = Packet { blob: Vec::with_capacity(self.blob.len()), ..Default::default() };
+        for (regions, spans) in packet.regions.iter_mut().zip(&mut self.spans) {
+            for (dst, (len, src)) in std::mem::take(spans) {
+                let start = packet.blob.len() as u32;
+                packet.blob.extend_from_slice(&self.blob[src as usize..(src + len) as usize]);
+                if let Some((_, last_dst, last_len)) = regions.last_mut() {
+                    if *last_dst + *last_len as u64 == dst {
+                        *last_len += len;
+                        continue;
+                    }
+                }
+                regions.push((start, dst, len));
+            }
         }
-        p.regions[1].extend(self.mats.drain().map(|(d, (len, src))| (src, d, len)));
-        self.done.push(p);
+        self.blob.clear();
+        self.done.push(packet);
     }
 }
 
@@ -2394,15 +2369,7 @@ impl Worker {
                         p.nearest = nearest;
                     }
                     if let Some(corners) = corners {
-                        // A shift: one packet, with the corners the trees
-                        // have once it is applied. (Its writes are blocks
-                        // newly taken and the root's record that links
-                        // them; a record written again - a child made one
-                        // block - lies inside a block written before it
-                        // and takes its bytes' place. So nothing has
-                        // closed a packet before the last. If that is
-                        // ever not so, the tree is whole only after the
-                        // last of them, and the corners are that one's.)
+                        // A shift's writes and new window corners take effect together.
                         if packer.done.len() != 1 {
                             log::error!("a shift's writes came to {} packets, not one", packer.done.len());
                         }
@@ -4543,6 +4510,52 @@ mod alloc_tests {
         fn next(&mut self, below: usize) -> usize {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((self.0 >> 33) as usize) % below
+        }
+    }
+
+    #[test]
+    fn packets_coalesce_latest_bytes_of_overlapping_writes_on_every_target() {
+        let mut rng = Rng(83);
+        for whole in [false, true] {
+            let mut packer = Packer { whole, ..Default::default() };
+            let mut expected = [vec![0; 1024], vec![0; 1024], vec![0; 1024]];
+            for step in 0..8000 {
+                let dst = rng.next(896);
+                let n = rng.next(129);
+                let data = (0..n).map(|i| (step + i) as u8).collect::<Vec<_>>();
+                let t = rng.next(3);
+                expected[t][dst..dst + n].copy_from_slice(&data);
+                packer.push(&Write { target: [Target::Nodes, Target::Mats, Target::Normals][t], offset: dst as u64, data });
+            }
+            // Disjoint, oversized writes force a packet boundary unless
+            // these bytes must reach the GPU atomically with new corners.
+            for t in [Target::Mats, Target::Normals] {
+                packer.push(&Write { target: t, offset: 1024, data: vec![77; PACKET_BYTES] });
+            }
+            expected[1].extend(std::iter::repeat_n(77, PACKET_BYTES));
+            expected[2].extend(std::iter::repeat_n(77, PACKET_BYTES));
+            packer.close();
+            assert_eq!(packer.done.len() == 1, whole);
+            let mut actual = expected.clone().map(|mut v| { v.fill(0); v });
+            for packet in &packer.done {
+                let mut used = 0;
+                for (list, bytes) in packet.regions.iter().zip(&mut actual) {
+                    let mut end = None;
+                    for &(src, dst, len) in list {
+                        assert!(end.is_none_or(|earlier| earlier < dst), "adjacent spans should coalesce");
+                        assert_eq!(src, used);
+                        end = Some(dst + len as u64);
+                        used += len;
+                        bytes[dst as usize..dst as usize + len as usize]
+                            .copy_from_slice(&packet.blob[src as usize..used as usize]);
+                    }
+                }
+                assert_eq!(used as usize, packet.blob.len());
+            }
+            for (target, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                let mismatch = actual.iter().zip(expected).position(|(got, want)| got != want);
+                assert_eq!(mismatch, None, "target {target} first differing byte");
+            }
         }
     }
 
