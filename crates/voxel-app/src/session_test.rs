@@ -60,6 +60,7 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
         node_cap: before.nodes.len() as u32 * 2 + (1 << 17),
         mat_cap: before.material_count as u32 * 2 + (1 << 21),
         trees: vec![TreeDesc {
+            corner: [0; 3],
             root: 0,
             depth: params.depth,
             source: source.clone(),

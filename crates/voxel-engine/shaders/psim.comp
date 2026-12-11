@@ -139,7 +139,7 @@ void main() {
             float a = rnd(s) * 6.2831853, r = sqrt(rnd(s)) * fx.shape.x * en.posScale.w;
             at += vec3(cos(a) * r, 0.0, sin(a) * r);
         }
-        vec3 world = simFrames[pp.parity].origin.xyz + at;
+        vec3 world = simOrigin(pp.parity) + at;
         // only where a gust is passing?
         if (fx.extra.x > 0.0 && gustAt(world.xz, 0.0) < fx.extra.x) return;
         float state = 0.0, depth = 0.0;
@@ -187,7 +187,7 @@ void main() {
         }
         return;
     }
-    vec3 world = simFrames[pp.parity].origin.xyz + at;
+    vec3 world = simOrigin(pp.parity) + at;
     vec3 v = p.velLife.xyz;
     bool moves = p.misc.z > 1.5 || (p.misc.z < 0.5 && dot(v, v) > 1e-6);
     bool asksSun = fx.more.x > 0.0 || fx.keys.w > 0.0;

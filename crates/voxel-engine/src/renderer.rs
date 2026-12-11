@@ -15,11 +15,14 @@
 //! 27 depth of each pattern ray (r32f)
 
 use crate::atmosphere::{sky_terms, Environment};
+use crate::corner;
 use crate::gpu::{Buffer, Gpu, Image};
 use crate::material::MaterialRegistry;
-use crate::types::{FrameParams, FrameSetup};
+use crate::stream::Packet;
+use crate::types::{Camera, FrameParams, FrameSetup};
 use anyhow::{Context as _, Result};
 use ash::vk;
+use glam::DVec3;
 use gpu_allocator::MemoryLocation;
 
 /// Lighting-cache capacity in texels (must match LC_SLOTS_LOG2 in
@@ -72,18 +75,65 @@ pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange 
     layer_count: 1,
 };
 
-/// The world as the shaders need to know it.
+/// The world as the shaders need to know it: the trees as they were
+/// built. Each is a window on the world, and the streamer moves it
+/// (stream.rs, `Streamer::follow`); where each stands from then on the
+/// renderer takes with the bytes (`TraceRenderer::take_window`), and
+/// what is said here of a place in a tree is of the tree where it was
+/// built, at `corners`.
 #[derive(Clone, Copy, Debug)]
 pub struct WorldInfo {
     /// Near tree root size in voxels.
     pub root_size_vox: f32,
-    /// Far tree: root index (bit-cast), near-origin offset in far units,
-    /// far/near voxel scale, enabled.
+    /// Far tree: root index (bit-cast), unused, far/near voxel scale,
+    /// enabled.
     pub far: [f32; 4],
-    /// Height of the highest near-tree content, voxels.
+    /// The far root's size, far units.
+    pub far_size: f32,
+    /// Where the world's origin is in the far tree's own content, far
+    /// units: the detailed tree's corner stands at this and its own
+    /// corner, less the far tree's corner. (The far tree's content is
+    /// the same generator with an offset of its own, which put a
+    /// detailed tree built at the origin in the far one's middle.)
+    pub far_origin: [f64; 3],
+    /// Height of the highest near-tree content, voxels: in the tree, as
+    /// built.
     pub near_top_vox: f32,
     /// Height of the highest far-tree content, far units.
     pub far_top: f32,
+    /// How much of each of those two is room left over the content
+    /// itself (coarser cells stand taller than the fine ones they
+    /// summarise): what the streamer builds later is given the same.
+    pub top_room: [f32; 2],
+    /// Where each tree was built: its corner, in its own units (`[0]`
+    /// the detailed tree, `[1]` the far one). A whole number of shift
+    /// cells.
+    pub corners: [[i64; 3]; 2],
+}
+
+impl Default for WorldInfo {
+    fn default() -> Self {
+        Self { root_size_vox: 0.0, far: [0.0; 4], far_size: 0.0, far_origin: [0.0; 3], near_top_vox: 0.0, far_top: 0.0, top_room: [0.0; 2], corners: [[0; 3]; 2] }
+    }
+}
+
+/// Are two frames' cameras one camera: in the same place of the window,
+/// looking the same way? (How high over the world's datum each says its
+/// eye is, beside its place, is not asked: that is the eye's place in
+/// the world, which a window's move may round by a step while the camera
+/// in the window is where it was - `TraceRenderer::eyes`.)
+fn same_view(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
+    a[0][..3] == b[0][..3] && a[1..] == b[1..]
+}
+
+/// The frame before: where its camera was told to be, the eye it was
+/// drawn from (`corner::window_eye`: both metres of the world), and
+/// which way it looked.
+#[derive(Clone, Copy)]
+struct Last {
+    told: DVec3,
+    eye: DVec3,
+    basis: [[f32; 4]; 3],
 }
 
 /// GPU milliseconds per pass for one frame.
@@ -187,8 +237,11 @@ pub struct TraceRenderer {
     history_sampler: vk::Sampler,
     volume_sampler: vk::Sampler,
     /// The scene's clouds (see `set_effects`): what the shaders are told
-    /// of them, and the volume they march through.
+    /// of them, and the volume they march through. (Where the middle of
+    /// each one's base is, is kept as the place of the world it is, and
+    /// said from the detailed tree's corner each frame.)
     clouds: crate::types::CloudParams,
+    cloud_bases: [[f64; 3]; 2],
     cloud_volume: Image,
     /// The cells of the puffs of gas, side by side (gas.rs), the sampler
     /// that reads them smoothly, and this frame's puffs.
@@ -197,8 +250,10 @@ pub struct TraceRenderer {
     gases: crate::types::GasParams,
     /// ... and its wind.
     wind: Option<crate::effects::Wind>,
-    /// (how many, and each as the shaders take it)
+    /// (how many, and each as the shaders take it - but for its middle,
+    /// which is kept as the place of the world it is: x and z, metres)
     wind_zones: (usize, [[f32; 4]; 2]),
+    zone_middles: [[f64; 2]; 2],
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
     pyr_pipeline: vk::Pipeline,
@@ -221,7 +276,24 @@ pub struct TraceRenderer {
     initialized: bool,
     frame_index: u64,
     last_parity: usize,
-    prev_cam: Option<[[f32; 4]; 4]>,
+    /// The frame before this one, as the camera was in it. Kept as
+    /// places of the world: a tree's window may have moved since, and
+    /// the camera of that frame is then said from where the window is
+    /// now, as this frame's is - the two are a camera that has moved or
+    /// has not, and never one a shift cell from the other.
+    last: Option<Last>,
+    /// Where each tree's window stands as it is drawn: its corner, in
+    /// its own units (`[0]` the detailed tree, `[1]` the far one). As
+    /// the trees were built (`bind_world`), and then as the last shift
+    /// among the packets applied says (`take_window`).
+    corners: [[i64; 3]; 2],
+    /// The tops of the trees' content, as heights of the world in each
+    /// tree's units: what `WorldInfo` said, and anything higher the
+    /// streamer has built since.
+    tops: [i64; 2],
+    /// The corners each parity's last frame was drawn with: what the
+    /// cells in `seen_read` are cells of.
+    seen_corners: [[[i64; 3]; 2]; 2],
     /// The scene's clock at the last frame (seconds): what moves with the
     /// wind is weighed, in the resolve, by how far it moved since.
     prev_time_s: Option<f64>,
@@ -242,9 +314,17 @@ pub struct TraceRenderer {
     pub unstarted_frames: u64,
     /// The world's buffers were edited since the last frame.
     world_dirty: bool,
-    /// Boxes of the world just changed (voxels), and the frames each is
-    /// still to be told of to the shaders (see `note_changed_box`).
-    hot: Vec<([f32; 3], [f32; 3], u32)>,
+    /// ... by packets that say how near the camera their nearest change
+    /// lies (`Packet::nearest`: the least of them, voxels): whether that
+    /// is an edit to the picture is for the frame to say, which knows
+    /// how far it looks into the detailed tree (`record`).
+    changed_at: Option<f32>,
+    /// Boxes of the world just changed (voxels of the world, both
+    /// corners in), and the frames each is still to be told of to the
+    /// shaders (see `note_changed_box`). Said from the detailed tree's
+    /// corner each frame: a box is where it is, whatever the window
+    /// does in the third of a second it is kept.
+    hot: Vec<([i64; 3], [i64; 3], u32)>,
     world: WorldInfo,
     env: Environment,
     /// Refinement samples per frame the lighting cache aims for. Texels
@@ -819,11 +899,13 @@ impl TraceRenderer {
                 volume_sampler,
                 cloud_volume,
                 clouds: Default::default(),
+                cloud_bases: [[0.0; 3]; 2],
                 gas_volume,
                 gas_smooth,
                 gases: Default::default(),
                 wind: None,
                 wind_zones: (0, [[0.0; 4]; 2]),
+                zone_middles: [[0.0; 2]; 2],
                 dsets,
                 pipeline_layout,
                 pyr_pipeline,
@@ -842,7 +924,10 @@ impl TraceRenderer {
                 initialized: false,
                 frame_index: 0,
                 last_parity: 0,
-                prev_cam: None,
+                last: None,
+                corners: [[0; 3]; 2],
+                tops: [0; 2],
+                seen_corners: [[[0; 3]; 2]; 2],
                 prev_time_s: None,
                 prev_mode: (u32::MAX, 0),
                 mirror_hints: std::env::var_os("LV_NO_MIRROR_HINT").is_none(),
@@ -851,13 +936,9 @@ impl TraceRenderer {
                 wet_frames: 0,
                 unstarted_frames: 0,
                 world_dirty: false,
+                changed_at: None,
                 hot: Vec::new(),
-                world: WorldInfo {
-                    root_size_vox: 0.0,
-                    far: [0.0; 4],
-                    near_top_vox: 0.0,
-                    far_top: 0.0,
-                },
+                world: WorldInfo::default(),
                 env: Environment::default(),
                 light_budget: 1 << 17,
                 light_samples: 24,
@@ -875,6 +956,9 @@ impl TraceRenderer {
         info: WorldInfo,
     ) {
         self.world = info;
+        self.corners = info.corners;
+        self.tops = [info.near_top_vox as i64 + info.corners[0][1], info.far_top as i64 + info.corners[1][1]];
+        self.seen_corners = [info.corners; 2];
         unsafe {
             for set in self.dsets {
                 let infos: Vec<[vk::DescriptorBufferInfo; 1]> = [nodes, bricks, normals]
@@ -972,6 +1056,10 @@ impl TraceRenderer {
     /// be called after `set_environment`, and when nothing is being drawn.
     pub fn set_effects(&mut self, gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
         self.clouds = effects.cloud_params();
+        self.cloud_bases = [[0.0; 3]; 2];
+        for (kept, c) in self.cloud_bases.iter_mut().zip(&effects.clouds) {
+            *kept = c.base;
+        }
         let volume = effects.cloud_volume(self.env.sun_dir.to_array());
         let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
         let info = [vk::DescriptorImageInfo::default()
@@ -992,9 +1080,11 @@ impl TraceRenderer {
         gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
         self.wind = effects.wind.filter(|w| w.strength > 0.0);
         self.wind_zones = (0, [[0.0; 4]; 2]);
+        self.zone_middles = [[0.0; 2]; 2];
         for (i, z) in effects.wind_zones.iter().take(crate::effects::MAX_WIND_ZONES).enumerate() {
             self.wind_zones.0 = i + 1;
             self.wind_zones.1[i] = [z.center[0] as f32, z.center[1] as f32, z.radius_m, z.extra];
+            self.zone_middles[i] = z.center;
         }
         Ok(())
     }
@@ -1081,10 +1171,13 @@ impl TraceRenderer {
     /// longer there has no cause to doubt its history at all - a ball of
     /// water poured in front of it hung in the air for a second after it
     /// had run off, and a pit dug before it came in like a slow fade.
+    ///
+    /// The voxels are the world's, as the streamer is told them
+    /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         const FRAMES: u32 = 96;
-        let (lo, hi) = (lo.map(|v| v as f32), hi.map(|v| v as f32 + 1.0));
-        let meets = |b: &([f32; 3], [f32; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16.0 && b.1[a] + 16.0 >= lo[a]);
+        let hi = hi.map(|v| v + 1);
+        let meets = |b: &([i64; 3], [i64; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16 && b.1[a] + 16 >= lo[a]);
         // (with one it touches, or - four being all there is room for -
         // with the first, it is one box)
         let at = self.hot.iter().position(meets).or((self.hot.len() >= 4).then_some(0));
@@ -1156,16 +1249,180 @@ impl TraceRenderer {
         }
     }
 
-    fn frame_params(&self, setup: &FrameSetup, ts: bool) -> FrameParams {
-        let b = setup.camera.basis();
-        let cam = [
-            setup.camera.pos.extend(0.0).to_array(),
-            b.x_axis.extend(0.0).to_array(),
-            b.y_axis.extend(0.0).to_array(),
-            b.z_axis.extend(0.0).to_array(),
-        ];
-        let prev = self.prev_cam.unwrap_or(cam);
-        let sky = sky_terms(&self.env, setup.camera.pos.y);
+    /// Current and previous poses in the same drawing coordinates, plus
+    /// the world position represented by the current floating-point eye.
+    fn eyes(&self, camera: &Camera, origin: [i64; 3]) -> ([[f32; 4]; 4], [[f32; 4]; 4], DVec3) {
+        let at = DVec3::from(origin.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
+        let b = camera.basis();
+        let basis = [b.x_axis.extend(0.0).to_array(), b.y_axis.extend(0.0).to_array(), b.z_axis.extend(0.0).to_array()];
+        let target = match self.last {
+            Some(last) if last.told == camera.pos => last.eye,
+            _ => camera.pos,
+        };
+        let (seen, eye) = corner::window_eye(target, at);
+        // (w: how high the eye is over the world's datum - atmo.glsl)
+        let cam = [seen.extend(eye.y as f32).to_array(), basis[0], basis[1], basis[2]];
+        let prev = match self.last {
+            Some(last) => [(last.eye - at).as_vec3().extend(last.eye.y as f32).to_array(), last.basis[0], last.basis[1], last.basis[2]],
+            None => cam,
+        };
+        (cam, prev, eye)
+    }
+
+    /// The eye the frame about to be drawn is seen from, metres of the
+    /// world, for a camera at `camera` and a frame that `packets` are
+    /// applied for (those `take_window` is about to be given, or none if
+    /// it has been): not quite where the camera is, but the place the
+    /// shaders' f32 of it is (`corner::window_eye`).
+    ///
+    /// Everything that is laid over the tree from the eye - bodies, the
+    /// gases' grids, the sheets' map, the particles' boxes - is to be
+    /// laid from this, or it sits a millimetre or two off the voxels and
+    /// moves against them as the camera does.
+    pub fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3 {
+        let mut corners = self.corners;
+        for now in packets.iter().filter_map(|p| p.corners.as_ref()) {
+            for (mine, c) in corners.iter_mut().zip(now) {
+                *mine = *c;
+            }
+        }
+        let origin = corner::draw_origin(camera.pos, corners[0], self.world.root_size_vox as i64);
+        self.eyes(camera, origin).2
+    }
+
+    /// Take with the streamer's packets what goes with their bytes: to be
+    /// called for the packets a frame applies, before that frame is
+    /// recorded, where they are applied. A packet that is a shift says
+    /// where every tree's window stands once it is in
+    /// (`Packet::corners`), and from this frame on the trees are drawn
+    /// from there; nothing else tells the renderer of a shift. And one
+    /// that brings something higher than anything built before says how
+    /// high (`Packet::tops`): rays are cut off above the trees' content.
+    ///
+    /// It is also where the renderer hears that the world it traces has
+    /// been edited (`note_world_changed`) - but not by every packet.
+    ///
+    /// A shift's is no edit. It writes the top of a tree again for a
+    /// window that has moved: the same world, said from another corner,
+    /// and the picture of it is the picture there was. Taken for an
+    /// edit, the frame of a shift was drawn as one in motion, and the
+    /// exact resting image begun again: with the camera at rest in the
+    /// forest, 0.138% of the picture more than 8/255 from the frame
+    /// before, where two frames at rest are 0.10-0.11% apart; left
+    /// alone, 0.109%.
+    ///
+    /// Nor is a change to the detailed tree past where the far tree
+    /// takes over from it: no ray goes into the detailed tree so far
+    /// (`sight`). What a shift brings into a window is all of that kind
+    /// - a slab at the window's edge, 26 km and more from the camera -
+    /// and comes in packets of its own in the half second after it:
+    /// each was a frame drawn as one in motion, and over a lake at rest
+    /// the ten frames after a shift were 0.30/255 from one another in
+    /// the mean, with 2.6% of the picture beyond 8/255 in the worst of
+    /// them, where frames at rest there are 0.05/255 and 0.002% apart.
+    /// So a packet says how near the camera its nearest change lies
+    /// (`Packet::nearest`), and the frame it is applied for says whether
+    /// that is within sight.
+    pub fn take_window(&mut self, packets: &[Packet]) {
+        for p in packets.iter().filter(|p| p.corners.is_none()) {
+            self.changed_at = Some(self.changed_at.map_or(p.nearest, |at| at.min(p.nearest)));
+        }
+        for p in packets {
+            if let Some(now) = &p.corners {
+                for (mine, c) in self.corners.iter_mut().zip(now) {
+                    *mine = *c;
+                }
+            }
+            if let Some(tops) = &p.tops {
+                for (i, &top) in tops.iter().take(2).enumerate() {
+                    if top > i64::MIN {
+                        self.tops[i] = self.tops[i].max(top + self.world.top_room[i] as i64);
+                    }
+                }
+            }
+        }
+    }
+
+    /// How far from the eye (voxels) a frame looks into the detailed
+    /// tree, with room to spare: to where the far tree takes over from it
+    /// (trace.comp, `tHand`) and a quarter as far again - a ray to the
+    /// sun from what is seen there goes on in the detailed tree for at
+    /// most 2 km of the 18 (light.comp), and the camera may have come a
+    /// little nearer since a packet's distance was reckoned. Without a
+    /// far tree, to the end of it.
+    fn sight(&self, setup: &FrameSetup) -> f32 {
+        if self.world.far[3] < 0.5 {
+            return f32::INFINITY;
+        }
+        let pix_angle = 2.0 * (setup.camera.fov_y * 0.5).tan() / self.height as f32;
+        let lod_k = pix_angle * if setup.lod_bias <= 0.0 { 1.0 } else { setup.lod_bias };
+        1.25 * 0.9 * self.world.far[2] / lod_k
+    }
+
+    /// For how many frames running the picture has been one at rest:
+    /// the camera not moved, and nothing of the world edited within its
+    /// sight. (For whoever measures.)
+    pub fn at_rest(&self) -> u32 {
+        self.rest_frames
+    }
+
+    /// Where each tree's window stands as it is drawn (see
+    /// [`WorldInfo::corners`]).
+    pub fn corners(&self) -> [[i64; 3]; 2] {
+        self.corners
+    }
+
+    /// What has been taken with the packets applied so far
+    /// (`take_window`): for a renderer made anew over the same buffers -
+    /// a window resized - to be given (`set_window`). `bind_world` says
+    /// the trees as they were built, and they may have moved since.
+    pub fn window(&self) -> ([[i64; 3]; 2], [i64; 2]) {
+        (self.corners, self.tops)
+    }
+
+    /// See [`window`](Self::window): after `bind_world`.
+    pub fn set_window(&mut self, window: ([[i64; 3]; 2], [i64; 2])) {
+        (self.corners, self.tops) = window;
+        self.seen_corners = [self.corners; 2];
+    }
+
+    fn frame_params(&self, setup: &FrameSetup, ts: bool, cam: [[f32; 4]; 4], prev: [[f32; 4]; 4], near_vox: [i64; 3]) -> FrameParams {
+        let near_m = DVec3::from(near_vox.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
+        let far_scale = self.world.far[2].max(1.0) as f64;
+        let far_m = DVec3::from(self.corners[1].map(|v| v as f64 * far_scale * crate::VOXEL_SIZE_M as f64));
+        let sky = sky_terms(&self.env, cam[0][3]);
+        // The wind's waves at the drawing origin (corner.rs): the
+        // gust's and the swell's go into the phases the shaders have
+        // always been handed, the tremble's beside them.
+        let wind_k = self.wind.map(|w| std::f32::consts::TAU * crate::VOXEL_SIZE_M / w.gust_m.max(0.1));
+        let wind_dir = self.wind.map_or([1.0, 0.0], |w| {
+            let len = (w.direction[0].hypot(w.direction[1])).max(1e-6);
+            [w.direction[0] / len, w.direction[1] / len]
+        });
+        let wave = match wind_k {
+            Some(k) => corner::wind_phases(wind_dir, k * 0.15915494, [near_vox[0], near_vox[2]]),
+            None => [0.0; 3],
+        };
+        // The lattices of noise that are laid over the world in metres.
+        let drift = |at: DVec3| {
+            let (a, ka) = corner::lattice([at.x, at.z], (1.0f32 / 9.0) as f64);
+            let (b, kb) = corner::lattice([at.x, at.z], (1.0f32 / 47.0) as f64);
+            ([a[0] as f32, a[1] as f32, (31.7f32 as f64 + b[0]) as f32, (31.7f32 as f64 + b[1]) as f32], [ka, kb, 0, 0])
+        };
+        let (drift_near, drift_far) = (drift(near_m), drift(far_m));
+        let ripples: [([f32; 4], u32); 3] = std::array::from_fn(|i| {
+            let (rest, k) = corner::lattice([near_m.x, near_m.z], 1.0 / [1.7f32, 0.52, 0.19][i] as f64);
+            // (each lattice's own offset, as water.glsl had it: f32)
+            let own = [37.1f32 * i as f32, 11.9f32 * i as f32];
+            ([(own[0] as f64 + rest[0]) as f32, (own[1] as f64 + rest[1]) as f32, 0.0, 0.0], k)
+        });
+        let swash = corner::swash_phases([near_m.x, near_m.z]);
+        // (where the wind blows harder: each zone's middle from the corner)
+        let mut zones = self.wind_zones.1;
+        for (zone, middle) in zones.iter_mut().zip(&self.zone_middles).take(self.wind_zones.0) {
+            zone[0] = (middle[0] - near_m.x) as f32;
+            zone[1] = (middle[1] - near_m.z) as f32;
+        }
         let beam = if setup.beam {
             [self.beam_grid.0 as f32, self.beam_grid.1 as f32]
         } else {
@@ -1202,6 +1459,32 @@ impl TraceRenderer {
             misc3: self.world.far,
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
+            far_at: {
+                // Origin of near drawing coordinates in far-tree units.
+                let o = self.world.far_origin;
+                let at: [f64; 3] = std::array::from_fn(|a| near_vox[a] as f64 / far_scale + o[a] - self.corners[1][a] as f64);
+                [at[0] as f32, at[1] as f32, at[2] as f32, self.world.far_size]
+            },
+            near_root: {
+                let [x, y, z] = [0, 1, 2].map(|a| (self.corners[0][a] - near_vox[a]) as i32);
+                [x, y, z, 0]
+            },
+            corner: [near_vox, self.corners[1]].map(|origin| {
+                let c = corner::wrapped(origin);
+                [c[0], c[1], c[2], 0]
+            }),
+            drift: [drift_near.0, drift_far.0],
+            drift_k: [drift_near.1, drift_far.1],
+            ripple: ripples.map(|r| r.0),
+            ripple_k: [ripples[0].1, ripples[1].1, ripples[2].1, 0],
+            phase: [
+                // (the tremble goes by five times the gust's phase, which
+                // has the gust's wave at the corner in it: what is left)
+                (wave[2] - 5.0 * wave[0]).rem_euclid(1.0) as f32,
+                swash[0] as f32,
+                swash[1] as f32,
+                0.0,
+            ],
             atmo: [
                 self.env.haze,
                 self.env.haze_height,
@@ -1220,15 +1503,17 @@ impl TraceRenderer {
             light2: [
                 self.light_budget as f32,
                 // the camera has not moved at all since the last frame
-                if prev == cam && !self.world_dirty { 1.0 } else { 0.0 },
+                if same_view(&prev, &cam) && !self.world_dirty { 1.0 } else { 0.0 },
                 // ... and for how many jitter cycles it has not
-                if prev == cam && !self.world_dirty { self.rest_stage(setup) } else { 0.0 },
+                if same_view(&prev, &cam) && !self.world_dirty { self.rest_stage(setup) } else { 0.0 },
                 // the eye is under water
                 if setup.eye_submerged { 1.0 } else { 0.0 },
             ],
             tops: [
-                self.world.near_top_vox,
-                self.world.far_top,
+                // (in each tree, from its corner: the content is where
+                // it is, and a window that has moved up has it lower)
+                (self.tops[0] - near_vox[1]) as f32,
+                (self.tops[1] - self.corners[1][1]) as f32,
                 (glam::Vec3::from_slice(&cam[0][..3]) - glam::Vec3::from_slice(&prev[0][..3]))
                     .length()
                     / crate::VOXEL_SIZE_M,
@@ -1247,9 +1532,9 @@ impl TraceRenderer {
                 let known = mode != 0 && self.prev_mode.0 == mode && self.prev_mode.1 >= 8;
                 n[3] = if known && self.mirror_hints { 1.0 } else { 0.0 };
                 if let Some(w) = self.wind {
-                    let (x, z) = (setup.camera.pos.x, setup.camera.pos.z);
+                    let (x, z) = (cam[0][0], cam[0][2]);
                     let mut s = 1.0;
-                    for zone in &self.wind_zones.1[..self.wind_zones.0] {
+                    for zone in &zones[..self.wind_zones.0] {
                         let d = ((x - zone[0]).powi(2) + (z - zone[1]).powi(2)).sqrt();
                         let t = ((d - 0.6 * zone[2]) / (0.4 * zone[2]).max(1e-3)).clamp(0.0, 1.0);
                         s += zone[3] * (1.0 - t * t * (3.0 - 2.0 * t));
@@ -1261,34 +1546,48 @@ impl TraceRenderer {
                 }
                 n
             },
-            cloud_a: self.clouds.a,
+            cloud_a: std::array::from_fn(|i| {
+                if i as f32 >= self.clouds.n[0] {
+                    return self.clouds.a[i];
+                }
+                let from = DVec3::from(self.cloud_bases[i]) - near_m;
+                [from.x as f32, from.y as f32, from.z as f32, self.clouds.a[i][3]]
+            }),
             cloud_b: self.clouds.b,
             cloud_c: self.clouds.c,
             wind: match self.wind {
                 Some(w) => {
-                    let len = (w.direction[0].hypot(w.direction[1])).max(1e-6);
                     let tau = std::f64::consts::TAU;
-                    [
-                        w.direction[0] / len,
-                        w.direction[1] / len,
-                        w.strength,
-                        ((setup.time_s * w.speed_m_s as f64 / w.gust_m.max(0.1) as f64).fract() * tau) as f32,
-                    ]
+                    // (how far the gusts have travelled, less how far
+                    // along their wave the corner is: a place's wave is
+                    // `along * k - this`, with `along` from the corner)
+                    let gone = setup.time_s * w.speed_m_s as f64 / w.gust_m.max(0.1) as f64;
+                    [wind_dir[0], wind_dir[1], w.strength, ((gone - wave[0]).rem_euclid(1.0) * tau) as f32]
                 }
                 None => [1.0, 0.0, 0.0, 0.0],
             },
-            wind2: match self.wind {
-                Some(w) => [
+            wind2: match (self.wind, wind_k) {
+                (Some(w), Some(k)) => [
                     w.reach_m / crate::VOXEL_SIZE_M,
-                    std::f32::consts::TAU * crate::VOXEL_SIZE_M / w.gust_m.max(0.1),
+                    k,
                     self.wind_zones.0 as f32,
-                    ((setup.time_s / 17.0).fract() * std::f64::consts::TAU) as f32,
+                    ((setup.time_s / 17.0 - wave[1]).rem_euclid(1.0) * std::f64::consts::TAU) as f32,
                 ],
-                None => [0.0; 4],
+                _ => [0.0; 4],
             },
-            wind_zone: self.wind_zones.1,
-            hot_lo: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.0[0], b.0[1], b.0[2], 1.0])),
-            hot_hi: std::array::from_fn(|i| self.hot.get(i).map_or([0.0; 4], |b| [b.1[0], b.1[1], b.1[2], 0.0])),
+            wind_zone: zones,
+            hot_lo: std::array::from_fn(|i| {
+                self.hot.get(i).map_or([0.0; 4], |b| {
+                    let c = [0, 1, 2].map(|a| (b.0[a] - near_vox[a]) as f32);
+                    [c[0], c[1], c[2], 1.0]
+                })
+            }),
+            hot_hi: std::array::from_fn(|i| {
+                self.hot.get(i).map_or([0.0; 4], |b| {
+                    let c = [0, 1, 2].map(|a| (b.1[a] - near_vox[a]) as f32);
+                    [c[0], c[1], c[2], 0.0]
+                })
+            }),
             gas_n: self.gases.n,
             gas_lo: self.gases.lo,
             gas_colour: self.gases.colour,
@@ -1332,19 +1631,27 @@ impl TraceRenderer {
         beside_trace: impl FnOnce(usize, vk::DescriptorSet),
     ) -> Result<usize> {
         let parity = (self.frame_index & 1) as usize;
-        let b = setup.camera.basis();
-        let pose = [
-            setup.camera.pos.extend(0.0).to_array(),
-            b.x_axis.extend(0.0).to_array(),
-            b.y_axis.extend(0.0).to_array(),
-            b.z_axis.extend(0.0).to_array(),
-        ];
-        let moved = self.prev_cam.is_some_and(|p| p != pose) || self.world_dirty;
+        // (the camera as the shaders have it, and the frame before's
+        // from where the tree's window stands now: a shift between the
+        // two frames is no move of the camera, and no rest broken)
+        // (packets applied for this frame: an edit to its picture, if
+        // the nearest of what they changed is within its sight)
+        if self.changed_at.take().is_some_and(|at| at < self.sight(setup)) {
+            self.world_dirty = true;
+        }
+        let origin = corner::draw_origin(setup.camera.pos, self.corners[0], self.world.root_size_vox as i64);
+        let (pose, prev_pose, eye) = self.eyes(&setup.camera, origin);
+        // A forced move to a distant, disjoint window can clamp the
+        // drawing origin. Recompute cached ray starts if the eye rounded.
+        if self.last.is_some_and(|last| last.told == setup.camera.pos && last.eye != eye) {
+            self.rest_frames = 0;
+        }
+        let moved = self.last.is_some_and(|_| !same_view(&prev_pose, &pose)) || self.world_dirty;
         self.dry_frames = if setup.eye_submerged { 0 } else { self.dry_frames.saturating_add(1) };
         let ts = self.temporal_start_active(setup);
         self.wet_frames += setup.eye_submerged as u64;
         self.unstarted_frames += !ts as u64;
-        let fp = self.frame_params(setup, ts);
+        let fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -1770,7 +2077,8 @@ impl TraceRenderer {
             b.2 -= 1;
         }
         self.hot.retain(|b| b.2 > 0);
-        self.prev_cam = Some([fp.pos, fp.right, fp.up, fp.forward]);
+        self.last = Some(Last { told: setup.camera.pos, eye, basis: [pose[1], pose[2], pose[3]] });
+        self.seen_corners[parity] = self.corners;
         self.prev_time_s = Some(setup.time_s);
         let mode = Self::trace_mode(setup);
         self.prev_mode = if self.prev_mode.0 == mode { (mode, self.prev_mode.1.saturating_add(1)) } else { (mode, 0) };
@@ -1787,7 +2095,11 @@ impl TraceRenderer {
     /// same parity and is done. (Should it not be, the copy is read
     /// half written: a cell cut in two names nothing the streamer is
     /// waiting on, or something it is.)
-    pub fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+    ///
+    /// They are cells of the trees as that frame drew them: returned,
+    /// the corner each tree had in it, which the streamer is to be told
+    /// with them - its own trees may stand a shift cell on by now.
+    pub fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
         out.clear();
         if let Some(m) = self.seen_read[self.next_parity()].mapped_slice() {
             for c in m.chunks_exact(8) {
@@ -1797,6 +2109,7 @@ impl TraceRenderer {
                 }
             }
         }
+        self.seen_corners[self.next_parity()]
     }
 
     /// What the trace pass's rays have done since the last call (frames

@@ -180,7 +180,12 @@ float leanAt(vec2 pv) {
     // (the tremble of a blade held over: five to a gust in time, and as
     // long a wave as the gust across the ground - what leans is taken as
     // changing evenly over a couple of metres of a ray)
-    float tremble = 0.5 + 0.5 * wave(along + across * 0.7 - 5.0 * pc.wind.w * 0.15915494);
+    // (`pv` is said from the tree's corner. The gust's wave and the
+    // swell's are right for that as they stand: how far along each the
+    // corner is, is in the phases they are handed. The tremble goes by
+    // five times the gust's phase and is a third wave across the ground:
+    // what it wants beside is `phase.x`. corner.rs.)
+    float tremble = 0.5 + 0.5 * wave(along + across * 0.7 + pc.phase.x - 5.0 * pc.wind.w * 0.15915494);
     return LEAN_MAX * (1.0 - 1.0 / (1.0 + a + 0.5 * a * a)) * (1.0 - 0.22 * tremble * min(a, 1.0));
 }
 #endif
@@ -328,8 +333,9 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
-    vec3 tA = (vec3(0.0) - ro) * invT;
-    vec3 tB = (vec3(S) - ro) * invT;
+    ivec3 rootLow = rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0);
+    vec3 tA = (vec3(rootLow) - ro) * invT;
+    vec3 tB = (vec3(rootLow) + vec3(S) - ro) * invT;
     vec3 tMin3 = min(tA, tB);
     vec3 tMax3 = max(tA, tB);
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
@@ -339,7 +345,8 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 
     bvec3 flip = greaterThan(rdz, vec3(0.0));
     vec3 roFloor = floor(ro);
-    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    ivec3 localVoxel = ivec3(roFloor) - rootLow;
+    ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
@@ -386,7 +393,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.cellSize = 1.0;
                 // (where it is stored: it is that voxel still - its
                 // material, and its light)
-                h.cellPos = mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
+                h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
                 h.normalIdx = nodeIdx;
                 uint mi = node.base + popBelow(nodes[nodeIdx].mask, bit);
                 h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
@@ -493,8 +500,9 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
-    vec3 tA = (vec3(0.0) - ro) * invT;
-    vec3 tB = (vec3(S) - ro) * invT;
+    ivec3 rootLow = rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0);
+    vec3 tA = (vec3(rootLow) - ro) * invT;
+    vec3 tB = (vec3(rootLow) + vec3(S) - ro) * invT;
     vec3 tMin3 = min(tA, tB);
     vec3 tMax3 = max(tA, tB);
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
@@ -508,7 +516,8 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     // has one bit less after the point than ro, and the mirrored half of
     // the image would be drawn from a camera a millimetre or two off).
     vec3 roFloor = floor(ro);
-    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    ivec3 localVoxel = ivec3(roFloor) - rootLow;
+    ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
@@ -596,7 +605,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 h.normal = vec3(0.0);
                 h.normal[axis] = flip[axis] ? -1.0 : 1.0;
                 h.cellSize = cV;
-                h.cellPos = mix(vec3(cI), vec3(S) - vec3(cI) - cV, flip);
+                h.cellPos = vec3(rootLow) + mix(vec3(cI), vec3(S) - vec3(cI) - cV, flip);
                 h.normalIdx = nIdx;
                 if (one) {
                     h.matId = matId;
@@ -690,8 +699,9 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                float tCap, float fFloor, bool pastSlight) {
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
-    vec3 tA = (vec3(0.0) - ro) * invT;
-    vec3 tB = (vec3(S) - ro) * invT;
+    ivec3 rootLow = rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0);
+    vec3 tA = (vec3(rootLow) - ro) * invT;
+    vec3 tB = (vec3(rootLow) + vec3(S) - ro) * invT;
     vec3 tMin3 = min(tA, tB);
     vec3 tMax3 = max(tA, tB);
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
@@ -705,7 +715,8 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     // has one bit less after the point than ro, and the mirrored half of
     // the image would be drawn from a camera a millimetre or two off).
     vec3 roFloor = floor(ro);
-    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    ivec3 localVoxel = ivec3(roFloor) - rootLow;
+    ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
@@ -791,34 +802,46 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
 #undef OCC_PAST_SLIGHT
 
 // 2D value noise in [0,1], smooth-interpolated lattice hashes.
-float valueNoise2(vec2 p) {
+//
+// The lattice is the world's, and `p` is a place said from a tree's
+// corner: `p` has had added to it the rest of the corner in this
+// lattice's cells, and `whole` is what the whole cells of it come to in
+// the hash - a cell's hash is of x * 374761393 + y * 668265263, and the
+// cell seen from the corner is that sum with `whole` added (corner.rs,
+// `lattice`). With the corner at the world's origin both are nothing.
+float valueNoise2(vec2 p, uint whole) {
     vec2 i = floor(p);
     vec2 f = p - i;
     f = f * f * (3.0 - 2.0 * f);
     ivec2 ii = ivec2(i);
-    uint a = pcgHash(uint(ii.x) * 374761393u + uint(ii.y) * 668265263u);
-    uint b = pcgHash(uint(ii.x + 1) * 374761393u + uint(ii.y) * 668265263u);
-    uint c = pcgHash(uint(ii.x) * 374761393u + uint(ii.y + 1) * 668265263u);
-    uint d = pcgHash(uint(ii.x + 1) * 374761393u + uint(ii.y + 1) * 668265263u);
+    uint h = uint(ii.x) * 374761393u + uint(ii.y) * 668265263u + whole;
+    uint a = pcgHash(h);
+    uint b = pcgHash(h + 374761393u);
+    uint c = pcgHash(h + 668265263u);
+    uint d = pcgHash(h + 374761393u + 668265263u);
     const float k = 1.0 / 4294967295.0;
     return mix(mix(float(a) * k, float(b) * k, f.x),
                mix(float(c) * k, float(d) * k, f.x), f.y);
 }
 
 // A voxel's own shade of its material: its grain, and a tint that drifts
-// over metres. `cs`: its cell's size; `wp`: where it is (world metres).
+// over metres. `cs`: its cell's size; `wp`: where it is (metres, from
+// the corner of the tree it is in, `tree`).
 // (As trace.comp works it out for what the eye's rays meet - in line
 // there, and not by this function: called from that pass it cost 0.2 ms
 // of a view that is mostly the far tree, whose cells have no material
 // and went round the whole of it before.)
-float voxelShade(uint matId, vec3 cellPos, float cs, vec2 wp) {
+// (Both are the world's and not the window's: the grain is hashed of
+// the world's cell - frame.glsl, worldCell - and the drift's two
+// lattices are handed the tree's corner in `drift` and `driftK`.)
+float voxelShade(uint matId, vec3 cellPos, float cs, vec2 wp, uint tree) {
     if (matId == 0u) return 1.0;
     MaterialDef md = materials[matId];
-    ivec3 vc = ivec3(floor(cellPos / cs));
+    ivec3 vc = worldCell(ivec3(floor(cellPos / cs)), tree, uint(findMSB(uint(cs))));
     uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
                       ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
     float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
-    float drift = valueNoise2(wp * (1.0 / 9.0))
-        + 0.6 * valueNoise2(wp * (1.0 / 47.0) + 31.7) - 0.8;
+    float drift = valueNoise2(wp * (1.0 / 9.0) + pc.drift[tree].xy, pc.driftK[tree].x)
+        + 0.6 * valueNoise2(wp * (1.0 / 47.0) + pc.drift[tree].zw, pc.driftK[tree].y) - 0.8;
     return max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
 }

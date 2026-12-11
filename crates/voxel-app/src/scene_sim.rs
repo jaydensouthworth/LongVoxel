@@ -1507,7 +1507,7 @@ impl Undrawn {
 
 /// What to draw of a step, seen from `cam` (metres): each body `alpha`
 /// of the way from its last pose to this one.
-pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: Vec3, undrawn: Undrawn, out: &mut Vec<BodyInstance>) {
+pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: DVec3, undrawn: Undrawn, out: &mut Vec<BodyInstance>) {
     out.clear();
     for b in &snap.bodies {
         // (a model of the library's or of the run-time's, or one of the
@@ -1521,7 +1521,7 @@ pub fn instances(snap: &Snapshot, alpha: f32, models: &[Arc<VoxelShape>], cam: V
             continue;
         }
         let pose = b.at(alpha);
-        let rel = (pose.pos - cam.as_dvec3()).as_vec3();
+        let rel = (pose.pos - cam).as_vec3();
         // (too far to be a pixel: not drawn)
         if rel.length() > 4000.0 * b.radius {
             continue;
