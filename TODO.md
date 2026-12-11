@@ -166,6 +166,11 @@ that go with how threads fall.
    detailed window is 65.536 km wide and its far window is 4,194.304 km
    wide. These are window dimensions. The measured sight distance is from
    the camera to a visible landmark.
+   Viewer and headless dig, fill and effect tools now keep world positions
+   in double precision. A gameplay regression places, targets and removes
+   one 6.25 cm voxel at X coordinates of ±204.8 km and ±2,000 km and
+   checks the adjacent ray misses it. Guided tours retain fractional
+   positions while walking and interpolating between distant stops.
 3. **Import.** The CLI imports a selected MagicaVoxel grid into a named
    material model. The original yard arch contains 4,608 cells and occupies
    124 bytes as an LVM. The test checks the material of every input and

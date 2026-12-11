@@ -100,7 +100,7 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
     let session_edits = scene.voxels()?;
     let turf = [8080, 511, 8080];
     assert_eq!(session_edits.voxel(turf), 1);
-    breaker.dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+    breaker.dig(DVec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
     let mut pieces = 0;
     for change in breaker.fallen(true) {
         pieces += change.models.len();
@@ -119,11 +119,11 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
         let id = world
             .spawn(body.with_velocity(Vec3::X * 9.0, Vec3::new(1.1, 0.4, -0.8)))
             .index;
-        let water = Vec3::new(490.0, 33.0, 485.0);
+        let water = DVec3::new(490.0, 33.0, 485.0);
         let (tile, cell) = {
             let sheet = world.resource::<voxel_sim::sheet::Sheeted>();
-            assert_eq!(sheet.sheets.depth_at(water.x as f64, water.z as f64), 0.0);
-            sheet.sheets.cell_of(water.x as f64, water.z as f64)
+            assert_eq!(sheet.sheets.depth_at(water.x, water.z), 0.0);
+            sheet.sheets.cell_of(water.x, water.z)
         };
         let poured = pour(world, water, 0.75);
         reply.send((id, poured, tile, cell)).unwrap();

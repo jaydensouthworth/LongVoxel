@@ -134,7 +134,7 @@ pub struct Change {
     /// second later for a large one: the gas was put into what air there
     /// was over whole ground, a thick half-ball, and then the pit opened
     /// under it.)
-    gases: Option<(Vec3, f32)>,
+    gases: Option<(DVec3, f32)>,
     /// The slots its pieces' models are in (see [`Slots`]).
     slots: Option<Arc<voxel_sim::rubble::Slots>>,
 }
@@ -188,11 +188,11 @@ fn dig_gases(gases: &DigGases, radius: f32) -> Vec<(Option<u32>, f32, f32, f32)>
 }
 
 /// Let the gases of a dig of `radius` metres out at `at` (metres).
-fn let_out(world: &mut World, at: Vec3, radius: f32) {
+fn let_out(world: &mut World, at: DVec3, radius: f32) {
     let emissions = dig_gases(&world.resource::<DigGases>(), radius);
     for (kind, cubic_m, within, heat) in emissions {
         if let Some(kind) = kind {
-            voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, within, heat);
+            voxel_sim::gas::emit(world, kind, at, cubic_m, within, heat);
         }
     }
 }
@@ -248,11 +248,11 @@ pub fn sheet_tiles(snap: &Snapshot) -> Vec<voxel_engine::sheet::SheetTile> {
 
 /// Liquid comes out of the ground at `at` from now on, `m3_s` cubic
 /// metres a second (see `voxel_sim::sheet`).
-pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
+pub fn spring(world: &mut World, at: DVec3, m3_s: f32) {
     if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
         return;
     }
-    world.resource_mut::<voxel_sim::sheet::Sheeted>().spring([at.x as f64, at.y as f64, at.z as f64], m3_s);
+    world.resource_mut::<voxel_sim::sheet::Sheeted>().spring(at.to_array(), m3_s);
 }
 
 /// A ball of water `radius` metres let go with its middle at `at`: it
@@ -260,11 +260,11 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
 /// is, cubic metres. (No voxel of the world is made water for it: liquid
 /// in the open is the sheets' - `voxel_sim::fluid`. It used to be put
 /// into the edit layer as a ball of voxels, and run a voxel at a time.)
-pub fn pour(world: &mut World, at: Vec3, radius: f32) -> Result<f64> {
+pub fn pour(world: &mut World, at: DVec3, radius: f32) -> Result<f64> {
     if let Err(reason) = &world.resource::<PourTool>().0 {
         anyhow::bail!("{reason}");
     }
-    Ok(world.resource_mut::<voxel_sim::sheet::Sheeted>().pour_ball([at.x as f64, at.y as f64, at.z as f64], radius as f64))
+    Ok(world.resource_mut::<voxel_sim::sheet::Sheeted>().pour_ball(at.to_array(), radius as f64))
 }
 
 /// The simulation's gases as the renderer takes them: the grids they are
@@ -363,7 +363,7 @@ impl Change {
         // (... and into what is open there now, the dust and smoke of
         // the dig that opened it)
         if let Some((at, radius)) = self.gases {
-            let_out(world, at + Vec3::Y * 0.2, radius);
+            let_out(world, at + DVec3::Y * 0.2, radius);
         }
         match self.wet {
             Wet::Nowhere => {}
@@ -484,7 +484,7 @@ struct Fallen {
     /// (... and nothing came loose: it is said only for that)
     nothing: bool,
     /// (a dig's own: the dust and smoke it lets out - `Change::gases`)
-    gases: Option<(Vec3, f32)>,
+    gases: Option<(DVec3, f32)>,
 }
 
 impl Fallen {
@@ -615,15 +615,16 @@ impl Breaker {
     /// The first voxel a look from `from` (metres) along `dir` meets,
     /// within `reach` metres: where it is entered, and the last empty
     /// place before it.
-    pub fn look(&self, from: Vec3, dir: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
-        let step = VOXEL_M * 0.5;
+    pub fn look(&self, from: DVec3, dir: Vec3, reach: f32) -> Option<(DVec3, DVec3)> {
+        let dir = dir.as_dvec3();
+        let step = f64::from(VOXEL_M) * 0.5;
         let (mut block, mut mask) = ([i64::MAX; 3], 0u64);
         let mut mats = [0u8; 64];
         let mut normal = [0f32; 3];
         let mut t = 0.0;
-        while t < reach {
+        while t < f64::from(reach) {
             let p = from + dir * t;
-            let v = [p.x, p.y, p.z].map(|c| (c / VOXEL_M).floor() as i64);
+            let v = [p.x, p.y, p.z].map(|c| (c / f64::from(VOXEL_M)).floor() as i64);
             let o = v.map(|c| c.div_euclid(4) * 4);
             if o != block {
                 block = o;
@@ -649,13 +650,13 @@ impl Breaker {
     /// large the ball (a spadeful was half a millisecond of a frame, a
     /// crater eight metres across a third of a second). The changes are
     /// to be had from [`Breaker::fallen`] - the dig's own first.
-    pub fn dig(&self, centre: Vec3, radius: f32, speed: f32, most: usize) {
+    pub fn dig(&self, centre: DVec3, radius: f32, speed: f32, most: usize) {
         // (From now until the simulation has been told all of it -
         // the ball, and what it cut loose, which may stand a tree's
         // height from it - nothing is to settle into the world there:
         // see `Edited::begin`.)
         let far = ((radius + 32.0) / VOXEL_M) as i64 + 1;
-        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as i64);
+        let c = (centre / f64::from(VOXEL_M)).floor().as_i64vec3().to_array();
         let afoot = self.edits.begin(c.map(|v| v - far), c.map(|v| v + far));
         self.greatest.fetch_max((radius / VOXEL_M).ceil() as u32, std::sync::atomic::Ordering::Relaxed);
         let job = self.job(centre, radius, speed, most, afoot);
@@ -663,7 +664,7 @@ impl Breaker {
         std::thread::spawn(move || job.run());
     }
 
-    fn job(&self, centre: Vec3, radius: f32, speed: f32, most: usize, afoot: u64) -> DigJob {
+    fn job(&self, centre: DVec3, radius: f32, speed: f32, most: usize, afoot: u64) -> DigJob {
         DigJob {
             edits: self.edits.clone(),
             matters: self.matters.clone(),
@@ -687,13 +688,13 @@ impl Breaker {
     pub fn look_again(&self, lo: [i64; 3], hi: [i64; 3]) {
         let far = (8.0 / VOXEL_M) as i64;
         let afoot = self.edits.begin(lo.map(|v| v - far), hi.map(|v| v + far));
-        let mid = [0, 1, 2].map(|a| (lo[a] + hi[a] + 1) as f32 * 0.5 * VOXEL_M);
-        let job = self.job(Vec3::from(mid), 0.0, 0.0, 0, afoot);
+        let mid = [0, 1, 2].map(|a| (lo[a] as f64 + hi[a] as f64 + 1.0) * 0.5 * f64::from(VOXEL_M));
+        let job = self.job(DVec3::from(mid), 0.0, 0.0, 0, afoot);
         self.looking.set(self.looking.get() + 1);
         std::thread::spawn(move || {
             let phase = job.phases();
             let cut = voxel_sim::fracture::cut_loose(&job.edits, &phase, job.settled.as_deref(), None, Some((lo, hi)), &job.limits);
-            let c = [0, 1, 2].map(|a| (lo[a] + hi[a] + 1) as f64 * 0.5);
+            let c = [0, 1, 2].map(|a| (lo[a] as f64 + hi[a] as f64 + 1.0) * 0.5);
             job.fall(cut, c, 0.0);
         });
     }
@@ -776,8 +777,8 @@ impl Breaker {
     }
 
     /// Put a ball of `material`, `radius` metres, at `centre`.
-    pub fn fill(&self, centre: Vec3, radius: f32, material: u8) -> Change {
-        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
+    pub fn fill(&self, centre: DVec3, radius: f32, material: u8) -> Change {
+        let c = (centre / f64::from(VOXEL_M)).to_array();
         let touched = self.edits.edit(|layer| layer.fill_sphere(c, (radius / VOXEL_M) as f64, material));
         let (lo, hi) = Edited::reach(touched.0, touched.1);
         Change {
@@ -815,7 +816,7 @@ struct DigJob {
     matters: Matters,
     albedo: Arc<Vec<[f32; 3]>>,
     tx: std::sync::mpsc::Sender<Fallen>,
-    centre: Vec3,
+    centre: DVec3,
     radius: f32,
     speed: f32,
     most: usize,
@@ -838,7 +839,7 @@ impl DigJob {
     fn run(self) {
         let began = std::time::Instant::now();
         let centre = self.centre;
-        let c = [centre.x, centre.y, centre.z].map(|v| (v / VOXEL_M) as f64);
+        let c = (centre / f64::from(VOXEL_M)).to_array();
         let r = (self.radius / VOXEL_M) as f64;
         let (lo, hi) = (c.map(|v| (v - r).floor() as i64), c.map(|v| (v + r).ceil() as i64));
         let solid = |m: u8| self.matters.0[m as usize].phase == Phase::Solid;
@@ -965,7 +966,7 @@ impl DigJob {
         let mut fallen = Fallen {
             // (a dig with force behind it - a crater, not a spadeful -
             // throws what lies about it too)
-            blast: (speed >= 6.0).then(|| (centre.as_dvec3(), 3.0 * radius, speed)),
+            blast: (speed >= 6.0).then(|| (centre, 3.0 * radius, speed)),
             wet: Wet::Ball(c, r),
             // (its dust and smoke go with its change: `Change::gases`)
             gases: Some((centre, radius)),
@@ -973,7 +974,7 @@ impl DigJob {
         };
         if seen > 0 {
             fallen.thrown.push(Thrown {
-                at: [centre.x as f64, centre.y as f64, centre.z as f64],
+                at: centre.to_array(),
                 radius,
                 colour: colour.map(|v| v / seen as f32),
                 voxels: broken,
@@ -993,7 +994,7 @@ impl DigJob {
             let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0;
             // (never downward: what is under the middle is thrown out
             // sideways over the rim, not into the floor of the pit)
-            let out = (pos - centre.as_dvec3()).as_vec3().normalize_or_zero();
+            let out = (pos - centre).as_vec3().normalize_or_zero();
             let out = Vec3::new(out.x, out.y.abs() * 0.5 + 0.7, out.z).normalize_or_zero();
             let lin = out * speed * (0.5 + 0.6 * unit(0));
             let ang = Vec3::new(unit(8) - 0.5, unit(16) - 0.5, unit(24) - 0.5) * 6.0;
@@ -1222,9 +1223,9 @@ impl DigJob {
             let unit = |s: u32| ((h >> s) & 255) as f32 / 255.0;
             // (away from the middle of the dig, each piece for itself: of
             // a ring of trees about a crater every one goes outward)
-            let away = Vec3::new((pos.x - centre.x as f64) as f32, 0.0, (pos.z - centre.z as f64) as f32);
+            let away = Vec3::new((pos.x - centre.x) as f32, 0.0, (pos.z - centre.z) as f32);
             let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
-            let up = ((pos.y - centre.y as f64) as f32).max(0.0);
+            let up = ((pos.y - centre.y) as f32).max(0.0);
             // (... but what was left hanging goes nowhere but down)
             let over = if dropped.contains(&k) { 0.0 } else { 1.0 };
             let lin = away * (0.45 * up).min(6.0) * over + Vec3::new(unit(0) - 0.5, 0.0, unit(8) - 0.5) * 0.4;
@@ -1282,7 +1283,7 @@ fn whole_of(
     albedo: &[[f32; 3]],
     thing: &voxel_sim::fracture::Loose,
     stood: (u32, [i64; 3]),
-    centre: Vec3,
+    centre: DVec3,
     c: [f64; 3],
     r: f64,
 ) -> Option<Whole> {
@@ -1352,7 +1353,7 @@ fn whole_of(
     // with the ground it stood on, as it goes down with that: let
     // straight down, it landed on its foot and stood there.)
     let foot_m = corner_m + DVec3::new(foot[0] as f64 + 0.5, foot[1] as f64, foot[2] as f64 + 0.5) * VOXEL_M as f64;
-    let away = Vec3::new((pos.x - centre.x as f64) as f32, 0.0, (pos.z - centre.z as f64) as f32);
+    let away = Vec3::new((pos.x - centre.x) as f32, 0.0, (pos.z - centre.z) as f32);
     let away = if away.length() > 0.05 { away.normalize() } else { Vec3::X };
     let ang = Vec3::Y.cross(away) * 0.35;
     let lin = ang.cross((pos - foot_m).as_vec3());
@@ -1381,7 +1382,7 @@ fn whole_of(
                 voxels: own_n as u32,
             },
             Thrown {
-                at: [0, 1, 2].map(|a| (lo[a] + hi[a] + 1) as f64 * 0.5 * VOXEL_M as f64),
+                at: [0, 1, 2].map(|a| (lo[a] as f64 + hi[a] as f64 + 1.0) * 0.5 * VOXEL_M as f64),
                 radius: 2.5,
                 colour: albedo[thing.slight_of as usize],
                 voxels: thing.slight.len() as u32,
@@ -1391,18 +1392,18 @@ fn whole_of(
 }
 
 /// See [`Live::cloth`].
-pub fn hang_cloth(world: &mut World, lib: &BodyLibrary, at: Vec3, toward: Vec3) {
+pub fn hang_cloth(world: &mut World, lib: &BodyLibrary, at: DVec3, toward: Vec3) {
     let toward = Vec3::new(toward.x, 0.0, toward.z).normalize_or(Vec3::X);
     let across = Vec3::new(toward.z, 0.0, -toward.x);
-    let corner = (at - across * 1.0).as_dvec3();
+    let corner = at - across.as_dvec3();
     if let Some(cloth) = lib.cloth("cloth", corner, across, toward, (8, 12), |_, j| j == 0) {
         world.spawn((cloth,));
     }
 }
 
 /// See [`Live::lump`].
-pub fn drop_lump(world: &mut World, lib: &BodyLibrary, at: Vec3) {
-    if let Some(lump) = lib.lump("jelly", (at - Vec3::splat(0.5)).as_dvec3(), [4, 4, 4]) {
+pub fn drop_lump(world: &mut World, lib: &BodyLibrary, at: DVec3) {
+    if let Some(lump) = lib.lump("jelly", at - DVec3::splat(0.5), [4, 4, 4]) {
         world.spawn((lump,));
     }
 }
@@ -1412,7 +1413,7 @@ pub fn drop_lump(world: &mut World, lib: &BodyLibrary, at: Vec3) {
 /// first and the last to the world. It bears what is put on it, sways,
 /// and gives way where it has to hold more than it can. Returns how many
 /// planks it is of.
-pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: Vec3, to: Vec3) -> usize {
+pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: DVec3, to: DVec3) -> usize {
     use voxel_sim::joints::{Joint, JointKind};
     use voxel_sim::physics::Pose;
     let Some(&model) = lib.by_name.get("plank") else { return 0 };
@@ -1420,16 +1421,17 @@ pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: Vec3, to: Vec3) ->
     // (a plank lies across the bridge: its length is the bridge's width,
     // its width a step along it)
     let (wide, step) = (dims[0] as f32 * VOXEL_M, dims[2] as f32 * VOXEL_M + 0.06);
-    let from = Vec3::new(from.x, to.y, from.z);
-    let span = (to - from).length();
-    let along = (to - from).normalize_or(Vec3::X);
+    let from = DVec3::new(from.x, to.y, from.z);
+    let displacement = (to - from).as_vec3();
+    let span = displacement.length();
+    let along = displacement.normalize_or(Vec3::X);
     let across = Vec3::new(along.z, 0.0, -along.x);
     // It hangs in a curve, a twelfth of its span deep at the middle:
     // laid straight from end to end it would be drawn as taut as a wire
     // by its own weight (the tighter a bridge is hung the harder it
     // pulls on its ends), and gave way at once.
     let sag = span / 12.0;
-    let curve = |t: f32| from + along * (t * span) - Vec3::Y * (4.0 * sag * t * (1.0 - t));
+    let curve = |t: f32| along * (t * span) - Vec3::Y * (4.0 * sag * t * (1.0 - t));
     // (places along it, evenly spaced by the length of the curve)
     let pieces = 256;
     let mut run = vec![0.0f32; pieces + 1];
@@ -1449,7 +1451,7 @@ pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: Vec3, to: Vec3) ->
         let dir = (p1 - p0).normalize_or(along);
         // (the plank's own x across the bridge, its z along it)
         let rot = Quat::from_mat3(&glam::Mat3::from_cols(across, dir.cross(across), dir));
-        let at = ((p0 + p1) * 0.5).as_dvec3();
+        let at = from + ((p0 + p1) * 0.5).as_dvec3();
         let Some(body) = lib.body("plank", at, rot) else { return i };
         let pose = Pose { pos: at, rot };
         let e = world.spawn(body);
@@ -1457,7 +1459,7 @@ pub fn lay_bridge(world: &mut World, lib: &BodyLibrary, from: Vec3, to: Vec3) ->
         // or (the first) to the world - and the last at its far edge too
         let mut hold = |end: Vec3, other: Option<(voxel_sim::ecs::Entity, Pose)>| {
             for side in [-1.0f32, 1.0] {
-                let on = (end + across * (side * (0.5 * wide - 0.1))).as_dvec3();
+                let on = from + (end + across * (side * (0.5 * wide - 0.1))).as_dvec3();
                 let joint = Joint::new(JointKind::Ball, (e, &pose), on, other.as_ref().map(|(e, p)| (*e, p)), on, Vec3::Y)
                     .breaking_at(150_000.0);
                 world.spawn((joint,));
@@ -1577,17 +1579,17 @@ pub fn drop_heap(world: &mut World, n: u32, at: DVec3) {
 impl Live {
     /// What a look from `from` along `dir` meets within `reach` metres
     /// ([`Breaker::look`]).
-    pub fn look(&self, from: Vec3, dir: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
+    pub fn look(&self, from: DVec3, dir: Vec3, reach: f32) -> Option<(DVec3, DVec3)> {
         self.breaker()?.look(from, dir, reach)
     }
 
     /// A spring at `at`: `m3_s` cubic metres of water a second from now on.
-    pub fn spring(&mut self, at: Vec3, m3_s: f32) {
+    pub fn spring(&mut self, at: DVec3, m3_s: f32) {
         self.act(move |world| spring(world, at, m3_s));
     }
 
     /// A ball of water `radius` metres let go at `at` ([`pour`]).
-    pub fn pour(&mut self, at: Vec3, radius: f32) {
+    pub fn pour(&mut self, at: DVec3, radius: f32) {
         self.act(move |world| {
             match pour(world, at, radius) {
                 Ok(m3) => log::info!("poured {m3:.1} m3 at {:.1},{:.1},{:.1}", at.x, at.y, at.z),
@@ -1598,11 +1600,11 @@ impl Live {
 
     /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
     /// hot as `heat` (see `voxel_sim::gas::emit`).
-    pub fn puff(&mut self, name: String, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
+    pub fn puff(&mut self, name: String, at: DVec3, cubic_m: f32, radius_m: f32, heat: f32) {
         self.act(move |world| {
             let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(&name)).flatten();
             if let Some(kind) = kind {
-                voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, radius_m, heat);
+                voxel_sim::gas::emit(world, kind, at, cubic_m, radius_m, heat);
             }
         });
     }
@@ -1610,13 +1612,13 @@ impl Live {
     /// Throw a body from `from` along `dir`: of the `nth` kind there is,
     /// counted round (the next kind each time, for whoever counts its
     /// throws). Returns the kind's name.
-    pub fn throw(&mut self, nth: usize, from: Vec3, dir: Vec3) -> String {
+    pub fn throw(&mut self, nth: usize, from: DVec3, dir: Vec3) -> String {
         let Some(library) = self.library() else { return String::new() };
         let mut names: Vec<String> = library.by_name.keys().cloned().collect();
         names.sort();
         let Some(name) = names.get(nth % names.len().max(1)).cloned() else { return String::new() };
         let (lib, kind) = (library.clone(), name.clone());
-        let (at, vel) = ((from + dir * 1.5).as_dvec3(), dir * 9.0);
+        let (at, vel) = (from + dir.as_dvec3() * 1.5, dir * 9.0);
         let spin = Vec3::new(1.1, 0.4, -0.8);
         self.act(move |world: &mut World| {
             if let Some(body) = lib.body(&kind, at, Quat::IDENTITY) {
@@ -1627,27 +1629,26 @@ impl Live {
     }
 
     /// `n` bodies of every kind there is, let fall over `at` ([`drop_heap`]).
-    pub fn heap(&mut self, n: u32, at: Vec3) {
-        let at = at.as_dvec3();
+    pub fn heap(&mut self, n: u32, at: DVec3) {
         self.act(move |world: &mut World| drop_heap(world, n, at));
     }
 
     /// A cloth two metres wide and three long, held by one edge on a
     /// rail at `at` (metres) that runs across the way `toward` (level),
     /// and let go lying out level toward it: it swings down and hangs.
-    pub fn cloth(&mut self, at: Vec3, toward: Vec3) {
+    pub fn cloth(&mut self, at: DVec3, toward: Vec3) {
         let Some(lib) = self.library().cloned() else { return };
         self.act(move |world: &mut World| hang_cloth(world, &lib, at, toward));
     }
 
     /// A lump of jelly a metre each way, let fall from `at` (metres).
-    pub fn lump(&mut self, at: Vec3) {
+    pub fn lump(&mut self, at: DVec3) {
         let Some(lib) = self.library().cloned() else { return };
         self.act(move |world: &mut World| drop_lump(world, &lib, at));
     }
 
     /// A bridge of planks from `from` to `to` ([`lay_bridge`]).
-    pub fn bridge(&mut self, from: Vec3, to: Vec3) {
+    pub fn bridge(&mut self, from: DVec3, to: DVec3) {
         let Some(lib) = self.library().cloned() else { return };
         self.act(move |world: &mut World| {
             lay_bridge(world, &lib, from, to);
@@ -1669,6 +1670,31 @@ impl Live {
 mod tests {
     use super::*;
     use voxel_scene::{Overrides, Project, Registry};
+
+    #[test]
+    fn tools_can_target_one_voxel_at_distant_signed_positions() {
+        let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        let Simulated { mut sim, breaker, .. } = simulation(&scene).unwrap();
+        let edits = scene.voxels().unwrap();
+        let voxel_m = f64::from(VOXEL_M);
+        for metres in [-2_000_000, -204_800, 204_800, 2_000_000] {
+            let cell = [metres * 16 + 1, 80 * 16, -metres * 16 + 1];
+            let centre = DVec3::from_array(cell.map(|i| (i as f64 + 0.5) * voxel_m));
+            let neighbour = [cell[0] + 1, cell[1], cell[2]];
+            breaker.fill(centre, VOXEL_M * 0.4, 1).apply(&mut sim.world);
+            assert_eq!((edits.voxel(cell), edits.voxel(neighbour)), (1, 0));
+            let (hit, before) = breaker.look(centre + DVec3::Y, -Vec3::Y, 2.0).unwrap();
+            assert_eq!((hit / voxel_m).floor().as_i64vec3().to_array(), cell);
+            assert!(before.y >= centre.y + voxel_m * 0.5);
+            assert!(breaker.look(centre + DVec3::new(voxel_m, 1.0, 0.0), -Vec3::Y, 2.0).is_none());
+            breaker.dig(hit, VOXEL_M * 0.4, 0.0, 0);
+            for change in breaker.fallen(true) {
+                change.apply(&mut sim.world);
+            }
+            assert_eq!(edits.voxel(cell), 0);
+        }
+    }
 
     /// A dig in a scene whose simulation names neither gases nor anything
     /// soft - the yard: the ground is taken out, the pieces come down and
@@ -1694,7 +1720,7 @@ mod tests {
         // (the turf's top is at 32 m: the voxel under it, and one a metre down)
         let (top, under) = ([8080, 511, 8080], [8080, 496, 8080]);
         assert_eq!((edits.voxel(top), edits.voxel([8080, 512, 8080])), (1, 0));
-        breaker.dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+        breaker.dig(DVec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
         let mut pieces = 0;
         for change in breaker.fallen(true) {
             pieces += change.models.len();

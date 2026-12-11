@@ -146,18 +146,18 @@ struct Args {
     lake_test: f32,
     /// `--spring-at x,y,z`: a spring there (metres) from the first step of
     /// a run without a window, of `--spring` cubic metres a second.
-    spring_at: Option<Vec3>,
+    spring_at: Option<DVec3>,
     /// `--dig-row <n>`: `--dig` n times over, side by side.
     dig_row: u32,
     dig: f32,
     /// `--dig-at x,y,z`: the dig is there (metres), not where the camera
     /// looks - to be looked at from wherever the camera is put.
-    dig_at: Option<Vec3>,
+    dig_at: Option<DVec3>,
     /// `--dig-then x,y,z,r@s` (as often as wanted): a dig of r metres
     /// there, s seconds of the simulation's time into a run without a
     /// window - a second blast on the rim of the first, a crater under
     /// what the first left lying.
-    dig_then: Vec<(Vec3, f32, f32)>,
+    dig_then: Vec<(DVec3, f32, f32)>,
     /// Pour a ball of water this many metres across... in radius, where
     /// the camera looks (headless) - as a sheet (`scene_sim::pour`). With
     /// `--spring-test <seconds>`: that, with no GPU, in place of a spring.
@@ -295,7 +295,7 @@ fn parse_args() -> Args {
         watch: None,
         settle_first: false,
     };
-    let vec3 = |s: String| {
+    let vec3 = |s: &str| {
         let v: Vec<f64> = s.split(',').map(|s| s.parse().unwrap()).collect();
         DVec3::new(v[0], v[1], v[2])
     };
@@ -309,8 +309,8 @@ fn parse_args() -> Args {
             "--frames" => a.frames = val().parse().unwrap(),
             "--scene" => a.scene = val(),
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
-            "--pos" => a.pos = Some(vec3(val())),
-            "--view-pos" => a.view_pos = Some(vec3(val())),
+            "--pos" => a.pos = Some(vec3(&val())),
+            "--view-pos" => a.view_pos = Some(vec3(&val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
             "--yaw" => {
                 a.yaw_deg = val().parse().unwrap();
@@ -381,20 +381,18 @@ fn parse_args() -> Args {
             "--sheet-bench" => a.sheet_bench = true,
             "--lake-test" => a.lake_test = val().parse().unwrap(),
             "--spring-at" => {
-                let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
-                a.spring_at = Some(Vec3::new(v[0], v[1], v[2]));
+                a.spring_at = Some(vec3(&val()));
             }
             "--dig-row" => a.dig_row = val().parse().unwrap(),
             "--dig" => a.dig = val().parse().unwrap(),
             "--dig-at" => {
-                let v: Vec<f32> = val().split(',').map(|x| x.parse().unwrap()).collect();
-                a.dig_at = Some(Vec3::new(v[0], v[1], v[2]));
+                a.dig_at = Some(vec3(&val()));
             }
             "--dig-then" => {
                 let text = val();
                 let (dig, at) = text.split_once('@').expect("--dig-then x,y,z,r@seconds");
-                let v: Vec<f32> = dig.split(',').map(|x| x.parse().unwrap()).collect();
-                a.dig_then.push((Vec3::new(v[0], v[1], v[2]), v[3], at.parse().unwrap()));
+                let (pos, radius) = dig.rsplit_once(',').expect("--dig-then x,y,z,r@seconds");
+                a.dig_then.push((vec3(pos), radius.parse().unwrap(), at.parse().unwrap()));
             }
             "--pour" => a.pour = val().parse().unwrap(),
             "--bridge" => a.bridge = val().parse().unwrap(),
@@ -415,7 +413,7 @@ fn parse_args() -> Args {
                 (a.yaw_said, a.pitch_said) = (false, false);
                 a.bench_agl = Some(VISTA_AGL_M);
             }
-            "--stream-test" => a.stream_test = Some(vec3(val()).as_vec3()),
+            "--stream-test" => a.stream_test = Some(vec3(&val()).as_vec3()),
             // (with --stream-test: then change the world, and compare again)
             "--edit-test" => a.edit_test = true,
             "--shift-test" => a.shift_test = true,
@@ -655,7 +653,7 @@ fn spring_test(
     m3_s: f32,
     pour: f32,
     scene: &Scene,
-    cam_pos: Vec3,
+    cam_pos: DVec3,
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<()> {
@@ -673,12 +671,12 @@ fn spring_test(
         anyhow::bail!("nothing within 800 m of where the camera looks");
     };
     let poured = if pour > 0.0 {
-        let m3 = scene_sim::pour(&mut sim.world, hit + Vec3::Y * (pour + 0.3), pour)?;
+        let m3 = scene_sim::pour(&mut sim.world, hit + DVec3::Y * f64::from(pour + 0.3), pour)?;
         log::info!("a ball of water of {pour} m ({m3:.2} m3) poured at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
         m3
     } else {
         log::info!("a spring of {m3_s} m3/s at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
-        sim.world.resource_mut::<Sheeted>().spring([hit.x as f64, hit.y as f64 + 0.5, hit.z as f64], m3_s);
+        sim.world.resource_mut::<Sheeted>().spring([hit.x, hit.y + 0.5, hit.z], m3_s);
         0.0
     };
     let began = std::time::Instant::now();
@@ -707,7 +705,7 @@ fn spring_test(
                     voxel_deep += (t.depth(c) >= voxel_sim::VOXEL_M) as u32;
                     let x = t.key[0] as f64 * tile_m + (c % voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
                     let z = t.key[1] as f64 * tile_m + (c / voxel_sim::sheet::TILE) as f64 * s.cfg.cell_m as f64;
-                    far = far.max(((x - hit.x as f64).powi(2) + (z - hit.z as f64).powi(2)).sqrt());
+                    far = far.max(((x - hit.x).powi(2) + (z - hit.z).powi(2)).sqrt());
                     if t.depth(c) >= voxel_sim::VOXEL_M {
                         (mid.0, mid.1, mid.2) = (mid.0 + x, mid.1 + z, mid.2 + 1.0);
                     }
@@ -939,7 +937,7 @@ fn lake_test(
     bodies: u32,
     heights: &AlpineSource,
     scene: &Scene,
-    cam_pos: Vec3,
+    cam_pos: DVec3,
 ) -> Result<()> {
     use voxel_sim::sheet::Sheeted;
     let level = heights.water_level();
@@ -955,7 +953,7 @@ fn lake_test(
                 2 => (-along, ring),
                 _ => (-ring, -along),
             };
-            let (x, z) = (cam_pos.x as f64 + dx as f64 * 8.0, cam_pos.z as f64 + dz as f64 * 8.0);
+            let (x, z) = (cam_pos.x + dx as f64 * 8.0, cam_pos.z + dz as f64 * 8.0);
             let here = h(x, z);
             if (here - level - 0.5).abs() > 0.4 {
                 continue;
@@ -972,10 +970,10 @@ fn lake_test(
     let Some((x, z, here, wet, dry)) = shore else {
         anyhow::bail!("no shore of the lake within 4.8 km of the camera");
     };
-    let centre = Vec3::new(x as f32, level as f32, z as f32);
+    let centre = DVec3::new(x, level, z);
     log::info!(
         "the lake stands at {level:.2} m; a shore at {x:.0},{z:.0} ({:.0} m from the camera): ground {here:.2} m there, {wet:.2} m ten metres out in the lake, {dry:.2} m ten metres inland. A crater of {radius} m is blown at {:.0},{:.0},{:.0}",
-        ((x - cam_pos.x as f64).powi(2) + (z - cam_pos.z as f64).powi(2)).sqrt(),
+        ((x - cam_pos.x).powi(2) + (z - cam_pos.z).powi(2)).sqrt(),
         centre.x, centre.y, centre.z,
     );
     let scene_sim::Simulated { mut sim, library, breaker, .. } = scene_sim::simulation(scene)?;
@@ -1208,7 +1206,7 @@ fn lake_test(
 fn hang_test(
     scene: &Scene,
     edits: Arc<voxel_engine::edit::Edited>,
-    cam_pos: Vec3,
+    cam_pos: DVec3,
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<()> {
@@ -1219,7 +1217,7 @@ fn hang_test(
     let scene_sim::Simulated { mut sim, breaker, .. } = scene_sim::simulation(scene)?;
     anyhow::ensure!(sim.world.has_resource::<voxel_sim::rubble::Census>(), "--hang-test: this scene's simulation has no rubble for what comes down to be");
     let phase = *sim.world.resource::<voxel_sim::voxels::WorldVoxels>().phases();
-    let v = VOXEL_SIZE_M;
+    let v = f64::from(VOXEL_SIZE_M);
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
     let Some((hit, _)) = breaker.look(cam_pos, Vec3::new(cy * cp, sp, sy * cp), 600.0) else {
@@ -1243,7 +1241,7 @@ fn hang_test(
     };
     // (a dig, and the simulation stepped for `seconds`: the pieces and
     // the whole things that came loose in that time)
-    let dig = |sim: &mut voxel_sim::app::Sim, at: Vec3, radius: f32, seconds: f32| -> (usize, usize) {
+    let dig = |sim: &mut voxel_sim::app::Sim, at: DVec3, radius: f32, seconds: f32| -> (usize, usize) {
         breaker.dig(at, radius, 3.0, 96);
         let (mut pieces, mut wholes) = (0, 0);
         let until = std::time::Instant::now() + std::time::Duration::from_secs_f32(1.5);
@@ -1297,7 +1295,7 @@ fn hang_test(
         voxel_sim::physics::world_changed(&mut sim.world, pit_lo, pit_hi);
         let before = count(lump_lo, lump_hi);
         // (a spadeful taken beside it, a voxel short of touching it)
-        let beside = Vec3::new((h[0] - 16 - 17) as f32 * v, (h[1] - 12) as f32 * v, h[2] as f32 * v);
+        let beside = DVec3::new((h[0] - 16 - 17) as f64 * v, (h[1] - 12) as f64 * v, h[2] as f64 * v);
         let (pieces, _) = dig(&mut sim, beside, 1.0, 8.0);
         let after = count([lump_lo[0], h[1] - 30, lump_lo[2]], lump_hi);
         say(
@@ -1355,7 +1353,7 @@ fn hang_test(
         }
     }
     for (k, foot) in feet.iter().enumerate() {
-        let at = Vec3::new((foot[0] as f32 + 0.5) * v, foot[1] as f32 * v, (foot[2] as f32 + 0.5) * v);
+        let at = DVec3::new((foot[0] as f64 + 0.5) * v, foot[1] as f64 * v, (foot[2] as f64 + 0.5) * v);
         // (solid voxels of its trunk from 2 to 5 metres up: what is
         // above any of these digs)
         let trunk = || count([foot[0] - 8, foot[1] + 32, foot[2] - 8], [foot[0] + 8, foot[1] + 79, foot[2] + 8]);
@@ -1388,7 +1386,7 @@ fn hang_test(
                 }
             });
             voxel_sim::physics::world_changed(&mut sim.world, pit_lo, pit_hi);
-            let beside = Vec3::new((foot[0] - 16 - 17) as f32 * v, (foot[1] - 12) as f32 * v, foot[2] as f32 * v);
+            let beside = DVec3::new((foot[0] - 16 - 17) as f64 * v, (foot[1] - 12) as f64 * v, foot[2] as f64 * v);
             ("the ground it stands on cut round and a dig made beside that", dig(&mut sim, beside, 1.0, 20.0).1)
         } else {
             // (through its trunk: a ball of a metre and a half about its foot)
@@ -1410,7 +1408,7 @@ fn hang_test(
     // it - neither is the ground, nor one of the world's models.
     {
         let c = [h[0] + 320, 0, h[2]];
-        let from = Vec3::new(c[0] as f32 * v, hit.y + 80.0, c[2] as f32 * v);
+        let from = DVec3::new(c[0] as f64 * v, hit.y + 80.0, c[2] as f64 * v);
         if let Some((top, _)) = breaker.look(from, -Vec3::Y, 300.0) {
             let y = (top.y / v).floor() as i64 + 1;
             let (heap_lo, heap_hi) = ([c[0] - 12, y - 4, c[2] - 12], [c[0] + 11, y + 23, c[2] + 11]);
@@ -1437,7 +1435,7 @@ fn hang_test(
             // (a ball of three metres whose top is a quarter of a metre
             // up in the heap: on a hillside that leaves the heap its
             // uphill edge to lie on, and nothing else)
-            let under = Vec3::new(c[0] as f32 * v, (y + 4) as f32 * v - 3.0, c[2] as f32 * v);
+            let under = DVec3::new(c[0] as f64 * v, (y + 4) as f64 * v - 3.0, c[2] as f64 * v);
             let (pieces, _) = dig(&mut sim, under, 3.0, 12.0);
             // (the post is gone from the air; of the heap, what lies
             // there now may be pieces of it come to rest on the lip)
@@ -1478,10 +1476,10 @@ fn blast_test(
     n: u32,
     scene: &Scene,
     edits: Arc<voxel_engine::edit::Edited>,
-    cam_pos: Vec3,
+    cam_pos: DVec3,
     yaw_deg: f32,
     pitch_deg: f32,
-    spring: Option<(Vec3, f32)>,
+    spring: Option<(DVec3, f32)>,
 ) -> Result<()> {
     let scene_sim::Simulated { mut sim, breaker, .. } = scene_sim::simulation(scene)?;
     anyhow::ensure!(sim.world.has_resource::<voxel_sim::rubble::Census>(), "--blast-test: this scene's simulation has no rubble for what a blast breaks to be");
@@ -1602,7 +1600,7 @@ fn blast_test(
         };
         // (its dust and smoke are let out with its change: `Change::apply`)
         breaker.dig(hit, 12.0, 22.0, 240);
-        blasts.push(([hit.x, hit.y, hit.z].map(|v| (v / VOXEL_SIZE_M) as f64), (12.0 / VOXEL_SIZE_M) as f64));
+        blasts.push(((hit / f64::from(VOXEL_SIZE_M)).to_array(), (12.0 / VOXEL_SIZE_M) as f64));
         // (LV_BLAST_STEPS: so many steps from one blast to the next, not
         // two seconds of them - 20 is three blasts a second. A dig is a
         // thread's work, some tenths of a second of the clock's time,
@@ -2824,7 +2822,7 @@ fn sheet_truth(
         let volume = std::f64::consts::PI * h * h * (3.0 * r - h) / 3.0;
         let m3_s = 5.0f32;
         let steps = (volume / m3_s as f64 * 60.0) as u32;
-        scene_sim::spring(&mut sim.world, Vec3::new(x as f32, (ground - dip + 0.3) as f32, z as f32), m3_s);
+        scene_sim::spring(&mut sim.world, DVec3::new(x, ground - dip + 0.3, z), m3_s);
         let began = std::time::Instant::now();
         for _ in 0..steps {
             sim.step();
@@ -2931,22 +2929,22 @@ fn sheet_truth(
     // The cameras: `dist` from the middle of the water's surface, looking
     // at it from `down` degrees over the horizon - and no lower than a
     // man's height over the ground they stand over.
-    let aim = Vec3::new(x as f32, level as f32, z as f32);
+    let aim = DVec3::new(x, level, z);
     let mut cams: Vec<(f32, f32, Camera)> = Vec::new();
     for dist in [3.0f32, 30.0, 300.0] {
         for down in [60.0f32, 30.0, 8.0] {
             let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
             let (sp, cp) = (-down).to_radians().sin_cos();
-            let mut pos = aim - Vec3::new(cy * cp, sp, sy * cp) * dist;
-            let stands = near_src.height_m(pos.x as f64, pos.z as f64, 0.1).0 as f32;
+            let mut pos = aim - Vec3::new(cy * cp, sp, sy * cp).as_dvec3() * f64::from(dist);
+            let stands = near_src.height_m(pos.x, pos.z, 0.1).0;
             // (over the bowl itself the ground is the bowl's floor)
-            let over_bowl = ((pos.x as f64 - x).powi(2) + (pos.z as f64 - z).powi(2)).sqrt() < reach;
+            let over_bowl = ((pos.x - x).powi(2) + (pos.z - z).powi(2)).sqrt() < reach;
             if !over_bowl {
                 pos.y = pos.y.max(stands + 1.7);
             }
             let to = aim - pos;
-            let pitch = to.y.atan2((to.x * to.x + to.z * to.z).sqrt());
-            cams.push((dist, down, Camera { pos: pos.as_dvec3(), yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
+            let pitch = to.y.atan2(to.x.hypot(to.z)) as f32;
+            cams.push((dist, down, Camera { pos, yaw: args.yaw_deg.to_radians(), pitch, fov_y }));
         }
     }
     let only: Option<Vec<usize>> =
@@ -3083,9 +3081,9 @@ fn sheet_truth(
                 if dir.y >= -1e-4 {
                     continue;
                 }
-                let t = (level as f32 - cam.pos.y as f32) / dir.y;
-                let p = cam.pos.as_vec3() + dir * t;
-                if ((p.x as f64 - x).powi(2) + (p.z as f64 - z).powi(2)).sqrt() > reach {
+                let t = (level - cam.pos.y) / f64::from(dir.y);
+                let p = cam.pos + dir.as_dvec3() * t;
+                if ((p.x - x).powi(2) + (p.z - z).powi(2)).sqrt() > reach {
                     continue;
                 }
                 diff[at] = d as f32;
@@ -3317,7 +3315,7 @@ fn main() -> Result<()> {
     }
     let args = args;
     // where the camera starts: the build anchor unless told otherwise
-    let camera_world_pos = {
+    let cam_pos = {
         let mut p = args.view_pos.or(args.pos).unwrap_or_else(|| DVec3::from(scene.start().at));
         if let Some(agl) = args.agl {
             p.y = height(p.x, p.z, 0.1, "--agl")? + agl as f64;
@@ -3331,7 +3329,6 @@ fn main() -> Result<()> {
         }
         p
     };
-    let cam_pos = camera_world_pos.as_vec3();
 
     // The world at full detail, if the cache has it. If it has not, and a
     // person is waiting rather than a measurement: one built `quick_bias`
@@ -3515,7 +3512,7 @@ fn main() -> Result<()> {
         // without hysteresis a settled tree is exactly a fresh build
         hysteresis: args.exact_stream.then_some(1.0),
     });
-    live::queue_placements(&streamer, placements, camera_world_pos.to_array());
+    live::queue_placements(&streamer, placements, cam_pos.to_array());
     drop(world);
     // The trees are windows on the world, and follow the camera: of a
     // scene whose world has no edge (`Scene::follows`), and unless told
@@ -3552,7 +3549,7 @@ fn main() -> Result<()> {
             if args.bodies > 0 {
                 // (`--bodies <n>`: a heap of them ahead, to begin with)
                 let (sy, cy) = args.yaw_deg.to_radians().sin_cos();
-                live.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5);
+                live.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy).as_dvec3() * 7.0 + DVec3::Y * 1.5);
             }
         }
         let result = viewer::run(
@@ -3596,7 +3593,7 @@ fn main() -> Result<()> {
                 sheet_liquid,
                 env,
                 light_budget: args.light_budget,
-                spawn: camera_world_pos,
+                spawn: cam_pos,
                 yaw: args.yaw_deg.to_radians(),
                 pitch: args.pitch_deg.to_radians(),
             },
@@ -3650,7 +3647,7 @@ fn main() -> Result<()> {
         let v = VOXEL_SIZE_M as f64;
         let level = (((lake + over) / v).round() * v) as f32;
         let (n, tile_m) = (SHEET_TILE as i64, SHEET_TILE as f64);
-        let eye = [(cam_pos.x as f64 / tile_m).floor() as i64, (cam_pos.z as f64 / tile_m).floor() as i64];
+        let eye = [(cam_pos.x / tile_m).floor() as i64, (cam_pos.z / tile_m).floor() as i64];
         let mut tiles = Vec::new();
         for kz in eye[1] - 24..=eye[1] + 24 {
             for kx in eye[0] - 24..=eye[0] + 24 {
@@ -3735,7 +3732,7 @@ fn main() -> Result<()> {
                 Some((_, before)) => {
                     // (as a sheet: no voxel of the world is made water
                     // for it, and nothing is to be built again)
-                    let m3 = scene_sim::pour(&mut sim.world, before + Vec3::Y * (args.pour + 0.3), args.pour)?;
+                    let m3 = scene_sim::pour(&mut sim.world, before + DVec3::Y * f64::from(args.pour + 0.3), args.pour)?;
                     log::info!("poured a ball of {:.1} m of water ({m3:.1} m3) at {:.1},{:.1},{:.1}", args.pour, before.x, before.y, before.z);
                 }
                 None => log::warn!("--pour: nothing within 200 m of where the camera looks"),
@@ -3757,7 +3754,7 @@ fn main() -> Result<()> {
                     // simulation sets off: see LV_SIM_AFTER)
                     for (name, scale) in scene_sim::dig_throws(&tools.dig, args.dig) {
                         if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
-                            bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], scale));
+                            bursts.push((*effect, (hit + DVec3::Y * 0.2).to_array(), scale));
                         }
                     }
                     // The dig's own change and what it cut loose (waited
@@ -3791,26 +3788,27 @@ fn main() -> Result<()> {
             }
         }
         let (sim, _, library) = live.here().expect(HERE);
-        let mut at = cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5;
+        let ahead = Vec3::new(cy, 0.0, sy);
+        let side = Vec3::new(-sy, 0.0, cy).as_dvec3();
+        let mut at = cam_pos + ahead.as_dvec3() * 7.0 + DVec3::Y * 1.5;
         if args.bridge > 0.0 {
-            let mid = cam_pos + Vec3::new(cy, 0.0, sy) * 10.0 - Vec3::Y * 2.0;
-            let half = Vec3::new(-sy, 0.0, cy) * (0.5 * args.bridge);
+            let mid = cam_pos + ahead.as_dvec3() * 10.0 - DVec3::Y * 2.0;
+            let half = side * (0.5 * f64::from(args.bridge));
             let n = scene_sim::lay_bridge(&mut sim.world, library, mid - half, mid + half);
             log::info!("a bridge of {n} planks, {:.1} m long", args.bridge);
-            at = mid + Vec3::Y * 2.0;
+            at = mid + DVec3::Y * 2.0;
         }
-        let ahead = Vec3::new(cy, 0.0, sy);
         if args.cloth {
-            scene_sim::hang_cloth(&mut sim.world, library, cam_pos + ahead * 8.0 + Vec3::Y * 1.0, -ahead);
+            scene_sim::hang_cloth(&mut sim.world, library, cam_pos + ahead.as_dvec3() * 8.0 + DVec3::Y * 1.0, -ahead);
         }
         if args.lump {
-            scene_sim::drop_lump(&mut sim.world, library, cam_pos + ahead * 6.0 + Vec3::new(-sy, 0.0, cy) * 2.5 + Vec3::Y * 1.0);
+            scene_sim::drop_lump(&mut sim.world, library, cam_pos + ahead.as_dvec3() * 6.0 + side * 2.5 + DVec3::Y * 1.0);
         }
         if let Some(at) = args.spring_at {
             scene_sim::spring(&mut sim.world, at, args.spring);
             log::info!("a spring of {} m3/s at {:.0},{:.0},{:.0}", args.spring, at.x, at.y, at.z);
         }
-        scene_sim::drop_heap(&mut sim.world, args.bodies, at.as_dvec3());
+        scene_sim::drop_heap(&mut sim.world, args.bodies, at);
         if pre_steps == 0 { sim.extract(); }
         let began = std::time::Instant::now();
         let (mut worst, mut total) = (0f32, 0f32);
@@ -3865,7 +3863,7 @@ fn main() -> Result<()> {
     }
 
     let cam = Camera {
-        pos: camera_world_pos,
+        pos: cam_pos,
         yaw: args.yaw_deg.to_radians(),
         pitch: args.pitch_deg.to_radians(),
         fov_y,
@@ -3967,7 +3965,7 @@ fn main() -> Result<()> {
                 breaker.dig(*at, *radius, (2.0 + 3.0 * radius).min(24.0), if *radius > 4.0 { 240 } else { 96 });
                 for (name, scale) in scene_sim::dig_throws(&tools.dig, *radius) {
                     if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
-                        renderer.burst(*effect, [at.x as f64, at.y as f64 + 0.2, at.z as f64], scale);
+                        renderer.burst(*effect, (*at + DVec3::Y * 0.2).to_array(), scale);
                     }
                 }
                 log::info!("at {now:.1} s: dug {radius:.1} m at {:.1},{:.1},{:.1}", at.x, at.y, at.z);

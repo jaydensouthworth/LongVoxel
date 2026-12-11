@@ -2,6 +2,7 @@
 //! frame-pacing numbers (1% lows) on a moving camera.
 
 mod editor;
+mod tour;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
@@ -362,13 +363,13 @@ impl App {
         let dir = self.cam.basis().z_axis;
         let flat = glam::Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
         if code == KeyCode::KeyO {
-            live.lump(self.cam.pos.as_vec3() + flat * 5.0 + glam::Vec3::Y * 2.0);
+            live.lump(self.cam.pos + flat.as_dvec3() * 5.0 + DVec3::Y * 2.0);
             log::info!("a lump of jelly, 5 m ahead");
             return;
         }
-        match live.look(self.cam.pos.as_vec3(), dir, 40.0) {
+        match live.look(self.cam.pos, dir, 40.0) {
             Some((_, before)) => {
-                live.cloth(before + glam::Vec3::Y * 3.0, -flat);
+                live.cloth(before + DVec3::Y * 3.0, -flat);
                 log::info!("a cloth hung over {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 40 m to hang a cloth over"),
@@ -381,9 +382,9 @@ impl App {
     /// from now on, three cubic metres a second (see `voxel_sim::sheet`).
     fn spring(&mut self) {
         let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
-        match live.look(self.cam.pos.as_vec3(), self.cam.basis().z_axis, 300.0) {
+        match live.look(self.cam.pos, self.cam.basis().z_axis, 300.0) {
             Some((_, before)) => {
-                live.spring(before + glam::Vec3::Y * 0.5, 3.0);
+                live.spring(before + DVec3::Y * 0.5, 3.0);
                 log::info!("a spring at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 300 m to set a spring on"),
@@ -392,9 +393,9 @@ impl App {
 
     fn smoke_pot(&mut self) {
         let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
-        match live.look(self.cam.pos.as_vec3(), self.cam.basis().z_axis, 150.0) {
+        match live.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
             Some((_, before)) => {
-                live.puff(self.cfg.dig.smoke.clone(), before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
+                live.puff(self.cfg.dig.smoke.clone(), before + DVec3::Y * 0.6, 40.0, 1.2, 1.0);
                 log::info!("smoke let out at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 150 m to set a smoke pot on"),
@@ -406,9 +407,9 @@ impl App {
     fn build_bridge(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match live.look(self.cam.pos.as_vec3(), dir, 40.0) {
+            match live.look(self.cam.pos, dir, 40.0) {
                 Some((_, before)) => {
-                    live.bridge(self.cam.pos.as_vec3(), before + glam::Vec3::Y * 0.3);
+                    live.bridge(self.cam.pos, before + DVec3::Y * 0.3);
                     log::info!("a bridge of planks to {:.1},{:.1},{:.1}", before.x, before.y, before.z);
                 }
                 None => log::info!("nothing within 40 m to bridge to"),
@@ -425,7 +426,7 @@ impl App {
         // off. What was solid breaks into pieces the simulation takes.
         if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
             let dir = self.cam.basis().z_axis;
-            match live.look(self.cam.pos.as_vec3(), dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
+            match live.look(self.cam.pos, dir, if code == KeyCode::KeyX { 500.0 } else { 150.0 }) {
                 Some((hit, before)) => {
                     // (a dig is a thread's work: what it changed comes
                     // back by `Breaker::fallen`, a few frames on)
@@ -450,7 +451,7 @@ impl App {
                         }
                         // (what it throws up, if the scene has them)
                         if let Some(swap) = self.swap.as_mut() {
-                            let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
+                            let at = (hit + DVec3::Y * 0.2).to_array();
                             for (name, scale) in crate::scene_sim::dig_throws(&self.cfg.dig, radius) {
                                 if let Some(effect) = self.cfg.effects.effect_named(name) {
                                     swap.particles.burst(effect, at, scale);
@@ -467,7 +468,7 @@ impl App {
                         // metre it used to be, lying a voxel deep where
                         // it fell, is as a sheet a film on the ground
                         // within a second.)
-                        live.pour(before + Vec3::Y * 1.1, 1.0);
+                        live.pour(before + DVec3::Y * 1.1, 1.0);
                         return;
                     }
                     let material = match &self.cfg.build_with {
@@ -771,57 +772,11 @@ impl App {
     /// between them), stays as long as the stop says, moving as it says,
     /// and names the stop in the window's title.
     fn tour_step(&mut self) {
-        let t = self.time0.elapsed().as_secs_f32();
-        let stops = &self.cfg.tour;
-        let pose = |s: &voxel_scene::kinds::TourStop| {
-            (
-                Vec3::new(s.pos[0] as f32, s.pos[1] as f32, s.pos[2] as f32),
-                s.yaw_deg.to_radians(),
-                s.pitch_deg.to_radians(),
-            )
-        };
-        // where a stop leaves the camera when its time is up
-        let end = |s: &voxel_scene::kinds::TourStop, tau: f32| {
-            let (mut p, yaw0, pitch) = pose(s);
-            let yaw = yaw0 + s.turn_deg_s.to_radians() * tau;
-            // (it walks the way it first faced)
-            p += Vec3::new(yaw0.cos(), 0.0, yaw0.sin()) * s.walk_m_s * tau;
-            if s.on_foot {
-                let over = s.pos[1] - (self.cfg.ground)(s.pos[0], s.pos[2]);
-                p.y = ((self.cfg.ground)(p.x as f64, p.z as f64) + over) as f32;
-            }
-            (p, yaw, pitch)
-        };
-        let mut t0 = 0.0;
-        let mut from = pose(&stops[0]);
-        for (i, s) in stops.iter().enumerate() {
-            let to = pose(s);
-            // the way there: a second for every 60 m, never rushed
-            let travel = if i == 0 { 0.0 } else { ((to.0 - from.0).length() / 60.0).clamp(3.0, 14.0) };
-            if t < t0 + travel {
-                let u = (t - t0) / travel;
-                let e = u * u * (3.0 - 2.0 * u);
-                let mut p = from.0.lerp(to.0, e);
-                let floor = (self.cfg.ground)(p.x as f64, p.z as f64) as f32 + 4.0 + 30.0 * (4.0 * u * (1.0 - u));
-                p.y = p.y.max(floor.min(from.0.y.max(to.0.y) + 60.0)).max(from.0.y.min(to.0.y));
-                let turn = (to.1 - from.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-                self.cam.pos = p.as_dvec3();
-                self.cam.yaw = from.1 + turn * e;
-                self.cam.pitch = from.2 + (to.2 - from.2) * e;
-                self.tour_title(i, true);
-                return;
-            }
-            t0 += travel;
-            if t < t0 + s.stay_s {
-                let (p, yaw, pitch) = end(s, t - t0);
-                self.cam.pos = p.as_dvec3();
-                self.cam.yaw = yaw;
-                self.cam.pitch = pitch;
-                self.tour_title(i, false);
-                return;
-            }
-            t0 += s.stay_s;
-            from = end(s, s.stay_s);
+        if let Some((stop, travelling)) = tour::sample(
+            &self.cfg.tour, self.time0.elapsed().as_secs_f64(), self.cfg.ground.as_ref(), &mut self.cam,
+        ) {
+            self.tour_title(stop, travelling);
+            return;
         }
         // over: the camera is the user's
         self.tour_on = false;
@@ -891,7 +846,7 @@ impl App {
                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                         let ahead = self.cam.basis().z_axis;
                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                        live.heap(40, self.cam.pos.as_vec3() + flat * 7.0 + glam::Vec3::Y * 2.0);
+                        live.heap(40, self.cam.pos + flat.as_dvec3() * 7.0 + DVec3::Y * 2.0);
                     }
                 }
                 _ => self.change_world(code),
@@ -1915,13 +1870,13 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyB => {
                                     // throw the scene's sparks, if it
                                     // has any, six metres ahead
-                                    let ahead = self.cam.pos.as_vec3() + self.cam.basis().z_axis * 6.0;
+                                    let ahead = self.cam.pos + self.cam.basis().z_axis.as_dvec3() * 6.0;
                                     if let (Some(sparks), Some(swap)) =
                                         (self.cfg.effects.effect_named("sparks"), self.swap.as_mut())
                                     {
                                         swap.particles.burst(
                                             sparks,
-                                            [ahead.x as f64, ahead.y as f64, ahead.z as f64],
+                                            ahead.to_array(),
                                             1.0,
                                         );
                                     }
@@ -1929,7 +1884,7 @@ impl ApplicationHandler for App {
                                 KeyCode::KeyG => {
                                     // throw a body where the camera looks
                                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
-                                        let kind = live.throw(self.thrown, self.cam.pos.as_vec3(), self.cam.basis().z_axis);
+                                        let kind = live.throw(self.thrown, self.cam.pos, self.cam.basis().z_axis);
                                         self.thrown += 1;
                                         log::info!("thrown: {kind}");
                                     }
@@ -1939,7 +1894,7 @@ impl ApplicationHandler for App {
                                     if let Some(live) = self.live.as_mut().filter(|live| live.simulated()) {
                                         let ahead = self.cam.basis().z_axis;
                                         let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).normalize_or_zero();
-                                        live.heap(40, self.cam.pos.as_vec3() + flat * 7.0 + glam::Vec3::Y * 2.0);
+                                        live.heap(40, self.cam.pos + flat.as_dvec3() * 7.0 + DVec3::Y * 2.0);
                                         log::info!("a heap of 40 bodies, 7 m ahead");
                                     }
                                 }

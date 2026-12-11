@@ -761,7 +761,7 @@ mod tests {
             // (of each change that landed: on which frame, the slots of
             // its pieces' models, and whether it was the dig's own)
             let mut landed: Vec<(u32, Vec<usize>, bool)> = Vec::new();
-            live.breaker().unwrap().dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+            live.breaker().unwrap().dig(DVec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
             let (mut most, mut settled_by) = (0, None);
             // ten seconds of them
             for frame in 0..600u32 {
@@ -923,7 +923,7 @@ mod tests {
         live.simulate(scene_sim::simulation(&scene).unwrap(), Run::Apart, Vec3::Y, Vec3::ZERO);
         assert!(live.sim().is_none() && live.here().is_none() && live.simulated());
         let mut picture = Told::default();
-        live.breaker().unwrap().dig(Vec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
+        live.breaker().unwrap().dig(DVec3::new(505.0, 32.0, 505.0), 1.5, 6.0, 96);
         let (mut landed, mut shown, mut frames) = (0, 0, 0);
         let began = std::time::Instant::now();
         while (landed == 0 || shown == 0) && began.elapsed().as_secs() < 30 {

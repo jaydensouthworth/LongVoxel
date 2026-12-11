@@ -124,7 +124,7 @@ mod tests {
             [("fizz", 2.0), ("sparks", 2.0)]
         );
         let mut runtime = crate::scene_sim::simulation(&scene).unwrap();
-        let hit = glam::Vec3::new(500.0, 32.0, 500.0);
+        let hit = glam::DVec3::new(500.0, 32.0, 500.0);
         runtime.breaker.dig(hit, 2.0, 6.0, 40);
         for change in runtime.breaker.fallen(true) {
             change.apply(&mut runtime.sim.world);
