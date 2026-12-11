@@ -139,8 +139,10 @@ that go with how threads fall.
    A verified copy across filesystems took 23.56 ms. Both used zero idle
    region descriptors. A 2,048-region test spanning 524 km opened and
    recovered all sites under a 12-descriptor process limit. Legacy files
-   rebuild the index one page at a time. Game-state saves and structural edit costs on
-   large layers remain open. [File-backed scene data](docs/design/scene-and-entities.md).
+   rebuild the index one page at a time. The walking game can save a running
+   session. Saving live terrain changes, spawned bodies and fluid simulation
+   remains open, as does the cost of structural edits on large layers.
+   [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
    authored changes took 17.00 µs p99 and transient previews took 15.12 µs p99.
@@ -217,6 +219,11 @@ that go with how threads fall.
    with a concave opening and sloped timber occupies 170 bytes as an LVM.
    The yard test checks its material mapping, far representation and entity
    picking after rotation. See [the OBJ recipe](assets/scenes/yard-mesh/README.md).
+   In the editor, drop a VOX, OBJ or import recipe on the window, or enter a
+   source path in the asset palette. The editor builds and registers a project
+   model that survives removal of the original source. A window test imported
+   both the arch and the buttress, placed them, saved, removed the sources and
+   reopened the scene. [Import controls](docs/editor.md#importing-a-source-model).
    Press A in the inspector to choose an imported model. The preview follows
    the surface under the pointer and uses the model’s pivot. Both the arch
    and the buttress passed placement, cancellation, save, undo and redo in
@@ -385,7 +392,11 @@ poses between updates. The headless walking game ran the same eight inputs
 and 120 simulation ticks at host rates of 30, 60, 144, 250 and 1,000 Hz.
 Both the falling crate and player ended in the same poses. At 250 Hz the
 CPU p99 for a fixed update with a moving crate was 0.059 ms across 16
-fresh sessions. [Game loop and sample command](docs/game-loop.md).
+fresh sessions. The walking game also restores the fixed clock, queued
+inputs, character and authored rigid bodies. Fresh processes resumed once
+in mid-jump at tick 25 and once in floor contact at tick 56. At tick 120,
+each produced the same save bytes as the uninterrupted run, including at
+signed 2,000 km sites. [Game loop and sample command](docs/game-loop.md).
 
 **Graphics settings.** F2 opens project and player display settings in
 play and edit mode. Trace rate, adaptive fps target, presentation mode
@@ -418,6 +429,12 @@ upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-
   traversal variants lowered iteration counts but added 0.067 and 0.050 ms
   to matched median trace times, so both stayed out of the renderer.
   [Full-rate and quarter-rate comparison](tools/measure/README.md#full-rate-tracing-at-25601440).
+  Storing one shared material ID per eligible leaf removes 339.38 MB
+  of repeated IDs in the full Alpine cache scan. A 64 m meadow's actual
+  uploaded geometry fell from 24.48 to 22.85 MB. It kept the same depth
+  and albedo at every 1440p pixel. Full-rate GPU p99 stayed near 2.98 ms
+  there. The full flight exceeded the available device memory during this
+  comparison. [Geometry and frame timings](tools/measure/uniform-leaves.md).
   On one 1440p frame, a hardware query using 4 m boxes cost 0.635 ms
   above its device-local control. Replaying those bounds with the voxel
   tree in host memory saved 0.048 ms and reduced traversal from 22.8 to
