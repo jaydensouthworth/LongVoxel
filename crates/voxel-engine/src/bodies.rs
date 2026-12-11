@@ -15,6 +15,7 @@
 
 mod bounds;
 mod mesh;
+mod order;
 
 use crate::gpu::{Buffer, Gpu, Image};
 use anyhow::{Context, Result};
@@ -88,9 +89,9 @@ pub struct BodyInstance {
     pub rot: [f32; 4],
     /// Its centre of mass, metres from its grid's corner.
     pub com: [f32; 3],
-    /// A number below [`MAX_BODIES`] that is this body's and no other's
-    /// for as long as it is drawn: what is remembered of it from frame
-    /// to frame is kept under it.
+    /// Preferred lighting slot below [`MAX_BODIES`]. Keep it stable for
+    /// cache reuse. Visible instances sharing a slot get separate storage
+    /// during upload, with the nearest retaining its preference.
     pub slot: f32,
     /// A ball of its model that is not there: its middle and its radius,
     /// in the model's own voxels (radius 0: none).
@@ -140,6 +141,8 @@ pub struct BodyRenderer {
     /// By slot: where its body was (and which) when its light was last
     /// worked out, and in which frame.
     lit: Vec<(u64, u64)>,
+    order: order::DrawCache,
+    queue: order::Relight,
     frame: u64,
 }
 
@@ -436,6 +439,8 @@ impl BodyRenderer {
                 relight,
                 relit: [0; 2],
                 lit: vec![(u64::MAX, 0); MAX_BODIES],
+                order: order::DrawCache::default(),
+                queue: order::Relight::default(),
                 frame: 0,
             })
         }
@@ -490,6 +495,8 @@ impl BodyRenderer {
                 &[],
             );
         }
+        self.order.invalidate();
+        self.lit.fill((u64::MAX, 0));
         self.bounds.prefabs = table.dims.iter()
             .map(|dims| dims.map(|v| v * table.block as u32)).collect();
         gpu.destroy_buffer(std::mem::replace(&mut self.prefabs, fresh));
@@ -512,6 +519,7 @@ impl BodyRenderer {
         }
         // An unchanged pose and slot may now name different geometry.
         self.lit.fill((u64::MAX, 0));
+        self.order.invalidate();
         self.bounds.models = models.iter().map(|(dims, _)| *dims).collect();
         self.model_count = models.len();
         self.dyn_base = word;
@@ -541,6 +549,7 @@ impl BodyRenderer {
         if self.bounds.models.len() <= index {
             self.bounds.models.resize(index + 1, [0; 3]);
         }
+        self.order.invalidate();
         self.bounds.models[index] = dims;
         Ok(index as u32)
     }
@@ -579,60 +588,32 @@ impl BodyRenderer {
         // Nearest first (and, of more than there is room for, the
         // nearest): a body behind one drawn already has its pixels given
         // up before they are worked out (body.vert).
-        let mut sorted: Vec<BodyInstance>;
-        let bodies = if bodies.len() > 1 {
-            sorted = bodies.to_vec();
-            let d2 = |b: &BodyInstance| b.pos[0] * b.pos[0] + b.pos[1] * b.pos[1] + b.pos[2] * b.pos[2];
-            sorted.sort_unstable_by(|a, b| d2(a).total_cmp(&d2(b)));
-            &sorted[..]
-        } else {
-            bodies
-        };
-        let count = if self.model_count == 0 { 0 } else { bodies.len().min(MAX_BODIES) };
-        let size = std::mem::size_of::<BodyInstance>();
-        let Some(out) = self.insts.mapped_slice_mut() else { return 0 };
-        let first = parity * MAX_BODIES;
-        let instances: &mut [BodyInstance] =
-            bytemuck::cast_slice_mut(&mut out[first * size..(first + count) * size]);
-        instances.copy_from_slice(&bodies[..count]);
-
-        let nodes = self.bounds.build(&bodies[..count]);
-        self.bounds_count[parity] = nodes.len() as u32;
-        self.bounds_root[parity] = nodes.first().map(|n| (n.lo, n.hi));
-        if !nodes.is_empty() {
-            let start = parity * bounds::CAPACITY * size_of::<bounds::Node>();
-            let bytes = bytemuck::cast_slice(nodes);
-            self.bounds_buffer.mapped_slice_mut().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
+        let upload = self.order.update(bodies, &mut self.bounds, sun, parity);
+        let bodies = self.order.instances();
+        let count = bodies.len();
+        if upload {
+            let nodes = self.bounds.nodes();
+            self.bounds_count[parity] = nodes.len() as u32;
+            self.bounds_root[parity] = nodes.first().map(|n| (n.lo, n.hi));
+            if !nodes.is_empty() {
+                let start = parity * bounds::CAPACITY * size_of::<bounds::Node>();
+                let bytes = bytemuck::cast_slice(nodes);
+                self.bounds_buffer.mapped_slice_mut().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
+            }
+            if count > 0 {
+                let Some(out) = self.insts.mapped_slice_mut() else {
+                    self.order.invalidate();
+                    return 0;
+                };
+                let start = parity * MAX_BODIES * size_of::<BodyInstance>();
+                let bytes = bytemuck::cast_slice(bodies);
+                out[start..start + bytes.len()].copy_from_slice(bytes);
+            }
         }
 
-        self.bounds.assign_sun_candidates(instances, sun);
-
-        // whose light is worked out this frame: those that are not where
-        // they were lit, then those lit longest ago
         self.frame += 1;
         let frame = self.frame;
-        let mut list: Vec<(u64, u32)> = Vec::new();
-        for (i, b) in bodies[..count].iter().enumerate() {
-            let slot = b.slot as usize;
-            if slot >= MAX_BODIES {
-                continue;
-            }
-            let key = where_key(&cam, b);
-            let (was, when) = self.lit[slot];
-            let age = frame - when;
-            if was != key {
-                // (of those that have moved, the longest unlit first -
-                // one never lit before any: with more of them moving
-                // than a frame lights, the same ones were lit every
-                // frame and the rest never, and a blast's pieces flew
-                // black)
-                list.push(((1u64 << 62) + age.min(1 << 61), i as u32));
-            } else if age >= RELIGHT_EVERY {
-                list.push((age.min(1 << 61), i as u32));
-            }
-        }
-        list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        list.truncate(RELIGHT_MAX);
+        let list = self.queue.choose(bodies, &cam, &self.lit, frame);
         if let Some(out) = self.relight.mapped_slice_mut() {
             for (k, (_, i)) in list.iter().enumerate() {
                 let at = (parity * RELIGHT_MAX + k) * 4;

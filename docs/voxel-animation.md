@@ -2,6 +2,40 @@
 
 For direct rendering of skinned GLB files see [mesh actors](mesh-actors.md).
 
+## Moving object frame cost
+
+The renderer sorts compact distance keys and keeps the nearest 4,096
+moving voxel instances. Equal distances preserve submission order.
+Every admitted instance gets a unique lighting slot. If two entity IDs
+alias the same preferred slot the nearer object keeps it and the other
+gets an unused slot. Changed poses receive priority for the 24 lighting
+updates per frame. Within each priority group the oldest update comes
+first and distance breaks ties.
+
+An identical list of camera-relative instances reuses the previous
+bounding tree. The renderer tracks uploads for each of the two frame
+slots independently. A change to sun direction refreshes the shadow
+candidates. A model or prefab replacement invalidates cached geometry.
+The lighting queue continues to advance even while the viewport is paused.
+
+On a Ryzen 7 9800X3D core the CPU test measured the following microsecond
+costs for ordering, building bounds, finding shadow candidates and choosing
+lighting updates. The moving case changes one pose each frame. Each
+measurement includes 400 frames after 50 warmup frames. GPU work, writing
+the mapped buffers and simulation are outside the timer.
+
+| Voxel instances | Moving median | Moving p99 | Stationary median | Stationary p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.05 | 0.06 | 0.03 | 0.04 |
+| 128 | 11.84 | 13.24 | 1.40 | 1.43 |
+| 4,096 | 959.09 | 1,012.42 | 40.65 | 48.70 |
+
+Run `cargo test -p voxel-engine --lib bodies::order -- --ignored --nocapture --test-threads=1`
+to measure CPU preparation and the narrower distance sort and lighting
+queue check.
+
+## Voxel rigs
+
 Open the maintenance worker with `voxel --view --scene walker`. The actor wears an orange helmet, a cyan visor and a backpack. Its 16 articulated parts reuse 11 voxel grids. The scene has no physics simulation. The same body renderer draws its moving limbs, shadows and reflections.
 
 A scene’s `rig` table defines parts and clips. Each part names an existing `model`, including an imported voxel grid or a named member of a generated model set. The parent part precedes its children. The part’s `at` is the location of its joint in metres relative to the parent joint. A root joint is relative to the actor’s transform. `pivot` gives the joint’s position in the model grid, in voxels. Omitting it uses the original asset pivot. The optional rest rotation uses the ordinary scene rotation format.

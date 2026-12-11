@@ -31,6 +31,27 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    fn dimensions(&self, model: f32) -> Option<[u32; 3]> {
+        let id = model as usize;
+        if model != id as f32 {
+            return None;
+        }
+        let dims = if id >= PREFAB_BASE as usize {
+            self.prefabs.get(id - PREFAB_BASE as usize)
+        } else {
+            self.models.get(id)
+        };
+        dims.copied().filter(|d| d.iter().all(|&v| v != 0))
+    }
+
+    pub fn has_model(&self, model: f32) -> bool {
+        self.dimensions(model).is_some()
+    }
+
     /// Zero skips the shader query, a positive value identifies the only possible
     /// caster, and -1 selects the complete tree. Expanding the candidate boxes
     /// by the receiver's bounds tests the entire receiver in one sunlight ray.
@@ -79,13 +100,7 @@ impl Bounds {
         self.leaves.clear();
         self.nodes.clear();
         for (i, b) in bodies.iter().enumerate() {
-            let id = b.model as usize;
-            let dims = if id >= PREFAB_BASE as usize {
-                self.prefabs.get(id - PREFAB_BASE as usize)
-            } else {
-                self.models.get(id)
-            };
-            let Some(dims) = dims.filter(|d| d.iter().all(|&v| v != 0)) else {
+            let Some(dims) = self.dimensions(b.model) else {
                 continue;
             };
             let half = Vec3::from_array(dims.map(|n| n as f32 * (0.5 * crate::VOXEL_SIZE_M)));
