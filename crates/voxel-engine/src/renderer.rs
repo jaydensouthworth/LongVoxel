@@ -348,7 +348,8 @@ pub struct TraceRenderer {
     pub light_samples: u32,
 }
 
-/// The resolve pass's work groups: wide and flat. In flight the stage
+/// The resolve pass's work groups have even dimensions so every group
+/// contains whole 2x2 quads (resolve.comp). In flight the stage
 /// takes 0.54 ms with 32x4, 64x2 or 128x1, 0.56-0.58 with 32x8 and 16x8,
 /// 0.60 and more with 16x16 or larger - and 0.91 with 8x4. (The shapes of
 /// the hold and shade passes make no difference that can be measured.)
