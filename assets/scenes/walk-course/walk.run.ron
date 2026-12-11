@@ -1,0 +1,13 @@
+(
+    duration_ms: 2000,
+    input: [
+        (tick: 1, action: move_forward, down: true),
+        (tick: 10, action: jump, down: true),
+        (tick: 11, action: jump, down: false),
+        (tick: 31, action: fast, down: true),
+        (tick: 61, action: fast, down: false),
+        (tick: 61, action: move_forward, down: false),
+        (tick: 76, action: move_right, down: true),
+        (tick: 91, action: move_right, down: false),
+    ],
+)
