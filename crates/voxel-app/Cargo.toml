@@ -30,8 +30,5 @@ raw-window-handle = "0.6"
 mimalloc = { version = "0.1", default-features = false }
 ab_glyph = "0.2"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_Threading"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

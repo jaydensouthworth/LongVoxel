@@ -1787,7 +1787,6 @@ dependencies = [
  "voxel-engine",
  "voxel-scene",
  "voxel-sim",
- "windows-sys 0.61.2",
  "winit",
 ]
 
@@ -1838,6 +1837,7 @@ dependencies = [
  "voxel-ecs",
  "voxel-engine",
  "voxel-sim",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

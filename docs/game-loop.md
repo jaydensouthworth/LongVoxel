@@ -25,6 +25,47 @@ The default policy allows four fixed updates per frame. A hitch executes up to t
 
 `set_paused(true)` freezes the clock and its interpolation phase. `step_once` consumes one tick of input and shows the resulting pose. Resuming includes only the elapsed time the host supplies after the pause. A failed callback or physics step puts the loop in `State::Failed` so a partial update cannot be replayed. Call `stop` to join the worker, discard Play changes and collect the changed voxel bounds for a renderer. Dropping the loop also restores the scene.
 
+## Save game-owned state
+
+Use `GameLoop::start_saveable` when the game needs checkpoints. It computes the authored scene fingerprint once, before Play. A game that always starts fresh can keep using `start`. The ownership boundary is explicit. The game supplies its data, including any runtime entities it wants to restore. The engine captures the fixed clock, pause and interpolation phase, pending commands in submission order, and edits to the Play voxel layer.
+
+```rust
+use serde::{Deserialize, Serialize};
+use voxel_scene::game::{Checkpoint, GameLoop, GameState, TimePolicy};
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Order { Research(u32), Dispatch { fleet: u64, to: [i64; 3] } }
+
+#[derive(Serialize, Deserialize)]
+struct Campaign { fleets: Vec<u64>, technology: u32 }
+
+impl GameState for Campaign {
+    type Command = Order;
+    const ID: &'static str = "studio:sector";
+    const VERSION: u32 = 1;
+}
+
+// In a scene with no simulation plugins, between presentation frames.
+let policy = TimePolicy::default();
+let mut game = GameLoop::start_saveable(&mut scene, policy)?;
+game.command_at(20, Order::Research(31))?;
+let save = game.checkpoint(Campaign { fleets: vec![17], technology: 1 })?;
+save.write(&path)?;
+game.stop()?;
+
+let loaded = Checkpoint::<Campaign>::load(&path)?;
+let recovered = loaded.recovered;
+let (mut game, campaign) = loaded.value.resume(&mut scene, policy)?;
+```
+
+- The checkpoint owns its data. A host can move a snapshot with thread-safe game data onto a worker for `write`. Serialize writes to a given slot in game order. The file layer locks generation rotation, writes a complete sibling, then atomically replaces the destination. Repeating the same save keeps the preceding distinct generation available.
+- Use a unique stable game ID and a positive schema version. When advancing the version, implement `GameState::migrate` to decode older state. Keep command representations backward compatible for pending orders. Use `validate` for game rules such as rejecting orders to a missing fleet. The reader rejects a foreign game or future schema. A scene fingerprint mismatch or clock policy mismatch prevents resuming.
+- `load` returns the preceding verified generation when the latest is missing or its checksum fails. Inspect `recovered` to tell the player. Terrain pages are verified when first accessed. If a later read reports `SessionVoxelRead`, stop the affected session and use `slot::Loaded::<Checkpoint<Campaign>>::previous` to try the preceding generation. A game can also inspect the scene name and clock before committing to Play.
+- For long journeys, call `game.spill_terrain()?` between frames to move dirty Play voxels onto private temporary storage. Clean pages use the scene's page budget. The spill performs synchronous compression and disk I/O, so schedule it during a transition. Earlier snapshots retain their own pages and remain writable after Play stops.
+- With simulation plugins, use `start_saveable_with` to register them, include their checkpoints in the game state and restore them with `resume_with`. The callback can take owned data from the state before the worker starts. The runtime checks the restored step against the saved clock. A simulation requires its own continuation data.
+
+The [checkpoint tests](../crates/voxel-scene/tests/checkpoint.rs) exercise these operations with a space strategy campaign, a signed terrain edit at 2,000 km and a simulated scene. The walking host keeps its original file formats through the lower-level `voxel_scene::game::slot` adapter.
+
 ## Run the authored example
 
 The headless walking game uses the character controller and the scene physics system. The authored run moves, jumps and sprints while a crate falls onto the stone floor. Each input names a one-based simulation tick, an existing gameplay action and its down or up transition. The host advances presentation time without sleeping.

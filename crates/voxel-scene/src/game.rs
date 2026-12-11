@@ -1,6 +1,9 @@
 //! Host-driven gameplay on a scene's fixed simulation clock.
+mod checkpoint;
+pub mod slot;
 use crate::{Scene, SimMode, Simulation};
 use anyhow::{ensure, Result};
+pub use checkpoint::{Checkpoint, GameState};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use voxel_sim::runner::Snapshot;
 
@@ -67,6 +70,28 @@ pub struct GameClock<C> {
 }
 
 impl<C> GameClock<C> {
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.dt.is_finite()
+                && self.dt > 0.
+                && self.rate > 0
+                && self.rate == (HZ_SCALE / self.dt).round() as u64
+                && self.limit > 0,
+            "invalid saved clock rate or catch-up budget"
+        );
+        ensure!(
+            u128::from(self.phase) < TICK
+                && self.tick < u64::MAX
+                && self.commands.keys().all(|t| *t > self.tick),
+            "invalid saved clock phase or command tick"
+        );
+        Ok(())
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = (u64, &C)> {
         self.commands
             .iter()
@@ -86,6 +111,7 @@ pub struct GameLoop<'a, C> {
     state: State,
     show_current: bool,
     stopped: bool,
+    save: Option<Box<(u64, crate::SessionEdits)>>,
 }
 
 impl<'a, C> GameLoop<'a, C> {
@@ -132,6 +158,7 @@ impl<'a, C> GameLoop<'a, C> {
             state: State::Running,
             show_current: true,
             stopped: false,
+            save: None,
         })
     }
 
@@ -182,12 +209,7 @@ impl<'a, C> GameLoop<'a, C> {
                 && self.limit == saved.limit,
             "save uses a different fixed clock policy"
         );
-        ensure!(
-            u128::from(saved.phase) < TICK
-                && saved.tick < u64::MAX
-                && saved.commands.keys().all(|t| *t > saved.tick),
-            "invalid saved clock phase or command tick"
-        );
+        saved.validate()?;
         ensure!(
             self.snapshot.as_ref().is_none_or(|s| s.step == saved.tick),
             "saved clock and restored simulation steps differ"
