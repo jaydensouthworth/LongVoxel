@@ -303,7 +303,10 @@ fresh sessions. [Game loop and sample command](docs/game-loop.md).
 
 **Graphics settings.** F2 opens project and player display settings in
 play and edit mode. Trace rate, adaptive fps target, presentation mode
-and fullscreen can be changed while the scene runs. Benchmarks use the
+and fullscreen can be changed while the scene runs. The interactive and
+headless renderers start with the same authored camera. At 640×400 the
+walker’s helmet and jacket covered the same 5,591 pixels in both at 36°,
+and the same 1,771 pixels at 60°. Benchmarks use the
 project defaults and command-line overrides. [Graphics controls](docs/editor.md#graphics-settings).
 
 ## Standing goals of the engine not yet met
