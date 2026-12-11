@@ -5,16 +5,13 @@
     role: Scene,
     layers: [File("../yard/yard.scene.ron")],
     defs: {
-        "layer": {
-            "imported-props": (is: Placed(by: List)),
-        },
         "model": {
             "yard:arch": (from: File("models/arch.lvm")),
         },
     },
     entities: [
         (id: "imported.arch", name: "stone and oak arch", parts: {
-            "Placed": (layer: "imported-props", model: "yard:arch"),
+            "Placed": (layer: "props", model: "yard:arch"),
             "Transform": (at: (511.0, 32.0, 506.0)),
         }),
     ],

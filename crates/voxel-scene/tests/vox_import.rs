@@ -94,6 +94,7 @@ fn original_vox_matches_lvm_near_voxels_and_far_silhouette() -> Result<()> {
     let hit = scene
         .pick_placed_at([origin[0] + 1, origin[1] + 8, origin[2] + 9])?
         .unwrap();
+    assert_eq!(hit.layer, "props");
     assert_eq!(hit.id, IdText("imported.arch".into()).id()?);
     fs::remove_dir_all(dir)?;
     Ok(())
