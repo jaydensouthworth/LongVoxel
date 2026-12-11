@@ -288,7 +288,7 @@ pub(super) struct Drag {
 }
 
 pub(super) struct PosePreview {
-    before: voxel_scene::change::TransformPreview,
+    pub(super) before: voxel_scene::change::TransformPreview,
     pose: WorldTransform,
 }
 
@@ -548,6 +548,13 @@ impl Editor {
 
     pub fn release_drag(&mut self, scene: &mut Scene) -> Result<bool> {
         let drag = self.drag.take();
+        if let Some(drag) = drag {
+            if self.selected_id() == Some(drag.id) && self.drag_preview.as_ref().is_some_and(|p| p.pose == drag.pose()) {
+                self.picture = None;
+                self.commit_displayed_pose(scene, drag.tool)?;
+                return Ok(true);
+            }
+        }
         let restored = self.restore_drag_preview(scene)?;
         let Some(drag) = drag else { return Ok(restored) };
         self.picture = None;

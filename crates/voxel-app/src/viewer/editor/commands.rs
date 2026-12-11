@@ -171,10 +171,14 @@ impl Editor {
 
     fn apply_entry(&mut self, scene: &mut Scene, change: Change, selection: Option<SelectionChange>) -> Result<()> {
         let inverse = scene.apply(change)?;
-        self.history.undo.push(Entry { change: inverse, selection });
+        self.remember_inverse(inverse, selection);
+        Ok(())
+    }
+
+    fn remember_inverse(&mut self, change: Change, selection: Option<SelectionChange>) {
+        self.history.undo.push(Entry { change, selection });
         self.history.redo.clear();
         self.status(None);
-        Ok(())
     }
 
     fn restore_selection(&mut self, scene: &Scene, id: Option<Id>) -> Result<()> {
@@ -248,6 +252,15 @@ impl Editor {
         }
         self.refresh(scene, None)?;
         Ok(true)
+    }
+
+    pub(super) fn commit_displayed_pose(&mut self, scene: &mut Scene, tool: Tool) -> Result<()> {
+        let field = match tool { Tool::Move => "at", Tool::Rotate => "rot", Tool::Scale => "scale" };
+        let preview = self.drag_preview.as_ref().context("no displayed pose")?;
+        let inverse = preview.before.commit_field(scene, field)?;
+        self.drag_preview = None;
+        self.remember_inverse(inverse, None);
+        self.refresh(scene, None)
     }
 
     pub(super) fn commit_pose(

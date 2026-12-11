@@ -52,6 +52,7 @@ fn only_component(left: &Option<(usize, Was)>, right: &Option<(usize, Was)>, kin
 pub struct TransformPreview {
     id: Id,
     before: Option<Fields>,
+    had_transform: bool,
 }
 
 impl TransformPreview {
@@ -62,22 +63,45 @@ impl TransformPreview {
         let live = &mut scene.stack.live.over.entities;
         let current = live.get(&name).and_then(|r| r.parts.get(Transform::NAME)).cloned();
         if current == self.before { return Ok(()); }
-        let replace = |scene: &mut Scene, fields: Option<&Fields>| {
-            if let Some(fields) = fields {
-                *scene.stack.live.over.entities.entry(&name).parts.entry(Transform::NAME) = fields.clone();
-            } else {
-                scene.no_longer_live(&name, Transform::NAME);
-            }
-        };
-        replace(scene, self.before.as_ref());
+        Self::replace_live(scene, &name, self.before.as_ref());
         let resolved = scene.stack.resolve_component(&scene.stage, row, Transform::NAME);
         let result = match resolved {
             Some(fields) if !scene.stack.has_cli_field_overrides() => scene.refresh_transform(row, fields),
             _ => scene.restage(),
         };
-        if result.is_err() { replace(scene, current.as_ref()); }
+        if result.is_err() { Self::replace_live(scene, &name, current.as_ref()); }
         result
     }
+
+    fn replace_live(scene: &mut Scene, name: &str, fields: Option<&Fields>) {
+        if let Some(fields) = fields {
+            *scene.stack.live.over.entities.entry(name).parts.entry(Transform::NAME) = fields.clone();
+        } else {
+            scene.no_longer_live(name, Transform::NAME);
+        }
+    }
+
+    /// Author the displayed field and return its undo. Keep the displayed
+    /// geometry in place while the transaction captures the pre-gesture row.
+    pub fn commit_field(&self, scene: &mut Scene, field: &str) -> Result<Change> {
+        let name = scene.id_text(self.id).context("preview entity is missing")?.clone();
+        let current = scene.stack.live.over.entities.get(&name.0)
+            .and_then(|r| r.parts.get(Transform::NAME)).context("no live transform to commit")?.clone();
+        let value = current.get(field)
+            .with_context(|| format!("no displayed Transform field {field:?}"))?.to_owned();
+        let target = Target::Entity(name.clone());
+        let kind = Transform::NAME.to_owned();
+        let change = if self.had_transform {
+            Change::Set { target, kind, field: field.to_owned(), value: Some(value) }
+        } else {
+            Change::SetPart { target, kind, fields: Some(current.clone()) }
+        };
+        Self::replace_live(scene, &name.0, self.before.as_ref());
+        let result = scene.apply(change);
+        if result.is_err() { Self::replace_live(scene, &name.0, Some(&current)); }
+        result
+    }
+
 }
 
 impl Scene {
@@ -86,7 +110,7 @@ impl Scene {
         let name = self.id_text(id).context("preview entity is missing")?;
         let before = self.stack.live.over.entities.get(&name.0)
             .and_then(|r| r.parts.get(Transform::NAME)).cloned();
-        Ok(TransformPreview { id, before })
+        Ok(TransformPreview { id, before, had_transform: self.typed::<Transform>(id).is_some() })
     }
 
     fn refresh_transform(&mut self, row: usize, fields: Fields) -> Result<()> {
@@ -94,7 +118,11 @@ impl Scene {
             let pose: Transform = fields.to().with_context(|| {
                 format!("the entity {:?}, its Transform", self.stage.entities[row].id.0)
             })?;
-            self.update_part(row, &pose, &Fields::of(&pose)?)?;
+            if self.typed::<Transform>(self.stage.id(row)).as_deref() != Some(&pose) {
+                self.update_part(row, &pose, &Fields::of(&pose)?)?;
+            } else {
+                self.inspection_revision = self.inspection_revision.wrapping_add(1);
+            }
             *self.stage.entities[row].parts.entry(Transform::NAME) = fields;
         }
         Ok(())

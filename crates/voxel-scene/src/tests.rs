@@ -1100,6 +1100,23 @@ fn closing_a_pose_preview_preserves_authored_rows_and_existing_live_components()
     assert_eq!(target_text(&scene), baseline);
     assert!(scene.save()?.is_empty());
 
+    let preview = scene.begin_transform_preview(post)?;
+    scene.set(post, &pose)?;
+    let effect_revision = scene.effects_version();
+    scene.take_placement_boxes();
+    assert!(preview.commit_field(&mut scene, "missing").is_err());
+    assert_eq!(*scene.typed::<Transform>(post).unwrap(), pose);
+    let undo = preview.commit_field(&mut scene, "at")?;
+    assert_eq!(scene.effects_version(), effect_revision);
+    assert!(scene.take_placement_boxes().is_empty());
+    assert_eq!(*scene.typed::<Transform>(post).unwrap(), pose);
+    let redo = scene.apply(undo)?;
+    assert_eq!(*scene.typed::<Transform>(post).unwrap(), live);
+    assert_eq!(scene.typed::<View>(post).unwrap().fov_deg, 43.);
+    assert_eq!(target_text(&scene), baseline);
+    scene.apply(redo)?;
+    assert_eq!(*scene.typed::<Transform>(post).unwrap(), pose);
+
     let id = IdText("empty-preview-target".into());
     let empty = id.id()?;
     scene.apply(Change::Add(Record::new(&id.0, "Empty")))?;
@@ -1108,6 +1125,14 @@ fn closing_a_pose_preview_preserves_authored_rows_and_existing_live_components()
     scene.set(empty, &pose)?;
     preview.restore(&mut scene)?;
     assert!(scene.typed::<Transform>(empty).is_none());
+    let preview = scene.begin_transform_preview(empty)?;
+    scene.set(empty, &pose)?;
+    let undo = preview.commit_field(&mut scene, "at")?;
+    assert_eq!(*scene.typed::<Transform>(empty).unwrap(), pose);
+    let redo = scene.apply(undo)?;
+    assert!(scene.typed::<Transform>(empty).is_none());
+    scene.apply(redo)?;
+    assert_eq!(*scene.typed::<Transform>(empty).unwrap(), pose);
     Ok(())
 }
 
