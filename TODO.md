@@ -127,8 +127,8 @@ that go with how threads fall.
 
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
-   listed by stable id in the scene's ECS world. Alpine’s authored content now loads from files. Mirror authored entities into the simulation,
-   and persist placed assets, voxel edits and game state. The acceptance
+   listed by stable id in the scene's ECS world. Alpine's authored content
+   now loads from files. Mirror authored entities into the simulation and persist placed assets, voxel edits and game state. The acceptance
    scene is Alpine opened through the same engine API as the yard.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Alpine's instance blocks are 1 m and its
@@ -154,10 +154,14 @@ navigation and graphics settings.
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** Fullscreen, a quarter of
-  the image traced each frame: 215 fps 1% low. The governor holds 280 by
-  tracing an eighth or a sixteenth while the camera moves (the default).
-  Ten blasts in view: 253-262.
+- **250 fps 1% low at 1440p at the best picture.** On the RTX 2080 Super
+  and Ryzen 7 9800X3D, four alternating fullscreen flights of the file-backed
+  Alpine build (`e6b9ad9`, streaming and simulation enabled, 12 s) gave
+  **304 / 304 fps** 1% lows with the default governor and **223 / 213 fps**
+  at fixed quarter trace rate. The governor used a sixteenth for 75% and
+  83% of measured frames, and an eighth for the rest. Fixed-quarter p99
+  frame times were **4.48 / 4.70 ms**, above the 4.00 ms budget. The earlier
+  ten-blast governor test measured 253–262 fps at the 1% low.
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made
