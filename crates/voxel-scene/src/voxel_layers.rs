@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use std::{path::Path, sync::Arc};
 use voxel_engine::source::Prefab;
 use voxel_engine::place::VoxelModel;
+use voxel_engine::material::MaterialRegistry;
 use voxel_engine::place::Composed;
 
 struct Placed<'a> {
@@ -17,14 +18,18 @@ struct Placed<'a> {
     with: Box<RawValue>,
 }
 
+fn read_model(path: &Path, palette: &MaterialRegistry) -> Result<VoxelModel> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening model {}", path.display()))?;
+    let budget = voxel_engine::world::memory_left().and_then(|(free, _)| usize::try_from(free).ok()).unwrap_or(isize::MAX as usize);
+    VoxelModel::read_lvm(file, palette, budget).with_context(|| format!("decoding model {}", path.display()))
+}
+
 impl ModelRef {
     pub(crate) fn resolve(&self, reg: &Registry, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
         match self {
             Self::Made { by, with } => reg.make_models(by, with, build),
             Self::File(path) => {
-                let file = std::fs::File::open(path).with_context(|| format!("opening model {}", path.display()))?;
-                let model = VoxelModel::read_lvm(file, build.materials, isize::MAX as usize)
-                    .with_context(|| format!("decoding model {}", path.display()))?.with_block(build.block)?;
+                let model = read_model(path, build.materials)?.with_block(build.block)?;
                 Ok(vec![(String::new(), Arc::new(model))])
             }
         }
@@ -70,7 +75,7 @@ impl Stage {
 
     /// The order of placement layers and their models fixes prefab indices.
     /// Read and hash parameters through the same types their builders use.
-    pub(crate) fn hash_placements(&self, reg: &Registry, hash: &mut KeyHasher) -> Result<()> {
+    pub(crate) fn hash_placements(&self, reg: &Registry, palette: &voxel_engine::material::MaterialRegistry, hash: &mut KeyHasher) -> Result<()> {
         let include_code = |hash: &mut KeyHasher, name: &str| -> Result<()> {
             let pack = reg
                 .packs
@@ -99,7 +104,9 @@ impl Stage {
                         hash.u64((maker.key)(&with)?);
                     }
                     ModelRef::File(path) => {
-                        hash.bytes(&std::fs::read(&path).with_context(|| format!("reading rule model {}", path.display()))?);
+                        let grid = read_model(&path, palette)?;
+                        hash.value(&grid.grid().size);
+                        hash.bytes(grid.voxels());
                     }
                 }
             }
