@@ -107,6 +107,16 @@ was written for.)
   which is all its file's - twenty crates of its own oak let fall, and
   where they lie six seconds on (`yard_bodies.png`).
 
+The committed scene golden was captured at `6a6c072`, after the fix for
+painted materials in fully occupied voxel blocks. All four Alpine variants
+kept their previous far-tree hashes and near normals. Their near node and
+material hashes changed. Edited near and far trees matched fresh builds
+at 300 m and 6 km, and all 21 yard bodies were asleep after the drop.
+Against `6a7a0d6`, mean RGB differences were 0.0460/255 on the plain Alpine
+still, 0.0222/255 with effects and 0.0454/255 in flight. The yard still
+and body drop differed by 0.2526 and 0.2054/255 respectively. Their
+packed world also changed. The captured workspace ran 369 tests.
+
 ## Alpine fullscreen frame-time profile
 
 On 2026-12-11, revision `783fcc6` ran the authored Alpine scene on an
