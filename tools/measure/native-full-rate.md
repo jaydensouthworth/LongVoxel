@@ -394,3 +394,51 @@ rate's p99.9 wall intervals were 9.40 and 9.37 ms. Its previous clusters
 of 15–18 ms spikes did not recur in this pair. This comparison spans
 several changes and sessions, so it cannot attribute the difference to
 one patch. Physical display performance remains unmeasured here.
+
+### Specializing reconstruction for each sparse rate
+
+At each rate the resolve pass looks up a different set of neighbours.
+The viewer now builds separate Vulkan pipelines for quarter, eighth and
+sixteenth, both with and without reflections of moving bodies. Full and
+half continue to share a pipeline. Changing the adaptive rate selects a
+pipeline that is already built.
+
+These flights used the same 1440p Alpine setup as the previous section,
+including effects, simulation and streaming. The control used the
+renderer at `74cae2e`. The test used the renderer at `995fafc`. Both
+executables matched 34 independently compiled shader modules. Each
+viewer exited successfully. The private compositor still returned 139
+during shutdown. The rows are in run order and cover 40 seconds apiece,
+apart from the final two 12-second checks. The wall p99 includes all
+measured frames, with the 1% low computed before rounding.
+
+| Rate | Frames | Avg FPS | Resolve median ms | Trace p99 ms | GPU p99 ms | Wall p99 ms | 1% low FPS | Over 4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eighth control | 16,620 | 415.5 | 0.596 | 1.741 | 3.147 | 3.8470 | 259.94 | 0.55% |
+| Quarter control | 12,908 | 322.7 | 0.521 | 2.283 | 3.744 | 4.5635 | 219.13 | 6.40% |
+| Quarter | 13,018 | 325.4 | 0.491 | 2.299 | 3.704 | 4.5324 | 220.63 | 5.97% |
+| Eighth | 17,182 | 429.5 | 0.534 | 1.750 | 3.096 | 3.8103 | 262.45 | 0.39% |
+| Eighth | 17,135 | 428.4 | 0.535 | 1.752 | 3.075 | 3.7905 | 263.82 | 0.36% |
+| Quarter | 13,012 | 325.3 | 0.494 | 2.289 | 3.699 | 4.5440 | 220.07 | 5.76% |
+| Quarter control | 12,879 | 321.9 | 0.524 | 2.291 | 3.720 | 4.5551 | 219.53 | 6.17% |
+| Eighth control | 16,495 | 412.4 | 0.601 | 1.751 | 3.160 | 3.8926 | 256.90 | 0.60% |
+| Adaptive | 21,250 | 531.2 | 0.485 | 1.032 | 2.265 | 3.0654 | 326.22 | 0.05% |
+| Full | 6,417 | 160.4 | 0.487 | 6.230 | 7.991 | 8.5837 | 116.50 | 100.00% |
+| Full | 6,407 | 160.2 | 0.486 | 6.273 | 8.107 | 8.6572 | 115.51 | 100.00% |
+| Adaptive | 21,240 | 531.0 | 0.486 | 1.030 | 2.266 | 3.0650 | 326.26 | 0.04% |
+| Quarter 12 s | 3,868 | 322.3 | 0.474 | 2.316 | 3.737 | 4.5353 | 220.49 | 5.74% |
+| Quarter 12 s | 3,859 | 321.5 | 0.475 | 2.343 | 3.786 | 4.5368 | 220.42 | 6.22% |
+
+Fixed eighth passed the whole-flight floor twice. From 12 to 16
+seconds its wall p99 was 4.12 and 4.02 ms, down from 4.17 ms in both
+controls. The heaviest four seconds still exceed budget. Adaptive
+targeted 280 FPS, tracing a sixteenth in 93% and 94% of frames and an
+eighth in the rest. Full and quarter remain below target.
+
+On 25 paired debug-albedo captures covering 22,543,462 pixels, the
+moving Alpine, ground and lake views differed by at most 1/255 per
+channel. The 1440p eighth-rate frames matched exactly. Repeated captures
+of the same build showed larger differences at small stationary sizes,
+including up to 15/255 in the 513×289 yard at sixteenth. These runs
+predate the fix for recovery rays at small sizes. They also predate
+persistent pipeline caching.
