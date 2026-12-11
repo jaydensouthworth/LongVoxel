@@ -1772,10 +1772,22 @@ dependencies = [
  "raw-window-handle",
  "rayon",
  "serde",
+ "voxel-audio",
  "voxel-engine",
  "voxel-scene",
  "voxel-sim",
  "winit",
+]
+
+[[package]]
+name = "voxel-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "libloading",
+ "log",
 ]
 
 [[package]]
@@ -1809,6 +1821,7 @@ dependencies = [
  "log",
  "ron",
  "serde",
+ "voxel-audio",
  "voxel-ecs",
  "voxel-engine",
  "voxel-sim",

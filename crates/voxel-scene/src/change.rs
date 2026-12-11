@@ -559,7 +559,7 @@ impl Scene {
         let live_was = self.stack.live.over.entities.get(&name).cloned();
         *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
         let home = self.reg.part_kind(T::NAME).map(|k| k.home);
-        if !had || home == Some(crate::Home::Sim) || T::NAME == crate::kinds::Placed::NAME {
+        if !had || home == Some(crate::Home::Sim) || T::NAME == crate::kinds::Placed::NAME || T::NAME == crate::audio::AudioEmitter::NAME {
             return self.restage().inspect_err(|_| {
                 let live = &mut self.stack.live.over.entities;
                 match live_was {
@@ -581,7 +581,7 @@ impl Scene {
     fn update_part<T: Part>(&mut self, row: usize, part: &T, fields: &Fields) -> Result<()> {
         let id = self.stage.id(row);
         let moves_hand = T::NAME == Transform::NAME && self.hand_targets.contains(&id);
-        let check_pose = T::NAME == Transform::NAME && (self.session_state.active() || moves_hand);
+        let check_pose = T::NAME == Transform::NAME && (self.session_state.active() || moves_hand || !self.audio.is_empty());
         let previous_pose = check_pose.then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
         let moved = self.stage.set_part(row, T::NAME, &fields)?;
         let mut costs: BTreeSet<Cost> = self.reg.part_kind(T::NAME).map(|kind| kind.cost).into_iter().collect();
@@ -594,15 +594,18 @@ impl Scene {
             }
         }
         let changes = (|| -> Result<_> {
+            let audio = costs.contains(&Cost::Audio).then(|| crate::audio::sources(&self.stage)).transpose()?;
             let plan = if moves_hand { self.plan_moved(&moved)? } else { None };
             if check_pose && self.session_state.active() && costs.contains(&Cost::Sim) {
                 self.session_state.sync(&self.stage)?;
             }
-            Ok(plan)
+            Ok((plan, audio))
         })();
         match changes {
-            Ok(Some(plan)) => self.publish_placements(plan),
-            Ok(None) => {}
+            Ok((plan, audio)) => {
+                if let Some(plan) = plan { self.publish_placements(plan); }
+                if let Some(sources) = audio { self.set_audio(sources); }
+            }
             Err(error) => {
                 *self.stage.entities[row].parts.entry(T::NAME) = previous_pose.expect("checked pose");
                 self.stage.set_part(row, T::NAME, &Fields::default())?;

@@ -154,6 +154,7 @@ pub struct Scene {
     roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
     pub(crate) effects: Effects,
+    pub(crate) audio: Arc<[voxel_audio::Source]>,
     lamps: Vec<voxel_engine::local_light::PointLight>,
     materials_version: u64,
     lamp_version: u64,
@@ -190,6 +191,7 @@ pub(crate) struct Derived {
     roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
     effects: Effects,
+    audio: Vec<voxel_audio::Source>,
     lamps: Vec<voxel_engine::local_light::PointLight>,
     emitters: Vec<Option<IdText>>,
     notes: Vec<Note>,
@@ -396,6 +398,7 @@ impl Scene {
             roles: made.roles,
             materials: made.materials,
             effects: made.effects,
+            audio: made.audio.into(),
             lamps: made.lamps,
             emitters: made.emitters,
             effects_version: 1,
@@ -458,6 +461,7 @@ impl Scene {
             roles,
             materials,
             effects: made.effects,
+            audio: crate::audio::sources(stage)?,
             lamps: made.lamps,
             emitters: made.emitters,
             notes,
@@ -608,6 +612,7 @@ impl Scene {
             self.lamps = made.lamps;
             self.lamp_version = self.lamp_version.wrapping_add(1);
         }
+        self.set_audio(made.audio);
         self.effects = made.effects;
         self.emitters = made.emitters;
         self.new_env(made.env);
@@ -976,6 +981,14 @@ impl Scene {
     /// rows make (`effects.rs`).
     pub fn effects(&self) -> &Effects {
         &self.effects
+    }
+
+    /// Active spatial sources. The same allocation is retained until the authored
+    /// audio changes, so silent frames need no audio scan or asset loading.
+    pub fn audio(&self) -> &Arc<[voxel_audio::Source]> { &self.audio }
+
+    pub(crate) fn set_audio(&mut self, sources: Vec<voxel_audio::Source>) {
+        if self.audio.as_ref() != sources { self.audio = sources.into(); }
     }
 
     /// Enabled local lights in absolute world metres, and a revision that
