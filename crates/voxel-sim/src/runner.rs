@@ -7,10 +7,9 @@
 //! Whatever the application wants of the simulation it sends as a job,
 //! run on the simulation's thread before its next step.
 
-use crate::app::Sim;
+use crate::app::{Sim, Time};
 use crate::physics::{PhysStats, Pose};
 use crate::ecs::World;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,18 +17,8 @@ use std::time::{Duration, Instant};
 pub struct BodyPose {
     /// The same from step to step for the same body.
     pub id: u32,
-    /// Which thing of the scene it is: that thing's id
-    /// ([`voxel_ecs::id::Id`]) - what its file, a save and whatever is
-    /// said to the simulation about it call it by. Not `id` above, which
-    /// is the body's slot in this world, used again once the body is
-    /// gone, and what the renderer's slots and the contacts' keys are
-    /// made of. 0: no thing of a scene's - the body is of the
-    /// simulation's own making (a piece broken off, something thrown
-    /// in); no thing's id is 0.
-    ///
-    /// Every body says 0 as yet: none is made from a scene's entity
-    /// until a scene's things are mirrored into the simulation by id
-    /// (docs/design/scene-and-entities.md, step 8).
+    /// Stable scene entity ID, or zero for a body with no ID component.
+    /// All rendered pieces of a soft body carry their owner's scene ID.
     pub scene: u64,
     /// Which of the library's models it is.
     pub model: u32,
@@ -103,79 +92,179 @@ pub struct SnapshotOut(pub Snapshot);
 
 type Job = Box<dyn FnOnce(&mut World) + Send>;
 
+enum Request {
+    Job(Job),
+    Pause(bool),
+    Step(mpsc::SyncSender<Arc<Snapshot>>),
+    Stop,
+}
+
+/// Owns the simulation worker and its latest published snapshot.
 pub struct SimHandle {
-    jobs: mpsc::Sender<Job>,
+    requests: mpsc::Sender<Request>,
     out: Arc<Mutex<Arc<Snapshot>>>,
-    stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SimHandle {
     /// Start stepping `sim` in real time.
-    pub fn spawn(mut sim: Sim) -> Self {
-        let (jobs, inbox) = mpsc::channel::<Job>();
+    pub fn spawn(sim: Sim) -> Self {
+        Self::start(sim, false)
+    }
+
+    /// Publish the initial world at its current step, and run subsequent
+    /// edits on its thread. Only step_once or resuming advances its clock.
+    pub fn spawn_paused(sim: Sim) -> Self {
+        Self::start(sim, true)
+    }
+
+    fn start(mut sim: Sim, mut paused: bool) -> Self {
+        let (requests, inbox) = mpsc::channel::<Request>();
         let out = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
-        let stop = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
-        let (out2, stop2, paused2) = (out.clone(), stop.clone(), paused.clone());
-        sim.world.insert_resource(RealTime);
+        let published = out.clone();
+        if !sim.world.has_resource::<SnapshotOut>() {
+            sim.world.insert_resource(SnapshotOut::default());
+        }
+        let (ready, initialized) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("simulation".into())
             .spawn(move || {
+                if paused {
+                    sim.world.remove_resource::<RealTime>();
+                    hurry(&mut sim, false);
+                    sim.extract();
+                    publish(&sim, None, &published);
+                    let _ = ready.send(());
+                } else {
+                    sim.world.insert_resource(RealTime);
+                }
                 let dt = Duration::from_secs_f32(sim.dt());
                 let mut due = Instant::now();
-                while !stop2.load(Ordering::Relaxed) {
-                    for job in inbox.try_iter() {
-                        job(&mut sim.world);
+                loop {
+                    // A running world takes jobs before its next tick. A
+                    // paused world wakes for edits, and costs nothing idle.
+                    let first = if paused { inbox.recv().ok() } else { None };
+                    if paused && first.is_none() {
+                        return;
                     }
-                    if !paused2.load(Ordering::Relaxed) {
-                        // (more than a step late: the next follows this
-                        // one at once, and what is shown of the gas need
-                        // not be made for this one - `gas::GasHurry`)
-                        if sim.world.has_resource::<crate::gas::GasHurry>() {
-                            sim.world.insert_resource(crate::gas::GasHurry(Instant::now().saturating_duration_since(due) > dt));
+                    let mut changed = false;
+                    for request in first.into_iter().chain(inbox.try_iter()) {
+                        match request {
+                            Request::Job(job) => {
+                                job(&mut sim.world);
+                                changed = true;
+                            }
+                            Request::Pause(on) if paused != on => {
+                                paused = on;
+                                if on {
+                                    sim.world.remove_resource::<RealTime>();
+                                    hurry(&mut sim, false);
+                                    changed = true;
+                                } else {
+                                    sim.world.insert_resource(RealTime);
+                                    due = Instant::now();
+                                }
+                            }
+                            Request::Pause(_) => {}
+                            Request::Step(reply) => {
+                                if !paused {
+                                    sim.world.remove_resource::<RealTime>();
+                                    paused = true;
+                                }
+                                hurry(&mut sim, false);
+                                sim.world.apply_deferred();
+                                sim.step();
+                                let snap = publish(&sim, None, &published);
+                                let _ = reply.send(snap);
+                                changed = false;
+                            }
+                            Request::Stop => return,
                         }
-                        sim.step();
-                        let mut snap = sim.world.resource::<SnapshotOut>().0.clone();
-                        snap.at = Some(due);
-                        *out2.lock().unwrap() = Arc::new(snap);
                     }
+
+                    if paused {
+                        if changed {
+                            sim.extract();
+                            publish(&sim, None, &published);
+                        }
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if now < due {
+                        std::thread::park_timeout(due - now);
+                        continue;
+                    }
+                    hurry(&mut sim, now.saturating_duration_since(due) > dt);
+                    sim.step();
+                    publish(&sim, Some(due), &published);
                     due += dt;
                     let now = Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
-                    } else if now - due > 4 * dt {
-                        // too far behind to catch up: simulated time
-                        // slips, the steps stay whole
+                    if now.saturating_duration_since(due) > 4 * dt {
                         due = now;
                     }
                 }
             })
             .expect("simulation thread");
-        Self { jobs, out, stop, paused, thread: Some(thread) }
+        if paused {
+            initialized.recv().expect("simulation stopped before its initial snapshot");
+        }
+        Self { requests, out, thread: Some(thread) }
     }
 
-    /// Have `job` run on the simulation's world before its next step.
+    /// Order a world change before the next simulation step. While paused
+    /// the updated snapshot is published as soon as queued edits finish.
     pub fn send(&self, job: impl FnOnce(&mut World) + Send + 'static) {
-        let _ = self.jobs.send(Box::new(job));
+        let _ = self.requests.send(Request::Job(Box::new(job)));
     }
 
-    /// The last finished step.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.out.lock().unwrap().clone()
     }
 
     pub fn set_paused(&self, on: bool) {
-        self.paused.store(on, Ordering::Relaxed);
+        let _ = self.requests.send(Request::Pause(on));
+        self.wake();
     }
+
+    /// Apply preceding jobs, run one fixed step, then stay paused. The
+    /// returned snapshot is that step's final pose, ready to inspect.
+    pub fn step_once(&self) -> anyhow::Result<Arc<Snapshot>> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.requests.send(Request::Step(reply)).map_err(|_| anyhow::anyhow!("simulation thread has stopped"))?;
+        self.wake();
+        Ok(result.recv()?)
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+}
+
+fn hurry(sim: &mut Sim, on: bool) {
+    if sim.world.has_resource::<crate::gas::GasHurry>() {
+        sim.world.resource_mut::<crate::gas::GasHurry>().0 = on;
+    }
+}
+
+fn publish(sim: &Sim, at: Option<Instant>, out: &Mutex<Arc<Snapshot>>) -> Arc<Snapshot> {
+    let mut snapshot = sim.world.resource::<SnapshotOut>().0.clone();
+    let time = sim.world.resource::<Time>();
+    snapshot.step = time.step;
+    snapshot.dt = time.dt;
+    snapshot.at = at;
+    let snapshot = Arc::new(snapshot);
+    *out.lock().unwrap() = snapshot.clone();
+    snapshot
 }
 
 impl Drop for SimHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let _ = self.requests.send(Request::Stop);
+        self.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

@@ -1848,6 +1848,7 @@ fn extract(world: &mut World) {
     let (shapes, poses, prevs, sleeps) =
         (world.read::<RigidBody>(), world.read::<Pose>(), world.read::<PrevPose>(), world.read::<Sleep>());
     let soaks = world.read::<Soak>();
+    let ids = world.try_read::<voxel_ecs::id::Id>();
     // (liquid on the move may stand in the air between the eye and a
     // body that is dry)
     let loose = world.has_resource::<crate::fluid::Flow>() && world.resource::<crate::fluid::Flow>().awake() > 0;
@@ -1860,8 +1861,7 @@ fn extract(world: &mut World) {
         let (Some(pose), Some(prev), Some(sleep)) = (poses.get(e), prevs.get(e), sleeps.get(e)) else { continue };
         snap.bodies.push(BodyPose {
             id: e.index,
-            // (no body is a scene's thing yet: `BodyPose::scene`)
-            scene: 0,
+            scene: ids.as_ref().and_then(|ids| ids.get(e)).map_or(0, |id| id.0),
             model: body.model,
             prev: prev.0,
             cur: *pose,
