@@ -184,14 +184,12 @@ impl VoxelModel {
 
     /// Resample a uniform scale at voxel centres and scale the authored pivot.
     pub fn scaled(&self, scale: f32) -> Result<Self> {
+        let grid = self.grid().scaled(scale)?;
         let factor = f64::from(scale);
-        ensure!(factor.is_finite() && factor > 0., "model scale must be finite and positive");
-        let size = self.size.map(|n| (n as f64 * factor).round().max(1.));
-        ensure!(size.iter().all(|&n| n <= f64::from(u32::MAX)), "scaled model dimensions exceed grid coordinates");
-        Self::try_from_fn(size.map(|n| n as u32), self.block, |x, y, z| {
+        Self::try_from_fn(grid.size, self.block, |x, y, z| {
             let local = [x, y, z].map(|v| ((f64::from(v) + 0.5) / factor).floor() as i64);
             self.at([0, 1, 2].map(|a| local[a].min(self.size[a] - 1)))
-        })?.with_pivot(self.pivot.map(|x| x * factor))
+        })?.with_pivot(grid.pivot)
     }
 
     /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.
@@ -265,15 +263,9 @@ impl VoxelModel {
     pub fn rotated(&self, turn: AxisRotation) -> Result<Self> {
         let axes = turn.axes();
         let source = axes.map(|a| a.unsigned_abs() as usize - 1);
-        let size = source.map(|a| self.size[a]);
-        let pivot = std::array::from_fn(|i| {
-            let p = self.pivot[source[i]];
-            if axes[i] < 0 {
-                size[i] as f64 - p
-            } else {
-                p
-            }
-        });
+        let grid = self.grid().turned(axes);
+        let size = grid.size.map(i64::from);
+        let pivot = grid.pivot;
         let strides = [1, self.size[0], self.size[0] * self.size[1]];
         let stride = std::array::from_fn::<_, 3, _>(|i| strides[source[i]] * i64::from(axes[i].signum()));
         let first: i64 = (0..3).filter(|&i| axes[i] < 0).map(|i| (size[i] - 1) * strides[source[i]]).sum();

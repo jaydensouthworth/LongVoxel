@@ -345,6 +345,11 @@ impl Hand {
         }
     }
 
+    pub(crate) fn source_grid(&self, id: Id) -> Option<voxel_engine::source::PrefabGrid> {
+        let item = self.instances.get(&id.0)?;
+        self.assets.original.get(&item.variant.asset).map(|model| model.grid())
+    }
+
     pub(crate) fn selected_bounds(&self, id: Id) -> Option<VoxelBox> {
         self.instances.get(&id.0).map(|item| item.bounds)
     }
