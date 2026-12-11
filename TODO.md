@@ -226,8 +226,9 @@ that go with how threads fall.
    at ±2,000 km recovers both exact voxels and their empty neighbours
    in the detailed tree after reopening and remapping the material ID.
    A 321×181 Vulkan close-up of each reopened voxel also matches the
-   origin's silhouette pixel for pixel. From 0.5 m away, the centred
-   view changes 364 pixels. Stepping one voxel sideways changes 399
+   origin's silhouette pixel for pixel. All five Vulkan distance checks
+   passed with the default material layout and again with optional
+   two-material leaves. From 0.5 m away, the centred view changes 364 pixels. Stepping one voxel sideways changes 399
    pixels and clears the centre ray at all three sites.
    Guided tours retain fractional
    positions while walking and interpolating between distant stops.
@@ -443,7 +444,10 @@ building run now survives a fresh-process round trip from the origin to
 open and 50 bytes on first inspection of the distant platform. Collision
 restored the 2.125 m eye height on the platform and the 1.125 m eye
 height in the excavated floor. After 144 ticks the resumed and
-uninterrupted games wrote identical checkpoints. The interactive editor
+uninterrupted games wrote identical checkpoints. Core-only walking saves
+retain their original bytes across changes to Alpine's terrain generator.
+Scenes that use the changed generator reject their older checkpoints.
+The interactive editor
 can use the same session layer and still needs checkpoint controls.
 [Game loop and sample command](docs/game-loop.md).
 
