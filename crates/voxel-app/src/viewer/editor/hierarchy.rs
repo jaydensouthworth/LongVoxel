@@ -1,5 +1,5 @@
 //! Paged access to the composed stage. Only the visible rows are copied into the panel.
-mod light;
+mod field;
 use super::*;
 use voxel_scene::{Stage, Target};
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -36,7 +36,8 @@ pub(super) struct Browser {
     lines: Vec<Line>,
     query: Option<String>,
     missing_id: bool,
-    light: Option<light::Draft>,
+    draft: Option<field::Draft>,
+    preview: Option<bool>,
 }
 
 fn row_of(scene: &Scene, id: Id) -> Option<usize> {
@@ -70,7 +71,8 @@ impl Browser {
             lines: Vec::with_capacity(ROWS),
             query: None,
             missing_id: false,
-            light: None,
+            draft: None,
+            preview: None,
         }
     }
 
@@ -144,6 +146,7 @@ impl Browser {
         }
         let i = parts.iter().position(|(k, _)| k == kind).unwrap_or(0);
         let next = (i as isize + direction).rem_euclid(parts.len() as isize) as usize;
+        self.preview = None;
         kind.clone_from(&parts[next].0);
         self.offset = 0;
         self.revision = None;
@@ -201,6 +204,7 @@ impl Browser {
                         .map_or_else(String::new, |p| p.0.clone());
                     self.offset = 0;
                 }
+                self.preview = (kind == "View" && stage.in_use(row)).then(|| self.preview.unwrap_or(false));
                 let fields = scene
                     .get(&Target::Entity(rec.id.clone()), kind)
                     .unwrap_or_default();
@@ -227,8 +231,8 @@ impl Browser {
             size,
             scale,
         };
-        if let Some(light) = &self.light {
-            light.draw(&mut p, &self.heading);
+        if let Some(draft) = &self.draft {
+            draft.draw(&mut p, &self.heading);
             return p;
         }
         match &self.page {
@@ -297,19 +301,24 @@ impl Browser {
                         y,
                         15.,
                         &line.value,
-                        if kind == "Light" { LINK } else { LIGHT },
+                        if matches!(kind.as_str(), "Light" | "View") { LINK } else { LIGHT },
                     );
                 }
             }
         }
-        if matches!(&self.page, Page::Parts {kind,..} if kind == "Light") {
-            p.text(
-                15.,
-                215.,
-                14.,
-                notice.unwrap_or("Click a value to edit"),
-                LINK,
-            );
+        if matches!(&self.page, Page::Parts {kind,..} if matches!(kind.as_str(), "Light" | "View")) {
+            if matches!(&self.page, Page::Parts {kind,..} if kind == "View") {
+                if let Some(note) = notice { p.column(15., 359., 181., 14., note, LINK); }
+                p.text(15., 215., 14., "Click a value to edit", LINK);
+                let (text, colour) = match self.preview {
+                    Some(true) => ("V  Return to editor", LINK),
+                    Some(false) => ("V  Preview camera", LINK),
+                    None => ("Inactive camera", MUTED),
+                };
+                p.text(227., 215., 14., text, colour);
+            } else {
+                p.text(15., 215., 14., notice.unwrap_or("Click a value to edit"), LINK);
+            }
         } else if self.total > 0 {
             let end = (self.offset + self.page_size()).min(self.total);
             p.text(
@@ -331,6 +340,14 @@ impl Browser {
 }
 
 impl Editor {
+    pub fn preview_view(&self) -> Option<Id> {
+        let b = self.browser.as_ref()?;
+        match &b.page {
+            Page::Parts { owner, kind } if b.preview == Some(true) && kind == "View" => Some(*owner),
+            _ => None,
+        }
+    }
+
     pub(super) fn refresh_browser(&mut self, scene: &Scene) {
         let Some(b) = &mut self.browser else { return };
         if b.revision == Some(scene.inspection_revision()) {
@@ -411,7 +428,7 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return false;
         };
-        if b.light.is_some() {
+        if b.draft.is_some() {
             return true;
         }
         b.scroll(delta);
@@ -472,6 +489,10 @@ impl Editor {
         };
         let page = b.page_size() as isize;
         match code {
+            KeyCode::KeyV if matches!(&b.page, Page::Parts {kind,..} if kind == "View") => {
+                b.preview = b.preview.map(|on| !on);
+                self.picture = None;
+            }
             KeyCode::Home => b.scroll(isize::MIN),
             KeyCode::End => b.scroll(isize::MAX),
             KeyCode::PageDown => b.scroll(page),
@@ -559,6 +580,11 @@ impl Editor {
             }
             return Ok(false);
         };
+        if y >= 206. && x >= 211. && matches!(&b.page, Page::Parts {kind,..} if kind == "View") {
+            b.preview = b.preview.map(|on| !on);
+            self.picture = None;
+            return Ok(true);
+        }
         if y >= 206. && x >= 205. {
             let step = b.page_size() as isize;
             b.scroll(if x < 300. { -step } else { step });
@@ -594,11 +620,11 @@ impl Editor {
                     }
                 }
                 Page::Parts { owner, ref kind } => {
-                    if kind == "Light"
+                    if matches!(kind.as_str(), "Light" | "View")
                         && (FIELD_Y..FIELD_Y + FIELD_H * b.lines.len() as f64).contains(&y)
                     {
                         let field = &b.lines[((y - FIELD_Y) / FIELD_H) as usize];
-                        b.light = light::Draft::open(scene, owner, &field.label);
+                        b.draft = field::Draft::open(scene, owner, kind, &field.label);
                         self.picture = None;
                     } else if y < 29. && x >= 252. {
                         self.close_browser();
@@ -797,9 +823,92 @@ mod tests {
     fn draft_field(editor: &mut Editor, scene: &mut Scene, index: usize, text: &str) -> Result<()> {
         click(editor, scene, 201., FIELD_Y + index as f64 * FIELD_H + 4.)?;
         assert_eq!(
-            editor.light_key(scene, KeyCode::Digit1, Some(text), ModifiersState::empty()),
+            editor.field_key(scene, KeyCode::Digit1, Some(text), ModifiersState::empty()),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_fields_preview_the_composed_view_and_persist_independent_layer_opinions() -> Result<()> {
+        use crate::viewer::camera::CameraPreview;
+        const PLAIN: ModifiersState = ModifiersState::empty();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/camera-preview.layer.ron");
+        let original = fs::read(&base)?;
+        let dir = std::env::temp_dir().join(format!("lv-view-fields-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let top = dir.join("camera.scene.ron");
+        let lower = dir.join("production.layer.ron");
+        fs::write(&lower, format!(r#"(format:1,name:"Production",role:Layer,layers:[File({base:?})])"#))?;
+        fs::write(&top, r#"(format:1,name:"Camera",role:Scene,layers:[File("production.layer.ron")])"#)?;
+        let open = || Scene::read(&top, &Registry::core(), &Overrides::default());
+        let mut scene = open()?;
+        let mut editor = Editor::default();
+        editor.toggle(true);
+        let row = scene.stage().row("shot").unwrap();
+        editor.select_row(&scene, None, row)?;
+        let owner = scene.stage().id(row);
+        editor.show_browser(&scene, Browser::new(Page::Parts { owner, kind: "View".into() }));
+        click(&mut editor, &scene, 282., 215.)?;
+        assert_eq!(editor.preview_view(), Some(owner));
+        let mut preview = CameraPreview::default();
+        let mut spawn = scene.start().fov_deg.to_radians();
+        let mut camera = Camera { pos: DVec3::new(-70., 7., 21.), yaw: 2., pitch: 0.3, fov_y: spawn };
+        let free = camera;
+        preview.update(&scene, editor.preview_view(), &mut camera, &mut spawn)?;
+        assert_eq!(camera.pos.to_array(), [24., 9.1, 32.]);
+        assert!(camera.yaw.abs() < 1e-5);
+        assert_eq!(camera.fov_y, 55f32.to_radians());
+        assert_eq!(preview.environment(&scene).exposure, 0.5);
+        for (name, input) in [("fov_deg", "28"), ("exposure", "3")] {
+            let index = editor.browser.as_ref().unwrap().lines.iter().position(|l| l.label == name).unwrap();
+            draft_field(&mut editor, &mut scene, index, input)?;
+            assert_eq!(editor.field_key(&mut scene, KeyCode::Enter, None, PLAIN), Some(true));
+        }
+        preview.update(&scene, editor.preview_view(), &mut camera, &mut spawn)?;
+        assert_eq!(camera.fov_y, 28f32.to_radians());
+        assert_eq!(preview.environment(&scene).exposure, 3.);
+        assert_eq!(scene.env().exposure, 1.);
+        editor.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?;
+        preview.update(&scene, editor.preview_view(), &mut camera, &mut spawn)?;
+        assert_eq!(preview.environment(&scene).exposure, 0.5);
+        assert_eq!(camera.fov_y, 28f32.to_radians());
+        editor.key(&mut scene, KeyCode::KeyY, ModifiersState::CONTROL)?;
+        let index = editor.browser.as_ref().unwrap().lines.iter().position(|l| l.label == "fov_deg").unwrap();
+        for invalid in ["0", "180", "1e-45", "NaN"] {
+            draft_field(&mut editor, &mut scene, index, invalid)?;
+            assert_eq!(editor.field_key(&mut scene, KeyCode::Enter, None, PLAIN), Some(false));
+            assert!(editor.cancel_field());
+        }
+        editor.key(&mut scene, KeyCode::KeyS, ModifiersState::CONTROL)?;
+        assert_eq!(fs::read(&base)?, original);
+        let saved = fs::read_to_string(&top)?;
+        assert!(saved.contains("shot") && !saved.contains("Transform") && !saved.contains("Spawn"));
+        let reopened = open()?;
+        assert_eq!(reopened.view("shot")?.unwrap().fov_deg, 28.);
+        assert_eq!(reopened.typed::<voxel_scene::kinds::View>(owner).unwrap().exposure, 3.);
+        let stronger = scene.stack().target();
+        let weaker = scene.stack().layers().iter().position(|l| l.path == lower).unwrap();
+        scene.set_target(weaker)?;
+        draft_field(&mut editor, &mut scene, index, "45")?;
+        assert_eq!(editor.field_key(&mut scene, KeyCode::Enter, None, PLAIN), Some(true));
+        editor.key(&mut scene, KeyCode::KeyS, ModifiersState::CONTROL)?;
+        assert!(fs::read_to_string(&lower)?.contains("45.0"));
+        assert_eq!(fs::read_to_string(&top)?, saved);
+        assert_eq!(open()?.view("shot")?.unwrap().fov_deg, 28.);
+        scene.set_target(stronger)?;
+        editor.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?;
+        editor.key(&mut scene, KeyCode::KeyS, ModifiersState::CONTROL)?;
+        assert!(!fs::read_to_string(&lower)?.contains("45.0"));
+        editor.browse_key(&scene, KeyCode::KeyV, PLAIN);
+        preview.update(&scene, editor.preview_view(), &mut camera, &mut spawn)?;
+        assert_eq!((camera.pos, camera.yaw, camera.pitch, camera.fov_y), (free.pos, free.yaw, free.pitch, free.fov_y));
+        assert_eq!(preview.environment(&scene).exposure, 1.);
+        scene.apply(Change::Set {target: Target::Entity(IdText("start".into())), kind:"View".into(), field:"fov_deg".into(), value:Some(raw("40.0")?)})?;
+        preview.update(&scene, None, &mut camera, &mut spawn)?;
+        assert_eq!(camera.fov_y, 40f32.to_radians());
+        assert_eq!(camera.pos, free.pos);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -833,7 +942,7 @@ mod tests {
         for (index, text) in [(0, "#3366FF"), (1, "90"), (2, "18.5")] {
             draft_field(&mut e, &mut scene, index, text)?;
             assert_eq!(
-                e.light_key(&mut scene, KeyCode::Enter, None, plain),
+                e.field_key(&mut scene, KeyCode::Enter, None, plain),
                 Some(true)
             );
         }
@@ -843,20 +952,20 @@ mod tests {
         assert!(edited.color[2] == 1. && (edited.color[0] - 0.03310477).abs() < 1e-6);
         assert_eq!(scene.local_lights().0, version + 3);
         draft_field(&mut e, &mut scene, 1, "5")?;
-        e.light_key(&mut scene, KeyCode::Escape, None, plain);
+        e.field_key(&mut scene, KeyCode::Escape, None, plain);
         assert_eq!(scene.local_lights().1[0], edited);
         draft_field(&mut e, &mut scene, 2, "-2")?;
         assert_eq!(
-            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            e.field_key(&mut scene, KeyCode::Enter, None, plain),
             Some(false)
         );
-        e.light_key(&mut scene, KeyCode::KeyA, None, control);
-        e.light_key(&mut scene, KeyCode::Digit0, Some("0"), plain);
+        e.field_key(&mut scene, KeyCode::KeyA, None, control);
+        e.field_key(&mut scene, KeyCode::Digit0, Some("0"), plain);
         assert_eq!(
-            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            e.field_key(&mut scene, KeyCode::Enter, None, plain),
             Some(false)
         );
-        assert!(e.cancel_light_field());
+        assert!(e.cancel_field());
         assert_eq!(scene.local_lights().0, version + 3);
         for _ in 0..3 {
             assert!(e.key(&mut scene, KeyCode::KeyZ, control)?);
@@ -881,7 +990,7 @@ mod tests {
         scene.set_target(lower)?;
         draft_field(&mut e, &mut scene, 1, "30")?;
         assert_eq!(
-            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            e.field_key(&mut scene, KeyCode::Enter, None, plain),
             Some(true)
         );
         assert!(e.notice.as_ref().unwrap().contains("stronger"));
@@ -898,19 +1007,19 @@ mod tests {
         draft_field(&mut e, &mut scene, 0, "1,2,3")?;
         scene.set_target(lower)?;
         assert_eq!(
-            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            e.field_key(&mut scene, KeyCode::Enter, None, plain),
             Some(false)
         );
         assert_eq!(e.selected_id(), Some(lamp));
-        assert!(e.cancel_light_field());
+        assert!(e.cancel_field());
         scene.set_target(top)?;
         // Even individually finite values cannot overflow the submitted light colour.
         draft_field(&mut e, &mut scene, 0, "3e38,0,0")?;
         assert_eq!(
-            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            e.field_key(&mut scene, KeyCode::Enter, None, plain),
             Some(false)
         );
-        assert!(e.cancel_light_field());
+        assert!(e.cancel_field());
         assert_eq!(scene.local_lights().1[0], edited);
         assert!(scene.save()?.is_empty());
         fs::remove_dir_all(dir)?;
@@ -971,7 +1080,7 @@ mod tests {
             draft_field(&mut editor, &mut scene, 1, "15.25")?;
             let tick = Instant::now();
             assert_eq!(
-                editor.light_key(&mut scene, KeyCode::Enter, None, ModifiersState::empty()),
+                editor.field_key(&mut scene, KeyCode::Enter, None, ModifiersState::empty()),
                 Some(true)
             );
             assert_eq!(scene.local_lights().1[0].intensity, 15.25);

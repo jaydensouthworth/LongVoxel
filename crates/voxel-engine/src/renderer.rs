@@ -1241,6 +1241,14 @@ impl TraceRenderer {
         self.world_dirty = true;
     }
 
+    /// A camera cut or lens change makes the previous screen projection unusable.
+    /// Image layouts, frame-slot parity and world lighting stay on the normal frame sequence.
+    pub fn discard_camera_history(&mut self) {
+        self.last = None;
+        self.dry_frames = 0;
+        self.note_world_changed();
+    }
+
     /// Tell the renderer that the content of the voxels `lo..=hi` has been
     /// changed (dug, built on, a liquid run through it - not merely drawn
     /// at another level of detail). For a third of a second's frames what
@@ -1528,8 +1536,8 @@ impl TraceRenderer {
                 self.height as f32,
             ],
             misc: [
-                // 0 only on the very first frame (it means "no history")
-                if self.frame_index == 0 { 0.0 } else { ((self.frame_index - 1) % 0xFFFF + 1) as f32 },
+                // A new view has no screen history on its first frame.
+                if self.frame_index == 0 || self.last.is_none() { 0.0 } else { ((self.frame_index - 1) % 0xFFFF + 1) as f32 },
                 self.world.root_size_vox,
                 setup.lod_bias,
                 setup.debug,
