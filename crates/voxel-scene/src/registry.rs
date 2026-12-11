@@ -354,6 +354,7 @@ type ModelMaker = Arc<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn P
 pub struct Registry {
     pub(crate) packs: BTreeMap<&'static str, CodeInfo>,
     pub(crate) parts: BTreeMap<&'static str, Kind>,
+    pub(crate) sim_parts: BTreeMap<&'static str, Arc<crate::mirror::Adapter>>,
     pub(crate) defs: BTreeMap<&'static str, Kind>,
     /// The order parts were registered in: the order an entity's are
     /// given to it in.
