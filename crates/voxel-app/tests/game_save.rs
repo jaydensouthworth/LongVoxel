@@ -214,3 +214,230 @@ fn static_walk_restores_and_rejects_changed_ground_or_unsupported_systems() {
     let yard = root.join("assets/scenes/yard/yard.scene.ron");
     rejected(&["--scene", yard.to_str().unwrap(), "--game", recipe, "--game-save", &slot], "walking save v1 does not support");
 }
+
+fn checkpoint(slot: &str, milliseconds: &str) {
+    let scene = course().join("walk-course.scene.ron");
+    let recipe = course().join("walk.run.ron");
+    ok(&[
+        "--scene",
+        scene.to_str().unwrap(),
+        "--game",
+        recipe.to_str().unwrap(),
+        "--game-for-ms",
+        milliseconds,
+        "--game-save",
+        slot,
+    ]);
+}
+
+fn inspect(slot: &str, tick: u64, recovery: Option<&str>) {
+    let out = engine(&["--game-load", slot, "--game-for-ms", "0"]);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(&format!("Game restored tick {tick},")),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr.contains("from previous generation"),
+        recovery.is_some(),
+        "{stderr}"
+    );
+    if let Some(reason) = recovery {
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+fn damage(path: &str) {
+    let mut data = fs::read(path).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn missing_and_checksum_failed_latest_recover_and_rotate_exactly() {
+    for (missing, reason) in [
+        (false, "checksum mismatch"),
+        (true, "latest generation is missing"),
+    ] {
+        let tmp = Files::new();
+        let slot = tmp.name("slot");
+        let previous = tmp.name("slot.previous");
+        checkpoint(&slot, "417");
+        let first = fs::read(&slot).unwrap();
+        assert!(!Path::new(&previous).exists());
+        checkpoint(&slot, "941");
+        let previous_bytes = fs::read(&previous).unwrap();
+        assert!(previous_bytes.ends_with(&first));
+        inspect(&slot, 56, None);
+        ok(&[
+            "--game-load",
+            &slot,
+            "--game-for-ms",
+            "0",
+            "--game-save",
+            &slot,
+        ]);
+        assert_eq!(fs::read(&previous).unwrap(), previous_bytes);
+        if missing {
+            fs::remove_file(&slot).unwrap();
+        } else {
+            damage(&slot);
+        }
+        inspect(&slot, 25, Some(reason));
+        let out = engine(&[
+            "--game-load",
+            &slot,
+            "--game-for-ms",
+            "87",
+            "--game-save",
+            &slot,
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("from previous generation"));
+        let direct = tmp.name("direct");
+        checkpoint(&direct, "504");
+        assert_eq!(fs::read(&slot).unwrap(), fs::read(&direct).unwrap());
+        assert_eq!(fs::read(&previous).unwrap(), previous_bytes);
+        inspect(&slot, 30, None);
+        checkpoint(&slot, "941");
+        fs::remove_file(&slot).unwrap();
+        inspect(&slot, 30, Some("latest generation is missing"));
+    }
+}
+
+#[test]
+fn unsupported_and_unrelated_generations_are_preserved() {
+    let tmp = Files::new();
+    let slot = tmp.name("course");
+    let previous = tmp.name("course.previous");
+    let other = tmp.name("other");
+    checkpoint(&slot, "417");
+    checkpoint(&slot, "941");
+    checkpoint(&other, "504");
+    let good = fs::read(&slot).unwrap();
+    let recovery = fs::read(&previous).unwrap();
+    let replace = [
+        "--game-load",
+        &other,
+        "--game-for-ms",
+        "0",
+        "--game-save",
+        &slot,
+    ];
+    let mut future = good.clone();
+    future[8] = 93;
+    for (data, why) in [
+        (&future[..], "unsupported walking save version 93"),
+        (&b"unrelated file"[..], "another kind of file"),
+    ] {
+        fs::write(&slot, data).unwrap();
+        rejected(&["--game-load", &slot], why);
+        rejected(&replace, why);
+        assert_eq!(fs::read(&slot).unwrap(), data);
+        assert_eq!(fs::read(&previous).unwrap(), recovery);
+    }
+
+    // A real v1 primary, another slot's recovery, and a future recovery file
+    // are all protected, including when latest has gone missing.
+    checkpoint(&other, "941");
+    let mut future_recovery = recovery.clone();
+    future_recovery[8] = 77;
+    for (data, why) in [
+        (good.clone(), "another kind of file"),
+        (
+            fs::read(tmp.name("other.previous")).unwrap(),
+            "belongs to a different game slot",
+        ),
+        (future_recovery, "unsupported walking recovery version 77"),
+    ] {
+        fs::write(&slot, &good).unwrap();
+        fs::write(&previous, &data).unwrap();
+        inspect(&slot, 56, None);
+        rejected(&replace, why);
+        assert_eq!(fs::read(&slot).unwrap(), good);
+        fs::remove_file(&slot).unwrap();
+        rejected(&["--game-load", &slot], why);
+        rejected(&replace, why);
+        assert!(!Path::new(&slot).exists());
+        assert_eq!(fs::read(&previous).unwrap(), data);
+    }
+    fs::write(&slot, &good).unwrap();
+    fs::write(&previous, recovery).unwrap();
+    damage(&slot);
+    damage(&previous);
+    rejected(&["--game-load", &slot], "previous generation");
+    rejected(&replace, "no usable previous generation");
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_symlinks_protect_their_targets_and_long_filenames_rotate() {
+    let tmp = Files::new();
+    let slot = tmp.name(&"x".repeat(255));
+    let other = tmp.name("other");
+    let recovery = tmp.name("other.previous");
+    checkpoint(&slot, "417");
+    checkpoint(&slot, "941");
+    fs::remove_file(&slot).unwrap();
+    inspect(&slot, 25, Some("latest generation is missing"));
+    checkpoint(&other, "417");
+    let bytes = fs::read(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &recovery).unwrap();
+    rejected(
+        &[
+            "--game-load",
+            &slot,
+            "--game-for-ms",
+            "0",
+            "--game-save",
+            &other,
+        ],
+        "not a regular save file",
+    );
+    assert_eq!(fs::read(&other).unwrap(), bytes);
+    assert!(fs::symlink_metadata(&recovery).unwrap().is_symlink());
+}
+
+#[test]
+fn concurrent_writers_publish_two_complete_generations() {
+    let tmp = Files::new();
+    let first = tmp.name("airborne");
+    let second = tmp.name("grounded");
+    let slot = tmp.name("slot");
+    checkpoint(&first, "417");
+    checkpoint(&second, "941");
+    checkpoint(&slot, "504");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for source in [&first, &second] {
+            let (barrier, slot) = (&barrier, &slot);
+            scope.spawn(move || {
+                barrier.wait();
+                ok(&[
+                    "--game-load",
+                    source,
+                    "--game-for-ms",
+                    "0",
+                    "--game-save",
+                    slot,
+                ]);
+            });
+        }
+    });
+    let latest = fs::read(&slot).unwrap();
+    let (latest_tick, previous_tick) = if latest == fs::read(&first).unwrap() {
+        (25, 56)
+    } else {
+        assert_eq!(latest, fs::read(&second).unwrap());
+        (56, 25)
+    };
+    inspect(&slot, latest_tick, None);
+    fs::remove_file(&slot).unwrap();
+    inspect(&slot, previous_tick, Some("latest generation is missing"));
+}

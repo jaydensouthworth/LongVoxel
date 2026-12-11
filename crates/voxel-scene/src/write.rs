@@ -247,7 +247,14 @@ fn replace_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let name = path.file_name().ok_or_else(|| anyhow!("{} is no file's name", path.display()))?;
     let (beside, mut file) = loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".{}.{}.{n}.writing", name.to_string_lossy(), std::process::id()));
+        // A checkpoint's own basename can already fill the filesystem limit.
+        // The exclusive create protects a short temporary name across processes.
+        let tmp = if durable {
+            path.with_file_name(format!(".lv-checkpoint.{}.{n}.writing", std::process::id()))
+        } else {
+            path.with_file_name(format!(".{}.{}.{n}.writing", name.to_string_lossy(), std::process::id()))
+        };
+        if tmp == path { continue; }
         match std::fs::File::options().write(true).create_new(true).open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
