@@ -90,8 +90,9 @@ The 1440p rotation fixture expands each voxel of the imported yard arch to a 12Â
 |---|---:|---:|---:|---:|
 | Synchronous | 25.31 ms | 838.02 ms | 321 | 5.77 ms |
 | Worker, coarse levels still built on demand | 7.14 ms | 6.89 ms | 2,236 | 6.74 ms |
+| Worker with coarse preparation, `9f50a61` | 3.88 ms | 3.38 ms | 2,811 | 4.11 ms |
 
-The second synchronous interval contains only 20 frames and its p99 is the maximum. The first worker interval also had four frames longer than 25 ms, with a 370 ms maximum. Both builds produced identical committed and undone scene files. This compact editor test runs full-rate with effects and simulation disabled.
+The second synchronous interval contains only 20 frames and its p99 is the maximum. The first worker interval also had four frames longer than 25 ms, with a 370 ms maximum. The later run includes the primary shader change and a quieter host. Its pooled rotation p99 was 3.71 ms, or 270 FPS. All three builds produced identical committed and undone scene files. This compact editor test runs full-rate with effects and simulation disabled.
 
 ### Latency of a large model and its child
 

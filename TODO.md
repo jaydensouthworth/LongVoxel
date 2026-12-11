@@ -122,13 +122,16 @@ that go with how threads fall.
 
 | Area | Working in the engine | Still open |
 |---|---|---|
-| Scene and entities | Save and reopen authored scenes, undo entity edits, checkpoint the walking game and its edited terrain | Spawned bodies and fluids in game saves. Structural edits to branches, lights and placed models on large layers. |
-| Placement and import | Place, rotate and scale VOX or OBJ assets. Reopened landmarks affect the skyline at 409.6 km. | Broader LOD measurements for imported models. |
-| Lighting | Local lights, emissive materials, shadows on moving bodies and terrain | Moving-body shadows on terrain seen in reflections or through transparent materials. |
-| Editor UI | Hierarchy, picking, live model transforms, asset import, voxel brush and debug HUD | Full-rate 1440p arch dragging measured 164 and 277 FPS at the 1% low across runs. Free rotation of the 8 MiB gallery still takes over 4 ms. |
-| Characters and audio | Animated voxel rigs, walking, stairs, collision queries, navigation and spatial WAV playback on Linux | Skinned mesh characters. Crowded water reflections still exceed 4 ms GPU p99. |
-| Input and runtime | Rebindable keyboard and mouse, fixed simulation ticks and live graphics settings | Gamepad support. |
-| Full-quality performance | Full-rate 1440p Alpine flight measures about 124 FPS at the 1% low on the RTX 2080 SUPER | Minimum 250 FPS at the 1% low, including streaming, effects and simulation. |
+| Scene format | Authored scenes, edited terrain, places, simulation definitions, undo and walking checkpoints survive reopening | Runtime-spawned bodies and fluids in saved games |
+| Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows | Structural changes to branches and placed models on large layers |
+| Free placement | Arbitrary position, rotation, pivot and uniform scale. Saved models and edited landmarks affect the skyline at 409.6 km. | Reduce latency when transforming large or nested models |
+| Import and storage | VOX and OBJ/MTL import, named materials, averaged coarse levels, compressed models and paged region files | A mixed 1 m edit block still uses 4,608 bytes for masks and materials when decoded |
+| Local lights | Point lights, emissive voxels, night and interior tests, incremental updates for one light among 100,000 | Moving-body shadows on terrain in reflections and through transparent materials |
+| Editor UI | Text, hierarchy, inspector, pointer picking, transform handles, asset browser, voxel brush and debug HUD | Maintain a 4 ms frame through continuous editing in a populated scene |
+| Characters | Animated voxel rigs, grounded controller, collision queries, moving-body reflections and shadows | Direct low-poly character meshes. Crowded water reflections exceed the GPU budget. |
+| Audio | Spatial one-shots and loops, Linux output and offline WAV mixing | Native playback on other platforms |
+| Game runtime | Fixed ticks outside the viewer, voxel navigation, live graphics settings, rebindable keyboard, mouse and one Linux gamepad | Physical controller checks and support on other platforms |
+| Full-quality performance | Native fullscreen Alpine with every pixel traced measured 85.28 and 108.83 FPS at the 1% low on the RTX 2080 SUPER | At least 250 FPS at the 1% low at 2560×1440, including streaming, effects and simulation |
 
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
@@ -155,8 +158,10 @@ that go with how threads fall.
    rows. In a 100,000-entity layer, deleting and restoring a middle leaf
    took 0.405 and 0.517 ms p99 on the CPU, including inspector drawing.
    The previous path took 80.54 and 76.92 ms. With 50,000 parent-child
-   pairs, the new timings were 0.767 and 0.772 ms. Branches, placed models,
-   lights and simulation components still take the full composition path.
+   pairs, the new timings were 0.767 and 0.772 ms. With 99,999 point lights
+   in 3,125 families, deleting and undoing a leaf near the front each took
+   1.12 ms p99. Branches, placed models and simulation components still
+   take the full composition path.
    [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
@@ -263,6 +268,12 @@ that go with how threads fall.
    down from 24,772–24,776 KiB. Direct rendering of low-poly characters and
    broader LOD measurements remain open. [File-model measurements](docs/design/scene-and-entities.md#file-model-loading).
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
+   Adding or removing one light among 99,999 now takes 0.181 ms p99 for
+   the renderer's spatial update and first upload encoding, down from
+   11.10 ms. Two 600-frame quarter-rate 1440p headless mine runs with
+   100,000 lights and one edit per frame took 3.32 and 3.56 ms p99 through
+   GPU completion. Concurrent compilation raised that to 7.88 ms.
+   [Mine measurements](assets/scenes/night-mine/README.md).
    The Vulkan room test checks two receivers with independent blockers, a third
    receiver in the clear, cutoff radius and switching the lamp off. Results
    repeat with the room translated to world X = −2,000 km and
@@ -340,8 +351,13 @@ that go with how threads fall.
    23.53 ms. Rasterizing a new 0.25 radian rotation takes 10.45 ms,
    down from 72.85 ms. The full file-backed scene update took 16.47 ms
    median. Releasing the displayed rotation committed it in 0.023 ms
-   median and generated zero further geometry updates. Preparing large new
-   rotation variants off the UI thread remains open.
+   median and generated zero further geometry updates. The editor now
+   prepares expensive grids for both a dragged model and its children on
+   a worker and records the exact released pose. In a native 1440p test of
+   a 7.96 MB arch, two drags with coarse preparation on the worker
+   measured 3.88 and 3.38 ms p99. A separate 8 MiB model and child took
+   47–48 ms median to publish their exact rotated geometry, down from
+   158–161 ms with the general coarse builder.
    [Selected-object drag timings and viewport captures](tools/measure/selected-drag.md).
    W, E and R select move, world-axis rotation and uniform scale for a
    placed model. In the Vulkan viewer a drag around its authored pivot
@@ -412,7 +428,10 @@ the next launch. The private viewer walked at 4.50 m/s on either the
 remapped right mouse button or the remaining W binding, including after
 relaunch. Releasing both, losing focus or entering settings stopped
 movement. The prior keyboard runs reached 7.00 m/s and jumped 1.274 m.
-Gamepad support remains open. [Gameplay controls](docs/editor.md#gameplay-controls).
+A Linux kernel virtual gamepad drove the native viewer at 1.756 m/s
+with half stick and 4.500 m/s with full stick. Rebinding, unplugging,
+reconnecting and regaining focus preserved the expected input state.
+Physical hardware and other platforms remain open. [Gameplay controls](docs/editor.md#gameplay-controls).
 
 **Voxel navigation.** A game can search the live collision voxels for a
 grounded character route, with a bound on work per tick. The headless
@@ -472,8 +491,13 @@ upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** With every pixel traced,
-  the latest headless Alpine flights on the RTX 2080 SUPER reached 123.96
+- **250 fps 1% low at 1440p at the best picture.** Two 40-second native
+  fullscreen Alpine flights with streaming, simulation and effects
+  measured 11.73 and 9.19 ms wall p99. Reusing the voxel address to
+  select the octant reduced GPU pass p99 from 8.15–8.30 to 7.11–7.33 ms.
+  Primary tracing alone took 4.47–4.58 ms median. All 1,400,835 checked
+  depth samples agreed. [Native benchmark](tools/measure/native-full-rate.md).
+  With every pixel traced, earlier headless Alpine flights on the RTX 2080 SUPER reached 123.96
   and 124.37 fps at the 1% low. The opt-in empty-space query preserved thin
   foreground geometry and measured 123.32 and 124.09 fps. These flights
   included streaming, simulation and effects. On the previous two builds
