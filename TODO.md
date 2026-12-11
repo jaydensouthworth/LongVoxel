@@ -182,7 +182,8 @@ that go with how threads fall.
    and overlapping panels. At 204.8 km the facades change 21 pixels in
    either direction. At 409.6 km they change six east and four west.
    Saving and reopening after a material ID change reproduces all four
-   views byte for byte. Sampling a block of 64 coarse cells in the
+   views byte for byte. [Skyline pixel comparison](docs/notes/2026-12-scene/landmark-pixels.png).
+   Sampling a block of 64 coarse cells in the
    128-panel fixture took 12.58–13.30 µs p99 with no warm allocations,
    up from 7.84–7.93 µs before joining the faces. Live placement
    replay matches a fresh build’s packed material, colour and normal data
