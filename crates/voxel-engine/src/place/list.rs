@@ -23,6 +23,7 @@ fn bin(p: Placement) -> [i64; 2] {
 #[derive(Default)]
 struct Index {
     by_id: BTreeMap<u64, Placement>,
+    users: HashMap<u32, usize>,
     // Ordered axes support ranges spanning many empty kilometres.
     columns: BTreeMap<i64, BTreeMap<i64, BTreeMap<u64, Placement>>>,
 }
@@ -46,10 +47,14 @@ impl Index {
         let [x, z] = bin(p);
         self.columns.entry(x).or_default().entry(z).or_default().insert(id, p);
         self.by_id.insert(id, p);
+        *self.users.entry(p.model).or_default() += 1;
     }
 
     fn remove(&mut self, id: u64) -> Option<Placement> {
         let p = self.by_id.remove(&id)?;
+        let count = self.users.get_mut(&p.model).unwrap();
+        *count -= 1;
+        if *count == 0 { self.users.remove(&p.model); }
         let [x, z] = bin(p);
         let column = self.columns.get_mut(&x).unwrap();
         let entries = column.get_mut(&z).unwrap();
@@ -104,17 +109,40 @@ impl ListLayer {
     /// Add an asset or an axis-rotated copy. Slots remain valid for the life of the layer.
     pub fn add_model(&self, model: Arc<VoxelModel>) -> Result<u32> {
         let mut sampler = self.sampler.write().unwrap();
-        ensure!(model.block == sampler.block, "list model uses {}-voxel blocks, expected {}", model.block, sampler.block);
         let slot = u32::try_from(sampler.models.len()).context("too many list models")?;
+        Self::store(&mut sampler, slot, model)?;
+        Ok(slot)
+    }
+
+    /// Reuse a slot released by all its placements, for example when a tool
+    /// previews a succession of nearby rotations of a single object.
+    pub fn replace_unused_model(&self, slot: u32, model: Arc<VoxelModel>) -> Result<()> {
+        let mut sampler = self.sampler.write().unwrap();
+        ensure!((slot as usize) < sampler.models.len(), "unknown list model slot {slot}");
+        ensure!(!self.index.read().unwrap().users.contains_key(&slot), "list model slot {slot} is still placed");
+        Self::store(&mut sampler, slot, model)
+    }
+
+    fn store(sampler: &mut Composed, slot: u32, model: Arc<VoxelModel>) -> Result<()> {
+        ensure!(model.block == sampler.block, "list model uses {}-voxel blocks, expected {}", model.block, sampler.block);
         let reach = &mut sampler.layers[0].reach;
         for (extent, size) in reach.iter_mut().zip(model.size) {
             *extent = (*extent).max(size);
         }
-        sampler.sizes.push(model.size);
-        sampler.lods.push(Arc::new(OnceLock::new()));
-        sampler.hand_models.push(Arc::new(DenseCoverage { id: fresh_id(), model: model.clone() }));
-        sampler.models.push(model);
-        Ok(slot)
+        let coverage = Arc::new(DenseCoverage { id: fresh_id(), model: model.clone() });
+        let i = slot as usize;
+        if i == sampler.models.len() {
+            sampler.sizes.push(model.size);
+            sampler.lods.push(Arc::new(OnceLock::new()));
+            sampler.hand_models.push(coverage);
+            sampler.models.push(model);
+        } else {
+            sampler.sizes[i] = model.size;
+            sampler.lods[i] = Arc::new(OnceLock::new());
+            sampler.hand_models[i] = coverage;
+            sampler.models[i] = model;
+        }
+        Ok(())
     }
 
     fn bounds(sampler: &Composed, placement: Placement) -> Result<VoxelBox> {
@@ -388,6 +416,25 @@ mod tests {
         assert_eq!(table.len(), 1);
         assert!(Arc::ptr_eq(&underlying, &table[0]));
         assert_eq!(layer.instance_block(), 16);
+    }
+
+    #[test]
+    fn occupied_slots_cannot_be_replaced_and_free_slots_evict_old_geometry() {
+        let list = ListLayer::new(Arc::new(Air), 16, 3);
+        let slot = list.add_model(solid([1; 3], 7)).unwrap();
+        let p = Placement { model: slot, origin: [3; 3] };
+        list.insert(5, p).unwrap();
+        list.insert(6, p).unwrap();
+        list.remove(5).unwrap();
+        assert!(list.replace_unused_model(slot, solid([4; 3], 22)).is_err());
+        assert_eq!(list.entity_at([3; 3]), Some((6, 7)));
+        list.remove(6).unwrap();
+        list.replace_unused_model(slot, solid([4; 3], 22)).unwrap();
+        list.insert(5, p).unwrap();
+        assert_eq!(list.entity_at([6; 3]), Some((5, 22)));
+        let (mask, mats) = tile(&list, [0; 3], 4);
+        assert_ne!(mask, 0);
+        assert_eq!(mats[mask.trailing_zeros() as usize], 22);
     }
 
     #[test]

@@ -254,7 +254,7 @@ mod tests {
         over.overlay.entities.entry("storm.leaves").parts.entry("Emitter").set("effect", raw_of(&"motes").unwrap());
         let base = Scene::read(&path, &reg, &over).unwrap();
         let diag = Diagnostics { rain_at: Some([7.5, -24.25]), no_rain: true, no_wind: true, only: Some("motes".into()), sparks: true };
-        diag.apply(&mut over.overlay, 1337, LAKE_LEVEL_M, base.start().at, &base.stage().entities).unwrap();
+        diag.apply(&mut over.overlay, 1337, LAKE_LEVEL_M, base.start().at, base.stage().entities()).unwrap();
         let changed = Scene::read(&path, &reg, &over).unwrap();
         let effects = changed.effects();
         assert_eq!(

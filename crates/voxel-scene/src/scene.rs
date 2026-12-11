@@ -335,8 +335,9 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
         all_of(record, &mut costs);
     }
     // (the rows both have, in another order)
-    let both = |a: &Stage, b: &Stage| a.entities.iter().filter(|r| b.row(&r.id.0).is_some()).map(|r| r.id.clone()).collect::<Vec<_>>();
-    if both(old, new) != both(new, old) {
+    let was = old.entities.iter().filter(|r| new.row(&r.id.0).is_some()).map(|r| &r.id);
+    let now = new.entities.iter().filter(|r| old.row(&r.id.0).is_some()).map(|r| &r.id);
+    if !was.eq(now) {
         for record in &new.entities {
             all_of(record, &mut costs);
         }
@@ -596,7 +597,7 @@ impl Scene {
 
     /// Which row of the stage the entity of this number is.
     pub(crate) fn row_of(&self, id: Id) -> Option<usize> {
-        self.stage.ids.iter().position(|&has| has == id)
+        self.stage.number_rows.get(&id).copied()
     }
 
     /// One entity's part of a kind, as its own type: read from the
@@ -1251,7 +1252,13 @@ mod tests {
     #[test]
     fn a_play_build_sees_its_edits_and_keeps_the_procedural_cache_clean() {
         let over = Overrides::default();
-        let mut scene = yard_with(|text| text.replace("depth: 7", "depth: 3").replace("top_m: 32.0", "top_m: 1.0"), &over).unwrap();
+        let file = yard_file();
+        let text = std::fs::read_to_string(&file).unwrap().replace("depth: 7", "depth: 3").replace("top_m: 32.0", "top_m: 1.0");
+        let mut layer = Layer::parse(&file, &text).unwrap();
+        // This fixture isolates caching of the procedural world and temporary writes.
+        for entity in &mut layer.entities { entity.parts.remove("Placed"); }
+        let reg = Registry::core();
+        let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
         let opt = OpenOptions {
             cache_dir: std::env::temp_dir().join(format!("voxel-scene-play-cache-{}", std::process::id())),
             gen_angle: 0.0,
@@ -1487,7 +1494,7 @@ mod tests {
         assert!(said(yard_with(as_it_is, &bad("azimuth_deg", "(1.0"))).contains("Sun.azimuth_deg"));
         assert!(said(yard_with(as_it_is, &bad("azimuth", "1.0"))).contains("the entity \"sun\", its Sun"));
         // the ground hidden: a scene with no voxels is none
-        let bare = Overrides { hide: vec![("layer".into(), "ground".into())], ..Default::default() };
+        let bare = Overrides { hide: vec![("layer".into(), "ground".into()), ("layer".into(), "props".into())], ..Default::default() };
         assert!(said(yard_with(as_it_is, &bare)).contains("this scene has 0"));
         // a material hidden that a kind of body is made of: the body is of nothing
         let no_oak = Overrides { hide: vec![("material".into(), "oak".into())], ..Default::default() };
@@ -1771,7 +1778,7 @@ mod tests {
         assert!(failed(scene.simulation()).contains("sim \"sheets\": it is a part of a simulation that has \"physics\""));
         // a part a material plays, given to one the scene has not; a body of one
         assert!(said(open(&swap("\"sheet-liquid\": (material: \"water\")", "\"sheet-liquid\": (material: \"brine\")"), &none)).contains("role \"sheet-liquid\" is given to the material \"brine\""));
-        assert!(said(open(&swap("material: \"oak\")", "material: \"pine\")"), &none)).contains("body \"yard:crate\" is of the material \"pine\""));
+        assert!(said(open(&swap("shape: Box(12, 12, 12), material: \"oak\"", "shape: Box(12, 12, 12), material: \"pine\""), &none)).contains("body \"yard:crate\" is of the material \"pine\""));
         // with no role said, the sheets are of the first liquid the materials have
         let scene = open(&swap("\"role\": {\n            \"sheet-liquid\": (material: \"water\"),\n        },", ""), &none).unwrap();
         assert_eq!(scene.role("sheet-liquid"), None);

@@ -1208,6 +1208,16 @@ impl Composed {
         Self::over_base(base, block, seed).with(models, placed)
     }
 
+    /// The last placed model contributing actual geometry at this true voxel.
+    pub fn placement_at(&self, voxel: [i64; 3]) -> Option<Placement> {
+        self.over(voxel, 1, |list| list.iter().rev().copied().find(|p| {
+            let local = [0, 1, 2].map(|a| voxel[a] - p.origin[a]);
+            let origin = local.map(|v| v.div_euclid(4) * 4);
+            let bit = local[0].rem_euclid(4) + 4 * local[1].rem_euclid(4) + 16 * local[2].rem_euclid(4);
+            self.models[p.model as usize].sample_block(origin, 1, &mut [0; 64], &mut [0.; 3]) & (1 << bit) != 0
+        }))
+    }
+
     /// The model's coarser views (made when first asked for).
     pub fn lod(&self, model: u32) -> &ModelLod {
         self.lods[model as usize].get_or_init(|| ModelLod::build(self.models[model as usize].as_ref(), self.block))

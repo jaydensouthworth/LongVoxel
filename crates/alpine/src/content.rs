@@ -157,7 +157,7 @@ pub fn open(file: &Path, reg: &Registry, mut over: voxel_scene::Overrides, varia
     }
     let scene = Scene::read(file, reg, &over)?;
     if diagnostics.active() {
-        diagnostics.apply(&mut over.overlay, ground.seed, ground.water_level_m, scene.start().at, &scene.stage().entities)?;
+        diagnostics.apply(&mut over.overlay, ground.seed, ground.water_level_m, scene.start().at, scene.stage().entities())?;
         return Scene::read(file, reg, &over);
     }
     Ok(scene)
