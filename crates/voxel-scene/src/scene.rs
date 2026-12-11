@@ -1215,6 +1215,25 @@ impl Scene {
         (slot.file, slot.key)
     }
 
+    /// Combined sizes of the available procedural tree headers at this
+    /// generation cut. Missing or damaged caches are rebuilt by the usual
+    /// path. The flag says every configured tree contributed its exact counts.
+    pub fn cached_geometry(&self, opt: &OpenOptions) -> ([u64; 2], bool) {
+        let far = !self.no_far && self.far_offset().is_some();
+        let mut sum = [0; 2];
+        let mut complete = true;
+        for kind in ["near", "far"].into_iter().take(if far { 2 } else { 1 }) {
+            let slot = self.slot(opt, kind, opt.gen_angle);
+            if let Ok([nodes, materials]) = voxel_engine::cache::geometry_shape(&slot.file, slot.key) {
+                sum[0] += nodes;
+                sum[1] += materials;
+            } else {
+                complete = false;
+            }
+        }
+        (sum, complete)
+    }
+
     /// What a built tree of this scene is keyed by: what decides its
     /// voxels ([`Stage::procedural_hash`]) and what the build is asked -
     /// which tree, around where, how finely, and with its corner where

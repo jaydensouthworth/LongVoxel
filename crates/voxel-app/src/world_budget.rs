@@ -1,0 +1,289 @@
+//! Initial procedural detail and streaming capacity on the device's current heap.
+use anyhow::{ensure, Result};
+use voxel_engine::{place::VoxelBox, world::World};
+use voxel_scene::{Built, OpenOptions, Scene};
+
+#[derive(Clone, Copy)]
+pub struct Budget {
+    free: u64,
+    renderer: u64,
+}
+
+impl Budget {
+    pub fn new(free: u64, width: u32, height: u32) -> Self {
+        // Light cache (256 MiB), requests (24 MiB), sheet atlas (32 MiB),
+        // queues, and body/particle buffers are present even at low resolution.
+        // The 144 bytes per tile-rounded pixel include 86 image bytes, 32 ray
+        // bytes, 12 mirror bytes, the depth pyramid, body depth and presentation.
+        // Keep the existing 192 MiB margin for allocator blocks and other users.
+        let pixels =
+            (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
+        Self {
+            free,
+            renderer: ((384 + 192) * (1u64 << 20)).saturating_add(pixels.saturating_mul(144)),
+        }
+    }
+
+    fn available(self) -> u64 {
+        self.free.saturating_sub(self.renderer)
+    }
+
+    fn check(self, shape: [u64; 2]) -> Result<()> {
+        ensure!(bytes(shape) <= self.available(),
+            "initial world needs {:.2} GB for geometry, with {:.2} GB available after reserving {:.2} GB for rendering from the device's {:.2} GB free",
+            gb(bytes(shape)), gb(self.available()), gb(self.renderer), gb(self.free));
+        Ok(())
+    }
+}
+
+fn gb(n: u64) -> f64 {
+    n as f64 / 1e9
+}
+
+fn resident(world: &World) -> [u64; 2] {
+    [
+        world.nodes.len() as u64,
+        (world.materials_packed.len() as u64 * 4).max(4),
+    ]
+}
+
+fn bytes([nodes, materials]: [u64; 2]) -> u64 {
+    nodes * 16 + (nodes * 2).next_multiple_of(4) + materials
+}
+
+/// Use both native and far procedural roots at the original reach. Changing
+/// the initial generation angle never changes the live sources, voxel scale,
+/// authored invalidations, or the streamer's target generation angle.
+pub fn streamed(
+    scene: &Scene,
+    opt: &OpenOptions,
+    device_budget: impl Fn() -> Option<Budget>,
+) -> Result<(Built, Vec<VoxelBox>)> {
+    let Some(budget) = device_budget() else {
+        return scene.build_streamed_voxels(opt);
+    };
+    let (cached, complete) = scene.cached_geometry(opt);
+    let mut oversized = bytes(cached);
+    let bias = opt.quick.unwrap_or(4.0);
+    if oversized <= budget.available() {
+        let (mut built, boxes) = scene.build_streamed_voxels(opt)?;
+        let now = device_budget().unwrap_or(budget);
+        oversized = bytes(resident(&built.world));
+        if oversized <= now.available() {
+            if !built.deferred.is_empty()
+                && bytes(built.room.map(|n| n.min(u32::MAX as f64) as u64)) > now.available()
+            {
+                log::info!("quick startup: estimated full geometry exceeds the {:.2} GB streaming budget; skipping the background full-cache build", gb(now.available()));
+                built.deferred.clear();
+            }
+            return Ok((built, boxes));
+        }
+    }
+
+    ensure!(
+        opt.gen_angle > 0.0 && bias.is_finite() && bias > 1.0,
+        "full geometry exceeds the device budget and this generation angle cannot be coarsened"
+    );
+    let mut factor = bias;
+    loop {
+        let now = device_budget().unwrap_or(budget);
+        ensure!(
+            now.available() > 0,
+            "device has {:.2} GB free; rendering reserves {:.2} GB before any geometry",
+            gb(now.free),
+            gb(now.renderer)
+        );
+        log::warn!("interactive memory budget: {:.2} GB initial geometry exceeds {:.2} GB available ({:.2} GB free, {:.2} GB reserved for rendering); using a {factor:.1}x coarser initial generation cut at the same world reach",
+            gb(oversized), gb(now.available()), gb(now.free), gb(now.renderer));
+        let mut coarse = OpenOptions {
+            cache_dir: opt.cache_dir.clone(),
+            gen_angle: opt.gen_angle * factor,
+            quick: None,
+        };
+        // A second coarser attempt must not evict the full cache from its
+        // two-slot retention policy. Reuse an existing ordinary quick root,
+        // but publish new pressure-only roots in their own bounded cache.
+        if !scene.cached_geometry(&coarse).1 {
+            coarse.cache_dir.push(".stream-start");
+        }
+        let (mut built, boxes) = scene.build_streamed_voxels(&coarse)?;
+        let retained = bytes(resident(&built.world));
+        let now = device_budget().unwrap_or(budget);
+        if retained <= now.available() {
+            // If a cache was missing, estimate its full-detail size the
+            // same way as the scene's ordinary quick start.
+            let growth = factor.powf(1.85) * 1.05;
+            for (room, known) in built.room.iter_mut().zip(cached) {
+                *room = if complete {
+                    known as f64
+                } else {
+                    (*room * growth).max(known as f64)
+                };
+            }
+            log::info!("budgeted startup: resident geometry {:.2} GB; streamer targets the original detail within {:.2} GB", gb(retained), gb(now.available()));
+            return Ok((built, boxes));
+        }
+        // On some scenes permanent prefab tables already fill the heap.
+        // Stop once even a radically coarser original cut cannot fit.
+        if coarse.gen_angle >= 4.0 {
+            now.check(resident(&built.world))?;
+        }
+        oversized = retained;
+        factor *= 2.0;
+    }
+}
+
+/// Preserve initial node and material allocations independently, then
+/// distribute the remaining bytes between their requested growth.
+pub fn capacities(
+    world: &World,
+    room: [f64; 2],
+    budget: Option<Budget>,
+    adaptive: bool,
+) -> Result<[u32; 2]> {
+    let initial = resident(world);
+    const LIMIT: u64 = u32::MAX as u64 - 63;
+    ensure!(
+        initial[0] <= LIMIT && initial[1] <= LIMIT,
+        "initial geometry exceeds 32-bit GPU addressing"
+    );
+    let wanted = [2 << 20, 32 << 20].map(|v| v as f64);
+    let mut caps = std::array::from_fn(|i| {
+        ((room[i] * 1.2 + wanted[i]).min(LIMIT as f64) as u64).max(initial[i])
+    });
+    caps[1] = caps[1].next_multiple_of(4);
+    if let Some(budget) = budget {
+        if !adaptive && bytes(initial) > budget.available() {
+            log::warn!("requested geometry is {:.2} GB; the driver reports {:.2} GB free with {:.2} GB reserved for rendering; attempting the full initial allocation without extra streaming capacity", gb(bytes(initial)), gb(budget.free), gb(budget.renderer));
+            return Ok(initial.map(|n| n as u32));
+        }
+        budget.check(initial)?;
+        let request = bytes(caps);
+        if request > budget.available() {
+            let growth = budget.available() - bytes(initial);
+            let total = request - bytes(initial);
+            for (cap, base) in caps.iter_mut().zip(initial) {
+                *cap = base
+                    + (u128::from(*cap - base) * u128::from(growth) / u128::from(total)) as u64;
+            }
+            caps[1] &= !3;
+            // Normal allocation rounds to a word; growing an even node
+            // count to an odd count can consume two extra bytes.
+            if bytes(caps) > budget.available() {
+                caps[0] -= 1;
+            }
+            log::warn!("streaming capacity: {:.2} GB of {:.2} GB requested, {:.2} GB resident, {:.2} GB reserved for rendering",
+                gb(bytes(caps)), gb(request), gb(bytes(initial)), gb(budget.renderer));
+        }
+    }
+    Ok(caps.map(|n| n as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use voxel_scene::{Overrides, Project, Registry};
+
+    #[test]
+    fn capacity_keeps_both_initial_arrays_and_fits_every_intermediate_budget() {
+        let world = World {
+            nodes: vec![
+                voxel_engine::world::GpuNode {
+                    mask: [0; 2],
+                    base: 0,
+                    meta: 0
+                };
+                3
+            ],
+            materials_packed: vec![0; 257],
+            normals_packed: vec![0; 2],
+            material_count: 1027,
+            root_size_vox: 64,
+            prefabs: None,
+        };
+        let initial = resident(&world);
+        let room = [3600., 1100.];
+        let wanted = capacities(&world, room, None, true).unwrap();
+        let budget = |free| Budget { free, renderer: 0 };
+        assert!(capacities(&world, room, Some(budget(bytes(initial) - 1)), true).is_err());
+        assert_eq!(
+            capacities(&world, room, Some(budget(1)), false)
+                .unwrap()
+                .map(u64::from),
+            initial
+        );
+        assert_eq!(
+            capacities(&world, room, Some(budget(u64::MAX)), true).unwrap(),
+            wanted
+        );
+        for extra in 0..800 {
+            let have = bytes(initial) + extra;
+            let cap = capacities(&world, room, Some(budget(have)), true)
+                .unwrap()
+                .map(u64::from);
+            assert!(cap[0] >= initial[0] && cap[1] >= initial[1] && cap[1] % 4 == 0);
+            assert!(bytes(cap) <= have);
+        }
+    }
+
+    #[test]
+    fn cached_full_and_budgeted_starts_keep_both_windows_edits_and_models() -> Result<()> {
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let scene = Scene::read(
+            &project.scene("yard-import"),
+            &Registry::core(),
+            &Overrides::default(),
+        )?;
+        let path =
+            std::env::temp_dir().join(format!("longvoxel-start-budget-{}", std::process::id()));
+        let options = |gen_angle, quick| OpenOptions {
+            gen_angle,
+            quick,
+            cache_dir: path.clone(),
+        };
+        let angle = 0.005;
+        let (full, authored) = scene.build_streamed_voxels(&options(angle, None))?;
+        assert!(!authored.is_empty());
+        let full_bytes = bytes(resident(&full.world));
+        let opt = options(angle, Some(4.));
+        assert_eq!(bytes(scene.cached_geometry(&opt).0), full_bytes);
+        let (coarse, _) = scene.build_streamed_voxels(&options(angle * 4., None))?;
+        let coarse_bytes = bytes(resident(&coarse.world));
+        assert!(coarse_bytes < full_bytes);
+        let open = |free| streamed(&scene, &opt, || Some(Budget { free, renderer: 0 }));
+        let (normal, _) = open(full_bytes)?;
+        assert_eq!(normal.world.nodes.len(), full.world.nodes.len());
+        let (limited, boxes) = open((full_bytes + coarse_bytes) / 2)?;
+        assert_eq!(bytes(resident(&limited.world)), coarse_bytes);
+        assert_eq!(limited.info.corners, full.info.corners);
+        assert_eq!(limited.info.far_size, full.info.far_size);
+        assert_eq!(limited.info.root_size_vox, full.info.root_size_vox);
+        assert_eq!(boxes, authored);
+        assert!(limited.deferred.is_empty());
+        assert_eq!(limited.trees.len(), 2);
+        // The full-detail sources retain both the arch and the authored pit
+        // even while the initial GPU roots and their memory usage differ.
+        for (a, b) in limited.trees.iter().zip(&full.trees) {
+            for at in [[511.125, 32.375, 506.625], [512., 31.75, 512.]] {
+                let cell: [i64; 3] = std::array::from_fn(|i| {
+                    (at[i] * a.units_per_m + a.offset[i]).floor() as i64 + a.corner[i]
+                });
+                let lo = cell.map(|n| n.div_euclid(4) * 4);
+                let sample = |tree: &voxel_engine::stream::TreeDesc| {
+                    let mut materials = [0; 64];
+                    let mask = tree
+                        .source
+                        .sample_block(lo, 1, &mut materials, &mut [0.; 3]);
+                    (mask, materials)
+                };
+                assert_eq!(sample(a), sample(b));
+            }
+        }
+        assert!(open(1).is_err());
+        assert!(scene.cached_geometry(&opt).1);
+        assert_eq!(bytes(scene.cached_geometry(&opt).0), full_bytes);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+}
