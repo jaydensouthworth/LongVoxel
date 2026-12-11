@@ -2498,6 +2498,7 @@ pub struct Sheeted {
     /// how much of it a second, and what of it is yet to be poured (its
     /// tile's ground has not come).
     pub springs: Vec<([f64; 3], f32, f32)>,
+    scene_springs: std::collections::BTreeMap<voxel_ecs::id::Id, ([f64; 3], f32, f32)>,
     /// Liquid to be poured once, when its tile is there.
     pours: Vec<([f64; 3], f32)>,
     shown: HashMap<[i64; 2], Shown>,
@@ -2665,6 +2666,7 @@ impl Sheeted {
             wanted: VecDeque::new(),
             disturbed: Vec::new(),
             springs: Vec::new(),
+            scene_springs: Default::default(),
             pours: Vec::new(),
             shown: HashMap::new(),
             listed: Vec::new(),
@@ -2801,6 +2803,18 @@ impl Sheeted {
         self.springs.push((at, m3_s, 0.0));
     }
 
+    /// Set or remove one authored spring. An edit to the rate at the same
+    /// outlet keeps the volume still waiting for its ground.
+    pub fn scene_spring(&mut self, id: voxel_ecs::id::Id, source: Option<([f64; 3], f32)>) {
+        if let Some((at, rate)) = source {
+            self.want_at(at);
+            let owed = self.scene_springs.get(&id).filter(|s| s.0 == at).map_or(0.0, |s| s.2);
+            self.scene_springs.insert(id, (at, rate, owed));
+        } else {
+            self.scene_springs.remove(&id);
+        }
+    }
+
     /// Pour so much at a place, once (when its tile is there).
     pub fn pour(&mut self, at: [f64; 3], m3: f32) {
         self.want_at(at);
@@ -2915,7 +2929,7 @@ impl Sheeted {
     /// Is there a spring in a tile, or liquid waiting to be poured there?
     fn fed(&self, key: [i64; 2]) -> bool {
         let in_it = |at: &[f64; 3]| self.sheets.cell_of(at[0], at[2]).0 == key;
-        self.springs.iter().any(|s| in_it(&s.0)) || self.pours.iter().any(|p| in_it(&p.0))
+        self.springs.iter().chain(self.scene_springs.values()).any(|s| in_it(&s.0)) || self.pours.iter().any(|p| in_it(&p.0))
     }
 
     /// A tile that may be let go: nothing moves in it, nothing is poured
@@ -3108,12 +3122,12 @@ impl Sheeted {
         // water needs - a square some metres across for a river's worth:
         // all of it out of one cell stood there as a column twenty metres
         // high.)
-        for i in 0..self.springs.len() {
-            let (at, rate, owed) = self.springs[i];
+        for spring in self.springs.iter_mut().chain(self.scene_springs.values_mut()) {
+            let (at, rate, owed) = *spring;
             let owed = owed + rate * dt;
             if !self.sheets.has(self.sheets.cell_of(at[0], at[2]).0) {
                 // (its ground has not come: what it gives meanwhile is kept for it)
-                self.springs[i].2 = owed;
+                spring.2 = owed;
                 continue;
             }
             let cell = self.sheets.cfg.cell_m as f64;
@@ -3129,7 +3143,7 @@ impl Sheeted {
                     }
                 }
             }
-            self.springs[i].2 = kept;
+            spring.2 = kept;
         }
         let mut i = 0;
         while i < self.pours.len() {

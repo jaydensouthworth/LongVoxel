@@ -224,8 +224,8 @@ fn a_layer_is_written_in_one_spelling() {
 
 /// Every kind the engine registers: its default written out reads as
 /// itself, a row that says nothing reads as its default, and what a
-/// default says over a default is nothing. The four whose rows have to
-/// say what they are have no default, and are just those four.
+/// default says over a default is nothing. Kinds requiring an explicit
+/// source, shape or name are listed separately.
 #[test]
 fn every_registered_kinds_default_goes_round() {
     let reg = Registry::core();
@@ -250,10 +250,13 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["body", "layer", "material", "role"]);
-    assert_eq!(seen, 16, "a kind was registered: is it one of these?");
+    assert_eq!(none, ["Body", "GasSource", "Joint", "Soft", "Spring", "body", "layer", "material", "role"]);
+    assert_eq!(seen, 17, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
-    assert_eq!(parts, ["Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter"]);
+    assert_eq!(parts, [
+        "Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter",
+        "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
+    ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
     assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "particle", "role", "soft", "world"]);
 
