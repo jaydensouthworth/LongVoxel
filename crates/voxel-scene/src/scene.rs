@@ -335,8 +335,9 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
         all_of(record, &mut costs);
     }
     // (the rows both have, in another order)
-    let both = |a: &Stage, b: &Stage| a.entities.iter().filter(|r| b.row(&r.id.0).is_some()).map(|r| r.id.clone()).collect::<Vec<_>>();
-    if both(old, new) != both(new, old) {
+    let was = old.entities.iter().filter(|r| new.row(&r.id.0).is_some()).map(|r| &r.id);
+    let now = new.entities.iter().filter(|r| old.row(&r.id.0).is_some()).map(|r| &r.id);
+    if !was.eq(now) {
         for record in &new.entities {
             all_of(record, &mut costs);
         }
@@ -596,7 +597,7 @@ impl Scene {
 
     /// Which row of the stage the entity of this number is.
     pub(crate) fn row_of(&self, id: Id) -> Option<usize> {
-        self.stage.ids.iter().position(|&has| has == id)
+        self.stage.number_rows.get(&id).copied()
     }
 
     /// One entity's part of a kind, as its own type: read from the
