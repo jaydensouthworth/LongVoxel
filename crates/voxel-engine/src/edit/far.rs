@@ -13,7 +13,7 @@ pub struct EditGrid {
 
 impl EditGrid {
     /// Fine voxels intersecting the half-open tree cube.
-    fn fine_box(self, o: [i64; 3], size: i64) -> Bounds {
+    pub(crate) fn fine_box(self, o: [i64; 3], size: i64) -> Bounds {
         let edge = |a: usize, p: i64| (p as f64 - self.offset[a]) * self.fine_per_cell;
         (
             [0, 1, 2].map(|a| edge(a, o[a]).floor() as i64),
@@ -151,11 +151,12 @@ pub struct FarEdits {
 
 impl FarEdits {
     fn layers<T>(&self, value: T, mut apply: impl FnMut(&EditLayer, T) -> T) -> T {
-        let value = if self.edits.authored.any.load(Ordering::Acquire) {
-            self.edits.authored.read(|l| apply(l, value))
-        } else {
-            value
-        };
+        let mut value = value;
+        for source in self.edits.authored_layers() {
+            if source.any.load(Ordering::Acquire) {
+                value = source.read(|l| apply(l, value));
+            }
+        }
         if self.edits.active.load(Ordering::Acquire) & 1 == 0 {
             return value;
         }

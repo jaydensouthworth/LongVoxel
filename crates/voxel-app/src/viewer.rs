@@ -57,7 +57,7 @@ pub struct ViewerConfig {
     pub world: WorldInfo,
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-    pub flight: crate::alpine_author::Flight,
+    pub flight: alpine::author::Flight,
     pub materials: voxel_engine::material::MaterialRegistry,
     /// The scene's material for the build tool, or why it is unavailable.
     pub build_with: std::result::Result<u8, String>,

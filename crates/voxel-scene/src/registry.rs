@@ -8,7 +8,6 @@
 
 use crate::file::{Fields, Layer};
 use crate::kinds::material_id;
-use crate::stack::Stage;
 use crate::world::{Bounds, WorldTransform};
 use voxel_ecs::ecs::Entity;
 use anyhow::{anyhow, Result};
@@ -200,24 +199,6 @@ pub struct CodeInfo {
     pub version: u32,
     /// A hash of its own source text: for the cache key and nothing else.
     pub fingerprint: u64,
-    /// A pack whose worlds were cached before scenes were files says here
-    /// what its world was asked for under, as text, so that those files
-    /// are still found (`None` from it: not one of those; the new key).
-    /// Gone when the pack's cached worlds have been built again under the
-    /// new key.
-    pub legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
-}
-
-/// Which built tree a cache tag is asked for.
-pub struct TagAsk {
-    /// The far tree's (else the detailed one's).
-    pub far: bool,
-    pub gen_angle: f64,
-    /// Where the world is built around, metres.
-    pub anchor: [f32; 3],
-    /// Where the detailed tree's corner stands in the far one, in the far
-    /// tree's voxels (x and z).
-    pub far_offset: f64,
 }
 
 /// The tree a generator is asked to answer for: one `layer` row is asked
@@ -286,7 +267,7 @@ pub struct Build<'a> {
     pub block: i64,
     /// Where the world is to be built around, if whoever opens the scene
     /// has said (`Overrides::anchor`).
-    pub anchor: Option<[f32; 3]>,
+    pub anchor: Option<[f64; 3]>,
     pub(crate) content: &'a [Arc<dyn Any + Send + Sync>],
 }
 
@@ -346,7 +327,17 @@ pub(crate) struct Generator {
     pub make: Box<dyn Fn(&RawValue, &Tree, &Build) -> Result<Ground> + Send + Sync>,
 }
 
-type ModelMaker = Arc<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>;
+type ParameterKey = Box<dyn Fn(&RawValue) -> Result<u64> + Send + Sync>;
+
+pub(crate) struct ModelMaker {
+    pub key: ParameterKey,
+    make: Box<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>,
+}
+
+pub(crate) struct Rule {
+    pub key: ParameterKey,
+    pub make: Box<dyn Fn(&RawValue, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>> + Send + Sync>,
+}
 
 /// (It can be copied: an opened scene keeps the one it was read with,
 /// to compose its layers again when one of them is changed.)
@@ -362,7 +353,8 @@ pub struct Registry {
     /// Names kinds used to have, and what each is called now.
     pub(crate) aliases: BTreeMap<&'static str, &'static str>,
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
-    pub(crate) model_makers: BTreeMap<&'static str, ModelMaker>,
+    pub(crate) model_makers: BTreeMap<&'static str, Arc<ModelMaker>>,
+    pub(crate) rules: BTreeMap<&'static str, Arc<Rule>>,
     pub(crate) makers: BTreeMap<&'static str, fn(&RawValue, &Build) -> Result<MadeLayer>>,
     pub(crate) subsystems: BTreeMap<&'static str, Arc<Subsystem>>,
 }
@@ -496,8 +488,23 @@ impl Registry {
 
     /// A maker of models: one, or a set whose members it names in an
     /// order that does not change.
-    pub fn models<P: DeserializeOwned + 'static>(&mut self, by: &'static str, f: fn(&P, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>>) {
-        self.model_makers.insert(by, Arc::new(move |with, build| f(&read::<P>(by, with)?, build)));
+    pub fn models<P: Serialize + DeserializeOwned + 'static>(&mut self, by: &'static str, f: fn(&P, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>>) {
+        self.model_makers.insert(by, Arc::new(ModelMaker {
+            key: Box::new(move |with| Ok(crate::key::of(&read::<P>(by, with)?))),
+            make: Box::new(move |with, build| f(&read::<P>(by, with)?, build)),
+        }));
+    }
+
+    /// Register a placement rule over a scene's ground and a set of models.
+    pub fn rule<P: Serialize + DeserializeOwned + 'static>(
+        &mut self,
+        kind: &'static str,
+        make: fn(&P, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>>,
+    ) {
+        self.rules.insert(kind, Arc::new(Rule {
+            key: Box::new(move |with| Ok(crate::key::of(&read::<P>(kind, with)?))),
+            make: Box::new(move |with, ground, models, build| make(&read::<P>(kind, with)?, ground, models, build)),
+        }));
     }
 
     /// A maker of layers: what `Made(by: .., with: ..)` in a scene's
@@ -526,6 +533,6 @@ impl Registry {
     /// The models `by` makes of `with`.
     pub fn make_models(&self, by: &str, with: &RawValue, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
         let maker = self.model_makers.get(by).ok_or_else(|| anyhow!("no maker of models is registered as \"{by}\""))?;
-        maker(with, build)
+        (maker.make)(with, build)
     }
 }

@@ -21,9 +21,11 @@
 //! with placed models over it, seen as one [`VoxelSource`]. Nothing in a
 //! scene has to answer for a placed model at any resolution.
 
-use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
+use crate::source::{InstanceRef, Prefab, PrefabGrid, RegionClass, VoxelSource};
+use anyhow::{ensure, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// One model, standing somewhere.
@@ -121,6 +123,14 @@ impl Placements for PlacementList {
     }
 }
 
+mod list;
+mod lvm;
+mod transform;
+pub use list::{FarListLayer, ListLayer, VoxelBox};
+
+#[cfg(test)]
+mod model_tests;
+
 /// A model as a plain grid of voxels: what an importer or a voxelizer
 /// makes of an asset, or a generator of its idea. Nothing else has to be
 /// said of it - not how it looks from afar, nor what its blocks are.
@@ -128,6 +138,8 @@ pub struct VoxelModel {
     /// Its size, voxels.
     size: [i64; 3],
     block: i64,
+    /// Grid coordinates relative to its low corner.
+    pivot: [f64; 3],
     /// A material a voxel (0: none), `x + sx (y + sy z)`.
     vox: Vec<u8>,
 }
@@ -137,7 +149,12 @@ impl VoxelModel {
     /// `block` voxels: `voxel(x, y, z)` says what each is made of (0:
     /// nothing).
     pub fn from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Self {
-        let mut vox = Vec::with_capacity((size[0] * size[1] * size[2]) as usize);
+        Self::try_from_fn(size, block, voxel).expect("valid generated model dimensions")
+    }
+
+    pub fn try_from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Result<Self> {
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(grid_len(size, block)?).context("allocating model grid")?;
         for z in 0..size[2] {
             for y in 0..size[1] {
                 for x in 0..size[0] {
@@ -145,7 +162,128 @@ impl VoxelModel {
                 }
             }
         }
-        Self { size: size.map(|s| s as i64), block, vox }
+        Self::from_voxels(size, block, vox)
+    }
+
+    /// Import x-fastest material bytes. Zero is empty; every other material ID
+    /// is preserved. The initial pivot is the centre of the base.
+    pub fn from_voxels(size: [u32; 3], block: i64, vox: Vec<u8>) -> Result<Self> {
+        let len = grid_len(size, block)?;
+        ensure!(vox.len() == len, "model {size:?} needs {len} material bytes, got {}", vox.len());
+        Ok(Self { size: size.map(i64::from), block, pivot: [size[0] as f64 / 2.0, 0.0, size[2] as f64 / 2.0], vox })
+    }
+
+    pub fn grid(&self) -> PrefabGrid {
+        PrefabGrid { size: self.size.map(|s| s as u32), block: self.block, pivot: self.pivot }
+    }
+
+    /// The bytes of the exact grid, without instance-block padding.
+    pub fn voxels(&self) -> &[u8] {
+        &self.vox
+    }
+
+    /// Resample a uniform scale at voxel centres and scale the authored pivot.
+    pub fn scaled(&self, scale: f32) -> Result<Self> {
+        let factor = f64::from(scale);
+        ensure!(factor.is_finite() && factor > 0., "model scale must be finite and positive");
+        let size = self.size.map(|n| (n as f64 * factor).round().max(1.));
+        ensure!(size.iter().all(|&n| n <= f64::from(u32::MAX)), "scaled model dimensions exceed grid coordinates");
+        Self::try_from_fn(size.map(|n| n as u32), self.block, |x, y, z| {
+            let local = [x, y, z].map(|v| ((f64::from(v) + 0.5) / factor).floor() as i64);
+            self.at([0, 1, 2].map(|a| local[a].min(self.size[a] - 1)))
+        })?.with_pivot(self.pivot.map(|x| x * factor))
+    }
+
+    /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.
+    pub fn with_pivot(mut self, pivot: [f64; 3]) -> Result<Self> {
+        ensure!(pivot.iter().all(|v| v.is_finite()), "model pivot must be finite, got {pivot:?}");
+        self.pivot = pivot;
+        Ok(self)
+    }
+
+    /// Bake a prefab to its dense fine voxels, sampling aligned 4³ blocks.
+    /// The source that placed the prefab supplies its instance block edge.
+    /// Legacy procedural prefabs declare a block box and use its base centre
+    /// as their pivot. Exact grid metadata preserves partial blocks and pivots.
+    pub fn bake(prefab: &dyn Prefab, block: i64) -> Result<Self> {
+        validate_block(block)?;
+        let blocks = prefab.dims();
+        let marked = prefab.voxel_grid();
+        let size = if let Some(grid) = marked {
+            ensure!(grid.block == block, "prefab uses {}-voxel blocks, requested {block}", grid.block);
+            ensure!(
+                grid.size.map(|n| u64::from(n).div_ceil(block as u64) as u32) == blocks,
+                "prefab's exact size {:?} does not match its block dimensions {blocks:?}",
+                grid.size
+            );
+            ensure!(grid.pivot.iter().all(|v| v.is_finite()), "prefab has a non-finite pivot");
+            grid.size
+        } else {
+            let extent = |n| {
+                u32::try_from(u64::from(n).checked_mul(block as u64).context("prefab extent overflow")?)
+                    .context("prefab extent exceeds u32 voxel coordinates")
+            };
+            [extent(blocks[0])?, extent(blocks[1])?, extent(blocks[2])?]
+        };
+        let len = grid_len(size, block)?;
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(len).context("allocating dense prefab voxels")?;
+        vox.resize(len, 0);
+        let [sx, sy, sz] = size.map(i64::from);
+        for z in (0..sz).step_by(4) {
+            for y in (0..sy).step_by(4) {
+                for x in (0..sx).step_by(4) {
+                    let mut mats = [0; 64];
+                    let mut mask = prefab.sample_block([x, y, z], 1, &mut mats, &mut [0.0; 3]);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let (px, py, pz) = (x + (bit & 3) as i64, y + ((bit >> 2) & 3) as i64, z + (bit >> 4) as i64);
+                        ensure!(
+                            px < sx && py < sy && pz < sz,
+                            "occupied prefab voxel [{px}, {py}, {pz}] outside {size:?}"
+                        );
+                        ensure!(mats[bit] != 0, "occupied prefab voxel [{px}, {py}, {pz}] has the empty material");
+                        vox[(px + sx * (py + sy * pz)) as usize] = mats[bit];
+                    }
+                }
+            }
+        }
+        let model = Self::from_voxels(size, block, vox)?;
+        match marked {
+            Some(grid) => model.with_pivot(grid.pivot),
+            None => Ok(model),
+        }
+    }
+
+    /// Make an exact grid for a cube rotation. Place it at `anchor - grid.pivot`
+    /// to leave the anchor fixed. Coarse views are built by `ModelLod` from the turned grid.
+    pub fn rotated(&self, turn: AxisRotation) -> Result<Self> {
+        let axes = turn.axes();
+        let source = axes.map(|a| a.unsigned_abs() as usize - 1);
+        let size = source.map(|a| self.size[a]);
+        let pivot = std::array::from_fn(|i| {
+            let p = self.pivot[source[i]];
+            if axes[i] < 0 {
+                size[i] as f64 - p
+            } else {
+                p
+            }
+        });
+        let strides = [1, self.size[0], self.size[0] * self.size[1]];
+        let stride = std::array::from_fn::<_, 3, _>(|i| strides[source[i]] * i64::from(axes[i].signum()));
+        let first: i64 = (0..3).filter(|&i| axes[i] < 0).map(|i| (size[i] - 1) * strides[source[i]]).sum();
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(self.vox.len()).context("allocating rotated model")?;
+        for z in 0..size[2] {
+            for y in 0..size[1] {
+                let row = first + z * stride[2] + y * stride[1];
+                for x in 0..size[0] {
+                    vox.push(self.vox[(row + x * stride[0]) as usize]);
+                }
+            }
+        }
+        Ok(Self { size, block: self.block, pivot, vox })
     }
 
     #[inline]
@@ -157,7 +295,75 @@ impl VoxelModel {
     }
 }
 
+fn validate_block(block: i64) -> Result<()> {
+    ensure!(
+        block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0,
+        "invalid instance block edge {block}, expected a power of four of at least 16 voxels"
+    );
+    Ok(())
+}
+
+fn grid_len(size: [u32; 3], block: i64) -> Result<usize> {
+    validate_block(block)?;
+    ensure!(size.iter().all(|&s| s > 0), "model extents must be positive, got {size:?}");
+    // The dense grids in ModelLod include the padding to whole instance blocks.
+    let padded = size.map(|s| u128::from(s).div_ceil(block as u128) * block as u128);
+    let fits = padded.into_iter().try_fold(1u128, u128::checked_mul).is_some_and(|n| n <= isize::MAX as u128);
+    ensure!(fits, "padded model {size:?} in blocks of {block} exceeds the addressable grid size");
+    Ok(size.into_iter().map(|s| s as usize).product())
+}
+
+/// A proper axis-aligned rotation. Each output coordinate selects a signed
+/// input axis: `[-3, 2, 1]` maps (x, y, z) to (-z, y, x).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AxisRotation([i8; 3]);
+
+impl AxisRotation {
+    pub const IDENTITY: Self = Self([1, 2, 3]);
+
+    pub fn axes(self) -> [i8; 3] {
+        self.0
+    }
+
+    /// Reflections and duplicated or missing axes are not rotations.
+    pub fn from_axes(axes: [i8; 3]) -> Option<Self> {
+        Self::all().find(|r| r.0 == axes)
+    }
+
+    /// Read an authored transform. Quarter turns tolerate f32 trigonometric
+    /// roundoff; an arbitrary angle has no exact grid rotation.
+    pub fn from_quat(rotation: glam::Quat) -> Option<Self> {
+        let length = rotation.length_squared();
+        if !length.is_finite() || length == 0.0 { return None; }
+        let rows = glam::Mat3::from_quat(rotation.normalize()).transpose().to_cols_array_2d();
+        let mut axes = [0; 3];
+        for (i, row) in rows.into_iter().enumerate() {
+            let axis = (0..3).max_by(|&a, &b| row[a].abs().total_cmp(&row[b].abs()))?;
+            let mut unit = [0.0; 3];
+            unit[axis] = row[axis].signum();
+            if !glam::Vec3::from(row).abs_diff_eq(unit.into(), 8.0 * f32::EPSILON) { return None; }
+            axes[i] = (axis as i8 + 1) * unit[axis] as i8;
+        }
+        Self::from_axes(axes)
+    }
+
+    /// The cube's 24 orientations. The third sign follows from the determinant.
+    pub fn all() -> impl Iterator<Item = Self> {
+        let permutations =
+            [([1, 2, 3], 1), ([1, 3, 2], -1), ([2, 1, 3], -1), ([2, 3, 1], 1), ([3, 1, 2], 1), ([3, 2, 1], -1)];
+        permutations.into_iter().flat_map(|(axes, parity)| {
+            [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+                .into_iter()
+                .map(move |(x, y)| Self([x * axes[0], y * axes[1], parity * x * y * axes[2]]))
+        })
+    }
+}
+
 impl Prefab for VoxelModel {
+    fn voxel_grid(&self) -> Option<PrefabGrid> {
+        Some(self.grid())
+    }
+
     fn dims(&self) -> [u32; 3] {
         self.size.map(|s| ((s + self.block - 1) / self.block) as u32)
     }
@@ -869,8 +1075,8 @@ struct Near {
 
 thread_local! {
     /// Stands lately asked for: by whose placements, over which stretch.
-    static STOOD: RefCell<Vec<(usize, [i64; 2], [i64; 2], Option<Stand>)>> =
-        RefCell::new((0..256).map(|_| (0, [i64::MIN; 2], [0; 2], None)).collect());
+    static STOOD: RefCell<Vec<(usize, usize, [i64; 2], [i64; 2], Option<Stand>)>> =
+        RefCell::new((0..256).map(|_| (0, 0, [i64::MIN; 2], [0; 2], None)).collect());
 }
 
 /// A number no other layer of any world in this process has: what a
@@ -895,14 +1101,15 @@ struct Layer {
 
 /// A base source with models placed over it, as one source.
 pub struct Composed {
-    /// (see `fresh_id`)
-    id: usize,
+    generation: AtomicUsize,
     base: Arc<dyn VoxelSource + Send + Sync>,
     layers: Vec<Layer>,
     models: Vec<Arc<dyn Prefab>>,
     /// Each model's box, voxels.
     sizes: Vec<[i64; 3]>,
-    lods: Vec<OnceLock<ModelLod>>,
+    lods: Vec<Arc<OnceLock<ModelLod>>>,
+    /// Present only for the private sampler of a mutable list layer.
+    hand_models: Vec<Arc<list::DenseCoverage>>,
     /// How many prefabs the base has of its own (theirs come first).
     base_prefabs: u32,
     block: i64,
@@ -916,11 +1123,12 @@ impl Composed {
     pub fn over_base(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let own = base.instance_block();
         assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
-        assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
+        assert!(validate_block(block).is_ok(), "block of {block}");
         Self {
-            id: fresh_id(),
+            generation: AtomicUsize::new(fresh_id()),
             base_prefabs: base.prefabs().len() as u32,
             lods: Vec::new(),
+            hand_models: Vec::new(),
             base,
             layers: Vec::new(),
             models: Vec::new(),
@@ -941,10 +1149,52 @@ impl Composed {
             }
         }
         self.layers.push(Layer { id: fresh_id(), placed, first: self.models.len() as u32, reach });
-        self.lods.extend(models.iter().map(|_| OnceLock::new()));
+        self.lods.extend(models.iter().map(|_| Arc::new(OnceLock::new())));
         self.sizes.extend(models.iter().map(|m| m.dims().map(|d| d as i64 * self.block)));
         self.models.extend(models);
+        self.bump();
         self
+    }
+
+    /// Invalidate worker-local placements and stands after a change in a layer.
+    pub fn bump(&self) {
+        self.generation.store(fresh_id(), Ordering::Release);
+    }
+
+    /// A second view of this source with independent placements for each layer.
+    /// Both views share terrain, models, and their lazily built coarse tables.
+    pub fn sibling(&self, wrap: impl Fn(usize, Arc<dyn Placements>) -> Arc<dyn Placements>) -> Self {
+        Self {
+            generation: AtomicUsize::new(fresh_id()),
+            base: self.base.clone(),
+            layers: self.layers.iter().enumerate().map(|(i, layer)| Layer {
+                id: fresh_id(),
+                placed: wrap(i, layer.placed.clone()),
+                first: layer.first,
+                reach: layer.reach,
+            }).collect(),
+            models: self.models.clone(),
+            sizes: self.sizes.clone(),
+            lods: self.lods.clone(),
+            hand_models: self.hand_models.clone(),
+            base_prefabs: self.base_prefabs,
+            block: self.block,
+            seed: self.seed,
+        }
+    }
+
+    /// Put one of the procedural rule layers over another source. The live
+    /// stack uses this when a list layer is interleaved with its rules.
+    pub fn layer_on(&self, index: usize, base: Arc<dyn VoxelSource + Send + Sync>) -> Self {
+        let layer = &self.layers[index];
+        let first = layer.first as usize;
+        let end = self.layers.get(index + 1).map_or(self.models.len(), |l| l.first as usize);
+        let mut view = Self::over_base(base, self.block, self.seed);
+        view.models = self.models[first..end].to_vec();
+        view.sizes = self.sizes[first..end].to_vec();
+        view.lods = self.lods[first..end].to_vec();
+        view.layers.push(Layer { id: fresh_id(), placed: layer.placed.clone(), first: 0, reach: layer.reach });
+        view
     }
 
     /// A base with one kind of thing placed over it.
@@ -958,6 +1208,16 @@ impl Composed {
         Self::over_base(base, block, seed).with(models, placed)
     }
 
+    /// The last placed model contributing actual geometry at this true voxel.
+    pub fn placement_at(&self, voxel: [i64; 3]) -> Option<Placement> {
+        self.over(voxel, 1, |list| list.iter().rev().copied().find(|p| {
+            let local = [0, 1, 2].map(|a| voxel[a] - p.origin[a]);
+            let origin = local.map(|v| v.div_euclid(4) * 4);
+            let bit = local[0].rem_euclid(4) + 4 * local[1].rem_euclid(4) + 16 * local[2].rem_euclid(4);
+            self.models[p.model as usize].sample_block(origin, 1, &mut [0; 64], &mut [0.; 3]) & (1 << bit) != 0
+        }))
+    }
+
     /// The model's coarser views (made when first asked for).
     pub fn lod(&self, model: u32) -> &ModelLod {
         self.lods[model as usize].get_or_init(|| ModelLod::build(self.models[model as usize].as_ref(), self.block))
@@ -965,7 +1225,7 @@ impl Composed {
 
     /// The layer's stand over the cube's ground, if cubes of this size go
     /// by it.
-    fn stand_of(layer: &Layer, origin: [i64; 3], size: i64) -> Option<Stand> {
+    fn stand_of(&self, layer: &Layer, origin: [i64; 3], size: i64) -> Option<Stand> {
         if size <= layer.placed.list_most() {
             return None;
         }
@@ -974,16 +1234,17 @@ impl Composed {
         // column: the last answers are kept)
         let (min, max) = ([origin[0], origin[2]], [origin[0] + size, origin[2] + size]);
         let who = layer.id;
+        let generation = self.generation.load(Ordering::Acquire);
         let slot = (hash3([min[0], size, min[1]], who as u64) & 255) as usize;
         if let Some(st) = STOOD.with(|c| {
             let c = c.borrow();
             let e = &c[slot];
-            (e.0 == who && e.1 == min && e.2 == max).then(|| e.3.clone())
+            (e.0 == generation && e.1 == who && e.2 == min && e.3 == max).then(|| e.4.clone())
         }) {
             return st;
         }
         let st = layer.placed.stand(min, max);
-        STOOD.with(|c| c.borrow_mut()[slot] = (who, min, max, st.clone()));
+        STOOD.with(|c| c.borrow_mut()[slot] = (generation, who, min, max, st.clone()));
         st
     }
 
@@ -998,13 +1259,19 @@ impl Composed {
         // world took to build.)
         const SQUARE: i64 = 64;
         let wide = size.max(SQUARE);
-        let at = [origin[0].div_euclid(wide) * wide, origin[2].div_euclid(wide) * wide];
+        // Builder blocks align to their own edge. Sampling tools may ask for
+        // an arbitrary cube crossing that grid; cache a square that contains it.
+        let square_origin = |v: i64, edge: i64, span: i64| {
+            let offset = v.rem_euclid(edge);
+            if offset <= edge - span { v.saturating_sub(offset) } else { v }
+        };
+        let at = [square_origin(origin[0], wide, size), square_origin(origin[2], wide, size)];
         NEAR.with(|cell| {
             // (nothing that is asked while the list is held asks for it
             // again: `f` is given the placements and looks at models)
             let mut near = cell.borrow_mut();
             let near = &mut *near;
-            let me = self.id;
+            let me = self.generation.load(Ordering::Acquire);
             if near.squares.is_empty() {
                 near.squares.resize_with(KEPT, Default::default);
                 near.wides.resize_with(KEPT, Default::default);
@@ -1019,18 +1286,18 @@ impl Composed {
                 let square = &mut squares[slot];
                 square.3.clear();
                 for (i, layer) in self.layers.iter().enumerate() {
-                    if Self::stand_of(layer, origin, size).is_some() {
+                    if self.stand_of(layer, origin, size).is_some() {
                         continue;
                     }
                     // the widest square this layer lists that this one
                     // is in (itself, if none is wider)
                     let most = layer.placed.list_most().max(wide);
-                    let big = [at[0].div_euclid(most) * most, at[1].div_euclid(most) * most];
+                    let big = at.map(|v| square_origin(v, most, wide));
                     let kept = &mut wides[(hash3([big[0], most, big[1]], me as u64 ^ (i as u64 + 1) << 48) as usize) % KEPT];
                     if !(kept.0 == me && kept.1 == i as u32 && kept.2 == big && kept.3 == most) {
                         kept.4.clear();
-                        let min = [big[0] - layer.reach[0] + 1, i64::MIN / 4, big[1] - layer.reach[2] + 1];
-                        layer.placed.within(min, [big[0] + most, i64::MAX / 4, big[1] + most], &mut kept.4);
+                        let min = [big[0].saturating_sub(layer.reach[0] - 1), i64::MIN, big[1].saturating_sub(layer.reach[2] - 1)];
+                        layer.placed.within(min, [big[0].saturating_add(most), i64::MAX, big[1].saturating_add(most)], &mut kept.4);
                         for p in &mut kept.4 {
                             p.model += layer.first;
                         }
@@ -1038,10 +1305,10 @@ impl Composed {
                     }
                     // those of them that can reach into this square
                     square.3.extend(kept.4.iter().filter(|p| {
-                        p.origin[0] + layer.reach[0] > at[0]
-                            && p.origin[0] < at[0] + wide
-                            && p.origin[2] + layer.reach[2] > at[1]
-                            && p.origin[2] < at[1] + wide
+                        p.origin[0].saturating_add(layer.reach[0]) > at[0]
+                            && p.origin[0] < at[0].saturating_add(wide)
+                            && p.origin[2].saturating_add(layer.reach[2]) > at[1]
+                            && p.origin[2] < at[1].saturating_add(wide)
                     }));
                 }
                 (square.0, square.1, square.2) = (me, at, wide);
@@ -1068,6 +1335,9 @@ impl Composed {
     /// cubes up to four blocks (by the model's own cells and blocks);
     /// for larger ones, whether its box is in it.
     fn reaches(&self, p: &Placement, origin: [i64; 3], size: i64) -> bool {
+        if let Some(model) = self.hand_models.get(p.model as usize) {
+            return model.reaches([0, 1, 2].map(|a| origin[a] - p.origin[a]), size);
+        }
         let lod = self.lod(p.model);
         let local = [origin[0] - p.origin[0], origin[1] - p.origin[1], origin[2] - p.origin[2]];
         // (cells of the model's own for cubes up to a block - of the
@@ -1105,7 +1375,7 @@ impl Composed {
     /// world's), and whether any of them can reach into the cube.
     fn stands(&self, origin: [i64; 3], size: i64, mut f: impl FnMut(&Stand, bool)) {
         for layer in &self.layers {
-            let Some(mut st) = Self::stand_of(layer, origin, size) else { continue };
+            let Some(mut st) = self.stand_of(layer, origin, size) else { continue };
             for m in &mut st.models {
                 m.0 += layer.first;
             }
@@ -1219,28 +1489,26 @@ impl VoxelSource for Composed {
     }
 
     fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
-        self.over(origin, self.block, |list| {
-            // the models that have a voxel in the block (not all whose
-            // boxes it is in: in a forest the boxes of neighbours overlap)
+        // A nested base can itself be a Composed. Release this view's
+        // worker-local list before asking the base for its link or occupancy.
+        let candidate = self.over(origin, self.block, |list| {
+            if list.is_empty() {
+                return None;
+            }
             let mut here = list.iter().filter(|p| self.reaches(p, origin, self.block));
-            match (here.next(), here.next()) {
-                (None, _) if list.is_empty() => self.base.instance_at(origin),
-                // one model's block, set on the blocks, with nothing of
-                // the ground in it: that model's own
-                (Some(p), None)
-                    if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0)
-                        && self.base.classify(origin, self.block) == RegionClass::Empty =>
-                {
-                    let b = [
-                        (origin[0] - p.origin[0]) / self.block,
-                        (origin[1] - p.origin[1]) / self.block,
-                        (origin[2] - p.origin[2]) / self.block,
-                    ];
-                    Some(InstanceRef { prefab: self.base_prefabs + p.model, block: b.map(|v| v as u32) })
+            Some(match (here.next(), here.next()) {
+                (Some(p), None) if p.origin.iter().all(|v| v.rem_euclid(self.block) == 0) => {
+                    let block = [0, 1, 2].map(|a| ((origin[a] - p.origin[a]) / self.block) as u32);
+                    Some(InstanceRef { prefab: self.base_prefabs + p.model, block })
                 }
                 _ => None,
-            }
-        })
+            })
+        });
+        match candidate {
+            None => self.base.instance_at(origin),
+            Some(Some(link)) if self.base.classify(origin, self.block) == RegionClass::Empty => Some(link),
+            _ => None,
+        }
     }
 
     fn classify(&self, origin: [i64; 3], size: i64) -> RegionClass {
@@ -1251,6 +1519,11 @@ impl VoxelSource for Composed {
         // between and above the crowns is most of a forest).
         let base = self.base.classify(origin, size);
         if base != RegionClass::Empty {
+            // An authored wall embedded in solid ground can change its material.
+            if matches!(base, RegionClass::Solid(_)) && !self.hand_models.is_empty()
+                && self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
+                return RegionClass::Mixed;
+            }
             return base;
         }
         let mut reached = false;
@@ -1290,7 +1563,7 @@ impl VoxelSource for Composed {
         // times a node, and did not come to the end of one in a flight.)
         let cell = size / 4;
         self.layers.iter().any(|layer| {
-            let Some(st) = Self::stand_of(layer, origin, size) else { return false };
+            let Some(st) = self.stand_of(layer, origin, size) else { return false };
             st.per_area > 0.0
                 && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
@@ -1342,7 +1615,7 @@ impl VoxelSource for Composed {
             // nine seconds long)
             let mut band: Option<(f64, f64)> = None;
             for layer in &self.layers {
-                let b = match Self::stand_of(layer, origin, size) {
+                let b = match self.stand_of(layer, origin, size) {
                     Some(st) if st.per_area > 0.0 => (st.ground[0] - self.block as f64, st.ground[1] + layer.reach[1] as f64),
                     Some(_) => continue,
                     None => (f64::MIN, f64::MAX),
@@ -1431,7 +1704,7 @@ impl VoxelSource for Composed {
             // at this height, and a model whose box is in the block is
             // given the cell its corner is in.
             for layer in &self.layers {
-                let Some(st) = Self::stand_of(layer, origin, 4 * cell) else { continue };
+                let Some(st) = self.stand_of(layer, origin, 4 * cell) else { continue };
                 let may = st.per_area > 0.0
                     && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                     && (origin[1] + 4 * cell) as f64 > st.ground[0] - self.block as f64;
@@ -1461,6 +1734,7 @@ impl VoxelSource for Composed {
                     }
                     continue;
                 }
+                let hand = self.hand_models.get(p.model as usize);
                 let lod = self.lod(p.model);
                 // the cells of the block the model's box is in
                 let size = self.sizes[p.model as usize];
@@ -1472,7 +1746,9 @@ impl VoxelSource for Composed {
                             let k = [kx, ky, kz];
                             let bit = (kx + 4 * ky + 16 * kz) as usize;
                             let at = [0, 1, 2].map(|a| local[a] + k[a] * cell);
-                            let (chance, c) = if cell <= self.block {
+                            let (chance, c) = if let Some(model) = hand {
+                                model.coarse(at, cell, lod)
+                            } else if cell <= self.block {
                                 let c = lod.cell(at, cell);
                                 ((c.chance() * lod.gain(cell)).min(1.0), c)
                             } else {
@@ -1524,11 +1800,23 @@ impl VoxelSource for Composed {
     }
 }
 
+/// Identity of an individual scatter rule's worker-local plot memo.
+#[derive(Debug)]
+pub struct ScatterMemo(usize);
+
+impl Default for ScatterMemo {
+    fn default() -> Self {
+        Self(fresh_id())
+    }
+}
+
 /// Models strewn over the ground by rule: a grid of plots, in each of
 /// which one model stands, or none, as a density says. The scene gives
 /// the density and the ground's height; where each model stands, which
 /// it is, and how the whole looks from any distance follow from that.
 pub struct Scatter {
+    /// Start with `Default::default()` for each new or revised rule.
+    pub memo: ScatterMemo,
     /// The edge of a plot, in instance blocks (at least the widest model).
     pub plot: i64,
     /// The models that may stand, and how often each against the others.
@@ -1553,21 +1841,21 @@ pub struct Scatter {
 thread_local! {
     /// Plots lately asked about, by scatter and plot: the same few are
     /// asked about by every block near them, at every level.
-    static PLOTS: RefCell<Vec<(u64, i64, i64, Option<Placement>)>> = RefCell::new(vec![(0, i64::MIN, 0, None); 4096]);
+    static PLOTS: RefCell<Vec<(usize, i64, i64, Option<Placement>)>> = RefCell::new(vec![(0, i64::MIN, 0, None); 4096]);
 }
 
 impl Scatter {
     /// What stands in the plot at `(px, pz)` (in plots), if anything.
     fn plot_at(&self, px: i64, pz: i64) -> Option<Placement> {
-        let slot = (hash3([px, 1, pz], self.seed) & 4095) as usize;
+        let slot = (hash3([px, 1, pz], self.memo.0 as u64) & 4095) as usize;
         if let Some(found) = PLOTS.with(|c| {
             let e = c.borrow()[slot];
-            (e.0 == self.seed && e.1 == px && e.2 == pz).then_some(e.3)
+            (e.0 == self.memo.0 && e.1 == px && e.2 == pz).then_some(e.3)
         }) {
             return found;
         }
         let p = self.plot_new(px, pz);
-        PLOTS.with(|c| c.borrow_mut()[slot] = (self.seed, px, pz, p));
+        PLOTS.with(|c| c.borrow_mut()[slot] = (self.memo.0, px, pz, p));
         p
     }
 
@@ -1730,6 +2018,59 @@ mod tests {
     }
 
     #[test]
+    fn sibling_models_share_lods_and_keep_independent_worker_memos() {
+        use std::sync::atomic::AtomicBool;
+        struct Switch(AtomicBool);
+        impl Placements for Switch {
+            fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+                if self.0.load(Ordering::Relaxed) && (0..3).all(|a| min[a] <= 0 && max[a] > 0) {
+                    out.push(Placement { model: 0, origin: [0; 3] });
+                }
+            }
+            fn stand(&self, _: [i64; 2], _: [i64; 2]) -> Option<Stand> {
+                Some(Stand { per_area: self.0.load(Ordering::Relaxed) as u8 as f32, ..Default::default() })
+            }
+        }
+        let switched = Arc::new(Switch(AtomicBool::new(false)));
+        let original = world(vec![Placement { model: 0, origin: [0; 3] }]);
+        let sibling = original.sibling(|_, _| switched.clone());
+        assert!(std::ptr::eq(original.lod(0), sibling.lod(0)));
+        assert_eq!(voxel(&original, [7, 0, 7]), BARK);
+        let (warm, observed) = std::sync::mpsc::channel();
+        let (changed, proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let view = &sibling;
+            let worker = scope.spawn(move || {
+                let sample = || (
+                    voxel(view, [7, 0, 7]),
+                    view.stand_of(&view.layers[0], [0; 3], 256).unwrap().per_area,
+                );
+                warm.send(sample()).unwrap();
+                proceed.recv().unwrap();
+                sample()
+            });
+            assert_eq!(observed.recv().unwrap(), (0, 0.));
+            switched.0.store(true, Ordering::Relaxed);
+            sibling.bump();
+            changed.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), (BARK, 1.));
+        });
+    }
+
+    #[test]
+    fn same_seed_scatters_memoize_their_own_rules() {
+        let make = |height| Scatter {
+            memo: Default::default(), plot: 1, models: vec![(0, 1.)], seed: 7,
+            density: Box::new(|_, _| 1.), ground: Box::new(move |_, _| height),
+            sunk: 0, whole_blocks: false, block: 16,
+        };
+        let (a, b) = (make(4.), make(37.));
+        for s in [&a, &b, &a] {
+            assert_eq!(s.plot_at(2, -3), s.plot_new(2, -3));
+        }
+    }
+
+    #[test]
     fn a_model_knows_itself_at_every_size() {
         let lod = ModelLod::build(&Bush, 16);
         // the block the ball is in: the lines through it that meet a
@@ -1881,6 +2222,7 @@ mod tests {
     #[test]
     fn a_wide_stretch_goes_by_how_thickly_they_stand() {
         let scatter = || Scatter {
+            memo: Default::default(),
             plot: 2,
             models: vec![(0, 1.0)],
             seed: 11,
@@ -1955,9 +2297,9 @@ mod tests {
     #[test]
     #[ignore]
     fn tree_gains() {
-        let trees = crate::alpine::tree_prefabs();
-        for k in [0usize, 40, 90, 150] {
-            let t = &trees[k % trees.len()];
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for k in 0..trees.len() {
+            let t = &trees[k];
             let lod = ModelLod::build(t.as_ref(), 16);
             let d = lod.dims;
             // filled as often as chance x gain: mean over the cells with any chance
@@ -1989,8 +2331,8 @@ mod tests {
                 0
             }
         }
-        let trees = crate::alpine::tree_prefabs();
-        for which in [40usize, 90, 150] {
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for which in 0..trees.len() {
             let (mut filled, mut blocks_with, mut forced_like, mut expect) = (0u32, 0u32, 0u32, 0f64);
             let mut cols = std::collections::HashSet::new();
             let seeds = 16u64;
@@ -2050,8 +2392,8 @@ mod tests {
     #[test]
     #[ignore]
     fn a_tree_seen_aslant() {
-        let trees = crate::alpine::tree_prefabs();
-        for which in [40usize, 90, 150] {
+        let trees: Vec<Arc<dyn Prefab>> = vec![Arc::new(Bush)];
+        for which in 0..trees.len() {
             let t = &trees[which];
             let lod = ModelLod::build(t.as_ref(), 16);
             let d = lod.dims;
@@ -2167,6 +2509,7 @@ mod tests {
     #[test]
     fn strewn_by_rule() {
         let s = Scatter {
+            memo: Default::default(),
             plot: 2,
             models: vec![(0, 1.0)],
             seed: 3,

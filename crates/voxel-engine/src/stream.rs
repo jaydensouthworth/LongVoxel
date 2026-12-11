@@ -4630,7 +4630,7 @@ mod shift_tests {
     /// block of the commoner, as the builder makes it there; from further
     /// off the streamed tree still has that one block where a build has
     /// the parts, and the comparison allows that only where no part is
-    /// one the source called solid something else. The alpine ground is
+    /// one the source called solid something else. The procedural ground is
     /// a shell and is never called solid. Found here, 2026-12-10, and
     /// left: it is not a shift's.)
     struct Hills;

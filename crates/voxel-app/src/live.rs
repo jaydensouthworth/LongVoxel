@@ -571,7 +571,7 @@ mod tests {
             scene.apply(voxel_scene::Change::SetOff { target: voxel_scene::Target::Entity(voxel_scene::IdText(name.into())), off: true }).unwrap();
         }
         let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
-        let at = scene.anchor().map(|m| m as f64);
+        let at = scene.anchor();
         let gen_angle = 0.004;
         let source: Arc<dyn VoxelSource + Send + Sync> = scene.streaming_voxels().unwrap();
         let world = build_world(
@@ -600,7 +600,7 @@ mod tests {
             built_for: at,
             hysteresis: None,
         });
-        let camera = Camera { pos: Vec3::from(scene.anchor()).as_dvec3(), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
+        let camera = Camera { pos: glam::DVec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
         (scene, Live::new(streamer, Options { streaming: true, seen: true, quiet_settle }), camera)
     }
 

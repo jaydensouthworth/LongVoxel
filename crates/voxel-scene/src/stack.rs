@@ -51,7 +51,7 @@ pub struct Overrides {
     pub replace: Vec<(String, LayerRef)>,
     /// Where the world is built around, metres, when it is not where the
     /// scene starts.
-    pub anchor: Option<[f32; 3]>,
+    pub anchor: Option<[f64; 3]>,
     /// No far tree, whatever the world's row says.
     pub no_far: bool,
 }
@@ -493,7 +493,7 @@ impl Stack {
         self.before_play.map(|_| self.session_number)
     }
 
-    fn file_layer_count(&self) -> usize {
+    pub(crate) fn file_layer_count(&self) -> usize {
         self.layers.len() - if self.playing() { 2 } else { 0 }
     }
 
@@ -905,13 +905,22 @@ impl Stage {
     /// The voxel stack's generator: its row's name, the name it was
     /// registered under, and its parameters as written.
     pub fn generator(&self) -> Result<(&str, String, Box<RawValue>)> {
-        let mut rows = self.defs_of::<LayerDef>()?;
-        ensure!(
-            rows.len() == 1,
-            "the voxel stack is one \"layer\" row for now, a generator; this scene has {}",
-            rows.len()
-        );
-        let (name, LayerDef { is: LayerIs::Generator { kind, with } }) = rows.remove(0);
+        let rows = self.defs_of::<LayerDef>()?;
+        let mut rows = rows.into_iter();
+        let Some((name, layer)) = rows.next() else {
+            bail!("the voxel stack requires one \"layer\" row for its generator; this scene has 0");
+        };
+        let LayerIs::Generator { kind, with } = layer.is else {
+            bail!("the first voxel layer \"{name}\" must be the ground generator");
+        };
+        let mut has_edits = false;
+        for (name, layer) in rows {
+            match layer.is {
+                LayerIs::Edits { .. } => has_edits = true,
+                LayerIs::Placed { .. } => ensure!(!has_edits, "placement layer {name:?} must precede edits"),
+                LayerIs::Generator { .. } => bail!("a second generator in layer {name:?}"),
+            }
+        }
         Ok((name, kind, with))
     }
 
@@ -1110,21 +1119,19 @@ impl Stage {
         Ok(())
     }
 
-    /// See [`Stage::procedural_hash`]. The engine's own fingerprint is in
-    /// it (the tree builder's and the material table's code; the test
-    /// scene's too, while the engine holds that), then the world's row,
-    /// what of each material is baked into a tree - its byte, its albedo,
-    /// its flags - and the generator: its name, its pack's fingerprint
-    /// and its parameters. Not: any name, any entity, anything not a
-    /// voxel.
+    /// Hash the packed format, engine, world frame and baked palette, then
+    /// the registered generator and ordered rule placements with typed defaults.
     fn what_decides_voxels(&self, reg: &Registry, whole_table: Option<&MaterialRegistry>) -> Result<u64> {
         let mut h = KeyHasher::new();
-        h.u64(voxel_engine::cache::content_fingerprint());
+        h.u64(voxel_engine::cache::FORMAT);
+        h.u64(voxel_engine::cache::engine_fingerprint());
         h.value(&self.world()?);
         let table = self.materials(whole_table)?;
         let baked: &[GpuMaterial] = bytemuck::cast_slice(table.gpu_bytes());
         for (id, m) in baked.iter().enumerate() {
             h.u64(id as u64);
+            // A generator or rule can resolve a material name to this byte.
+            h.str(table.name(id as u8));
             h.value(&m.albedo);
             h.u64(m.flags as u64);
         }
@@ -1140,6 +1147,7 @@ impl Stage {
         h.str(&kind);
         h.u64(pack.fingerprint);
         h.u64((generator.key)(&with).with_context(|| format!("layer \"{row}\""))?);
+        self.hash_placements(reg, &table, &mut h)?;
         Ok(h.finish())
     }
 

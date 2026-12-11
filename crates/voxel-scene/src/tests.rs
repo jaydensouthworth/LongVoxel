@@ -250,15 +250,15 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["Body", "GasSource", "Joint", "Soft", "Spring", "body", "layer", "material", "role"]);
+    assert_eq!(none, ["Body", "GasSource", "Joint", "Placed", "Soft", "Spring", "body", "layer", "material", "model", "role"]);
     assert_eq!(seen, 17, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, [
-        "Transform", "Sun", "Air", "View", "Spawn", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter",
+        "Transform", "Sun", "Air", "View", "Spawn", "Placed", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter",
         "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
-    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "particle", "role", "soft", "world"]);
+    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "role", "soft", "world"]);
 
     // What a kind's row is as a file writes it: its fields less the
     // ones that are the default's.
@@ -519,7 +519,7 @@ fn the_scenes_world_is_its_rows() {
     let scene = yard_in(&scratch);
     let world = scene.world();
     // every row is an entity, found by its id and by no other
-    assert_eq!(world.len(), 8);
+    assert_eq!(world.len(), 11);
     for row in scene.list() {
         let e = world.by_id(row.number).unwrap_or_else(|| panic!("{} is no entity", row.id));
         assert_eq!(world.get::<Name>(e).unwrap().0, row.name);
@@ -706,7 +706,7 @@ fn a_change_and_what_undoes_it_leave_nothing_behind() {
     let text = there_and_back(s, &file, set(Target::Def("sim".into(), "rubble".into()), "", "after_s", Some("3.0")));
     assert!(text.contains("\"rubble\": (after_s: 3.0),"));
     let text = there_and_back(s, &file, set(entity("post"), "Emitter", "effect", Some("\"embers\"")));
-    assert!(text.contains("(id: \"post\", name: \"lantern post\", parts: {\n            \"Transform\": (at: (515.0, 32.0, 507.0)),\n            \"Emitter\": (effect: \"embers\"),\n        }),"), "{text}");
+    assert!(text.contains("(id: \"post\", name: \"lantern post\", parts: {\n            \"Transform\": (at: (515.0, 32.0, 507.0)),\n            \"Placed\": (model: \"yard:post\", layer: \"props\"),\n            \"Emitter\": (effect: \"embers\"),\n        }),"), "{text}");
     // SetPart: a part given, a part given in place of what it was, a part
     // taken away from the middle (and put back there); of a kind no build
     // reads; a definition's row given whole.
@@ -910,7 +910,7 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!((versions(&scene), scene.effects().emitters.len(), scene.emitters().len()), ((5, 1), 0, 0));
     scene.apply(undo).unwrap();
     assert_eq!((versions(&scene), scene.effects().emitters.len()), ((6, 1), 1));
-    assert_eq!(scene.drain(), vec![Cost::Effects]);
+    assert_eq!(scene.drain(), vec![Cost::Effects, Cost::Boxes]);
     // the sun: the environment, and the clouds to be worked out again
     scene.apply(set(entity("sun"), "Sun", "azimuth_deg", "100.0")).unwrap();
     let direct = voxel_engine::atmosphere::Environment::with_sun_angles(100.0, 28.0);
@@ -1313,7 +1313,10 @@ fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
     scene.set(start, &View { fov_deg: 40.0, ..edited }).unwrap();
     assert_eq!(scene.start().fov_deg, 40.0);
     let saved = scene.save().unwrap();
-    assert_eq!(saved, [scratch.0.join("yard.scene.ron")]);
+    assert_eq!(saved.len(), 3);
+    assert!(saved.contains(&scratch.0.join("yard.scene.ron")));
+    assert!(saved.contains(&scratch.0.join("yard.edits/shapes.ron")));
+    assert_eq!(saved.iter().filter(|p| p.extension().is_some_and(|ext| ext == "lvr")).count(), 1);
     assert_eq!(scratch.read("yard.scene.ron"), authored);
     let actor = scene.spawn(Record::new("", "play guest")).unwrap();
     assert!(actor.session() && scene.typed::<Transform>(actor).is_none());

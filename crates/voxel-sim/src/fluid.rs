@@ -350,7 +350,7 @@ impl Flow {
         let own = self.edits.read(|layer| {
             rim.iter()
                 .filter(|&&p| {
-                    layer.get(p).is_none()
+                    self.edits.standing_at(layer, p)
                         || floods.iter().any(|f| f.top >= f.head && p[1] <= f.head && Shape::Ball { c: f.c, r: f.r }.holds(p))
                 })
                 .max_by_key(|p| p[1])
@@ -753,7 +753,7 @@ impl Flow {
             return Some(h);
         }
         // (the world's own liquid is what nobody put there)
-        if over.contains_key(&c) || layer.get(c).is_some() {
+        if over.contains_key(&c) || !self.edits.standing_at(layer, c) {
             return None;
         }
         if let Some(&h) = self.heads.get(&[c[0], c[2]]) {
@@ -768,7 +768,7 @@ impl Flow {
             let up = [c[0], y + 1, c[2]];
             if y - c[1] >= 4096
                 || over.contains_key(&up)
-                || layer.get(up).is_some()
+                || !self.edits.standing_at(layer, up)
                 || voxels.at(up).0 != Phase::Liquid
             {
                 break;

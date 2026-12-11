@@ -15,6 +15,7 @@
 //! been taken away is empty; one that has had a voxel put into it is
 //! filled.
 
+pub mod archive;
 mod far;
 pub use far::{EditGrid, FarEdits};
 
@@ -192,6 +193,7 @@ impl EditChunk {
 
 /// A shape made one thing (`mat`; 0: nothing), and its box.
 struct Op {
+    seq: u64,
     shape: Shape,
     mat: u8,
     lo: [i64; 3],
@@ -293,10 +295,17 @@ pub struct EditLayer {
     /// the same world, however it came to be.
     put: [HashMap<[i64; 3], u32, Keyed>; LEVELS],
     ops: Vec<Op>,
+    next_seq: u64,
+    /// Only slowly rising fills need an external handle. Compact archives
+    /// preserve its sequence even after older overwritten shapes are gone.
+    fills: HashMap<u64, usize, Keyed>,
     /// By level: the shapes no larger than that level's blocks (and
     /// larger than the level's below), by the blocks they are in.
     op_blocks: [HashMap<[i64; 3], Vec<u32>, Keyed>; LEVELS],
     op_level: [Vec<u32>; LEVELS],
+    /// Shapes wider than the coarsest bucket are tested by their bounds.
+    /// Such a shape should take one record even if it spans a continent.
+    oversized: Vec<u32>,
     /// The box of all the shapes.
     op_bounds: Option<([i64; 3], [i64; 3])>,
 }
@@ -528,6 +537,7 @@ impl EditLayer {
                     }
                 };
                 if blocks <= 8 {
+                    if l + 1 == LEVELS { self.oversized.iter().for_each(|&i| take(i)); }
                     for z in kl[2]..=kh[2] {
                         for y in kl[1]..=kh[1] {
                             for x in kl[0]..=kh[0] {
@@ -868,6 +878,12 @@ impl EditLayer {
 
     /// Keep `shape` as a shape, made `mat` up to the height `top`.
     fn keep(&mut self, shape: Shape, mat: u8, top: i64) -> usize {
+        let seq = self.next_seq;
+        self.keep_at(seq, shape, mat, top);
+        seq as usize
+    }
+
+    fn keep_at(&mut self, seq: u64, shape: Shape, mat: u8, top: i64) {
         let (lo, hi) = shape.bounds();
         let widest = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap();
         let (mut level, mut block) = (0, CHUNK);
@@ -876,13 +892,21 @@ impl EditLayer {
             level += 1;
         }
         let i = self.ops.len() as u32;
-        self.ops.push(Op { shape, mat, lo, hi, top, dead: false });
+        self.next_seq = seq + 1;
+        self.ops.push(Op { seq, shape, mat, lo, hi, top, dead: false });
+        if top != i64::MAX {
+            self.fills.insert(seq, i as usize);
+        }
         self.op_level[level].push(i);
         let (bl, bh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
-        for z in bl[2]..=bh[2] {
-            for y in bl[1]..=bh[1] {
-                for x in bl[0]..=bh[0] {
-                    self.op_blocks[level].entry([x, y, z]).or_default().push(i);
+        if (0..3).any(|a| bh[a] - bl[a] > 1) {
+            self.oversized.push(i);
+        } else {
+            for z in bl[2]..=bh[2] {
+                for y in bl[1]..=bh[1] {
+                    for x in bl[0]..=bh[0] {
+                        self.op_blocks[level].entry([x, y, z]).or_default().push(i);
+                    }
                 }
             }
         }
@@ -890,7 +914,6 @@ impl EditLayer {
             Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
             None => (lo, hi),
         });
-        i as usize
     }
 
     /// Begin filling `shape` with `mat` from the bottom: none of it is
@@ -909,15 +932,17 @@ impl EditLayer {
     /// it is of, are its own now. Returns the box of voxels changed, if
     /// any were.
     pub fn raise(&mut self, fill: usize, top: i64) -> Option<([i64; 3], [i64; 3])> {
+        let index = *self.fills.get(&(fill as u64))?;
         let (shape, mat, was, lo, hi) = {
-            let op = self.ops.get(fill)?;
+            let op = &self.ops[index];
+            if op.dead { return None; }
             (op.shape, op.mat, op.top, op.lo, op.hi)
         };
         let top = top.min(hi[1]);
         if top <= was {
             return None;
         }
-        self.ops[fill].top = top;
+        self.ops[index].top = top;
         let (lo, hi) = ([lo[0], (was + 1).max(lo[1]), lo[2]], [hi[0], top, hi[2]]);
         if !self.chunks.is_empty() {
             let (kl, kh) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
@@ -1005,10 +1030,15 @@ impl EditLayer {
 
 /// A source with edits laid over it.
 pub struct Edited {
+    standing: bool,
+    /// Lower authored layers, only when one can contain finite water.
+    water_layers: Vec<Arc<Edited>>,
+    as_ground: bool,
     inner: Arc<dyn VoxelSource + Send + Sync>,
     layer: RwLock<EditLayer>,
     /// (so that a world with no edits pays nothing for the asking)
     any: AtomicBool,
+    revision: AtomicU64,
     /// A play handle wakes its stream on the first edit. The generation
     /// keeps a late worker from waking a later session.
     session: Option<(u64, Arc<AtomicU64>)>,
@@ -1021,8 +1051,12 @@ impl Edited {
     pub fn new(inner: Arc<dyn VoxelSource + Send + Sync>) -> Self {
         Self {
             inner,
+            as_ground: false,
+            standing: false,
+            water_layers: Vec::new(),
             layer: RwLock::new(EditLayer::default()),
             any: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
             session: None,
             afoot: std::sync::Mutex::new((0, Vec::new())),
         }
@@ -1077,12 +1111,28 @@ impl Edited {
             }
         }
         self.any.store(any, Ordering::Release);
+        // All writers hold this layer's write lock.
+        self.revision.store(self.revision.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
         r
     }
+
+    pub fn revision(&self) -> u64 { self.revision.load(Ordering::Acquire) }
 
     /// Look at the layer.
     pub fn read<R>(&self, f: impl FnOnce(&EditLayer) -> R) -> R {
         f(&self.layer.read().unwrap())
+    }
+
+    /// Whether liquid at this point belongs to a standing source. The
+    /// caller already holds this handle's read lock while visiting cells.
+    /// A finite authored pond participates in flow without duplicating
+    /// its sparse chunks or enumerating the voxels of a large shape.
+    pub fn standing_at(&self, top: &EditLayer, p: [i64; 3]) -> bool {
+        if top.get(p).is_some() { return self.standing; }
+        self.water_layers.iter().rev().find_map(|s| {
+            if !s.any.load(Ordering::Acquire) { return None; }
+            s.read(|l| l.get(p).map(|_| s.standing))
+        }).unwrap_or(true)
     }
 
     /// The material of one voxel as the world now has it (0: none).
@@ -1187,10 +1237,19 @@ impl VoxelSource for Edited {
         // (what has been put there is not the ground, and what has been
         // taken away is not there)
         let mut mask = self.inner.grounded(origin_vox);
-        if mask != 0 && self.any.load(Ordering::Acquire) {
+        if (mask != 0 || self.as_ground) && self.any.load(Ordering::Acquire) {
             let layer = self.layer.read().unwrap();
             if layer.any_in(origin_vox, 4) {
-                mask &= !layer.changed(origin_vox);
+                let mut changed = layer.changed(origin_vox);
+                mask &= !changed;
+                if self.as_ground {
+                    while changed != 0 {
+                        let bit = changed.trailing_zeros();
+                        changed &= changed - 1;
+                        let p = [0, 1, 2].map(|a| origin_vox[a] + i64::from((bit >> (2*a)) & 3));
+                        if layer.get(p).is_some_and(|m| m != 0) { mask |= 1 << bit; }
+                    }
+                }
             }
         }
         mask
@@ -1288,6 +1347,8 @@ impl VoxelSource for Edited {
 /// its own layer over the authored voxels. Once detached, outstanding
 /// references to that session can only change their private world.
 pub struct SessionVoxels {
+    /// Authored layers below the strongest writable layer, in file order.
+    lower: Vec<Arc<Edited>>,
     authored: Arc<Edited>,
     session: RwLock<Option<Arc<Edited>>>,
     /// A generation counter, with bit zero set when the session holds edits.
@@ -1297,11 +1358,35 @@ pub struct SessionVoxels {
 
 impl SessionVoxels {
     pub fn new(ground: Arc<dyn VoxelSource + Send + Sync>) -> Self {
+        Self::from_layers(ground, Vec::new())
+    }
+
+    pub fn from_layers(mut ground: Arc<dyn VoxelSource + Send + Sync>, layers: Vec<(EditLayer, bool, bool)>) -> Self {
+        let mut sources = Vec::with_capacity(layers.len());
+        for (layer, as_ground, standing) in layers {
+            let mut edited = Edited::new(ground);
+            edited.as_ground = as_ground;
+            edited.standing = standing;
+            if sources.iter().any(|s: &Arc<Edited>| !s.standing) {
+                edited.water_layers = sources.clone();
+            }
+            edited.any.store(!layer.is_empty(), Ordering::Relaxed);
+            *edited.layer.get_mut().unwrap() = layer;
+            let source = Arc::new(edited);
+            ground = source.clone();
+            sources.push(source);
+        }
+        let authored = sources.pop().unwrap_or_else(|| Arc::new(Edited::new(ground)));
         Self {
-            authored: Arc::new(Edited::new(ground)),
+            lower: sources, authored,
             session: RwLock::new(None),
             active: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// File-backed layers in the same order used for sampling and saving.
+    pub fn authored_layers(&self) -> impl Iterator<Item = &Arc<Edited>> {
+        self.lower.iter().chain(std::iter::once(&self.authored))
     }
 
     /// Begin a fresh session over the authored edits.
@@ -1311,6 +1396,9 @@ impl SessionVoxels {
         let id = self.active.load(Ordering::Relaxed) + 2;
         let mut edits = Edited::new(self.authored.clone());
         edits.session = Some((id, self.active.clone()));
+        if self.authored_layers().any(|s| !s.standing && s.any.load(Ordering::Acquire)) {
+            edits.water_layers = self.authored_layers().cloned().collect();
+        }
         *slot = Some(Arc::new(edits));
         self.active.store(id, Ordering::Release);
     }
@@ -1335,9 +1423,17 @@ impl SessionVoxels {
         retired.regions()
     }
 
+    /// Whether an authored or active session write supplies this true voxel.
+    pub fn written_at(&self, voxel: [i64; 3]) -> bool {
+        if !self.has_edits() { return false; }
+        let written = |s: &Arc<Edited>| s.any.load(Ordering::Acquire) && s.read(|l| l.get(voxel).is_some());
+        self.authored_layers().any(written) || (self.active.load(Ordering::Acquire) & 1 != 0
+            && self.session.read().unwrap().as_ref().is_some_and(written))
+    }
+
     /// A tree made through this source would contain authored or play edits.
     pub fn has_edits(&self) -> bool {
-        self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0
+        self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0 || self.lower.iter().any(|s| s.any.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -1403,6 +1499,21 @@ impl VoxelSource for SessionVoxels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picking_observes_the_written_volume_of_every_authored_layer() {
+        let (mut lower, mut upper) = (EditLayer::default(), EditLayer::default());
+        lower.set([3,4,5], 0);
+        upper.set([7,8,9], 6);
+        let stream = SessionVoxels::from_layers(Arc::new(Ground), vec![(lower, false, false), (upper, false, false)]);
+        assert!(stream.written_at([3,4,5]) && stream.written_at([7,8,9]));
+        assert!(!stream.written_at([3,4,6]));
+        stream.begin();
+        stream.edits().edit(|l| l.set([3,4,6], 0));
+        assert!(stream.written_at([3,4,6]));
+        stream.end();
+        assert!(!stream.written_at([3,4,6]) && stream.written_at([3,4,5]));
+    }
 
     #[test]
     fn a_stream_follows_play_and_stop_while_old_writers_stay_in_their_session() {

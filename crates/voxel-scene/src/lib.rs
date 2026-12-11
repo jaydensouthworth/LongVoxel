@@ -22,11 +22,12 @@
 //! The only crate that knows a text format. No GPU: everything in it can
 //! be tested without one.
 //!
-//! Alpine and the yard open through the same reader. Both use authored
+//! The example scenes open through the same reader. Both use authored
 //! definition and entity rows, with registered generators for terrain.
 
 pub mod builtin;
 pub mod change;
+mod edit_store;
 pub mod effects;
 pub mod file;
 pub mod key;
@@ -42,6 +43,9 @@ pub mod stack;
 #[cfg(test)]
 mod tests;
 pub mod text;
+mod voxel_layers;
+mod hand;
+pub use hand::PlacedHit;
 pub mod world;
 pub mod write;
 
@@ -51,7 +55,7 @@ pub use file::{Fields, IdText, Layer, LayerRef, Over, OverRec, Record, Role, Tab
 pub use ron::value::RawValue;
 pub use place::{Place, PlaceHead};
 pub use project::Project;
-pub use registry::{Build, Changed, Class, CodeInfo, Cost, Ground, Home, Kind, MadeLayer, Part, Prebuilt, RefTo, Registry, SimBuild, TagAsk, Terrain, Tree};
+pub use registry::{Build, Changed, Class, CodeInfo, Cost, Ground, Home, Kind, MadeLayer, Part, Prebuilt, RefTo, Registry, SimBuild, Terrain, Tree};
 pub use scene::{Built, OpenOptions, Row, Scene, Start};
 pub use sim::Simulation;
 pub use session::{BodyHit, SimMode};

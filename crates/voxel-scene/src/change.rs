@@ -513,7 +513,8 @@ impl Scene {
         let live_was = self.stack.live.over.entities.get(&name).cloned();
         *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
         let home = self.reg.part_kind(T::NAME).map(|k| k.home);
-        if !had || home == Some(crate::Home::Sim) {
+        if !had || home == Some(crate::Home::Sim) || T::NAME == crate::kinds::Placed::NAME
+            || (T::NAME == Transform::NAME && self.hand_targets.contains(&id)) {
             return self.restage().inspect_err(|_| {
                 let live = &mut self.stack.live.over.entities;
                 match live_was {
