@@ -104,7 +104,9 @@ struct SwapCtx {
     gas: voxel_engine::gas::GasRenderer,
     sheet: voxel_engine::sheet::SheetRenderer,
     extent: vk::Extent2D,
-    render_done: Vec<vk::Semaphore>, // per swapchain image
+    /// One render-complete semaphore per image when presentation can run
+    /// before its frame fence signals. Empty when the host waits for it.
+    render_done: Vec<vk::Semaphore>,
     /// Can two images be held at once - one being drawn to while the one
     /// before it waits to be presented? (More images than the surface's
     /// minimum.) If not, each frame is presented as soon as it is
@@ -141,12 +143,12 @@ fn shown_area(w: u32, h: u32, window: vk::Extent2D) -> vk::Rect2D {
 fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32) -> Result<bool> {
     let swapchains = [swap.swapchain];
     let indices = [idx];
-    let waits = [swap.render_done[idx as usize]];
+    let wait = swap.render_done.get(idx as usize);
     match unsafe {
         swap.loader.queue_present(
             queue,
             &vk::PresentInfoKHR::default()
-                .wait_semaphores(&waits)
+                .wait_semaphores(wait.map_or(&[], std::slice::from_ref))
                 .swapchains(&swapchains)
                 .image_indices(&indices),
         )
@@ -597,14 +599,18 @@ impl App {
                 None,
             )?;
             let images = loader.get_swapchain_images(swapchain)?;
-            let render_done: Vec<vk::Semaphore> = images
-                .iter()
-                .map(|_| {
-                    gpu.device
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                        .unwrap()
-                })
-                .collect();
+            let two_held = images.len() > caps.min_image_count as usize;
+            // In the deferred awake path the final layout transition has
+            // completed before present_image runs. Present makes the available
+            // writes visible to the presentation engine. The immediate and
+            // driver-wait paths still need the GPU semaphore.
+            let render_done = if two_held && self.awake_wait {
+                Vec::new()
+            } else {
+                images.iter()
+                    .map(|_| gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             log::info!(
                 "swapchain {}x{} {:?} {:?} x{}",
                 extent.width,
@@ -613,7 +619,6 @@ impl App {
                 present_mode,
                 images.len()
             );
-            let two_held = images.len() > caps.min_image_count as usize;
             let views = images
                 .iter()
                 .map(|&image| {
@@ -1567,20 +1572,21 @@ impl App {
             }
             let t_presented = Instant::now();
 
-            let render_done = swap.render_done[img_idx as usize];
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(acquire)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let signal = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(render_done)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let signal = swap.render_done.get(img_idx as usize).map(|&semaphore| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(semaphore)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            });
             d.queue_submit2(
                 gpu.queue,
                 &[vk::SubmitInfo2::default()
                     .wait_semaphore_infos(&wait)
                     .command_buffer_infos(&cbi)
-                    .signal_semaphore_infos(&signal)],
+                    .signal_semaphore_infos(signal.as_slice())],
                 fence,
             )?;
             self.last_submit = Instant::now();
