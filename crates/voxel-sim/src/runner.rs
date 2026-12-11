@@ -7,6 +7,9 @@
 //! Whatever the application wants of the simulation it sends as a job,
 //! run on the simulation's thread before its next step.
 
+mod pick;
+pub use pick::BodyHit;
+
 use crate::app::{Sim, Time};
 use crate::physics::{PhysStats, Pose};
 use crate::ecs::World;
