@@ -409,6 +409,30 @@ presentation. The remaining event spent 1.80 ms in submission one draw
 earlier. This reproduces a periodic delay under a different compositor
 and scene. Its frequency in draws differs from the desktop flights.
 
+The same private Wayland output running the 2560×1440 Alpine flight on
+`9e8e0af` recorded ten presentation stalls at draw IDs 1000 + 341k.
+The calls took 1.779–2.123 ms and the corresponding wall intervals took
+4.908–5.704 ms. All eleven halfway positions stayed below 0.06 ms,
+including one draw on either side. Compilation overlapped this run and
+additional stalls clustered near its end. Use the desktop table above
+for the frame-rate comparison. The viewer wrote all 3,512 measured
+rows before the private Gamescope process exited with signal 11.
+
+To repeat this timing capture without opening a desktop window, run the
+following from the repository root inside `nix develop` on a host with
+Gamescope. The child needs the Nix shell's Vulkan library path. Check
+the realized swapchain mode, image count and measured frame count in
+the log when comparing releases.
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY gamescope --backend headless --expose-wayland \
+  -w 2560 -h 1440 -W 2560 -H 1440 -r 165 -- \
+  env -u DISPLAY LD_LIBRARY_PATH="$LD_LIBRARY_PATH" LV_PRESENT=mailbox LV_SWAP_IMAGES=5 \
+  LV_DUMP_CLOCK=/tmp/alpine-private.clock LV_DUMP_LATENCY=/tmp/alpine-private.csv \
+  "$PWD/target/release/voxel" --scene assets/scenes/alpine/alpine.scene.ron \
+  --fullscreen --edit --bench 12 --full-start --quarter > /tmp/alpine-private.log 2>&1
+```
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
