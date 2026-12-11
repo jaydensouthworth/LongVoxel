@@ -220,9 +220,13 @@ that go with how threads fall.
    Moving bodies now cast point-light shadows on other moving bodies.
    An L-shaped caster shadowed all 780 predicted receiver voxels. Moving
    the lamp and adding a second caster shadowed all 1,351 predicted voxels.
-   Both results repeated at signed 204.8 km sites. Projecting moving-body
-   shadows onto static terrain, cave and night scenes, and full-scene
-   timings with many lights remain open.
+   Both results repeated at signed 204.8 km sites. The night mine now
+   provides a 22 m walk through eight overlapping lamps and emissive ore.
+   Its moving 1440p headless camera measured 1.523–1.531 ms GPU p99 with
+   the eight lamps and 2.761–2.787 ms with 128. Moving a pump lamp behind
+   a shale divider darkened the limestone wall while lighting the floor.
+   [Mine scene and lighting measurements](assets/scenes/night-mine/README.md).
+   Moving bodies casting point-light shadows onto terrain remains open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
@@ -249,7 +253,12 @@ that go with how threads fall.
    from the active scene layers. The private viewer selected a lantern
    through its parent and found a camera by stable ID. At 100,000 entities
    paging and rasterizing the list took 0.277 ms p99 on the CPU at 1×
-   display scale. A game can draw text, translucent panels, screen lines
+   display scale. The camera inspector edits vertical field of view and
+   exposure in the target layer. In the camera preview, changing 55° to
+   28° widened the test marker from 66 to 136 pixels. Changing exposure
+   from 0.5 to 3 raised its median red channel from 168 to 241. The same
+   measurements returned after undo, redo and reopening.
+   A game can draw text, translucent panels, screen lines
    and world-space wire bounds over the finished scene. F3 shows frame
    performance and point-light ranges in both Play and Edit. The private
    window check toggled the HUD and resized the viewport. The Vulkan
