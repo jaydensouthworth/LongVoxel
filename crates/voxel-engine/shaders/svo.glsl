@@ -58,15 +58,14 @@ const uint META_INLINE_MATERIAL = 1u << 28;
 const uint META_MATERIAL_PAIR = 1u << 29;
 
 // The occupancy mask still selects the occupied voxels of a single-material leaf.
-uint leafMaterial(uint base, uint meta, uint address) {
+uint leafMaterial(uint base, uint meta, uint rank) {
     if ((meta & META_INLINE_MATERIAL) != 0u) return base;
-    if ((meta & META_MATERIAL_PAIR) != 0u) {
-        uint rank = address - base;
-        uint group = mats[((base + 3u) >> 2) + (rank >> 4)];
-        uint choice = (group >> (16u + (rank & 15u))) & 1u;
-        return (group >> (8u * choice)) & 255u;
-    }
-    return (mats[address >> 2] >> ((address & 3u) * 8u)) & 255u;
+    bool pair = (meta & META_MATERIAL_PAIR) != 0u;
+    uint address = base + rank;
+    uint index = pair ? ((base + 3u) >> 2) + (rank >> 4) : (address >> 2);
+    uint word = mats[index];
+    uint lane = pair ? ((word >> (16u + (rank & 15u))) & 1u) : (address & 3u);
+    return (word >> (8u * lane)) & 255u;
 }
 const int MAX_LEVELS = 12;
 #ifdef SVO_GROUP_STACK
@@ -445,8 +444,8 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 // material, and its light)
                 h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
                 h.normalIdx = nodeIdx;
-                uint mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
-                h.matId = leafMaterial(node.base, node.meta, mi);
+                uint rank = popBelow(readNode(nodeIdx).mask, bit);
+                h.matId = leafMaterial(node.base, node.meta, rank);
                 uint fl = materials[h.matId].flags;
                 h.color = materials[h.matId].albedo;
                 h.foliage = (fl & MAT_FOLIAGE) != 0u;
@@ -620,8 +619,8 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             } else if (oct) {
                 cm = node.meta;
             } else if (isLeaf) {
-                uint mi = node.base + popBelow(node.mask, bit);
-                matId = leafMaterial(node.base, node.meta, mi);
+                uint rank = popBelow(node.mask, bit);
+                matId = leafMaterial(node.base, node.meta, rank);
                 one = true;
             } else {
                 nIdx = node.base + popBelow(node.mask, bit);
@@ -815,9 +814,9 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 clear = (node.meta & META_CLEAR) != 0u;
             } else if ((node.meta & META_LEAF) != 0u) {
                 // (the materials are counted by the mask as it is stored)
-                uint mi = node.base + popBelow((node.meta & META_SWAYED) != 0u
+                uint rank = popBelow((node.meta & META_SWAYED) != 0u
                                                ? readNode(nodeIdx).mask : node.mask, bit);
-                uint m = leafMaterial(node.base, node.meta, mi);
+                uint m = leafMaterial(node.base, node.meta, rank);
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
             } else {
                 clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;
