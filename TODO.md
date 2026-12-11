@@ -160,8 +160,10 @@ that go with how threads fall.
    verify the edited skyline again. Cover voxel edits and placed models.
    Voxel edits pass the signed 204.8 km Vulkan check. Each 512 m wide,
    1,024 m tall test tower changes 22 pixels in a 4 by 6 pixel rectangle
-   on the 1440p skyline. After saving, changing the stone material ID and
-   reopening from disk, the same 22 pixel positions change in each view.
+   on the 1440p skyline. At 409.6 km the same tower changes eight
+   pixels in a 2 by 4 rectangle in both directions. After saving, changing
+   the stone material ID and reopening, each full image matches its original
+   byte for byte at both distances.
    On arrival, the detailed tree distinguishes a single 6.25 cm air cell
    inside each tower from the adjacent stone, including after the ID change.
    A live edit and Stop update the far buffers while the camera stays
@@ -181,7 +183,10 @@ that go with how threads fall.
    Viewer and headless dig, fill and effect tools now keep world positions
    in double precision. A gameplay regression places, targets and removes
    one 6.25 cm voxel at X coordinates of ±204.8 km and ±2,000 km and
-   checks the adjacent ray misses it. Guided tours retain fractional
+   checks the adjacent ray misses it. A scene saved with individual edits
+   at ±2,000 km recovers both exact voxels and their empty neighbours
+   in the detailed tree after reopening and remapping the material ID.
+   Guided tours retain fractional
    positions while walking and interpolating between distant stops.
 3. **Import.** The CLI imports a selected MagicaVoxel grid into a named
    material model. The original yard arch contains 4,608 cells and occupies
@@ -331,7 +336,12 @@ project defaults and command-line overrides. [Graphics controls](docs/editor.md#
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** Aligned 16-byte node
+- **250 fps 1% low at 1440p at the best picture.** With every pixel traced,
+  two headless Alpine flights with streaming, simulation and effects reached
+  118.22 and 121.96 fps at the 1% low on the RTX 2080 SUPER. The primary
+  trace took more than the 4.00 ms whole-frame budget in every measured frame.
+  [Full-rate and quarter-rate comparison](tools/measure/README.md#full-rate-tracing-at-25601440).
+  Aligned 16-byte node
   reads brought the fixed-quarter native Alpine Play 1% lows to 237.69
   and 246.50 fps. The controls measured 225.74 and 237.22 fps. GPU-pass
   p99 fell to 3.401 and 3.392 ms. All four flights still had 17 recurring

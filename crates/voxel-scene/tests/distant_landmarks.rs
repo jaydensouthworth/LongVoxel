@@ -29,14 +29,14 @@ fn authored_scene(anchor: [f64; 3], towers: bool) -> Scene {
     let layer = Layer::parse(Path::new("landmark.scene.ron"), text).unwrap();
     let scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
     if !towers { return scene; }
-    add_towers(&scene);
+    add_towers(&scene, DISTANCE_M);
     scene
 }
 
-fn add_towers(scene: &Scene) {
+fn add_towers(scene: &Scene, distance_m: i64) {
     scene.voxels().unwrap().edit(|edit| {
         for sign in [-1, 1] {
-            let centre = [sign * DISTANCE_M, HEIGHT_M, Z_M].map(|m| m * 16);
+            let centre = [sign * distance_m, HEIGHT_M, Z_M].map(|m| m * 16);
             let half_extent = [256 * 16, 512 * 16, 256 * 16];
             let lo = [0, 1, 2].map(|i| centre[i] - half_extent[i]);
             let hi = [0, 1, 2].map(|i| centre[i] + half_extent[i] - 1);
@@ -147,9 +147,15 @@ fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
     }).unwrap();
     let opts = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
     let mut scene = read(0.0);
-    add_towers(&scene);
+    add_towers(&scene, DISTANCE_M);
+    let remote_sites = [-2_000_000, 2_000_000].map(|x| [x * 16 + 1, HEIGHT_M * 16, Z_M * 16]);
+    for cell in remote_sites {
+        scene.apply(voxel_scene::Change::Voxels {
+            layer: "edits".into(), brush: Shape::Box { lo: cell, hi: cell }, material: "stone".into(),
+        }).unwrap();
+    }
     let files = scene.save().unwrap();
-    assert_eq!(files.iter().filter(|p| p.extension().is_some_and(|e| e == "lvr")).count(), 2);
+    assert_eq!(files.iter().filter(|p| p.extension().is_some_and(|e| e == "lvr")).count(), 4);
     let index = dir.join("test.edits/shapes.ron");
     let saved = std::fs::read(&index).unwrap();
     assert!(scene.save().unwrap().is_empty());
@@ -168,6 +174,14 @@ fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
             let local = read(x).build_voxels(&opts).unwrap();
             assert_eq!(material_at(&local, 0, [x, HEIGHT_M as f64, Z_M as f64]), None, "opening at {x} m");
             assert_eq!(material_at(&local, 0, [x+0.0625, HEIGHT_M as f64, Z_M as f64]), Some(stone), "wall at {x} m");
+        }
+        for cell in remote_sites {
+            let centre = cell.map(|i| (i as f64 + 0.5) / 16.0);
+            let local = read(centre[0]).build_voxels(&opts).unwrap();
+            assert_eq!(material_at(&local, 0, centre), Some(stone), "saved remote edit at {centre:?}");
+            for dx in [-0.0625, 0.0625] {
+                assert_eq!(material_at(&local, 0, [centre[0] + dx, centre[1], centre[2]]), None);
+            }
         }
     };
     check_sites(&built, STONE);
@@ -416,8 +430,18 @@ fn a_live_far_edit_updates_the_uploaded_buffers_and_stop_removes_it() {
 #[test]
 #[ignore = "requires a Vulkan device and the GPU measurement slot"]
 fn authored_towers_are_visible_on_screen_from_204_km() {
+    compare_saved_towers("edit", DISTANCE_M);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device and the GPU measurement slot"]
+fn authored_towers_are_visible_on_screen_from_409_km() {
+    compare_saved_towers("edit-409km", 409_600);
+}
+
+fn compare_saved_towers(label: &str, distance_m: i64) {
     use Skyline::{Empty, Reopened, Tower};
-    compare_skylines("edit", &[Empty, Tower, Reopened], |dir, anchor, stage| {
+    compare_skylines(label, &[Empty, Tower, Reopened], |dir, anchor, stage| {
         let file = dir.join("landmark.scene.ron");
         let reg = Registry::core();
         if stage == Empty {
@@ -428,7 +452,7 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
         }
         let mut scene = Scene::read(&file, &reg, &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
         if stage == Tower {
-            add_towers(&scene);
+            add_towers(&scene, distance_m);
             assert!(scene.save().unwrap().iter().any(|path| path.extension().is_some_and(|ext| ext == "lvr")));
         }
         scene
@@ -451,7 +475,7 @@ fn compare_skylines(label: &str, stages: &[Skyline], scene_for: impl Fn(&Path, [
     let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
     let mut gpu = Gpu::new(false).unwrap();
     let mut skies = Vec::new();
-    let mut silhouettes: [Vec<usize>; 2] = Default::default();
+    let mut before_save: [Vec<u8>; 2] = Default::default();
     for &stage in stages {
         let scene = scene_for(&cache, anchor, stage);
         let built = scene.build_voxels(&opts).unwrap();
@@ -487,28 +511,27 @@ fn compare_skylines(label: &str, stages: &[Skyline], scene_for: impl Fn(&Path, [
             }
             let direction = usize::from(view == "west");
             let sky = &skies[direction];
-            let mut mask = Vec::new();
+            let mut pixels = 0;
             let mut strongest = 0;
             let mut bounds = [width, height, 0, 0];
             for (i, (a, b)) in rgba.chunks_exact(4).zip(sky.chunks_exact(4)).enumerate() {
                 let difference = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
                 if difference < 3 { continue; }
-                mask.push(i);
+                pixels += 1;
                 strongest = strongest.max(difference);
                 let x = i as u32 % width;
                 let y = i as u32 / width;
                 bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
             }
-            let pixels = mask.len();
             let source = if stage == Skyline::Reopened { "reopened" } else { label };
             eprintln!("{source} {view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
             assert!(pixels >= 4, "{view}: visible silhouette");
             assert!(bounds[0] >= width/2 - 16 && bounds[2] <= width/2 + 16, "{view}: projected width");
             assert!(bounds[1] >= height/2 - 16 && bounds[3] <= height/2 + 16, "{view}: projected height");
             if stage == Skyline::Reopened {
-                assert_eq!(mask, silhouettes[direction], "{view}: saved silhouette after material reassignment");
+                assert!(rgba == before_save[direction], "{view}: changed image after material reassignment and reopen");
             } else {
-                silhouettes[direction] = mask;
+                before_save[direction] = rgba;
             }
         }
         world.destroy(&mut gpu);
