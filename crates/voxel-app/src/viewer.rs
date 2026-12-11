@@ -1202,7 +1202,7 @@ impl App {
                 particles: &swap.particles,
                 draws: &draws,
             };
-            let parity = renderer.record_beside(d, cb, &setup, true, |parity, set| {
+            let parity = renderer.record_scene(d, cb, &setup, true, Some(&swap.bodies), |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws);
                 // (the gases' picture needs nothing of the frame's own)
                 over.record_beside(d, cb, set, parity);

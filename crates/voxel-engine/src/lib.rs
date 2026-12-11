@@ -40,6 +40,8 @@ pub mod shaders {
     pub const MIRROR_LIST: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/mirrorlist.comp.spv"));
     pub const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/light.comp.spv"));
+    pub const RESOLVE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resolve_bodies.comp.spv"));
+    pub const SHADE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_bodies.comp.spv"));
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const GAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.comp.spv"));
     pub const GAS_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.vert.spv"));

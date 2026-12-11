@@ -67,6 +67,16 @@ fn main() -> anyhow::Result<()> {
         .arg(out_dir.join("trace_sway.comp.spv"))
         .status()?;
     anyhow::ensure!(status.success(), "glslc failed on trace.comp (sway)");
+    for name in ["shade", "resolve"] {
+        let status = Command::new(&glslc)
+            .args(["--target-env=vulkan1.3", "-O", "-DBODY_REFLECTIONS", "-I"])
+            .arg(&shader_dir)
+            .arg(shader_dir.join(format!("{name}.comp")))
+            .arg("-o")
+            .arg(out_dir.join(format!("{name}_bodies.comp.spv")))
+            .status()?;
+        anyhow::ensure!(status.success(), "glslc failed on {name}.comp (body reflections)");
+    }
     // ... and the bodies' vertex shader as it is for a device that can
     // shade a primitive more coarsely than a fragment a pixel
     let status = Command::new(&glslc)
