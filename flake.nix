@@ -11,6 +11,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           shaderc              # glslc
+          python3              # measurement and shader verification tools
           vulkan-loader
           vulkan-validation-layers
           vulkan-tools         # vulkaninfo

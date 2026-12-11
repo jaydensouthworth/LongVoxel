@@ -26,6 +26,7 @@
 # the simulation its file names. Its world is kept in a folder of its own
 # in the cache and pushes none of the test scene's out.
 S=${LV_SCRATCH:-/tmp/longvoxel-measure}; T=$(dirname "$0")
+B=${CARGO_TARGET_DIR:-./target}/release/voxel
 if [ "$1" = "--compare" ]; then
   # scene_golden.sh --compare <label> <label>: two runs set side by side.
   # The blocks must be the same text. The stills are never the same
@@ -42,19 +43,27 @@ if [ "$1" = "--compare" ]; then
   for f in still_plain still_all flight yard yard_bodies; do
     # (a run from before there was a yard has no picture of it)
     [ -f $a/$f.png ] && [ -f $b/$f.png ] || continue
-    echo -n "$f: "; ./target/release/voxel --diff $a/$f.png $b/$f.png 8 2>&1 | sed -E 's/^.*\.png: //' | tail -1
+    echo -n "$f: "; "$B" --diff $a/$f.png $b/$f.png 8 2>&1 | sed -E 's/^.*\.png: //' | tail -1
   done
   grep -E '^forest, cells|^flight|^ +[^ ]+ (flight40|groundwalk|groundstrafe|turn3)' ${a}_varies.txt | sed "s/^/  $2: /"
   grep -E '^forest, cells|^flight|^ +[^ ]+ (flight40|groundwalk|groundstrafe|turn3)' ${b}_varies.txt | sed "s/^/  $3: /"
   exit 0
 fi
 L=${1:?usage: scene_golden.sh <label> | --compare <label> <label>}
-D=$S/golden_$L; mkdir -p "$D"
+D=$S/golden_$L
 G=$S/golden_$L.txt; V=$S/golden_${L}_varies.txt
-B=./target/release/voxel
 if pgrep -x voxel -a | grep -qE -- '--view( |$)|--bench|--fullscreen'; then
   echo "a viewer is open: not started" >&2; exit 2
 fi
+# Another worktree can replace the shared release executable mid-capture.
+# Verify and render the same private copy for the whole run.
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/longvoxel-golden-elf.XXXXXXXX") || exit $?
+trap 'rm -f "$snapshot/voxel"; rmdir "$snapshot"' EXIT
+trap 'exit 1' HUP INT TERM
+cp "$B" "$snapshot/voxel" || exit $?
+B=$snapshot/voxel
+python3 "$T/verify_shaders.py" "$B" || exit $?
+mkdir -p "$D" || exit $?
 : > "$G"; : > "$V"
 say() { echo "$@" | tee -a "$G"; }
 # (a log line without its stamp and source)
@@ -111,7 +120,7 @@ grep -E 'tree: streamed|FAILED|[Ee]rror|panic' "$log" | bare \
 # (a mean colour of these moves by 1/255 from one run to the next: the
 # other file)
 if command -v magick >/dev/null; then
-  LV_SCRATCH=$D sh $T/lod_truth.sh forest --view-pos 30128,0,30788 --agl 80 --yaw 225 --pitch -38 >> "$V"
+  LV_BIN="$B" LV_SCRATCH=$D sh $T/lod_truth.sh forest --view-pos 30128,0,30788 --agl 80 --yaw 225 --pitch -38 >> "$V"
   say "   lod_truth.sh forest: $(grep -c '^forest, cells' "$V") sizes of cell, in the other file"
 else
   say "   (no ImageMagick: lod_truth.sh not run)"
@@ -147,7 +156,7 @@ grep -oE 'it kept up|it fell behind' $D/spring.txt | sed 's/^/   spring-test: /'
 say "== 6. the benchmark flight (its last frame: flight.png; its times: the other file)"
 capture "$B" --frames 1000 --path bench:40 --no-stream --quarter --no-effects --out $D/flight.png
 grep -E 'frame\(s\)' "$log" | grep -oE 'steady.*' | sed 's/^/flight, a quarter: /' >> "$V"
-LV_SCRATCH=$D sh $T/ab_time.sh $B $L >> "$V"
+LV_SCRATCH=$D sh "$T/ab_time.sh" "$B" "$L" >> "$V"
 
 say "== 7. cargo test --workspace"
 capture cargo test --release --offline --workspace
