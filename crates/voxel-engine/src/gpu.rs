@@ -252,6 +252,10 @@ impl Gpu {
             .map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
     }
 
+    pub(crate) fn device_memory_left(&self) -> String {
+        self.memory_available().map_or_else(|| "unreported".to_owned(), |n| format!("{n} bytes"))
+    }
+
     pub fn create_buffer(
         &mut self,
         name: &str,
@@ -259,21 +263,30 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
         location: MemoryLocation,
     ) -> Result<Buffer> {
-        unsafe {
+        let result = (|| unsafe {
             let buffer = self.device.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(usage),
                 None,
             )?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
-            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+            let allocation = match self.allocator.allocate(&AllocationCreateDesc {
                 name,
                 requirements,
                 location,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })?;
-            self.device
-                .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
+            }) {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(anyhow::Error::new(error));
+                }
+            };
+            if let Err(error) = self.device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) {
+                self.device.destroy_buffer(buffer, None);
+                self.allocator.free(allocation).context("releasing unbound buffer memory")?;
+                return Err(error.into());
+            }
             if location != MemoryLocation::GpuOnly {
                 // (where the driver put what the CPU is to see: on the
                 // card, through its small mapped window, or in system
@@ -303,7 +316,10 @@ impl Gpu {
                 size,
                 device_address,
             })
-        }
+        })();
+        result.with_context(|| {
+            format!("creating buffer {name:?} ({size} bytes, {location:?}), available device-local memory: {}", self.device_memory_left())
+        })
     }
 
     pub fn create_storage_image(
@@ -517,10 +533,10 @@ impl Gpu {
 
     pub fn destroy_buffer(&mut self, mut buf: Buffer) {
         unsafe {
+            self.device.destroy_buffer(buf.raw, None);
             if let Some(a) = buf.allocation.take() {
                 let _ = self.allocator.free(a);
             }
-            self.device.destroy_buffer(buf.raw, None);
         }
     }
 
@@ -581,6 +597,9 @@ impl Gpu {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
             )?[0];
+            let mut transfer = Transfer {
+                device: &self.device, pool: self.cmd_pool, cb, fence: vk::Fence::null(),
+            };
             self.device.begin_command_buffer(
                 cb,
                 &vk::CommandBufferBeginInfo::default()
@@ -588,18 +607,27 @@ impl Gpu {
             )?;
             f(&self.device, cb);
             self.device.end_command_buffer(cb)?;
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let cbs = [cb];
+            transfer.fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             self.device.queue_submit(
                 self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&cbs)],
-                fence,
+                &[vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb))],
+                transfer.fence,
             )?;
-            self.device.wait_for_fences(&[fence], true, u64::MAX)?;
-            self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.cmd_pool, &cbs);
+            if let Err(error) = self.device.wait_for_fences(&[transfer.fence], true, u64::MAX) {
+                // A host-side wait failure need not mean that the queue stopped using the staging buffer.
+                if error != vk::Result::ERROR_DEVICE_LOST {
+                    loop {
+                        match self.device.queue_wait_idle(self.queue) {
+                            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
+                            Err(_) => match self.device.get_fence_status(transfer.fence) {
+                                Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
+                                _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+                            },
+                        }
+                    }
+                }
+                return Err(error.into());
+            }
             Ok(())
         }
     }
@@ -610,31 +638,55 @@ impl Gpu {
         if data.is_empty() {
             return Ok(());
         }
+        anyhow::ensure!(offset <= dst.size && data.len() as u64 <= dst.size - offset,
+            "upload of {} bytes at offset {offset} exceeds {}-byte buffer", data.len(), dst.size);
         let mut staging = self.create_buffer(
             "staging",
             data.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
-        staging
-            .mapped_slice_mut()
-            .context("staging not mapped")?[..data.len()]
-            .copy_from_slice(data);
-        let (src_raw, dst_raw, len) = (staging.raw, dst.raw, data.len() as u64);
-        self.one_shot(|d, cb| unsafe {
-            d.cmd_copy_buffer(
-                cb,
-                src_raw,
-                dst_raw,
-                &[vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: offset,
-                    size: len,
-                }],
-            );
-        })?;
+        let result = (|| -> Result<()> {
+            staging
+                .mapped_slice_mut()
+                .and_then(|mapped| mapped.get_mut(..data.len()))
+                .context("staging mapping is smaller than the upload")?
+                .copy_from_slice(data);
+            let (src_raw, dst_raw, len) = (staging.raw, dst.raw, data.len() as u64);
+            self.one_shot(|d, cb| unsafe {
+                d.cmd_copy_buffer(
+                    cb,
+                    src_raw,
+                    dst_raw,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: offset,
+                        size: len,
+                    }],
+                );
+            })?;
+            Ok(())
+        })();
         self.destroy_buffer(staging);
-        Ok(())
+        result.with_context(|| format!("uploading {} bytes at offset {offset}, available device-local memory: {}",
+            data.len(), self.device_memory_left()))
+    }
+}
+
+// An immediate command may fail at begin, end, fence creation or submission.
+struct Transfer<'a> {
+    device: &'a ash::Device,
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_fence(self.fence, None);
+            self.device.free_command_buffers(self.pool, &[self.cb]);
+        }
     }
 }
 
@@ -673,4 +725,53 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub format: vk::Format,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{gpu_world::GpuWorld, world::{GpuNode, World}};
+
+    // Run with LONGVOXEL_VALIDATE=1 cargo test -p voxel-engine --lib
+    // failed_world_construction_releases_buffers_for_the_next_upload -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn failed_world_construction_releases_buffers_for_the_next_upload() -> Result<()> {
+        let mut gpu = Gpu::new(false)?;
+        let mut world = World {
+            nodes: vec![GpuNode { mask: [0; 2], base: 0, meta: 0 }],
+            materials_packed: vec![0], normals_packed: vec![0; 2],
+            root_size_vox: 4, material_count: 0, prefabs: None,
+        };
+        let live_allocations = |gpu: &Gpu| gpu.allocator.generate_report().allocations.len();
+        let before = live_allocations(&gpu);
+        // The two earlier uploads succeeded. The third exceeds the allocated normals buffer.
+        let failed = GpuWorld::new(&mut gpu, &world, 1, 4);
+        let error = failed.err().context("expected an oversized initial upload to fail")?;
+        assert!(format!("{error:#}").contains("uploading 8 bytes of world normals"), "{error:#}");
+        assert_eq!(live_allocations(&gpu), before);
+        world.normals_packed.truncate(1);
+
+        // On a memory-constrained dedicated card, attempt a real allocation after the nodes
+        // buffer. Skip this part on hardware that might actually have room for the request.
+        if gpu.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU &&
+            gpu.memory_available().is_some_and(|free| free < 3 << 30)
+        {
+            match GpuWorld::new(&mut gpu, &world, 1, u32::MAX - 3) {
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("buffer \"materials\"") && message.contains("4294967292 bytes"), "{message}");
+                    eprintln!("driver allocation failure: {message}");
+                }
+                // A driver may overcommit a request exceeding its instantaneous budget.
+                Ok(overcommitted) => overcommitted.destroy(&mut gpu),
+            }
+            assert_eq!(live_allocations(&gpu), before);
+        }
+        let ready = GpuWorld::new(&mut gpu, &world, 1, 4)?;
+        assert_eq!(live_allocations(&gpu), before + 4);
+        ready.destroy(&mut gpu);
+        assert_eq!(live_allocations(&gpu), before);
+        Ok(())
+    }
 }
