@@ -232,16 +232,19 @@ pub fn write_file(path: &Path, text: &str) -> Result<()> {
 
 /// Replace a layer or generated model with a completely written sibling.
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    replace_bytes(path, bytes, false)
+    replace_bytes(path, false, |f| Ok(std::io::Write::write_all(f, bytes)?))
 }
 
 /// Atomic slot replacement with file and (on Unix) directory durability.
 pub fn write_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
-    replace_bytes(path, bytes, true)
+    write_checkpoint_with(path, |f| Ok(std::io::Write::write_all(f, bytes)?))
 }
 
-fn replace_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
-    use std::io::Write;
+pub fn write_checkpoint_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
+    replace_bytes(path, true, write)
+}
+
+fn replace_bytes(path: &Path, durable: bool, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| anyhow!("{} is no file's name", path.display()))?;
@@ -261,7 +264,7 @@ fn replace_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
         }
     };
-    let result = file.write_all(bytes).and_then(|()| {
+    let result = write(&mut file).and_then(|()| {
         if durable { file.sync_all()?; }
         drop(file);
         std::fs::rename(&beside, path)?;

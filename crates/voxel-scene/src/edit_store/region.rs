@@ -2,6 +2,8 @@
 //! sub-blocks. Every changed voxel carries a material name through the
 //! palette, including air for an explicit removal.
 mod outline;
+mod walking;
+pub use walking::{SessionEdits, SessionVoxelRead};
 mod snapshot;
 use super::GroundStamp;
 use crate::kinds::material_id;

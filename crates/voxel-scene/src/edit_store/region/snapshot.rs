@@ -38,6 +38,15 @@ impl SnapshotDir {
         }
     }
 
+    /// One process-private spill file. Closed pages reopen by name inside
+    /// the owned directory and consume no idle descriptor.
+    pub(super) fn spill() -> Result<(SnapshotFile, File)> {
+        let dir = Self::new()?;
+        let private = dir.0.join("session.blocks");
+        let out = File::create_new(&private)?;
+        Ok((SnapshotFile { private, copied: false, _dir: dir }, out))
+    }
+
     pub(super) fn pin(self: &Arc<Self>, source: &Path, revision: u64) -> Result<SnapshotFile> {
         let private = self
             .0

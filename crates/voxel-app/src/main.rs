@@ -57,6 +57,7 @@ struct Args {
     game_fps: u32,
     game_save: Option<std::path::PathBuf>,
     game_load: Option<std::path::PathBuf>,
+    game_previous: bool,
     game_for_ms: Option<u32>,
     scene_said: bool,
     audio_seconds: f64,
@@ -232,6 +233,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         game_fps: 250,
         game_save: None,
         game_load: None,
+        game_previous: false,
         game_for_ms: None,
         scene_said: false,
         audio_seconds: 1.0,
@@ -341,7 +343,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--pos" => a.pos = Some(vec3(&val())),
             "--game" => a.game = Some(val().into()),
             "--game-save" => a.game_save = Some(val().into()),
-            "--game-load" => a.game_load = Some(val().into()),
+            "--game-load" | "--game-load-previous" => {
+                a.game_previous = k == "--game-load-previous";
+                a.game_load = Some(val().into());
+            }
             "--game-for-ms" => a.game_for_ms = Some(val().parse().expect("game duration in milliseconds")),
             "--game-fps" => a.game_fps = val().parse().expect("game presentation rate"),
             "--animation-time" => a.animation_time = Some(val().parse().expect("animation time in seconds")),
@@ -3204,7 +3209,10 @@ fn main() -> Result<()> {
     let mut args = parse_args(std::env::args().skip(1));
     anyhow::ensure!(args.game.is_some() || args.game_load.is_some() || (args.game_save.is_none() && args.game_for_ms.is_none()),
         "--game-save and --game-for-ms require --game or --game-load");
-    let game_slot = args.game_load.as_deref().map(game::Slot::load).transpose()?;
+    let game_slot = args.game_load.as_deref().map(|p| {
+        if args.game_previous { game::Slot::previous(p, "previous generation requested") }
+        else { game::Slot::load(p) }
+    }).transpose()?;
     if let Some(slot) = &game_slot {
         if !args.scene_said { args.scene.clone_from(&slot.scene); }
     }
@@ -3232,14 +3240,31 @@ fn main() -> Result<()> {
         log::info!("wrote {}", out.display());
         return Ok(());
     }
-    let variant = alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
+    let variant = |args: &Args| alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
         no_forest: args.no_forest, scene_forest: args.scene_forest };
-    let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
+    let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant(&args))?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
     }
     if args.game.is_some() || game_slot.is_some() {
-        return game::run(scene, &args, game_slot);
+        let latest = game_slot.as_ref().is_some_and(|s| !s.recovered);
+        let result = game::run(scene, &args, game_slot);
+        let Err(error) = result else { return Ok(()) };
+        if !latest || !error.is::<voxel_scene::SessionVoxelRead>() { return Err(error); }
+        let path = args.game_load.as_ref().unwrap();
+        let saved = game::Slot::previous(path, &format!("{error:#}"))?;
+        if !args.scene_said { args.scene.clone_from(&saved.scene); }
+        let (older_project, older_scene) = find_scene(&args.scene)?;
+        if older_project.root != project.root {
+            // Alpine binds project physics once per process. Start the older
+            // project as an ordinary previous-generation launch.
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1)).arg("--game-load-previous").arg(path).status()?;
+            anyhow::ensure!(status.success(), "recovered project exited with {status}");
+            return Ok(());
+        }
+        let scene = alpine::open(&older_scene, &code, overrides(&args)?, variant(&args))?;
+        return game::run(scene, &args, Some(saved));
     }
     if let Some(goal) = args.nav_to {
         use voxel_sim::navigation::{FollowStatus, GroundLimits, GroundStatus};
