@@ -25,6 +25,40 @@ pub struct ChunkRecord {
     pub materials: Vec<u8>,
 }
 
+impl EditChunk {
+    pub(super) fn from_record(record: &ChunkRecord) -> Result<Self> {
+        let count: usize = record.rows.iter().map(|r| r.count_ones() as usize).sum();
+        ensure!(
+            count > 0 && (record.materials.len() == 1 || record.materials.len() == count),
+            "invalid edit chunk material count"
+        );
+        let one = record.materials[0];
+        let mut chunk = EditChunk {
+            set: *record.rows,
+            one,
+            mats: None,
+            put: 0,
+        };
+        if record.materials.len() == 1 {
+            chunk.put = if one == 0 { 0 } else { count as u16 };
+        } else {
+            let mut data = Box::new([0; 4096]);
+            let mut values = record.materials.iter();
+            for (row, &set) in chunk.set.iter().enumerate() {
+                let mut bits = set;
+                while bits != 0 {
+                    let mat = *values.next().unwrap();
+                    data[16 * row + bits.trailing_zeros() as usize] = mat;
+                    chunk.put += u16::from(mat != 0);
+                    bits &= bits - 1;
+                }
+            }
+            chunk.mats = Some(data);
+        }
+        Ok(chunk)
+    }
+}
+
 impl EditLayer {
     pub fn stored_shapes(&self) -> Vec<ShapeRecord> {
         self.ops
@@ -42,8 +76,30 @@ impl EditLayer {
     /// Pack only written voxels. Natural history and hash-table order do
     /// not influence the byte representation of a chunk.
     pub fn stored_regions(&self) -> BTreeMap<RegionKey, Vec<ChunkRecord>> {
+        self.region_records(None)
+    }
+
+    pub(super) fn region_records(
+        &self,
+        only: Option<&HashSet<RegionKey, Keyed>>,
+    ) -> BTreeMap<RegionKey, Vec<ChunkRecord>> {
         let mut regions = BTreeMap::<_, Vec<_>>::new();
-        for (key, chunk) in &self.chunks {
+        if let Some(changed) = only {
+            for &key in changed {
+                regions.insert(key, Vec::new());
+            }
+        }
+        let mut keys: Vec<_> = self.index[0]
+            .iter()
+            .filter(|k| {
+                only.is_none_or(|changed| changed.contains(&k.map(|c| c.div_euclid(REGION_CHUNKS))))
+            })
+            .collect();
+        // Traverse pages together when a full export or changed region spans
+        // more clean pages than the budget can retain.
+        keys.sort_unstable_by_key(|k| (k.map(|c| c.div_euclid(16)), **k));
+        for key in keys {
+            let chunk = self.chunk(key).unwrap();
             if !chunk.any() {
                 continue;
             }
@@ -98,64 +154,25 @@ impl EditLayer {
             layer.keep_at(record.seq, record.shape, record.material, record.top);
         }
         for (&region, records) in regions {
-            let origin = region.map(|k| k.checked_mul(REGION_CHUNKS));
-            ensure!(
-                origin.iter().all(Option::is_some),
-                "edit region outside coordinate range"
-            );
-            for record in records {
-                let key = [0, 1, 2].map(|a| origin[a].unwrap() + i64::from(record.local[a]));
-                ensure!(
-                    key.iter()
-                        .all(|&k| k > i64::MIN / CHUNK + 1 && k < i64::MAX / CHUNK - 1),
-                    "edit chunk outside coordinate range"
-                );
-                ensure!(
-                    !layer.chunks.contains_key(&key),
-                    "duplicate edit chunk {key:?}"
-                );
-                let count: usize = record.rows.iter().map(|r| r.count_ones() as usize).sum();
-                ensure!(
-                    count > 0 && (record.materials.len() == 1 || record.materials.len() == count),
-                    "invalid edit chunk material count"
-                );
-                let one = record.materials[0];
-                let mut chunk = EditChunk {
-                    set: *record.rows,
-                    one,
-                    mats: None,
-                    put: 0,
-                };
-                if record.materials.len() == 1 {
-                    chunk.put = if one == 0 { 0 } else { count as u16 };
-                } else {
-                    let mut data = Box::new([0; 4096]);
-                    let mut values = record.materials.iter();
-                    for (row, &set) in chunk.set.iter().enumerate() {
-                        let mut bits = set;
-                        while bits != 0 {
-                            let mat = *values.next().unwrap();
-                            data[16 * row + bits.trailing_zeros() as usize] = mat;
-                            chunk.put += u16::from(mat != 0);
-                            bits &= bits - 1;
-                        }
-                    }
-                    chunk.mats = Some(data);
-                }
-                if chunk.put > 0 {
-                    layer.put_crossed(key, true);
-                }
-                let mut k = key;
-                for level in &mut layer.index {
-                    if !level.insert(k) {
-                        break;
-                    }
-                    k = k.map(|c| c.div_euclid(4));
-                }
-                layer.chunks.insert(key, Box::new(chunk));
-            }
+            layer.restore_region(region, records)?;
         }
         Ok(layer)
+    }
+
+    /// Restore one independently decoded block into a layer being built.
+    /// The caller publishes the completed layer only after every block validates.
+    fn restore_region(&mut self, region: RegionKey, records: &[ChunkRecord]) -> Result<()> {
+        for record in records {
+            let key = Self::archive_key(region, record.local)?;
+            ensure!(
+                !self.index[0].contains(&key),
+                "duplicate edit chunk {key:?}"
+            );
+            let chunk = EditChunk::from_record(record)?;
+            self.index_chunk(key, chunk.put > 0);
+            self.chunks.insert(key, Box::new(chunk));
+        }
+        Ok(())
     }
 }
 

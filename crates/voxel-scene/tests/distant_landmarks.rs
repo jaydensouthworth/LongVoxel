@@ -178,6 +178,166 @@ fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
 
 /// Edits delivered after opening the scene must appear in the actual
 /// buffers sent to a stationary viewport, including after Play and Stop.
+// Compare reachable nodes, normals and materials independently of the slots
+// assigned by the streaming allocator when it returns to the first site.
+fn subtree_bytes(image: &Built, node: usize, out: &mut Vec<u8>) {
+    let n = image.world.nodes[node];
+    out.extend(bytemuck::bytes_of(&n.mask));
+    out.extend(n.meta.to_le_bytes());
+    let normals: &[u16] = bytemuck::cast_slice(&image.world.normals_packed);
+    out.extend(normals[node].to_le_bytes());
+    let occupied = n.mask.iter().map(|m| m.count_ones() as usize).sum::<usize>();
+    if n.meta & META_HOMOG != 0 {
+        out.extend(n.base.to_le_bytes());
+    } else if n.meta & META_LEAF != 0 {
+        let materials: &[u8] = bytemuck::cast_slice(&image.world.materials_packed);
+        out.extend(&materials[n.base as usize..n.base as usize + occupied]);
+    } else {
+        for child in n.base as usize..n.base as usize + occupied { subtree_bytes(image, child, out); }
+    }
+}
+
+fn stream_to_edit_sites(scene: &Scene, options: &OpenOptions, anchor: [f64; 3], sites: [[i64; 3]; 2]) {
+    use std::time::{Duration, Instant};
+    use voxel_engine::stream::{StreamInit, Streamer};
+    let mut image = scene.build_voxels(options).unwrap();
+    let cap = 32768;
+    let stream = Streamer::new(StreamInit {
+        nodes: image.world.nodes.clone(), normals: bytemuck::cast_slice(&image.world.normals_packed).to_vec(),
+        mats_used: image.world.material_count as u32, node_cap: cap, mat_cap: cap * 4,
+        trees: scene.build_voxels(options).unwrap().trees, registry: scene.materials().clone(),
+        gen_angle: options.gen_angle, built_for: anchor, hysteresis: Some(1.0),
+    });
+    image.world.nodes.resize(cap as usize, bytemuck::Zeroable::zeroed());
+    image.world.materials_packed.resize(cap as usize, 0);
+    image.world.normals_packed.resize(cap as usize / 2, 0);
+    stream.follow(0, true);
+    let mut original = None;
+    for site in [sites[0], sites[1], sites[0]] {
+        let pos = site.map(|v| v as f64 / 16.);
+        stream.set_camera(pos);
+        let start = Instant::now();
+        loop {
+            for packet in stream.drain(usize::MAX) {
+                for (i, buf) in [
+                    bytemuck::cast_slice_mut::<_, u8>(&mut image.world.nodes),
+                    bytemuck::cast_slice_mut::<_, u8>(&mut image.world.materials_packed),
+                    bytemuck::cast_slice_mut::<_, u8>(&mut image.world.normals_packed),
+                ].into_iter().enumerate() {
+                    for &(src, at, n) in &packet.regions[i] {
+                        let (src, at, n) = (src as usize, at as usize, n as usize);
+                        buf[at..at+n].copy_from_slice(&packet.blob[src..src+n]);
+                    }
+                }
+                if let Some(corners) = packet.corners {
+                    for (t, corner) in image.trees.iter_mut().zip(corners) {
+                        t.offset = [0, 1, 2].map(|a| t.offset[a] + (t.corner[a] - corner[a]) as f64);
+                        t.corner = corner;
+                    }
+                }
+            }
+            if stream.settled() && material_at(&image, 0, pos) == Some(STONE) { break; }
+            assert!(start.elapsed() < Duration::from_secs(20), "streamed near edit at {pos:?}");
+            std::thread::yield_now();
+        }
+        let next = [pos[0] + 0.0625, pos[1], pos[2]];
+        assert_eq!(material_at(&image, 0, next), None);
+        if site == sites[0] {
+            let mut bytes = Vec::new();
+            subtree_bytes(&image, image.trees[0].root as usize, &mut bytes);
+            if let Some(ref before) = original { assert_eq!(&bytes, before); }
+            original = Some(bytes);
+        }
+    }
+}
+
+#[test]
+fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
+    use voxel_scene::{Change, SimMode};
+    let dir = std::env::temp_dir().join(format!("lv-paged-edits-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("paged.scene.ron");
+    let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
+    let registry = Registry::core();
+    std::fs::write(&file, authored_scene(anchor, false).stack().layers()[0].text(Some(&registry))).unwrap();
+    let open = || {
+        let mut scene = Scene::read(&file, &registry, &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
+        scene.set_edit_page_budget(5000);
+        scene
+    };
+    let sites = [-1, 1].map(|sign| [sign * DISTANCE_M * 16, HEIGHT_M * 16, Z_M * 16]);
+    let next = |p: [i64; 3]| [p[0] + 1, p[1], p[2]];
+    let mut first = open();
+    first.edit_layer("edits").unwrap().edit(|edits| {
+        for site in sites {
+            edits.set(site, STONE);
+            edits.set(next(site), 0);
+        }
+    });
+    first.save().unwrap();
+    drop(first);
+    let manifest = dir.join("paged.edits/shapes.ron");
+    let original = std::fs::read(&manifest).unwrap();
+    let mut scene = open();
+    let source = scene.edit_layer("edits").unwrap();
+    source.read(|edits| {
+        assert_eq!(edits.residency().clean_bytes, 0);
+        for site in sites {
+            let cell = site.map(|v| v.div_euclid(4096) * 4096);
+            assert_eq!(edits.put_in(cell, 4096), Some(STONE));
+        }
+        assert_eq!(edits.residency().page_loads, 0, "coarse material lives in the index");
+        for site in [sites[0], sites[1], sites[0]] {
+            assert_eq!(edits.get(site), Some(STONE));
+            assert_eq!(edits.get(next(site)), Some(0));
+            let r = edits.residency();
+            assert!(r.clean_bytes > 0 && r.clean_bytes <= 5000);
+        }
+        assert_eq!(edits.residency().page_loads, 3);
+    });
+    let options = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
+    let built = scene.build_voxels(&options).unwrap();
+    for site in sites {
+        assert_eq!(material_at(&built, 1, site.map(|v| v as f64 / 16.)), Some(STONE));
+    }
+    stream_to_edit_sites(&scene, &options, anchor, sites);
+    let target = next(sites[0]);
+    let undo = scene.apply(Change::Voxels { layer: "edits".into(), brush: Shape::Box { lo: target, hi: target }, material: "stone".into() }).unwrap();
+    assert_eq!(source.read(|e| e.residency().writable_chunks), 1);
+    source.read(|e| { assert_eq!(e.get(sites[1]), Some(STONE)); assert_eq!(e.get(target), Some(STONE)); });
+    let before_save = source.read(|e| e.residency().page_loads);
+    assert_eq!(scene.save().unwrap().iter().filter(|p| p.extension().is_some_and(|e| e == "lvr")).count(), 1);
+    assert_eq!(source.read(|e| e.residency().page_loads), before_save);
+    scene.session(SimMode::Stepped).unwrap();
+    scene.voxels().unwrap().edit(|e| e.set(target, 0));
+    scene.stop().unwrap();
+    assert_eq!(source.read(|e| e.get(target)), Some(STONE));
+    scene.apply(undo).unwrap();
+    scene.save().unwrap();
+    assert_eq!(std::fs::read(manifest).unwrap(), original);
+    let reopened = open();
+    for site in sites {
+        reopened.edit_layer("edits").unwrap().read(|e| {
+            assert_eq!(e.get(site), Some(STONE));
+            assert_eq!(e.get(next(site)), Some(0));
+        });
+    }
+    let cleared = sites[1];
+    let undo = scene.apply(Change::Voxels { layer: "edits".into(), material: "air".into(),
+        brush: Shape::Box { lo: cleared.map(|v| v - 1), hi: cleared.map(|v| v + 90) } }).unwrap();
+    assert!(scene.save().unwrap().iter().all(|p| !p.extension().is_some_and(|e| e == "lvr")));
+    let removed = open();
+    removed.edit_layer("edits").unwrap().read(|e| {
+        assert_eq!(e.size().0, 1, "the last sparse chunk removed from its region stays gone on reopen");
+        assert_eq!(e.get(cleared), Some(0));
+        assert_eq!(e.get(sites[0]), Some(STONE));
+    });
+    scene.apply(undo).unwrap();
+    scene.save().unwrap();
+    assert_eq!(std::fs::read(dir.join("paged.edits/shapes.ron")).unwrap(), original);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_live_far_edit_updates_the_uploaded_buffers_and_stop_removes_it() {
     use std::time::{Duration, Instant};

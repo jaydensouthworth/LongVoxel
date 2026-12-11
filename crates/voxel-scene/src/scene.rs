@@ -131,6 +131,7 @@ struct DetachedEdits {
 
 pub struct Scene {
     stores: Vec<StoredLayer>,
+    clean_edit_budget: usize,
     /// Unsaved edits belonging to a layer removed from the stack. An undo
     /// can reattach them, and an explicit Save can write them to that layer.
     detached_edits: std::collections::BTreeMap<PathBuf, DetachedEdits>,
@@ -384,6 +385,7 @@ impl Scene {
         let stores = StoredLayer::open(&stack, &stage)?;
         Ok(Scene {
             stores,
+            clean_edit_budget: 32 << 20,
             detached_edits: Default::default(),
             session_state: Default::default(),
             hand_targets: made.hand_targets,
@@ -555,7 +557,7 @@ impl Scene {
                         slot.store = saved.store.clone();
                         slot.saved_revision = None;
                         crate::edit_store::remap(&saved.edits, &saved.materials, &made.materials)?
-                    } else { slot.store.load(&made.materials)? },
+                    } else { slot.store.load(&made.materials, self.clean_edit_budget)? },
                 };
                 layers.push((layer, slot.ground, slot.standing));
             }
@@ -568,7 +570,7 @@ impl Scene {
                 let voxels = if reopen {
                     let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };
                     if replacement_near.is_none() {
-                        let layers = Self::load_edits(replacement_stores.as_ref().unwrap(), &made.materials)?;
+                        let layers = self.load_edits(replacement_stores.as_ref().unwrap(), &made.materials)?;
                         replacement_near = Some(Near::make(&made.generator, &made.generator_with, &made.world, &build, &stage, &self.reg, false, layers)?);
                     }
                     replacement_near.as_ref().unwrap().voxels.edits()
@@ -823,17 +825,22 @@ impl Scene {
         if let Some(near) = self.near.get() {
             for (source, slot) in near.voxels.authored_layers().zip(&mut self.stores) {
                 if slot.saved_revision == Some(source.revision()) { continue; }
-                let (revision, shapes, regions) = source.read(|edits| {
-                    (source.revision(), edits.stored_shapes(), edits.stored_regions())
+                let stamp = near.stamp(&self.stage, &self.reg)?;
+                let base = slot.store.generation(stamp);
+                let (revision, shapes, regions, changed_only) = source.read(|edits| {
+                    let changes = base.and_then(|g| edits.stored_changes(g));
+                    let changed_only = changes.is_some();
+                    (source.revision(), edits.stored_shapes(), changes.unwrap_or_else(|| edits.stored_regions()), changed_only)
                 });
                 // Compression and I/O run after releasing the streaming source.
-                written.extend(slot.store.save(shapes, regions, near.stamp(&self.stage, &self.reg)?, &self.materials)?);
+                written.extend(slot.store.save(shapes, regions, stamp, &self.materials, changed_only)?);
+                if let Some(g) = slot.store.generation(stamp) { source.mark_archive_saved(revision, g); }
                 slot.saved_revision = Some(revision);
             }
         }
         while let Some(mut entry) = self.detached_edits.first_entry() {
             let held = entry.get_mut();
-            written.extend(held.store.save(held.edits.stored_shapes(), held.edits.stored_regions(), &held.stamp, &held.materials)?);
+            written.extend(held.store.save(held.edits.stored_shapes(), held.edits.stored_regions(), &held.stamp, &held.materials, false)?);
             entry.remove();
         }
         written.extend(self.stack.save(&self.reg)?);
@@ -1015,14 +1022,25 @@ impl Scene {
         Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.stack.built.content }
     }
 
-    fn load_edits(stores: &[StoredLayer], materials: &MaterialRegistry) -> Result<Vec<(EditLayer, bool, bool)>> {
-        stores.iter().map(|s| Ok((s.store.load(materials)?, s.ground, s.standing))).collect()
+    /// Limit retained decoded clean authored pages per edit layer (default 32 MiB). Applies immediately
+    /// to resident layers and to layers subsequently opened by this scene.
+    pub fn set_edit_page_budget(&mut self, bytes_per_layer: usize) {
+        self.clean_edit_budget = bytes_per_layer;
+        if let Some(near) = self.near.get() {
+            for source in near.voxels.authored_layers() {
+                source.set_clean_budget(bytes_per_layer);
+            }
+        }
+    }
+
+    fn load_edits(&self, stores: &[StoredLayer], materials: &MaterialRegistry) -> Result<Vec<(EditLayer, bool, bool)>> {
+        stores.iter().map(|s| Ok((s.store.load(materials, self.clean_edit_budget)?, s.ground, s.standing))).collect()
     }
 
     /// The detailed tree's source, made when first asked for.
     fn near(&self) -> Result<&Near> {
         if self.near.get().is_none() {
-            let near = Near::make(&self.generator, &self.generator_with, &self.world, &self.build(), &self.stage, &self.reg, self.stack.playing(), Self::load_edits(&self.stores, &self.materials)?)?;
+            let near = Near::make(&self.generator, &self.generator_with, &self.world, &self.build(), &self.stage, &self.reg, self.stack.playing(), self.load_edits(&self.stores, &self.materials)?)?;
             for slot in self.stores.iter().filter(|s| s.store.exists()) {
                 if let Some(note) = slot.store.ground_note(near.stamp(&self.stage, &self.reg)?) { log::warn!("{note}"); }
             }
