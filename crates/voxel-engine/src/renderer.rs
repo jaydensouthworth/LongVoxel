@@ -1557,9 +1557,9 @@ impl TraceRenderer {
                 0.0,
             ],
             atmo: [
-                self.env.haze,
+                sky.air_density,
                 self.env.haze_height,
-                self.env.sun_intensity,
+                sky.haze_extinction,
                 experiment_knob(),
             ],
             amb_up: sky.amb_up.extend(0.0).to_array(),

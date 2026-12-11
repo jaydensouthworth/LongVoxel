@@ -20,7 +20,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 misc3;       // far tree: x = root index (bits), y = unused (see farAt), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
-    vec4 atmo;        // x = haze extinction at 800 m (1/m), y = haze scale height (m), z = sun irradiance above the atmosphere, w = unused
+    vec4 atmo;        // x = relative Rayleigh density at the eye, y = haze scale height (m), z = haze extinction at the eye (1/m), w = experiment knob
     vec4 ambUp;       // sky irradiance on an up-facing surface
     vec4 ambSide;     // ... on a vertical surface
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)

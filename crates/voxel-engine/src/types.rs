@@ -39,8 +39,8 @@ pub struct FrameParams {
     pub sun: [f32; 4],
     /// rgb = sun irradiance at the surface, w = exposure
     pub sun_color: [f32; 4],
-    /// x = haze extinction at 800 m, y = haze scale height, z = sun
-    /// irradiance above the atmosphere
+    /// x = relative Rayleigh density at the eye, y = haze scale height (m),
+    /// z = haze extinction at the eye (1/m), w = experiment knob
     pub atmo: [f32; 4],
     pub amb_up: [f32; 4],
     pub amb_side: [f32; 4],
