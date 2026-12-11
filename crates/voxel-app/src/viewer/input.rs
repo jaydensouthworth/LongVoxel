@@ -1,4 +1,5 @@
 //! Translate the project's physical controls at the window boundary.
+use super::gamepad::PadControl;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -20,11 +21,13 @@ pub(super) fn restored_press(keys: &mut BTreeSet<KeyCode>, key: KeyCode, synthet
 pub enum Control {
     Key(KeyCode),
     Mouse(MouseButton),
+    Pad(PadControl),
 }
 
 impl fmt::Display for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Pad(control) => write!(f, "Pad{control:?}"),
             Self::Key(code) => write!(f, "{code:?}"),
             Self::Mouse(MouseButton::Other(n)) => write!(f, "MouseOther{n}"),
             Self::Mouse(button) => write!(f, "Mouse{button:?}"),
@@ -36,6 +39,12 @@ impl Control {
     fn parse(name: &str) -> Result<Self> {
         use serde::de::value::StrDeserializer;
         use serde::Deserialize;
+        if let Some(pad) = name.strip_prefix("Pad") {
+            let control =
+                PadControl::deserialize(StrDeserializer::<serde::de::value::Error>::new(pad))
+                    .map_err(|_| anyhow::anyhow!("unknown gamepad control {name:?}"))?;
+            return Ok(Self::Pad(control));
+        }
         if let Some(mouse) = name.strip_prefix("Mouse") {
             let button = match mouse {
                 "Left" => MouseButton::Left,
@@ -70,7 +79,7 @@ impl Control {
     }
 }
 
-pub(super) const CONTROLS: [(Action, &str); 10] = [
+pub(super) const CONTROLS: [(Action, &str); 14] = [
     (Action::MoveForward, "Move forward"),
     (Action::MoveBackward, "Move backward"),
     (Action::MoveLeft, "Move left"),
@@ -81,6 +90,10 @@ pub(super) const CONTROLS: [(Action, &str); 10] = [
     (Action::Jump, "Jump"),
     (Action::Fast, "Fast"),
     (Action::Slow, "Slow"),
+    (Action::LookLeft, "Look left"),
+    (Action::LookRight, "Look right"),
+    (Action::LookUp, "Look up"),
+    (Action::LookDown, "Look down"),
 ];
 
 pub(super) enum BindingEdit {
@@ -239,10 +252,12 @@ mod tests {
         let i = Control::Key(KeyCode::KeyI);
         let right = Control::Mouse(MouseButton::Right);
         let side = Control::Mouse(MouseButton::Other(17));
+        let stick = Control::Pad(PadControl::RightStickUp);
         let project: Bindings = ron::from_str(r#"{move_forward: ["KeyI", "MouseRight"]}"#)?;
         let mut input = gameplay_bindings(&project, Some(path.clone()), true)?;
         input.edit(Action::MoveForward, BindingEdit::Replace(Some(i), w))?;
         input.edit(Action::MoveForward, BindingEdit::Add(side))?;
+        input.edit(Action::MoveForward, BindingEdit::Add(stick))?;
         input.edit(
             Action::FlyUp,
             BindingEdit::Remove(Control::Key(KeyCode::Space)),
@@ -257,9 +272,12 @@ mod tests {
                 .state
                 .keys_for(Action::MoveForward)
                 .collect::<Vec<_>>(),
-            [w, right, side]
+            [w, right, side, stick]
         );
-        assert_eq!(saved.state.keys_for(Action::FlyUp).count(), 0);
+        assert_eq!(
+            saved.state.keys_for(Action::FlyUp).collect::<Vec<_>>(),
+            [Control::Pad(PadControl::South)]
+        );
         assert!(saved
             .state
             .press(right, false)
@@ -276,6 +294,14 @@ mod tests {
         assert!(saved.state.held(Action::MoveForward));
         saved.state.release(w);
         assert!(!saved.state.held(Action::MoveForward));
+        assert!(saved
+            .state
+            .set_strength(stick, 0.4)
+            .unwrap()
+            .contains(Action::MoveForward));
+        assert_eq!(saved.state.strength(Action::MoveForward), 0.4);
+        saved.state.release_where(|c| matches!(c, Control::Pad(_)));
+        assert!(!saved.state.held(Action::MoveForward));
         saved.edit(Action::MoveForward, BindingEdit::Restore)?;
         saved.save()?;
         let bytes = std::fs::read(&path)?;
@@ -289,12 +315,15 @@ mod tests {
             [i, right]
         );
         let benchmark = gameplay_bindings(&project, Some(path.clone()), false)?;
-        assert_eq!(benchmark.state.keys_for(Action::FlyUp).count(), 1);
+        assert_eq!(benchmark.state.keys_for(Action::FlyUp).count(), 2);
         std::fs::write(&path, r#"{jump:["MouseOther999999"]}"#)?;
         let recovered = gameplay_bindings(&project, Some(path), true)?;
         assert_eq!(
             recovered.state.keys_for(Action::Jump).collect::<Vec<_>>(),
-            [Control::Key(KeyCode::Space)]
+            [
+                Control::Key(KeyCode::Space),
+                Control::Pad(PadControl::South)
+            ]
         );
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -309,14 +338,17 @@ mod tests {
                 .state
                 .keys_for(Action::MoveForward)
                 .collect::<Vec<_>>(),
-            [Control::Key(KeyCode::KeyW)]
+            [
+                Control::Key(KeyCode::KeyW),
+                Control::Pad(PadControl::LeftStickUp)
+            ]
         );
         assert_eq!(
             defaults
                 .state
                 .keys_for(Action::ToggleWalk)
                 .collect::<Vec<_>>(),
-            [Control::Key(KeyCode::F6)]
+            [Control::Key(KeyCode::F6), Control::Pad(PadControl::Start)]
         );
 
         project
@@ -342,7 +374,7 @@ mod tests {
         assert!(custom.state.held(Action::MoveForward));
         assert!(control_labels(&custom).contains("fly down Unbound"));
 
-        for bad in ["KeyDoesNotExist", "Tab", "F11", "Escape"] {
+        for bad in ["KeyDoesNotExist", "PadDoesNotExist", "Tab", "F11", "Escape"] {
             project.0.insert(Action::Jump, vec![bad.into()]);
             let error = format!(
                 "{:#}",

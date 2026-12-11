@@ -3,6 +3,7 @@
 
 mod camera;
 mod editor;
+mod gamepad;
 mod graphics;
 use voxel_scene::graphics::TraceRate;
 mod input;
@@ -224,6 +225,9 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         walking: None,
         jump_pressed: false,
         input,
+        gamepads: Default::default(),
+        pad_changes: Vec::new(),
+        focused: false,
         restored_keys: Default::default(),
         modifiers: ModifiersState::default(),
         locked: false,
@@ -314,6 +318,9 @@ struct App {
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
     input: GameplayInput,
+    gamepads: gamepad::Gamepads,
+    pad_changes: Vec<gamepad::Change>,
+    focused: bool,
     restored_keys: std::collections::BTreeSet<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
@@ -743,40 +750,33 @@ impl App {
     }
 
     fn integrate_input(&mut self, dt: f32) -> Result<()> {
+        let axis = |positive, negative| {
+            (self.input.state.strength(positive) - self.input.state.strength(negative)).clamp(-1., 1.)
+        };
+        let forward = axis(Action::MoveForward, Action::MoveBackward);
+        let right = axis(Action::MoveRight, Action::MoveLeft);
+        let up = axis(Action::FlyUp, Action::FlyDown);
+        let look = glam::Vec2::new(axis(Action::LookRight, Action::LookLeft), axis(Action::LookUp, Action::LookDown))
+            .clamp_length_max(1.) * (2.5 * dt);
+        self.cam.yaw += look.x;
+        if look.y != 0. {
+            self.cam.pitch = (self.cam.pitch + look.y).clamp(-1.55, 1.55);
+        }
         if let Some(character) = self.walking.as_mut() {
             let (world, gravity) = self.live.as_mut().and_then(Live::walking).context("walking collision world")?;
             let (sin, cos) = f64::from(self.cam.yaw).sin_cos();
-            let pressed = |action| i32::from(self.input.state.held(action));
-            let forward = f64::from(pressed(Action::MoveForward) - pressed(Action::MoveBackward));
-            let right = f64::from(pressed(Action::MoveRight) - pressed(Action::MoveLeft));
+            let (forward, right) = (f64::from(forward), f64::from(right));
             let direction = DVec3::new(cos * forward - sin * right, 0., sin * forward + cos * right);
             let speed = if self.input.state.held(Action::Fast) { 7. } else { 4.5 };
             if dt > 0. {
-                character.step(world, direction.normalize_or_zero() * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
+                character.step(world, direction.clamp_length_max(1.) * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
                 self.cam.pos = character.eye();
             }
             return Ok(());
         }
         let b = self.cam.basis();
-        let mut v = Vec3::ZERO;
-        if self.input.state.held(Action::MoveForward) {
-            v += b.z_axis;
-        }
-        if self.input.state.held(Action::MoveBackward) {
-            v -= b.z_axis;
-        }
-        if self.input.state.held(Action::MoveRight) {
-            v += b.x_axis;
-        }
-        if self.input.state.held(Action::MoveLeft) {
-            v -= b.x_axis;
-        }
-        if self.input.state.held(Action::FlyUp) {
-            v += Vec3::Y;
-        }
-        if self.input.state.held(Action::FlyDown) {
-            v -= Vec3::Y;
-        }
+        let v = b.z_axis * forward + b.x_axis * right + Vec3::Y * up;
+        let power = Vec3::new(forward, right, up).length().min(1.);
         let mut speed = self.speed;
         if self.input.state.held(Action::Fast) {
             speed *= 8.0;
@@ -785,7 +785,7 @@ impl App {
             speed *= 0.15;
         }
         if v.length_squared() > 0.0 {
-            self.cam.pos += (v.normalize() * speed * dt).as_dvec3();
+            self.cam.pos += (v.normalize() * power * speed * dt).as_dvec3();
         }
         Ok(())
     }
@@ -933,6 +933,7 @@ impl App {
         // (between the last frame's end and this one's start: the event
         // loop's turn)
         let between = (t_begin - self.draw_end).as_secs_f32() * 1e3;
+        if self.cfg.bench_secs <= 0.0 { self.poll_gamepads(); }
         if self.tour_on && self.cfg.bench_secs <= 0.0 {
             self.tour_step();
         } else if self.cfg.bench_secs > 0.0 {
@@ -1767,6 +1768,7 @@ impl App {
             self.set_locked(self.editor.was_locked);
         }
         self.input.state.clear();
+        self.gamepads.invalidate();
         self.tour_on = false;
         self.editor.toggle(on);
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
@@ -1829,12 +1831,48 @@ impl App {
         Ok(false)
     }
 
+    fn poll_gamepads(&mut self) {
+        use gamepad::Mode;
+        let mode = if !self.focused {
+            Mode::Inactive
+        } else if self.editor.graphics_open() {
+            Mode::Settings
+        } else if self.editor.active {
+            Mode::Inactive
+        } else {
+            Mode::Play
+        };
+        let mut changes = std::mem::take(&mut self.pad_changes);
+        if self.gamepads.poll(mode, &mut changes) {
+            self.input.state.release_where(|c| matches!(c, Control::Pad(_)));
+        }
+        for event in changes.drain(..) {
+            let key = Control::Pad(event.control);
+            if mode == Mode::Settings && event.capture {
+                if let Some(edit) = self.editor.capture_control(key) { self.graphics_action(edit); }
+            } else if mode == Mode::Play {
+                if let Some(pressed) = self.input.state.set_strength(key, event.value) {
+                    if event.value > 0. && self.tour_on {
+                        self.tour_on = false;
+                        if let Some(w) = &self.window { w.set_title("LongVoxel"); }
+                    }
+                    self.game_edges(pressed);
+                }
+            }
+        }
+        self.pad_changes = changes;
+    }
+
     fn press_game_control(&mut self, control: Control, repeat: bool) -> bool {
         if self.cfg.bench_secs > 0. { return false; }
         let Some(pressed) = self.input.state.press(control, repeat) else { return false };
+        self.game_edges(pressed);
+        true
+    }
+
+    fn game_edges(&mut self, pressed: voxel_scene::input::Actions) {
         if pressed.contains(Action::ToggleWalk) { self.toggle_walk(); }
         if pressed.contains(Action::Jump) && self.walking.is_some() { self.jump_pressed = true; }
-        true
     }
 
     fn set_locked(&mut self, lock: bool) {
@@ -2199,7 +2237,10 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
+                self.focused = false;
+                self.gamepads.invalidate();
                 self.editor.cancel_field();
                 self.restored_keys.clear();
                 self.jump_pressed = false;
@@ -2224,7 +2265,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if self.editor.graphics_open() {
-                    if let Some(action) = self.editor.capture_button(button) {
+                    if let Some(action) = self.editor.capture_control(Control::Mouse(button)) {
                         self.graphics_action(action);
                         return;
                     }

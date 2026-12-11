@@ -13,11 +13,11 @@ Open the authored stair fixture with `voxel --view --scene crates/voxel-scene/te
 
 ## Gameplay controls
 
-Press **F2**, then click **Controls** in Play or Edit. Up and Down select an action. Left and Right select one of its bindings. **Replace** or **Enter** captures the next key or mouse button. **Add** or **Insert** keeps the existing bindings and adds an alternate. **Remove** or **Delete** clears the selected binding. **Esc** cancels capture. **Use project binding** or **Backspace** restores the project's controls for the selected action.
+Press **F2**, then click **Controls** in Play or Edit. Up and Down select an action. Left and Right select one of its bindings. **Replace** or **Enter** captures the next key, mouse button, gamepad button or stick direction. **Add** or **Insert** keeps the existing bindings and adds an alternate. **Remove** or **Delete** clears the selected binding. **Esc** cancels capture. **Use project binding** or **Backspace** restores the project's controls for the selected action.
 
 Changes apply immediately. **Save for next launch** or **Ctrl+S** writes player overrides to `controls.ron` beside that project's graphics preferences. The project file continues to supply defaults for all other actions. Timed benchmark flights use the project's controls.
 
-Games can override gameplay keys and mouse buttons in the optional `input` map in `project.ron`. The viewer reads it on launch and logs the active controls. For example, these fields inside the project record use arrows for movement and **J** to jump.
+Games can override keys, mouse buttons and gamepad controls in the optional `input` map in `project.ron`. The viewer reads it on launch and logs the active controls. For example, these fields inside the project record use arrows for movement and **J** to jump.
 
 ```ron
 input: {
@@ -30,16 +30,21 @@ input: {
 },
 ```
 
-| Action | Default physical key | Behavior |
-| --- | --- | --- |
-| `move_forward`, `move_backward`, `move_left`, `move_right` | `KeyW`, `KeyS`, `KeyA`, `KeyD` | Move while held in flight or on foot |
-| `fly_up`, `fly_down` | `Space`, `KeyC` | Rise or descend while flying |
-| `fast`, `slow` | `ShiftLeft`, `ControlLeft` | Fast runs on foot and multiplies fly speed by 8. Slow multiplies fly speed by 0.15 |
-| `jump`, `toggle_walk` | `Space`, `F6` | Act once per press |
+| Action | Default keyboard | Default gamepad | Behavior |
+| --- | --- | --- | --- |
+| `move_forward`, `move_backward`, `move_left`, `move_right` | `KeyW`, `KeyS`, `KeyA`, `KeyD` | Left stick | Move while held in flight or on foot |
+| `fly_up`, `fly_down` | `Space`, `KeyC` | South, East | Rise or descend while flying |
+| `fast`, `slow` | `ShiftLeft`, `ControlLeft` | Left shoulder, right shoulder | Fast runs on foot and multiplies fly speed by 8. Slow multiplies fly speed by 0.15 |
+| `jump`, `toggle_walk` | `Space`, `F6` | South, Start | Act once per press |
+| `look_left`, `look_right`, `look_up`, `look_down` | Unbound | Right stick | Turn proportionally, up to 2.5 radians per second |
 
 Use case-sensitive physical key names such as `KeyQ`, `Digit1`, `ArrowUp` and `ShiftRight`. Mouse buttons use `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward` or a numeric identifier such as `MouseOther17`. Each listed action replaces its defaults. Use `[]` to unbind it. Several controls can drive one action, and one control can drive several actions. Releasing the last alternate ends a held action. The first click after releasing the pointer recaptures it. Subsequent clicks drive the mapped actions. Losing focus or changing editor mode clears held input. A game can also call `ActionInput::rebind` to replace an action’s bindings at runtime.
 
-**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical key resolution, overrides and reserved keys.
+The native gamepad backend supports one Linux controller. The viewer reads the first available standard gamepad from `/dev/input/js*`. You can connect or unplug it during play. Sticks use an 18% radial dead zone and scale movement smoothly to full speed. To bind a stick or trigger in F2, push it past half its usable range. Release held buttons and recenter the sticks after connecting, returning to Play, or restoring focus. A held keyboard alternate continues moving the player when the controller disconnects.
+
+Project control names include `PadSouth`, `PadEast`, `PadNorth`, `PadWest`, `PadStart`, `PadSelect`, `PadGuide`, and `PadDpadUp` (also Down, Left, Right). Either side can supply a shoulder, trigger, thumb click, or stick direction, for example `PadLeftShoulder`, `PadRightTrigger`, `PadLeftThumb`, and `PadRightStickDown`. The Controls panel displays the exact name when you capture a binding.
+
+**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical control names, saved overrides and reserved keys. On Linux, `cargo test -p voxel-app --bin voxel viewer::gamepad` checks stick scaling, trigger and D-pad mapping, and recentering after a focus change.
 
 ## Selecting and editing entities
 
