@@ -622,6 +622,36 @@ least 1 ms left after GPU work, those calls and the 0.2 ms gap. The
 captures do not distinguish how much of that time was spent queued on
 the device and how much was host scheduling.
 
+The native desktop Play flight used the same pinned executables, scene,
+settings and twelve-second measurement. Each flight ended on the same
+2560×1440 B8G8R8A8 five-image MAILBOX swapchain. The aligned reads saved
+0.073–0.085 ms of trace p99 across the controls and candidates. Both
+candidate runs missed the 250 fps wall target.
+
+| Native Play flight | Frames | Trace p99 ms | GPU passes p99 ms | Wall p99 ms | Wall 1% low fps | Wall p99 excluding recurring calls ms | Remaining intervals ≥4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 3,490 | 2.405 | 3.470 | 4.4298 | 225.74 | 4.1379 | 40 |
+| Aligned storage vector | 3,568 | 2.324 | 3.401 | 4.2072 | 237.69 | 4.0564 | 43 |
+| Aligned storage vector | 3,585 | 2.320 | 3.392 | 4.0568 | 246.50 | 3.8710 | 24 |
+| Original | 3,485 | 2.397 | 3.461 | 4.2155 | 237.22 | 4.0037 | 36 |
+
+The wall interval at draw N was paired with presentation and submission
+at draw N−1. The GPU frame recorded at draw N matched that earlier
+presentation ID in every pair. Clock and GPU-pass totals also matched
+their respective capture files. Every run had 13 long present calls and
+four long submit calls on draw IDs 196, 400, 605 or 810 modulo 819.
+Their median call duration ranged from 1.855 to 1.881 ms across runs. The
+last two columns omit these 17 matched intervals and retain off-phase
+stalls. The first measured interval has no preceding call in the capture.
+
+In the candidates' remaining intervals of at least 4 ms, median setup,
+passes and copy rose to 3.506 and 3.676 ms from 2.991 and 2.987 ms over
+all paired intervals. Median trace rose from 1.754 and 1.752 ms to 2.110
+and 2.290 ms. Present and submit also took at least 0.5 ms combined in
+18 of the first candidate's 43 remaining slow intervals and six of the
+second's 24. Two off-phase present calls crossed 1.5 ms in the first
+candidate and one in the last control. All four trials are included.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
