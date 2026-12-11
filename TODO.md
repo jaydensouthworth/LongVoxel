@@ -192,9 +192,10 @@ that go with how threads fall.
    Press A in the inspector to choose an imported model. The preview follows
    the surface under the pointer and uses the model’s pivot. Both the arch
    and the buttress passed placement, cancellation, save, undo and redo in
-   the Vulkan viewer. The saved scene retains the entity ID. Creating the
-   first manual placement layer currently takes a save and reopen before
-   the streamer can draw it.
+   the Vulkan viewer. The saved scene retains the entity ID. A procedural scene can now create
+   its first manual placement layer and place a model in the same session.
+   Its near and far streamers and existing collision readers see the edit.
+   Painted voxels keep precedence across placement, undo, redo and reopen.
    Direct rendering of low-poly characters and broader imported-asset memory
    and LOD measurements remain open.
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.

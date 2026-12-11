@@ -127,8 +127,8 @@ impl Palette {
         self.preview.map(|p| p.bounds)
     }
 
-    pub(super) fn panel(&self, scale: f64, notice: Option<&str>, reload: bool) -> Panel {
-        let height = if reload || self.layers.is_empty() {
+    pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
+        let height = if self.layers.is_empty() {
             115
         } else if self.chosen.is_some() {
             108
@@ -143,26 +143,15 @@ impl Palette {
         };
         panel.text(15., 8., 17., "Assets", ACCENT);
         panel.text(260., 8., 14., "A  Close assets", [190, 205, 211]);
-        if self.layers.is_empty() || reload {
-            if reload {
-                panel.text(15., 35., 16., "Placement layer created.", [234, 242, 240]);
-                panel.text(
-                    15.,
-                    61.,
-                    15.,
-                    "Ctrl+S to save, then reopen the scene.",
-                    PREVIEW_COLOR,
-                );
-            } else {
-                panel.text(
-                    15.,
-                    33.,
-                    16.,
-                    "This scene needs a manual placement layer.",
-                    [234, 242, 240],
-                );
-                panel.text(15., 62., 16., "+ Create placement layer", PREVIEW_COLOR);
-            }
+        if self.layers.is_empty() {
+            panel.text(
+                15.,
+                33.,
+                16.,
+                "This scene needs a manual placement layer.",
+                [234, 242, 240],
+            );
+            panel.text(15., 62., 16., "+ Create placement layer", PREVIEW_COLOR);
         } else if let Some((model, _)) = &self.chosen {
             panel.text(15., 32., 17., model, [239, 244, 242]);
             panel.text(
@@ -355,9 +344,7 @@ impl Editor {
                 KeyCode::ArrowUp => p.scroll(-1),
                 KeyCode::PageDown => p.scroll(ROWS as isize),
                 KeyCode::PageUp => p.scroll(-(ROWS as isize)),
-                KeyCode::Enter if !p.layers.is_empty() && !self.reload_for_layer => {
-                    p.choose(scene, p.offset)?
-                }
+                KeyCode::Enter if !p.layers.is_empty() => p.choose(scene, p.offset)?,
                 _ => {}
             }
             self.picture = None;
@@ -432,9 +419,6 @@ impl Editor {
                 return Ok(Some(false));
             }
             let p = self.palette.as_mut().unwrap();
-            if self.reload_for_layer {
-                return Ok(Some(false));
-            }
             if p.layers.is_empty() {
                 if (55.0..86.0).contains(&y) {
                     let known = scene.stage().defs_of::<LayerDef>()?;
@@ -455,11 +439,10 @@ impl Editor {
                         scene,
                         Change::Define {
                             kind: LayerDef::NAME.into(),
-                            name: name.clone(),
+                            name,
                             fields: Fields::of(&layer)?,
                         },
                     )?;
-                    self.created_layer = Some(name);
                     self.refresh_asset_layers(scene)?;
                     return Ok(Some(true));
                 }
@@ -532,14 +515,10 @@ impl Editor {
     }
 
     pub(super) fn refresh_asset_layers(&mut self, scene: &Scene) -> Result<()> {
-        if let Some(name) = &self.created_layer {
-            self.reload_for_layer = scene
-                .stage()
-                .defs_of::<LayerDef>()?
-                .iter()
-                .any(|(n, _)| *n == name.as_str());
-            if self.palette.is_some() {
-                self.palette = Some(Palette::open(scene)?);
+        if let Some(palette) = &self.palette {
+            let current = Palette::open(scene)?;
+            if current.layers != palette.layers || current.names != palette.names {
+                self.palette = Some(current);
                 self.picture = None;
             }
         }
@@ -807,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn first_manual_layer_can_be_created_undone_saved_and_reopened_in_the_editor() -> Result<()> {
+    fn first_manual_layer_places_live_and_can_be_undone_and_reopened() -> Result<()> {
         let file = std::env::temp_dir().join(format!(
             "lv-placements-first-{}.scene.ron",
             std::process::id()
@@ -828,26 +807,30 @@ mod tests {
         assert_eq!(panel_click(&mut e, &mut scene, 102., 15.)?, Some(false));
         assert!(e.palette.as_ref().unwrap().layers.is_empty());
         assert_eq!(panel_click(&mut e, &mut scene, 25., 67.)?, Some(true));
-        assert!(e.reload_for_layer);
+        assert_eq!(e.palette.as_ref().unwrap().layers, ["placements"]);
+        assert!(!scene.drain().contains(&voxel_scene::Cost::World));
         let ctrl = ModifiersState::CONTROL;
-        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
-        assert!(!e.reload_for_layer);
-        assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
-        assert!(e.reload_for_layer);
-        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
-        let mut reopened = open()?;
-        let mut e = Editor::default();
-        e.toggle(true);
-        choose(&mut e, &mut reopened, "box")?;
-        let ghost = preview(&mut e, &reopened)?;
+        e.update_scale(SCALE);
+        assert_eq!(panel_click(&mut e, &mut scene, 58., 100.)?, Some(false));
+        e.update_scale(SCALE);
+        let ghost = preview(&mut e, &scene)?;
         assert_eq!(
-            e.asset_click(&mut reopened, None, &camera(), shown())?,
+            e.asset_click(&mut scene, None, &camera(), shown())?,
             Some(true)
         );
-        assert_eq!(
-            reopened.placed_bounds(e.selected_id().unwrap())?,
-            Some(ghost.bounds)
-        );
+        let id = e.selected_id().unwrap();
+        let text = scene.id_text(id).unwrap().0.clone();
+        assert_eq!(scene.placed_bounds(id)?, Some(ghost.bounds));
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+        assert!(scene.placed_bounds(id)?.is_none());
+        assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+        assert_eq!(scene.placed_bounds(id)?, Some(ghost.bounds));
+        e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+        let reopened = open()?;
+        assert_eq!(reopened.id(&text), Some(id));
+        assert_eq!(reopened.placed_bounds(id)?, Some(ghost.bounds));
         std::fs::remove_file(file)?;
         Ok(())
     }

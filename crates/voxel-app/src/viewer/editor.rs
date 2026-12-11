@@ -49,8 +49,6 @@ pub(super) struct Editor {
     drag: Option<handles::Drag>,
     history: commands::History,
     palette: Option<assets::Palette>,
-    created_layer: Option<String>,
-    reload_for_layer: bool,
     notice: Option<String>,
     picture: Option<Panel>,
     revision: u64,
@@ -410,7 +408,7 @@ impl Editor {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
             self.picture = Some(if let Some(palette) = &self.palette {
-                palette.panel(scale, self.notice.as_deref(), self.reload_for_layer)
+                palette.panel(scale, self.notice.as_deref())
             } else {
                 Panel::draw(
                     self.selected.as_ref(),

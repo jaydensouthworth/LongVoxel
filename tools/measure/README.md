@@ -117,6 +117,60 @@ still, 0.0222/255 with effects and 0.0454/255 in flight. The yard still
 and body drop differed by 0.2526 and 0.2054/255 respectively. Their
 packed world also changed. The captured workspace ran 369 tests.
 
+## Verify the release shaders
+
+The full scene golden copies the release executable once and verifies its
+shader programs before it opens the world or replaces earlier results.
+Every capture, including the forest comparison, runs that same copy. The
+standalone check takes an ELF path and uses the current checkout as its
+source. Run it from the repository root inside `nix develop`.
+
+```sh
+cargo build --locked --release -p voxel-app
+python3 tools/measure/verify_shaders.py "${CARGO_TARGET_DIR:-target}/release/voxel"
+```
+
+The verifier recompiles the checkout's own `crates/voxel-engine/build.rs`
+in a temporary directory and runs its complete glslc recipe. It searches
+the loadable ELF segments for each complete SPIR-V module. A mismatch
+names the missing program and its expected SHA-256. The script also
+works with older checkouts. Run this checkout's script from the older
+repository root, or pass `--checkout /path/to/older/checkout` along with
+the older executable. Use the checkout's pinned Nix environment for the
+matching glslc version. Historical recipes can use Cargo's offline
+build-dependency cache.
+
+With Cargo 1.95.0, two worktrees sharing `CARGO_TARGET_DIR` reused the
+first worktree's compiled shader build script when both sets of source
+files predated the build. Watching the shader directory alone could rerun
+that older recipe and leave a variant untouched in the shared output.
+The Cargo config now includes the absolute checkout config path in the
+build-script fingerprint. Normal builds started from each checkout keep
+the shared third-party cache.
+
+To reproduce on two older checkouts, create them before building, give
+both the same `CARGO_TARGET_DIR`, and alternate release builds from each
+root. Compare a copy of each resulting executable with its matching
+source before starting the next build. The old body-reflection release
+matched 26 of 27 modules, with `shade_bodies.comp.spv` stale. The
+corrected release matched all 27, and a historical terrain release
+matched its original 25. Two fixed checkouts with different shader
+recipes and one shared target produced the correct 27 programs in
+A/B/A order. The B executable matched only 26 against A. The two A
+builds also had identical machine code and read-only data sections. The
+golden rejected the stale release before writing a capture.
+
+Cargo reads project config from the invoking directory and its parents.
+For historical checkouts or a build launched outside the repository, a
+fresh target directory also recovers from a mismatch. From the intended
+checkout, run the following then pass the resulting binary to the check. [Cargo configuration lookup](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)
+
+```sh
+target_dir=$(mktemp -d)
+CARGO_TARGET_DIR="$target_dir" cargo build --locked --release -p voxel-app
+python3 /path/to/tools/measure/verify_shaders.py "$target_dir/release/voxel"
+```
+
 ## Alpine fullscreen frame-time profile
 
 On 2026-12-11, revision `783fcc6` ran the authored Alpine scene on an
@@ -154,6 +208,15 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 1% low. Both eighth-rate flights cleared it. This measures a single scene,
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
+
+Set `LV_DUMP_LATENCY=/tmp/flight.latency.csv` on a timed run to attribute slow
+wall-clock frames. The CSV joins to `LV_DUMP_CLOCK` by its `clock` column.
+For the wall interval ending at draw N, use the presentation wait, driver
+call, intentional gap and queue submit from draw N−1. Find the GPU times
+for the presented frame by matching its `presented` ID to `gpu_frame`.
+GPU setup and the output copy have their own columns. Missing values are
+empty. An immediate-present swapchain can present the current submission.
+The awake fence wait and GPU pass timings overlap.
 
 Check the 250 fps floor across recorded flights with
 `python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
