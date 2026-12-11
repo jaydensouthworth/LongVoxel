@@ -419,6 +419,14 @@ impl crate::Scene {
         dir: [f64; 3],
         reach_m: f64,
     ) -> Result<Option<(f64, Option<PlacedHit>)>> {
+        self.surface_hit(from, dir, reach_m)?.map(|hit| {
+            Ok((hit.distance_m, self.pick_placed_at(hit.voxel)?))
+        }).transpose()
+    }
+
+    /// First occupied world voxel and the faces crossed to enter it.
+    pub fn surface_hit(&self, from: [f64; 3], dir: [f64; 3], reach_m: f64)
+        -> Result<Option<voxel_engine::ray::VoxelHit<()>>> {
         let voxels = self.voxels()?;
         // Cache the current 4x4x4 block across consecutive fine voxel visits.
         let mut block = None;
@@ -433,8 +441,7 @@ impl crate::Scene {
             let bit = voxel[0].rem_euclid(4) + 4 * voxel[1].rem_euclid(4) + 16 * voxel[2].rem_euclid(4);
             (mask & (1 << bit) != 0).then_some(())
         };
-        let hit = voxel_engine::ray::cast(from.into(), dir.into(), reach_m, self.stage().world()?.voxel_m, occupied)?;
-        hit.map(|hit| Ok((hit.distance_m, self.pick_placed_at(hit.voxel)?))).transpose()
+        voxel_engine::ray::cast(from.into(), dir.into(), reach_m, self.frame().voxel_m, occupied)
     }
 }
 

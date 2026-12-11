@@ -1,5 +1,6 @@
 //! Click selection and the window-resolution inspector. GPU resources are lazy
 //! and the ordinary game path records no UI commands.
+mod assets;
 mod commands;
 mod handles;
 
@@ -47,6 +48,9 @@ pub(super) struct Editor {
     handles: handles::Handles,
     drag: Option<handles::Drag>,
     history: commands::History,
+    palette: Option<assets::Palette>,
+    created_layer: Option<String>,
+    reload_for_layer: bool,
     notice: Option<String>,
     picture: Option<Panel>,
     revision: u64,
@@ -179,6 +183,7 @@ impl Panel {
             scale,
         };
         img.text(15., 9., 14., "EDIT MODE", ACCENT);
+        img.text(96., 9., 14., "Assets  A", assets::PREVIEW_COLOR);
         img.text(231., 9., 14., "Tab   Return to game", [171, 186, 193]);
         if let Some(s) = selected {
             img.text(15., 32., 23., &s.name, [245, 246, 242]);
@@ -327,6 +332,7 @@ impl Editor {
 
     pub fn toggle(&mut self, active: bool) {
         self.cancel_drag();
+        self.palette = None;
         self.handles = handles::Handles::default();
         self.notice = None;
         self.active = active;
@@ -403,12 +409,16 @@ impl Editor {
     pub fn update_scale(&mut self, scale: f64) {
         let scale = scale.clamp(0.5, MAX_SCALE);
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
-            self.picture = Some(Panel::draw(
-                self.selected.as_ref(),
-                self.notice.as_deref(),
-                scale,
-                self.drag.map_or(DVec3::ZERO, |drag| drag.delta),
-            ));
+            self.picture = Some(if let Some(palette) = &self.palette {
+                palette.panel(scale, self.notice.as_deref(), self.reload_for_layer)
+            } else {
+                Panel::draw(
+                    self.selected.as_ref(),
+                    self.notice.as_deref(),
+                    scale,
+                    self.drag.map_or(DVec3::ZERO, |drag| drag.delta),
+                )
+            });
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -487,7 +497,11 @@ impl Editor {
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);
-        let grips = self.drawn_grips(view, panel_rect, panel.scale);
+        let grips = if self.palette.is_some() {
+            [None; 3]
+        } else {
+            self.drawn_grips(view, panel_rect, panel.scale)
+        };
         let grip_side = handles::tile_size(panel.scale);
         let grip_bytes = (grip_side * grip_side * 4) as usize;
         let grip_offset = panel.rgba.len() + MARK_PIXELS * 4;
@@ -508,7 +522,11 @@ impl Editor {
             {
                 to.copy_from_slice(&encode(format, from.try_into().unwrap()));
             }
-            let [r, g, b] = ACCENT;
+            let [r, g, b] = if self.palette.is_some() {
+                assets::PREVIEW_COLOR
+            } else {
+                ACCENT
+            };
             let mark = encode(format, [r, g, b, 255]);
             for pixel in dest[mark_offset..mark_offset + MARK_PIXELS * 4].chunks_exact_mut(4) {
                 pixel.copy_from_slice(&mark);
@@ -558,17 +576,18 @@ impl Editor {
             copies[0] = copy(panel_rect, 0, panel.size[0]);
             count = 1;
         }
-        if let Some(rect) = self.selected.as_ref().and_then(|s| {
-            let d = self.drag.map_or(DVec3::ZERO, |drag| drag.delta);
-            screen_bounds(
-                camera,
-                view,
+        let bounds = if let Some(palette) = &self.palette {
+            palette.bounds()
+        } else {
+            self.selected.as_ref().map(|s| {
+                let d = self.drag.map_or(DVec3::ZERO, |drag| drag.delta);
                 Bounds {
                     lo: (DVec3::from(s.bounds.lo) + d).into(),
                     hi: (DVec3::from(s.bounds.hi) + d).into(),
-                },
-            )
-        }) {
+                }
+            })
+        };
+        if let Some(rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
             let line = ((2. * panel.scale).round() as u32).max(1);
             let len = ((18. * panel.scale).round() as u32)
                 .min(rect.w / 2)
