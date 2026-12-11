@@ -278,7 +278,7 @@ impl BodyRenderer {
             if coarse {
                 info = info.push_next(&mut rate);
             }
-            d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            d.create_graphics_pipelines(gpu.pipeline_cache(), &[info], None)
         })
     }
 
@@ -407,7 +407,7 @@ impl BodyRenderer {
                     stage = stage.specialization_info(spec);
                 }
                 let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-                let pipelines = d.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
+                let pipelines = d.create_compute_pipelines(gpu.pipeline_cache(), &info, None);
                 d.destroy_shader_module(module, None);
                 Ok(pipelines.map_err(|(_, error)| error)?[0])
             };

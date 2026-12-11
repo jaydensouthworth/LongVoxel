@@ -384,7 +384,7 @@ impl ParticleRenderer {
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             d
                 .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
+                    gpu.pipeline_cache(),
                     &[vk::GraphicsPipelineCreateInfo::default()
                         .stages(stages)
                         .vertex_input_state(&vertex_input)
@@ -521,7 +521,7 @@ impl ParticleRenderer {
             let landing = gpu.create_shader_module(crate::shaders::LANDING)?;
             let landing_pipeline = d
                 .create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    gpu.pipeline_cache(),
                     &[vk::ComputePipelineCreateInfo::default()
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()
@@ -537,7 +537,7 @@ impl ParticleRenderer {
             let psim = gpu.create_shader_module(crate::shaders::PSIM)?;
             let sim_pipeline = d
                 .create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    gpu.pipeline_cache(),
                     &[vk::ComputePipelineCreateInfo::default()
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()

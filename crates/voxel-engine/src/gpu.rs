@@ -8,6 +8,7 @@ use gpu_allocator::vulkan::{
 use gpu_allocator::MemoryLocation;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
+mod pipeline_cache;
 
 pub struct Gpu {
     /// The device says how much memory it has left (VK_EXT_memory_budget).
@@ -24,6 +25,7 @@ pub struct Gpu {
     pub qfi: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub cmd_pool: vk::CommandPool,
+    pipelines: pipeline_cache::Cache,
     allocator: ManuallyDrop<Allocator>,
 }
 
@@ -215,6 +217,7 @@ impl Gpu {
             })?;
 
             Ok(Self {
+                pipelines: pipeline_cache::Cache::new(&device, &props),
                 has_budget,
                 coarse_shading,
                 entry,
@@ -228,6 +231,10 @@ impl Gpu {
                 allocator: ManuallyDrop::new(allocator),
             })
         }
+    }
+
+    pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
+        self.pipelines.raw
     }
 
     pub fn timestamp_period_ns(&self) -> f64 {
@@ -664,6 +671,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.pipelines.destroy(&self.device, &self.props);
             self.device.destroy_command_pool(self.cmd_pool, None);
             ManuallyDrop::drop(&mut self.allocator);
             self.device.destroy_device(None);

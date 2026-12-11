@@ -15,6 +15,7 @@
 //! 27 depth of each pattern ray (r32f)
 //! 39 local-light BVH, 40 emissive irradiance in scenes with point lights
 
+mod pipelines;
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
 use crate::gpu::{Buffer, Gpu, Image};
@@ -66,6 +67,9 @@ const HOLES_WITH: u32 = 16384;
 #[derive(Clone, Copy, Debug)]
 struct RayLayout {
     tiles: u32,
+    /// Capacity of each tile metadata array, also specialization ID 8.
+    /// Reuse the same pipelines across viewport resizes within a class.
+    tile_stride: u32,
     bytes: u64,
     split: bool,
     storage: recovery::Storage,
@@ -88,7 +92,13 @@ impl RayLayout {
         let storage = recovery::Storage::new(width, height);
         anyhow::ensure!(storage.width <= max_dimension && storage.height <= max_dimension,
             "geometry buffer for {width}x{height} exceeds image dimension limit {max_dimension}");
-        Ok(Self {tiles, bytes, split: entries / 64 > 65535, storage})
+        // The shader selects split dispatches using this stride. Keep the
+        // boundary exact. Only the three u32 tile tables have spare space.
+        // The much larger ray queue and the offset of holes stay exact.
+        const SINGLE: u32 = (65535 - HOLE_CAP / 64) / 16;
+        let split = entries / 64 > 65535;
+        let tile_stride = if split { tiles.next_power_of_two() } else { SINGLE };
+        Ok(Self {tiles, tile_stride, bytes, split, storage})
     }
 }
 
@@ -96,6 +106,15 @@ impl RayLayout {
 fn ray_layout_covers_full_rate_4k_and_odd_ultrawide_frames() {
     let layout = |w,h| RayLayout::new(w, h, 16384, u32::MAX).unwrap();
     assert!(!layout(2560,1440).split);
+    let regular = layout(2560,1440).tile_stride;
+    assert_eq!(layout(513,289).tile_stride, regular);
+    assert_eq!(layout(1920,1080).tile_stride, regular);
+    assert_eq!(layout(3840,2160).tile_stride, layout(3839,2159).tile_stride);
+    assert_eq!(layout(3840,2160).tile_stride, 8192);
+    assert_eq!(layout(3841,2161).tile_stride, 16384);
+    assert!(!layout(3232,1216).split);
+    assert!(layout(3840,1024).split);
+    assert_eq!(regular, 3839);
     let wide = layout(4225,1025);
     assert_eq!(wide.tiles, 133 * 33);
     assert!(wide.split);
@@ -103,6 +122,8 @@ fn ray_layout_covers_full_rate_4k_and_odd_ultrawide_frames() {
     assert_eq!(layout(7680,4320).tiles, 240 * 135);
     for (width,height) in [(1,1),(2560,1440),(3840,2160),(5120,1440),(7680,4320),(16384,4096)] {
         let rays = layout(width,height);
+        assert!(rays.tiles <= rays.tile_stride);
+        assert_eq!(rays.split, rays.tile_stride * 16 + HOLE_CAP / 64 > 65535);
         assert_eq!(rays.bytes, (u64::from(rays.tiles)*1024 + u64::from(HOLE_CAP))*32);
         assert!(RayLayout::new(width,height,16384, rays.bytes as u32 - 1).is_err());
         assert!(RayLayout::new(width,height,16384, rays.bytes as u32).is_ok());
@@ -274,12 +295,9 @@ pub struct TraceRenderer {
     /// The rays that met a mirroring surface, listed each frame for the
     /// pass that sends a ray up off it for each (mirror.glsl).
     mirror_buf: Buffer,
-    mirror_list_pipeline: vk::Pipeline,
-    sheet_pipeline: vk::Pipeline,
     sheet_top: Image,
     sheet_map: Image,
     sheets: crate::types::SheetParams,
-    mirror_pipeline: vk::Pipeline,
     beam_buf: Buffer,
     frame_ubo: Buffer,
     materials_buf: Option<Buffer>,
@@ -298,9 +316,7 @@ pub struct TraceRenderer {
     holes: [Buffer; 2],
     hole_args: Buffer,
     tile_lists: Buffer,
-    holes_pipeline: vk::Pipeline,
     t_hold: Image,
-    hold_pipeline: vk::Pipeline,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     history_sampler: vk::Sampler,
@@ -326,23 +342,12 @@ pub struct TraceRenderer {
     zone_middles: [[f64; 2]; 2],
     dsets: [vk::DescriptorSet; 2],
     pipeline_layout: vk::PipelineLayout,
-    pyr_pipeline: vk::Pipeline,
-    beam_pipeline: vk::Pipeline,
-    schedule_pipeline: vk::Pipeline,
-    trace_pipeline: vk::Pipeline,
-    trace_stats_pipeline: vk::Pipeline,
-    /// The trace pass again, with the walk that moves voxels that sway:
-    /// for the tiles whose rays can come to such.
-    trace_sway_pipeline: vk::Pipeline,
+    pipelines: pipelines::Pipelines,
     stats_buf: Buffer,
     /// The cells rays met that are too coarse where they are seen (see
     /// `take_seen`), and each parity's frame's copy of them.
     seen_buf: Buffer,
     seen_read: [Buffer; 2],
-    light_pipeline: vk::Pipeline,
-    shade_pipeline: vk::Pipeline,
-    resolve_pipeline: [vk::Pipeline; 4],
-    resolve_body_pipeline: [vk::Pipeline; 4],
     query_pools: [vk::QueryPool; 2],
     hud_timed: [std::sync::atomic::AtomicBool; 2],
     initialized: bool,
@@ -634,7 +639,7 @@ impl TraceRenderer {
             // pass and most recent encounter with swaying content.
             let tile_lists = gpu.create_buffer(
                 "trace-tiles",
-                16 + 3 * u64::from(rays.tiles) * 4,
+                16 + 3 * u64::from(rays.tile_stride) * 4,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -884,68 +889,7 @@ impl TraceRenderer {
                 None,
             )?;
 
-            let specialize = |gpu: &Gpu, spv: &[u8], wg: (u32, u32), mode: i32| -> Result<vk::Pipeline> {
-                let module = gpu.create_shader_module(spv)?;
-                let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-                let spec_data = [wg.0, wg.1, u32::from(material_pairs), rays.tiles, mode as u32];
-                let spec_entries = [
-                    vk::SpecializationMapEntry::default()
-                        .constant_id(0)
-                        .offset(0)
-                        .size(4),
-                    vk::SpecializationMapEntry::default()
-                        .constant_id(1)
-                        .offset(4)
-                        .size(4),
-                    vk::SpecializationMapEntry::default().constant_id(7).offset(8).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(8).offset(12).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(9).offset(16).size(4),
-                ];
-                let spec_info = vk::SpecializationInfo::default()
-                    .map_entries(&spec_entries)
-                    .data(bytemuck::cast_slice(&spec_data));
-                let stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(entry)
-                    .specialization_info(&spec_info);
-                let p = gpu
-                    .device
-                    .create_compute_pipelines(
-                        vk::PipelineCache::null(),
-                        &[vk::ComputePipelineCreateInfo::default()
-                            .stage(stage)
-                            .layout(pipeline_layout)],
-                        None,
-                    )
-                    .map_err(|(_, e)| e)?[0];
-                gpu.device.destroy_shader_module(module, None);
-                Ok(p)
-            };
-            use crate::shaders;
-            let make_pipeline = |gpu: &Gpu, spv: &[u8], wg| specialize(gpu, spv, wg, -1);
-            let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
-            let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (64, 1))?;
-            let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (128, 1))?;
-            let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
-            let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
-            let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
-            let trace_stats_pipeline = make_pipeline(gpu, shaders::TRACE_STATS, (64, 1))?;
-            let trace_sway_pipeline = make_pipeline(gpu, shaders::TRACE_SWAY, (64, 1))?;
-            let light_pipeline = make_pipeline(gpu, shaders::LIGHT, (64, 1))?;
-            let mirror_list_pipeline = make_pipeline(gpu, shaders::MIRROR_LIST, (16, 8))?;
-            let sheet_pipeline = make_pipeline(gpu, shaders::SHEET, (16, 8))?;
-            let mirror_pipeline = make_pipeline(gpu, shaders::MIRROR, (64, 1))?;
-            let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
-            // Prebuild all adaptive rates. No compilation or history
-            // reset when changing rate at runtime. Modes 0 and 1 share
-            // the original pipeline and read their rate from the frame.
-            let resolve_set = |spv: &[u8]| -> Result<_> {
-                let make = |mode| specialize(gpu, spv, RESOLVE_GROUP, mode);
-                Ok([make(-1)?, make(2)?, make(3)?, make(4)?])
-            };
-            let resolve_body_pipeline = resolve_set(shaders::RESOLVE_BODIES)?;
-            let resolve_pipeline = resolve_set(shaders::RESOLVE)?;
+            let pipelines = pipelines::Pipelines::new(gpu, pipeline_layout, material_pairs, rays.tile_stride)?;
 
             let mut query_pools = [vk::QueryPool::null(); 2];
             for qp in &mut query_pools {
@@ -973,12 +917,9 @@ impl TraceRenderer {
                 gbuf_mirror,
                 mirror_far,
                 mirror_buf,
-                mirror_list_pipeline,
-                sheet_pipeline,
                 sheet_top,
                 sheet_map,
                 sheets: Default::default(),
-                mirror_pipeline,
                 beam_buf,
                 frame_ubo,
                 materials_buf: None,
@@ -996,9 +937,7 @@ impl TraceRenderer {
                 holes,
                 hole_args,
                 tile_lists,
-                holes_pipeline,
                 t_hold,
-                hold_pipeline,
                 dset_layout,
                 dpool,
                 history_sampler,
@@ -1015,19 +954,10 @@ impl TraceRenderer {
                 zone_middles: [[0.0; 2]; 2],
                 dsets,
                 pipeline_layout,
-                pyr_pipeline,
-                beam_pipeline,
-                schedule_pipeline,
-                trace_pipeline,
-                trace_stats_pipeline,
-                trace_sway_pipeline,
+                pipelines,
                 stats_buf,
                 seen_buf,
                 seen_read,
-                light_pipeline,
-                shade_pipeline,
-                resolve_pipeline,
-                resolve_body_pipeline,
                 query_pools,
                 hud_timed: Default::default(),
                 initialized: false,
@@ -2066,7 +1996,7 @@ impl TraceRenderer {
             if ts {
                 // min-depth pyramid of the previous frame's depth: raw
                 // levels bottom-up, then each level dilated
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pyr_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.pyr);
                 let run = |mode: i32, level: u32| {
                     let b = 1u32 << level;
                     let pc = [mode, level as i32];
@@ -2125,7 +2055,7 @@ impl TraceRenderer {
             }
             stamp(1);
             if fp.misc2[1] > 0.0 {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.beam_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.beam);
                 d.cmd_dispatch(cb, 1, 1, 1);
                 compute_to_compute();
             }
@@ -2144,13 +2074,13 @@ impl TraceRenderer {
                 _ => self.height.div_ceil(2),
             };
             let (tiles_x, tiles_y) = (trace_w.div_ceil(32), trace_h.div_ceil(32));
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.schedule_pipeline);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.schedule);
             d.cmd_dispatch(cb, tiles_x * 8, tiles_y, 1);
             compute_to_compute();
             stamp(3);
 
             // rays for the pixels last frame's resolve had to guess
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.holes_pipeline);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.holes);
             d.cmd_dispatch(cb, HOLE_CAP.div_ceil(64), 1, 1);
             compute_to_compute();
 
@@ -2171,9 +2101,9 @@ impl TraceRenderer {
             // trace the list, 64 rays a group (1024 / 64 groups per tile),
             // then the holes
             let trace_pipeline = if setup.debug == 2.0 {
-                self.trace_stats_pipeline
+                self.pipelines.trace_stats
             } else {
-                self.trace_pipeline
+                self.pipelines.trace
             };
             // (each of the two walks its tiles of the list - the scheduler
             // divided them, the hole pass counted the groups - and its
@@ -2197,7 +2127,7 @@ impl TraceRenderer {
                 list_params(hole_base + HOLES_WITH, 1);
                 d.cmd_dispatch_indirect(cb, self.hole_args.raw, 32);
             }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.trace_sway_pipeline);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.trace_sway);
             list_params(0, 0);
             d.cmd_dispatch_indirect(cb, self.hole_args.raw, 48);
             list_params(hole_base, 1);
@@ -2208,7 +2138,7 @@ impl TraceRenderer {
             // when there is any. (Between two stamps of its own.)
             stamp(15);
             if self.sheets.n[0] > 0.0 {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sheet_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.sheet);
                 list_params(0, 0);
                 d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
                 list_params(hole_base, 1);
@@ -2223,7 +2153,7 @@ impl TraceRenderer {
             // nothing is mirrored.
             stamp(14);
             if !setup.eye_submerged {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_list_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.mirror_list);
                 list_params(0, 0);
                 d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
                 list_params(hole_base, 1);
@@ -2231,7 +2161,7 @@ impl TraceRenderer {
                 compute_to_compute();
                 // ... and walked (mirror.comp): the picture is shaded with
                 // what they meet.
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.mirror_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.mirror);
                 list_params(0, 0);
                 d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
                 list_params(0, 1);
@@ -2278,7 +2208,7 @@ impl TraceRenderer {
             }
             stamp(4);
 
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.light_pipeline);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.light);
             d.cmd_dispatch(cb, REQ_CAPACITY.div_ceil(64), 1, 1);
             // The request queue is served: empty it (the rest of its head
             // persists).
@@ -2312,7 +2242,7 @@ impl TraceRenderer {
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
                     0, &[self.dsets[parity]], &[]);
             } else {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.shade_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.shade);
                 list_params(0, 0);
                 d.cmd_dispatch(cb, trace_w.div_ceil(16), trace_h.div_ceil(8), 1);
                 list_params(hole_base, 1);
@@ -2323,12 +2253,12 @@ impl TraceRenderer {
 
             if carry_hold {
                 // held near depths follow their surfaces into this frame
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.hold_pipeline);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.hold);
                 d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
                 compute_to_compute();
             }
             let rate = mode.saturating_sub(1) as usize;
-            let resolve = if reflecting.is_some() { self.resolve_body_pipeline[rate] } else { self.resolve_pipeline[rate] };
+            let resolve = if reflecting.is_some() { self.pipelines.resolve_body[rate] } else { self.pipelines.resolve[rate] };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, resolve);
             d.cmd_dispatch(
                 cb,
@@ -2458,23 +2388,7 @@ impl TraceRenderer {
             for qp in self.query_pools {
                 gpu.device.destroy_query_pool(qp, None);
             }
-            for p in [
-                self.pyr_pipeline,
-                self.beam_pipeline,
-                self.schedule_pipeline,
-                self.trace_pipeline,
-                self.trace_stats_pipeline,
-                self.trace_sway_pipeline,
-                self.light_pipeline,
-                self.mirror_list_pipeline,
-                self.sheet_pipeline,
-                self.mirror_pipeline,
-                self.shade_pipeline,
-                self.holes_pipeline,
-                self.hold_pipeline,
-            ].into_iter().chain(self.resolve_pipeline).chain(self.resolve_body_pipeline) {
-                gpu.device.destroy_pipeline(p, None);
-            }
+            self.pipelines.destroy(gpu);
             gpu.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             gpu.device.destroy_descriptor_pool(self.dpool, None);

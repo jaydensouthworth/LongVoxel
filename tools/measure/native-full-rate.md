@@ -8,6 +8,9 @@ reserved for the world. The viewer kept its ordinary streaming, 60 Hz
 simulation, lighting, weather and effects. The benchmark reports wall-clock
 frame intervals and GPU timestamps independently.
 
+[Renderer startup](renderer-startup.md) covers initial compilation,
+recreating a viewport and reusing pipelines across launches.
+
 ## Presentation
 
 The control release is `ecd4e0b`. The trial at `8cd09be` adds a second

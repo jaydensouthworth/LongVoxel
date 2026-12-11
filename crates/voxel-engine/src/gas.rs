@@ -300,7 +300,7 @@ impl GasRenderer {
             let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             d
                 .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
+                    gpu.pipeline_cache(),
                     &[vk::GraphicsPipelineCreateInfo::default()
                         .stages(stages)
                         .vertex_input_state(&vertex_input)
@@ -484,7 +484,7 @@ impl GasRenderer {
             let comp = gpu.create_shader_module(crate::shaders::GAS)?;
             let pass = d
                 .create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    gpu.pipeline_cache(),
                     &[vk::ComputePipelineCreateInfo::default()
                         .stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(comp).name(entry))
                         .layout(layout)],

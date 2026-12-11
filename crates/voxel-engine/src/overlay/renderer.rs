@@ -240,7 +240,7 @@ fn pipeline(gpu: &Gpu, format: vk::Format, layout: vk::PipelineLayout) -> Result
                 .dynamic_state(&dynamic)
                 .push_next(&mut rendering);
             gpu.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(gpu.pipeline_cache(), &[info], None)
         },
     )
 }

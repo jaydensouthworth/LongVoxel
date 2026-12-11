@@ -283,9 +283,10 @@ float mirrorDepth(float alpha) {
 // Pixels history could not supply are queued and traced the next frame,
 // whatever the pattern says. Their rays live after the tile list.
 const uint HOLE_CAP = 1u << 18;
-// Largest possible traced grid, including a full-rate camera cut. The
-// three tile arrays have the same stride regardless of the current rate.
-layout(constant_id = 8) const uint FRAME_TILES = 3600u;
+// Capacity of each tile metadata array (RayLayout::tile_stride). Small
+// viewports share a pipeline up to the single-dispatch limit. The ray
+// list and the first hole still use the actual full-rate tile count.
+layout(constant_id = 8) const uint FRAME_TILES = 3839u;
 const uint TILE_HELD = FRAME_TILES;
 const uint TILE_MET = FRAME_TILES * 2u;
 // Every Vulkan device supports at least 65535 workgroups per axis.
