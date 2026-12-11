@@ -480,6 +480,26 @@ impl Scene {
         Ok(Start { at: stage.placed(row).at, yaw_deg, pitch_deg, fov_deg: view.fov_deg })
     }
 
+    pub(crate) fn plan_moved(&self, rows: &[usize]) -> Result<Option<crate::hand::Plan>> {
+        let Some(near) = self.near.get() else {
+            for &row in rows {
+                let r = &self.stage.entities[row];
+                if self.hand_targets.contains(&self.stage.id(row)) && r.parts.get(crate::kinds::Placed::NAME).is_some() {
+                    crate::hand::check_pose(self.stage.placed(row), &r.id.0)?;
+                }
+            }
+            return Ok(None);
+        };
+        let build = self.build();
+        near.hand.prepare_rows(&self.stage, &self.reg, &build, self.world.voxel_m, Some(rows)).map(Some)
+    }
+
+    pub(crate) fn publish_placements(&mut self, plan: crate::hand::Plan) {
+        let boxes = self.near.get_mut().expect("a prepared placement source").hand.publish(plan);
+        for b in &boxes { self.voxels_changed(b.lo, b.hi); }
+        self.placement_boxes.extend(boxes);
+    }
+
     /// The stage is another: everything made from it is made again, and
     /// what that costs whoever runs the scene is kept for them
     /// ([`Scene::drain`]). Nothing of the scene is changed if anything of
@@ -555,9 +575,7 @@ impl Scene {
             self.session_state.sync(&stage)?;
         }
         if let Some(plan) = hand_update {
-            let boxes = self.near.get_mut().unwrap().hand.publish(plan);
-            for b in &boxes { self.voxels_changed(b.lo, b.hi); }
-            self.placement_boxes.extend(boxes);
+            self.publish_placements(plan);
         }
         self.hand_targets = made.hand_targets;
         self.stage = stage;

@@ -21,7 +21,7 @@ use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, Record, Rol
 use crate::key::KeyHasher;
 use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, Transform, WorldDef};
 use crate::place::{hash_of, Place, PlaceHead, PlaceIndex};
-use crate::registry::{pack_of, Build, Kind, Prebuilt, RefTo, Registry};
+use crate::registry::{pack_of, Build, Cost, Kind, Prebuilt, RefTo, Registry};
 use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
@@ -530,7 +530,7 @@ impl Stack {
     }
 
     /// Can this layer be written to? What says why not.
-    fn writable(&self, i: usize) -> Result<()> {
+    pub(crate) fn writable(&self, i: usize) -> Result<()> {
         ensure!(!self.playing() || i == self.layers.len() - 1, "play changes belong to the session layer");
         self.check_layer(i)
     }
@@ -600,6 +600,26 @@ impl Stack {
         Ok(written)
     }
 
+    // A typed CLI override can choose a carrier by kind. Preserve its precedence
+    // by using the regular composer in that case.
+    pub(crate) fn has_cli_field_overrides(&self) -> bool {
+        !self.over.set.is_empty()
+    }
+
+    pub(crate) fn resolve_transform(&self, stage: &Stage, row: usize) -> Option<Fields> {
+        let (layer, at) = stage.defining_row(row);
+        let record = &self.layers[layer].entities[at];
+        let mut fields = record.parts.get(Transform::NAME).cloned();
+        for layer in self.layers[layer..].iter().chain([&self.live]) {
+            let Some(over) = layer.over.entities.get(&record.id.0) else { continue };
+            if let Some(values) = over.parts.get(Transform::NAME) {
+                fields.get_or_insert_with(Fields::default).overlay(values);
+            }
+            if over.without.iter().any(|name| name == Transform::NAME) { fields = None; }
+        }
+        fields
+    }
+
     /// What the layers come to.
     pub fn compose(&self, reg: &Registry) -> Result<Stage> {
         let root = self.layers[..self.file_layer_count()].last().context("a stack with no layer")?;
@@ -616,12 +636,15 @@ impl Stack {
             files: self.layers.iter().map(|l| l.path.clone()).chain([self.live.path.clone()]).collect(),
             made: self.slots.iter().map(|slot| slot.made).chain([false]).collect(),
             from: Vec::new(),
+            file_rows: Vec::new(),
             def_from: BTreeMap::new(),
             rows: HashMap::new(),
             number_rows: HashMap::new(),
             def_overrides: BTreeMap::new(),
             ids: Vec::new(),
             parents: Vec::new(),
+            children: HashMap::new(),
+            effects_rows: Vec::new(),
             placed: Vec::new(),
             in_use: Vec::new(),
         };
@@ -664,13 +687,14 @@ impl Stack {
                     stage.defs.entry(kind).0.push((name.to_string(), fields.clone()));
                 }
             }
-            for record in &layer.entities {
+            for (file_row, record) in layer.entities.iter().enumerate() {
                 if let Some(first) = stage.row(&record.id.0).map(|row| &stage.from[row]).or(away_entities.get(&record.id)) {
                     bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(*first), file(li));
                 }
                 stage.rows.insert(record.id.0.clone(), stage.entities.len());
                 stage.entities.push(record.clone());
                 stage.from.push(li);
+                stage.file_rows.push(file_row);
             }
             for (kind, rows) in layer.over.defs.iter() {
                 for (name, fields) in rows.iter() {
@@ -798,6 +822,7 @@ pub struct Stage {
     made: Vec<bool>,
     /// Which layer defines each entity, and each definition.
     from: Vec<usize>,
+    file_rows: Vec<usize>,
     def_from: BTreeMap<(String, String), usize>,
     /// Strongest override of each individual field. Untouched fields use def_from.
     def_overrides: BTreeMap<(String, String, String), usize>,
@@ -810,6 +835,9 @@ pub struct Stage {
     rows: HashMap<String, usize>,
     pub(crate) number_rows: HashMap<Id, usize>,
     pub(crate) parents: Vec<Option<usize>>,
+    children: HashMap<usize, Vec<usize>>,
+    /// Rows contributing scene effects, in authored order, including temporarily hidden rows.
+    pub(crate) effects_rows: Vec<usize>,
     pub(crate) placed: Vec<WorldTransform>,
     pub(crate) in_use: Vec<bool>,
 }
@@ -854,6 +882,10 @@ impl Stage {
             .get(T::NAME)
             .map(|fields| fields.to::<T>().map_err(|e| anyhow!("the entity \"{}\", its {}: {e}", record.id, T::NAME)))
             .transpose()
+    }
+
+    pub(crate) fn defining_row(&self, row: usize) -> (usize, usize) {
+        (self.from[row], self.file_rows[row])
     }
 
     /// Resolved entities in authored order. Use a scene change to edit a row.
@@ -988,15 +1020,19 @@ impl Stage {
                 None => {}
             }
         }
+        self.effects_rows.clear();
         for (row, record) in self.entities.iter().enumerate() {
+            let mut has_effects = false;
             for (kind, fields) in record.parts.iter() {
                 match reg.parts.get(kind) {
                     Some(known) => {
+                        has_effects |= matches!(known.cost, Cost::Effects | Cost::CloudBake);
                         (known.check)(fields).map_err(|e| anyhow!("{}: the entity \"{}\", its {kind}: {e}", self.where_part(row, kind, reg), record.id))?
                     }
                     None => unknown.push(format!("parts of kind \"{kind}\"")),
                 }
             }
+            if has_effects { self.effects_rows.push(row); }
         }
         unknown.sort();
         unknown.dedup();
@@ -1040,6 +1076,10 @@ impl Stage {
                     )
                 })?),
             });
+        }
+        self.children.clear();
+        for (row, &parent) in self.parents.iter().enumerate() {
+            if let Some(parent) = parent { self.children.entry(parent).or_default().push(row); }
         }
         // Resolve each parent chain once. A second visit on the current
         // chain identifies exactly the cycle, excluding any incoming tail.
@@ -1198,7 +1238,7 @@ impl Stage {
         let mut at = 0;
         while at < moved.len() {
             let on = moved[at];
-            moved.extend((0..self.entities.len()).filter(|&r| self.parents[r] == Some(on)));
+            if let Some(children) = self.children.get(&on) { moved.extend_from_slice(children); }
             at += 1;
         }
         for &r in &moved {
