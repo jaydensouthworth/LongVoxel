@@ -76,13 +76,19 @@ impl EditLayer {
     /// Pack only written voxels. Natural history and hash-table order do
     /// not influence the byte representation of a chunk.
     pub fn stored_regions(&self) -> BTreeMap<RegionKey, Vec<ChunkRecord>> {
+        self.try_stored_regions()
+            .expect("reading authored edit regions")
+    }
+
+    pub fn try_stored_regions(&self) -> Result<BTreeMap<RegionKey, Vec<ChunkRecord>>> {
         self.region_records(None)
     }
 
     pub(super) fn region_records(
         &self,
         only: Option<&HashSet<RegionKey, Keyed>>,
-    ) -> BTreeMap<RegionKey, Vec<ChunkRecord>> {
+    ) -> Result<BTreeMap<RegionKey, Vec<ChunkRecord>>> {
+        self.archive_status()?;
         let mut regions = BTreeMap::<_, Vec<_>>::new();
         if let Some(changed) = only {
             for &key in changed {
@@ -99,7 +105,7 @@ impl EditLayer {
         // more clean pages than the budget can retain.
         keys.sort_unstable_by_key(|k| (k.map(|c| c.div_euclid(16)), **k));
         for key in keys {
-            let chunk = self.chunk(key).unwrap();
+            let chunk = self.try_chunk(key)?.expect("indexed edit chunk");
             if !chunk.any() {
                 continue;
             }
@@ -128,7 +134,7 @@ impl EditLayer {
         for chunks in regions.values_mut() {
             chunks.sort_unstable_by_key(|chunk| chunk.local);
         }
-        regions
+        Ok(regions)
     }
 
     /// Reconstruct live shape order and rising-water handles before

@@ -161,12 +161,8 @@ impl EditStore {
         layer.set_clean_budget(clean_budget);
         for (&key, &hash) in &index.regions {
             let path = self.region(key, hash);
-            let file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
-            let length = file.metadata()?.len();
-            let actual = region::decode_blocks(file, length, key, &index.over, materials,
-                |block, page| layer.restore_page(key, block, page))
+            region::open(&path, key, hash, &index.over, materials, &mut layer)
                 .with_context(|| format!("reading {}", path.display()))?;
-            ensure!(actual == hash, "damaged edit region {}", path.display());
         }
         layer.mark_archive_saved(self.generation.unwrap());
         Ok(layer)
@@ -244,6 +240,9 @@ impl EditStore {
                 file.sync_all()?;
                 drop(file);
                 std::fs::rename(temporary, &path)?;
+                if let Err(e) = region::write_outline(&path, &bytes, &records, hash) {
+                    log::warn!("could not cache the index for {}: {e:#}", path.display());
+                }
                 written.push(path);
             }
         }
@@ -413,7 +412,9 @@ pub(crate) fn remap(
     for s in &mut shapes {
         s.material = id(s.material)?;
     }
-    let mut regions = layer.stored_regions();
+    let ids=std::array::from_fn(|i| new.id(old.name(i as u8)));
+    if let Some(rebound) = layer.rebind_pages(&shapes, &ids)? { return Ok(rebound); }
+    let mut regions = layer.try_stored_regions()?;
     for r in regions.values_mut() {
         for chunk in r {
             for m in &mut chunk.materials {
@@ -491,3 +492,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod file_tests;

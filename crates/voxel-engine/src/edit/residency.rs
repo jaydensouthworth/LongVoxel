@@ -7,22 +7,65 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Mutex;
 
-/// An immutable, already validated 16 m archive block. Reopening must return
-/// the same records, in the same order, including their resolved material IDs.
+/// An immutable 16 m archive block. Sources bind material names and the
+/// file revision at open. An exact read may report an I/O or checksum error.
 pub trait EditPage: Send + Sync {
     fn records(&self) -> Vec<ChunkRecord>;
     fn backing_bytes(&self) -> usize;
+    fn try_records(&self) -> Result<Vec<ChunkRecord>> {
+        Ok(self.records())
+    }
+    fn file_bytes(&self) -> usize {
+        0
+    }
+    /// Return a view of the same immutable revision under a new material table.
+    /// A source without this capability can be exported through exact records.
+    fn rebind(&self, _ids: &[Option<u8>; 256]) -> Option<Arc<dyn EditPage>> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkSummary {
+    pub local: [u8; 3],
+    pub bounds: ([u8; 3], [u8; 3]),
+    pub first: u8,
+    pub solid: u8,
+    pub mixed: bool,
+}
+
+impl ChunkSummary {
+    pub fn from_record(r: &ChunkRecord) -> Result<Self> {
+        let count: usize = r.rows.iter().map(|row| row.count_ones() as usize).sum();
+        ensure!(
+            count > 0 && (r.materials.len() == 1 || r.materials.len() == count),
+            "invalid edit chunk material count"
+        );
+        Ok(Self {
+            local: r.local,
+            bounds: EditChunk::bounds(&r.rows),
+            first: r.materials[0],
+            solid: r.materials.iter().copied().find(|&m| m != 0).unwrap_or(0),
+            mixed: r.materials.len() > 1,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EditResidency {
+    /// Compressed payload retained in heap memory.
     pub packed_bytes: usize,
+    /// Compressed payload available in immutable files.
+    pub file_bytes: u64,
+    /// Payload bytes read while validating legacy regions and faulting pages.
+    pub payload_read_bytes: u64,
     pub clean_bytes: usize,
     pub clean_budget: usize,
     pub page_loads: u64,
     pub writable_chunks: usize,
 }
 
+#[derive(Clone)]
 struct ColdChunk {
     page: usize,
     index: usize,
@@ -50,6 +93,8 @@ struct Cache {
     bytes: usize,
     loads: u64,
     clock: u64,
+    payload_read_bytes: u64,
+    failures: BTreeMap<usize, String>,
 }
 
 impl Cache {
@@ -76,6 +121,8 @@ pub(super) struct Archive {
     entries: HashMap<[i64; 3], ColdChunk, Keyed>,
     pages: Vec<Page>,
     packed: usize,
+    file_bytes: u64,
+    open_read_bytes: u64,
     generation: Option<u64>,
     changed: HashSet<RegionKey, Keyed>,
     budget: usize,
@@ -113,6 +160,8 @@ impl Archive {
             entries: HashMap::default(),
             pages: Vec::new(),
             packed: 0,
+            file_bytes: 0,
+            open_read_bytes: 0,
             generation: None,
             changed: HashSet::default(),
             budget,
@@ -120,26 +169,34 @@ impl Archive {
         }
     }
 
-    fn read(&self, entry: &ColdChunk) -> Arc<EditChunk> {
+    fn read(&self, entry: &ColdChunk) -> Result<Arc<EditChunk>> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(chunk) = cache.get(entry) {
-            return chunk;
+            return Ok(chunk);
+        }
+        if let Some(error) = cache.failures.get(&entry.page) {
+            anyhow::bail!("{error}");
         }
         let page = &self.pages[entry.page];
         cache.loads += 1;
+        cache.payload_read_bytes += page.source.file_bytes() as u64;
+        let decode = || -> Result<Vec<ChunkRecord>> {
+            let records = page.source.try_records()?;
+            ensure!(entry.index < records.len(), "missing indexed edit chunk");
+            Ok(records)
+        };
+        let records = decode().inspect_err(|e| {
+            log::error!("authored voxel page unavailable: {e:#}");
+            cache.failures.insert(entry.page, format!("{e:#}"));
+        })?;
         if page.decoded_bytes > self.budget {
-            let records = page.source.records();
-            return Arc::new(
-                EditChunk::from_record(&records[entry.index]).expect("validated edit page"),
-            );
+            return Ok(Arc::new(EditChunk::from_record(&records[entry.index])?));
         }
         cache.shrink(self.budget - page.decoded_bytes);
-        let chunks: Vec<_> = page
-            .source
-            .records()
+        let chunks = records
             .iter()
-            .map(|r| Arc::new(EditChunk::from_record(r).expect("validated edit page")))
-            .collect();
+            .map(|r| EditChunk::from_record(r).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
         let result = chunks[entry.index].clone();
         cache.clock += 1;
         let used = cache.clock;
@@ -153,11 +210,74 @@ impl Archive {
                 bytes: page.decoded_bytes,
             },
         );
-        result
+        Ok(result)
     }
 }
 
 impl EditLayer {
+    /// Preserve file-backed geometry, dirty overrides and the clean-page limit
+    /// in a snapshot with a different material table. No payload is read.
+    pub fn rebind_pages(
+        &self,
+        shapes: &[archive::ShapeRecord],
+        ids: &[Option<u8>; 256],
+    ) -> Result<Option<Self>> {
+        self.archive_status()?;
+        ensure!(
+            ids[0] == Some(0) && !ids[1..].contains(&Some(0)),
+            "material mapping must preserve air"
+        );
+        let Some(old) = &self.archive else {
+            return Ok(None);
+        };
+        if old.pages.is_empty() {
+            return Ok(None);
+        }
+        let mut archive = Archive::new(old.budget);
+        let id = |m: u8| ids[m as usize].context("missing authored material");
+        for page in &old.pages {
+            // A deleted material may have survived only in a removed chunk.
+            // Full export can then check the exact set of live materials.
+            let Some(source) = page.source.rebind(ids) else {
+                return Ok(None);
+            };
+            archive.pages.push(Page {
+                source,
+                decoded_bytes: page.decoded_bytes,
+            });
+        }
+        archive.entries = old.entries.clone();
+        for entry in archive.entries.values_mut() {
+            entry.first = id(entry.first)?;
+            entry.solid = id(entry.solid)?;
+        }
+        archive.file_bytes = old.file_bytes;
+        archive.packed = old.packed;
+        archive.generation = old.generation;
+        archive.changed = old.changed.clone();
+        let mut result = Self::from_records(shapes, &BTreeMap::new())?;
+        result.index = self.index.clone();
+        result.put = self.put.clone();
+        for (key, old_chunk) in &self.chunks {
+            let mut chunk = old_chunk.clone();
+            if let Some(mats) = &mut chunk.mats {
+                for (row, mask) in chunk.set.iter().enumerate() {
+                    let mut bits = *mask;
+                    while bits != 0 {
+                        let m = &mut mats[row * 16 + bits.trailing_zeros() as usize];
+                        *m = id(*m)?;
+                        bits &= bits - 1;
+                    }
+                }
+            } else {
+                chunk.one = id(chunk.one)?;
+            }
+            result.chunks.insert(*key, chunk);
+        }
+        result.archive = Some(Box::new(archive));
+        Ok(Some(result))
+    }
+
     /// Maximum retained decoded bytes for immutable authored pages. Dirty
     /// chunks are private to the edit layer and survive clean-page eviction.
     pub fn set_clean_budget(&mut self, bytes: usize) {
@@ -181,8 +301,21 @@ impl EditLayer {
         &self,
         generation: u64,
     ) -> Option<std::collections::BTreeMap<RegionKey, Vec<ChunkRecord>>> {
-        let a = self.archive.as_ref()?;
-        (a.generation == Some(generation)).then(|| self.region_records(Some(&a.changed)))
+        self.try_stored_changes(generation)
+            .expect("reading changed edit regions")
+    }
+
+    pub fn try_stored_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<BTreeMap<RegionKey, Vec<ChunkRecord>>>> {
+        self.archive_status()?;
+        let Some(a) = &self.archive else {
+            return Ok(None);
+        };
+        (a.generation == Some(generation))
+            .then(|| self.region_records(Some(&a.changed)))
+            .transpose()
     }
 
     pub fn residency(&self) -> EditResidency {
@@ -195,6 +328,8 @@ impl EditLayer {
             stats.clean_bytes = cache.bytes;
             stats.page_loads = cache.loads;
             stats.packed_bytes = archive.packed;
+            stats.file_bytes = archive.file_bytes;
+            stats.payload_read_bytes = archive.open_read_bytes + cache.payload_read_bytes;
             stats.clean_budget = archive.budget;
         }
         stats
@@ -208,6 +343,20 @@ impl EditLayer {
         region: RegionKey,
         records: &[ChunkRecord],
         page: Arc<dyn EditPage>,
+    ) -> Result<()> {
+        let summary = records
+            .iter()
+            .map(ChunkSummary::from_record)
+            .collect::<Result<Vec<_>>>()?;
+        self.restore_page_index(region, &summary, page, 0)
+    }
+
+    pub fn restore_page_index(
+        &mut self,
+        region: RegionKey,
+        records: &[ChunkSummary],
+        page: Arc<dyn EditPage>,
+        open_read_bytes: u64,
     ) -> Result<()> {
         let page_id = self
             .archive
@@ -224,34 +373,25 @@ impl EditLayer {
             "unsorted or duplicate edit page chunk"
         );
         let mut entries = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let key = Self::archive_key(region, record.local)?;
+        for (index, r) in records.iter().enumerate() {
+            let key = Self::archive_key(region, r.local)?;
             ensure!(
                 !self.index[0].contains(&key),
                 "duplicate edit chunk {key:?}"
             );
-            let count: usize = record.rows.iter().map(|r| r.count_ones() as usize).sum();
             ensure!(
-                count > 0 && (record.materials.len() == 1 || record.materials.len() == count),
-                "invalid edit chunk material count"
+                (0..3).all(|a| r.bounds.0[a] <= r.bounds.1[a] && r.bounds.1[a] < 16),
+                "invalid edit chunk bounds"
             );
-            let first = record.materials[0];
-            let solid = record
-                .materials
-                .iter()
-                .copied()
-                .find(|m| *m != 0)
-                .unwrap_or(0);
-            let bounds = EditChunk::bounds(&record.rows);
             entries.push((
                 key,
                 ColdChunk {
                     page: page_id,
                     index,
-                    bounds,
-                    first,
-                    solid,
-                    mixed: record.materials.len() > 1,
+                    bounds: r.bounds,
+                    first: r.first,
+                    solid: r.solid,
+                    mixed: r.mixed,
                 },
             ));
         }
@@ -261,9 +401,11 @@ impl EditLayer {
         let archive = self.archive.as_mut().unwrap();
         archive.entries.extend(entries);
         archive.packed += page.backing_bytes();
+        archive.file_bytes += page.file_bytes() as u64;
+        archive.open_read_bytes += open_read_bytes;
         let decoded_bytes = records.len()
             * (std::mem::size_of::<EditChunk>() + 3 * std::mem::size_of::<usize>())
-            + records.iter().filter(|r| r.materials.len() > 1).count() * 4096
+            + records.iter().filter(|r| r.mixed).count() * 4096
             + std::mem::size_of::<Resident>();
         archive.pages.push(Page {
             source: page,
@@ -299,24 +441,48 @@ impl EditLayer {
         }
     }
 
-    pub(super) fn chunk(&self, key: &[i64; 3]) -> Option<ReadChunk<'_>> {
-        if let Some(chunk) = self.chunks.get(key) {
-            return Some(ReadChunk::Writable(chunk));
+    /// Report the first fault observed by a streaming or exact reader.
+    pub fn archive_status(&self) -> Result<()> {
+        if let Some(archive) = &self.archive {
+            if let Some(error) = archive.cache.lock().unwrap().failures.values().next() {
+                anyhow::bail!("{error}");
+            }
         }
-        let archive = self.archive.as_ref()?;
-        Some(ReadChunk::Clean(archive.read(archive.entries.get(key)?)))
+        Ok(())
     }
 
-    pub(super) fn promote(&mut self, key: &[i64; 3]) {
+    pub(super) fn try_chunk(&self, key: &[i64; 3]) -> Result<Option<ReadChunk<'_>>> {
+        if let Some(chunk) = self.chunks.get(key) {
+            return Ok(Some(ReadChunk::Writable(chunk)));
+        }
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        archive
+            .entries
+            .get(key)
+            .map(|e| archive.read(e).map(ReadChunk::Clean))
+            .transpose()
+    }
+
+    pub(super) fn chunk(&self, key: &[i64; 3]) -> Option<ReadChunk<'_>> {
+        self.try_chunk(key).ok().flatten()
+    }
+
+    pub(super) fn promote(&mut self, key: &[i64; 3]) -> bool {
         if let Some(archive) = &mut self.archive {
+            if let Some(entry) = archive.entries.get(key) {
+                let Ok(chunk) = archive.read(entry) else {
+                    return false;
+                };
+                self.chunks.insert(*key, Box::new((*chunk).clone()));
+                archive.entries.remove(key);
+            }
             archive
                 .changed
                 .insert(key.map(|k| k.div_euclid(REGION_CHUNKS)));
-            if let Some(entry) = archive.entries.remove(key) {
-                self.chunks
-                    .insert(*key, Box::new((*archive.read(&entry)).clone()));
-            }
         }
+        true
     }
 
     pub(super) fn remove_chunk(&mut self, key: &[i64; 3]) -> bool {

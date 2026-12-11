@@ -63,7 +63,7 @@ impl EditLayer {
             if cover == Cover::None {
                 continue;
             }
-            let source = self.chunk(&key).unwrap();
+            let source = self.try_chunk(&key)?.expect("indexed edit chunk");
             let mut chunk = PatchChunk {
                 origin,
                 rows: Vec::new(),
@@ -121,9 +121,12 @@ impl EditLayer {
     /// Restore sparse overrides and the original sequence of any shapes
     /// they had covered. Adjacent writes, even in the same chunk, survive.
     pub fn restore(&mut self, patch: &EditPatch) -> EditPatch {
-        let before = self
-            .capture(patch.brush)
-            .expect("captured brush was validated");
+        self.try_restore(patch)
+            .expect("restoring authored voxel patch")
+    }
+
+    pub fn try_restore(&mut self, patch: &EditPatch) -> Result<EditPatch> {
+        let before = self.capture(patch.brush)?;
         self.clear_overrides(patch.brush);
         for chunk in &patch.chunks {
             let mut index = 0;
@@ -158,7 +161,7 @@ impl EditLayer {
             }
             self.next_seq = self.next_seq.max(next_seq);
         }
-        before
+        Ok(before)
     }
 }
 
