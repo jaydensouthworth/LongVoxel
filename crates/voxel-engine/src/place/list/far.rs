@@ -1,6 +1,8 @@
 //! Editable models in a second voxel grid, over that grid's own terrain.
 use super::*;
 use crate::edit::EditGrid;
+mod faces;
+use faces::Footprint;
 
 /// Projects just the model rows of each list. The lists retain ownership
 /// of their assets and mutations. Later lists cover earlier ones.
@@ -110,57 +112,99 @@ impl VoxelSource for FarListLayer {
     ) -> u64 {
         let mut mask = self.base.sample_block(o, cell, mats, normal);
         let width = self.grid.fine_per_cell * cell as f64;
-        for layer in &self.lists {
-            let mut likeliest = (0f32, 0, 0);
-            self.placements(layer, o, 4 * cell, |sampler, p, bounds| {
-                let model = &sampler.hand_models[p.model as usize];
-                let salt = sampler.seed ^ mix(hash3(p.origin, 0x51AB));
-                Self::block_cells(o, cell, bounds, |bit, at| {
-                    let edge = [0, 1, 2]
-                        .map(|a| (at[a] as f64 - self.grid.offset[a]) * self.grid.fine_per_cell);
-                    let local = [0, 1, 2].map(|a| edge[a] - p.origin[a] as f64);
-                    let key = edge.map(|v| v.floor() as i64);
-                    let whole = width.fract() == 0. && edge.iter().all(|v| v.fract() == 0.);
-                    if whole && width == 1. {
-                        let mat = model.model.at(local.map(|v| v as i64));
-                        if mat != 0 {
+        if self
+            .lists
+            .iter()
+            .all(|l| l.count.load(Ordering::Acquire) == 0)
+        {
+            return mask;
+        }
+        faces::SCRATCH.with_borrow_mut(|scratch| {
+            let mut fallback = None;
+            for layer in &self.lists {
+                let mut likeliest = (0f32, 0, 0);
+                let mut landed = 0u64;
+                self.placements(layer, o, 4 * cell, |sampler, p, bounds| {
+                    let model = &sampler.hand_models[p.model as usize];
+                    let salt = sampler.seed ^ mix(hash3(p.origin, 0x51AB));
+                    Self::block_cells(o, cell, bounds, |bit, at| {
+                        let edge = [0, 1, 2].map(|a| {
+                            (at[a] as f64 - self.grid.offset[a]) * self.grid.fine_per_cell
+                        });
+                        let local = [0, 1, 2].map(|a| edge[a] - p.origin[a] as f64);
+                        let key = edge.map(|v| v.floor() as i64);
+                        let whole = width.fract() == 0. && edge.iter().all(|v| v.fract() == 0.);
+                        if whole && width == 1. {
+                            let mat = model.model.at(local.map(|v| v as i64));
+                            if mat != 0 {
+                                mask |= 1u64 << bit;
+                                mats[bit] = mat;
+                            }
+                            return;
+                        }
+                        let size = width as i64;
+                        let lod = sampler.lod(p.model);
+                        let (chance, palette, full_faces) = if whole
+                            && size.is_positive()
+                            && size.count_ones() == 1
+                            && size.trailing_zeros() % 2 == 0
+                        {
+                            model.coarse(local.map(|v| v as i64), size, lod)
+                        } else {
+                            model.fractional(local, width)
+                        };
+                        if chance == 0. || palette.mats[0] == 0 {
+                            return;
+                        }
+                        let scale = if whole { size as u64 } else { width.to_bits() };
+                        let roll = hash3(key, salt ^ scale);
+                        let mat = palette.pick(unit(mix(roll)));
+                        let mut occupied = unit(roll) < chance;
+                        if !occupied {
+                            if chance > likeliest.0 {
+                                likeliest = (chance, bit, mat);
+                            }
+                            if width > model.model.block as f64
+                                && full_faces != 0
+                                && landed & (1u64 << bit) == 0
+                            {
+                                occupied = scratch.add(
+                                    bit,
+                                    Footprint {
+                                        mat,
+                                        full_faces,
+                                        lo: local.map(|v| (-v).clamp(0., width)),
+                                        hi: [0, 1, 2].map(|a| {
+                                            (model.model.size[a] as f64 - local[a]).clamp(0., width)
+                                        }),
+                                    },
+                                    width,
+                                );
+                            }
+                        }
+                        if occupied {
+                            // A later placement list can cover this material again.
+                            scratch.clear(bit);
                             mask |= 1u64 << bit;
                             mats[bit] = mat;
+                            landed |= 1u64 << bit;
                         }
-                        return;
-                    }
-                    let size = width as i64;
-                    let lod = sampler.lod(p.model);
-                    let (chance, palette) = if whole
-                        && size.is_positive()
-                        && size.count_ones() == 1
-                        && size.trailing_zeros() % 2 == 0
-                    {
-                        model.coarse(local.map(|v| v as i64), size, lod)
-                    } else {
-                        model.fractional(local, width)
-                    };
-                    if chance == 0. || palette.mats[0] == 0 {
-                        return;
-                    }
-                    let scale = if whole { size as u64 } else { width.to_bits() };
-                    let roll = hash3(key, salt ^ scale);
-                    let mat = palette.pick(unit(mix(roll)));
-                    if unit(roll) < chance {
-                        mask |= 1u64 << bit;
-                        mats[bit] = mat;
-                    } else if chance > likeliest.0 {
-                        likeliest = (chance, bit, mat);
-                    }
+                    });
                 });
-            });
-            // An authored model that misses every coverage sample would
-            // disappear from this branch of the tree at all later resolutions.
-            if mask == 0 && likeliest.0 > 0. {
-                mask = 1u64 << likeliest.1;
-                mats[likeliest.1] = likeliest.2;
+                if fallback.is_none() && likeliest.0 > 0. {
+                    fallback = Some((likeliest.1, likeliest.2));
+                }
             }
-        }
+            scratch.fill(width, &mut mask, mats);
+            // Retain a representative for fine geometry that missed every
+            // coarse sample. A completely empty block would never be refined.
+            if mask == 0 {
+                if let Some((bit, mat)) = fallback {
+                    mask = 1u64 << bit;
+                    mats[bit] = mat;
+                }
+            }
+        });
         mask
     }
 
@@ -202,21 +246,21 @@ type FractionKey = (usize, [u64; 3], [u64; 3]);
 #[derive(Default)]
 struct FractionalCoverage {
     seen: Vec<bool>,
-    entries: Vec<(FractionKey, f64, LodCell)>,
+    entries: Vec<(FractionKey, f64, LodCell, u8)>,
 }
 thread_local! { static FRACTIONAL: RefCell<FractionalCoverage> = RefCell::default(); }
 
 impl DenseCoverage {
     /// Exact projected area of the intersecting fine voxels, weighting the
     /// fractional first and last columns on each of the three silhouettes.
-    fn fractional(&self, local: [f64; 3], width: f64) -> (f32, LodCell) {
+    fn fractional(&self, local: [f64; 3], width: f64) -> (f32, LodCell, u8) {
         let low = local.map(|v| v.max(0.));
         let high = [0, 1, 2].map(|a| (local[a] + width).min(self.model.size[a] as f64));
         if (0..3).any(|a| low[a] >= high[a]) {
-            return (0., LodCell::default());
+            return (0., LodCell::default(), 0);
         }
         let key = (self.id, low.map(f64::to_bits), high.map(f64::to_bits));
-        let (area, palette) = FRACTIONAL.with(|memo| {
+        let (area, palette, faces) = FRACTIONAL.with(|memo| {
             let mut memo = memo.borrow_mut();
             if memo.entries.is_empty() {
                 memo.entries.resize(256, Default::default());
@@ -224,9 +268,9 @@ impl DenseCoverage {
             let bits = |a: [u64; 3]| a.map(|v| v as i64);
             let slot = hash3(bits(key.1), hash3(bits(key.2), self.id as u64)) as usize
                 % memo.entries.len();
-            let (old, area, palette) = memo.entries[slot];
+            let (old, area, palette, faces) = memo.entries[slot];
             if old == key {
-                return (area, palette);
+                return (area, palette, faces);
             }
             let lo = low.map(|v| v.floor() as i64);
             let hi = high.map(|v| v.ceil() as i64);
@@ -245,10 +289,10 @@ impl DenseCoverage {
                     }
                 }
             }
-            memo.entries[slot] = (key, area, projection.palette);
-            (area, projection.palette)
+            memo.entries[slot] = (key, area, projection.palette, projection.full_faces);
+            (area, projection.palette, projection.full_faces)
         });
-        ((area / (3. * width * width)).min(1.) as f32, palette)
+        ((area / (3. * width * width)).min(1.) as f32, palette, faces)
     }
 }
 
@@ -359,6 +403,48 @@ mod tests {
     }
 
     #[test]
+    fn adjoining_panels_cover_a_far_cell_face_for_every_sample_seed() {
+        let grid = EditGrid {
+            fine_per_cell: 64.,
+            offset: [0.; 3],
+        };
+        let panel = Arc::new(VoxelModel::from_fn([1, 16, 16], 16, |_, _, _| 7));
+        for seed in 0..16 {
+            let lists = [seed, seed + 16].map(|s| Arc::new(ListLayer::new(Arc::new(Air), 16, s)));
+            let slots = lists
+                .each_ref()
+                .map(|list| list.add_model(panel.clone()).unwrap());
+            for (side, x) in [-6_553_600, 6_553_600].into_iter().enumerate() {
+                for y in 0..4 {
+                    for z in 0..4 {
+                        let id = (side * 16) as u64 + (4 * y + z) as u64;
+                        // Adjacent pieces may live on different authored layers.
+                        let layer = (z % 2) as usize;
+                        lists[layer]
+                            .insert(
+                                id,
+                                Placement {
+                                    model: slots[layer],
+                                    origin: [x, y * 16, z * 16],
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            // The ground occupies a different cell, so even the old fallback
+            // that keeps one cell in an empty block cannot supply the facade.
+            let far = FarListLayer::new(Arc::new(FarGround), Vec::from(lists), grid);
+            for x in [-102_400, 102_400] {
+                let (mask, materials) = tile(&far, [x, 0, 0], 1);
+                assert_eq!(mask, 1u64 | (1 << 63), "seed {seed}, signed far cell {x}");
+                assert_eq!(materials[0], 7);
+                assert_eq!(materials[63], 12);
+            }
+        }
+    }
+
+    #[test]
     fn fractional_grid_clips_silhouettes_and_never_imports_the_near_ground() {
         let model = Arc::new(VoxelModel::from_fn([5, 4, 2], 16, |x, _, _| {
             if x < 2 {
@@ -373,7 +459,7 @@ mod tests {
         };
         // This cube intersects a 0.5 × 2 × 1.5 piece of solid. Its three
         // orthogonal silhouettes are 1, 3 and 0.75 fine square voxels.
-        let (chance, palette) = coverage.fractional([1.5, 0., 0.5], 2.);
+        let (chance, palette, _) = coverage.fractional([1.5, 0., 0.5], 2.);
         assert_eq!(chance, 4.75 / 12.);
         assert_eq!(palette.mats[0], 11);
         let list = Arc::new(ListLayer::new(Arc::new(FarGround), 16, 5));

@@ -267,6 +267,8 @@ pub(super) struct DenseCoverage {
 struct Projection {
     // Sum of the counts of occupied lines along each of the three axes.
     lines: usize,
+    // Each bit certifies every fine line across the clipped footprint on that axis.
+    full_faces: u8,
     palette: LodCell,
 }
 
@@ -303,7 +305,7 @@ impl DenseCoverage {
         })
     }
 
-    pub(super) fn coarse(&self, at: [i64; 3], cell: i64, lod: &ModelLod) -> (f32, LodCell) {
+    pub(super) fn coarse(&self, at: [i64; 3], cell: i64, lod: &ModelLod) -> (f32, LodCell, u8) {
         // Whole-model silhouette calibration is for partially covered cells.
         // A ray along every axis meets matter in a fully covered cell.
         // Thinning these cells introduced holes in solid masonry.
@@ -311,7 +313,7 @@ impl DenseCoverage {
         if cell <= self.model.block && at.iter().all(|v| v.rem_euclid(cell) == 0) {
             let aligned = lod.cell(at, cell);
             if aligned.mats[0] != 0 || aligned.cover == [0; 3] {
-                return (coverage(aligned.chance()), aligned);
+                return (coverage(aligned.chance()), aligned, 0);
             }
         }
         // A translated cell can straddle several of the model's aligned cells.
@@ -319,7 +321,7 @@ impl DenseCoverage {
         // arbitrarily distant coarse cells reuse the same clipped projection.
         let (lo, hi) = self.clipped(at, cell);
         if (0..3).any(|a| lo[a] >= hi[a]) {
-            return (0., LodCell::default());
+            return (0., LodCell::default(), 0);
         }
         let projection = PROJECTIONS.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -337,7 +339,7 @@ impl DenseCoverage {
         });
         let area = cell as f32 * cell as f32;
         let chance = projection.lines as f32 / (3. * area);
-        (coverage(chance), projection.palette)
+        (coverage(chance), projection.palette, projection.full_faces)
     }
 
     fn measure(&self, lo: [i64; 3], hi: [i64; 3], seen: &mut Vec<bool>) -> Projection {
@@ -371,9 +373,13 @@ impl DenseCoverage {
                 }
             }
         }
-        let lines = seen.iter().filter(|&&v| v).count();
+        let counts = [&seen[xy..xy + yz], &seen[xy + yz..], &seen[..xy]]
+            .map(|face| face.iter().filter(|&&hit| hit).count());
+        let areas = [yz, dx * dz, xy];
+        let full_faces = (0..3).fold(0, |mask, axis| mask | (u8::from(counts[axis] == areas[axis]) << axis));
+        let lines = counts.iter().sum();
         let (mats, share) = shares(if hist.iter().any(|&n| n > 0.) { &hist } else { &inside });
-        Projection { lines, palette: LodCell { cover: [0; 3], mats, share } }
+        Projection { lines, full_faces, palette: LodCell { cover: [0; 3], mats, share } }
     }
 }
 

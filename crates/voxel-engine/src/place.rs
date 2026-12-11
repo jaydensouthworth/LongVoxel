@@ -1748,7 +1748,8 @@ impl VoxelSource for Composed {
                             let bit = (kx + 4 * ky + 16 * kz) as usize;
                             let at = [0, 1, 2].map(|a| local[a] + k[a] * cell);
                             let (chance, c) = if let Some(model) = hand {
-                                model.coarse(at, cell, lod)
+                                let (chance, palette, _) = model.coarse(at, cell, lod);
+                                (chance, palette)
                             } else if cell <= self.block {
                                 let c = lod.cell(at, cell);
                                 ((c.chance() * lod.gain(cell)).min(1.0), c)
