@@ -1078,6 +1078,14 @@ impl Scene {
         Ok(self.near()?.voxels.clone())
     }
 
+    /// A gameplay collision cache over this scene's live authored and play
+    /// layers, using the same solid, liquid and foliage phases as physics.
+    /// Pass voxel-change bounds to `WorldVoxels::forget` while retaining it.
+    pub fn character_world(&self) -> Result<(voxel_sim::voxels::WorldVoxels, f64)> {
+        let phases = self.sim.matters(&self.materials).phases();
+        Ok((voxel_sim::voxels::WorldVoxels::new(self.streaming_voxels()?, phases), self.sim.vertical_gravity()?))
+    }
+
     /// Switch an already built stream to a fresh play layer. If the
     /// source has yet to be asked for, `near` opens it in this mode.
     pub(crate) fn begin_voxel_session(&mut self) {

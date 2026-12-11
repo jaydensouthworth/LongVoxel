@@ -46,6 +46,7 @@
 
 pub use voxel_ecs::{app, ecs};
 
+pub mod character;
 pub mod data;
 pub mod fluid;
 pub mod fracture;
