@@ -75,6 +75,10 @@ impl FarListLayer {
 }
 
 impl VoxelSource for FarListLayer {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.base.allows_dominant_material(o, size) && !self.overlaps(o, size)
+    }
+
     fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
         let base = self.base.classify(o, size);
         if base != RegionClass::Mixed && self.overlaps(o, size) {

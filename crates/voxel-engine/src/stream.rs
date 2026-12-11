@@ -4227,26 +4227,16 @@ impl Worker {
                 return;
             }
             let base = p.base as usize;
-            if !nodes[base..base + 64].iter().all(|k| k.meta & META_HOMOG != 0) {
+            let material = nodes[base].base;
+            if nodes[base..base + 64].iter().any(|k| k.meta & META_HOMOG == 0 || k.base != material) {
                 return;
             }
-            // (as in the builder: never across the line between what
-            // light passes through and what it does not)
-            let clear0 = self.registry.is_transparent(nodes[base].base as u8);
-            if nodes[base..base + 64]
-                .iter()
-                .any(|k| self.registry.is_transparent(k.base as u8) != clear0)
-            {
-                return;
-            }
-            let mut counts = [0u16; 256];
             let (mut res, mut exact) = (0u8, true);
             let mut shown = [[0f32; 3]; 64];
             let mut nsum = [0f32; 3];
             for i in 0..64 {
                 let k = &nodes[base + i];
                 let m = k.base as u8;
-                counts[m as usize] += 1;
                 let r = homog_res(k.meta);
                 if r != RES_EXACT {
                     exact = false;
@@ -4268,17 +4258,16 @@ impl Worker {
             }
             // (what its columns show from above, as `assemble` has it)
             let avg = crate::world::top_mean(u64::MAX, |bit| Some(shown[bit])).unwrap_or([0.0; 3]);
-            let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap() as u8;
             let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
                 .sqrt()
                 .max(1e-6);
             nodes[pidx as usize] = GpuNode {
                 mask: [u32::MAX, u32::MAX],
-                base: dominant as u32,
+                base: material,
                 meta: meta_of(
                     avg,
                     META_HOMOG,
-                    class_of(&self.registry, dominant),
+                    class_of(&self.registry, material as u8),
                     if exact { RES_EXACT } else { res },
                 ),
             };

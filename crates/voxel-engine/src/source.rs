@@ -69,6 +69,13 @@ pub trait Prefab: Send + Sync {
 }
 
 pub trait VoxelSource: Sync {
+    /// May a completely filled sampled block use the dominant material on
+    /// its top face? Terrain generators can opt in for their stratified
+    /// ground. Authored materials keep their full palette by default.
+    fn allows_dominant_material(&self, _origin: [i64; 3], _size: i64) -> bool {
+        false
+    }
+
     /// Edge length in voxels of the blocks prefabs are placed in: a power
     /// of four, at least 16. Placements are aligned to the world grid of
     /// that size. 0: this source places no prefabs.

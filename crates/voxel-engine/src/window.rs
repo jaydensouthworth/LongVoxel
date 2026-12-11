@@ -49,6 +49,10 @@ impl Windowed {
 /// reads the trait's text for its methods and fails when one is added
 /// there and not here.
 impl VoxelSource for Windowed {
+    fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+        self.inner.allows_dominant_material(self.at(o), size)
+    }
+
     fn instance_block(&self) -> i64 {
         self.inner.instance_block()
     }
@@ -133,6 +137,10 @@ mod tests {
     /// questions without a place, something no default gives.
     struct Telling;
     impl VoxelSource for Telling {
+        fn allows_dominant_material(&self, o: [i64; 3], size: i64) -> bool {
+            (o[0] + o[2]).div_euclid(size).rem_euclid(3) == 1
+        }
+
         fn instance_block(&self) -> i64 {
             64
         }
@@ -221,7 +229,7 @@ mod tests {
         // shifted place, for each of them. (This list is checked against
         // the trait's too: a method added there is to be tested here.)
         let tested = [
-            "instance_block", "prefabs", "instance_at", "classify", "kept_empty", "keeps_from", "keeps_to",
+            "allows_dominant_material", "instance_block", "prefabs", "instance_at", "classify", "kept_empty", "keeps_from", "keeps_to",
             "kept_slots", "buried", "grounded", "child_mask", "sample_block",
         ];
         for name in &methods {
@@ -245,6 +253,7 @@ mod tests {
                 let there = [o[0] + corner[0], o[1] + corner[1], o[2] + corner[2]];
                 let size = 4i64.pow(1 + (i % 5) as u32);
                 assert_eq!(w.instance_at(o), inner.instance_at(there));
+                assert_eq!(w.allows_dominant_material(o, size), inner.allows_dominant_material(there, size));
                 assert_eq!(w.classify(o, size), inner.classify(there, size));
                 assert_eq!(w.kept_empty(o, size), inner.kept_empty(there, size));
                 assert_eq!(w.kept_slots(o, size), inner.kept_slots(there, size));
