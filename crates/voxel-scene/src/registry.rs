@@ -132,6 +132,9 @@ pub struct Kind {
     pub migrate: Option<fn(from: u32, &mut Fields) -> Result<()>>,
     /// Every id and every definition's name a row holds.
     pub refs: Option<fn(&Fields, &mut dyn FnMut(RefTo<'_>))>,
+    /// Rewrite entity references inside a duplicated branch. Definitions
+    /// and references outside the branch keep their original identities.
+    pub remap_entities: Option<fn(&mut Fields, &std::collections::HashMap<crate::IdText, crate::IdText>) -> Result<()>>,
     /// The box a row takes up in the world, standing where its entity
     /// does: what it is picked by, and what a gizmo is drawn about.
     pub bounds: Option<fn(&Fields, &WorldTransform) -> Bounds>,
@@ -406,6 +409,7 @@ impl Registry {
             most: None,
             migrate: None,
             refs: None,
+            remap_entities: None,
             bounds: None,
             type_name: std::any::type_name::<T>(),
             fields: field_names::<T>(),

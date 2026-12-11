@@ -39,6 +39,26 @@ const GAS: &str =
     r#"(id:"gas", parts:{"Transform":(at:(511.,36.,510.)), "GasSource":(gas:"mist",m3_s:6.,radius_m:0.5,heat:0.2)})"#;
 
 #[test]
+fn duplicate_branch_remaps_internal_joint_endpoints_and_preserves_external_bodies() {
+    let mut scene = fixture(&[
+        r#"(id:"group")"#,
+        CRATE,
+        r#"(id:"outside",parts:{"Body":(kind:"yard:crate")})"#,
+        r#"(id:"link",parent:Some("group"),parts:{"Joint":(kind:Spring(length:2.,stiffness:900.,damping:30.),a:"crate",b:Some("outside"))})"#,
+    ]);
+    scene.apply(Change::Reparent { id: IdText("crate".into()), parent: Some(IdText("group".into())) }).unwrap();
+    let (copy, id) = scene.duplicate_branch(scene.id("group").unwrap()).unwrap();
+    scene.apply(copy).unwrap();
+    let stage = scene.stage();
+    let children = stage.child_rows(stage.row(&scene.id_text(id).unwrap().0));
+    let component = |kind: &str| *children.iter().find(|&&r| stage.entities()[r].parts.get(kind).is_some()).unwrap();
+    let copy_joint = stage.part::<parts::Joint>(&stage.entities()[component("Joint")]).unwrap().unwrap();
+    assert_eq!(copy_joint.a, stage.entities()[component("Body")].id);
+    assert_ne!(copy_joint.a.0, "crate");
+    assert_eq!(copy_joint.b.as_ref().unwrap().0, "outside");
+}
+
+#[test]
 fn constraints_resolve_by_id_and_edits_preserve_playing_bodies() {
     let mut scene = fixture(&[JOINT, CRATE]);
     let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();

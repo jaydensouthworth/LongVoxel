@@ -224,8 +224,13 @@ impl Browser {
         true
     }
 
+    pub(super) fn shows_entity_actions(&self) -> bool {
+        matches!(self.page, Page::Parts { .. }) && self.draft.is_none()
+    }
+
     pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
-        let size = [WIDTH, 242].map(|n| (f64::from(n) * scale).ceil() as u32);
+        let height = if self.shows_entity_actions() { 268 } else { 242 };
+        let size = [WIDTH, height].map(|n| (f64::from(n) * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
             size,
@@ -235,6 +240,7 @@ impl Browser {
             draft.draw(&mut p, &self.heading);
             return p;
         }
+        if self.shows_entity_actions() { p.entity_actions(243.); }
         match &self.page {
             Page::Children { .. } => {
                 p.text(15., 8., 18., "Scene entities", ACCENT);
@@ -277,7 +283,7 @@ impl Browser {
                 p.text(146., 10., 14., "H  Entities", LINK);
                 p.text(261., 10., 14., "C  Transform", LINK);
                 p.text(15., 32., 17., &self.heading, LIGHT);
-                p.text(15., 57., 13., &self.source, MUTED);
+                p.column(15., 359., 57., 13., notice.unwrap_or(&self.source), if notice.is_some() { LINK } else { MUTED });
                 p.text(15., 87., 19., "‹", LINK);
                 p.column(
                     43.,

@@ -121,6 +121,7 @@ struct Model {
 pub struct Animations {
     models: Vec<Model>,
     rigs: Vec<Compiled>,
+    rig_ids: BTreeMap<String, usize>,
     pub actors: Vec<Actor>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -158,7 +159,6 @@ impl Scene {
     pub fn animations(&self) -> Result<Animations> {
         let stage = self.stage();
         let mut out = Animations::default();
-        let mut rigs = BTreeMap::new();
         let mut models = BTreeMap::new();
         for (row, entity) in stage.entities().iter().enumerate() {
             if !stage.in_use(row) {
@@ -167,12 +167,7 @@ impl Scene {
             let Some(a) = stage.part::<Animated>(entity)? else {
                 continue;
             };
-            ensure!(
-                a.speed.is_finite() && a.phase_s.is_finite(),
-                "invalid playback on {}",
-                entity.id
-            );
-            let rig = if let Some(&idx) = rigs.get(&a.rig) {
+            let rig = if let Some(&idx) = out.rig_ids.get(&a.rig) {
                 idx
             } else {
                 let def = stage
@@ -329,30 +324,12 @@ impl Scene {
                 }
                 let idx = out.rigs.len();
                 out.rigs.push(Compiled { bones, clips });
-                rigs.insert(a.rig.clone(), idx);
+                out.rig_ids.insert(a.rig.clone(), idx);
                 idx
             };
-            ensure!(
-                out.rigs[rig].clips.contains_key(&a.clip),
-                "unknown clip {:?} in {:?}",
-                a.clip,
-                a.rig
-            );
-            let root = stage.placed(row);
-            ensure!(
-                (root.scale - 1.).abs() < 1e-6,
-                "animated voxel characters require unit scale"
-            );
-            out.actors.push(Actor {
-                id: stage.id(row),
-                root,
-                clip: a.clip,
-                phase_s: a.phase_s,
-                speed: a.speed,
-                grounded: a.grounded,
-                enabled: true,
-                rig,
-            });
+            let actor = out.actor(stage.id(row), stage.placed(row), a, rig)?;
+            ensure!(actor.enabled, "animated voxel characters require unit scale");
+            out.actors.push(actor);
         }
         Ok(out)
     }
@@ -397,6 +374,37 @@ impl CompiledClip {
 }
 
 impl Animations {
+    fn actor(&self, id: Id, root: WorldTransform, a: Animated, rig: usize) -> Result<Actor> {
+        ensure!(a.speed.is_finite() && a.phase_s.is_finite(), "invalid animation playback for {id:?}");
+        ensure!(self.rigs[rig].clips.contains_key(&a.clip), "unknown clip {:?} in {:?}", a.clip, a.rig);
+        Ok(Actor { id, root, clip: a.clip, phase_s: a.phase_s, speed: a.speed, grounded: a.grounded,
+            enabled: (root.scale - 1.).abs() < 1e-6, rig })
+    }
+
+    /// Update instances of the loaded rigs after an authored row change.
+    /// Geometry and model slots stay valid even while a rig has no instances.
+    pub fn sync_instances(&mut self, scene: &Scene) -> Result<()> {
+        if self.rig_ids.is_empty() { return Ok(()); }
+        let world = scene.world();
+        let Some(animated) = world.try_read::<Animated>() else {
+            self.actors.clear();
+            return Ok(());
+        };
+        let mut actors = Vec::with_capacity(animated.len());
+        let ids = world.read::<Id>();
+        for (entity, a) in animated.iter() {
+            let id = *ids.get(entity).context("animated entity has no ID")?;
+            let row = scene.row_of(id).context("animated entity has no scene row")?;
+            if scene.stage().in_use(row) {
+                if let Some(&rig) = self.rig_ids.get(&a.rig) {
+                    actors.push(self.actor(id, scene.stage().placed(row), a.clone(), rig)?);
+                }
+            }
+        }
+        self.actors = actors;
+        Ok(())
+    }
+
     pub fn models(&self) -> impl Iterator<Item = ([u32; 3], &[u8])> {
         self.models
             .iter()

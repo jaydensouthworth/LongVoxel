@@ -43,6 +43,7 @@ use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
 mod component;
+mod entities;
 use voxel_ecs::id::Id;
 
 /// What a change is a change to.

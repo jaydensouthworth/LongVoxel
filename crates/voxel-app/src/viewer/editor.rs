@@ -23,7 +23,7 @@ use voxel_scene::{Bounds, Id, Scene, WorldTransform};
 
 const MAX_SCALE: f64 = 2.5;
 const WIDTH: u32 = 374;
-const HEIGHT: u32 = 247;
+const HEIGHT: u32 = 273;
 const MARK_PIXELS: usize = 1024;
 const SELECT_M: f64 = 512.0;
 const ACCENT: [u8; 3] = [255, 199, 107];
@@ -186,6 +186,11 @@ struct Panel {
 }
 
 impl Panel {
+    fn entity_actions(&mut self, y: f32) {
+        self.text(15., y, 15., "Duplicate  Ctrl+D", assets::PREVIEW_COLOR);
+        self.text(185., y, 15., "Delete  Del", assets::PREVIEW_COLOR);
+    }
+
     fn draw(
         selected: Option<&Selected>,
         notice: Option<&str>,
@@ -268,6 +273,7 @@ impl Panel {
                 handles::Tool::Rotate => "Drag an axis in the direction shown on its grip.",
                 handles::Tool::Scale => "Drag S out or in to resize around the pivot.",
             };
+            img.entity_actions(if s.placed() { 221. } else { 201. });
             let help_y = if !s.placed() { 159. } else { 179. };
             img.text(15., help_y, 14., if s.bounds.is_none() {
                 "Arrows X/Z   PgUp/Dn Y   Shift 1 m"
@@ -468,6 +474,11 @@ impl Editor {
         if &selected.name != name {
             selected.name.clone_from(name);
             self.picture = None;
+        }
+        if selected.geometry.is_none() && stage.in_use(row) && record.parts.get("Body").is_some() {
+            if let Some((body, _, _)) = live.and_then(|l| l.editor_authored_body(id)) {
+                selected.geometry = Some(Geometry::Body(body));
+            }
         }
         if let Some(Geometry::Body(body)) = selected.geometry {
             if let Some((bounds, transform)) = live.and_then(|live| live.editor_body_at(body, &mut self.body_row)) {
