@@ -12,7 +12,7 @@ mod viewer;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::Vec3;
 use live::{Live, Pace, Run, Who};
 use std::sync::Arc;
@@ -4006,18 +4006,23 @@ fn main() -> Result<()> {
         // frame is forty milliseconds of each)
         let watch_upto = args.shift_at.iter().map(|s| s.0).max().map_or(args.watch.map_or(0, |w| w.1), |f| f + 60);
         if args.settle_first && streaming {
+            // For frame-for-frame captures, both runs must finish warm-up
+            // at the same simulation tick even if their streamers land
+            // the last work at different times.
+            let fixed = std::env::var("LV_SETTLE_FRAMES").ok()
+                .map(|value| value.parse::<u32>()).transpose()
+                .context("LV_SETTLE_FRAMES must be a positive frame count")?;
+            anyhow::ensure!(fixed != Some(0), "LV_SETTLE_FRAMES must be positive");
             let mut held = 0u32;
-            // (said in the same place for a moment first: until then the
-            // streamer has not heard of this camera at all. And for a
-            // whole number of times three thousand frames: what the
-            // scene's clock moves - the wind, the rain, the clouds'
-            // shadows - is then at the same moment in every run that
-            // settles within the same three thousand, and two such runs
-            // can be set side by side frame for frame.)
-            while (held < 60 || !live.streamer().settled() || held % 3000 != 0) && held < 60_000 {
+            let limit = fixed.unwrap_or(60_000);
+            while held < limit {
                 frame(&mut live, &mut renderer, camera)?;
                 held += 1;
+                if fixed.is_none() && held % 3000 == 0 && live.streamer().settled() {
+                    break;
+                }
             }
+            anyhow::ensure!(live.streamer().settled(), "streamer still busy after {held} warm-up frames");
             log::info!("--settle-first: the streamer caught up with the first view in {held} frames");
         }
         let mut watched: Option<Vec<u8>> = None;
