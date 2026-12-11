@@ -111,6 +111,10 @@ pub(crate) fn trimmed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<RawV
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub id: IdText,
+    /// A template instance owns the rows below `id/` in the composed stage.
+    /// Only the instance and its overrides are written back to the scene.
+    #[serde(default, deserialize_with = "template_name")]
+    pub from: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -121,6 +125,10 @@ pub struct Record {
     pub off: bool,
     #[serde(default)]
     pub parts: Table<Fields>,
+}
+
+fn template_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// What a layer changes in the layers under it.
@@ -172,6 +180,11 @@ impl std::fmt::Display for IdText {
 /// the one that spells words (U).
 const MINTED: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+fn label_id(text: &str) -> u64 {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    (hash & !Id::SESSION).max(1)
+}
+
 impl IdText {
     /// The number this id is: what an entity of a world is found by
     /// (`voxel_ecs::id`). Of a minted id, its 63 bits; of a session's,
@@ -182,6 +195,17 @@ impl IdText {
     /// names both.)
     pub fn id(&self) -> Result<Id> {
         let text = self.0.as_str();
+        // A tool-minted instance can have named or minted descendants.
+        // Keep the spelling and hash of every existing plain label. A
+        // session's descendants remain in the session ID space.
+        if text.starts_with(['#', '~']) {
+            if let Some((root, rest)) = text.split_once('/') {
+                let root = IdText(root.into()).id()?;
+                ensure!(rest.split('/').all(|s| !s.is_empty()), "empty child ID in {text:?}");
+                let label = label_id(text);
+                return Ok(Id(label | if root.session() { Id::SESSION } else { 0 }));
+            }
+        }
         if let Some(code) = text.strip_prefix('#') {
             ensure!(code.len() == 13, "the id \"{text}\": one that begins with # is thirteen characters after it, as a tool mints them");
             let mut n = 0u128;
@@ -198,8 +222,7 @@ impl IdText {
             Ok(Id(Id::SESSION | n))
         } else {
             ensure!(!text.is_empty(), "an id that is no text at all");
-            let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
-            Ok(Id((hash & !Id::SESSION).max(1)))
+            Ok(Id(label_id(text)))
         }
     }
 
@@ -582,12 +605,19 @@ impl Record {
     pub fn new(id: &str, name: &str) -> Record {
         Record {
             id: IdText(id.to_string()),
+            from: None,
             name: name.to_string(),
             parent: None,
             tags: Vec::new(),
             off: false,
             parts: Table::default(),
         }
+    }
+
+    /// Link this entity to a named template definition.
+    pub fn instance_of(mut self, name: impl Into<String>) -> Self {
+        self.from = Some(name.into());
+        self
     }
 
     /// One more part, by its kind's name.

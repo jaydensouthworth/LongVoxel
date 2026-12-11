@@ -1,0 +1,14 @@
+// The lamp assembly uses the shared models in waystation.scene.ron.
+(
+    format: 1, name: "lantern", role: Layer,
+    entities: [
+        (id: "hook", parts: {"Transform": (at: (0, -0.25, 0)), "Placed": (layer: "props", model: "hook")}),
+        (id: "cap", parts: {"Transform": (at: (0, -0.31, 0)), "Placed": (layer: "props", model: "cap")}),
+        (id: "glass", parts: {"Transform": (at: (0, -0.81, 0)), "Placed": (layer: "props", model: "amber")}),
+        (id: "base", parts: {"Transform": (at: (0, -0.875, 0)), "Placed": (layer: "props", model: "cap")}),
+        (id: "light", parent: Some("glass"), parts: {
+            "Transform": (at: (-0.25, 0.12, 0)),
+            "Light": (color: (1.0, 0.48, 0.16), intensity: 13.0, radius_m: 5.0),
+        }),
+    ],
+)

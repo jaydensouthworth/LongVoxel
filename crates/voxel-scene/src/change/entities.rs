@@ -1,7 +1,8 @@
-use crate::{
-    kinds::Transform, Change, Fields, Id, IdText, Part, RefTo, Scene, Target, WorldTransform,
-};
+use crate::stack::templates::remap_parts;
+use crate::{kinds::Transform, Change, Fields, Id, IdText, Part, Scene, Target, WorldTransform};
 use anyhow::{ensure, Context, Result};
+
+mod linked;
 use std::collections::HashMap;
 
 /// Which coordinate frame to preserve when moving a branch in the hierarchy.
@@ -43,7 +44,11 @@ impl Scene {
             "select the defining layer or a stronger one to reparent {}",
             record.id
         );
-        let first = if layer == origin { layer } else { layer + 1 };
+        let first = if layer == origin && self.stage.template_member(row).is_none() {
+            layer
+        } else {
+            layer + 1
+        };
         let above = || {
             self.stack.layers()[first..]
                 .iter()
@@ -156,6 +161,9 @@ impl Scene {
     pub fn duplicate_branch(&self, root: Id) -> Result<(Change, Id)> {
         let rows = self.branch_rows(root)?;
         let entities = self.stage.entities();
+        if rows.iter().any(|&row| entities[row].from.is_some()) {
+            return self.duplicate_instances(rows);
+        }
         let ids: HashMap<_, _> = rows
             .iter()
             .map(|&row| (entities[row].id.clone(), IdText::mint()))
@@ -174,22 +182,7 @@ impl Scene {
             if let Some(parent) = copy.parent.as_ref().and_then(|p| ids.get(p)) {
                 copy.parent = Some(parent.clone());
             }
-            for (name, fields) in &mut copy.parts.0 {
-                let Some(kind) = self.registry().part_kind(name) else {
-                    continue;
-                };
-                if let Some(remap) = kind.remap_entities {
-                    remap(fields, &ids)?;
-                } else if let Some(refs) = kind.refs {
-                    let mut internal = false;
-                    refs(fields, &mut |r| {
-                        if let RefTo::Entity(id) = r {
-                            internal |= ids.contains_key(&IdText(id.to_owned()));
-                        }
-                    });
-                    ensure!(!internal, "{name} needs an entity reference remapping function to duplicate this branch");
-                }
-            }
+            remap_parts(&mut copy, self.registry(), &ids)?;
             changes.push(Change::Add(copy));
         }
         Ok((Change::Group(changes), new_root))
@@ -199,7 +192,30 @@ impl Scene {
     /// to remain addressable, so a mixed or inherited branch is switched
     /// off at the root; composition makes its descendants inactive as well.
     pub fn delete_branch(&self, root: Id) -> Result<Change> {
-        let rows = self.branch_rows(root)?;
+        let mut rows = self.branch_rows(root)?;
+        // A locally owned instance releases its generated members when
+        // its root is removed. A member on its own is inherited and can
+        // be hidden without changing the template.
+        let selected_member = self.stage.template_member(rows[0]).is_some();
+        if !selected_member
+            && rows
+                .iter()
+                .any(|&r| self.stage.entities()[r].from.is_some())
+        {
+            let owned: std::collections::HashSet<_> = rows
+                .iter()
+                .filter_map(|&r| {
+                    let record = &self.stage.entities()[r];
+                    (record.from.is_some() && self.stage.template_member(r).is_none())
+                        .then_some(&record.id)
+                })
+                .collect();
+            rows.retain(|&r| {
+                self.stage
+                    .template_member(r)
+                    .is_none_or(|m| !owned.contains(&m.instance))
+            });
+        }
         let target = self.stack.target();
         let record = &self.stage.entities()[rows[0]];
         ensure!(
@@ -207,9 +223,11 @@ impl Scene {
             "select a layer at least as strong as the one that defines {}",
             record.id
         );
-        if rows
-            .iter()
-            .any(|&row| self.stage.defining_row(row).0 != target)
+        if selected_member
+            || rows.iter().any(|&row| {
+                self.stage.defining_row(row).0 != target
+                    || self.stage.template_member(row).is_some()
+            })
         {
             ensure!(!record.off, "{} is already inactive", record.id);
             ensure!(

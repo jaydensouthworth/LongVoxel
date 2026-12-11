@@ -70,6 +70,7 @@ pub use scene::{Built, OpenOptions, Row, Scene, Start};
 pub use sim::Simulation;
 pub use session::{BodyHit, SimMode};
 pub use stack::{Note, Opened, Overrides, Stack, Stage, Waiting};
+pub use stack::templates::{Template, TemplateMember};
 // (what a thing is called in a world of entities, and the store itself:
 // handed on, so that whoever reads a scene's world names one crate)
 pub use voxel_ecs::ecs::{Entity, World as Entities};

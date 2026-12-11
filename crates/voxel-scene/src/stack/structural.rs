@@ -222,6 +222,7 @@ impl Stage {
     fn file_positions(&mut self, layer: usize, start: usize, first: usize) {
         let end = self.from.partition_point(|&owner| owner <= layer);
         for (at, row) in self.file_rows[first..end].iter_mut().enumerate() {
+            if *row == usize::MAX { break; } // the layer's generated members follow authored records
             *row = first - start + at;
         }
     }

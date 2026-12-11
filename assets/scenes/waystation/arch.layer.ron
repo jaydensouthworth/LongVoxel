@@ -1,0 +1,14 @@
+// A template can include instances of other templates.
+(
+    format: 1, name: "arch", role: Layer,
+    entities: [
+        (id: "west", parts: {"Transform": (at: (0, 0, -2)), "Placed": (layer: "props", model: "pillar")}),
+        (id: "east", parts: {"Transform": (at: (0, 0, 2)), "Placed": (layer: "props", model: "pillar")}),
+        (id: "west-foot", parent: Some("west"), parts: {"Placed": (layer: "props", model: "foot")}),
+        (id: "east-foot", parent: Some("east"), parts: {"Placed": (layer: "props", model: "foot")}),
+        (id: "rail", parts: {"Transform": (at: (0, 3.125, 0)), "Placed": (layer: "props", model: "rail")}),
+        (id: "beam", parts: {"Transform": (at: (0, 3.875, 0)), "Placed": (layer: "props", model: "beam")}),
+        (id: "roof", parent: Some("beam"), parts: {"Transform": (at: (0, 0.375, 0)), "Placed": (layer: "props", model: "roof")}),
+        (id: "lamp", from: "lantern", parent: Some("beam"), parts: {"Transform": (at: (-0.55, 0.06, 0))}),
+    ],
+)

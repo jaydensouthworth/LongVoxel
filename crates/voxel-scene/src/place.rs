@@ -41,6 +41,10 @@ pub struct PlaceHead {
     pub hash: String,
     /// The ids of the entities it defines.
     pub entities: Vec<IdText>,
+    /// Prefixes of generated member IDs. The full template stays unloaded
+    /// until the place becomes resident.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<IdText>,
     /// The definitions it makes: (kind, name).
     pub defs: Vec<(String, String)>,
 }
@@ -55,6 +59,7 @@ impl PlaceHead {
             reach: layer.reach,
             hash: format!("{hash:016x}"),
             entities: layer.entities.iter().map(|record| record.id.clone()).collect(),
+            instances: layer.entities.iter().filter(|r| r.from.is_some()).map(|r| r.id.clone()).collect(),
             defs: layer.defs.iter().flat_map(|(kind, rows)| rows.iter().map(move |(name, _)| (kind.to_string(), name.to_string()))).collect(),
         })
     }

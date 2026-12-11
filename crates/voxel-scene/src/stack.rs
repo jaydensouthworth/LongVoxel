@@ -17,6 +17,8 @@
 //! for what a running scene says of its things from moment to moment
 //! (`Scene::set`).
 
+pub(crate) mod templates;
+
 use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, OverRec, Record, Role, Spot, Table};
 use crate::key::KeyHasher;
 use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, PlacementBy, Transform, WorldDef};
@@ -108,6 +110,7 @@ pub struct Stack {
     notes: Vec<Note>,
     index: PlaceIndex,
     opened: Opened,
+    templates: templates::Sources,
 }
 
 impl OverRec {
@@ -303,6 +306,7 @@ impl Stack {
             over: over.clone(),
             notes,
             index,
+            templates: templates::Sources::default(),
             opened: Opened { files: 1, place_rows: 0 },
         };
         let mut replaced = vec![false; over.replace.len()];
@@ -636,7 +640,7 @@ impl Stack {
     /// change the set of entities or the carrier of an override.
     pub(crate) fn resolve_record(&self, stage: &Stage, row: usize) -> Record {
         let (layer, at) = stage.defining_row(row);
-        let mut record = self.layers[layer].entities[at].clone();
+        let mut record = stage.template_member(row).map_or_else(|| self.layers[layer].entities[at].clone(), |m| m.base.clone());
         for layer in self.layers[layer..].iter().chain([&self.live]) {
             if let Some(over) = layer.over.entities.get(&record.id.0) {
                 over.apply_to(&mut record);
@@ -647,7 +651,7 @@ impl Stack {
 
     pub(crate) fn resolve_component(&self, stage: &Stage, row: usize, kind: &str) -> Option<Fields> {
         let (layer, at) = stage.defining_row(row);
-        let record = &self.layers[layer].entities[at];
+        let record = stage.template_member(row).map_or_else(|| &self.layers[layer].entities[at], |m| &m.base);
         let mut fields = record.parts.get(kind).cloned();
         for layer in self.layers[layer..].iter().chain([&self.live]) {
             let Some(over) = layer.over.entities.get(&record.id.0) else { continue };
@@ -676,6 +680,7 @@ impl Stack {
             made: self.slots.iter().map(|slot| slot.made).chain([false]).collect(),
             from: Vec::new(),
             file_rows: Vec::new(),
+            members: HashMap::new(),
             def_from: BTreeMap::new(),
             rows: HashMap::new(),
             number_rows: HashMap::new(),
@@ -692,10 +697,11 @@ impl Stack {
         // (which layer defined each thing: to name both files of a clash
         // - a place that is not resident among them, by its header)
         let mut away_entities: BTreeMap<IdText, usize> = BTreeMap::new();
+        let mut away_instances: BTreeMap<&str, usize> = BTreeMap::new();
         let mut away_defs: BTreeMap<(String, String), usize> = BTreeMap::new();
         let file = |i: usize| self.layers.get(i).unwrap_or(&self.live).path.display();
         let layers = self.layers.iter().zip(&self.slots).map(|(layer, slot)| (layer, slot.place.as_ref())).chain([(&self.live, None)]);
-        for (li, (layer, place)) in layers.enumerate() {
+        for (li, (layer, place)) in layers.clone().enumerate() {
             for need in &layer.needs {
                 if !stage.needs.contains(need) {
                     stage.needs.push(need.clone());
@@ -710,12 +716,6 @@ impl Stack {
                     }
                     away_defs.insert(key, li);
                 }
-                for id in &place.head.entities {
-                    if let Some(first) = stage.row(&id.0).map(|row| &stage.from[row]).or(away_entities.get(id)) {
-                        bail!("the entity \"{id}\" is defined twice: in {} and in {}", file(*first), file(li));
-                    }
-                    away_entities.insert(id.clone(), li);
-                }
                 continue;
             }
             for (kind, rows) in layer.defs.iter() {
@@ -727,15 +727,6 @@ impl Stack {
                     stage.def_from.insert(key, li);
                     stage.defs.entry(kind).0.push((name.to_string(), fields.clone()));
                 }
-            }
-            for (file_row, record) in layer.entities.iter().enumerate() {
-                if let Some(first) = stage.row(&record.id.0).map(|row| &stage.from[row]).or(away_entities.get(&record.id)) {
-                    bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(*first), file(li));
-                }
-                stage.rows.insert(record.id.0.clone(), stage.entities.len());
-                stage.entities.push(record.clone());
-                stage.from.push(li);
-                stage.file_rows.push(file_row);
             }
             for (kind, rows) in layer.over.defs.iter() {
                 for (name, fields) in rows.iter() {
@@ -753,16 +744,6 @@ impl Stack {
                     }
                 }
             }
-            for (id, change) in layer.over.entities.iter() {
-                let Some(row) = stage.row(id) else {
-                    match away_entities.get(&IdText(id.to_string())) {
-                        Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("the entity \"{id}\""), place: file(*away).to_string() }),
-                        None => stage.notes.push(Note(format!("{}: changes the entity \"{id}\", which nothing under it defines: dropped", file(li)))),
-                    }
-                    continue;
-                };
-                change.apply_to(&mut stage.entities[row]);
-            }
             for (kind, names) in layer.over.hide.iter() {
                 for name in names {
                     stage.hide(kind, name, &format!("{}", file(li)));
@@ -775,6 +756,45 @@ impl Stack {
         // ... and over all of them, what whoever opened the scene said
         for (kind, name) in &self.over.hide {
             stage.hide(kind, name, "the command line");
+        }
+        // Resolve template files from the strongest definition of each
+        // field. Instance children then take part in normal layer overrides.
+        let mut templates = templates::Compiler::new(&stage, &self.templates, reg)?;
+        for (li, (layer, place)) in layers.enumerate() {
+            if let Some(place) = place.filter(|place| !place.resident) {
+                for id in &place.head.entities {
+                    if let Some(first) = stage.row(&id.0).map(|row| &stage.from[row]).or(away_entities.get(id)) {
+                        bail!("the entity \"{id}\" is defined twice: in {} and in {}", file(*first), file(li));
+                    }
+                    away_entities.insert(id.clone(), li);
+                }
+                for instance in &place.head.instances {
+                    away_instances.insert(&instance.0, li);
+                }
+                continue;
+            }
+            for (file_row, record) in layer.entities.iter().enumerate() {
+                if let Some(first) = stage.row(&record.id.0).map(|row| &stage.from[row]).or(away_entities.get(&record.id)) {
+                    bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(*first), file(li));
+                }
+                stage.rows.insert(record.id.0.clone(), stage.entities.len());
+                stage.entities.push(record.clone());
+                stage.from.push(li);
+                stage.file_rows.push(file_row);
+            }
+            templates.expand_layer(&mut stage, li, layer, &away_entities)?;
+            for (id, change) in layer.over.entities.iter() {
+                let Some(row) = stage.row(id) else {
+                    let away = away_entities.get(&IdText(id.to_string())).or_else(||
+                        id.match_indices('/').find_map(|(slash, _)| away_instances.get(&id[..slash])));
+                    match away {
+                        Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("the entity \"{id}\""), place: file(*away).to_string() }),
+                        None => stage.notes.push(Note(format!("{}: changes the entity \"{id}\", which nothing under it defines: dropped", file(li)))),
+                    }
+                    continue;
+                };
+                change.apply_to(&mut stage.entities[row]);
+            }
         }
         for (target, kind, field, value) in &self.over.set {
             let at = match target.strip_prefix('?') {
@@ -853,6 +873,7 @@ pub struct Stage {
     /// Which layer defines each entity, and each definition.
     from: Vec<usize>,
     file_rows: Vec<usize>,
+    members: HashMap<IdText, templates::TemplateMember>,
     def_from: BTreeMap<(String, String), usize>,
     /// Strongest override of each individual field. Untouched fields use def_from.
     def_overrides: BTreeMap<(String, String, String), usize>,
@@ -947,6 +968,7 @@ impl Stage {
     /// The file of the layer that defines an entity, and whether code
     /// made that layer.
     pub fn defined_in(&self, row: usize) -> (&Path, bool) {
+        if let Some(member) = self.template_member(row) { return (member.file.as_path(), false); }
         let layer = self.from[row];
         (&self.files[layer], self.made[layer])
     }
@@ -1027,7 +1049,7 @@ impl Stage {
 
     /// Where an entity's part is written, for a message.
     fn where_part(&self, row: usize, kind: &str, reg: &Registry) -> String {
-        whereabouts(&self.files[self.from[row]], Spot::Part { id: &self.entities[row].id.0, kind }, None, &|name| reg.called(name).to_string())
+        whereabouts(self.defined_in(row).0, Spot::Part { id: &self.entities[row].id.0, kind }, None, &|name| reg.called(name).to_string())
     }
 
     /// Every row reads as its kind; a kind nobody registered is noted,

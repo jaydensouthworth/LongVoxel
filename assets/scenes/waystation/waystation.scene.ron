@@ -1,0 +1,48 @@
+// Follow the path under three instances of a shared lantern gate.
+(
+    format: 1, name: "waystation", role: Scene,
+    defs: {
+        "world": {"main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1)},
+        "material": {
+            "pavers": (id: 1, look: Hard(albedo: (0.29, 0.31, 0.33), vary: 0.16, drift: 0.08)),
+            "slate": (id: 2, look: Hard(albedo: (0.05, 0.09, 0.14), vary: 0.18, drift: 0.14)),
+            "lacquer": (id: 3, look: Hard(albedo: (0.62, 0.09, 0.055), vary: 0.12, drift: 0.1)),
+            "gold": (id: 4, look: Hard(albedo: (0.8, 0.42, 0.11), vary: 0.08, drift: 0.08)),
+            "warm": (id: 5, look: Hard(albedo: (1.0, 0.51, 0.16)), emission: 3.5),
+            "cool": (id: 6, look: Hard(albedo: (0.15, 0.55, 1.0)), emission: 3.5),
+        },
+        "model": {
+            "pillar": (from: Made(by: "core:box", with: (size: (8, 62, 8), material: "lacquer"))),
+            "foot": (from: Made(by: "core:box", with: (size: (14, 10, 14), material: "slate"))),
+            "rail": (from: Made(by: "core:box", with: (size: (6, 4, 84), material: "lacquer"))),
+            "beam": (from: Made(by: "core:box", with: (size: (12, 6, 96), material: "lacquer"))),
+            "roof": (from: Made(by: "core:box", with: (size: (22, 4, 106), material: "slate"))),
+            "hook": (from: Made(by: "core:box", with: (size: (2, 4, 2), material: "gold"))),
+            "cap": (from: Made(by: "core:box", with: (size: (8, 1, 8), material: "gold"))),
+            "amber": (from: Made(by: "core:box", with: (size: (6, 8, 6), material: "warm"))),
+            "azure": (from: Made(by: "core:box", with: (size: (6, 8, 6), material: "cool"))),
+        },
+        "layer": {
+            "ground": (is: Generator(kind: "core:flat", with: (top_m: 8.0, surface: "pavers"))),
+            "props": (is: Placed(by: List)),
+        },
+        "template": {
+            "lantern": (file: "lantern.layer.ron"),
+            "gate": (file: "arch.layer.ron"),
+            "blue-gate": (file: "blue.layer.ron"),
+        },
+    },
+    entities: [
+        (id: "sun", parts: {"Sun": (azimuth_deg: 130.0, elevation_deg: 8.0)}),
+        (id: "view", parts: {
+            "Transform": (at: (19.5, 9.6, 28.25), rot: YawPitch(25.0, 5.0)),
+            "View": (fov_deg: 48.0), "Spawn": (),
+        }),
+        (id: "first", from: "gate", parts: {"Transform": (at: (26, 8, 32))}),
+        (id: "second", from: "blue-gate", parts: {"Transform": (at: (32, 8, 32))}),
+        (id: "third", from: "gate", parts: {"Transform": (at: (38.125, 8, 32.375), rot: Yaw(-12.5))}),
+    ],
+    over: (entities: {
+        "first/lamp/light": (name: Some("Entrance"), parts: {"Light": (intensity: 17.0)}),
+    }),
+)

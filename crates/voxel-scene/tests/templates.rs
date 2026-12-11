@@ -1,0 +1,449 @@
+//! Linked templates exercise the same scene, ECS and picking APIs as authored rows.
+use anyhow::Result;
+use std::{fs, path::PathBuf};
+use voxel_scene::{
+    effects::Light,
+    file::raw,
+    kinds::{Placed, Transform},
+    mirror::Joint,
+    Change, IdText, Overrides, Record, Registry, ReparentMode, Scene, Target,
+};
+
+const SCENE: &str = include_str!("../../../assets/scenes/waystation/waystation.scene.ron");
+const LAMP: &str = include_str!("../../../assets/scenes/waystation/lantern.layer.ron");
+const GATE: &str = include_str!("../../../assets/scenes/waystation/arch.layer.ron");
+const BLUE: &str = include_str!("../../../assets/scenes/waystation/blue.layer.ron");
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(test: &str) -> Result<Self> {
+        let dir =
+            std::env::temp_dir().join(format!("longvoxel-template-{test}-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        for (file, text) in [
+            ("scene.ron", SCENE),
+            ("arch.layer.ron", GATE),
+            ("lantern.layer.ron", LAMP),
+            ("blue.layer.ron", BLUE),
+        ] {
+            fs::write(dir.join(file), text)?;
+        }
+        Ok(Self(dir))
+    }
+    fn open(&self) -> Result<Scene> {
+        Scene::read(
+            &self.0.join("scene.ron"),
+            &Registry::core(),
+            &Overrides::default(),
+        )
+    }
+    fn text(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.0.join("scene.ron"))?)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn set(name: &str, kind: &str, field: &str, value: &str) -> Change {
+    Change::Set {
+        target: Target::Entity(IdText(name.to_owned())),
+        kind: kind.into(),
+        field: field.into(),
+        value: Some(raw(value).unwrap()),
+    }
+}
+fn at(s: &Scene, name: &str) -> [f64; 3] {
+    s.stage().placed(s.stage().row(name).unwrap()).at
+}
+fn lamp(s: &Scene, name: &str) -> Light {
+    s.typed::<Light>(s.id(name).unwrap()).unwrap().clone()
+}
+
+#[test]
+fn variants_nested_instances_picking_sparse_edit_undo_and_reopen() -> Result<()> {
+    let f = Fixture::new("lanterns")?;
+    let mut s = f.open()?;
+    assert!(s.notes().is_empty(), "{:?}", s.notes());
+    assert_eq!(s.template_entities("gate")?.len(), 13);
+    assert_eq!(s.stage().entities().len(), 5 + 3 * 13);
+    assert_eq!(s.local_lights().1.len(), 3);
+    let member = "first/lamp/light";
+    let id = s.id(member).unwrap();
+    let row = s.stage().row(member).unwrap();
+    let origin = s.stage().template_member(row).unwrap();
+    assert_eq!(origin.instance.0, "first");
+    assert_eq!(origin.local.0, "lamp/light");
+    assert_eq!(s.stage().defined_in(row).0, f.0.join("lantern.layer.ron"));
+    assert_eq!(lamp(&s, member).intensity, 17.);
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 13.);
+    assert_eq!(lamp(&s, "second/lamp/light").color, [0.15, 0.55, 1.0]);
+    assert_eq!(
+        s.typed::<Placed>(s.id("second/lamp/glass").unwrap())
+            .unwrap()
+            .model,
+        "azure"
+    );
+    let before = at(&s, member);
+    assert!((before[0] - 25.2).abs() < 1e-8 && (before[1] - 11.245).abs() < 1e-8);
+    let hit = |s: &Scene| {
+        s.pick_world([23., 9.5, 30.], [1., 0., 0.], 4.)
+            .map(|h| h.and_then(|(_, p)| p).map(|p| p.id))
+    };
+    assert_eq!(hit(&s)?, s.id("first/west"));
+    let back = s.apply(set("first", "Transform", "at", "(26.,8.,33.)"))?;
+    assert_eq!(at(&s, member)[2], before[2] + 1.);
+    assert_eq!(hit(&s)?, None);
+    s.apply(back)?;
+    assert_eq!(hit(&s)?, s.id("first/west"));
+    let undo = s.apply(set(member, "Light", "radius_m", "7.0"))?;
+    assert_eq!(lamp(&s, member).radius_m, 7.);
+    let redo = s.apply(undo)?;
+    assert_eq!(lamp(&s, member).radius_m, 5.);
+    s.apply(redo)?;
+    let undo = s.apply(set(
+        "first/lamp/glass",
+        "Transform",
+        "at",
+        "(-0.125,-0.81,0)",
+    ))?;
+    assert_eq!(at(&s, member)[0], before[0] - 0.125);
+    s.apply(undo)?;
+    s.save()?;
+    let text = f.text()?;
+    assert!(text.contains(r#"from: "gate""#));
+    assert!(text.contains(r#""first/lamp/light":"#));
+    assert!(!text.contains(r#"id: "first/lamp/light""#));
+    assert!(!text.contains("first/lamp/glass"));
+    assert_eq!(fs::read_to_string(f.0.join("lantern.layer.ron"))?, LAMP);
+    let reopened = f.open()?;
+    assert_eq!(reopened.id(member), Some(id));
+    assert_eq!(lamp(&reopened, member).radius_m, 7.);
+    assert_eq!(at(&reopened, member), before);
+    assert_eq!(hit(&reopened)?, reopened.id("first/west"));
+    Ok(())
+}
+
+#[test]
+fn duplicate_keeps_links_reloads_atomically_and_releases_derived_rows() -> Result<()> {
+    let f = Fixture::new("copy")?;
+    let mut s = f.open()?;
+    let original = s.id("first").unwrap();
+    let n = s.stage().entities().len();
+    // An explicitly authored value remains an override after a future source edit.
+    s.apply(set("first/lamp/light", "Light", "radius_m", "5.0"))?;
+    let (change, copy) = s.duplicate_branch(original)?;
+    let undo = s.apply(change)?;
+    let label = s.id_text(copy).unwrap().0.clone();
+    let child = format!("{label}/lamp/light");
+    let id = s.id(&child).unwrap();
+    assert!(!id.session());
+    assert_eq!(s.stage().entities().len(), n + 14);
+    assert_eq!(lamp(&s, &child).intensity, 17.);
+    assert_eq!(s.stage().entity(&child).unwrap().name, "Entrance");
+    let redo = s.apply(undo)?;
+    assert_eq!(s.stage().entities().len(), n);
+    assert_eq!(s.id(&child), None);
+    s.apply(redo)?;
+    assert_eq!(s.id(&child), Some(id));
+    s.save()?;
+    let mut s = f.open()?;
+    assert_eq!(s.id(&child), Some(id));
+    assert_eq!(s.local_lights().1.len(), 4);
+    let file = f.0.join("lantern.layer.ron");
+    fs::write(
+        &file,
+        LAMP.replace("radius_m: 5.0", "radius_m: 9.0")
+            .replace("1.0, 0.48", "0.7, 0.48"),
+    )?;
+    s.reload_templates()?;
+    assert_eq!(lamp(&s, "second/lamp/light").radius_m, 9.);
+    assert_eq!(lamp(&s, &child).radius_m, 5.);
+    assert_eq!(lamp(&s, &child).color[0], 0.7);
+    assert_eq!(s.id(&child), Some(id));
+    let before = s.stage().clone();
+    fs::write(&file, "invalid")?;
+    assert!(s.reload_templates().is_err());
+    assert_eq!(s.stage(), &before);
+    let remove = s.delete_branch(copy)?;
+    let undo = s.apply(remove)?;
+    assert!(s.id(&child).is_none());
+    assert_eq!(s.stage().entities().len(), n);
+    assert!(s.notes().is_empty(), "{:?}", s.notes());
+    s.apply(undo)?;
+    assert_eq!(s.id(&child), Some(id));
+    let undo = s.apply(s.delete_branch(id)?)?;
+    assert_eq!(s.local_lights().1.len(), 3);
+    s.apply(undo)?;
+    assert_eq!(s.local_lights().1.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn local_references_and_external_parentage_survive_a_nested_copy() -> Result<()> {
+    let f = Fixture::new("links")?;
+    let with_joint=LAMP.replace("entities: [",r#"entities: [
+        (id:"joint",off:true,parts:{"Joint":(a:"cap",b:Some("glass"),kind:Spring(length:1., stiffness:1., damping:2.))}),"#);
+    fs::write(f.0.join("lantern.layer.ron"), with_joint)?;
+    let mut s = f.open()?;
+    let joint = |s: &Scene, root: &str| -> Result<Joint> {
+        Ok(s.stage()
+            .part::<Joint>(s.stage().entity(&format!("{root}/joint")).unwrap())?
+            .unwrap())
+    };
+    for root in ["first/lamp", "second/lamp", "third/lamp"] {
+        let j = joint(&s, root)?;
+        assert_eq!(j.a.0, format!("{root}/cap"));
+        assert_eq!(j.b.unwrap().0, format!("{root}/glass"));
+    }
+    let instance = s.id("second/lamp").unwrap();
+    let (change, copy) = s.duplicate_branch(instance)?;
+    let undo = s.apply(change)?;
+    let root = s.id_text(copy).unwrap().0.clone();
+    assert_eq!(joint(&s, &root)?.a.0, format!("{root}/cap"));
+    assert_eq!(
+        s.stage().entity(&root).unwrap().parent.as_ref().unwrap().0,
+        "second/beam"
+    );
+    assert_eq!(
+        s.stage().entity(&root).unwrap().from.as_deref(),
+        Some("lantern")
+    );
+    assert_eq!(lamp(&s, &format!("{root}/light")).color, [0.15, 0.55, 1.0]);
+    s.apply(undo)?;
+    let a = s.id("first/lamp/light").unwrap();
+    let b = s.id("first/west").unwrap();
+    let prev = at(&s, "first/lamp/light");
+    let change = s.reparent_branch(a, Some(b), ReparentMode::KeepWorld)?;
+    let undo = s.apply(change)?;
+    assert_eq!(at(&s, "first/lamp/light"), prev);
+    let (dup, copy) = s.duplicate_branch(s.id("first").unwrap())?;
+    let remove = s.apply(dup)?;
+    let parent = s.id_text(copy).unwrap().0.clone();
+    assert_eq!(
+        s.stage()
+            .entity(&format!("{parent}/lamp/light"))
+            .unwrap()
+            .parent
+            .as_ref()
+            .unwrap()
+            .0,
+        format!("{parent}/west")
+    );
+    s.apply(remove)?;
+    s.apply(undo)?;
+    assert_eq!(at(&s, "first/lamp/light"), prev);
+    Ok(())
+}
+
+#[test]
+fn instance_creation_mixing_authored_siblings_and_play_stop() -> Result<()> {
+    let f = Fixture::new("play")?;
+    let mut s = f.open()?;
+    let before = s.stage().clone();
+    let (add, id) = s.instantiate(
+        "gate",
+        s.id("second"),
+        Transform {
+            at: [-2_000_000.125, 0., 2_000_000.125],
+            ..Default::default()
+        },
+    )?;
+    let undo = s.apply(add)?;
+    let instance = s.id_text(id).unwrap().0.clone();
+    let member = format!("{instance}/lamp/light");
+    let pos = at(&s, &member);
+    assert!((pos[0] - (-2_000_000.125 + 32. - 0.8)).abs() < 1e-8);
+    assert_eq!(pos[2], 2_000_000.125 + 32.);
+    let extra = s.apply(Change::Add(
+        Record::new("other", "Other").with(&Transform::default())?,
+    ))?;
+    let restore = s.apply(set(&member, "Light", "intensity", "12.0"))?;
+    assert_eq!(lamp(&s, &member).intensity, 12.);
+    s.apply(restore)?;
+    s.apply(extra)?;
+    s.apply(undo)?;
+    assert_eq!(s.stage(), &before);
+    s.play()?;
+    let entity = s.spawn(Record::new("placeholder", "gate").instance_of("gate"))?;
+    let path = format!("{}/lamp/glass", s.id_text(entity).unwrap());
+    assert!(s.id(&path).unwrap().session());
+    s.despawn(entity)?;
+    assert_eq!(s.id(&path), None);
+    let _ = s.spawn(Record::new("placeholder", "gate").instance_of("gate"))?;
+    s.stop()?;
+    assert_eq!(s.stage(), &before);
+    Ok(())
+}
+
+#[test]
+fn cycles_duplicate_ids_invalid_links_and_failed_overrides_are_atomic() -> Result<()> {
+    let f = Fixture::new("failures")?;
+    let mut s = f.open()?;
+    let before = s.stage().clone();
+    assert!(s
+        .apply(Change::Add(Record::new("first/beam", "Clash")))
+        .is_err());
+    assert!(s
+        .apply(Change::Add(
+            Record::new("bad", "Bad").instance_of("missing")
+        ))
+        .is_err());
+    let mut over = voxel_scene::Table::<voxel_scene::OverRec>::default();
+    over.entry("missing").off = Some(true);
+    assert!(s
+        .apply(Change::AddInstance {
+            record: Record::new("test", "Bad").instance_of("gate"),
+            over
+        })
+        .is_err());
+    assert_eq!(s.stage(), &before);
+    assert!(s.save()?.is_empty());
+    fs::write(
+        f.0.join("lantern.layer.ron"),
+        LAMP.replace("entities: [", r#"entities:[(id:"y",from:"gate"),"#),
+    )?;
+    let e = format!("{:#}", s.reload_templates().unwrap_err());
+    assert!(e.contains("template cycle"), "{e}");
+    fs::write(
+        f.0.join("lantern.layer.ron"),
+        LAMP.replace(
+            "entities: [",
+            r#"layers:[File("lantern.layer.ron")],entities:["#,
+        ),
+    )?;
+    let e = format!("{:#}", s.reload_templates().unwrap_err());
+    assert!(e.contains("layer cycle"), "{e}");
+    fs::write(f.0.join("lantern.layer.ron"), LAMP.replace("glass", "gone"))?;
+    let e = format!("{:#}", s.reload_templates().unwrap_err());
+    assert!(e.contains("lamp/glass"), "{e}");
+    assert_eq!(s.stage(), &before);
+    Ok(())
+}
+
+#[test]
+fn a_distant_place_defers_member_overrides_without_reading_the_template() -> Result<()> {
+    let f = Fixture::new("places")?;
+    let scene = SCENE
+        .replace(
+            "role: Scene,",
+            r#"role: Scene, layers:[File("station.layer.ron")],"#,
+        )
+        .replace(
+            r#""lantern": (file:"#,
+            r#""station": (file:"remote.layer.ron"), "lantern": (file:"#,
+        )
+        .replace(
+            "over: (entities: {",
+            r#"over: (entities: {
+            "remote/lamp/light": (parts:{"Light":(intensity:27.0)}),"#,
+        );
+    fs::write(f.0.join("scene.ron"), scene)?;
+    fs::write(
+        f.0.join("station.layer.ron"),
+        r#"(
+        format:1, name:"station",role:Layer,
+        region:Some(((-2000010.,0.,1999990.),(-1999990.,32.,2000010.))),
+        entities:[(id:"remote",from:"station",parts:{"Transform":(at:(-2000000.,8.,2000000.))})],
+    )"#,
+    )?;
+    // No template file yet. The place index must be sufficient to
+    // distinguish a deferred member override from a dangling ID.
+    for _ in 0..2 {
+        let mut s = f.open()?;
+        assert_eq!(s.stage().waiting.len(), 1);
+        assert!(s.notes().iter().all(|n| !n.0.contains("dropped")));
+        assert!(s.set_resident("station", true).is_err());
+        assert!(s.id("remote").is_none());
+        assert!(!s.places()[0].resident);
+    }
+    fs::write(f.0.join("remote.layer.ron"), GATE)?;
+    let mut s = f.open()?;
+    let name = "remote/lamp/light";
+    s.set_resident("station", true)?;
+    assert!(s.stage().waiting.is_empty());
+    let id = s.id(name).unwrap();
+    assert_eq!(lamp(&s, name).intensity, 27.);
+    let pos = at(&s, name);
+    assert!((pos[0] + 2000000.8).abs() < 1e-8 && pos[2] == 2_000_000.);
+    s.apply(set(name, "Light", "intensity", "31.0"))?;
+    s.save()?;
+    s.set_resident("station", false)?;
+    assert_eq!(s.stage().waiting.len(), 1);
+    assert!(s.id(name).is_none());
+    let mut s = f.open()?;
+    s.set_resident("station", true)?;
+    assert_eq!(s.id(name), Some(id));
+    assert_eq!(lamp(&s, name).intensity, 31.);
+    assert_eq!(at(&s, name), pos);
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU timing, 100,000 authored roots"]
+fn time_instance_history_in_a_large_scene() -> Result<()> {
+    use std::fmt::Write;
+    use std::time::Instant;
+    let f = Fixture::new("timing")?;
+    let n = std::env::var("LV_TEMPLATE_ROOTS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000usize);
+    let rounds = std::env::var("LV_TEMPLATE_ROUNDS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(120)
+        .max(1);
+    let mut rows = String::new();
+    for i in 0..n {
+        writeln!(
+            rows,
+            r#"(id:"p{i}", parts:{{"Transform":(at:({i}., 8., 31.))}}),"#
+        )?;
+    }
+    let scene = SCENE.replacen("entities: [", &format!("entities: [{rows}"), 1);
+    fs::write(f.0.join("scene.ron"), scene)?;
+    let mut s = f.open()?;
+    s.voxels()?;
+    let first = s.id("first").unwrap();
+    let baseline = s.stage().entities().len();
+    let mut samples: [Vec<f64>; 4] = Default::default();
+    for i in 0..rounds + 2 {
+        let t = Instant::now();
+        let (change, id) = s.duplicate_branch(first)?;
+        let copy = t.elapsed();
+        let t = Instant::now();
+        let undo = s.apply(change)?;
+        let add = t.elapsed();
+        let name = s.id_text(id).unwrap().0.clone();
+        let movement = set(&name, "Transform", "at", "(29.25,8.,32.)");
+        let t = Instant::now();
+        let back = s.apply(movement)?;
+        s.apply(back)?;
+        let motion = t.elapsed();
+        let t = Instant::now();
+        s.apply(undo)?;
+        let remove = t.elapsed();
+        assert!(s.id(&name).is_none());
+        assert_eq!(s.stage().entities().len(), baseline);
+        assert_eq!(s.local_lights().1.len(), 3);
+        if i >= 2 {
+            for (times, value) in samples.iter_mut().zip([copy, add, motion, remove]) {
+                times.push(value.as_secs_f64() * 1000.);
+            }
+        }
+    }
+    for (times, name) in samples
+        .iter_mut()
+        .zip(["plan", "copy", "move pair", "undo copy"])
+    {
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{n} other roots, {rounds} samples, {name} median/p99 {:.4}/{:.4} ms",
+            times[rounds / 2],
+            times[99 * rounds / 100]
+        );
+    }
+    Ok(())
+}

@@ -179,7 +179,8 @@ impl Scene {
         let mut entries = Vec::with_capacity(add.len());
         for (i, &(_, record)) in add.iter().enumerate() {
             let name = record.id.0.as_str();
-            if !self.indexed_record(record)
+            if record.from.is_some()
+                || !self.indexed_record(record)
                 || !self.unopposed(layer, name)
                 || self.stage.row(name).is_some()
                 || names.insert(name, i).is_some()
@@ -291,6 +292,8 @@ impl Scene {
                 return Ok(None);
             };
             if self.stage.defining_row(row).0 != layer
+                || self.stage.template_member(row).is_some()
+                || self.stage.entities[row].from.is_some()
                 || !self.unopposed(layer, name)
                 || self.stage.referenced_entities.contains(&self.stage.id(row))
                 || !self.indexed_record(&self.stage.entities[row])
@@ -464,7 +467,7 @@ impl Scene {
                     layers[i].over.entities.get(name).and_then(|o| o.off)
                 }
             })
-            .unwrap_or(layers[origin].entities[file_row].off);
+            .unwrap_or_else(|| self.stage.instance_base(row).unwrap_or_else(|| &layers[origin].entities[file_row]).off);
         let active = !resolved && self.stage.parents[row].is_none_or(|p| self.stage.in_use[p]);
         let mut changed = Vec::new();
         let mut lights = Vec::new();

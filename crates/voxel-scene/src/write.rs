@@ -151,6 +151,9 @@ impl Layer {
 
 pub(crate) fn record_text(record: &Record, reg: Option<&Registry>) -> String {
     let mut said = vec![format!("id: {}", quoted(&record.id.0))];
+    if let Some(name) = &record.from {
+        said.push(format!("from: {}", quoted(name)));
+    }
     if !record.name.is_empty() {
         said.push(format!("name: {}", quoted(&record.name)));
     }

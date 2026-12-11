@@ -63,6 +63,9 @@ pub enum Target {
 pub enum Change {
     /// A new entity: the last of the target layer's.
     Add(Record),
+    /// Add a linked instance with sparse overrides keyed by relative
+    /// member ID. A plain Add also accepts an instance without overrides.
+    AddInstance { record: Record, over: Table<OverRec> },
     /// An entity the target layer defines, taken out of it.
     Remove(IdText),
     /// A new definition: the last of its kind in the target layer.
@@ -279,7 +282,7 @@ impl Scene {
         let records = &self.stack.layers()[layer].entities;
         if let Some(row) = self.stage.row(&id.0) {
             let (origin, at) = self.stage.defining_row(row);
-            if origin != layer { return None; }
+            if origin != layer || self.stage.template_member(row).is_some() { return None; }
             if records.get(at).is_some_and(|r| r.id == *id) { return Some(at); }
         }
         records.iter().position(|r| r.id == *id)
@@ -332,6 +335,21 @@ impl Scene {
                 self.check_added_parts(record)?;
                 self.stack.layer_mut(layer)?.entities.push(record.clone());
             }
+            Change::AddInstance { record, over } => {
+                let name = record.from.as_deref().context("instance needs a template")?;
+                let local: BTreeSet<_> = self.template_entities(name)?.into_iter().map(|r| r.id.0).collect();
+                self.put(&Change::Add(record.clone()), layer)?;
+                for (id, values) in over.iter() {
+                    ensure!(local.contains(id), "template {name:?} has no member {id:?}");
+                    let full = format!("{}/{id}", record.id);
+                    for (kind, fields) in values.parts.iter() {
+                        Self::fields_known(self.reg.part_kind(kind), &format!("the entity {full:?}, its {kind}"), fields)?;
+                    }
+                    let target = &mut self.stack.layer_mut(layer)?.over.entities;
+                    ensure!(target.get(&full).is_none(), "already an override for {full:?}");
+                    target.0.push((full, values.clone()));
+                }
+            }
             Change::Remove(id) => {
                 ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
                 let file = self.stack.layers()[layer].path.display().to_string();
@@ -342,6 +360,15 @@ impl Scene {
                 );
                 // (with it goes whatever the same layer, and the running
                 // scene, laid over it)
+                // Inherited members have no physical rows to remove. Clean
+                // up only their overrides in this layer and live edits.
+                if self.stage.entity(&id.0).is_some_and(|r| r.from.is_some()) {
+                    let members: BTreeSet<_> = self.stage.entities().iter().enumerate().filter_map(|(i, r)| {
+                        self.stage.template_member(i).filter(|m| &m.instance == id).map(|_| r.id.0.clone())
+                    }).collect();
+                    self.stack.live.over.entities.0.retain(|(key,_)| !members.contains(key));
+                    self.stack.layer_mut(layer)?.over.entities.0.retain(|(key,_)| !members.contains(key));
+                }
                 take(&mut self.stack.live.over.entities, &id.0);
                 let l = self.stack.layer_mut(layer)?;
                 l.entities.retain(|r| r.id != *id);

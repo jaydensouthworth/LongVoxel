@@ -171,7 +171,7 @@ impl Scene {
     pub(super) fn component_rows(&self, layer: usize, row: usize, name: &str) -> [SavedRow; 2] {
         let (origin, at) = self.stage.defining_row(row);
         let target = &self.stack.layers()[layer];
-        let authored = if origin == layer {
+        let authored = if origin == layer && self.stage.template_member(row).is_none() {
             (
                 Slot::Entity(name.into()),
                 Some((at, Was::Record(target.entities[at].clone()))),

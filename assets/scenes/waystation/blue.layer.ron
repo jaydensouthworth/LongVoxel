@@ -1,0 +1,9 @@
+// Inherit all of the arch and change only its hanging lantern.
+(
+    format: 1, name: "blue", role: Layer,
+    layers: [File("arch.layer.ron")],
+    over: (entities: {
+        "lamp/glass": (parts: {"Placed": (model: "azure")}),
+        "lamp/light": (parts: {"Light": (color: (0.15, 0.55, 1.0))}),
+    }),
+)
