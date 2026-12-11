@@ -428,7 +428,7 @@ fn hidden_layer(stage: &Stage, name: &str) -> bool {
     stage.hidden.iter().any(|(kind, hidden)| kind == "layer" && hidden == name)
 }
 
-fn model_member<'a>(stage: &Stage, name: &'a str) -> Result<(ModelRef, Option<&'a str>)> {
+pub(crate) fn model_member<'a>(stage: &Stage, name: &'a str) -> Result<(ModelRef, Option<&'a str>)> {
     let table = stage.defs.get("model").context("scene has no models")?;
     if table.get(name).is_some() {
         return Ok((stage.model_ref(name)?, None));

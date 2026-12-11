@@ -4,6 +4,7 @@ use alpine::{author::Flight, AlpineSource, VISTA_AGL_M};
 #[cfg(test)]
 mod alpine_test;
 mod emitter_test;
+mod animation;
 mod game;
 mod governor;
 mod display;
@@ -49,6 +50,7 @@ struct Args {
     import_model: Option<std::path::PathBuf>,
     audio_out: Option<std::path::PathBuf>,
     nav_to: Option<DVec3>,
+    animation_time: Option<f64>,
     game: Option<std::path::PathBuf>,
     game_fps: u32,
     audio_seconds: f64,
@@ -218,6 +220,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         import_model: None,
         audio_out: None,
         nav_to: None,
+        animation_time: None,
         game: None,
         game_fps: 250,
         audio_seconds: 1.0,
@@ -326,6 +329,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--pos" => a.pos = Some(vec3(&val())),
             "--game" => a.game = Some(val().into()),
             "--game-fps" => a.game_fps = val().parse().expect("game presentation rate"),
+            "--animation-time" => a.animation_time = Some(val().parse().expect("animation time in seconds")),
             "--nav-to" => a.nav_to = Some(vec3(&val())),
             "--view-pos" => a.view_pos = Some(vec3(&val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
@@ -3507,6 +3511,7 @@ fn main() -> Result<()> {
     // shown - the scene's, or none with `--no-effects`)
     let scene_wind = Vec3::from(voxel_scene::sim::gas_wind(effects.wind.as_ref()));
 
+    let animations = scene.animations()?;
     let event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
     let mut gpu = Gpu::new(args.view)?;
 
@@ -3600,6 +3605,8 @@ fn main() -> Result<()> {
                 quiet_settle: std::env::var_os("LV_QUIET_SETTLE").is_some(),
             },
         );
+        live.animation.actors = animations;
+        live.animation.time_override = args.animation_time;
         if args.no_sim {
         } else if !scene.simulates() {
             log::info!("the scene \"{}\" names no simulation: the viewer runs without one", scene.name());
@@ -3666,6 +3673,8 @@ fn main() -> Result<()> {
     let no_seen = std::env::var_os("LV_NO_SEEN").is_some();
     // (LV_QUIET_SETTLE is the viewer's experiment, and is not read here)
     let mut live = Live::new(streamer, live::Options { streaming, seen: !no_seen, quiet_settle: false });
+    live.animation.actors = animations;
+    live.animation.time_override = args.animation_time;
 
     let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
     renderer.sheet_material = sheet_liquid;
@@ -3763,7 +3772,11 @@ fn main() -> Result<()> {
     const HERE: &str = "the simulation of a run without a window is stepped here";
     let requested_sim = args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0
         || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some();
-    if requested_sim || (!args.no_sim && !args.emitter_test && scene.has_sim_entities()) {
+    let run_simulation = requested_sim || (!args.no_sim && !args.emitter_test && scene.has_sim_entities());
+    if !run_simulation && !live.animation.actors.actors.is_empty() {
+        renderer.set_body_models(&live.render_models())?;
+    }
+    if run_simulation {
         let pre_steps = args.sim_steps.unwrap_or(if requested_sim { 360 } else { 0 });
         // (the breaker is one for every dig of the run: it keeps count of
         // the slots its pieces' models are in)
@@ -3771,8 +3784,8 @@ fn main() -> Result<()> {
         // (What is set up in it before the first frame is done by hand,
         // here, between the calls that are `Live`'s: what digs have done
         // handed on, and the steps before the first frame.)
-        let (sim, breaker, library) = live.here().expect(HERE);
-        renderer.set_body_models(&scene_sim::models(library))?;
+        renderer.set_body_models(&live.render_models())?;
+        let (sim, breaker, _) = live.here().expect(HERE);
         if let Some(table) = near_prefabs.as_deref() {
             renderer.set_body_prefabs(&mut gpu, table)?;
         }
@@ -4053,13 +4066,16 @@ fn main() -> Result<()> {
                 gas_all.push(g.step_ms);
             }
         }
+        let setup = setup_for(camera, live.streamer());
+        if live.simulated() || !live.animation.actors.actors.is_empty() {
+            renderer.set_bodies(live.render_bodies(camera.pos, setup.time_s)?.to_vec());
+        }
         if live.simulated() {
-            renderer.set_bodies(live.bodies.clone());
             // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
             renderer.set_gases(std::mem::take(&mut live.gases));
             renderer.set_sheets(std::mem::take(&mut live.sheets));
         }
-        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup_for(camera, live.streamer()))
+        renderer.render_streamed(&gpu, &mut gpu_world, &writes, &setup)
     };
 
     if !replay.is_empty() {

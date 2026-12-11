@@ -385,6 +385,7 @@ impl Registry {
         crate::kinds::register(&mut reg);
         crate::effects::register(&mut reg);
         crate::audio::register(&mut reg);
+        crate::animation::register(&mut reg);
         crate::mirror::register(&mut reg);
         reg
     }

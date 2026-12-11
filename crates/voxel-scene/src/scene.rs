@@ -1045,7 +1045,7 @@ impl Scene {
         content_of(&self.stack.built.content)
     }
 
-    fn build(&self) -> Build<'_> {
+    pub(crate) fn build(&self) -> Build<'_> {
         Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.stack.built.content }
     }
 

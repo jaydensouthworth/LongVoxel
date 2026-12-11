@@ -186,6 +186,7 @@ enum Stepped {
 
 /// What a frame is made with, between its camera and its renderer.
 pub struct Live {
+    pub animation: crate::animation::AnimatedDraw,
     walking: Option<(voxel_sim::voxels::WorldVoxels, f64)>,
     // (the streamer first: it is the first to go)
     streamer: Streamer,
@@ -253,6 +254,7 @@ pub(crate) fn queue_placements(stream: &Streamer, boxes: Vec<voxel_engine::place
 impl Live {
     pub fn new(streamer: Streamer, options: Options) -> Self {
         Self {
+            animation: Default::default(),
             walking: None,
             streamer,
             options,
@@ -459,6 +461,17 @@ impl Live {
     /// The kinds of body the simulation has to spawn.
     pub fn library(&self) -> Option<&BodyLibrary> {
         self.sim.as_ref().map(|held| &held.library)
+    }
+
+    pub fn render_models(&self) -> Vec<([u32; 3], &[u8])> {
+        let mut models = self.library().map(crate::scene_sim::models).unwrap_or_default();
+        models.extend(self.animation.actors.models());
+        models
+    }
+
+    pub fn render_bodies(&mut self, camera:DVec3, seconds:f64) -> anyhow::Result<&[voxel_engine::bodies::BodyInstance]> {
+        let count = self.library().map_or(0, |lib| lib.models.len());
+        self.animation.bodies(&self.bodies, count, camera, seconds)
     }
 
     /// The simulation, if it is stepped here: to be read.

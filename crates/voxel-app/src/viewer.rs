@@ -646,8 +646,8 @@ impl App {
             let mut bodies = voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format.format, extent)?;
             let gas = (|| {
                 if let Some(table) = &self.cfg.prefabs { bodies.set_prefabs(gpu, table)?; }
-                if let Some((live, library)) = self.live.as_ref().and_then(|live| Some((live, live.library()?))) {
-                    bodies.set_models(&crate::scene_sim::models(library))?;
+                if let Some(live) = &self.live {
+                    bodies.set_models(&live.render_models())?;
                     for (slot, shape) in live.broken_off() { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
                 }
                 voxel_engine::gas::GasRenderer::new(gpu, renderer.gas_image(), renderer.set_layout(),
@@ -1150,7 +1150,7 @@ impl App {
         // frame's packets leave them)
         let eye = renderer.eye(&self.cam, &stream_writes).to_array();
         let body_count = self.swap.as_mut().unwrap().bodies.upload_with_sun(
-            renderer.next_parity(), eye, &live.bodies, Some(renderer.environment().sun_dir),
+            renderer.next_parity(), eye, live.render_bodies(self.cam.pos, setup.time_s)?, Some(renderer.environment().sun_dir),
         );
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
