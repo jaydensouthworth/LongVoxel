@@ -3202,8 +3202,11 @@ fn main() -> Result<()> {
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
     let display = args.view.then(|| display::Display::resolve(&project, &args)).transpose()?;
-    let gameplay_input = args.view.then(|| viewer::gameplay_bindings(&project.input)
-        .with_context(|| format!("movement bindings in {}", project.root.join("project.ron").display()))).transpose()?;
+    let gameplay_input = display.as_ref().map(|display| {
+        let path = display.preferences.as_ref().map(|p| p.with_file_name("controls.ron"));
+        viewer::gameplay_bindings(&project.input, path, args.bench_secs <= 0.)
+            .with_context(|| format!("gameplay bindings in {}", project.root.join("project.ron").display()))
+    }).transpose()?;
     alpine::physics_from(&project.root);
     if let Some(recipe) = &args.import_model {
         let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;

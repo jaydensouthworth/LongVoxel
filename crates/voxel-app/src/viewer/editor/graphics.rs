@@ -1,8 +1,12 @@
 //! Window-resolution graphics menu, shared by play and edit mode.
+use super::controls::ControlsMenu;
 use super::{area, Editor, Panel, ACCENT, WIDTH};
+use crate::viewer::input::{BindingEdit, Control};
 use ash::vk;
 use voxel_scene::graphics::{Graphics, Presentation, TraceRate};
-use winit::keyboard::KeyCode;
+use voxel_scene::input::Action;
+use winit::event::MouseButton;
+use winit::keyboard::{KeyCode, ModifiersState};
 
 const RATES: [TraceRate; 6] = [
     TraceRate::Adaptive,
@@ -26,6 +30,10 @@ pub(in crate::viewer) enum GraphicsAction {
     Close,
     Save,
     Change(Graphics),
+    ControlsPage,
+    GraphicsPage,
+    Bind(Action, BindingEdit),
+    SaveBindings,
 }
 
 pub(super) struct GraphicsMenu {
@@ -34,6 +42,7 @@ pub(super) struct GraphicsMenu {
     actual: &'static str,
     status: String,
     restore_cursor_grab: bool,
+    controls: Option<ControlsMenu>,
 }
 
 fn cycle<T: Copy + Eq>(values: &[T], current: T, dir: i32) -> T {
@@ -58,6 +67,9 @@ impl GraphicsMenu {
     }
 
     pub(super) fn panel(&self, scale: f64) -> Panel {
+        if let Some(controls) = &self.controls {
+            return controls.panel(scale);
+        }
         let size = [WIDTH, 231].map(|s| (f64::from(s) * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255].repeat((size[0] * size[1]) as usize),
@@ -65,6 +77,7 @@ impl GraphicsMenu {
             scale,
         };
         p.text(15., 9., 20., "Graphics", ACCENT);
+        p.text(147., 12., 15., "Controls", LINK);
         p.text(281., 12., 15., "Esc  Close", LINK);
         let g = self.settings;
         let rate = match g.trace_rate {
@@ -147,6 +160,7 @@ impl Editor {
             status: String::new(),
             actual,
             restore_cursor_grab: locked,
+            controls: None,
         });
         self.picture = None;
     }
@@ -159,6 +173,10 @@ impl Editor {
     pub(in crate::viewer) fn graphics_lost_focus(&mut self) {
         if let Some(m) = &mut self.graphics {
             m.restore_cursor_grab = false;
+            if let Some(controls) = &mut m.controls {
+                controls.stop_capture();
+                self.picture = None;
+            }
         }
     }
 
@@ -181,13 +199,51 @@ impl Editor {
 
     pub(in crate::viewer) fn graphics_status(&mut self, message: String) {
         if let Some(m) = &mut self.graphics {
-            m.status = message;
+            if let Some(c) = &mut m.controls {
+                c.notice(message);
+            } else {
+                m.status = message;
+            }
             self.picture = None;
         }
     }
 
-    pub(in crate::viewer) fn graphics_key(&mut self, key: KeyCode) -> Option<GraphicsAction> {
+    pub(in crate::viewer) fn controls_page(&mut self, bindings: Option<Vec<Vec<Control>>>) {
+        if let Some(m) = &mut self.graphics {
+            m.controls = bindings.map(ControlsMenu::new);
+            self.picture = None;
+        }
+    }
+
+    pub(in crate::viewer) fn controls_updated(&mut self, bindings: Vec<Vec<Control>>) {
+        if let Some(c) = self.graphics.as_mut().and_then(|m| m.controls.as_mut()) {
+            c.updated(bindings);
+            self.picture = None;
+        }
+    }
+
+    pub(in crate::viewer) fn capture_button(
+        &mut self,
+        button: MouseButton,
+    ) -> Option<GraphicsAction> {
+        let event = self.graphics.as_mut()?.controls.as_mut()?.mouse(button)?;
+        self.picture = None;
+        Some(event)
+    }
+
+    pub(in crate::viewer) fn graphics_key(
+        &mut self,
+        key: KeyCode,
+        mods: ModifiersState,
+    ) -> Option<GraphicsAction> {
         let m = self.graphics.as_mut()?;
+        if let Some(c) = &mut m.controls {
+            self.picture = None;
+            return c.key(key, mods);
+        }
+        if key == KeyCode::Tab {
+            return Some(GraphicsAction::ControlsPage);
+        }
         match key {
             KeyCode::Escape | KeyCode::F2 => Some(GraphicsAction::Close),
             KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::Tab => {
@@ -215,6 +271,13 @@ impl Editor {
         }
         let x = (pos[0] - f64::from(rect.x)) / panel.scale;
         let y = (pos[1] - f64::from(rect.y)) / panel.scale;
+        if let Some(c) = self.graphics.as_mut()?.controls.as_mut() {
+            self.picture = None;
+            return c.click(x, y);
+        }
+        if (130. ..260.).contains(&x) && y < 36. {
+            return Some(GraphicsAction::ControlsPage);
+        }
         if x >= 271. && y < 36. {
             return Some(GraphicsAction::Close);
         }
@@ -258,17 +321,21 @@ mod tests {
         };
         assert_eq!(next.trace_rate, TraceRate::Full);
         editor.graphics_changed(next);
-        editor.graphics_key(KeyCode::ArrowDown);
-        assert!(editor.graphics_key(KeyCode::ArrowRight).is_none());
-        editor.graphics_key(KeyCode::ArrowDown);
-        let Some(GraphicsAction::Change(next)) = editor.graphics_key(KeyCode::ArrowLeft) else {
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        assert!(editor
+            .graphics_key(KeyCode::ArrowRight, ModifiersState::empty())
+            .is_none());
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        let Some(GraphicsAction::Change(next)) =
+            editor.graphics_key(KeyCode::ArrowLeft, ModifiersState::empty())
+        else {
             panic!("previous mode")
         };
         assert_eq!(next.presentation, Presentation::VSync);
-        editor.graphics_key(KeyCode::ArrowDown);
-        editor.graphics_key(KeyCode::ArrowDown);
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
         assert!(matches!(
-            editor.graphics_key(KeyCode::Enter),
+            editor.graphics_key(KeyCode::Enter, ModifiersState::empty()),
             Some(GraphicsAction::Save)
         ));
         editor.graphics_lost_focus();

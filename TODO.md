@@ -316,12 +316,14 @@ the CLI renders the same scene to WAV. In a private output device, 47,834
 aligned frames matched the offline mix within one signed 16-bit unit.
 Scene usage and measured mixer costs are in [the audio guide](docs/audio.md).
 
-**Input.** A project can remap keyboard movement, jump, speed and flight
-in its project file. Multiple keys can hold the same action. In the viewer,
-default and remapped controls both walked at 4.50 m/s, ran at 7.00 m/s and
-jumped 1.274 m. Focus changes and entering the inspector released held
-actions. Mouse and gamepad bindings and an in-window settings UI remain open.
-See [project input bindings](docs/editor.md).
+**Input.** Projects can map keyboard keys and mouse buttons to gameplay
+actions. In F2 → Controls, players can replace or remove one binding,
+add an alternate, restore the project default or save their choices for
+the next launch. The private viewer walked at 4.50 m/s on either the
+remapped right mouse button or the remaining W binding, including after
+relaunch. Releasing both, losing focus or entering settings stopped
+movement. The prior keyboard runs reached 7.00 m/s and jumped 1.274 m.
+Gamepad support remains open. [Gameplay controls](docs/editor.md#gameplay-controls).
 
 **Voxel navigation.** A game can search the live collision voxels for a
 grounded character route, with a bound on work per tick. The headless

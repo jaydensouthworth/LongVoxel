@@ -1,10 +1,10 @@
 //! Project-authored gameplay actions. The host translates physical key names
 //! once. The held state and key transitions are independent of the window API.
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     MoveForward,
@@ -39,7 +39,7 @@ impl Action {
 }
 
 /// Only specified actions override the defaults. An empty list unbinds one.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Bindings(pub BTreeMap<Action, Vec<String>>);
 
@@ -82,6 +82,7 @@ impl Actions {
 
 /// A physical press can activate several actions. Alternate keys keep an
 /// action held until its last physical key is released.
+#[derive(Clone)]
 pub struct ActionInput<K> {
     bindings: BTreeMap<K, Actions>,
     held: BTreeSet<K>,
@@ -116,6 +117,13 @@ impl<K: Ord + Copy> ActionInput<K> {
         if self.held.remove(&key) {
             self.refresh();
         }
+    }
+
+    /// Release one device's buttons when its capture ends. Other held devices
+    /// keep driving shared actions.
+    pub fn release_where(&mut self, release: impl Fn(K) -> bool) {
+        self.held.retain(|key| !release(*key));
+        self.refresh();
     }
 
     /// Replace one action's physical keys at runtime. Retain other held

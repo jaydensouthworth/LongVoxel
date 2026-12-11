@@ -9,14 +9,14 @@ mod input;
 mod latency;
 use latency::LatencySample;
 mod tour;
-use input::{control_labels, restored_press};
+use input::{control_labels, restored_press, Control, GameplayInput};
 pub use input::gameplay_bindings;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::{DVec3, Vec3};
 use std::time::Instant;
-use voxel_scene::input::{Action, ActionInput};
+use voxel_scene::input::Action;
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::GpuWorld;
 use voxel_engine::atmosphere::Environment;
@@ -194,7 +194,7 @@ struct Frame {
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
-pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
+pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: GameplayInput) -> Result<()> {
     let governor = graphics::governor(cfg.display.settings);
     let cycle_adaptive = governor.is_some();
     log::info!("graphics settings: {:?}", cfg.display.settings);
@@ -313,7 +313,7 @@ struct App {
     camera_preview: camera::CameraPreview,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
-    input: ActionInput<KeyCode>,
+    input: GameplayInput,
     restored_keys: std::collections::BTreeSet<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
@@ -744,11 +744,11 @@ impl App {
         if let Some(character) = self.walking.as_mut() {
             let (world, gravity) = self.live.as_mut().and_then(Live::walking).context("walking collision world")?;
             let (sin, cos) = f64::from(self.cam.yaw).sin_cos();
-            let pressed = |action| i32::from(self.input.held(action));
+            let pressed = |action| i32::from(self.input.state.held(action));
             let forward = f64::from(pressed(Action::MoveForward) - pressed(Action::MoveBackward));
             let right = f64::from(pressed(Action::MoveRight) - pressed(Action::MoveLeft));
             let direction = DVec3::new(cos * forward - sin * right, 0., sin * forward + cos * right);
-            let speed = if self.input.held(Action::Fast) { 7. } else { 4.5 };
+            let speed = if self.input.state.held(Action::Fast) { 7. } else { 4.5 };
             if dt > 0. {
                 character.step(world, direction.normalize_or_zero() * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
                 self.cam.pos = character.eye();
@@ -757,29 +757,29 @@ impl App {
         }
         let b = self.cam.basis();
         let mut v = Vec3::ZERO;
-        if self.input.held(Action::MoveForward) {
+        if self.input.state.held(Action::MoveForward) {
             v += b.z_axis;
         }
-        if self.input.held(Action::MoveBackward) {
+        if self.input.state.held(Action::MoveBackward) {
             v -= b.z_axis;
         }
-        if self.input.held(Action::MoveRight) {
+        if self.input.state.held(Action::MoveRight) {
             v += b.x_axis;
         }
-        if self.input.held(Action::MoveLeft) {
+        if self.input.state.held(Action::MoveLeft) {
             v -= b.x_axis;
         }
-        if self.input.held(Action::FlyUp) {
+        if self.input.state.held(Action::FlyUp) {
             v += Vec3::Y;
         }
-        if self.input.held(Action::FlyDown) {
+        if self.input.state.held(Action::FlyDown) {
             v -= Vec3::Y;
         }
         let mut speed = self.speed;
-        if self.input.held(Action::Fast) {
+        if self.input.state.held(Action::Fast) {
             speed *= 8.0;
         }
-        if self.input.held(Action::Slow) {
+        if self.input.state.held(Action::Slow) {
             speed *= 0.15;
         }
         if v.length_squared() > 0.0 {
@@ -1751,7 +1751,7 @@ impl App {
         } else {
             self.set_locked(self.editor.was_locked);
         }
-        self.input.clear();
+        self.input.state.clear();
         self.tour_on = false;
         self.editor.toggle(on);
         self.sync_editor_camera()?;
@@ -1805,7 +1805,18 @@ impl App {
         Ok(false)
     }
 
+    fn press_game_control(&mut self, control: Control, repeat: bool) -> bool {
+        if self.cfg.bench_secs > 0. { return false; }
+        let Some(pressed) = self.input.state.press(control, repeat) else { return false };
+        if pressed.contains(Action::ToggleWalk) { self.toggle_walk(); }
+        if pressed.contains(Action::Jump) && self.walking.is_some() { self.jump_pressed = true; }
+        true
+    }
+
     fn set_locked(&mut self, lock: bool) {
+        if self.locked && !lock {
+            self.input.state.release_where(|key| matches!(key, Control::Mouse(_)));
+        }
         if let Some(w) = &self.window {
             if lock {
                 let _ = w
@@ -1953,7 +1964,7 @@ impl ApplicationHandler for App {
                             if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
                             if self.editor.graphics_open() {
                                 if !event.repeat {
-                                    if let Some(action) = self.editor.graphics_key(code) { self.graphics_action(action); }
+                                    if let Some(action) = self.editor.graphics_key(code, self.modifiers) { self.graphics_action(action); }
                                 }
                                 return;
                             }
@@ -2016,13 +2027,7 @@ impl ApplicationHandler for App {
                                     w.set_title("LongVoxel");
                                 }
                             }
-                            if self.cfg.bench_secs <= 0. {
-                                if let Some(pressed) = self.input.press(code, event.repeat) {
-                                    if pressed.contains(Action::ToggleWalk) { self.toggle_walk(); }
-                                    if pressed.contains(Action::Jump) && self.walking.is_some() { self.jump_pressed = true; }
-                                    return;
-                                }
-                            }
+                            if self.press_game_control(Control::Key(code), event.repeat) { return; }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
                                 KeyCode::F3 if !event.repeat => self.hud_enabled = !self.hud_enabled,
@@ -2152,7 +2157,7 @@ impl ApplicationHandler for App {
                         }
                         ElementState::Released => {
                             self.restored_keys.remove(&code);
-                            self.input.release(code);
+                            self.input.state.release(Control::Key(code));
                         }
                     }
                 }
@@ -2163,7 +2168,7 @@ impl ApplicationHandler for App {
                 self.jump_pressed = false;
                 self.editor.cancel_drag();
                 self.modifiers = ModifiersState::default();
-                self.input.clear();
+                self.input.state.clear();
                 self.set_locked(false);
                 self.editor.cursor = None;
                 self.editor.was_locked = false;
@@ -2182,6 +2187,10 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if self.editor.graphics_open() {
+                    if let Some(action) = self.editor.capture_button(button) {
+                        self.graphics_action(action);
+                        return;
+                    }
                     if button == winit::event::MouseButton::Left {
                         if let (Some(swap), Some(renderer)) = (&self.swap, &self.renderer) {
                             let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
@@ -2196,15 +2205,16 @@ impl ApplicationHandler for App {
                     }
                 } else if !self.locked {
                     self.set_locked(true);
+                } else if self.press_game_control(Control::Mouse(button), false) {
+                    self.tour_on = false;
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: winit::event::MouseButton::Left,
-                ..
-            } if self.editor.active && !self.editor.graphics_open() => {
-                let result = self.editor.release_drag(&mut self.scene);
-                self.finish_editor_change(result);
+            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
+                self.input.state.release(Control::Mouse(button));
+                if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
+                    let result = self.editor.release_drag(&mut self.scene);
+                    self.finish_editor_change(result);
+                }
             }
             WindowEvent::MouseWheel { .. } if self.editor.graphics_open() => {}
             WindowEvent::MouseWheel { delta, .. } if self.editor.active => {

@@ -53,7 +53,7 @@ impl App {
         self.editor
             .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
         self.editor.cancel_drag();
-        self.input.clear();
+        self.input.state.clear();
         self.jump_pressed = false;
         if let Some(w) = &self.window {
             self.cfg.display.settings.fullscreen = w.fullscreen().is_some();
@@ -70,6 +70,21 @@ impl App {
     pub(super) fn graphics_action(&mut self, action: editor::GraphicsAction) {
         use editor::GraphicsAction::*;
         match action {
+            ControlsPage => self.editor.controls_page(Some(self.input.bindings())),
+            GraphicsPage => self.editor.controls_page(None),
+            Bind(action, binding) => {
+                match self.input.edit(action, binding) {
+                    Ok(()) => self.editor.controls_updated(self.input.bindings()),
+                    Err(error) => self.editor.graphics_status(error.to_string()),
+                }
+            }
+            SaveBindings => {
+                let message = match self.input.save() {
+                    Ok(()) => "Saved for next launch".to_owned(),
+                    Err(error) => format!("Save failed: {error}"),
+                };
+                self.editor.graphics_status(message);
+            }
             Close => {
                 let locked = self.editor.close_graphics();
                 self.set_locked(locked);

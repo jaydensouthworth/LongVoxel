@@ -2,6 +2,7 @@
 //! and the ordinary game path records no UI commands.
 mod assets;
 mod commands;
+mod controls;
 mod framing;
 mod handles;
 mod graphics;

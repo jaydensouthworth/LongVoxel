@@ -11,7 +11,13 @@ While grounded, the player climbs a voxel riser when there is room for the full 
 
 Open the authored stair fixture with `voxel --view --scene crates/voxel-scene/tests/data/stairs/stairs.scene.ron`. Press **F6** and hold **W** to climb four 6.25 cm risers, descend and reach the wall.
 
-Games can override gameplay keys in the optional `input` map in their `project.ron`. The viewer reads it on launch and logs the active controls. For example, these fields inside the project record use arrows for movement and **J** to jump.
+## Gameplay controls
+
+Press **F2**, then click **Controls** in Play or Edit. Up and Down select an action. Left and Right select one of its bindings. **Replace** or **Enter** captures the next key or mouse button. **Add** or **Insert** keeps the existing bindings and adds an alternate. **Remove** or **Delete** clears the selected binding. **Esc** cancels capture. **Use project binding** or **Backspace** restores the project's controls for the selected action.
+
+Changes apply immediately. **Save for next launch** or **Ctrl+S** writes player overrides to `controls.ron` beside that project's graphics preferences. The project file continues to supply defaults for all other actions. Timed benchmark flights use the project's controls.
+
+Games can override gameplay keys and mouse buttons in the optional `input` map in `project.ron`. The viewer reads it on launch and logs the active controls. For example, these fields inside the project record use arrows for movement and **J** to jump.
 
 ```ron
 input: {
@@ -31,9 +37,11 @@ input: {
 | `fast`, `slow` | `ShiftLeft`, `ControlLeft` | Fast runs on foot and multiplies fly speed by 8. Slow multiplies fly speed by 0.15 |
 | `jump`, `toggle_walk` | `Space`, `F6` | Act once per press |
 
-Use case-sensitive physical key names such as `KeyQ`, `Digit1`, `ArrowUp` and `ShiftRight`. Each listed action replaces its defaults. Use `[]` to unbind it. Multiple keys can drive one action, and one key can drive several actions. Releasing the last alternate key ends a held action. Losing focus or changing editor mode clears held input. A game can also call `ActionInput::rebind` to replace an action’s bindings at runtime.
+Use case-sensitive physical key names such as `KeyQ`, `Digit1`, `ArrowUp` and `ShiftRight`. Mouse buttons use `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward` or a numeric identifier such as `MouseOther17`. Each listed action replaces its defaults. Use `[]` to unbind it. Several controls can drive one action, and one control can drive several actions. Releasing the last alternate ends a held action. The first click after releasing the pointer recaptures it. Subsequent clicks drive the mapped actions. Losing focus or changing editor mode clears held input. A game can also call `ActionInput::rebind` to replace an action’s bindings at runtime.
 
 **Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical key resolution, overrides and reserved keys.
+
+## Selecting and editing entities
 
 Open the yard with `nix develop -c cargo run --release -p voxel-app -- --edit --scene yard`. In a running viewer, press **Tab** to release the pointer and pause the simulation. Left-click a placed model or a simulated body within 512 metres. Amber corner marks show its extent. The inspector shows its name, scene ID and world transform. Position is in metres and rotation is in degrees about X, Y and Z.
 
