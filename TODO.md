@@ -125,7 +125,7 @@ that go with how threads fall.
 | Scene and entities | Save and reopen authored scenes, create stable-ID entities, undo edits, checkpoint the walking game | Runtime voxel edits, spawned bodies and fluids in game saves. Structural edits on large layers. |
 | Placement and import | Place, rotate and scale VOX or OBJ assets. Reopened landmarks affect the skyline at 409.6 km. | Broader LOD measurements for imported models. |
 | Lighting | Local lights, emissive materials, shadows on moving bodies and terrain | Moving-body shadows on terrain seen in reflections or through transparent materials. |
-| Editor UI | Hierarchy, picking, transform handles, asset import, voxel brush and debug HUD | Fullscreen 1440p frame-time check during a selected-object drag. |
+| Editor UI | Hierarchy, picking, transform handles, asset import, voxel brush and debug HUD | Full-rate 1440p arch dragging reached a pooled 216 FPS 1% low. |
 | Characters and audio | Animated voxel rigs, walking, stairs, collision queries, navigation and spatial WAV playback on Linux | Skinned mesh characters. Crowded water reflections still exceed 4 ms GPU p99. |
 | Input and runtime | Rebindable keyboard and mouse, fixed simulation ticks and live graphics settings | Gamepad support. |
 | Full-quality performance | Full-rate 1440p Alpine flight measures about 124 FPS at the 1% low on the RTX 2080 SUPER | Minimum 250 FPS at the 1% low, including streaming, effects and simulation. |
@@ -319,7 +319,11 @@ that go with how threads fall.
    Handle tests cover projection at 500 km, letterboxing, display scaling and
    occlusion by a voxel, a placed model and a simulated body. Two fixed-quarter
    native 1440p Alpine flights with the inspector open measured 232 and 201 fps
-   at the 1% low. A selected-object drag still needs its fullscreen timing check.
+   at the 1% low. In a separate full-rate 1440p arch scene, the pooled
+   wall p99 was 3.502 ms with a stationary selection and 4.631 ms while
+   dragging (286 and 216 fps). All six releases moved the arch 23.094 cm.
+   Five of the six drag intervals met the 4 ms target.
+   [Selected-object drag timings](tools/measure/selected-drag.md).
    W, E and R select move, world-axis rotation and uniform scale for a
    placed model. In the Vulkan viewer a drag around its authored pivot
    changed the silhouette and the model could be picked again. The
