@@ -654,6 +654,10 @@ candidate and one in the last control. All four trials are included.
 
 ### Full-rate tracing at 2560×1440
 
+Later 40-second native Wayland flights measured primary traversal and
+presentation separately, using full-rate Alpine and the ordinary streaming
+world. [Native full-rate results and depth comparisons](native-full-rate.md)
+
 On the RTX 2080 SUPER, `--no-cb` traces one primary ray per output pixel.
 The 100-frame statistics run reported 3,686,400 pattern rays and zero hole
 rays per frame. At the same output dimensions, `--quarter` traced 921,600
