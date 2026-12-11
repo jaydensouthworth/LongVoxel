@@ -211,11 +211,22 @@ that go with how threads fall.
    and debug drawing, rotation and scale handles and the fullscreen
    250 fps frame-time check with UI visible remain open.
 
-**Parallel work:** animated voxel and mesh characters, a character controller,
-body reflections and mutual shadows, and audio. Gameplay can raycast the
-physics voxel cache by phase and material. The result includes the exact
-voxel, distance and entry faces. Tests check a shot through water, a patched
-solid in that water and restoration after collision-cache invalidation.
+**Characters and gameplay queries.** F6 switches the viewer to a walking
+character with gravity, jumping and sliding along walls. Its swept box
+stops on a one-voxel wall at speed at both signed 204.8 km sites. In a
+private viewer, the character walked 2.99 m and jumped 1.27 m before
+landing. Gameplay can also raycast the physics voxel cache by phase and
+material. The result includes the exact voxel, distance and entry faces.
+Tests check a shot through water, a patched solid in that water and
+restoration after collision-cache invalidation. Animated voxel and mesh
+characters, moving-body reflections and mutual shadows remain open.
+
+**Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
+clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and
+the CLI renders the same scene to WAV. In a private output device, 47,834
+aligned frames matched the offline mix within one signed 16-bit unit.
+Scene usage and measured mixer costs are in [the audio guide](docs/audio.md).
+
 Also pending are input mapping, a game loop outside the test viewer, voxel
 navigation and graphics settings.
 
