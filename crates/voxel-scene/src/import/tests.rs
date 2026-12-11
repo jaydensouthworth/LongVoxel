@@ -47,8 +47,8 @@ fn file(declared: Option<u32>, grids: &[([u32; 3], &[[u8; 4]])]) -> Vec<u8> {
 
 fn recipe(model: Option<u32>) -> Recipe {
     Recipe {
-        format: 1,
-        source: "sample.vox".into(),
+        _format: 1,
+        _source: "sample.vox".into(),
         model,
         palette: [(9, "ink".into())].into(),
         pivot: None,

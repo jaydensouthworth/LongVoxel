@@ -1,0 +1,14 @@
+// Mesh-derived model placed about its local origin on the yard's west side.
+(
+    format: 1,
+    name: "yard-mesh",
+    role: Scene,
+    layers: [File("../yard/yard.scene.ron")],
+    defs: { "model": { "yard:buttress": (from: File("models/buttress.lvm")) } },
+    entities: [
+        (id: "imported.buttress", name: "stone buttress with timber coping", parts: {
+            "Placed": (model: "yard:buttress", layer: "props"),
+            "Transform": (at: (511.0, 32.0, 506.0), rot: Yaw(90.0)),
+        }),
+    ],
+)

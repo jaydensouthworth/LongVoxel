@@ -1,0 +1,30 @@
+# Stepped yard buttress. Local Y is up; coordinates are in metres.
+mtllib buttress.mtl
+o buttress
+v -1 0 -0.5
+v 1 0 -0.5
+v 1 0.75 -0.5
+v 0.25 1.5 -0.5
+v 0 1.5 -0.5
+v 0 0.5 -0.5
+v -1 0.5 -0.5
+v -1 0 0.25
+v 1 0 0.25
+v 1 0.75 0.25
+v 0.25 1.5 0.25
+v 0 1.5 0.25
+v 0 0.5 0.25
+v -1 0.5 0.25
+
+usemtl Masonry
+f 7 6 5 4 3 2 1
+f 8 9 10 11 12 13 14
+f 1 2 9 8
+f 2 3 10 9
+f 5 6 13 12
+f 6 7 14 13
+f 7 1 8 14
+
+usemtl Timber
+f 3 4 11 10
+f 4 5 12 11
