@@ -855,6 +855,53 @@ directional binaries were `4fed8d9ac4ed`, `b9db7fd595db` and
 The material captures used `--debug 8 --no-stream --frames 320 --width
 1279 --height 719` on the same path.
 
+#### RTX ray queries against occupied subtrees
+
+The private Vulkan benchmark at `c5c78f9` captured all 3,686,400 ray starts,
+the exact camera and all primary depths at frame 319 of the full-rate Alpine
+flight on an RTX 2080 SUPER (NVIDIA 595.71.05). The capture used `4ead080`,
+whose executable matched all 29 shader modules. Both the 63,594,649-node
+near tree and the 43,452,725-node far tree came from the ordinary 2560×1440
+world cache. Streaming, effects and simulation were disabled for the matching
+captures. The material array was placed in host memory to fit the available
+VRAM. The timing table below measures a separate compute program with
+device-local geometry, output and temporal-start buffers.
+
+Each box covers an occupied near subtree. Within 2,048 m of the flight
+anchor the boxes refine to the size shown, or stop on an earlier terminal
+node. Outside this corridor they use a 1,024 m target. The query stops
+at the near-root exit, content ceiling, standard near/far handoff or
+coarse-LOD limit, whichever comes first. A ray already inside a box has
+zero newly established travel there. The eye was inside both the 256 m
+and 64 m covers. Repeating their ray queries from the eye improved zero
+starts on this frame. The table starts each hardware query at the existing
+temporal bound instead.
+
+| Local target | Boxes | BLAS / scratch MB | Full BLAS build ms | Ray control / scheduled query ms | Rays advanced >1 voxel | Median gain on those rays |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 m | 6,703 | 0.26 / 0.51 | 0.293 | 0.376 / 0.714 | 0.001% | 3.77 m |
+| 64 m | 13,935 | 0.53 / 1.06 | 0.348 | 0.317 / 0.684 | 5.639% | 5.91 m |
+| 16 m | 156,138 | 5.92 / 11.89 | 0.824 | 0.318 / 0.748 | 7.253% | 5.68 m |
+| 4 m | 3,375,767 | 127.86 / 257.09 | 13.271 | 0.317 / 0.952 | 26.174% | 4.34 m |
+
+The control computes a direction, reads the recorded start and writes one
+float per pixel. Each dispatch median uses 64 timestamped runs after 16
+warmups. Query cost above that control was 0.431 ms at 16 m and 0.635 ms
+at 4 m. Comparing all outputs to the stored R32F depths found zero new
+starts beyond the observed surface in all four captures.
+One original temporal start already exceeded its observed hit. The 16 m
+outputs repeated bit for bit with the Vulkan validation layer enabled.
+
+For the 4 m cover the AABB input occupied another 81.02 MB. Splitting it
+into 1,024 m regions produced 30 local groups and one coarser exterior
+group. The largest local group contained 232,312 boxes. Its GPU rebuild
+took 1.040 ms median, with 8.80 MB of structure and 17.69 MB of scratch.
+The exterior group took 0.436 ms. A TLAS with the same 31 regional bounds
+took 0.063 ms to build and 0.011 ms to refit at fixed topology and bounds.
+These are GPU-command times for this scene. CPU extraction, uploads,
+no-change detection, a hard per-frame edit budget and publication of new
+geometry alongside the correct SVO generation are additional streaming work.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
