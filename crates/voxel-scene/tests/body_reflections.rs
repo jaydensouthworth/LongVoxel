@@ -224,7 +224,9 @@ fn moving_voxel_body_is_reflected_only_across_visible_water() -> Result<()> {
         r.render(&gpu, &setup)?;
     }
     let in_motion = red(&r.read_pixels(&gpu)?, w, h / 2 + 6..h);
-    let right = capture(&gpu, &mut r, &setup, "right", vec![body(1.)])?;
+    let mut resting = body(1.);
+    resting.spare[0] = 0.;
+    let right = capture(&gpu, &mut r, &setup, "right", vec![resting])?;
     r.set_bodies(vec![]);
     for _ in 0..4 {
         r.render(&gpu, &setup)?;

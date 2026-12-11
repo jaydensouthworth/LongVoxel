@@ -7,7 +7,7 @@
 
 struct BodyBounds { vec3 lo; uint end; vec3 hi; uint body; };
 layout(std430, set = 1, binding = 5) readonly buffer BodyBoundsTree { BodyBounds bounds[]; };
-bool movingReflection = false;
+bool bodyReflectionSample = false;
 
 vec2 rayInterval(vec3 origin, vec3 inv, vec3 lo, vec3 hi) {
     vec3 a = (lo - origin) * inv, b = (hi - origin) * inv;
@@ -74,6 +74,8 @@ bool bodyMirror(vec3 origin, vec3 dir, out float distanceM, out vec3 color) {
     float t = distanceM / VOXEL_M;
     color = bodyRadiance(b, m, modelDims(m), ro, nonzero(unturn(b.rot, dir)), axis, t, cell, material,
                          float(sky) / 16., world + dir * t);
-    movingReflection = b.more.y > 0.5;
+    // Resting instances can also be removed before the next visit. Their
+    // sample leaves zero history weight for its replacement.
+    bodyReflectionSample = true;
     return true;
 }

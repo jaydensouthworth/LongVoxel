@@ -184,7 +184,7 @@ float sways = 0.0;
 float runs = 0.0;
 void emit(vec3 col, float code) {
 #ifdef BODY_REFLECTIONS
-    if (movingReflection) runs += 8.0;
+    if (bodyReflectionSample) runs += 8.0;
 #endif
     if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + runs));
     else imageStore(rayColor, gAt, vec4(col, sways + runs));

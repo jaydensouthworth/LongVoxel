@@ -384,7 +384,7 @@ void main() {
         tEst = pattern ? imageLoad(tRay, gbufCell(pix)).r : imageLoad(tOut, ip).r;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
 #ifdef BODY_REFLECTIONS
-        // Moving bodies are sampled in their current pose. Leave zero weight
+        // Bodies are sampled in their current pose. Leave zero weight
         // in history so the next ray also replaces a body that has left.
         bool freshBody = ray.a >= 8.;
         if (haveHistory && !freshBody) {
