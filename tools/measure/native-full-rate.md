@@ -287,3 +287,49 @@ two columns compares repeated captures of a single build.
 | OBJ | 0.1223 | 0.1220 | 0.1229 | 0.1217 |
 | Night | 0.5594 | 0.5821 | 0.5447 | 0.5548 |
 | Alpine, quarter | 0.0388 | 0.0412 | 0.0403 | 0.0377 |
+
+## Smaller scheduling groups and the fixed eighth setting
+
+The ray scheduler at `cb178c7` divides each tile among eight independent
+128-lane groups. Consecutive lanes write consecutive entries in the same
+Morton order as before. Across two pairs of matching 1,600-frame
+headless flights the full-rate median scheduling cost fell from 0.328 to
+0.209 ms. At quarter rate it fell from 0.099 to 0.075 ms. The camera
+followed `bench:40@300` with streaming and effects off for these isolated
+timings. The first 320 frames were excluded. Repeating the nine
+[geometry views](#image-checks) above matched all 7,896,980 depth values
+and albedo pixels. The moving quarter-rate albedo also matched.
+
+The following 40-second flights used native 2560×1440 fullscreen with
+scene effects, streaming and simulation on. The renderer and private
+500 Hz compositor shared the RTX 2080 SUPER. Each release matched all
+29 independently compiled shaders. The control uses the previous
+post-traversal decode release. The trial includes the large-frame ray
+address fix and the smaller scheduler. This executable predates the
+change to the adaptive governor's percentile calculation in `8e3afc2`.
+The viewer exited successfully each time. The compositor again exited
+139 on shutdown. Results follow run order and retain every measured
+interval after the three-second warmup.
+
+| Rate | Groups per tile | Frames | Schedule median ms | Schedule p99 ms | GPU passes p99 ms | Wall p99 ms | 1% low fps | Over 4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quarter | 1 | 12,710 | 0.102 | 0.124 | 3.755 | 4.6065 | 217.08 | 6.92% |
+| Full | 1 | 6,239 | 0.343 | 0.444 | 8.347 | 9.0216 | 110.85 | 99.94% |
+| Full | 8 | 6,355 | 0.248 | 0.318 | 8.203 | 8.8757 | 112.67 | 99.97% |
+| Quarter | 8 | 12,800 | 0.078 | 0.092 | 3.773 | 4.6090 | 216.97 | 6.52% |
+| Quarter | 8 | 12,777 | 0.078 | 0.092 | 3.735 | 4.5672 | 218.95 | 6.61% |
+| Full | 8 | 6,321 | 0.250 | 0.319 | 8.342 | 8.9791 | 111.37 | 99.94% |
+| Full | 1 | 6,258 | 0.274 | 0.424 | 8.332 | 8.9607 | 111.60 | 99.97% |
+| Quarter | 1 | 12,667 | 0.103 | 0.125 | 3.763 | 4.6171 | 216.59 | 6.73% |
+| Eighth | 8 | 16,232 | 0.057 | 0.063 | 3.313 | 3.9599 | 252.53 | 0.92% |
+| Adaptive | 8 | 20,238 | 0.049 | 0.057 | 2.427 | 3.1767 | 314.79 | 0.09% |
+| Adaptive | 8 | 20,235 | 0.049 | 0.056 | 2.438 | 3.1549 | 316.97 | 0.07% |
+| Eighth | 8 | 16,423 | 0.056 | 0.063 | 3.255 | 3.9301 | 254.45 | 0.79% |
+
+The scheduler reduced its own cost on both paths. The wall percentiles
+overlap between builds. Both `--eighth` flights cleared 250 fps at the
+1% low by a narrow margin. Adaptive at the 280 fps target used sixteenth
+rate on 92% and 94% of frames, with the rest at eighth. Full and quarter
+remain over budget. The full-rate p99.9 interval reached 11.47–15.12 ms
+in the controls and 13.08–14.97 ms in the trials. The large spikes
+seen in the preceding series persist.

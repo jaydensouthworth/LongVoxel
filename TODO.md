@@ -135,7 +135,7 @@ work from the later editor design and game-specific systems.
 | Characters | Animated voxel rigs, grounded controller, collision queries, moving-body reflections and shadows | Direct low-poly character meshes. Crowded water reflections exceed the GPU budget. |
 | Audio | Spatial one-shots and loops, Linux output and offline WAV mixing | Native playback on other platforms |
 | Game runtime | Fixed ticks outside the viewer, [versioned game state and pending orders](docs/game-loop.md#save-game-owned-state), voxel navigation, live graphics settings, rebindable keyboard, mouse and one Linux gamepad | Physical controller checks and support on other platforms |
-| Full-quality performance | Private 1440p Alpine with rendering and presentation on the RTX 2080 SUPER reached 292–315 FPS at the 1% low on adaptive, 215–216 at fixed quarter and 111–112 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation |
+| Full-quality performance | [Private 1440p Alpine](tools/measure/native-full-rate.md#smaller-scheduling-groups-and-the-fixed-eighth-setting) on the RTX 2080 SUPER reached 315–317 FPS at the 1% low on adaptive, 253–254 at fixed eighth, 217–219 at fixed quarter and 111–113 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation |
 
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
