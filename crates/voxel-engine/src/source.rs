@@ -57,6 +57,13 @@ pub trait Prefab: Send + Sync {
         None
     }
 
+    /// Contiguous x-fastest material bytes for the exact dimensions in
+    /// `voxel_grid`. Zero denotes an empty voxel. Procedural prefabs can
+    /// continue to supply their voxels through `sample_block`.
+    fn dense_voxels(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// As [`VoxelSource::sample_block`], in the prefab's coordinates. Only
     /// true voxels are asked for (`cell_vox == 1`).
     fn sample_block(

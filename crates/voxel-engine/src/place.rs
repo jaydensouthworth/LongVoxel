@@ -186,7 +186,11 @@ impl VoxelModel {
 
     /// Build coarse cells before publishing a large grid to streaming readers.
     pub fn prepare_lod(&self) {
-        self.lod.get_or_init(|| ModelLod::build(self, self.block));
+        if self.lod.get().is_none() {
+            // A parallel build may run other Rayon work while it joins. Keep
+            // the shared OnceLock free until the finished pyramid is ready.
+            let _ = self.lod.set(ModelLod::build(self, self.block));
+        }
     }
 
     /// Resample a uniform scale at voxel centres and scale the authored pivot.
@@ -420,6 +424,10 @@ impl AxisRotation {
 }
 
 impl Prefab for VoxelModel {
+    fn dense_voxels(&self) -> Option<&[u8]> {
+        Some(self.voxels())
+    }
+
     fn voxel_grid(&self) -> Option<PrefabGrid> {
         Some(self.grid())
     }
@@ -543,8 +551,16 @@ pub struct Band {
     pub share: [u8; 3],
 }
 
+mod dense_lod;
+
 impl ModelLod {
     pub fn build(model: &dyn Prefab, block: i64) -> Self {
+        Self::build_inner(model, block, true)
+    }
+
+    fn build_inner(model: &dyn Prefab, block: i64, parallel: bool) -> Self {
+        if let Some(lod) = dense_lod::build(model, block, parallel) { return lod; }
+
         let dims = model.dims().map(|d| d as i64);
         let b = block as usize;
         let mut sizes = Vec::new();
@@ -626,13 +642,21 @@ impl ModelLod {
         // (... and what it hides seen aslant: rays through it, and for
         // each size the cells each ray goes through)
         let aslant = Aslant::through(&blocks, &solid, dims, b, &sizes);
+        drop(blocks);
+        Self::from_levels(dims, block, &sizes, levels, solid, &above, outline, &aslant)
+    }
+
+    fn from_levels(
+        dims: [i64; 3], block: i64, sizes: &[i64], levels: Vec<Vec<LodCell>>,
+        solid: Vec<bool>, above: &[u64], outline: [f64; 3], aslant: &Aslant,
+    ) -> Self {
+        let words = (block * block / 64) as usize;
         let gain = sizes
             .iter()
             .zip(&levels)
             .enumerate()
-            .map(|(l, (&c, cells))| calibrate(cells, dims.map(|d| (d * (block / c)) as usize), c, outline, &aslant, l))
+            .map(|(l, (&c, cells))| calibrate(cells, dims.map(|d| (d * (block / c)) as usize), c, outline, aslant, l))
             .collect();
-        drop(blocks);
         let mut lod = Self { dims, block, levels, gain, solid, bands: Vec::new() };
         // slices 4, 16, ... blocks tall
         let mut tall = 4i64;
@@ -1006,33 +1030,38 @@ fn calibrate(cells: &[LodCell], n: [usize; 3], c: i64, outline: [f64; 3], aslant
     if want <= 0.0 {
         return 1.0;
     }
-    let at = |x: usize, y: usize, z: usize| cells[x + n[0] * (y + n[1] * z)].chance();
-    let hidden = |k: f32| -> f64 {
+    let chance: Vec<_> = cells.iter().map(LodCell::chance).collect();
+    let [nx, ny, nz] = n;
+    let mut along_y = vec![1f32; nx * nz];
+    let mut along_z = vec![1f32; nx * ny];
+    let mut hidden = |k: f32| -> f64 {
+        // One contiguous read supplies all three projections. Multiply each
+        // ray in coordinate order and sum the rays in their original order.
+        along_y.fill(1.);
+        along_z.fill(1.);
         let mut lines = 0f64;
-        for z in 0..n[2] {
-            for y in 0..n[1] {
-                let miss: f32 = (0..n[0]).map(|x| 1.0 - (k * at(x, y, z)).min(1.0)).product();
-                lines += (1.0 - miss) as f64;
+        for (z, plane) in chance.chunks_exact(nx * ny).enumerate() {
+            let y_rays = &mut along_y[z * nx..(z + 1) * nx];
+            for (row, z_rays) in plane.chunks_exact(nx).zip(along_z.chunks_exact_mut(nx)) {
+                let mut x_miss = 1f32;
+                for ((&p, y_miss), z_miss) in row.iter().zip(&mut *y_rays).zip(z_rays) {
+                    let miss = 1. - (k * p).min(1.);
+                    x_miss *= miss;
+                    *y_miss *= miss;
+                    *z_miss *= miss;
+                }
+                lines += f64::from(1. - x_miss);
             }
         }
-        for z in 0..n[2] {
-            for x in 0..n[0] {
-                let miss: f32 = (0..n[1]).map(|y| 1.0 - (k * at(x, y, z)).min(1.0)).product();
-                lines += (1.0 - miss) as f64;
-            }
-        }
-        for y in 0..n[1] {
-            for x in 0..n[0] {
-                let miss: f32 = (0..n[2]).map(|z| 1.0 - (k * at(x, y, z)).min(1.0)).product();
-                lines += (1.0 - miss) as f64;
-            }
+        for &miss in along_y.iter().chain(&along_z) {
+            lines += f64::from(1. - miss);
         }
         // aslant: a ray is stopped unless every cell it goes through
         // is empty
         let mut rays = 0f64;
         for ray in aslant.cells[level].split(|&i| i == u32::MAX) {
             if !ray.is_empty() {
-                let miss: f32 = ray.iter().map(|&i| 1.0 - (k * cells[i as usize].chance()).min(1.0)).product();
+                let miss: f32 = ray.iter().map(|&i| 1.0 - (k * chance[i as usize]).min(1.0)).product();
                 rays += (1.0 - miss) as f64;
             }
         }
@@ -1280,7 +1309,11 @@ impl Composed {
 
     /// The model's coarser views (made when first asked for).
     pub fn lod(&self, model: u32) -> &ModelLod {
-        self.lods[model as usize].get_or_init(|| ModelLod::build(self.models[model as usize].as_ref(), self.block))
+        // Streaming workers can wait on this same OnceLock. Build on its
+        // owner thread so a Rayon join cannot re-enter the initialization.
+        self.lods[model as usize].get_or_init(|| {
+            ModelLod::build_inner(self.models[model as usize].as_ref(), self.block, false)
+        })
     }
 
     /// The layer's stand over the cube's ground, if cubes of this size go
