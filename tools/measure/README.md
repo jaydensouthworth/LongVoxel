@@ -155,3 +155,27 @@ pass gave a maximum RGB difference of 1/255 across the new and old builds,
 also seen when repeating the original. The flight's lit-image mean
 difference was 0.0221/255 across builds and 0.0228/255 between repeats of
 the original. These are headless RTX 2080 SUPER measurements at 2560×1440.
+
+### Fullscreen present-stage control
+
+A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
+`8b96c49`, a corrected clear-to-blit dependency for letterboxed output, and
+four separate eight-second measurements after the three-second warmup.
+All four rendered the fixed-quarter Alpine benchmark. The diagnostic
+stage change waited on the swapchain acquire semaphore at BLIT|CLEAR. The
+normal path waited at ALL_COMMANDS.
+
+| Trial | Stream/effects/simulation | Acquire stage | Frames | Average fps | 1% low fps | Frame p99 ms | GPU p99 ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | On | Normal | 2,185 | 273 | 225 | 4.44 | 3.49 |
+| 2 | Off | Normal | 2,462 | 308 | 251 | 3.99 | 3.25 |
+| 3 | On | BLIT and CLEAR | 2,184 | 273 | 216 | 4.64 | 3.50 |
+| 4 | On | Normal | 2,187 | 273 | 224 | 4.46 | 3.51 |
+
+Subtracting timed GPU passes from wall time reveals a recurring peak about
+every 171 frames in all four captures. Sampling at an interval of 512/3
+frames at a fitted phase gave median residuals of 2.05–2.36 ms, compared
+with 0.38–0.47 ms for all samples. The same analysis on 23,584 settled
+headless yard frames gave 0.35–0.37 ms at every phase. The source of the
+fullscreen peak remains unverified. The shipped semaphore wait stays at
+ALL_COMMANDS.
