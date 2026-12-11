@@ -69,7 +69,6 @@ pub enum Home {
     /// (`world.rs`).
     Main,
     /// The simulation's world, on its thread: mirrored into it by id.
-    /// (Nothing is mirrored yet; such a part is kept as a row.)
     Sim,
     /// The voxel world.
     Voxels,
@@ -390,6 +389,7 @@ impl Registry {
         crate::sim::register(&mut reg);
         crate::kinds::register(&mut reg);
         crate::effects::register(&mut reg);
+        crate::mirror::register(&mut reg);
         reg
     }
 

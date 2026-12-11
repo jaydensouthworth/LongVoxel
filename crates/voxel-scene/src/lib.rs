@@ -34,6 +34,7 @@ pub mod effects;
 pub mod file;
 pub mod key;
 pub mod kinds;
+pub mod mirror;
 pub mod place;
 pub mod project;
 pub mod registry;

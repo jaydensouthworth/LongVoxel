@@ -21,7 +21,7 @@ use crate::ecs::Entity;
 use crate::physics::{soft, Pose, Solid};
 use glam::{DVec3, Mat3, Quat, Vec3};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum JointKind {
     /// The two anchors are kept together; the bodies turn freely.
     Ball,
