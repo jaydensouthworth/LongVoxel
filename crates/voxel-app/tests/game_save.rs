@@ -441,3 +441,126 @@ fn concurrent_writers_publish_two_complete_generations() {
     fs::remove_file(&slot).unwrap();
     inspect(&slot, previous_tick, Some("latest generation is missing"));
 }
+
+#[test]
+fn released_walking_slots_resume_across_lossless_world_encodings() {
+    let tmp = Files::new();
+    let slot = tmp.name("old");
+    let resumed = tmp.name("resumed");
+    let direct = tmp.name("direct");
+    let recipe = course().join("walk.run.ron");
+    ok(&[
+        "--scene",
+        "walk-course",
+        "--game",
+        recipe.to_str().unwrap(),
+        "--game-for-ms",
+        "504",
+        "--game-save",
+        &direct,
+    ]);
+    // Unmodified release executables wrote these two tick-25 snapshots using
+    // --scene walk-course --game .../walk.run.ron --game-for-ms 417.
+    let v8 = include_bytes!("data/walking-v1/eeba886.lvsave");
+    let v9 = include_bytes!("data/walking-v1/d40e3de.lvsave");
+    assert_ne!(&v8[..], &v9[..]);
+    for legacy in [&v8[..], &v9[..]] {
+        fs::write(&slot, legacy).unwrap();
+        ok(&[
+            "--game-load",
+            &slot,
+            "--game-for-ms",
+            "0",
+            "--game-save",
+            &resumed,
+        ]);
+        assert_eq!(fs::read(&resumed).unwrap(), v8);
+        ok(&[
+            "--game-load",
+            &slot,
+            "--game-for-ms",
+            "87",
+            "--game-save",
+            &resumed,
+        ]);
+        assert_eq!(fs::read(&resumed).unwrap(), fs::read(&direct).unwrap());
+        rejected(
+            &["--game-load", &slot, "--exposure", "2.5"],
+            "save and authored scene differ",
+        );
+    }
+    // A well-formed checkpoint from an unknown world basis must still fail
+    // even when every other field and the payload checksum are valid.
+    let body = std::str::from_utf8(&v8[20..])
+        .unwrap()
+        .replace("basis:4487288940859867857", "basis:123");
+    assert!(body.contains("basis:123"));
+    let mut checksum = voxel_scene::key::KeyHasher::new();
+    checksum.bytes(body.as_bytes());
+    let mut unknown = v8[..12].to_vec();
+    unknown.extend_from_slice(&checksum.finish().to_le_bytes());
+    unknown.extend_from_slice(body.as_bytes());
+    fs::write(&slot, &unknown).unwrap();
+    rejected(
+        &["--game-load", &slot, "--game-save", &slot],
+        "save and authored scene differ",
+    );
+    assert_eq!(fs::read(&slot).unwrap(), unknown);
+}
+
+#[test]
+fn walking_compatibility_checks_model_bytes_and_gameplay_definitions() {
+    let tmp = Files::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::copy(root.join("project.ron"), tmp.0.join("project.ron")).unwrap();
+    let scene = tmp.name("walk-course.scene.ron");
+    let text = fs::read_to_string(course().join("walk-course.scene.ron"))
+        .unwrap()
+        .replace(
+            "\"world\":",
+            "\"model\": {\"prop\": (from: File(\"prop.lvm\"))},\n        \"world\":",
+        );
+    fs::write(&scene, &text).unwrap();
+    let model = tmp.0.join("prop.lvm");
+    let arch = root.join("assets/scenes/yard-import/models/arch.lvm");
+    fs::copy(&arch, &model).unwrap();
+    let slot = tmp.name("model-slot");
+    let recipe = course().join("walk.run.ron");
+    ok(&[
+        "--scene",
+        &scene,
+        "--game",
+        recipe.to_str().unwrap(),
+        "--game-for-ms",
+        "417",
+        "--game-save",
+        &slot,
+    ]);
+    let checkpoint = fs::read(&slot).unwrap();
+    let resume = [
+        "--game-load",
+        &slot,
+        "--game-for-ms",
+        "0",
+        "--game-save",
+        &slot,
+    ];
+    fs::copy(
+        root.join("assets/scenes/yard-mesh/models/buttress.lvm"),
+        &model,
+    )
+    .unwrap();
+    rejected(&resume, "save and authored scene differ");
+    fs::copy(&arch, &model).unwrap();
+    for changed in [
+        text.replace("-9.81", "-8.0"),
+        text.replace("top_m: 0.0", "top_m: 1.0"),
+    ] {
+        fs::write(&scene, changed).unwrap();
+        rejected(&resume, "save and authored scene differ");
+        assert_eq!(fs::read(&slot).unwrap(), checkpoint);
+    }
+    fs::write(&scene, text).unwrap();
+    ok(&resume);
+    assert_eq!(fs::read(&slot).unwrap(), checkpoint);
+}

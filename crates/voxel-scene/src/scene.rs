@@ -1093,46 +1093,65 @@ impl Scene {
         stores.iter().map(|s| Ok((s.store.load(materials, self.clean_edit_budget)?, s.ground, s.standing))).collect()
     }
 
-    /// Compatibility key for a runtime save against a freshly opened authored
-    /// scene. Includes composed overrides, external model bytes and versioned
-    /// edit-region index contents. Only requested when opening/writing a slot.
+    /// Canonical walking-game compatibility key for the freshly opened scene.
     pub fn game_save_basis(&self) -> Result<u64> {
+        self.check_game_save_basis(None)
+    }
+
+    /// Validate a saved key before Play and return the key for future saves.
+    /// Both candidate hashes consume the same external model and edit inputs.
+    pub fn check_game_save_basis(&self, saved: Option<u64>) -> Result<u64> {
+        // Stable walking-world epoch. Changing collision, world sampling or
+        // solver semantics incompatibly requires a new epoch and a migration
+        // or removal of old aliases. A lossless render layout change does not.
+        // The first prefix preserves eeba886's byte-exact v1 checkpoints. The
+        // second is the one prior writer, d40e3de, with equivalent geometry.
+        const WALKING_WORLD: [u64; 2] = [0x4c56_5758_0008, 0xd51e_1519_e0e5_4b92];
+        const LEGACY_SPARSE_WORLD: [u64; 2] = [0x4c56_5758_0009, 0x8dd4_507b_9de2_9584];
         ensure!(!self.playing(), "compute the save basis before starting Play");
-        let mut key = KeyHasher::new();
-        key.str(self.name());
-        key.u64(self.stage.procedural_hash);
-        self.sim.hash_walking_physics(&self.materials, &mut key)?;
-        for (name, pack) in &self.reg.packs {
-            key.str(name);
-            key.u64(pack.fingerprint);
+        let mut keys = Vec::with_capacity(if saved.is_some() { 2 } else { 1 });
+        for prefix in [WALKING_WORLD].into_iter().chain(saved.map(|_| LEGACY_SPARSE_WORLD)) {
+            let mut key = KeyHasher::new();
+            key.str(self.name());
+            key.u64(self.stage.what_decides_voxels(&self.reg, self.stack.built.materials.as_ref(), prefix)?);
+            self.sim.hash_walking_physics(&self.materials, &mut key)?;
+            for (name, pack) in &self.reg.packs {
+                key.str(name);
+                key.u64(pack.fingerprint);
+            }
+            keys.push(key);
         }
         for (kind, defs) in self.stage.defs.iter() {
-            key.str(kind);
-            key.u64(defs.len() as u64);
+            for key in &mut keys { key.str(kind); key.u64(defs.len() as u64); }
             for (name, fields) in defs.iter() {
-                key.str(name);
-                key.str(&fields.text());
+                let fields = fields.text();
+                for key in &mut keys { key.str(name); key.str(&fields); }
                 if kind == "model" {
                     if let crate::kinds::ModelRef::File(path) = self.stage.model_ref(name)? {
-                        key.u64(crate::place::hash_of(&std::fs::read(&path)
-                            .with_context(|| format!("reading model {} for the game save", path.display()))?));
+                        let bytes = std::fs::read(&path)
+                            .with_context(|| format!("reading model {} for the game save", path.display()))?;
+                        let content = crate::place::hash_of(&bytes);
+                        for key in &mut keys { key.u64(content); }
                     }
                 }
             }
         }
         for (i, row) in self.stage.entities().iter().enumerate() {
-            key.str(&crate::write::record_text(row, None));
-            key.value(&self.stage.in_use(i));
+            let record = crate::write::record_text(row, None);
+            for key in &mut keys { key.str(&record); key.value(&self.stage.in_use(i)); }
         }
         for (_, place) in self.stack.places() {
-            key.str(&place.head.hash);
-            key.value(&place.resident);
+            for key in &mut keys { key.str(&place.head.hash); key.value(&place.resident); }
         }
         for store in &self.stores {
-            key.str(&store.name);
-            key.value(&store.store.index_hash());
+            let index = store.store.index_hash();
+            for key in &mut keys { key.str(&store.name); key.value(&index); }
         }
-        Ok(key.finish())
+        if let Some(saved) = saved {
+            ensure!(keys.iter().any(|key| key.finish() == saved),
+                "save and authored scene differ, including layers, models or overrides");
+        }
+        Ok(keys[0].finish())
     }
 
     /// The detailed tree's source, made when first asked for.

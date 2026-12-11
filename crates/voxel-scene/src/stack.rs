@@ -780,7 +780,8 @@ impl Stack {
             stage.entities[at].parts.entry(kind).set(field, value);
         }
         stage.check(reg, &self.built)?;
-        stage.procedural_hash = stage.what_decides_voxels(reg, self.built.materials.as_ref())?;
+        let storage = [voxel_engine::cache::FORMAT, voxel_engine::cache::engine_fingerprint()];
+        stage.procedural_hash = stage.what_decides_voxels(reg, self.built.materials.as_ref(), storage)?;
         Ok(stage)
     }
 }
@@ -1191,12 +1192,11 @@ impl Stage {
         Ok(())
     }
 
-    /// Hash the packed format, engine, world frame and baked palette, then
-    /// the registered generator and ordered rule placements with typed defaults.
-    fn what_decides_voxels(&self, reg: &Registry, whole_table: Option<&MaterialRegistry>) -> Result<u64> {
+    /// The caller supplies the compatibility prefix for disk geometry or gameplay.
+    /// Both hash the same world, materials, generator parameters and placement rules.
+    pub(crate) fn what_decides_voxels(&self, reg: &Registry, whole_table: Option<&MaterialRegistry>, prefix: [u64; 2]) -> Result<u64> {
         let mut h = KeyHasher::new();
-        h.u64(voxel_engine::cache::FORMAT);
-        h.u64(voxel_engine::cache::engine_fingerprint());
+        for word in prefix { h.u64(word); }
         h.value(&self.world()?);
         let table = self.materials(whole_table)?;
         let baked: &[GpuMaterial] = bytemuck::cast_slice(table.gpu_bytes());
