@@ -43,9 +43,6 @@ target is tracked below.
 
 Put aside by step 4:
 - `--sheet-truth` still makes its frames itself, on `Live::streamer()`.
-- A change made by hand beside a running simulation is not told to it
-  (`live::Who::Hand` says so in the log): there is no telling a
-  simulation of a box alone until what it is told is data (step 8).
 - The four tests of the simulation (`--blast-test`, `--hang-test`,
   `--lake-test`, `--spring-test`) hold it themselves and apply what digs
   did by hand: they have no streamer and no picture.
@@ -61,9 +58,6 @@ outside), a thing has an id that is not its entity
 simulation publishes of a body has room for one (`BodyPose::scene`).
 
 Put aside by step 5:
-- Every body says `scene: 0`: none is made from a scene's entity until
-  step 8, which has the bodies' extract read the `Id` they carry (and
-  says what the pieces of a soft thing say).
 - `IdMint` begins at one every time: a save read in has to begin the
   count past the session ids it holds (step 13).
 
@@ -128,8 +122,12 @@ that go with how threads fall.
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
    listed by stable id in the scene's ECS world. Alpine's authored content
-   now loads from files. Mirror authored entities into the simulation and persist placed assets, voxel edits and game state. The acceptance
-   scene is Alpine opened through the same engine API as the yard.
+   now loads from files. Authored bodies, joints and sources participate in
+   simulation, and a picked body resolves to its scene id. Play, pause,
+   step and stop share a scene API. Stopping after dig, pour and throw
+   restores the yard's authored bytes and packed voxel tree. Still open
+   are persistence for placed assets, voxel edits and game state, and the
+   cost of serializing a typed part whenever an editor changes it.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Alpine's instance blocks are 1 m and its
    current placements are axis-aligned.
