@@ -565,6 +565,63 @@ fixed flight, use `--scene assets/scenes/alpine/alpine.scene.ron --width
 2560 --height 1440 --no-stream --no-effects --quarter --full-start --path
 bench:40@300 --frames 4200` with `LV_DUMP_TIMES` set.
 
+### Primary-ray node loads
+
+The 16-byte world node contains two occupancy-mask words, a base index and
+metadata. The primary shader reads these four words as one aligned
+storage-buffer vector and unpacks them into the existing node fields.
+The world bytes, node indices, ray order and sampling rate are identical.
+Only the primary, sway and statistics trace modules changed. All three
+binaries matched 27/27 shaders when checked against their source trees.
+
+On an RTX 2080 SUPER, the first 100 diagnostic frames averaged 12 descents
+and 6.1 levels climbed per pattern ray. A separate experiment at
+`57e18dd` tried four-component integer texel fetches with a storage-buffer
+fallback for indices beyond the device's texel view. That implementation
+added 0.057 ms median trace time across matched frames. The aligned
+storage-buffer version (`f59bf81`) saved 0.077 ms and traced faster in
+98.9% of matched frames. Production uses the existing storage descriptor.
+
+| Fixed Alpine 1440p flight, in order | Trace median ms | Trace p99 ms | All GPU passes p99 ms |
+| --- | ---: | ---: | ---: |
+| Original `07b808b` | 1.626 | 1.738 | 2.669 |
+| Texel buffer | 1.683 | 1.807 | 2.737 |
+| Texel buffer | 1.692 | 1.806 | 2.743 |
+| Original | 1.635 | 1.743 | 2.679 |
+| Aligned storage vector | 1.559 | 1.657 | 2.594 |
+| Aligned storage vector | 1.559 | 1.659 | 2.597 |
+| Original | 1.632 | 1.741 | 2.680 |
+
+Each run used the 4,200-frame headless quarter-rate command above, dropping
+the first 320 frames. The final 1279×719 material-colour pictures after 320
+frames matched byte for byte across all three versions. Against the first
+original, the two aligned-vector lit pictures differed by 0.0194 and
+0.0198 RGB levels out of 255. The two further originals differed by
+0.0190 and 0.0194. A 180-frame, full-rate lake strafe at 1279×719 with
+effects enabled differed from two originals by 0.203 and 0.212 RGB
+levels. Those originals differed from one another by 0.200.
+
+A private Gamescope Wayland Play flight kept streaming, simulation and
+effects enabled. The actual swapchain was 2560×1440, five images, MAILBOX
+in all four runs. Each used `--view --fullscreen --quarter --full-start
+--bench 12` with a three-second warmup.
+
+| Private Play flight | Trace p99 ms | All GPU passes p99 ms | Wall p99 ms | Wall 1% low fps |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 2.010 | 3.050 | 3.5436 | 282.2 |
+| Aligned storage vector | 1.938 | 2.987 | 3.6581 | 273.4 |
+| Aligned storage vector | 1.926 | 2.966 | 4.9262 | 203.0 |
+| Original | 2.042 | 3.177 | 3.9359 | 254.1 |
+
+The trace improvement repeated with presentation enabled. The second
+aligned-vector run missed the 4 ms wall budget. For its 37 slowest wall
+intervals, matching by submitted GPU frame gave a median of 2.896 ms
+for setup, passes and output copy. On 18 of those intervals, present and
+submit calls took over 1 ms combined. A separate 17 intervals had at
+least 1 ms left after GPU work, those calls and the 0.2 ms gap. The
+captures do not distinguish how much of that time was spent queued on
+the device and how much was host scheduling.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
