@@ -947,11 +947,15 @@ struct HeightLattice {
 /// the interpolation. Coarser levels than these ask too rarely to matter.
 const LAT_LEVELS: u8 = 4;
 
+fn next_cache_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl HeightLattice {
     fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
-            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_cache_id(),
             shards: (0..64).map(|_| Default::default()).collect(),
         }
     }
@@ -968,6 +972,8 @@ struct LEntry {
 }
 
 pub struct AlpineSource {
+    /// Identifies answers that depend on this grid or forest configuration.
+    cache_id: u64,
     seed: u64,
     voxel_m: f64,
     /// Added to voxel-lattice positions to map them into world-sample
@@ -1020,6 +1026,7 @@ impl AlpineSource {
             tree_models();
         }
         let mut src = Self {
+            cache_id: next_cache_id(),
             seed,
             voxel_m,
             off_m: (0.0, 0.0),
@@ -1041,6 +1048,7 @@ impl AlpineSource {
     }
 
     pub fn with_origin_offset(mut self, dx_m: f64, dz_m: f64) -> Self {
+        self.cache_id = next_cache_id();
         self.off_m = (dx_m, dz_m);
         self
     }
@@ -1053,6 +1061,7 @@ impl AlpineSource {
     /// Fill every hollow below this altitude with water (`NEG_INFINITY`:
     /// none). Sources that sample one world must agree on it.
     pub fn with_water_level(mut self, level_m: f64) -> Self {
+        self.cache_id = next_cache_id();
         self.water_level = level_m;
         self
     }
@@ -1062,6 +1071,7 @@ impl AlpineSource {
     /// `forest_stand`) - for the engine's placement layer, which then
     /// makes everything of them itself (`alpine_place.rs`).
     pub fn ground_only(mut self) -> Self {
+        self.cache_id = next_cache_id();
         self.trees = false;
         self
     }
@@ -1239,15 +1249,6 @@ impl AlpineSource {
         cell_vox == 1 && self.voxel_m < 0.1
     }
 
-    /// A number that tells this source from another (the far tree's, in
-    /// the same thread): for what is kept by thread.
-    fn identity(&self) -> u64 {
-        self.seed
-            ^ self.voxel_m.to_bits().rotate_left(17)
-            ^ self.off_m.0.to_bits().rotate_left(31)
-            ^ self.off_m.1.to_bits().rotate_left(47)
-            ^ 0x9E37_79B9_7F4A_7C15
-    }
     fn on_lattice(&self) -> bool {
         self.voxel_m == VOXEL_SIZE_M as f64 && self.off_m == (0.0, 0.0)
     }
@@ -1833,7 +1834,7 @@ impl AlpineSource {
     /// the cell's centre so that every representation of the forest - tree
     /// geometry, canopy columns - agrees on which trees exist.
     fn grid_roll(&self, gx: i64, gz: i64) -> Roll {
-        let tag = self.seed ^ 0x7011;
+        let tag = self.cache_id;
         let idx = (mix3(gx as u64, gz as u64, tag) >> (64 - RCACHE_BITS)) as usize;
         let hit = RCACHE.with(|c| {
             let c = c.borrow();
@@ -1971,7 +1972,7 @@ impl AlpineSource {
 
     /// Deterministic tree instance for one placement-grid cell, if any.
     fn tree_in_grid_cell(&self, gx: i64, gz: i64) -> Option<Tree> {
-        let tag = self.seed ^ 0x7EE5;
+        let tag = self.cache_id;
         let idx = (mix3(gx as u64, gz as u64, tag) >> (64 - TCACHE_BITS)) as usize;
         let hit = TCACHE.with(|c| {
             let c = c.borrow();
@@ -2182,7 +2183,7 @@ impl Columns {
         let slot = ((ox.div_euclid(block) & 3)
             | (oz.div_euclid(block) & 3) << 2
             | ((cell_vox.trailing_zeros() as i64 / 2) & 3) << 4) as usize;
-        let key = (src.identity(), ox, oz, cell_vox);
+        let key = (src.cache_id, ox, oz, cell_vox);
         let col = &mut self.0[slot];
         if col.key != key {
             *col = Column::NONE;
@@ -3064,6 +3065,24 @@ impl VoxelSource for AlpineSource {
 #[cfg(test)]
 mod lattice_tests {
     use super::*;
+
+    #[test]
+    fn tree_cache_respects_voxel_grid_origin_and_water_level() {
+        let near = AlpineSource::new(1337);
+        let far = AlpineSource::with_voxel_size(1337, 1.0).with_origin_offset(-512.0, 512.0);
+        let (gx, gz, near_tree) = (30000 / TREE_GRID_M as i64..30900 / TREE_GRID_M as i64).find_map(|gz| {
+            (29800 / TREE_GRID_M as i64..30600 / TREE_GRID_M as i64).find_map(|gx| near.tree_uncached(gx, gz).map(|tree| (gx, gz, tree)))
+        }).expect("a tree in the spawn valley");
+        let far_tree = far.tree_uncached(gx, gz).expect("same tree on the other grid");
+        assert_ne!(near_tree.org, far_tree.org);
+        for src in [&near, &far, &near] {
+            let expected = src.tree_uncached(gx, gz).unwrap();
+            assert_eq!(src.tree_placement(gx, gz), Some((expected.model, expected.org)));
+        }
+        let flooded = near.with_water_level(f64::MAX);
+        assert!(!flooded.grid_roll(gx, gz).present);
+        assert!(flooded.tree_placement(gx, gz).is_none());
+    }
 
     /// The finest height lattice is the terrain function at every other
     /// point and Catmull-Rom between: how far that is from the function
