@@ -28,7 +28,7 @@ input: {
 
 Use case-sensitive physical key names such as `KeyQ`, `Digit1`, `ArrowUp` and `ShiftRight`. Each listed action replaces its defaults. Use `[]` to unbind it. Multiple keys can drive one action, and one key can drive several actions. Releasing the last alternate key ends a held action. Losing focus or changing editor mode clears held input. A game can also call `ActionInput::rebind` to replace an action’s bindings at runtime.
 
-**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S.
+**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical key resolution, overrides and reserved keys.
 
 Open the yard with `nix develop -c cargo run --release -p voxel-app -- --edit --scene yard`. In a running viewer, press **Tab** to release the pointer and pause the simulation. Left-click a placed model or a simulated body within 512 metres. Amber corner marks show its extent. The inspector shows its name, scene ID and world transform. Position is in metres and rotation is in degrees about X, Y and Z.
 

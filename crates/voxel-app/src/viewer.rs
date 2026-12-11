@@ -3,15 +3,15 @@
 
 mod editor;
 mod input;
-pub use input::gameplay_bindings;
-use input::control_labels;
 mod tour;
+use input::control_labels;
+pub use input::gameplay_bindings;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::{DVec3, Vec3};
-use voxel_scene::input::{Action, ActionInput};
 use std::time::Instant;
+use voxel_scene::input::{Action, ActionInput};
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::GpuWorld;
 use voxel_engine::atmosphere::Environment;
@@ -1885,7 +1885,7 @@ impl ApplicationHandler for App {
             self.set_locked(true);
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. A opens the asset list.");
-        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F11 toggles fullscreen and Esc releases the cursor.", control_labels(&self.input));
+        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
