@@ -231,7 +231,14 @@ that go with how threads fall.
    the eight lamps and 2.761–2.787 ms with 128. Moving a pump lamp behind
    a shale divider darkened the limestone wall while lighting the floor.
    [Mine scene and lighting measurements](assets/scenes/night-mine/README.md).
-   Moving bodies casting point-light shadows onto terrain remains open.
+   Moving bodies also cast point-light shadows on directly viewed opaque terrain.
+   At signed 204.8 km sites the shadow matched all 3,315 classified wall
+   pixels, including 2,643 in shadow. Moving the caster between a red lamp
+   and a blue one changed the correct channel. A separate green-emitting
+   cavity retained its indirect light with the red lamp blocked. With eight
+   overlapping lamps and one moving caster, this 1440p quarter-rate fixture
+   took 1.729–2.083 ms GPU p99. Terrain seen in reflections or through clear
+   media still uses the static lighting cache. [Terrain point-light shadows](docs/terrain-point-shadows.md).
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
    Pointer picking observes the letterboxed viewport and occlusion and can
@@ -541,8 +548,9 @@ Open:
   limit; the blast test passes when the simulation falls behind.
 - **Bodies as drawn.** Water reflects opaque moving voxel bodies. They also
   cast direct sun and point-light shadows on other bodies using their
-  current poses. Moving-body shadows on terrain under point lights and
-  anti-aliased edges remain open. Moving
+  current poses. Point-light shadows now reach directly viewed opaque terrain.
+  Shadows on terrain viewed in reflections or through clear media, and
+  anti-aliased body edges, remain open. Moving
   bodies use 2×2-pixel fragment shading on supported hardware.
 - **Shimmer where rubble settles** (suspected, not confirmed): every settled
   piece marks a box of the picture as just changed for 96 frames, and a
