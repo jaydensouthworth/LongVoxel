@@ -77,6 +77,7 @@ impl ModelPoseJob {
                 f32::from_bits(key.scale),
                 sample.phase,
             )?;
+            model.prepare_lod();
             models.0.insert(key, (sample.base, Arc::new(model)));
         }
         Ok(PreparedModelPose {

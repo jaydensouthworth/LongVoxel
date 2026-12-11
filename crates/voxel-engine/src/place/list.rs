@@ -150,12 +150,12 @@ impl ListLayer {
         let i = slot as usize;
         if i == sampler.models.len() {
             sampler.sizes.push(model.size);
-            sampler.lods.push(Arc::new(OnceLock::new()));
+            sampler.lods.push(model.lod.clone());
             sampler.hand_models.push(coverage);
             sampler.models.push(model);
         } else {
             sampler.sizes[i] = model.size;
-            sampler.lods[i] = Arc::new(OnceLock::new());
+            sampler.lods[i] = model.lod.clone();
             sampler.hand_models[i] = coverage;
             sampler.models[i] = model;
         }
@@ -402,6 +402,21 @@ mod tests {
 
     fn solid(size: [u32; 3], mat: u8) -> Arc<VoxelModel> {
         Arc::new(VoxelModel::from_fn(size, 16, |_, _, _| mat))
+    }
+
+    #[test]
+    fn a_prepared_grid_keeps_its_coarse_levels_across_slot_reuse() {
+        let layer = ListLayer::new(Arc::new(Air), 16, 0);
+        let first = solid([32, 16, 32], 7);
+        let second = solid([32, 16, 32], 9);
+        first.prepare_lod();
+        let original = first.lod.get().unwrap();
+        let slot = layer.add_model(first.clone()).unwrap();
+        assert!(std::ptr::eq(layer.sampler.read().unwrap().lod(slot), original));
+        layer.replace_unused_model(slot, second).unwrap();
+        assert!(!std::ptr::eq(layer.sampler.read().unwrap().lod(slot), original));
+        layer.replace_unused_model(slot, first.clone()).unwrap();
+        assert!(std::ptr::eq(layer.sampler.read().unwrap().lod(slot), original));
     }
 
     fn tile(source: &dyn VoxelSource, at: [i64; 3], cell: i64) -> (u64, [u8; 64]) {

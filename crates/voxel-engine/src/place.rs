@@ -142,6 +142,8 @@ pub struct VoxelModel {
     pivot: [f64; 3],
     /// A material a voxel (0: none), `x + sx (y + sy z)`.
     vox: Vec<u8>,
+    /// Shared by list placements and their streamers, including after undo.
+    lod: Arc<OnceLock<ModelLod>>,
 }
 
 impl VoxelModel {
@@ -170,7 +172,7 @@ impl VoxelModel {
     pub fn from_voxels(size: [u32; 3], block: i64, vox: Vec<u8>) -> Result<Self> {
         let len = grid_len(size, block)?;
         ensure!(vox.len() == len, "model {size:?} needs {len} material bytes, got {}", vox.len());
-        Ok(Self { size: size.map(i64::from), block, pivot: [size[0] as f64 / 2.0, 0.0, size[2] as f64 / 2.0], vox })
+        Ok(Self { size: size.map(i64::from), block, pivot: [size[0] as f64 / 2.0, 0.0, size[2] as f64 / 2.0], vox, lod: Default::default() })
     }
 
     pub fn grid(&self) -> PrefabGrid {
@@ -180,6 +182,11 @@ impl VoxelModel {
     /// The bytes of the exact grid, without instance-block padding.
     pub fn voxels(&self) -> &[u8] {
         &self.vox
+    }
+
+    /// Build coarse cells before publishing a large grid to streaming readers.
+    pub fn prepare_lod(&self) {
+        self.lod.get_or_init(|| ModelLod::build(self, self.block));
     }
 
     /// Resample a uniform scale at voxel centres and scale the authored pivot.
@@ -327,7 +334,7 @@ impl VoxelModel {
                 }
             }
         }
-        Ok(Self { size, block: self.block, pivot, vox })
+        Ok(Self { size, block: self.block, pivot, vox, lod: Default::default() })
     }
 
     fn turned_strides(&self, axes: [i8; 3]) -> (i64, [i64; 3]) {
