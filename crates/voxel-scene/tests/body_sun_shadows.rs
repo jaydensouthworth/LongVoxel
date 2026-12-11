@@ -455,6 +455,15 @@ fn moving_bodies_shadow_the_segment_to_a_local_light_at_signed_sites() -> Result
             )
             .0 > 100
         );
+        // Switch pipelines on consecutive frames while keeping the same receiver.
+        let middle = 4 * ((f.renderer.inner.height / 2 * f.renderer.inner.width
+            + f.renderer.inner.width / 2) as usize);
+        f.renderer.inner.set_local_lights(&mut gpu, &[])?;
+        let off = f.snap(&gpu, "point-off", vec![r], 1)?;
+        assert!(next[middle].saturating_sub(off[middle]) > 40, "lamp off");
+        f.point_light(&mut gpu, moved_lamp)?;
+        let on = f.snap(&gpu, "point-on", vec![r], 1)?;
+        assert!(on[middle].abs_diff(next[middle]) <= 2, "lamp restored");
         f.destroy(&mut gpu);
     }
     Ok(())

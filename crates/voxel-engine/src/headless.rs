@@ -239,9 +239,7 @@ impl HeadlessRenderer {
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let body_count = self.bodies.upload_with_sun(
-            self.inner.next_parity(), eye, &self.body_list, Some(self.inner.environment().sun_dir),
-        );
+        let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
@@ -298,9 +296,7 @@ impl HeadlessRenderer {
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let body_count = self.bodies.upload_with_sun(
-            self.inner.next_parity(), eye, &self.body_list, Some(self.inner.environment().sun_dir),
-        );
+        let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);
         let bodies = &self.bodies;
         let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();

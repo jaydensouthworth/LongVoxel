@@ -1072,6 +1072,10 @@ impl TraceRenderer {
         Ok(())
     }
 
+    pub(crate) fn has_point_lights(&self) -> bool {
+        self.local_tree.len() != 0
+    }
+
     pub fn set_environment(&mut self, env: Environment) {
         if self.env != env && self.last.is_some() {
             if self.env.sun_dir != env.sun_dir || self.env.sun_radius != env.sun_radius {

@@ -1,3 +1,7 @@
+// Specialize the body pipelines at creation so scenes without point lights
+// do not carry the per-light voxel walk in either direct or reflected shading.
+layout(constant_id = 2) const bool bodyPointLights = true;
+
 // Linear radiance of the same posed body voxel in a direct or reflected ray.
 vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, int axis, float tHit,
                   ivec3 cell, uint mat, float skyVis, vec3 worldHit) {
@@ -59,7 +63,7 @@ vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, i
     }
     vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
     vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
-    if (pc.localLights.x > 0u) {
+    if (bodyPointLights && pc.localLights.x > 0u) {
         // Stable within a voxel face as the camera or the light moves. Bias
         // just outside the face, leaving neighbouring voxels able to occlude.
         vec3 face = vec3(cell) + 0.5 + nl * 0.501;
