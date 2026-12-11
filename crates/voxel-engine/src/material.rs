@@ -4,6 +4,7 @@
 //! (one byte per voxel). The engine uploads the table to the GPU; nothing
 //! about a material is hardcoded in shaders.
 
+use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 /// Thin scattering medium (leaves, grass): lit by wrap/transmission
@@ -161,8 +162,18 @@ impl MaterialRegistry {
 
     /// Register under an explicit id (content keeps stable id constants).
     pub fn set(&mut self, id: u8, name: &str, m: Material) {
+        self.try_set(id, name, m).expect("valid material registration");
+    }
+
+    /// Register a named material from a content file, preserving the previous
+    /// registry on a conflicting name or reserved ID.
+    pub fn try_set(&mut self, id: u8, name: &str, m: Material) -> Result<()> {
+        ensure!(id != 0, "material id 0 is reserved");
+        ensure!(!name.is_empty(), "empty material name");
+        if let Some(other) = self.id(name) {
+            ensure!(other == id, "material name {name:?} already belongs to id {other}");
+        }
         let i = id as usize;
-        assert!(i != 0, "material id 0 is reserved");
         if self.mats.len() <= i {
             self.mats.resize(i + 1, GpuMaterial::zeroed());
             self.names.resize(i + 1, String::new());
@@ -181,6 +192,15 @@ impl MaterialRegistry {
             f0: m.f0,
         };
         self.names[i] = name.into();
+        Ok(())
+    }
+
+    /// The registered byte of a material, including reserved air at zero.
+    pub fn id(&self, name: &str) -> Option<u8> {
+        if name.is_empty() {
+            return None;
+        }
+        self.names.iter().position(|registered| registered == name).map(|id| id as u8)
     }
 
     /// Register under the next free id.
@@ -237,5 +257,31 @@ impl MaterialRegistry {
     /// Table bytes for upload (std430 array of `MaterialDef`).
     pub fn gpu_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.mats)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_names_are_unique_and_failed_registration_preserves_the_table() {
+        let m = Material::solid([0.4; 3], 0.1, 0.);
+        let mut table = MaterialRegistry::new();
+        table.try_set(9, "brick", m).unwrap();
+        table.try_set(2, "rock", m).unwrap();
+        assert_eq!(table.id("air"), Some(0));
+        assert_eq!(table.id("brick"), Some(9));
+        assert_eq!(table.id(""), None);
+        for (id, name) in [(2, "brick"), (250, "air"), (0, "invalid"), (14, "")] {
+            assert!(table.try_set(id, name, m).is_err());
+        }
+        assert_eq!(table.len(), 10);
+        assert_eq!(table.name(2), "rock");
+        table.try_set(9, "tile", m).unwrap();
+        table.try_set(9, "tile", m).unwrap();
+        assert_eq!(table.id("brick"), None);
+        assert_eq!(table.id("tile"), Some(9));
     }
 }
