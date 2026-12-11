@@ -45,6 +45,7 @@ struct Args {
     scene: String,
     import_model: Option<std::path::PathBuf>,
     audio_out: Option<std::path::PathBuf>,
+    nav_to: Option<DVec3>,
     audio_seconds: f64,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
@@ -211,6 +212,7 @@ fn parse_args() -> Args {
     let mut a = Args {
         import_model: None,
         audio_out: None,
+        nav_to: None,
         audio_seconds: 1.0,
         walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
@@ -319,6 +321,7 @@ fn parse_args() -> Args {
             "--scene" => a.scene = val(),
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
             "--pos" => a.pos = Some(vec3(&val())),
+            "--nav-to" => a.nav_to = Some(vec3(&val())),
             "--view-pos" => a.view_pos = Some(vec3(&val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
             "--yaw" => {
@@ -3200,6 +3203,29 @@ fn main() -> Result<()> {
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
+    }
+    if let Some(goal) = args.nav_to {
+        use voxel_sim::navigation::{FollowStatus, GroundLimits, GroundStatus};
+        let eye = args.pos.unwrap_or_else(|| scene.start().at.into());
+        let mut agent = voxel_sim::character::Character::from_eye(eye);
+        agent.max_step_m = args.walk_step_m;
+        let (mut world, gravity) = scene.character_world()?;
+        let mut search = world.ground_path(agent, goal, GroundLimits::default())?;
+        while search.advance(&mut world, 8)? == GroundStatus::Searching {}
+        let route = search.route().with_context(|| format!("navigation ended {:?} after {} expansions", search.status(), search.expanded()))?;
+        let mut next = 0;
+        let mut ticks = 0;
+        agent.grounded = true;
+        loop {
+            match route.walk(&mut next, &mut world, &mut agent, 4.5, gravity, 1. / 250.)? {
+                FollowStatus::Walking => ticks += 1,
+                FollowStatus::Arrived => break,
+                status => anyhow::bail!("navigation follower ended {status:?} at waypoint {next}"),
+            }
+        }
+        let arrived = agent.centre_m - DVec3::Y * agent.half_m.y;
+        println!("Reached feet {arrived:?}, {} waypoints, {} search expansions, {ticks} character ticks", route.feet_m().len(), search.expanded());
+        return Ok(());
     }
     if let Some(path) = &args.audio_out {
         let length = (args.audio_seconds * f64::from(voxel_audio::RATE)).round();

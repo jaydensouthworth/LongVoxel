@@ -311,7 +311,7 @@ impl Character {
         Ok(None)
     }
 
-    fn follow_ground(
+    pub(crate) fn follow_ground(
         &self,
         world: &mut WorldVoxels,
         horizontal: DVec3,
