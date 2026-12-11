@@ -35,7 +35,7 @@ ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving
 == 7. cargo test --workspace
 test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 62 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
+test result: ok. 63 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out

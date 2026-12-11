@@ -385,8 +385,12 @@ impl EditLayer {
 
     /// Find a solid voxel in this exact box, regardless of alignment. The
     /// index skips empty space; a boundary chunk checks only its own rows.
-    fn added_in(&self, bounds @ (lo, hi): ([i64; 3], [i64; 3])) -> Option<u8> {
-        if !self.indexed_box(bounds, true) {
+    fn added_in(&self, bounds: ([i64; 3], [i64; 3])) -> Option<u8> {
+        self.first_write(bounds, true)
+    }
+
+    fn first_write(&self, bounds @ (lo, hi): ([i64; 3], [i64; 3]), solids_only: bool) -> Option<u8> {
+        if !self.indexed_box(bounds, solids_only) {
             return None;
         }
         let kl = lo.map(|v| v.div_euclid(CHUNK));
@@ -404,7 +408,7 @@ impl EditLayer {
                         let x = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let m = chunk.mat(x + 16 * row);
-                        if m != 0 {
+                        if !solids_only || m != 0 {
                             return Some(m);
                         }
                     }
@@ -420,7 +424,7 @@ impl EditLayer {
         lower_hi[a] = split - 1;
         let mut upper_lo = lo;
         upper_lo[a] = split;
-        self.added_in((lo, lower_hi)).or_else(|| self.added_in((upper_lo, hi)))
+        self.first_write((lo, lower_hi), solids_only).or_else(|| self.first_write((upper_lo, hi), solids_only))
     }
 
     /// What a voxel put in one by one somewhere in the cube at `origin`
