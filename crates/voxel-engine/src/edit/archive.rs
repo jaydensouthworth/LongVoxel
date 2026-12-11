@@ -32,30 +32,16 @@ impl EditChunk {
             count > 0 && (record.materials.len() == 1 || record.materials.len() == count),
             "invalid edit chunk material count"
         );
-        let one = record.materials[0];
-        let mut chunk = EditChunk {
-            set: *record.rows,
-            one,
-            mats: None,
-            put: 0,
-        };
-        if record.materials.len() == 1 {
-            chunk.put = if one == 0 { 0 } else { count as u16 };
+        let put = if record.materials.len() == 1 {
+            if record.materials[0] == 0 { 0 } else { count as u16 }
         } else {
-            let mut data = Box::new([0; 4096]);
-            let mut values = record.materials.iter();
-            for (row, &set) in chunk.set.iter().enumerate() {
-                let mut bits = set;
-                while bits != 0 {
-                    let mat = *values.next().unwrap();
-                    data[16 * row + bits.trailing_zeros() as usize] = mat;
-                    chunk.put += u16::from(mat != 0);
-                    bits &= bits - 1;
-                }
-            }
-            chunk.mats = Some(data);
-        }
-        Ok(chunk)
+            record.materials.iter().filter(|&&m| m != 0).count() as u16
+        };
+        Ok(EditChunk {
+            set: *record.rows,
+            mats: Materials::decode(&record.rows, &record.materials),
+            put,
+        })
     }
 }
 
@@ -111,9 +97,10 @@ impl EditLayer {
             }
             let region = key.map(|c| c.div_euclid(REGION_CHUNKS));
             let local = key.map(|c| c.rem_euclid(REGION_CHUNKS) as u8);
-            let mut materials = vec![chunk.one];
-            if chunk.mats.is_some() {
-                materials.clear();
+            let mut materials = Vec::new();
+            if let Some(one) = chunk.mats.uniform() {
+                materials.push(one);
+            } else {
                 for (row, &set) in chunk.set.iter().enumerate() {
                     let mut bits = set;
                     while bits != 0 {

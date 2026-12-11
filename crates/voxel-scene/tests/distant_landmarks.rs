@@ -276,6 +276,8 @@ fn stream_to_edit_sites(scene: &Scene, options: &OpenOptions, anchor: [f64; 3], 
 #[test]
 fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
     use voxel_scene::{Change, SimMode};
+    // Each site is a written mask and one material exception. Fit exactly one.
+    const ONE_PAGE: usize = 1024;
     let dir = std::env::temp_dir().join(format!("lv-paged-edits-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join("paged.scene.ron");
@@ -284,7 +286,7 @@ fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
     std::fs::write(&file, authored_scene(anchor, false).stack().layers()[0].text(Some(&registry))).unwrap();
     let open = || {
         let mut scene = Scene::read(&file, &registry, &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
-        scene.set_edit_page_budget(5000);
+        scene.set_edit_page_budget(ONE_PAGE);
         scene
     };
     let sites = [-1, 1].map(|sign| [sign * DISTANCE_M * 16, HEIGHT_M * 16, Z_M * 16]);
@@ -300,6 +302,18 @@ fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
     drop(first);
     let manifest = dir.join("paged.edits/shapes.ron");
     let original = std::fs::read(&manifest).unwrap();
+    {
+        let mut both = open();
+        both.set_edit_page_budget(5000);
+        both.edit_layer("edits").unwrap().read(|edits| {
+            for site in [sites[0], sites[1], sites[0]] {
+                assert_eq!(edits.get(site), Some(STONE));
+                assert_eq!(edits.get(next(site)), Some(0));
+            }
+            assert_eq!(edits.residency().page_loads, 2);
+            assert!(edits.residency().clean_bytes <= 2 * ONE_PAGE);
+        });
+    }
     let mut scene = open();
     let source = scene.edit_layer("edits").unwrap();
     source.read(|edits| {
@@ -316,7 +330,7 @@ fn clean_pages_evict_at_distant_sites_while_edits_undo_and_play_are_exact() {
             assert_eq!(edits.get(site), Some(STONE));
             assert_eq!(edits.get(next(site)), Some(0));
             let r = edits.residency();
-            assert!(r.clean_bytes > 0 && r.clean_bytes <= 5000);
+            assert!(r.clean_bytes > 0 && r.clean_bytes <= ONE_PAGE);
         }
         assert_eq!(edits.residency().page_loads, 3);
     });

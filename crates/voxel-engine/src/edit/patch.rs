@@ -59,42 +59,41 @@ impl EditLayer {
         let mut chunks = Vec::new();
         for key in self.chunk_keys_in(brush) {
             let origin = key.map(|k| k * CHUNK);
-            let cover = brush.cover(origin, origin.map(|x| x + CHUNK - 1));
-            if cover == Cover::None {
+            let Some((mask, _)) = brush.mask_in(origin) else {
+                continue;
+            };
+            let source = self.try_chunk(&key)?.expect("indexed edit chunk");
+            let mut rows = Vec::new();
+            for (row, (&bits, mask)) in source.set.iter().zip(mask).enumerate() {
+                let keep = bits & mask;
+                if keep != 0 {
+                    rows.push((row as u8, keep));
+                }
+            }
+            if rows.is_empty() {
                 continue;
             }
-            let source = self.try_chunk(&key)?.expect("indexed edit chunk");
-            let mut chunk = PatchChunk {
-                origin,
-                rows: Vec::new(),
-                materials: Vec::new(),
-            };
-            for (row, &bits) in source.set.iter().enumerate() {
-                let mut keep = 0;
-                let mut remaining = bits;
-                while remaining != 0 {
-                    let x = remaining.trailing_zeros() as usize;
-                    remaining &= remaining - 1;
-                    let p = [
-                        origin[0] + x as i64,
-                        origin[1] + (row % 16) as i64,
-                        origin[2] + (row / 16) as i64,
-                    ];
-                    if cover == Cover::All || brush.holds(p) {
-                        keep |= 1 << x;
-                        chunk.materials.push(source.mat(16 * row + x));
+            let mut materials = Vec::new();
+            if let Some(id) = source.mats.uniform() {
+                materials.push(id);
+            } else {
+                for &(row, mut bits) in &rows {
+                    while bits != 0 {
+                        materials.push(
+                            source.mat(16 * usize::from(row) + bits.trailing_zeros() as usize),
+                        );
+                        bits &= bits - 1;
                     }
                 }
-                if keep != 0 {
-                    chunk.rows.push((row as u8, keep));
+                if materials.iter().all(|m| *m == materials[0]) {
+                    materials = vec![materials[0]];
                 }
             }
-            if !chunk.rows.is_empty() {
-                if chunk.materials.iter().all(|m| *m == chunk.materials[0]) {
-                    chunk.materials.truncate(1);
-                }
-                chunks.push(chunk);
-            }
+            chunks.push(PatchChunk {
+                origin,
+                rows,
+                materials,
+            });
         }
         chunks.sort_unstable_by_key(|c| c.origin);
         let (lo, hi) = brush.bounds();
@@ -118,6 +117,90 @@ impl EditLayer {
         })
     }
 
+    fn clear_captured(&mut self, before: &EditPatch) -> Result<()> {
+        // The inverse already identifies every displaced cell. Reuse it so
+        // a round trip does not evaluate a sphere once per written voxel.
+        for chunk in &before.chunks {
+            let key = chunk.origin.map(|n| n.div_euclid(CHUNK));
+            if before
+                .brush
+                .cover(chunk.origin, chunk.origin.map(|x| x + (CHUNK - 1)))
+                == Cover::All
+            {
+                if self.remove_chunk(&key) {
+                    self.put_crossed(key, false);
+                }
+                self.unindex_chunk(key);
+                continue;
+            }
+            if !self.promote(&key) {
+                self.archive_status()?;
+            }
+            let current = self.chunks.get_mut(&key).expect("captured chunk");
+            let had = current.put != 0;
+            let mut count = 0;
+            for &(row, bits) in &chunk.rows {
+                current.set[usize::from(row)] &= !bits;
+                count += bits.count_ones() as u16;
+            }
+            current.put -= match chunk.materials.as_slice() {
+                [0] => 0,
+                [_] => count,
+                values => values.iter().filter(|&&m| m != 0).count() as u16,
+            };
+            let (lost, empty) = (had && current.put == 0, !current.any());
+            if lost {
+                self.put_crossed(key, false);
+            }
+            if empty {
+                self.chunks.remove(&key);
+                self.unindex_chunk(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_captured(&mut self, patch: &EditPatch) -> Result<()> {
+        for chunk in &patch.chunks {
+            let key = chunk.origin.map(|n| n.div_euclid(CHUNK));
+            let mut set = [0; 256];
+            let mut count = 0;
+            for &(row, bits) in &chunk.rows {
+                set[usize::from(row)] = bits;
+                count += bits.count_ones() as u16;
+            }
+            if let [mat] = chunk.materials.as_slice() {
+                self.paint_rows(key, set, count, *mat);
+                continue;
+            }
+            if !self.promote(&key) {
+                self.archive_status()?;
+            }
+            let Some(current) = self.chunks.get_mut(&key) else {
+                let put = chunk.materials.iter().filter(|&&m| m != 0).count() as u16;
+                let mats = super::Materials::decode(&set, &chunk.materials);
+                self.chunks
+                    .insert(key, Box::new(super::EditChunk { set, mats, put }));
+                self.index_chunk(key, put != 0);
+                continue;
+            };
+            let had = current.put != 0;
+            let mut values = chunk.materials.iter();
+            for &(row, mut bits) in &chunk.rows {
+                while bits != 0 {
+                    let x = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    current.write(usize::from(row), x, *values.next().unwrap());
+                }
+            }
+            let has = current.put != 0;
+            if had != has {
+                self.put_crossed(key, has);
+            }
+        }
+        self.archive_status()
+    }
+
     /// Restore sparse overrides and the original sequence of any shapes
     /// they had covered. Adjacent writes, even in the same chunk, survive.
     pub fn restore(&mut self, patch: &EditPatch) -> EditPatch {
@@ -127,23 +210,8 @@ impl EditLayer {
 
     pub fn try_restore(&mut self, patch: &EditPatch) -> Result<EditPatch> {
         let before = self.capture(patch.brush)?;
-        self.clear_overrides(patch.brush);
-        for chunk in &patch.chunks {
-            let mut index = 0;
-            for &(row, mut bits) in &chunk.rows {
-                while bits != 0 {
-                    let x = bits.trailing_zeros() as i64;
-                    bits &= bits - 1;
-                    let [ox, oy, oz] = chunk.origin;
-                    let mat = chunk.materials[if chunk.materials.len() == 1 { 0 } else { index }];
-                    self.set(
-                        [ox + x, oy + i64::from(row % 16), oz + i64::from(row / 16)],
-                        mat,
-                    );
-                    index += 1;
-                }
-            }
-        }
+        self.clear_captured(&before)?;
+        self.write_captured(patch)?;
         if patch.shapes != before.shapes {
             let next_seq = self.next_seq;
             let mut shapes = self.stored_shapes();
@@ -168,6 +236,45 @@ impl EditLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_strokes_restore_exact_sparse_rows_and_leave_neighbours_alone() {
+        let mut original = EditLayer::default();
+        // Both signs, including air and more than sixteen materials per chunk.
+        for z in -3i64..=5 {
+            for y in -5i64..=4 {
+                for x in -20i64..=20 {
+                    if (x + y + z) % 4 != 1 {
+                        original.set([x, y, z], (x + 7 * y + 13 * z).rem_euclid(21) as u8);
+                    }
+                }
+            }
+        }
+        for brush in [
+            Shape::Box {
+                lo: [-16, -1, -2],
+                hi: [17, 3, 5],
+            },
+            Shape::Ball {
+                c: [-2.5, 1.5, 0.5],
+                r: 12.,
+            },
+        ] {
+            let mut layer = EditLayer::from_records(&[], &original.stored_regions()).unwrap();
+            let undo = layer.capture(brush).unwrap();
+            layer.fill(brush, 0);
+            let outside = [19, 2, 4];
+            layer.set(outside, 255);
+            let later = layer.stored_regions();
+            let redo = layer.try_restore(&undo).unwrap();
+            let mut expected = EditLayer::from_records(&[], &original.stored_regions()).unwrap();
+            expected.set(outside, 255);
+            assert_eq!(layer.stored_regions(), expected.stored_regions());
+            assert_eq!(layer.put, expected.put);
+            assert_eq!(layer.try_restore(&redo).unwrap(), undo);
+            assert_eq!(layer.stored_regions(), later);
+        }
+    }
 
     #[test]
     fn restore_only_the_stroke_even_across_chunk_edges_and_a_capped_shape() {

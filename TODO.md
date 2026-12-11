@@ -125,7 +125,7 @@ that go with how threads fall.
 | Scene format | Authored scenes, edited terrain, places, simulation definitions, undo and walking checkpoints survive reopening | Runtime-spawned bodies and fluids in saved games |
 | Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows | Structural changes to branches and placed models on large layers |
 | Free placement | Arbitrary position, rotation, pivot and uniform scale. Saved models and edited landmarks affect the skyline at 409.6 km. | Reduce latency when transforming large or nested models |
-| Import and storage | VOX and OBJ/MTL import, named materials, averaged coarse levels, compressed models and paged region files | A mixed 1 m edit block still uses 4,608 bytes for masks and materials when decoded |
+| Import and storage | VOX and OBJ/MTL import, named materials, averaged coarse levels, compressed models, paged regions and compact edit palettes | Blocks with more than 16 materials still use 4,608 bytes for masks and materials |
 | Local lights | Point lights, emissive voxels, night and interior tests, incremental updates for one light among 100,000 | Moving-body shadows on terrain in reflections and through transparent materials |
 | Editor UI | Text, hierarchy, inspector, pointer picking, transform handles, asset browser, voxel brush and debug HUD | Maintain a 4 ms frame through continuous editing in a populated scene |
 | Characters | Animated voxel rigs, grounded controller, collision queries, moving-body reflections and shadows | Direct low-poly character meshes. Crowded water reflections exceed the GPU budget. |
@@ -170,6 +170,12 @@ that go with how threads fall.
    the worker reduced the 100,000-post upload p99 from 19.82 to 2.40 ms in
    the quieter run. With concurrent builds, the repeat went from 9.21 to
    7.51 ms. Both runs rebuilt the same 3,930 regions.
+   Edited 1 m blocks now use 512 bytes of mask and material payload for one
+   material with a single exception, 1,024 for two materials and 2,577 for
+   a palette of up to 16. In a 16,384-block test with two edits each, process
+   RSS dropped from 79 to 15 MiB. Capturing a 5 m cube, filling it, undoing
+   and redoing it took 0.95–1.02 ms p99 on the CPU, down from 38.5–38.6 ms.
+   [Edit storage and brush measurements](tools/measure/edit-storage.md).
    A grouped brush stroke, undo and redo restore the packed near/far trees
    and saved bytes. The editor can stamp directly on visible surfaces. A
    private window at +2,000 km X and −2,000 km Z saved and reopened a

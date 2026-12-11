@@ -62,7 +62,7 @@ impl EditLayer {
                             if written.is_some_and(|w| w != m) {
                                 return None;
                             }
-                            if chunk.mats.is_some()
+                            if chunk.mats.uniform().is_none()
                                 && (first[0] + 1..=last[0]).any(|x| chunk.mat(x + 16 * row) != m)
                             {
                                 return None;

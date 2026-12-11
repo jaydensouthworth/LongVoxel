@@ -80,11 +80,6 @@ struct ColdChunk {
     mixed: bool,
 }
 
-struct Page {
-    source: Arc<dyn EditPage>,
-    decoded_bytes: usize,
-}
-
 struct Resident {
     chunks: Vec<Arc<EditChunk>>,
     used: u64,
@@ -100,6 +95,8 @@ struct Cache {
     clock: u64,
     payload_read_bytes: u64,
     failures: BTreeMap<usize, String>,
+    // Adjacent queries into a page that cannot fit need only their own chunk.
+    last_oversize: Option<usize>,
 }
 
 impl Cache {
@@ -124,7 +121,7 @@ impl Cache {
 
 pub(super) struct Archive {
     entries: HashMap<[i64; 3], ColdChunk, Keyed>,
-    pages: Vec<Page>,
+    pages: Vec<Arc<dyn EditPage>>,
     packed: usize,
     file_bytes: u64,
     copied_file_bytes: u64,
@@ -184,37 +181,51 @@ impl Archive {
         if let Some(error) = cache.failures.get(&entry.page) {
             anyhow::bail!("{error}");
         }
-        let page = &self.pages[entry.page];
-        cache.loads += 1;
-        cache.payload_read_bytes += page.source.file_bytes() as u64;
-        let decode = || -> Result<Vec<ChunkRecord>> {
-            let records = page.source.try_records()?;
-            ensure!(entry.index < records.len(), "missing indexed edit chunk");
-            Ok(records)
-        };
-        let records = decode().inspect_err(|e| {
+        self.load(entry, &mut cache).inspect_err(|e| {
             log::error!("authored voxel page unavailable: {e:#}");
             cache.failures.insert(entry.page, format!("{e:#}"));
-        })?;
-        if page.decoded_bytes > self.budget {
-            return Ok(Arc::new(EditChunk::from_record(&records[entry.index])?));
+        })
+    }
+
+    fn load(&self, entry: &ColdChunk, cache: &mut Cache) -> Result<Arc<EditChunk>> {
+        let page = &self.pages[entry.page];
+        cache.loads += 1;
+        cache.payload_read_bytes += page.file_bytes() as u64;
+        let records = page.try_records()?;
+        ensure!(entry.index < records.len(), "missing indexed edit chunk");
+        // The index knows whether a page is mixed, but its palette sizes are
+        // only known on decode. Charge the retained arrays and Arc overhead.
+        let mut bytes = std::mem::size_of::<Resident>()
+            + records.len() * (std::mem::size_of::<EditChunk>() + 3 * std::mem::size_of::<usize>());
+        let requested = || EditChunk::from_record(&records[entry.index]).map(Arc::new);
+        if bytes > self.budget || cache.last_oversize == Some(entry.page) {
+            return requested();
         }
-        cache.shrink(self.budget - page.decoded_bytes);
-        let chunks = records
-            .iter()
-            .map(|r| EditChunk::from_record(r).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
+        let mut chunks = Vec::with_capacity(records.len());
+        for record in &records {
+            let chunk = EditChunk::from_record(record)?;
+            bytes += chunk.mats.heap_bytes();
+            chunks.push(Arc::new(chunk));
+            if bytes > self.budget {
+                cache.last_oversize = Some(entry.page);
+                return match chunks.get(entry.index) {
+                    Some(ready) => Ok(ready.clone()),
+                    None => requested(),
+                };
+            }
+        }
+        cache.shrink(self.budget - bytes);
         let result = chunks[entry.index].clone();
         cache.clock += 1;
         let used = cache.clock;
-        cache.bytes += page.decoded_bytes;
+        cache.bytes += bytes;
         cache.recent.insert(used, entry.page);
         cache.pages.insert(
             entry.page,
             Resident {
                 chunks,
                 used,
-                bytes: page.decoded_bytes,
+                bytes,
             },
         );
         Ok(result)
@@ -245,13 +256,10 @@ impl EditLayer {
         for page in &old.pages {
             // A deleted material may have survived only in a removed chunk.
             // Full export can then check the exact set of live materials.
-            let Some(source) = page.source.rebind(ids) else {
+            let Some(source) = page.rebind(ids) else {
                 return Ok(None);
             };
-            archive.pages.push(Page {
-                source,
-                decoded_bytes: page.decoded_bytes,
-            });
+            archive.pages.push(source);
         }
         archive.entries = old.entries.clone();
         for entry in archive.entries.values_mut() {
@@ -267,20 +275,32 @@ impl EditLayer {
         result.index = self.index.clone();
         result.put = self.put.clone();
         for (key, old_chunk) in &self.chunks {
-            let mut chunk = old_chunk.clone();
-            if let Some(mats) = &mut chunk.mats {
-                for (row, mask) in chunk.set.iter().enumerate() {
+            let mats = if let Some(one) = old_chunk.mats.uniform() {
+                Materials::Uniform(id(one)?)
+            } else {
+                // Only written cells require a mapping. A brush can remove
+                // the last use of a material while its palette entry remains.
+                let mut next = None;
+                for (row, mask) in old_chunk.set.iter().enumerate() {
                     let mut bits = *mask;
                     while bits != 0 {
-                        let m = &mut mats[row * 16 + bits.trailing_zeros() as usize];
-                        *m = id(*m)?;
+                        let i = row * 16 + bits.trailing_zeros() as usize;
+                        let mapped = id(old_chunk.mat(i))?;
+                        next.get_or_insert(Materials::Uniform(mapped))
+                            .set(i, mapped);
                         bits &= bits - 1;
                     }
                 }
-            } else {
-                chunk.one = id(chunk.one)?;
-            }
-            result.chunks.insert(*key, chunk);
+                next.context("empty writable chunk")?
+            };
+            result.chunks.insert(
+                *key,
+                Box::new(EditChunk {
+                    set: old_chunk.set,
+                    mats,
+                    put: old_chunk.put,
+                }),
+            );
         }
         result.archive = Some(Box::new(archive));
         Ok(Some(result))
@@ -294,6 +314,7 @@ impl EditLayer {
             .get_or_insert_with(|| Box::new(Archive::new(bytes)));
         archive.budget = bytes;
         let cache = archive.cache.get_mut().unwrap();
+        cache.last_oversize = None;
         cache.shrink(bytes);
     }
 
@@ -413,14 +434,7 @@ impl EditLayer {
         archive.file_bytes += page.file_bytes() as u64;
         archive.copied_file_bytes += page.copied_file_bytes() as u64;
         archive.open_read_bytes += open_read_bytes;
-        let decoded_bytes = records.len()
-            * (std::mem::size_of::<EditChunk>() + 3 * std::mem::size_of::<usize>())
-            + records.iter().filter(|r| r.mixed).count() * 4096
-            + std::mem::size_of::<Resident>();
-        archive.pages.push(Page {
-            source: page,
-            decoded_bytes,
-        });
+        archive.pages.push(page);
         Ok(())
     }
 

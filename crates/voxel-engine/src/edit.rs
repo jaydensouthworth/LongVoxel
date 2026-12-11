@@ -16,10 +16,13 @@
 //! filled.
 
 pub mod archive;
+mod materials;
+use materials::Materials;
 mod residency;
 pub use residency::{ChunkSummary, EditPage, EditResidency};
 mod patch;
 pub use patch::EditPatch;
+mod paint;
 mod far;
 pub use far::{EditGrid, FarEdits};
 
@@ -171,12 +174,8 @@ const KEPT_AS_SHAPE: f64 = 81.0 * 81.0 * 81.0;
 struct EditChunk {
     /// Which voxels are changed: row `y + 16 z`, bit `x`.
     set: [u16; 256],
-    /// What every changed voxel is now (0: nothing), while they are all
-    /// the same - as those of a pit, or of a tree taken away, are: a
-    /// ninth of the room.
-    one: u8,
-    /// What each is, `x + 16 (y + 16 z)`, once they differ.
-    mats: Option<Box<[u8; 4096]>>,
+    /// Only written cells are significant. Values are indexed X first.
+    mats: Materials,
     /// How many of the changed voxels are something (not taken away):
     /// see [`EditLayer::put`].
     put: u16,
@@ -185,10 +184,7 @@ struct EditChunk {
 impl EditChunk {
     #[inline]
     fn mat(&self, i: usize) -> u8 {
-        match &self.mats {
-            Some(m) => m[i],
-            None => self.one,
-        }
+        self.mats.get(i)
     }
 
     fn any(&self) -> bool {
@@ -354,7 +350,6 @@ impl EditLayer {
         self.index[0].is_empty() && self.op_bounds.is_none()
     }
 
-    /// Make the voxel at `p` be `mat` (0: nothing).
     /// The chunk `key` has come to hold a voxel that was put in, or has
     /// lost its last: every block it is in is told.
     fn put_crossed(&mut self, key: [i64; 3], has: bool) {
@@ -492,39 +487,23 @@ impl EditLayer {
         None
     }
 
+    /// Make the voxel at `p` be `mat` (0: nothing).
     pub fn set(&mut self, p: [i64; 3], mat: u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));
-        let l = p.map(|v| v.rem_euclid(CHUNK) as usize);
-        if !self.promote(&key) { return; }
-        let chunk = self
-            .chunks
-            .entry(key)
-            .or_insert_with(|| Box::new(EditChunk { set: [0; 256], one: mat, mats: None, put: 0 }));
-        let at = l[0] + 16 * (l[1] + 16 * l[2]);
-        let was_put = (chunk.set[l[1] + 16 * l[2]] >> l[0]) & 1 != 0 && chunk.mat(at) != 0;
-        if chunk.mats.is_none() && chunk.one != mat {
-            if chunk.any() {
-                chunk.mats = Some(Box::new([chunk.one; 4096]));
-            } else {
-                chunk.one = mat;
-            }
-        }
-        chunk.set[l[1] + 16 * l[2]] |= 1 << l[0];
-        if let Some(m) = chunk.mats.as_mut() {
-            m[at] = mat;
-        }
+        let [x, y, z] = p.map(|v| v.rem_euclid(CHUNK) as usize);
+        if self.archive.is_some() && !self.promote(&key) { return; }
+        let row = y + 16 * z;
+        let Some(chunk) = self.chunks.get_mut(&key) else {
+            let mut set = [0; 256];
+            set[row] = 1 << x;
+            self.insert_paint(key, set, 1, mat);
+            return;
+        };
         let had = chunk.put > 0;
-        chunk.put = chunk.put + (mat != 0) as u16 - was_put as u16;
+        chunk.write(row, x, mat);
         let has = chunk.put > 0;
         if had != has {
             self.put_crossed(key, has);
-        }
-        let mut k = key;
-        for level in self.index.iter_mut() {
-            if !level.insert(k) {
-                break; // (and so every block above it is noted already)
-            }
-            k = k.map(|v| v.div_euclid(4));
         }
     }
 
@@ -816,15 +795,7 @@ impl EditLayer {
     pub fn fill(&mut self, shape: Shape, mat: u8) -> ([i64; 3], [i64; 3]) {
         let (lo, hi) = shape.bounds();
         if shape.box_voxels() <= KEPT_AS_SHAPE {
-            for z in lo[2]..=hi[2] {
-                for y in lo[1]..=hi[1] {
-                    for x in lo[0]..=hi[0] {
-                        if shape.holds([x, y, z]) {
-                            self.set([x, y, z], mat);
-                        }
-                    }
-                }
-            }
+            self.paint(shape, lo, hi, mat);
             return (lo, hi);
         }
         self.clear_overrides(shape);
@@ -1047,7 +1018,7 @@ impl EditLayer {
     pub fn size(&self) -> (usize, usize, usize) {
         (
             self.index[0].len(),
-            self.chunks.values().filter(|c| c.mats.is_some()).count() + self.archive.as_ref().map_or(0, |a| a.mixed()),
+            self.chunks.values().filter(|c| c.mats.uniform().is_none()).count() + self.archive.as_ref().map_or(0, |a| a.mixed()),
             self.ops.iter().filter(|o| !o.dead).count(),
         )
     }
