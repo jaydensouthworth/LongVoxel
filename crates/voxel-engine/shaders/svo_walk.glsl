@@ -46,7 +46,20 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
     float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
     float t = max(max(t0, 0.0), tStart);
+#if defined(PRIMARY_TRACE) && !defined(SWAY_PASS) && !defined(SVO_WALK_CLEAR)
+    // Descending a level cannot cross a distance limit or enter a known
+    // empty interval. Check these only on entry and after a forward step.
+    // Keep the separate sway and secondary shader variants unchanged.
+#define PRIMARY_STEP_LIMITS
+    if (t1 <= t || t > tLimit) return h;
+    if (t > tGap0) {
+        t = max(t, tGap1);
+        tGap0 = 1e30;
+        if (t1 <= t || t > tLimit) return h;
+    }
+#else
     if (t1 <= t) return h;
+#endif
 
     // mirrored: every axis the ray climbs is turned round
     bvec3 flip = greaterThan(rdz, vec3(0.0));
@@ -89,6 +102,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     for (uint iter = 0u; iter < 2048u; iter++) {
 #endif
         h.iters = iter + 1u;
+#ifndef PRIMARY_STEP_LIMITS
         if (t > tLimit) return h; // caller continues in a coarser tree
         if (t > tGap0) {
             // the known-empty stretch: start again beyond it
@@ -101,6 +115,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             nodeIdx = rootIdx;
             node = readNode(nodeIdx);
         }
+#endif
 #if defined(PRIMARY_TRACE) && !defined(SVO_WALK_CLEAR)
         // Both kinds of cell use the same address within their 4³ parent.
         // The octant has the three high bits of that address. Bit five
@@ -236,6 +251,22 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         stepped = true;
 #endif
         if (any(lessThan(ip, ivec3(0)))) return h; // out of the tree
+#ifdef PRIMARY_STEP_LIMITS
+        if (t > tLimit) return h;
+        if (t > tGap0) {
+            // Restart from the root beyond the empty interval. The stack
+            // for the old position cannot tell us which ancestors to pop.
+            t = max(t, tGap1);
+            tGap0 = 1e30;
+            if (t1 <= t || t > tLimit) return h;
+            ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
+            e = rootExp;
+            oct = false;
+            nodeIdx = rootIdx;
+            node = readNode(nodeIdx);
+            continue;
+        }
+#endif
         // the highest address bit that changed: the level of the cell
         // the ray is in now
         ivec3 df = ip ^ cminI;
@@ -338,3 +369,4 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 }
 
 #undef ANCESTOR
+#undef PRIMARY_STEP_LIMITS

@@ -333,3 +333,31 @@ rate on 92% and 94% of frames, with the rest at eighth. Full and quarter
 remain over budget. The full-rate p99.9 interval reached 11.47–15.12 ms
 in the controls and 13.08–14.97 ms in the trials. The large spikes
 seen in the preceding series persist.
+
+### Check the ray distance only when it changes
+
+The primary ray checks its distance limit and the known empty interval
+at entry and after advancing to the next cell. Descents change the
+tree level while the ray stays at the same distance. The separate wind
+shader, lighting and secondary rays keep their previous paths.
+
+The same [isolated timing run](#isolated-gpu-timing) gave the following
+results in milliseconds on the 2080 SUPER. Both builds used the smaller
+scheduling groups. Baseline and trial order are shown in the table.
+
+| Rate | Distance check | Trace median | Trace p99 | GPU passes median | GPU passes p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full | Each iteration | 3.950 | 5.974 | 5.126 | 7.159 |
+| Full | On advance | 3.895 | 5.573 | 5.070 | 7.115 |
+| Full | On advance | 3.895 | 5.611 | 5.073 | 7.119 |
+| Full | Each iteration | 3.957 | 5.982 | 5.131 | 7.189 |
+| Quarter | On advance | 1.391 | 2.158 | 2.281 | 3.467 |
+| Quarter | Each iteration | 1.414 | 2.170 | 2.304 | 3.469 |
+| Quarter | Each iteration | 1.415 | 2.167 | 2.306 | 3.474 |
+| Quarter | On advance | 1.391 | 2.147 | 2.281 | 3.469 |
+
+All 19 [geometry and albedo comparisons](#image-checks) matched byte
+for byte. Independent compilation of the production primary and wind
+shaders reproduced the profiled binaries. This saves around 0.06 ms
+median at full rate. The quarter GPU p99 was effectively unchanged.
+Windowed presentation and streaming can still put a frame over 4 ms.
