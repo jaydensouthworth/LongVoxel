@@ -39,7 +39,7 @@ fn walking_action(action: Action) -> bool {
 
 // This host owns player input and character state. Other games can use the
 // same clock/physics checkpoint APIs with their own registered state.
-fn save_basis(scene: &Scene) -> Result<u64> {
+fn save_basis(scene: &Scene, saved: Option<u64>) -> Result<u64> {
     for part in scene.sim_parts() {
         ensure!(
             part == "physics",
@@ -63,7 +63,7 @@ fn save_basis(scene: &Scene) -> Result<u64> {
             }
         }
     }
-    scene.game_save_basis()
+    scene.check_game_save_basis(saved)
 }
 
 #[derive(Deserialize)]
@@ -86,7 +86,7 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
     let fps = args.game_fps;
     ensure!(fps > 0, "game presentation rate must be positive");
     let basis = if args.game_save.is_some() || saved.is_some() {
-        Some(save_basis(&scene)?)
+        Some(save_basis(&scene, saved.as_ref().map(|slot| slot.basis))?)
     } else {
         None
     };
@@ -105,10 +105,6 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
         .or_else(|| saved.as_ref().map(|s| s.remaining_ms))
         .context("missing game run")?;
     if let Some(slot) = &saved {
-        ensure!(
-            Some(slot.basis) == basis,
-            "save and authored scene differ, including layers, models or overrides"
-        );
         ensure!(
             slot.physics.is_some() == scene.simulates(),
             "save and scene have different physics"
