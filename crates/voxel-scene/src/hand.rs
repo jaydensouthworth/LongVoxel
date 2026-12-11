@@ -53,6 +53,7 @@ struct Assets {
 }
 
 pub(crate) struct Plan {
+    moved_only: bool,
     assets: Assets,
     instances: BTreeMap<u64, Instance>,
 }
@@ -133,10 +134,19 @@ impl Hand {
 
     /// Resolve and validate the entire next state before touching any source.
     pub fn prepare(&self, stage: &Stage, reg: &Registry, build: &Build, voxel_m: f64) -> Result<Plan> {
-        let mut assets = self.assets.clone();
+        self.prepare_rows(stage, reg, build, voxel_m, None)
+    }
+
+    pub fn prepare_rows(&self, stage: &Stage, reg: &Registry, build: &Build, voxel_m: f64, moved: Option<&[usize]>) -> Result<Plan> {
+        let rows: Box<dyn Iterator<Item = usize> + '_> = match moved {
+            Some(rows) => Box::new(rows.iter().copied()),
+            None => Box::new(0..stage.entities.len()),
+        };
+        let mut assets = Assets::default();
         let mut instances = BTreeMap::new();
         let mut named = HashMap::new();
-        for (row, entity) in stage.entities.iter().enumerate() {
+        for row in rows {
+            let entity = &stage.entities[row];
             if !stage.in_use[row] {
                 continue;
             }
@@ -174,7 +184,7 @@ impl Hand {
                 None => {
                     let (from, member) = model_member(stage, &part.model)?;
                     let key = Asset { name: Arc::from(part.model.as_str()), from: Arc::from(ron::to_string(&from)?) };
-                    if !assets.original.contains_key(&key) {
+                    if !self.assets.original.contains_key(&key) && !assets.original.contains_key(&key) {
                         let mut set = from.resolve(reg, build)?;
                         let index = match member {
                             Some(member) => set
@@ -198,10 +208,10 @@ impl Hand {
                 }
             };
             let variant = Variant { asset: asset.clone(), turn, scale: pose.scale.to_bits() };
-            let model = match assets.turned.get(&variant) {
+            let model = match self.assets.turned.get(&variant).or_else(|| assets.turned.get(&variant)) {
                 Some(model) => model,
                 None => {
-                    let base = &assets.original[asset];
+                    let base = self.assets.original.get(asset).unwrap_or_else(|| &assets.original[asset]);
                     let model = if variant.turn == Turn::Axis(AxisRotation::IDENTITY) && pose.scale == 1. {
                         base.clone()
                     } else {
@@ -224,35 +234,36 @@ impl Hand {
             }
             instances.insert(stage.id(row).0, Instance { layer, variant, corner, bounds: VoxelBox { lo: corner, hi } });
         }
-        Ok(Plan { assets, instances })
+        Ok(Plan { moved_only: moved.is_some(), assets, instances })
     }
 
     /// The plan has already checked slots, coordinates, model blocks, and IDs.
-    pub fn publish(&mut self, mut plan: Plan) -> Vec<VoxelBox> {
-        let mut changed = vec![];
-        let same_model = |a: &Instance, b: &Instance| a.layer == b.layer && a.variant == b.variant;
-        for (&id, before) in &self.instances {
-            if plan.instances.get(&id).is_none_or(|next| !same_model(before, next)) {
-                changed.push(self.layers[before.layer].1.remove(id).expect("existing list entity"));
+    pub fn publish(&mut self, plan: Plan) -> Vec<VoxelBox> {
+        let mut changed = Vec::new();
+        self.assets.original.extend(plan.assets.original);
+        self.assets.turned.extend(plan.assets.turned);
+        let mut remove = Vec::new();
+        if !plan.moved_only {
+            remove.extend(self.instances.keys().copied().filter(|id| !plan.instances.contains_key(id)));
+        }
+        for (&id, next) in &plan.instances {
+            if self.instances.get(&id).is_some_and(|old| old.layer != next.layer) {
+                remove.push(id);
             }
         }
-        let used: HashSet<_> = plan.instances.values().map(|next| (next.layer, &next.variant)).collect();
-        self.slots.retain(|(layer, model), &mut slot| {
-            if used.contains(&(*layer, model)) {
-                return true;
-            }
-            self.unused_slots[*layer].push(slot);
-            false
-        });
-        for (&id, next) in &plan.instances {
+        let mut released = HashSet::new();
+        for id in remove {
+            let before = self.instances.remove(&id).expect("existing list entity");
+            changed.push(self.layers[before.layer].1.remove(id).expect("existing list entity"));
+            self.release_slot(before.layer, before.variant, &mut released);
+        }
+        for (id, next) in plan.instances {
             let before = self.instances.get(&id);
-            if Some(next) == before {
-                continue;
-            }
+            if Some(&next) == before { continue; }
             let list = &self.layers[next.layer].1;
             let key = (next.layer, next.variant.clone());
             let slot = *self.slots.entry(key).or_insert_with(|| {
-                let model = plan.assets.turned[&next.variant].clone();
+                let model = self.assets.turned[&next.variant].clone();
                 if let Some(free) = self.unused_slots[next.layer].pop() {
                     list.replace_unused_model(free, model).expect("unused validated model slot");
                     free
@@ -261,20 +272,38 @@ impl Hand {
                 }
             });
             let placement = Placement { model: slot, origin: next.corner };
-            if before.is_some_and(|old| same_model(old, next)) {
+            if let Some(before) = before {
                 let (old, new) = list.move_to(id, placement).expect("validated placement");
                 changed.extend([old, new]);
+                if before.variant != next.variant {
+                    self.release_slot(before.layer, before.variant.clone(), &mut released);
+                }
             } else {
                 changed.push(list.insert(id, placement).expect("validated new placement"));
             }
+            self.instances.insert(id, next);
         }
-        let live: HashSet<_> = used.iter().map(|(_, variant)| *variant).collect();
-        let originals: HashSet<_> = live.iter().map(|variant| &variant.asset).collect();
-        plan.assets.turned.retain(|v, _| live.contains(v));
-        plan.assets.original.retain(|a, _| originals.contains(a));
-        self.assets = plan.assets;
-        self.instances = plan.instances;
+        for v in released {
+            if !(0..self.layers.len()).any(|i| self.slots.contains_key(&(i,v.clone()))) {
+                self.assets.turned.remove(&v);
+            }
+        }
+        // Moving a pose cannot change its original asset.
+        if !plan.moved_only {
+            let originals: HashSet<_> = self.slots.keys().map(|(_,v)| &v.asset).collect();
+            self.assets.original.retain(|asset, _| originals.contains(asset));
+        }
         changed
+    }
+
+    fn release_slot(&mut self, layer: usize, variant: Variant, released: &mut HashSet<Variant>) {
+        let key = (layer, variant);
+        let slot = self.slots[&key];
+        if !self.layers[layer].1.uses_model(slot) {
+            self.slots.remove(&key);
+            self.unused_slots[layer].push(slot);
+            released.insert(key.1);
+        }
     }
 
     pub fn pick(&self, voxel: [i64; 3]) -> Option<PlacedHit> {
@@ -300,6 +329,13 @@ impl Hand {
     }
 }
 
+pub(crate) fn check_pose(pose: crate::world::WorldTransform, name: &str) -> Result<()> {
+    ensure!(pose.at.iter().all(|v| v.is_finite()) && pose.rot.is_finite()
+        && pose.rot.length_squared() > 0. && pose.scale.is_finite() && pose.scale > 0.,
+        "invalid transform on Placed {name:?}");
+    Ok(())
+}
+
 /// Validate authored references on scene open, before any generator runs.
 pub(crate) fn validate(stage: &Stage, registry: &Registry) -> Result<BTreeSet<Id>> {
     let layers: BTreeSet<_> = stage
@@ -319,16 +355,7 @@ pub(crate) fn validate(stage: &Stage, registry: &Registry) -> Result<BTreeSet<Id
             continue;
         }
         ensure!(layers.contains(part.layer.as_str()), "Placed {:?} names missing list layer {:?}", entity.id.0, part.layer);
-        let pose = stage.placed(row);
-        ensure!(
-            pose.at.iter().all(|v| v.is_finite())
-                && pose.rot.is_finite()
-                && pose.rot.length_squared() > 0.
-                && pose.scale > 0.
-                && pose.scale.is_finite(),
-            "invalid transform on Placed {:?}",
-            entity.id.0
-        );
+        check_pose(stage.placed(row), &entity.id.0)?;
         if checked_models.insert(part.model.clone()) {
             let (from, _) = model_member(stage, &part.model)?;
             match from {

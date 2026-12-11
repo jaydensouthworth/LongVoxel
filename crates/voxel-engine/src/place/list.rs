@@ -114,6 +114,11 @@ impl ListLayer {
         Ok(slot)
     }
 
+    /// Does any authored entity in this layer still use this model slot?
+    pub fn uses_model(&self, slot: u32) -> bool {
+        self.index.read().unwrap().users.contains_key(&slot)
+    }
+
     /// Reuse a slot released by all its placements, for example when a tool
     /// previews a succession of nearby rotations of a single object.
     pub fn replace_unused_model(&self, slot: u32, model: Arc<VoxelModel>) -> Result<()> {
