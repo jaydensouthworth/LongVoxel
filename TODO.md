@@ -129,7 +129,13 @@ that go with how threads fall.
    persist in scene RON. Authored voxel layers save shape records and sparse
    256 m region packs with independently compressed 16 m sub-blocks. Loading
    resolves materials by name. Streaming edit regions within a memory budget,
-   game-state saves and large-scene edit latency remain open. A grouped brush
+   game-state saves and the cost of structural changes to large layers remain open.
+   In a 100,000-row yard, moving a placed asset or a lantern on its parent now
+   updates the affected bounds, picker and emitters. Across 1,000 drag steps,
+   authored changes took 17.00 µs p99 and transient previews took 15.12 µs p99.
+   These times cover the scene change on the CPU. The initial streamed upload
+   in the same 100,000-post scene reached 19.82 ms p99 on the rendering thread.
+   A grouped brush
    stroke, undo and redo restore the packed near/far trees and saved bytes.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
@@ -153,7 +159,8 @@ that go with how threads fall.
    entity IDs on arrival. A second Vulkan comparison opens two RON-authored
    facades assembled from a shared file model. At 204.8 km they change
    16 pixels east and 15 west in the same 1440p view. Live placement
-   replay and its shading are under test.
+   replay matches a fresh build’s packed material, colour and normal data
+   on the yard, including the 100,000-placement case.
    The six-kilometre wall test exercises detailed-tree LOD. Alpine's moving
    detailed window is 65.536 km wide and its far window is 4,194.304 km
    wide. These are window dimensions. The measured sight distance is from
@@ -163,11 +170,18 @@ that go with how threads fall.
    124 bytes as an LVM. The test checks the material of every input and
    near cell, the packed far silhouette, and the selectable placed entity.
    Reproduce it with [the yard import recipe](assets/scenes/yard-import/README.md).
-   Mesh voxelisation, direct rendering of low-poly characters and broader
-   imported-asset memory and LOD measurements remain open.
-4. **Local lights.** Extend the lighting cache to torches and emissive
-   voxels. Verify interiors, caves and night. The yard lantern currently
-   carries a Light row and draws embers.
+   The same import command now accepts OBJ/MTL meshes. An asymmetric buttress
+   with a concave opening and sloped timber occupies 170 bytes as an LVM.
+   The yard test checks its material mapping, far representation and entity
+   picking after rotation. See [the OBJ recipe](assets/scenes/yard-mesh/README.md).
+   Direct rendering of low-poly characters and broader imported-asset memory
+   and LOD measurements remain open.
+4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
+   The Vulkan room test checks two receivers with independent blockers, a third
+   receiver in the clear, cutoff radius and switching the lamp off. Results
+   repeat with the room translated to world X = −2,000 km and
+   Z = +3,000 km. Emissive materials, cave and night scenes,
+   moving-body shadows and full-scene frame times with many lamps remain open.
 5. **UI and picking.** Build text, HUD, gizmos, debug drawing and selection
    from the editor's pointer. Measure the UI on the fullscreen flight
    against the same 250 fps minimum at the 1% low.
@@ -193,6 +207,9 @@ navigation and graphics settings.
   Fixed eighth measured 274 and 272 fps (3.652 and 3.671 ms).
   The 12 s flight, frame counts and GPU timings are in
   [the measurement protocol](tools/measure/README.md#alpine-fullscreen-frame-time-profile).
+  The later eight-second quarter-rate control runs measured 225 and 224 fps
+  with effects, streaming and simulation enabled. Disabling all three gave
+  251 fps. [Fullscreen timings](tools/measure/README.md#fullscreen-present-stage-control).
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made
