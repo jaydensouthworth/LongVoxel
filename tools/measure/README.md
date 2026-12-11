@@ -497,6 +497,25 @@ with no Vulkan validation errors. Gamescope screenshots from the same
 stationary 640×360 yard material view differed by 0.060 levels per RGB
 channel on average and at most four levels out of 255.
 
+### Native desktop frame times after the presentation change
+
+These four 12-second fullscreen **Play** flights used the same two verified
+release executables as the private Gamescope series, on the same machine.
+Alpine streamed during the flight with simulation and effects enabled,
+fixed-quarter rays and five MAILBOX images at 2560×1440. The desktop
+monitor ran at 165 Hz. The clock measures engine frame intervals.
+
+| Release | Frames | Mean fps | 1% low fps | Wall p99 ms | GPU passes p99 ms | Draws with present or submit ≥1.5 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline 1 | 3,503 | 291.82 | 236.22 | 4.2334 | 3.44 | 21 |
+| Changed 1 | 3,484 | 290.20 | 237.85 | 4.2043 | 3.46 | 17 |
+| Changed 2 | 3,481 | 290.01 | 230.44 | 4.3396 | 3.47 | 17 |
+| Baseline 2 | 3,485 | 290.29 | 226.87 | 4.4079 | 3.47 | 22 |
+
+In the first baseline flight the 21 long calls occurred every 170 or
+171 draws. In the first changed flight all 17 occurred every 204 or
+205 draws. Both changed flights remained above the 4.00 ms wall budget.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
