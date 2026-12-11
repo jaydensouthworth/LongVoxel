@@ -395,6 +395,10 @@ impl Live {
         self.editor_frame.as_ref().map_or(0, |(frame, _)| Arc::as_ptr(frame) as usize)
     }
 
+    pub fn editor_body_frame(&self) -> Option<(&Arc<voxel_sim::runner::Snapshot>, f32)> {
+        self.editor_frame.as_ref().map(|(snapshot, alpha)| (snapshot, *alpha))
+    }
+
     pub fn pick_editor_body(
         &self,
         from: DVec3,

@@ -107,6 +107,10 @@ Point at a world surface and click once per stamp. The mint outline shows the ad
 
 **Ctrl+Z** reverses one click, **Ctrl+Y** reapplies it, and **Ctrl+S** writes the edited voxel stores. **B** or **Esc** closes the brush. The editor keeps brush history alongside entity edits.
 
+The viewport computes moving brush previews on a single background worker. The outline appears when the exact result for the current pointer is ready. Clicking a completed outline reuses its terrain hit after checking current edits and occluders. Clicking before it appears resolves that ray immediately.
+
+To measure moving-pointer costs on the authored Alpine scene, run `cargo test --release -p voxel-app --bin voxel alpine_hover_latency -- --ignored --nocapture`. It compares 80 directions at spawn and 800 m above it, checking the exact result against a synchronous surface query. It reports UI submission and collection time, preview latency and the cached press time separately.
+
 ## Camera lenses and preview
 
 Select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.
