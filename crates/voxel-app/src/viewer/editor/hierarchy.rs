@@ -348,7 +348,7 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return Ok(false);
         };
-        if !matches!(b.page, Page::Children { .. }) {
+        if code == KeyCode::F11 || !matches!(b.page, Page::Children { .. }) {
             return Ok(false);
         }
         if code == KeyCode::KeyF && mods.control_key() {
@@ -424,8 +424,11 @@ impl Editor {
         code: KeyCode,
         mods: ModifiersState,
     ) -> bool {
-        if !self.active || !mods.is_empty() {
+        if !self.active {
             return false;
+        }
+        if !mods.is_empty() {
+            return self.browser.is_some() && !mods.control_key();
         }
         match code {
             KeyCode::KeyH => {
@@ -646,6 +649,8 @@ mod tests {
             .source
             .contains("yard.scene.ron"));
         assert_eq!(field(&editor, "intensity"), "21.0");
+        assert!(editor.browse_key(&scene, KeyCode::ArrowDown, ModifiersState::SHIFT));
+        assert!(!editor.browse_key(&scene, KeyCode::KeyS, ModifiersState::CONTROL));
         let lamp = Target::Entity(IdText("lantern".into()));
         let undo = scene.apply(Change::Set {
             target: lamp,
