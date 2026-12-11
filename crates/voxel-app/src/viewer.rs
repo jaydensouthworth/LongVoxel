@@ -2167,6 +2167,7 @@ impl ApplicationHandler for App {
                     if button == winit::event::MouseButton::Left {
                         if let (Some(swap), Some(renderer)) = (&self.swap, &self.renderer) {
                             let shown = shown_area(renderer.width, renderer.height, swap.extent);
+                            self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
                             if let Some(action) = self.editor.graphics_click(shown) { self.graphics_action(action); }
                         }
                     }
