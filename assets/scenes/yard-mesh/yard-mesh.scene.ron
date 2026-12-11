@@ -5,6 +5,7 @@
     role: Scene,
     layers: [File("../yard/yard.scene.ron")],
     defs: { "model": { "yard:buttress": (from: File("models/buttress.lvm")) } },
+    over: (defs: { "world": { "main": (far: Some((voxel_m: 0.25, depth: 7))) } }),
     entities: [
         (id: "imported.buttress", name: "stone buttress with timber coping", parts: {
             "Placed": (model: "yard:buttress", layer: "props"),

@@ -306,6 +306,10 @@ impl Hand {
         }
     }
 
+    pub(crate) fn selected_bounds(&self, id: Id) -> Option<VoxelBox> {
+        self.instances.get(&id.0).map(|item| item.bounds)
+    }
+
     pub fn pick(&self, voxel: [i64; 3]) -> Option<PlacedHit> {
         for pick in self.pick_order.iter().rev() {
             match pick {
@@ -396,9 +400,33 @@ fn model_member<'a>(stage: &Stage, name: &'a str) -> Result<(ModelRef, Option<&'
 impl crate::Scene {
     /// Cast a click ray through the live true-voxel world. Terrain and writes
     /// occlude an authored object. Input position and reach are in metres.
-    pub fn pick_placed(&self, from: [f64; 3], dir: [f64; 3], reach_m: f64) -> Result<Option<PlacedHit>> {
-        let direction = glam::DVec3::from_array(dir).try_normalize().context("invalid picking direction")?.to_array();
-        ensure!(reach_m.is_finite() && reach_m >= 0. && from.iter().all(|v| v.is_finite()), "invalid picking ray");
+    pub fn pick_placed(
+        &self,
+        from: [f64; 3],
+        dir: [f64; 3],
+        reach_m: f64,
+    ) -> Result<Option<PlacedHit>> {
+        Ok(self
+            .pick_world(from, dir, reach_m)?
+            .and_then(|(_, owner)| owner))
+    }
+
+    /// Distance to the first occupied voxel in metres, and its authored owner when present.
+    /// An unowned terrain or edit hit can occlude a selectable simulation body.
+    pub fn pick_world(
+        &self,
+        from: [f64; 3],
+        dir: [f64; 3],
+        reach_m: f64,
+    ) -> Result<Option<(f64, Option<PlacedHit>)>> {
+        let direction = glam::DVec3::from_array(dir)
+            .try_normalize()
+            .context("invalid picking direction")?
+            .to_array();
+        ensure!(
+            reach_m.is_finite() && reach_m >= 0. && from.iter().all(|v| v.is_finite()),
+            "invalid picking ray"
+        );
         let voxel_m = self.stage().world()?.voxel_m;
         let start = from.map(|m| m / voxel_m);
         let reach = reach_m / voxel_m;
@@ -426,6 +454,7 @@ impl crate::Scene {
         // Cache the current 4x4x4 block across consecutive fine voxel visits.
         let mut block = None;
         let mut mask = 0;
+        let mut distance = 0.;
         loop {
             let low = voxel.map(|n| n.div_euclid(4) * 4);
             if block != Some(low) {
@@ -435,12 +464,13 @@ impl crate::Scene {
             }
             let bit = voxel[0].rem_euclid(4) + 4 * voxel[1].rem_euclid(4) + 16 * voxel[2].rem_euclid(4);
             if mask & (1 << bit) != 0 {
-                return self.pick_placed_at(voxel);
+                return Ok(Some((distance * voxel_m, self.pick_placed_at(voxel)?)));
             }
             let t = next.into_iter().fold(f64::INFINITY, f64::min);
             if t > reach {
                 return Ok(None);
             }
+            distance = t;
             for a in 0..3 {
                 if next[a] == t {
                     voxel[a] = voxel[a].checked_add(step[a]).context("ray left voxel coordinates")?;

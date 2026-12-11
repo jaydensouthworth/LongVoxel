@@ -79,7 +79,7 @@ pub struct ParticleZone {
 /// shades what is under it, and with a `veil` the air beneath it is
 /// greyed, as rain is from afar. (Not in the tree: worked out along the
 /// rays that come near it.)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cloud {
     /// The middle of its base (world metres).
     pub base: [f64; 3],

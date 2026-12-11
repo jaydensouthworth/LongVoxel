@@ -760,10 +760,14 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
 /// emitter was in the middle of stays with it. (One handed over whole is
 /// no entity's and never moves: it is found where it stood.)
 pub fn emitters_moved(old: &[Option<IdText>], new: &[Option<IdText>]) -> Vec<Option<usize>> {
+    let mut by_id = std::collections::HashMap::new();
+    for (at, id) in new.iter().enumerate() {
+        if let Some(id) = id { by_id.entry(id).or_insert(at); }
+    }
     old.iter()
         .enumerate()
         .map(|(at, whose)| match whose {
-            Some(id) => new.iter().position(|now| now.as_ref() == Some(id)),
+            Some(id) => by_id.get(id).copied(),
             None => (new.get(at) == Some(&None)).then_some(at),
         })
         .collect()

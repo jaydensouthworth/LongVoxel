@@ -247,6 +247,7 @@ pub struct TraceRenderer {
     /// said from the detailed tree's corner each frame.)
     clouds: crate::types::CloudParams,
     cloud_bases: [[f64; 3]; 2],
+    baked_clouds: Option<(Vec<crate::effects::Cloud>, [f32; 3])>,
     cloud_volume: Image,
     /// The cells of the puffs of gas, side by side (gas.rs), the sampler
     /// that reads them smoothly, and this frame's puffs.
@@ -913,6 +914,7 @@ impl TraceRenderer {
                 cloud_volume,
                 clouds: Default::default(),
                 cloud_bases: [[0.0; 3]; 2],
+                baked_clouds: None,
                 gas_volume,
                 gas_smooth,
                 gases: Default::default(),
@@ -1041,6 +1043,7 @@ impl TraceRenderer {
     /// for old submissions and replaces the two bindings.
     pub fn set_local_lights(&mut self, gpu: &mut Gpu, lights: &[crate::local_light::PointLight]) -> Result<()> {
         let tree = crate::local_light::LightTree::build(lights)?;
+        if tree.len() == 0 && self.local_tree.len() == 0 { return Ok(()); }
         let bytes = (tree.len() * size_of::<crate::local_light::GpuLightNode>()) as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
@@ -1066,6 +1069,12 @@ impl TraceRenderer {
     }
 
     pub fn set_environment(&mut self, env: Environment) {
+        if self.env != env && self.last.is_some() {
+            if self.env.sun_dir != env.sun_dir || self.env.sun_radius != env.sun_radius {
+                self.local_generation = self.local_generation.wrapping_add(1).max(1);
+            }
+            self.note_world_changed();
+        }
         self.env = env;
     }
 
@@ -1103,29 +1112,37 @@ impl TraceRenderer {
     /// The clouds are worked out here, once, for the sun as it stands: to
     /// be called after `set_environment`, and when nothing is being drawn.
     pub fn set_effects(&mut self, gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
+        let had_clouds = self.clouds.n[0] > 0.;
         self.clouds = effects.cloud_params();
+        if had_clouds != (self.clouds.n[0] > 0.) { self.note_world_changed(); }
         self.cloud_bases = [[0.0; 3]; 2];
         for (kept, c) in self.cloud_bases.iter_mut().zip(&effects.clouds) {
             *kept = c.base;
         }
-        let volume = effects.cloud_volume(self.env.sun_dir.to_array());
-        let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
-        let info = [vk::DescriptorImageInfo::default()
-            .sampler(self.volume_sampler)
-            .image_view(image.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let writes = self.dsets.map(|set| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(31)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&info)
-        });
-        unsafe {
-            gpu.device.device_wait_idle()?;
-            gpu.device.update_descriptor_sets(&writes, &[]);
+        let active = &effects.clouds[..effects.clouds.len().min(crate::effects::MAX_CLOUDS)];
+        let sun = self.env.sun_dir.to_array();
+        if !active.is_empty() && self.baked_clouds.as_ref().is_none_or(|(clouds, direction)| clouds != active || *direction != sun) {
+            let volume = effects.cloud_volume(sun);
+            let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
+            let info = [vk::DescriptorImageInfo::default()
+                .sampler(self.volume_sampler)
+                .image_view(image.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = self.dsets.map(|set| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(31)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&info)
+            });
+            unsafe {
+                gpu.device.device_wait_idle()?;
+                gpu.device.update_descriptor_sets(&writes, &[]);
+            }
+            gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
+            self.baked_clouds = Some((active.to_vec(), sun));
+            self.note_world_changed();
         }
-        gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
         self.wind = effects.wind.filter(|w| w.strength > 0.0);
         self.wind_zones = (0, [[0.0; 4]; 2]);
         self.zone_middles = [[0.0; 2]; 2];
@@ -1509,11 +1526,7 @@ impl TraceRenderer {
                 Self::trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
-            local_lights: [
-                self.local_tree.len() as u32,
-                if self.local_tree.len() != 0 || self.emissive_materials { self.local_generation } else { 0 },
-                u32::from(self.emissive_materials), 0,
-            ],
+            local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {
@@ -1829,10 +1842,10 @@ impl TraceRenderer {
                 }
                 d.cmd_fill_buffer(cb, self.lc_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
-                d.cmd_fill_buffer(cb, self.holes[0].raw, 0, 16, 0);
-                d.cmd_fill_buffer(cb, self.holes[1].raw, 0, 16, 0);
+                // This frame clears its own hole queue below.
+                d.cmd_fill_buffer(cb, self.holes[1 - parity].raw, 0, 16, 0);
+                d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
-                d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
             }
             // this frame's hole queue starts empty
@@ -1856,9 +1869,8 @@ impl TraceRenderer {
             // (the request queue is emptied where it has been served: what
             // the mirrored rays ask for, after that, is next frame's)
             // the lists of mirrored rays: two dispatches of no groups
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 0, 32, 0);
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 4, 8, 1);
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 20, 8, 1);
+            let empty_dispatches = [0u32, 1, 1, 0, 0, 1, 1, 0];
+            d.cmd_update_buffer(cb, self.mirror_buf.raw, 0, bytemuck::cast_slice(&empty_dispatches));
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -2062,6 +2074,14 @@ impl TraceRenderer {
                 );
                 let all = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (SEEN_SLOTS * 8) as u64 };
                 d.cmd_copy_buffer(cb, self.seen_buf.raw, self.seen_read[parity].raw, &[all]);
+                // The next frame needs a cleared table. Finish reading
+                // this frame's table into its host-visible copy first.
+                to(
+                    vk::PipelineStageFlags2::COPY,
+                    vk::PipelineStageFlags2::CLEAR,
+                    vk::AccessFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                );
                 d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 to(
                     vk::PipelineStageFlags2::ALL_TRANSFER,
@@ -2315,5 +2335,46 @@ impl TraceRenderer {
         if let Some(b) = self.materials_buf {
             gpu.destroy_buffer(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::{Cloud, Effects, Emitter};
+
+    #[test]
+    #[ignore = "requires Vulkan and the shared GPU measurement slot"]
+    fn moving_an_emitter_reuses_the_cloud_volume_and_a_new_sun_rebakes_it() -> Result<()> {
+        let mut gpu = Gpu::new(false)?;
+        let mut view = TraceRenderer::new(&mut gpu, 64, 64)?;
+        let mut effects = Effects::default();
+        let empty = view.cloud_volume.raw;
+        view.set_effects(&mut gpu, &effects)?;
+        assert_eq!(view.cloud_volume.raw, empty);
+        effects.clouds.push(Cloud {
+            base: [0., 30., 10.], radius_m: 8., height_m: 5., color: [1.; 3],
+            cell_m: 1., sun_through: 0.35, veil_per_m: 0.01, seed: 19,
+        });
+        view.set_effects(&mut gpu, &effects)?;
+        let first_sun = view.cloud_volume.raw;
+        assert_ne!(first_sun, empty);
+        effects.emitters.push(Emitter::at(0, [0.; 3]));
+        for x in 1..16 {
+            effects.emitters[0].pos[0] = x as f64;
+            view.set_effects(&mut gpu, &effects)?;
+            assert_eq!(view.cloud_volume.raw, first_sun);
+        }
+        view.set_environment(Environment::with_sun_angles(5., 12.));
+        view.set_effects(&mut gpu, &effects)?;
+        assert_ne!(view.cloud_volume.raw, first_sun);
+        let rebaked = view.cloud_volume.raw;
+        view.set_effects(&mut gpu, &Effects::default())?;
+        assert_eq!(view.clouds.n[0], 0.);
+        view.set_effects(&mut gpu, &effects)?;
+        assert_eq!(view.clouds.n[0], 1.);
+        assert_eq!(view.cloud_volume.raw, rebaked);
+        view.destroy(&mut gpu);
+        Ok(())
     }
 }

@@ -73,6 +73,7 @@ struct Args {
     /// The viewer closes itself after this many seconds (0: it does not).
     exit_after_s: f32,
     view: bool,
+    edit: bool,
     no_cb: bool,
     /// Trace a checkerboard (every pixel every 2nd frame) instead of one
     /// pixel of every 2x2 block.
@@ -231,6 +232,7 @@ fn parse_args() -> Args {
         quick_start: None,
         exit_after_s: 0.0,
         view: false,
+        edit: false,
         no_cb: false,
         half: false,
         eighth: false,
@@ -324,6 +326,10 @@ fn parse_args() -> Args {
             "--debug" => a.debug = val().parse().unwrap(),
             "--beam" => a.beam = true,
             "--view" => a.view = true,
+            "--edit" => {
+                a.edit = true;
+                a.view = true;
+            }
             "--no-cb" => a.no_cb = true,
             "--half" => a.half = true,
             "--quarter" => {
@@ -3554,9 +3560,11 @@ fn main() -> Result<()> {
             gpu_world,
             live,
             viewer::ViewerConfig {
+                edit: args.edit,
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },
                 effects,
+                effects_enabled: !args.no_effects,
                 width: args.width,
                 height: args.height,
                 lod_bias: args.lod_bias,

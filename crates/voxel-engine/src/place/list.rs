@@ -287,10 +287,14 @@ impl DenseCoverage {
     }
 
     pub(super) fn coarse(&self, at: [i64; 3], cell: i64, lod: &ModelLod) -> (f32, LodCell) {
+        // Whole-model silhouette calibration is for partially covered cells.
+        // A ray along every axis meets matter in a fully covered cell.
+        // Thinning these cells introduced holes in solid masonry.
+        let coverage = |chance: f32| if chance >= 1. { 1. } else { (chance * lod.gain(cell)).min(1.) };
         if cell <= self.model.block && at.iter().all(|v| v.rem_euclid(cell) == 0) {
             let aligned = lod.cell(at, cell);
             if aligned.mats[0] != 0 || aligned.cover == [0; 3] {
-                return ((aligned.chance() * lod.gain(cell)).min(1.), aligned);
+                return (coverage(aligned.chance()), aligned);
             }
         }
         // A translated cell can straddle several of the model's aligned cells.
@@ -316,7 +320,7 @@ impl DenseCoverage {
         });
         let area = cell as f32 * cell as f32;
         let chance = projection.lines as f32 / (3. * area);
-        ((chance * lod.gain(cell)).min(1.), projection.palette)
+        (coverage(chance), projection.palette)
     }
 
     fn measure(&self, lo: [i64; 3], hi: [i64; 3], seen: &mut Vec<bool>) -> Projection {

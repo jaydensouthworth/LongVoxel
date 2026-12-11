@@ -81,43 +81,62 @@ impl GpuWorld {
         let raw = [self.nodes.raw, self.mats.raw, self.normals.raw];
         let mut cursor = 0u64;
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
-        // (where the regions of the command being gathered write: start -> end)
-        let mut written: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-        for p in packets {
+        // A later packet can replace bytes written by an earlier one. The
+        // first transfer must also wait for preceding frames' world reads.
+        let order_copies = |before: vk::PipelineStageFlags2, access: vk::AccessFlags2| {
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(before)
+                .src_access_mask(access)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+            unsafe {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)));
+            }
+        };
+        let copy = vk::PipelineStageFlags2::COPY;
+        let writes = vk::AccessFlags2::TRANSFER_WRITE;
+        let readers = vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::VERTEX_SHADER
+            | vk::PipelineStageFlags2::FRAGMENT_SHADER;
+        for (i, p) in packets.iter().enumerate() {
             let len = p.blob.len() as u64;
             anyhow::ensure!(cursor + len <= UPLOAD_SEGMENT, "world upload exceeds its segment");
             let base = seg_base + cursor;
             staging[base as usize..(base + len) as usize].copy_from_slice(&p.blob);
-            // One command per target - and another wherever a region
-            // writes where one before it in the packet wrote: within a
-            // command the order of two writes to one place is not said,
-            // and the later is the one meant. (A packet's regions were
-            // taken not to overlap. A crater blown at a lake's shore -
-            // the dig, the lumps it left hanging and the liquid let into
-            // it, all built again in one pass of the streamer - sent
-            // packets that wrote some nodes twice: said by the
-            // validation layer, VUID-vkCmdCopyBuffer-pRegions-12482, not
-            // seen as a wrong picture.)
+            if i == 0 {
+                order_copies(copy | readers, writes | vk::AccessFlags2::SHADER_STORAGE_READ);
+            } else {
+                order_copies(copy, writes);
+            }
+            // The streamer sorts and coalesces destinations on its packing
+            // thread. Preserve write order if another caller supplies a
+            // list that goes backwards or overwrites an earlier region.
             for (t, list) in p.regions.iter().enumerate() {
-                if list.is_empty() {
-                    continue;
-                }
                 regions.clear();
-                written.clear();
+                let mut end = 0;
                 for &(src, dst, size) in list {
-                    let end = dst + size as u64;
-                    let over = written.range(..end).next_back().is_some_and(|(_, &e)| e > dst);
-                    if over {
+                    if dst < end {
                         unsafe { d.cmd_copy_buffer(cb, staging_raw, raw[t], &regions) };
+                        order_copies(copy, writes);
                         regions.clear();
-                        written.clear();
                     }
-                    written.insert(dst, end);
                     regions.push(vk::BufferCopy { src_offset: base + src as u64, dst_offset: dst, size: size as u64 });
+                    end = dst + size as u64;
                 }
-                unsafe { d.cmd_copy_buffer(cb, staging_raw, raw[t], &regions) };
+                if !regions.is_empty() {
+                    unsafe { d.cmd_copy_buffer(cb, staging_raw, raw[t], &regions) };
+                }
             }
             cursor += len;
+        }
+        // Both the ray passes and the rasterized bodies look into the world.
+        let ready = vk::MemoryBarrier2::default()
+            .src_stage_mask(copy)
+            .src_access_mask(writes)
+            .dst_stage_mask(readers)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ);
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&ready)));
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Interactive windowed viewer: flycam + uncapped present for honest
 //! frame-pacing numbers (1% lows) on a moving camera.
 
+mod editor;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
@@ -26,6 +27,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
 
 pub struct ViewerConfig {
+    pub edit: bool,
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
     pub prefabs: Option<std::sync::Arc<voxel_engine::world::PrefabTable>>,
@@ -54,6 +56,7 @@ pub struct ViewerConfig {
     pub tour: Vec<voxel_scene::kinds::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
+    pub effects_enabled: bool,
     pub world: WorldInfo,
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
@@ -83,6 +86,7 @@ const GAP_BELOW_MS: f32 = 2.3;
 struct SwapCtx {
     loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
+    format: vk::Format,
     images: Vec<vk::Image>,
     /// A view of each, for what is drawn onto the frame after it has
     /// been copied there (particles).
@@ -168,6 +172,9 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let tour_on = !cfg.tour.is_empty();
+    let emitter_ids = scene.emitters().to_vec();
+    let effects_version = scene.effects_version();
+    let env_version = scene.env_version();
     let mut app = App {
         cfg,
         scene,
@@ -189,6 +196,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         },
         keys: HashSet::new(),
         locked: false,
+        editor: editor::Editor::default(),
         speed: 40.0,
         last_frame: Instant::now(),
         dts: Vec::with_capacity(4096),
@@ -225,6 +233,9 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         presented_before: false,
         materials_version: 0,
         lamp_version: 0,
+        effects_version,
+        env_version,
+        emitter_ids,
         all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
@@ -265,6 +276,7 @@ struct App {
     cam: Camera,
     keys: HashSet<KeyCode>,
     locked: bool,
+    editor: editor::Editor,
     speed: f32, // m/s
     last_frame: Instant,
     dts: Vec<f32>,
@@ -303,6 +315,9 @@ struct App {
     presented_before: bool,
     materials_version: u64,
     lamp_version: u64,
+    env_version: u64,
+    effects_version: u64,
+    emitter_ids: Vec<Option<voxel_scene::IdText>>,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
     present_calls: Vec<f32>,
@@ -489,6 +504,7 @@ impl App {
                     f.format == vk::Format::B8G8R8A8_UNORM
                         || f.format == vk::Format::R8G8B8A8_UNORM
                 })
+                .or_else(|| formats.iter().find(|f| editor::supports_format(f.format)))
                 .copied()
                 .unwrap_or(formats[0]);
             // LV_PRESENT=fifo|mailbox|immediate overrides the choice
@@ -632,6 +648,7 @@ impl App {
                 }
             }
             self.swap = Some(SwapCtx {
+                format: format.format,
                 loader,
                 swapchain,
                 images,
@@ -999,6 +1016,27 @@ impl App {
         if self.recent.len() > 12 {
             self.recent.pop_front();
         }
+        let env_version = self.scene.env_version();
+        let effects_version = self.scene.effects_version();
+        if self.env_version != env_version || (self.cfg.effects_enabled && self.effects_version != effects_version) {
+            let renderer = self.renderer.as_mut().unwrap();
+            self.cfg.env = self.scene.env();
+            renderer.set_environment(self.cfg.env);
+            if self.cfg.effects_enabled {
+                if self.effects_version != effects_version {
+                    self.cfg.effects.clone_from(self.scene.effects());
+                    let emitters = self.scene.emitters();
+                    if emitters != self.emitter_ids {
+                        let mapping = voxel_scene::effects::emitters_moved(&self.emitter_ids, emitters);
+                        self.swap.as_mut().unwrap().particles.remap_emitters(&mapping, emitters.len())?;
+                        self.emitter_ids = emitters.to_vec();
+                    }
+                }
+                renderer.set_effects(self.gpu.as_mut().unwrap(), &self.cfg.effects)?;
+            }
+            self.env_version = env_version;
+            self.effects_version = effects_version;
+        }
         let (version, lamps) = self.scene.local_lights();
         if self.materials_version != self.scene.materials_version() {
             self.renderer.as_mut().unwrap().set_materials(self.gpu.as_mut().unwrap(), self.scene.materials())?;
@@ -1337,6 +1375,32 @@ impl App {
                     vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 );
             });
+            if self.editor.active {
+                let to_ui = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(shown.1)
+                    .src_access_mask(shown.2)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(shown.0)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(COLOR_SUBRANGE);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&to_ui)),
+                );
+                self.editor.refresh(&self.scene)?;
+                self.editor
+                    .update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+                self.editor
+                    .record(d, cb, swap_img, slot, swap.format, &setup.camera, shown_at)?;
+                shown = (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
             let to_present = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(shown.1)
                 .src_access_mask(shown.2)
@@ -1603,6 +1667,55 @@ impl App {
         Ok(())
     }
 
+    fn set_editor(&mut self, on: bool) -> Result<()> {
+        if on == self.editor.active {
+            return Ok(());
+        }
+        if on {
+            let format = self
+                .swap
+                .as_ref()
+                .context("editor needs an open window")?
+                .format;
+            anyhow::ensure!(
+                editor::supports_format(format),
+                "unsupported editor surface format {format:?}"
+            );
+            self.editor
+                .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
+            self.editor.was_locked = self.locked;
+            self.set_locked(false);
+        } else {
+            self.set_locked(self.editor.was_locked);
+        }
+        self.keys.clear();
+        self.tour_on = false;
+        self.editor.toggle(on);
+        if let Some(live) = &mut self.live {
+            live.edit_mode(on);
+        }
+        if let Some(w) = &self.window {
+            w.set_title(if on {
+                "LongVoxel · Edit mode"
+            } else {
+                "LongVoxel"
+            });
+        }
+        Ok(())
+    }
+
+    fn select_pointer(&mut self) -> Result<()> {
+        let Some(swap) = self.swap.as_ref() else {
+            return Ok(());
+        };
+        let Some(renderer) = self.renderer.as_ref() else {
+            return Ok(());
+        };
+        let shown = shown_area(renderer.width, renderer.height, swap.extent);
+        self.editor
+            .click(&self.scene, self.live.as_ref(), &self.cam, shown)
+    }
+
     fn set_locked(&mut self, lock: bool) {
         if let Some(w) = &self.window {
             if lock {
@@ -1628,6 +1741,9 @@ impl App {
                     gpu.device.free_command_buffers(gpu.cmd_pool, &[f.cb]);
                 }
             }
+        }
+        if let Some(gpu) = &mut self.gpu {
+            self.editor.destroy(gpu);
         }
         self.frames.clear();
         self.destroy_swapchain();
@@ -1723,7 +1839,12 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.create_renderer().expect("renderer");
         self.create_swapchain().expect("swapchain");
-        self.set_locked(true);
+        if self.cfg.edit {
+            self.set_editor(true).expect("editor overlay");
+        } else {
+            self.set_locked(true);
+        }
+        log::info!("Tab toggles edit mode. Click an object to inspect its transform.");
         log::info!("controls: WASD + mouse, Space/C up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
     }
 
@@ -1739,6 +1860,24 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
+                            if code == KeyCode::Tab {
+                                if !event.repeat {
+                                    if let Err(e) = self.set_editor(!self.editor.active) {
+                                        log::error!("editor: {e:#}");
+                                    }
+                                }
+                                return;
+                            }
+                            if self.editor.active {
+                                if code == KeyCode::Escape {
+                                    let _ = self.set_editor(false);
+                                    self.set_locked(false);
+                                    return;
+                                }
+                                if code != KeyCode::F11 {
+                                    return;
+                                }
+                            }
                             if self.tour_on && code != KeyCode::F11 {
                                 // the tour hands the camera over
                                 self.tour_on = false;
@@ -1891,15 +2030,34 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.set_locked(false);
+                self.editor.cursor = None;
+                self.editor.was_locked = false;
+            }
+            WindowEvent::CursorMoved { position, .. } if !self.locked => {
+                self.editor.cursor = Some([position.x, position.y]);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.editor.cursor = None;
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
+                button,
                 ..
             } => {
-                if !self.locked {
+                if self.editor.active {
+                    if button == winit::event::MouseButton::Left {
+                        if let Err(e) = self.select_pointer() {
+                            log::warn!("selection: {e:#}");
+                        }
+                    }
+                } else if !self.locked {
                     self.set_locked(true);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if !self.editor.active => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
