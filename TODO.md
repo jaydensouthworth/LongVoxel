@@ -304,6 +304,11 @@ that go with how threads fall.
    the renderer seeds one full frame before resuming sparse tracing. Across
    14 camera, exposure and reopen checks, the flat-sky 4 by 4 tile spread
    stayed at one 8-bit level at the 90th percentile.
+   On a 100,000-entity scene the editor now updates the selected camera
+   directly. Applying a field change and undoing it on the CPU took
+   23.33–24.96 µs median and 25.19–26.30 µs p99, down from
+   139.96–159.07 ms median for a full scene recomposition. The test ran
+   128 pairs per field for FOV and exposure on the spawn and a second camera.
    A game can draw text, translucent panels, screen lines
    and world-space wire bounds over the finished scene. F3 shows frame
    performance and point-light ranges in both Play and Edit. The private
