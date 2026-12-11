@@ -317,6 +317,20 @@ headless yard frames gave 0.35–0.37 ms at every phase. The source of the
 fullscreen peak remains unverified. The shipped semaphore wait stays at
 ALL_COMMANDS.
 
+## Grounded character steps
+
+Run `nix develop -c cargo test --release -p voxel-scene --test character_stairs measure_grounded_voxel_step_cost -- --ignored --nocapture`. The benchmark reads the authored stair scene, warms the collision cache for 2,000 controller ticks, then measures 12,000 ticks at 250 Hz. It repeats the cases in reverse order. The stair route had 191 rises or drops in each measured pass.
+
+| Grounded motion | Maximum step | CPU p50, µs | CPU p99, µs |
+| --- | ---: | ---: | ---: |
+| Flat, walking | 0 m | 0.320 | 0.410–0.430 |
+| Flat, walking | 0.25 m | 0.330 | 0.420 |
+| Ascending and descending authored treads | 0.25 m | 0.480–0.489 | 0.860 |
+| Pushing against a tall wall | 0 m | 0.170 | 0.210 |
+| Pushing against a tall wall | 0.25 m | 1.620 | 1.960 |
+
+These December 11, 2026 measurements cover one player's CPU movement update with warm collision data. The wall case includes checking clearance for four possible voxel rises. The Alpine integration test separately checks a natural one-voxel rise at X=30,112.054 m, Z=30,774 m.
+
 ## Yard edit layers
 
 `voxel-scene`'s ignored `time_one_and_two_nonempty_edit_layers` test measures a full CPU build of the shipped yard at generation angle 0.004, followed by three camera moves from the spawn to the pond, northeast and back. Each move drains streamer packets until settled. One case puts the pit and water shapes in the same file. The other stores the exact same shapes in separate nonempty layers. The test compares every initial node, material and packed normal byte and checks for streamer capacity misses.

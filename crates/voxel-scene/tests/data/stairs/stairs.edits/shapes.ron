@@ -1,0 +1,14 @@
+(
+    format: 1,
+    over: (generator: "core:flat", version: 1, probe: 4372257372984335709, basis: Ground),
+    shapes: [
+        (seq: 1, shape: Box(lo: (16, 0, -16), hi: (31, 0, 15)), mat: "stone"),
+        (seq: 2, shape: Box(lo: (32, 0, -16), hi: (47, 1, 15)), mat: "stone"),
+        (seq: 3, shape: Box(lo: (48, 0, -16), hi: (63, 2, 15)), mat: "stone"),
+        (seq: 4, shape: Box(lo: (64, 0, -16), hi: (79, 3, 15)), mat: "stone"),
+        (seq: 5, shape: Box(lo: (80, 0, -16), hi: (95, 2, 15)), mat: "stone"),
+        (seq: 6, shape: Box(lo: (96, 0, -16), hi: (111, 1, 15)), mat: "stone"),
+        (seq: 7, shape: Box(lo: (112, 0, -16), hi: (127, 0, 15)), mat: "stone"),
+        (seq: 8, shape: Box(lo: (160, 0, -16), hi: (160, 31, 15)), mat: "stone"),
+    ],
+)

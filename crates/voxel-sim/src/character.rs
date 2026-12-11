@@ -151,6 +151,19 @@ pub struct MoveResult {
     pub inside: bool,
 }
 
+fn centre_on_plane(plane: f64, normal: f64, half: f64) -> f64 {
+    let snapped = plane + normal * half;
+    // A non-binary half-extent at a distant plane can round the centre
+    // slightly into the wall. Choose the exterior neighbour.
+    if normal * (snapped - plane) >= half {
+        snapped
+    } else if normal > 0. {
+        snapped.next_up()
+    } else {
+        snapped.next_down()
+    }
+}
+
 /// Advance as far as possible, then slide the remaining motion along any
 /// contacted faces. At most three distinct axes can be clipped.
 pub fn move_box(
@@ -183,17 +196,7 @@ pub fn move_box(
             let normal = f64::from(normal);
             let unit = f64::from(VOXEL_M);
             let plane = ((result.centre_m[a] - normal * half_m[a]) / unit).round() * unit;
-            let mut snapped = plane + normal * half_m[a];
-            // A non-binary half-extent at a distant plane can round the
-            // centre slightly into the wall. Choose the exterior neighbour.
-            if normal * (snapped - plane) < half_m[a] {
-                snapped = if normal > 0. {
-                    snapped.next_up()
-                } else {
-                    snapped.next_down()
-                };
-            }
-            result.centre_m[a] = snapped;
+            result.centre_m[a] = centre_on_plane(plane, normal, half_m[a]);
             result.blocked[a] = true;
             motion_m[a] = 0.;
         }
@@ -212,9 +215,12 @@ pub struct Character {
     pub half_m: DVec3,
     pub vertical_speed: f64,
     pub grounded: bool,
+    /// Maximum height of a grounded step up or down, in metres. Zero disables automatic steps.
+    pub max_step_m: f64,
 }
 
 impl Character {
+    pub const DEFAULT_STEP_M: f64 = 0.25;
     /// A 0.625 m wide, 1.75 m high player. The eye is 1.625 m above the feet.
     pub fn from_eye(eye: DVec3) -> Self {
         Self {
@@ -222,11 +228,115 @@ impl Character {
             half_m: DVec3::new(0.3125, 0.875, 0.3125),
             vertical_speed: 0.,
             grounded: false,
+            max_step_m: Self::DEFAULT_STEP_M,
         }
     }
 
     pub fn eye(&self) -> DVec3 {
         self.centre_m + DVec3::Y * 0.75
+    }
+
+    fn climb(
+        &self,
+        world: &mut WorldVoxels,
+        horizontal: DVec3,
+        ordinary: MoveResult,
+    ) -> Result<Option<MoveResult>> {
+        let unit = f64::from(VOXEL_M);
+        if self.max_step_m < unit || !(ordinary.blocked[0] || ordinary.blocked[2]) {
+            return Ok(None);
+        }
+        // Keep the whole approach at its original elevation. Starting the
+        // lift at the obstacle also permits leaving a low ceiling behind.
+        let Some(first) = sweep_box(world, self.centre_m, self.half_m, horizontal)? else {
+            return Ok(None);
+        };
+        if first.inside {
+            return Ok(None);
+        }
+        let mut contact = self.centre_m + horizontal * first.fraction;
+        for (a, &normal) in first.normal.iter().enumerate() {
+            if normal == 0 {
+                continue;
+            }
+            let n = f64::from(normal);
+            let plane = ((contact[a] - n * self.half_m[a]) / unit).round() * unit;
+            contact[a] = centre_on_plane(plane, n, self.half_m[a]);
+        }
+        let floor = sweep_box(world, contact, self.half_m, -DVec3::Y * unit)?;
+        if !floor.is_some_and(|h| h.normal[1] > 0 && h.fraction < 1e-6) {
+            return Ok(None);
+        }
+        let foot_plane = ((contact.y - self.half_m.y) / unit).round() * unit;
+        let remaining = horizontal * (1. - first.fraction);
+        // A voxel floor can only be reached at a grid plane. Try the lowest
+        // riser first so a low overhang beyond the obstacle does not reject
+        // a lower step which fits. A full sweep protects thin walls at speed.
+        let max_risers = (self.max_step_m / unit).floor() as i64;
+        let mut previous = contact;
+        for rise in 1..=max_risers {
+            let y = centre_on_plane(foot_plane + rise as f64 * unit, 1., self.half_m.y);
+            let raised = DVec3::new(contact.x, y, contact.z);
+            let head = sweep_box(world, previous, self.half_m, raised - previous)?;
+            if head.is_some_and(|h| h.inside || h.fraction < 1. - 1e-12) {
+                break;
+            }
+            previous = raised;
+            let across = move_box(world, raised, self.half_m, remaining)?;
+            if across.inside || (across.centre_m - ordinary.centre_m).dot(horizontal) <= 0. {
+                continue;
+            }
+            let down = move_box(
+                world,
+                across.centre_m,
+                self.half_m,
+                DVec3::Y * (contact.y - y),
+            )?;
+            // A low fence crossed entirely in one frame has no landing on
+            // its top. Keep the ordinary collision in that case.
+            if down.floor && down.centre_m.y > contact.y {
+                return Ok(Some(MoveResult {
+                    centre_m: down.centre_m,
+                    floor: true,
+                    blocked: [across.blocked[0], true, across.blocked[2]],
+                    ..across
+                }));
+            }
+            if !across.blocked[0] && !across.blocked[2] {
+                // Raising farther would cross the same obstacle and land at
+                // the same horizontal destination.
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn follow_ground(
+        &self,
+        world: &mut WorldVoxels,
+        horizontal: DVec3,
+        fall: f64,
+    ) -> Result<MoveResult> {
+        let mut result = move_box(world, self.centre_m, self.half_m, horizontal)?;
+        if result.inside {
+            return Ok(result);
+        }
+        if let Some(climbed) = self.climb(world, horizontal, result)? {
+            return Ok(climbed);
+        }
+        // Test support at the end of the horizontal move, after the trailing
+        // sole has left the old tread. With no floor in reach, the player
+        // falls by gravity's displacement for this frame.
+        let down = self.max_step_m.max(-fall);
+        let below = move_box(world, result.centre_m, self.half_m, -DVec3::Y * down)?;
+        result.floor = below.floor;
+        result.blocked[1] = below.floor;
+        result.centre_m.y = if below.floor {
+            below.centre_m.y
+        } else {
+            self.centre_m.y + fall
+        };
+        Ok(result)
     }
 
     /// Walk at the supplied horizontal velocity. A jump is a press event.
@@ -242,6 +352,10 @@ impl Character {
             dt.is_finite() && dt > 0. && gravity.is_finite() && gravity <= 0.,
             "invalid character timestep or gravity"
         );
+        ensure!(
+            self.max_step_m.is_finite() && self.max_step_m >= 0.,
+            "invalid maximum step height"
+        );
         let vy = if self.grounded && jump {
             5.
         } else {
@@ -249,7 +363,17 @@ impl Character {
         };
         let end_vy = vy + gravity * dt;
         let motion = DVec3::new(horizontal_m_s.x, (vy + end_vy) * 0.5, horizontal_m_s.z) * dt;
-        let result = move_box(world, self.centre_m, self.half_m, motion)?;
+        let horizontal = DVec3::new(motion.x, 0., motion.z);
+        let result = if self.grounded
+            && !jump
+            && motion.y <= 0.
+            && horizontal != DVec3::ZERO
+            && self.max_step_m > 0.
+        {
+            self.follow_ground(world, horizontal, motion.y)?
+        } else {
+            move_box(world, self.centre_m, self.half_m, motion)?
+        };
         self.centre_m = result.centre_m;
         self.vertical_speed = if result.floor || result.ceiling || result.inside {
             0.
@@ -436,6 +560,111 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn climb_checks_riser_height_low_ceilings_and_corner_walls_at_both_signed_sites() {
+        use voxel_engine::edit::Shape;
+        let unit = f64::from(VOXEL_M);
+        for sign in [-1i64, 1] {
+            let base = sign * 3_276_800;
+            // High ceiling, exactly enough headroom, then one voxel too low.
+            for (ceiling, rise, limit, climbs) in [
+                (40, 4, 0.25, true),
+                (40, 4, 0.24, false),
+                (29, 1, 0.25, true),
+                (28, 1, 0.25, false),
+            ] {
+                let (edited, mut world) = world();
+                let orient = |x| base + sign * x;
+                let box_at = |a: i64, b: i64, y: i64, top: i64, z: i64, far: i64| Shape::Box {
+                    lo: [orient(a).min(orient(b)), y, z],
+                    hi: [orient(a).max(orient(b)), top, far],
+                };
+                edited.edit(|e| {
+                    e.fill(box_at(-32, 96, -2, -1, -32, 32), 1);
+                    e.fill(box_at(16, 80, 0, rise - 1, -32, 32), 1);
+                    e.fill(box_at(16, 80, ceiling, ceiling, -32, 32), 1);
+                    e.fill(box_at(-32, 96, 0, 64, 16, 16), 1);
+                });
+                let mut c = Character::from_eye(DVec3::new(orient(0) as f64 * unit, 1.625, 0.));
+                c.grounded = true;
+                c.max_step_m = limit;
+                let moved = c
+                    .step(
+                        &mut world,
+                        DVec3::new(sign as f64 * 4., 0., 4.),
+                        false,
+                        -9.81,
+                        0.5,
+                    )
+                    .unwrap();
+                assert!(moved.floor && !moved.inside);
+                assert_eq!(
+                    c.eye().y,
+                    1.625 + if climbs { rise as f64 * unit } else { 0. }
+                );
+                assert_eq!(c.centre_m.z, 1. - c.half_m.z);
+                let advance = sign as f64 * (c.centre_m.x - base as f64 * unit);
+                if climbs {
+                    assert!((advance - 2.).abs() < 1e-8);
+                } else {
+                    assert!(advance < 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_drop_falls_and_a_fast_player_does_not_step_through_a_thin_fence() {
+        use voxel_engine::edit::Shape;
+        let (edited, mut world) = world();
+        edited.edit(|e| {
+            e.fill(
+                Shape::Box {
+                    lo: [-32, -1, -16],
+                    hi: [128, -1, 16],
+                },
+                1,
+            );
+            e.fill(
+                Shape::Box {
+                    lo: [-32, 0, -16],
+                    hi: [15, 4, 16],
+                },
+                1,
+            );
+            e.fill(
+                Shape::Box {
+                    lo: [64, 0, -16],
+                    hi: [64, 0, 16],
+                },
+                1,
+            );
+        });
+        let initial_y = 1.625 + 5. * f64::from(VOXEL_M);
+        let mut c = Character::from_eye(DVec3::Y * initial_y);
+        c.grounded = true;
+        let mut fell = false;
+        for _ in 0..150 {
+            c.step(&mut world, DVec3::X * 4.5, false, -9.81, 1. / 250.)
+                .unwrap();
+            if !fell && !c.grounded {
+                assert!(initial_y - c.eye().y < 0.001);
+                fell = true;
+            }
+        }
+        assert!(fell && c.grounded);
+        assert_eq!(c.eye().y, 1.625);
+        let hit = c
+            .step(&mut world, DVec3::X * 100., false, -9.81, 0.03)
+            .unwrap();
+        assert_eq!(hit.centre_m.x, 4. - c.half_m.x);
+        assert!(hit.floor && hit.blocked[0]);
+        let jump = c
+            .step(&mut world, DVec3::ZERO, true, -9.81, 1. / 250.)
+            .unwrap();
+        assert!(!jump.floor && c.eye().y > 1.625);
     }
 
     #[test]

@@ -1,0 +1,17 @@
+(
+    format: 1, name: "stairs", role: Scene,
+    defs: {
+        "world": { "main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1) },
+        "material": { "stone": (id: 2, look: Hard(albedo: (0.45, 0.38, 0.30))) },
+        "layer": {
+            "ground": (is: Generator(kind: "core:flat", with: (top_m: 0.0, surface: "stone"))),
+            "stairs": (is: Edits(store: "stairs.edits", ground: false, standing: false)),
+        },
+    },
+    entities: [
+        (id: "start", parts: {
+            "Spawn": (), "View": (fov_deg: 60.0),
+            "Transform": (at: (0.0, 1.625, 0.0), rot: Yaw(0.0)),
+        }),
+    ],
+)

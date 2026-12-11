@@ -35,6 +35,7 @@ use voxel_engine::VOXEL_SIZE_M;
 use voxel_scene::{OpenOptions, Overrides, Project, Registry, Scene};
 
 struct Args {
+    walk_step_m: f64,
     width: u32,
     height: u32,
     out: std::path::PathBuf,
@@ -211,6 +212,7 @@ fn parse_args() -> Args {
         import_model: None,
         audio_out: None,
         audio_seconds: 1.0,
+        walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
         height: 1440,
         out: "out.png".into(),
@@ -307,6 +309,7 @@ fn parse_args() -> Args {
     while let Some(k) = it.next() {
         let mut val = || it.next().expect("missing value for flag");
         match k.as_str() {
+            "--walk-step-m" => a.walk_step_m = val().parse().expect("--walk-step-m requires a height in metres"),
             "--width" => a.width = val().parse().unwrap(),
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
@@ -3172,6 +3175,7 @@ fn main() -> Result<()> {
         return alpine::write_setting(&root, &reg);
     }
     let args = parse_args();
+    anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
         return sheet_bench();
     }
@@ -3576,6 +3580,7 @@ fn main() -> Result<()> {
             gpu_world,
             live,
             viewer::ViewerConfig {
+                walk_step_m: args.walk_step_m,
                 edit: args.edit,
                 prefabs: near_prefabs.clone(),
                 tour: if args.tour { tour } else { Vec::new() },

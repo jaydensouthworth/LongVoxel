@@ -2,6 +2,10 @@
 
 In the normal viewer, **F6** switches between flying and walking. While walking, **WASD** moves along the ground, **Shift** runs and **Space** jumps. The player is 0.625 m wide and 1.75 m tall, with an eye height of 1.625 m. Walls, floors and ceilings use the scene's solid voxel materials. Liquids and foliage with no collision allow passage. Start walking from a camera position with room for the player. Entering the editor returns navigation to flight.
 
+While grounded, the player climbs a voxel riser when there is room for the full body above it and solid footing on the tread. Short downward steps keep the player grounded. Steeper drops use gravity. The default maximum rise or drop is 0.25 m (four voxels). Set `--walk-step-m 0.0625` to allow one voxel, or `--walk-step-m 0` to turn automatic stepping off. Games can set `Character::max_step_m` directly.
+
+Open the authored stair fixture with `voxel --view --scene crates/voxel-scene/tests/data/stairs/stairs.scene.ron`. Press **F6** and hold **W** to climb four 6.25 cm risers, descend and reach the wall.
+
 Open the yard with `nix develop -c cargo run --release -p voxel-app -- --edit --scene yard`. In a running viewer, press **Tab** to release the pointer and pause the simulation. Left-click a placed model or a simulated body within 512 metres. Amber corner marks show its extent. The inspector shows its name, scene ID and world transform. Position is in metres and rotation is in degrees about X, Y and Z.
 
 Terrain, voxel edits, and nearer objects occlude a selection. Click empty space to clear it. Press **Tab** to resume the viewer, or **Esc** to resume with the pointer released.

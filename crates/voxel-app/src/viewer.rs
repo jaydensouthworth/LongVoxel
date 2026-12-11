@@ -28,6 +28,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
 
 pub struct ViewerConfig {
+    pub walk_step_m: f64,
     pub edit: bool,
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
@@ -751,7 +752,7 @@ impl App {
         if self.walking.is_some() {
             self.leave_walk();
         } else if let Some(live) = &mut self.live {
-            match live.enable_walking(&self.scene, self.cam.pos) {
+            match live.enable_walking(&self.scene, self.cam.pos, self.cfg.walk_step_m) {
                 Ok(character) => {
                     self.walking = Some(character);
                     if let Some(window) = &self.window { window.set_title("LongVoxel — Walk"); }
