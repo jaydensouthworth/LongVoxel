@@ -212,7 +212,7 @@ void main() {
     uint lvl = uint(log2(s) + 0.5);
     // (keyed by the world's cell, as in trace.comp)
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
-    bool localFace = pc.localLights.x > 0u && !h.foliage;
+    bool localFace = usesLocalIrradiance() && !h.foliage;
     uint face = localFace ? lcFace(h.normal) : 6u;
     bool hard = h.matId != 0u && (materials[h.matId].flags & MAT_HARD_FACES) != 0u;
     bool claimed;
@@ -234,7 +234,7 @@ void main() {
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                     LC_X(slot) = pv.x;
-                    if (pc.localLights.x > 0u) LC_LOCAL(slot) = LC_LOCAL(ps);
+                    if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(ps);
                     LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                     v.x = pv.x;
                     seeded = true;
@@ -266,11 +266,16 @@ void main() {
         }
     }
     uvec2 reflected = packMirror(albedo, n, light, (h.t * scale - tS) * VOXEL_M, h.foliage);
-    if (pc.localLights.x > 0u && slot != LC_NONE) {
-        uint local = LC_LOCAL(slot);
-        if (local != 0u) {
+    if (usesLocalIrradiance()) {
+        uint local = slot != LC_NONE ? LC_LOCAL(slot) : 0u;
+        vec3 emission = vec3(0);
+        if (pc.localLights.z != 0u) {
+            MaterialDef mat = materials[emissionMaterial(h, roH, r, tree)];
+            emission = emittedRadiance(mat.albedo, mat.emission);
+        }
+        if (local != 0u || any(greaterThan(emission, vec3(0)))) {
             vec3 at = (tree == 0u ? hp : hp - pc.farAt.xyz) * (scale * VOXEL_M);
-            reflected.x = localPack(albedo * (mirrorDaylight(reflected, at) + localUnpack(local)));
+            reflected.x = localPack(emission + albedo * (mirrorDaylight(reflected, at) + localUnpack(local)));
             reflected.y = (reflected.y & ~0x3FFFu) | MIRROR_RADIANCE;
         }
     }

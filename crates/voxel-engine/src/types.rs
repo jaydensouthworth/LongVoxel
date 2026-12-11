@@ -120,7 +120,7 @@ pub struct FrameParams {
     /// swash is bent by, at the detailed tree's corner (radians:
     /// particle.vert)
     pub phase: [f32; 4],
-    /// Active local-light BVH node count and cache generation.
+    /// Local-light BVH node count, cache generation, emissive-material flag.
     pub local_lights: [u32; 4],
 }
 

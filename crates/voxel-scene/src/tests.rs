@@ -454,7 +454,7 @@ fn a_field_a_kind_has_not_names_the_file_and_the_line() {
 
     let text = yard.replace("\"oak\": (id: 3,", "\"oak\": (id: 3, shiny: true,");
     let e = open(&text);
-    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, sways, matter)", line_with(&text, "shiny"))), "{e}");
+    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, emission, sways, matter)", line_with(&text, "shiny"))), "{e}");
 
     let text = yard.replace("    entities: [", "    over: (\n        entities: {\n            \"sun\": (parts: { \"Sun\": (radius: 0.02,\n                azimuth: 10.0) }),\n        },\n    ),\n    entities: [");
     let e = open(&text);

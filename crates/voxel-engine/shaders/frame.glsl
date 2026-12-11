@@ -54,8 +54,16 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
     uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
     vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
-    uvec4 localLights; // BVH node count, light-cache generation
+    uvec4 localLights; // BVH node count, cache generation, emissive materials present
 } pc;
+
+bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }
+
+// The shared-exponent irradiance cache and reflected radiance can carry at
+// most 65408. Saturate before the filmic curve squares a large finite input.
+vec3 emittedRadiance(vec3 color, float emission) {
+    return clamp(color * emission, vec3(0), vec3(65408.0));
+}
 
 const float VOXEL_M = 0.0625;
 
@@ -367,6 +375,18 @@ vec3 unpackNormal(uint p) {
     n.x += n.x >= 0.0 ? -t : t;
     n.y += n.y >= 0.0 ? -t : t;
     return normalize(n);
+}
+
+// An emitting surface also carries its palette byte. Twelve bits per octahedral
+// coordinate keep the existing four-word G-buffer and full precision on other hits.
+uint emittingNormal(vec3 n, uint material) {
+    uint p = packNormal(n);
+    return ((p >> 4) & 4095u) | ((p >> 20) << 12) | (material << 24);
+}
+
+vec3 readEmittingNormal(uint word) {
+    uint x = word & 4095u, y = (word >> 12) & 4095u;
+    return unpackNormal(((x << 4) | (x >> 8)) | (((y << 4) | (y >> 8)) << 16));
 }
 
 // Sticky near-depth history: a depth with its age in the low six bits.

@@ -3583,7 +3583,6 @@ fn main() -> Result<()> {
                     None => Arc::new(|_, _| 0.0),
                 },
                 flight,
-                materials: registry,
                 build_with: tools.build_material(&scene).map_err(|error| error.to_string()),
                 dig: tools.dig,
                 sheet_liquid,

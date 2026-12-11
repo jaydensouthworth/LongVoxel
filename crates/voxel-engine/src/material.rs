@@ -170,6 +170,7 @@ impl MaterialRegistry {
     pub fn try_set(&mut self, id: u8, name: &str, m: Material) -> Result<()> {
         ensure!(id != 0, "material id 0 is reserved");
         ensure!(!name.is_empty(), "empty material name");
+        ensure!(m.emission.is_finite() && m.emission >= 0., "material {name:?} emission must be finite and nonnegative");
         if let Some(other) = self.id(name) {
             ensure!(other == id, "material name {name:?} already belongs to id {other}");
         }
@@ -252,6 +253,10 @@ impl MaterialRegistry {
         self.mats
             .get(id as usize)
             .is_some_and(|m| m.flags & MAT_SWAY != 0)
+    }
+
+    pub fn has_emission(&self) -> bool {
+        self.mats.iter().any(|material| material.emission > 0.)
     }
 
     /// Table bytes for upload (std430 array of `MaterialDef`).

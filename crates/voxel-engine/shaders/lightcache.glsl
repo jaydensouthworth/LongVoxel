@@ -99,7 +99,7 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
         uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
             LC_X(base + i) = 0u;
-            if (pc.localLights.x > 0u) LC_LOCAL(base + i) = 0u;
+            if (usesLocalIrradiance()) LC_LOCAL(base + i) = 0u;
             LC_Y(base + i) = lcStamp(base + i) << 8;
             claimed = true;
             return base + i;

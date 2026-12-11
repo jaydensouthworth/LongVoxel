@@ -223,6 +223,24 @@ float leanAt(vec2 pv) {
 #include "svo_walk.glsl"
 #undef SVO_WALK
 
+// An averaged hit has no palette byte. Look only inside the cell the eye
+// (or water ray) accepted. A homogeneous child already knows its material;
+// a genuinely mixed cell is refined along this ray through that cell alone.
+uint emissionMaterial(Hit h, vec3 ro, vec3 dir, uint tree) {
+    if (h.matId != 0u || h.cellSize < 2.) return h.matId;
+    Node n = nodes[h.normalIdx];
+    if ((n.meta & META_HOMOG) != 0u) return n.base;
+    vec3 inv = 1. / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+    vec3 low = h.cellPos - ro;
+    vec3 exits = max(low * inv, (low + h.cellSize) * inv);
+    float end = min(min(exits.x, exits.y), exits.z);
+    if (end <= h.t) return 0u;
+    uint root = tree == 0u ? 0u : floatBitsToUint(pc.misc3.x);
+    float size = tree == 0u ? pc.misc.y : pc.farAt.w;
+    Hit exact = traceSVO(root, size, ro, dir, 0., h.t, end, 1e30, 1e30);
+    return exact.valid && !exact.clear && exact.t < end ? exact.matId : 0u;
+}
+
 #ifdef SVO_CLEAR
 // The walk for a ray that leaves a surface at a low angle - the image in
 // a lake (mirror.comp). Such a ray is, at every level of the tree, in the

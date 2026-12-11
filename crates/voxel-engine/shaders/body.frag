@@ -399,7 +399,9 @@ void main() {
     vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
     if (pc.localLights.x > 0u)
         light += sampleLocalLights(pc.pos.xyz / VOXEL_M + rd * tHit, n, n, 1., false, leaf);
-    vec3 col = aerialPerspective(albedo * light, rd, tHit * VOXEL_M);
+    vec3 radiance = albedo * light;
+    if (md.emission > 0.) radiance += emittedRadiance(md.albedo, md.emission);
+    vec3 col = aerialPerspective(radiance, rd, tHit * VOXEL_M);
     if (wet > 0.0) {
         // Under water: what reaches the eye of it is what the water lets
         // through on the way - the eye's way, and the sun's way down to

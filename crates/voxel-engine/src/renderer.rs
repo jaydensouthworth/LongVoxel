@@ -226,6 +226,7 @@ pub struct TraceRenderer {
     local_buffer: Buffer,
     local_tree: crate::local_light::LightTree,
     local_generation: u32,
+    emissive_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
     req_buf: Buffer,
     pyr_buf: Buffer,
@@ -894,6 +895,7 @@ impl TraceRenderer {
                 local_buffer,
                 local_tree: Default::default(),
                 local_generation: 0,
+                emissive_materials: false,
                 local_uploaded: [None; 2],
                 req_buf,
                 pyr_buf,
@@ -1022,6 +1024,12 @@ impl TraceRenderer {
                 );
             }
         }
+        let emissive = reg.has_emission();
+        if self.emissive_materials || emissive {
+            self.note_world_changed();
+            self.local_generation = self.local_generation.wrapping_add(1).max(1);
+        }
+        self.emissive_materials = emissive;
         if let Some(old) = self.materials_buf.replace(buf) {
             gpu.destroy_buffer(old);
         }
@@ -1216,7 +1224,7 @@ impl TraceRenderer {
     /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         let m = f64::from(crate::VOXEL_SIZE_M);
-        if self.local_tree.reaches(lo.map(|x| x as f64 * m), hi.map(|x| (x as f64 + 1.) * m)) {
+        if self.emissive_materials || self.local_tree.reaches(lo.map(|x| x as f64 * m), hi.map(|x| (x as f64 + 1.) * m)) {
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
         }
         const FRAMES: u32 = 96;
@@ -1501,7 +1509,11 @@ impl TraceRenderer {
                 Self::trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
-            local_lights: [self.local_tree.len() as u32, if self.local_tree.len() == 0 { 0 } else { self.local_generation }, 0, 0],
+            local_lights: [
+                self.local_tree.len() as u32,
+                if self.local_tree.len() != 0 || self.emissive_materials { self.local_generation } else { 0 },
+                u32::from(self.emissive_materials), 0,
+            ],
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {

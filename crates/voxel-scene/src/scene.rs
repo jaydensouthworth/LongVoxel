@@ -154,6 +154,7 @@ pub struct Scene {
     materials: MaterialRegistry,
     pub(crate) effects: Effects,
     lamps: Vec<voxel_engine::local_light::PointLight>,
+    materials_version: u64,
     lamp_version: u64,
     /// Whose each of the effects' emitters is (`effects::Made`).
     pub(crate) emitters: Vec<Option<IdText>>,
@@ -396,6 +397,7 @@ impl Scene {
             lamps: made.lamps,
             emitters: made.emitters,
             effects_version: 1,
+            materials_version: 1,
             lamp_version: 1,
             env_version: 1,
             touched: BTreeSet::new(),
@@ -589,6 +591,9 @@ impl Scene {
         self.world = made.world;
         self.sim = made.sim;
         self.roles = made.roles;
+        if self.materials.gpu_bytes() != made.materials.gpu_bytes() {
+            self.materials_version = self.materials_version.wrapping_add(1);
+        }
         self.materials = made.materials;
         self.notes = made.notes;
         self.start = made.start;
@@ -883,6 +888,11 @@ impl Scene {
     /// The world's frame: its `world` row.
     pub fn frame(&self) -> &WorldDef {
         &self.world
+    }
+
+    /// Changes whenever the renderer needs a new material table.
+    pub fn materials_version(&self) -> u64 {
+        self.materials_version
     }
 
     pub fn materials(&self) -> &MaterialRegistry {

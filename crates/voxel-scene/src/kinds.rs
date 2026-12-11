@@ -141,6 +141,9 @@ pub struct MaterialDef {
     #[serde(default)]
     pub id: u8,
     pub look: Look,
+    /// Emitted linear radiance in units of the material's albedo.
+    #[serde(default)]
+    pub emission: f32,
     /// Moves in the wind: a blade of grass, a flower's head.
     #[serde(default)]
     pub sways: bool,
@@ -271,7 +274,7 @@ impl MaterialDef {
             variation: base.variation,
             macro_variation: base.macro_variation,
             roughness: base.roughness,
-            emission: base.emission,
+            emission: self.emission,
             foliage: base.foliage,
             hard_faces: base.hard_faces,
             transparent: base.transparent,
@@ -673,7 +676,7 @@ pub(crate) fn register(reg: &mut Registry) {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");
-    material.field_cost = &[("matter", Cost::Sim)];
+    material.field_cost = &[("matter", Cost::Sim), ("emission", Cost::Reupload)];
     // There is one sun in the sky and one air, and a session starts in
     // one place. The clouds are worked out for where the sun stands.
     let sun = reg.part_kind_mut(Sun::NAME).expect("registered with the engine's own");
@@ -726,7 +729,7 @@ mod tests {
         // (the two that have no default: a layer and a material say what they are)
         let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
         assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
-        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false, matter: None };
+        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false, emission: 0., matter: None };
         assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
         // (what it is to a body is written bare, and left out is not said)
         assert!(Fields::of(&water).unwrap().get("matter").is_none());

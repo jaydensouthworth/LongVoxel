@@ -75,6 +75,7 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
     // the light its own depth scatters back
     vec3 trans = exp(-m.absorb * len);
     col = col * trans + m.albedo * light * (1.0 - trans);
+    if (m.emission > 0.) col += emittedRadiance(m.albedo, m.emission) * (1. - trans);
     // (From under the water there is no surface in the way of a look
     // down: a ray that begins in the water counts as entering it by a top
     // face, and the bed was given the sky's image as a sheen.)
@@ -230,11 +231,11 @@ void main() {
                                code);
         }
         if (veils() && !(clear && eyeInClear())) veilLen = far;
-    } else if (kind == 3u) {
+    } else if (kind == 3u && pc.misc.w == 1.0) {
         emit(pow(albedo, vec3(1.0 / 2.2)), 0.0);
         return;
     } else {
-        vec3 n = unpackNormal(g.g);
+        vec3 n = kind == 3u ? readEmittingNormal(g.g) : unpackNormal(g.g);
         float sunVis = 0.6;
         float skyVis = 0.75;
         uint cnt = 0u;
@@ -278,7 +279,7 @@ void main() {
         if (!clear) wet = max(wet, float((g.a & GBUF_WET) >> 1) * (1.0 / 7.0));
         float ndl = dot(n, pc.sun.xyz);
         float diff;
-        if (kind == 2u) {
+        if (kind == 2u || (kind == 3u && (materials[g.g >> 24].flags & 1u) != 0u)) {
             // foliage: wrapped diffuse plus light leaking through from behind
             diff = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0);
             if (pc.wind.z > 0.0) {
@@ -312,7 +313,7 @@ void main() {
         vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
-        if (pc.localLights.x > 0u && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u) {
+        if (usesLocalIrradiance() && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u) {
             light += localUnpack(lc[(g.b >> 2u) * 16u + 12u + (g.b & 3u)]);
         }
         col = albedo * light;
@@ -326,6 +327,10 @@ void main() {
             col += skyAmbient(r) * skyVis * (fres * wet * 0.8);
         }
 
+        if (kind == 3u) {
+            MaterialDef m = materials[g.g >> 24];
+            col += emittedRadiance(m.albedo, m.emission);
+        }
         float mode = pc.misc.w;
         if (mode == 5.0) col = vec3(float(cnt) / max(pc.light.z, 1.0));
         else if (mode == 6.0) col = vec3(sunVis);

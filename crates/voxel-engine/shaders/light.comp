@@ -12,6 +12,46 @@ layout(local_size_x = 64) in;
 #include "local_light.glsl"
 #include "local_sample.glsl"
 
+// Incoming radiance along one cosine-weighted direction. traceThrough stops at
+// the first opaque voxel and measures transparent thickness in tree units.
+vec3 emissionInTree(uint root, float size, vec3 org, vec3 dir, float start, float stop,
+                    float unitM, out vec3 transmission) {
+    float entrance, lengthVox;
+    uint clearMat;
+    bool top;
+    Hit hit = traceThrough(root, size, org, dir, 0., start, stop, unitM, entrance, lengthVox, clearMat, top);
+    MaterialDef medium = materials[clearMat];
+    float lengthM = min(lengthVox, max(stop - max(entrance, start), 0.)) * unitM;
+    transmission = exp(-medium.absorb * lengthM);
+    vec3 radiance = emittedRadiance(medium.albedo, medium.emission) * (1. - transmission);
+    if (hit.valid) {
+        MaterialDef surface = materials[hit.matId];
+        radiance += transmission * emittedRadiance(surface.albedo, surface.emission);
+        transmission = vec3(0);
+    }
+    return radiance;
+}
+
+vec3 sampleEmission(vec3 org, vec3 dir, bool farTree) {
+    // A fixed 16 m neighbourhood bounds work independently of the world size.
+    float reach = 16. / VOXEL_M;
+    vec3 transmission = vec3(1), result = vec3(0);
+    float leave = 0.;
+    if (!farTree) {
+        result = emissionInTree(0u, pc.misc.y, org, dir, 0., reach, VOXEL_M, transmission);
+        if (pc.misc3.w <= 0.5 || all(equal(transmission, vec3(0)))) return result;
+        vec3 inv = 1. / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+        vec3 low = vec3(pc.nearRoot.xyz) - org;
+        vec3 exits = max(low * inv, (low + pc.misc.y) * inv);
+        leave = max(0., min(min(exits.x, exits.y), exits.z));
+        if (leave >= reach) return result;
+        org = org / pc.misc3.z + pc.farAt.xyz;
+    }
+    vec3 unused;
+    return result + transmission * emissionInTree(floatBitsToUint(pc.misc3.x), pc.farAt.w, org, dir,
+        leave / pc.misc3.z, reach / pc.misc3.z, VOXEL_M * pc.misc3.z, unused);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i == 0u) {
@@ -107,19 +147,13 @@ void main() {
     float a = rand01(rng) * 6.2831853;
     float z = rand01(rng) * 2.0 - 1.0;
     float rr = sqrt(max(1.0 - z * z, 0.0));
-    vec3 kd = normalize(nrm + vec3(rr * cos(a), rr * sin(a), z) * 0.98);
+    vec3 sphere = vec3(rr * cos(a), rr * sin(a), z);
+    vec3 kd = normalize(nrm + sphere * 0.98);
     if (perFace) org = r.posS.xyz + nrm * max(cs, 1.0) * 0.5;
     if (volumetric) org = r.posS.xyz + kd * (0.87 * cs + 0.5);
     float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
     float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
-
-    if (pc.localLights.x > 0u) {
-        uint face = r.pad & 7u;
-        vec3 geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
-        vec3 shading = (r.pad & 8u) == 0u ? nrm : geometric;
-        LC_LOCAL(r.slot) = localPack(sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric));
-    }
 
     uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;
@@ -149,6 +183,21 @@ void main() {
         } else {
             v.y &= ~LC_DOUBT;
         }
+    }
+    if (usesLocalIrradiance()) {
+        uint face = r.pad & 7u;
+        vec3 geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
+        vec3 shading = (r.pad & 8u) == 0u ? nrm : geometric;
+        vec3 incoming = sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric);
+        if (pc.localLights.z != 0u) {
+            vec3 dir = normalize(shading + sphere);
+            if (volumetric || dot(dir, geometric) > 0.) {
+                vec3 bias = (volumetric ? dir : geometric) * (max(cs, 1.) * 0.501);
+                incoming += sampleEmission(r.posS.xyz + bias, dir, farTree);
+            }
+            incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming, w);
+        }
+        LC_LOCAL(r.slot) = localPack(incoming);
     }
     sunAvg += (sunVis * 65535.0 - sunAvg) * w;
     skyAvg += (skyVis * 65535.0 - skyAvg) * w;

@@ -58,7 +58,6 @@ pub struct ViewerConfig {
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
     pub flight: alpine::author::Flight,
-    pub materials: voxel_engine::material::MaterialRegistry,
     /// The scene's material for the build tool, or why it is unavailable.
     pub build_with: std::result::Result<u8, String>,
     pub dig: crate::viewer_tools::DigEffects,
@@ -224,6 +223,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         gap_on: true,
         gap_frames: 0,
         presented_before: false,
+        materials_version: 0,
         lamp_version: 0,
         all_cams: Vec::new(),
         present_calls: Vec::new(),
@@ -301,6 +301,7 @@ struct App {
     gap_on: bool,
     gap_frames: u64,
     presented_before: bool,
+    materials_version: u64,
     lamp_version: u64,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
@@ -676,7 +677,8 @@ impl App {
             &self.world.as_ref().unwrap().normals,
             self.cfg.world,
         );
-        renderer.set_materials(gpu, &self.cfg.materials)?;
+        renderer.set_materials(gpu, self.scene.materials())?;
+        self.materials_version = self.scene.materials_version();
         renderer.set_environment(self.cfg.env);
         let (version, lamps) = self.scene.local_lights();
         renderer.set_local_lights(gpu, lamps)?;
@@ -998,6 +1000,10 @@ impl App {
             self.recent.pop_front();
         }
         let (version, lamps) = self.scene.local_lights();
+        if self.materials_version != self.scene.materials_version() {
+            self.renderer.as_mut().unwrap().set_materials(self.gpu.as_mut().unwrap(), self.scene.materials())?;
+            self.materials_version = self.scene.materials_version();
+        }
         if version != self.lamp_version {
             self.renderer.as_mut().unwrap().set_local_lights(self.gpu.as_mut().unwrap(), lamps)?;
             self.lamp_version = version;
