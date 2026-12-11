@@ -429,7 +429,7 @@ impl Scene {
         );
         ensure!((1..=12).contains(&world.depth), "a detailed tree {} levels deep", world.depth);
         if let Some(far) = &world.far {
-            ensure!(far.voxel_m > world.voxel_m && (1..=12).contains(&far.depth), "a far tree of {} m voxels, {} levels deep", far.voxel_m, far.depth);
+            ensure!(far.voxel_m.is_finite() && far.voxel_m > world.voxel_m && (1..=12).contains(&far.depth), "a far tree of {} m voxels, {} levels deep", far.voxel_m, far.depth);
         }
         let materials = stage.materials(stack.built.materials.as_ref())?;
         let (_, kind, generator_with) = stage.generator()?;
@@ -1068,7 +1068,15 @@ impl Scene {
             (Some(far_def), Some(far_offset)) if !self.no_far => {
                 let far_m = far_def.voxel_m;
                 let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
-                let far_src = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
+                let far_terrain = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
+                let far_src = Arc::new(voxel_engine::edit::FarEdits {
+                    terrain: far_terrain.clone(),
+                    edits: near.voxels.clone(),
+                    grid: voxel_engine::edit::EditGrid {
+                        fine_per_cell: far_m / world_def.voxel_m,
+                        offset: [far_offset, 0.0, far_offset],
+                    },
+                });
                 let far_params = |angle: f64| BuildParams {
                     depth: far_def.depth,
                     anchor_vox: [
@@ -1080,28 +1088,35 @@ impl Scene {
                     prefabs: None,
                 };
                 let mut far_quick = false;
-                let far_world = match load_cached(&self.slot(opt, "far", gen_angle), "far") {
-                    Some(w) => w,
-                    None => match quick("far") {
-                        Some((full, coarse, quick_angle)) => {
-                            far_quick = true;
-                            deferred.push(Deferred {
-                                kind: "far",
-                                asked: full,
-                                instead_of: Some(coarse.clone()),
-                                source: far_src.clone(),
-                                params: far_params(gen_angle),
-                            });
-                            cached_world(&Slot::Tag(coarse), "far", far_src.as_ref(), &far_params(quick_angle), registry)?
-                        }
-                        None => cached_world(
-                            &self.slot(opt, "far", gen_angle),
-                            "far",
-                            far_src.as_ref(),
-                            &far_params(gen_angle),
-                            registry,
-                        )?,
-                    },
+                let far_world = if near.voxels.has_edits() {
+                    let world = voxel_engine::world::try_build_world(far_src.as_ref(), &far_params(gen_angle), registry)
+                        .map_err(|e| anyhow!("edited far world not built: {e}"))?;
+                    report_world_hash("far", &world);
+                    world
+                } else {
+                    match load_cached(&self.slot(opt, "far", gen_angle), "far") {
+                        Some(w) => w,
+                        None => match quick("far") {
+                            Some((full, coarse, quick_angle)) => {
+                                far_quick = true;
+                                deferred.push(Deferred {
+                                    kind: "far",
+                                    asked: full,
+                                    instead_of: Some(coarse.clone()),
+                                    source: far_terrain.clone(),
+                                    params: far_params(gen_angle),
+                                });
+                                cached_world(&Slot::Tag(coarse), "far", far_terrain.as_ref(), &far_params(quick_angle), registry)?
+                            }
+                            None => cached_world(
+                                &self.slot(opt, "far", gen_angle),
+                                "far",
+                                far_terrain.as_ref(),
+                                &far_params(gen_angle),
+                                registry,
+                            )?,
+                        },
+                    }
                 };
                 room[0] += far_world.nodes.len() as f64 * grown(far_quick);
                 room[1] += far_world.material_count as f64 * grown(far_quick);

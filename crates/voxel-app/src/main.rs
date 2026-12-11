@@ -1821,7 +1821,7 @@ fn stream_test(
             }
         });
         let (lo, hi) = voxel_engine::edit::Edited::reach(wall, [wall[0] + 2, wall[1] + 2, wall[2]]);
-        streamer.rebuild(0, lo, hi);
+        streamer.rebuild_world(lo, hi);
         log::info!(
             "a piece of wall put in the air at {:.0},{:.0},{:.0}, {:.0} m from the camera, before it goes there",
             wall[0] as f64 / near_units,
@@ -1956,14 +1956,14 @@ fn stream_test(
         let spade = [eye[0] + 2.0, ground(eye[0] + 2.0, eye[2] - 1.0), eye[2] - 1.0];
         let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(spade), 0.4 * near_units, 0));
         let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
-        streamer.rebuild(0, lo, hi);
+        streamer.rebuild_world(lo, hi);
         settle("a spadeful dug", t1, 0);
         let before = streamer.stats().rebuilt.load(Relaxed);
         let t1 = std::time::Instant::now();
         for (centre, radius, mat) in changes {
             let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(centre), radius * near_units, mat));
             let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
-            streamer.rebuild(0, lo, hi);
+            streamer.rebuild_world(lo, hi);
         }
         settle("four larger changes", t1, before);
         // Changes too large to keep voxel by voxel (`edit::Shape`): a
@@ -1977,7 +1977,7 @@ fn stream_test(
         for (centre, radius, mat) in [(near, 9.0, 0), ([near[0] + 8.0, near[1] - 1.0, near[2]], 4.0, stone), (far, 30.0, 0)] {
             let (lo, hi) = edits.edit(|layer| layer.fill_sphere(vox(centre), radius * near_units, mat));
             let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
-            streamer.rebuild(0, lo, hi);
+            streamer.rebuild_world(lo, hi);
         }
         settle("two craters and a hill, kept as shapes", t1, before);
         log::info!("edits kept: {:?} (blocks of voxels, of them mixed, shapes)", edits.read(|l| l.size()));
@@ -1991,7 +1991,7 @@ fn stream_test(
         let r = 0.5 * near_units;
         let (lo, hi) = edits.edit(|layer| layer.fill_sphere(ball, r, stone));
         let (rlo, rhi) = voxel_engine::edit::Edited::reach(lo, hi);
-        streamer.rebuild(0, rlo, rhi);
+        streamer.rebuild_world(rlo, rhi);
         settle("a ball put in the air", t1, before);
         let before = streamer.stats().rebuilt.load(Relaxed);
         let t1 = std::time::Instant::now();
@@ -2006,7 +2006,7 @@ fn stream_test(
                 }
             });
             let (slo, shi) = voxel_engine::edit::Edited::reach([lo[0], y, lo[2]], [hi[0], y, hi[2]]);
-            streamer.rebuild(0, slo, shi);
+            streamer.rebuild_world(slo, shi);
             streamer.drain(usize::MAX);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -2033,7 +2033,7 @@ fn stream_test(
             }
         });
         let (lo, hi) = voxel_engine::edit::Edited::reach(wall, [wall[0] + 2, wall[1] + 2, wall[2]]);
-        streamer.rebuild(0, lo, hi);
+        streamer.rebuild_world(lo, hi);
         settle("a piece of wall put in the air six kilometres off", t1, before);
         let clear = streamer.clearance_vox([wall[0] as f64 + 1.5, wall[1] as f64 + 1.5, wall[2] as f64 + 0.5]);
         far_wall = Some(clear);
@@ -2079,7 +2079,7 @@ fn stream_test(
                 }
             });
             let (lo, hi) = voxel_engine::edit::Edited::reach(lo, hi);
-            streamer.rebuild(0, lo, hi);
+            streamer.rebuild_world(lo, hi);
             streamer.set_camera(eye);
             streamer.drain(usize::MAX);
             std::thread::sleep(std::time::Duration::from_millis(3));

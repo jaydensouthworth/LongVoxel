@@ -943,6 +943,8 @@ impl Shared {
 }
 
 pub struct Streamer {
+    /// Source coordinates for rebuilding the other trees from a detailed-world edit.
+    edit_grids: Vec<crate::edit::EditGrid>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Position and result of the last clearance query.
@@ -977,6 +979,10 @@ impl Streamer {
         // content itself does. From here on the trees' sources are these.
         let content: Vec<Arc<dyn VoxelSource + Send + Sync>> = init.trees.iter().map(|t| t.source.clone()).collect();
         let offsets: Vec<[f64; 3]> = init.trees.iter().map(|t| t.offset).collect();
+        let fine_units = init.trees[0].units_per_m;
+        let edit_grids = init.trees.iter().zip(&offsets).skip(1).map(|(t, &offset)| {
+            crate::edit::EditGrid { fine_per_cell: fine_units / t.units_per_m, offset }
+        }).collect();
         let trees: Vec<TreeDesc> = init
             .trees
             .into_iter()
@@ -1057,6 +1063,7 @@ impl Streamer {
             .spawn(move || worker.run())
             .expect("spawn stream thread");
         Self {
+            edit_grids,
             shared,
             thread: Some(thread),
             last_clearance: Mutex::new(([0.0; 3], 0.0)),
@@ -1193,6 +1200,20 @@ impl Streamer {
     pub fn rebuild(&self, tree: usize, lo: [i64; 3], hi: [i64; 3]) {
         self.shared.edits.lock().unwrap().push((tree as u8, lo, hi));
         // (not settled until a plan has seen it)
+        self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        self.shared.idle.store(false, Ordering::Relaxed);
+    }
+
+    /// Rebuild an inclusive box expressed in absolute detailed-world voxels
+    /// in every representation. The worker subtracts each moving window's
+    /// current corner when it consumes this single batch.
+    pub fn rebuild_world(&self, lo: [i64; 3], hi: [i64; 3]) {
+        let mut pending = self.shared.edits.lock().unwrap();
+        pending.push((0, lo, hi));
+        for (i, grid) in self.edit_grids.iter().enumerate() {
+            let (lo, hi) = grid.tree_box(lo, hi);
+            pending.push(((i + 1) as u8, lo, hi));
+        }
         self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
         self.shared.idle.store(false, Ordering::Relaxed);
     }

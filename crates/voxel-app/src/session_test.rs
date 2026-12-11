@@ -103,7 +103,7 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
     let mut pieces = 0;
     for change in breaker.fallen(true) {
         pieces += change.models.len();
-        stream.rebuild(0, change.lo, change.hi);
+        stream.rebuild_world(change.lo, change.hi);
         scene.act(move |world| change.apply(world))?;
     }
     assert!(pieces > 0);
@@ -154,7 +154,7 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
         "poured water missing from its cell in the simulation snapshot"
     );
     for (lo, hi) in std::mem::take(&mut *settled.lock().unwrap()) {
-        stream.rebuild(0, lo, hi);
+        stream.rebuild_world(lo, hi);
     }
     let playing = fresh();
     ensure!(
@@ -171,7 +171,7 @@ fn stopping_a_yard_dig_pour_and_throw_restores_the_authored_world() -> Result<()
         .any(|(lo, hi)| (0..3).all(|a| lo[a] <= turf[a] && turf[a] <= hi[a])));
     for (lo, hi) in boxes {
         let (lo, hi) = Edited::reach(lo, hi);
-        stream.rebuild(0, lo, hi);
+        stream.rebuild_world(lo, hi);
     }
     // A retired worker writes after Stop, while the streamer is rebuilding.
     session_edits.edit(|layer| layer.set(turf, 4));

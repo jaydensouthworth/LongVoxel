@@ -15,6 +15,9 @@
 //! been taken away is empty; one that has had a voxel put into it is
 //! filled.
 
+mod far;
+pub use far::{EditGrid, FarEdits};
+
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
 use std::collections::{HashMap, HashSet};
 
@@ -436,7 +439,7 @@ impl EditLayer {
         for l in 0..LEVELS {
             if !self.op_level[l].is_empty() {
                 let (kl, kh) = (lo.map(|v| v.div_euclid(block)), hi.map(|v| v.div_euclid(block)));
-                let blocks = (0..3).map(|a| kh[a] - kl[a] + 1).product::<i64>();
+                let blocks = (0..3).map(|a| (kh[a] - kl[a] + 1).min(9)).product::<i64>();
                 let mut take = |i: u32| {
                     let op = &self.ops[i as usize];
                     if !op.dead && (0..3).all(|a| hi[a] >= op.lo[a] && lo[a] <= op.hi[a]) {

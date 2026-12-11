@@ -478,7 +478,7 @@ impl Live {
     /// where the picture is to be left alone); and the simulation, if it
     /// was not the simulation's own doing.
     pub fn changed<R: Picture>(&mut self, lo: [i64; 3], hi: [i64; 3], who: Who, renderer: Option<&mut R>) {
-        self.streamer.rebuild(0, lo, hi);
+        self.streamer.rebuild_world(lo, hi);
         if let Some(renderer) = renderer {
             renderer.note_changed_box(lo, hi);
         }
