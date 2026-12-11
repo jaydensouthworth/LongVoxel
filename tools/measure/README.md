@@ -691,6 +691,21 @@ Full-rate primary tracing took 5.494 and 5.402 ms p99 and exceeded 4 ms in
 all 7,760 measured full-rate frames. All 29 release shader modules matched
 the integrated source. These runs used the default beam setting (off).
 
+On `43b95c1`, the opt-in `--beam` query checks how far a ray can start
+from the eye while staying in empty space. The previous tile-corner
+estimate lost 154 foreground pixels on a 321×181 thin-post fixture. The
+replacement matched all eight full and sparse material images in the
+fixture, and 49,738 primary rays used a positive start on its moving frame.
+Run `cargo test -p voxel-scene --test beam -- --ignored --nocapture` to
+repeat the check.
+
+Four more 1440p Alpine flights used the same full-rate command below, in
+beam off/on/on/off order. Wall-clock 1% lows were 123.96 / 123.32 / 124.09 /
+124.37 fps. Total GPU p99 was 7.252 / 7.360 / 7.315 / 7.221 ms. In the two
+off/on endpoint comparisons, 0.102–0.108% of pixels differed by more than
+8/255 in a colour channel. Repeats with the same setting differed at
+0.106–0.109%. The option stays disabled by default.
+
 A private Gamescope Wayland Play cross-check used ordinary game
 presentation at each fixed rate, with a three-second warmup and a
 twelve-second capture. Both runs selected 2560×1440 five-image MAILBOX.
