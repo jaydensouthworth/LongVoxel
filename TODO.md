@@ -350,9 +350,11 @@ project defaults and command-line overrides. [Graphics controls](docs/editor.md#
 ## Standing goals of the engine not yet met
 
 - **250 fps 1% low at 1440p at the best picture.** With every pixel traced,
-  two headless Alpine flights with streaming, simulation and effects reached
-  118.22 and 121.96 fps at the 1% low on the RTX 2080 SUPER. The primary
-  trace took more than the 4.00 ms whole-frame budget in every measured frame.
+  two headless Alpine flights on the RTX 2080 SUPER reached 124.01 and
+  123.54 fps at the 1% low on `9edaa84`, with streaming, simulation and
+  effects active. Previous full-rate runs measured 118.22 and 121.96 fps.
+  The primary trace took more than the 4.00 ms whole-frame budget in every
+  measured frame of all four flights.
   [Full-rate and quarter-rate comparison](tools/measure/README.md#full-rate-tracing-at-25601440).
   Aligned 16-byte node
   reads brought the fixed-quarter native Alpine Play 1% lows to 237.69

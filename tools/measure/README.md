@@ -683,6 +683,14 @@ frame's trace time while holding its other passes fixed projects a GPU
 p99 of 4.524 and 4.544 ms. To reach 4.000 ms on GPU passes alone would
 require a 2.45× and 2.48× trace speedup under that assumption.
 
+The same four headless flights were repeated on `9edaa84` after integrating
+the camera-cut fix and terrain point-light shadows. In quarter/full/full/quarter
+order, wall-clock 1% lows measured 228.37 / 124.01 / 123.54 / 231.09 fps.
+The corresponding total GPU p99s were 3.090 / 7.272 / 7.305 / 3.105 ms.
+Full-rate primary tracing took 5.494 and 5.402 ms p99 and exceeded 4 ms in
+all 7,760 measured full-rate frames. All 29 release shader modules matched
+the integrated source. These runs used the default beam setting (off).
+
 A private Gamescope Wayland Play cross-check used ordinary game
 presentation at each fixed rate, with a three-second warmup and a
 twelve-second capture. Both runs selected 2560×1440 five-image MAILBOX.
