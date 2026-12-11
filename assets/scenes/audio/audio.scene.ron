@@ -1,0 +1,22 @@
+// A chime to the right of the yard's start view, and a quiet hum to its left.
+(
+    format: 1, name: "sound in the yard", role: Scene,
+    layers: [File("../yard/yard.scene.ron")],
+    defs: {
+        "sound": {
+            "chime": (file: "chime.wav"),
+            "hum": (file: "hum.wav"),
+        },
+    },
+    entities: [
+        (id: "sound.rig", parts: {"Transform": (at: (505.0, 33.7, 503.0), rot: Yaw(30.0))}),
+        (id: "sound.chime", parent: Some("sound.rig"), parts: {
+            "Transform": (at: (0.0, 0.0, 3.0)),
+            "AudioEmitter": (sound: "chime", playback: Once, gain: 0.55, range_m: 18.0),
+        }),
+        (id: "sound.hum", parent: Some("sound.rig"), parts: {
+            "Transform": (at: (0.0, 0.0, -3.0)),
+            "AudioEmitter": (sound: "hum", playback: Loop, gain: 0.4, range_m: 18.0),
+        }),
+    ],
+)

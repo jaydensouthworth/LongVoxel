@@ -9,6 +9,7 @@ name = "voxel"
 path = "src/main.rs"
 
 [dependencies]
+voxel-audio = { path = "../voxel-audio" }
 alpine = { path = "../alpine" }
 voxel-engine = { path = "../voxel-engine" }
 voxel-sim = { path = "../voxel-sim" }

@@ -84,6 +84,8 @@ pub enum Cost {
     /// The scene's effects are made again from its rows (they are, when
     /// the change is made: `Scene::effects_version` moves).
     Effects,
+    /// Spatial audio sources or clip assignments changed.
+    Audio,
     /// A table goes to the graphics card again.
     Reupload,
     /// The clouds are worked out again, between two frames: for a cloud
@@ -382,6 +384,7 @@ impl Registry {
         crate::sim::register(&mut reg);
         crate::kinds::register(&mut reg);
         crate::effects::register(&mut reg);
+        crate::audio::register(&mut reg);
         crate::mirror::register(&mut reg);
         reg
     }

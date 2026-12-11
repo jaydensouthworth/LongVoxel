@@ -43,6 +43,8 @@ struct Args {
     /// its name, or a scene file.
     scene: String,
     import_model: Option<std::path::PathBuf>,
+    audio_out: Option<std::path::PathBuf>,
+    audio_seconds: f64,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
     /// (the streamer brings the detail there).
@@ -207,6 +209,8 @@ struct Args {
 fn parse_args() -> Args {
     let mut a = Args {
         import_model: None,
+        audio_out: None,
+        audio_seconds: 1.0,
         width: 2560,
         height: 1440,
         out: "out.png".into(),
@@ -306,6 +310,8 @@ fn parse_args() -> Args {
             "--width" => a.width = val().parse().unwrap(),
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
+            "--audio-out" => a.audio_out = Some(val().into()),
+            "--audio-seconds" => a.audio_seconds = val().parse().unwrap(),
             "--frames" => a.frames = val().parse().unwrap(),
             "--scene" => a.scene = val(),
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
@@ -3188,6 +3194,19 @@ fn main() -> Result<()> {
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
+    }
+    if let Some(path) = &args.audio_out {
+        let length = (args.audio_seconds * f64::from(voxel_audio::RATE)).round();
+        anyhow::ensure!(length >= 1. && length <= f64::from((u32::MAX - 36) / 4), "audio duration must fit a stereo PCM WAVE file");
+        let start = scene.start();
+        let yaw = if args.yaw_said { args.yaw_deg } else { start.yaw_deg }.to_radians();
+        let listener = voxel_audio::Listener {
+            at: args.view_pos.or(args.pos).unwrap_or_else(|| start.at.into()),
+            right: DVec3::new(-f64::from(yaw.sin()), 0., f64::from(yaw.cos())),
+        };
+        let mut mixer = voxel_audio::Mixer::default();
+        mixer.sync(scene.audio())?;
+        return voxel_audio::render_wave(path, &mut mixer, listener, length as u32);
     }
     // (the alpine scene's own source, for what is that scene's alone)
     let near_src = alpine::source(&scene)?;

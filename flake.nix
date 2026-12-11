@@ -23,6 +23,7 @@
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
             pkgs.vulkan-loader
             pkgs.wayland
+            pkgs.libpulseaudio
             pkgs.libxkbcommon
           ];
           VK_LAYER_PATH =

@@ -238,6 +238,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         effects_version,
         env_version,
         emitter_ids,
+        audio: voxel_audio::Player::default(),
         all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
@@ -256,6 +257,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
 }
 
 struct App {
+    audio: voxel_audio::Player,
     /// The guided tour has the camera (until a key is pressed).
     tour_on: bool,
     /// Which stop the window's title names.
@@ -921,6 +923,12 @@ impl App {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0),
             );
+        }
+
+        if !self.scene.audio().is_empty() || self.audio.started() {
+            self.audio.update(self.scene.audio(), voxel_audio::Listener {
+                at: self.cam.pos, right: self.cam.basis().x_axis.as_dvec3(),
+            }, self.editor.active);
         }
 
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
