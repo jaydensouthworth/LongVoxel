@@ -1,6 +1,7 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
 mod alpine_content;
+mod emitter_test;
 mod governor;
 mod live;
 mod scene_sim;
@@ -118,6 +119,10 @@ struct Args {
     /// are set up where the camera looks and undermined: each has to
     /// come down.
     hang_test: bool,
+    /// `--emitter-test`: the scene's first emitter is taken away half way
+    /// through the frames, and the others are to be left what they were
+    /// in the middle of (emitter_test.rs).
+    emitter_test: bool,
     /// `--spring-test <seconds>`: no window and no GPU - a spring is set
     /// going where the camera looks and let run so long; says where the
     /// water went and what it cost.
@@ -234,6 +239,7 @@ fn parse_args() -> Args {
         bodies: 0,
         blast_test: 0,
         hang_test: false,
+        emitter_test: false,
         spring_test: 0.0,
         spring: 3.0,
         sheet_bench: false,
@@ -333,6 +339,7 @@ fn parse_args() -> Args {
             "--bodies" => a.bodies = val().parse().unwrap(),
             "--blast-test" => a.blast_test = val().parse().unwrap(),
             "--hang-test" => a.hang_test = true,
+            "--emitter-test" => a.emitter_test = true,
             "--spring-test" => a.spring_test = val().parse().unwrap(),
             "--spring" => a.spring = val().parse().unwrap(),
             "--sheet-bench" => a.sheet_bench = true,
@@ -3759,6 +3766,24 @@ fn main() -> Result<()> {
         pos.z,
         setup_for(cam, live.streamer()).clearance_vox * VOXEL_SIZE_M
     );
+    if args.emitter_test {
+        // (`--emitter-test`, emitter_test.rs: the same frames several
+        // times over, each with a renderer of its own, made as the one
+        // above was - which is not used - and with the scene opened to
+        // be changed)
+        renderer.destroy(&mut gpu);
+        let mut scene = Scene::read(&scene_file, &code, &overrides(&args)?)?;
+        let mut renderer_for = |gpu: &mut Gpu| -> Result<HeadlessRenderer> {
+            let mut renderer = HeadlessRenderer::new(gpu, args.width, args.height)?;
+            renderer.inner.bind_world(gpu, &gpu_world.nodes, &gpu_world.mats, &gpu_world.normals, world_info);
+            renderer.inner.set_materials(gpu, &registry)?;
+            renderer.inner.set_environment(env);
+            Ok(renderer)
+        };
+        // (a frame is 1/250 s, by its number: every run draws the same times)
+        let setup = |frame: u32| FrameSetup { time_s: frame as f64 / 250.0, ..setup_for(cam, live.streamer()) };
+        return emitter_test::run(&mut scene, &mut gpu, &mut renderer_for, (args.width, args.height), &setup, args.frames, &args.out);
+    }
     // one frame: tell the streamer where we are, apply what it has, render
     // (LV_SIM_AFTER=n: the simulation stands still for the first n frames -
     // what a dig set going begins once the detail around it has streamed

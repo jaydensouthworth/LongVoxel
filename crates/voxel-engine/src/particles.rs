@@ -629,6 +629,8 @@ impl ParticleRenderer {
         wind_speed: f32,
         clearance_m: f32,
     ) -> Result<SimStep> {
+        // (emitters that have changed places in the list: `remap_emitters`)
+        self.sim.take_moved();
         let fxs = &effects.particle_effects[..effects.particle_effects.len().min(MAX_EFFECTS)];
         if fxs.is_empty() {
             return Ok(SimStep::default());
@@ -1085,5 +1087,125 @@ mod ring_tests {
         assert_eq!(r.window(19, 0, 1.0, 5.0, false), 30);
         // ... until it has lasted its life from then
         assert_eq!(r.window(19, 0, 6.1, 5.0, false), 0);
+    }
+}
+
+/// Lists of emitters that have been renumbered, in the order they were:
+/// kept until the particles next work a frame out (`remap_emitters`).
+static MOVED: std::sync::Mutex<Vec<Vec<Option<usize>>>> = std::sync::Mutex::new(Vec::new());
+
+/// The list of emitters (`Effects::emitters`) is to be another from the
+/// next frame on, with the emitters that are still in it at other
+/// places: `old_to_new[k]` is where the emitter that was at place `k` is
+/// in the new list, or none if it is not in it. To be said before the
+/// frame that is given the new list.
+///
+/// What an emitter is in the middle of is kept by its place in the list:
+/// whether it has let off its burst, when the next is due, the fraction
+/// of a particle it is owed. Without this, an emitter taken out of the
+/// list hands all of that to the one that moves into its place - which
+/// then lets off its burst a second time, or never - and so on down the
+/// list.
+///
+/// (Said to the program and not to a `ParticleRenderer`, and taken by
+/// whichever next works a frame out: a renderer that draws without a
+/// window keeps its particles to itself, and there is one set of
+/// particles in a program. When whoever sets the effects can reach the
+/// particles they are set for, this is theirs to be told directly.)
+pub fn remap_emitters(old_to_new: &[Option<usize>]) {
+    MOVED.lock().unwrap_or_else(|held| held.into_inner()).push(old_to_new.to_vec());
+}
+
+impl Sim {
+    /// Take what `remap_emitters` was told since the last frame.
+    fn take_moved(&mut self) {
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|held| held.into_inner()));
+        for old_to_new in moved {
+            self.remap_emitters(&old_to_new);
+        }
+    }
+
+    /// What is kept for each emitter - the part of a particle it is
+    /// owed, whether it has begun, when its next burst is due, since
+    /// when it has been out of reach - goes with the emitter to its new
+    /// place in the list.
+    fn remap_emitters(&mut self, old_to_new: &[Option<usize>]) {
+        let places = old_to_new.iter().flatten().map(|&to| to + 1).max().unwrap_or(0);
+        // (a place no emitter of the old list has come to is a new
+        // emitter's: nothing owed, not begun - as a list grown by one
+        // has it)
+        let (mut owed, mut begun, mut next_burst, mut out_since) =
+            (vec![0.0; places], vec![false; places], vec![0.0; places], vec![None; places]);
+        for (from, to) in old_to_new.iter().enumerate() {
+            let Some(to) = *to else { continue };
+            // (an emitter that no frame has yet been worked out for has
+            // nothing kept)
+            if from < self.owed.len() {
+                owed[to] = self.owed[from];
+                begun[to] = self.begun[from];
+                next_burst[to] = self.next_burst[from];
+                out_since[to] = self.out_since[from];
+            }
+        }
+        (self.owed, self.begun, self.next_burst, self.out_since) = (owed, begun, next_burst, out_since);
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+
+    fn sim() -> Sim {
+        Sim {
+            ring: Ring::default(),
+            owed: vec![0.25, 0.5, 0.75],
+            begun: vec![true, true, false],
+            next_burst: vec![1.0, f64::MAX, 0.0],
+            out_since: vec![None, None, Some(2.0)],
+            origin: None,
+            last_time: None,
+            last_leaver: f64::NEG_INFINITY,
+            frames: 0,
+            bursts: Vec::new(),
+        }
+    }
+
+    fn kept(s: &Sim) -> Vec<(f32, bool, f64, Option<f64>)> {
+        (0..s.owed.len()).map(|k| (s.owed[k], s.begun[k], s.next_burst[k], s.out_since[k])).collect()
+    }
+
+    #[test]
+    fn what_an_emitter_is_in_the_middle_of_goes_with_it() {
+        let was = kept(&sim());
+        // the first of three taken out: the other two keep what was theirs
+        let mut s = sim();
+        s.remap_emitters(&[None, Some(0), Some(1)]);
+        assert_eq!(kept(&s), [was[1], was[2]]);
+        // (left as the list's places are, the second would have had the
+        // first's: begun, and a burst due that it had let off long ago)
+        assert_ne!(was[0], was[1]);
+        // one put in at the front, and two changing places behind it: the
+        // new one has nothing kept, as an emitter a list has grown by
+        let mut s = sim();
+        s.remap_emitters(&[Some(1), Some(3), Some(2)]);
+        assert_eq!(kept(&s), [(0.0, false, 0.0, None), was[0], was[2], was[1]]);
+        // none left
+        let mut s = sim();
+        s.remap_emitters(&[None, None, None]);
+        assert!(kept(&s).is_empty());
+        // told of more emitters than any frame has been worked out for
+        let mut s = sim();
+        s.remap_emitters(&[Some(1), Some(0), Some(2), Some(4), None]);
+        assert_eq!(kept(&s), [was[1], was[0], was[2], (0.0, false, 0.0, None), (0.0, false, 0.0, None)]);
+        // told through the program, as whoever cannot reach the
+        // particles tells them: taken with the next frame, in the order
+        // told, and once
+        let mut s = sim();
+        remap_emitters(&[None, Some(0), Some(1)]);
+        remap_emitters(&[Some(1), Some(0)]);
+        s.take_moved();
+        assert_eq!(kept(&s), [was[2], was[1]]);
+        s.take_moved();
+        assert_eq!(kept(&s), [was[2], was[1]]);
     }
 }
