@@ -334,8 +334,12 @@ void main() {
     }
     if (!hit.valid && farOn && !deep) {
         uint farRoot = floatBitsToUint(pc.misc3.x);
-        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
-        vec3 roF = ro / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        // (where the detailed tree's window stands in the far one's is
+        // handed over, and the far root's size with it: each window
+        // moves by itself, and the detailed one is in the far one's
+        // middle only when neither has)
+        float farS = pc.farAt.w;
+        vec3 roF = ro / farScale + pc.farAt.xyz;
         // continue where the near trace stopped: its box exit, the
         // footprint handoff or the top of its content, whichever came first
         vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
@@ -500,16 +504,20 @@ void main() {
     // 0.045 ms on the benchmark flight, where almost nothing waits -
     // twenty instructions after the walk, in every subgroup that has one
     // such ray - and at 180 m/s it changes nothing. Not kept.)
+    // (Both are the world's, not the window's - svo.glsl, voxelShade:
+    // the grain is hashed of the world's cell, and the drift's lattices
+    // are handed the corner of the tree the hit is in. That is here,
+    // where a hit is shaded, and nowhere in a walk.)
     vec3 albedo = hit.color;
     if (hit.matId != 0u) {
         MaterialDef md = materials[hit.matId];
-        ivec3 vc = ivec3(floor(hit.cellPos / cs));
+        ivec3 vc = worldCell(ivec3(floor(hit.cellPos / cs)), tree, uint(findMSB(uint(cs))));
         uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
                           ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
         float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
         vec2 wp = hp.xz * (VOXEL_M * scale);
-        float drift = valueNoise2(wp * (1.0 / 9.0))
-            + 0.6 * valueNoise2(wp * (1.0 / 47.0) + 31.7) - 0.8;
+        float drift = valueNoise2(wp * (1.0 / 9.0) + pc.drift[tree].xy, pc.driftK[tree].x)
+            + 0.6 * valueNoise2(wp * (1.0 / 47.0) + pc.drift[tree].zw, pc.driftK[tree].y) - 0.8;
         albedo *= max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
     }
 
@@ -546,13 +554,17 @@ void main() {
         litCs = s;
         cellMid = (floor(litAt / s) + 0.5) * s;
     }
-    ivec3 q = ivec3(floor(cellMid / s));
+    // (A texel is keyed by the world's cell, not the window's: the table
+    // keeps a fingerprint of each key and nothing to find it by again,
+    // so what is in it cannot be moved when a window is - its keys have
+    // to be ones a shift does not change.)
+    uint lvl = uint(log2(s) + 0.5);
+    ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
     uint face = 6u;
     if (perFace) {
         face = hit.normal.x != 0.0 ? 0u : (hit.normal.y != 0.0 ? 2u : 4u);
         if (hit.normal.x + hit.normal.y + hit.normal.z > 0.0) face += 1u;
     }
-    uint lvl = uint(log2(s) + 0.5);
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
     // what the shade pass is to light the pixel with: the texel's slot,
@@ -569,8 +581,10 @@ void main() {
             // A surface that has just come this close was lit, a moment
             // ago, through the coarser texel around it: start from that
             // value so refinement is a correction, never a pop.
+            // (the cell around it, k sizes up, is its own key shifted
+            // down: the world's cell of the world's cell)
             for (uint k = 1u; k <= 3u && !seeded; k++) {
-                ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
+                ivec3 qp = q >> int(k);
                 uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
                 if (ps == LC_NONE) continue;
                 uvec2 pv = lcValue(ps);

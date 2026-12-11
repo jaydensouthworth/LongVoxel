@@ -40,32 +40,40 @@ use voxel_sim::runner::{SimHandle, SnapshotOut};
 use voxel_sim::shape::VoxelShape;
 
 /// What draws the world, as far as a frame here has to do with it: it is
-/// asked what its rays met too coarse, and told where the content of the
-/// voxels has changed. (The window's renderer; and the one a run without
-/// a window has, which is that one with what is drawn over a frame about
-/// it.)
+/// asked what its rays met too coarse and where the frame is seen from,
+/// and told where the content of the voxels has changed. (The window's
+/// renderer; and the one a run without a window has, which is that one
+/// with what is drawn over a frame about it.)
 pub trait Picture {
     /// See [`TraceRenderer::take_seen`].
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>);
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2];
     /// See [`TraceRenderer::note_changed_box`].
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]);
+    /// See [`TraceRenderer::eye`].
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3;
 }
 
 impl Picture for TraceRenderer {
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
         TraceRenderer::take_seen(self, out)
     }
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         TraceRenderer::note_changed_box(self, lo, hi)
     }
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3 {
+        TraceRenderer::eye(self, camera, packets)
+    }
 }
 
 impl Picture for HeadlessRenderer {
-    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+    fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
         self.inner.take_seen(out)
     }
     fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         HeadlessRenderer::note_changed_box(self, lo, hi)
+    }
+    fn eye(&self, camera: &Camera, packets: &[Packet]) -> DVec3 {
+        self.inner.eye(camera, packets)
     }
 }
 
@@ -95,7 +103,10 @@ pub struct Options {
 ///   on its own thread the streamer comes first. (Neither order is
 ///   needed by anything read here: the streamer builds on its own
 ///   thread, and what it is asked in a frame is never ready in the same
-///   one. Each is kept so that neither path's frames move.)
+///   one. Each is kept so that neither path's frames move.) The lists
+///   of what is drawn are made last in both: they are laid from the
+///   eye the frame is drawn from, and that goes with where the trees'
+///   windows stand once the frame's writes are in ([`Picture::eye`]).
 /// - *Digs.* What a dig has done comes back from its thread some frames
 ///   on. Stepped here, a frame that steps waits for every dig that is
 ///   afoot before it does: a run without a window is to be the same
@@ -356,14 +367,15 @@ impl Live {
                 } else {
                     self.settled(renderer);
                 }
-                self.lists(camera.pos, on);
-                Ok(self.stream(camera, renderer))
+                let writes = self.stream(camera, renderer);
+                self.lists(renderer.eye(camera, &writes), on);
+                Ok(writes)
             }
             Some(Stepped::Apart(_)) => {
                 let writes = self.stream(camera, renderer);
                 // ... and the simulation's bodies, where they are at this
                 // moment
-                self.lists(camera.pos, 0.0);
+                self.lists(renderer.eye(camera, &writes), 0.0);
                 if let Some(Held { run: Stepped::Apart(handle), eye, .. }) = &mut self.sim {
                     // (the gases are shown about the eye: said when it has moved)
                     let cam = camera.pos;
@@ -394,16 +406,19 @@ impl Live {
             // frame's: the streamer makes a pass thirty times a second)
             self.seen_turn = self.seen_turn.wrapping_add(1);
             if self.options.seen && self.seen_turn % 4 == 0 {
-                renderer.take_seen(&mut self.seen);
-                self.streamer.set_seen(&self.seen);
+                // (cells of the trees as the frame that met them drew
+                // them: said with the corners it drew them at)
+                let drawn_at = renderer.take_seen(&mut self.seen);
+                self.streamer.set_seen(&self.seen, drawn_at);
             }
         }
         self.streamer.drain_some(UPLOAD_SEGMENT as usize / 2)
     }
 
     /// What the frame shows of the simulation: its bodies seen from
-    /// `cam`, its gases, its sheets, and what its last step cost. `on`:
-    /// see [`Pace::Here`].
+    /// `cam` (the eye the frame is drawn from, metres of the world), its
+    /// gases, its sheets, and what its last step cost. `on`: see
+    /// [`Pace::Here`].
     fn lists(&mut self, cam: DVec3, on: f32) {
         let Some(held) = &self.sim else { return };
         // (the step that is shown, how far between its two poses each
@@ -538,9 +553,13 @@ mod tests {
     }
 
     impl Picture for Told {
-        fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) {
+        fn take_seen(&mut self, out: &mut Vec<[u32; 2]>) -> [[i64; 3]; 2] {
             out.clear();
             self.asked += 1;
+            [[0; 3]; 2]
+        }
+        fn eye(&self, camera: &Camera, _: &[Packet]) -> DVec3 {
+            camera.pos
         }
         fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
             self.noted.push((lo, hi));
@@ -571,6 +590,7 @@ mod tests {
                 root: 0,
                 depth,
                 source,
+                corner: [0; 3],
                 units_per_m: 1.0 / voxel_m,
                 offset: [0.0; 3],
                 prefabs: world.prefabs.clone(),

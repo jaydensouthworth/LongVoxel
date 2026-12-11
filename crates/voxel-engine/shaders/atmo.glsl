@@ -48,7 +48,10 @@ vec3 atmoSource(vec3 d, float alt, out vec3 betaR, out float betaM) {
 
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
-    float alt = pc.pos.y;
+    // (how high the eye is over the world's datum: not its height in the
+    // tree's window, which is a shift cell more or less when the window
+    // has moved up or down)
+    float alt = pc.pos.w;
     vec3 betaR;
     float betaM;
     vec3 src = atmoSource(d, alt, betaR, betaM);
@@ -68,7 +71,7 @@ vec3 skyRadiance(vec3 d) {
 // Fade a surface colour (radiance * pi) seen at distance `len` meters
 // along direction d: extinction plus in-scattering over the actual path.
 vec3 aerialPerspective(vec3 col, vec3 d, float len) {
-    float alt = pc.pos.y;
+    float alt = pc.pos.w;
     vec3 betaR;
     float betaM;
     vec3 src = atmoSource(d, alt, betaR, betaM);

@@ -816,10 +816,17 @@ impl ParticleRenderer {
         // the frame's orders (SimFrame)
         let mut frame = vec![0u8; 64 + MAX_ENTRIES * 32];
         let cam_rel: [f32; 3] = std::array::from_fn(|a| (cam_pos[a] - want[a]) as f32);
+        // (The origin is said as the place of the world it is, in whole
+        // voxels - a multiple of 256 m is one - and in 32 bits: the
+        // shaders want it from the corner of the tree they walk, and
+        // take that off themselves, from the corner the frame is drawn
+        // with (particle_common.glsl, simOrigin). This frame's orders
+        // are made before it is known whether a window moves in it.)
+        let origin_vox = want.map(|w| f32::from_bits((w / crate::VOXEL_SIZE_M as f64).round() as i64 as i32 as u32));
         let head_f: [f32; 12] = [
             shift[0], shift[1], shift[2], dt as f32,
             cam_rel[0], cam_rel[1], cam_rel[2], (time_s % 4096.0) as f32,
-            want[0] as f32, want[1] as f32, want[2] as f32, wind_speed,
+            origin_vox[0], origin_vox[1], origin_vox[2], wind_speed,
         ];
         frame[..48].copy_from_slice(bytemuck::cast_slice(&head_f));
         let win: [u32; 4] = [window, attempts, POOL - 1, sim.frames];

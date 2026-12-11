@@ -209,12 +209,12 @@ impl HeadlessRenderer {
         self.sheet_list = tiles;
     }
 
-    fn draws(&mut self, setup: &FrameSetup) -> Result<ParticleFrame> {
+    fn draws(&mut self, setup: &FrameSetup, eye: [f64; 3]) -> Result<ParticleFrame> {
         let draws = self.particles.prepare(
             self.inner.next_parity(),
             &self.effects,
             &setup.camera,
-            setup.camera.pos.to_array(),
+            eye,
             self.inner.width as f32 / self.inner.height as f32,
             setup.time_s,
             self.inner.wind_speed(),
@@ -228,12 +228,14 @@ impl HeadlessRenderer {
     /// Frames accumulate exactly as in the viewer (temporal resolve,
     /// lighting cache), so a run of them converges to a still.
     pub fn render(&mut self, gpu: &Gpu, setup: &FrameSetup) -> Result<PassTimes> {
-        let draws = self.draws(setup)?;
+        // (what is laid over the tree from the eye is laid from the eye
+        // the shaders have: `TraceRenderer::eye`)
+        let eye = self.inner.eye(&setup.camera, &[]).to_array();
+        let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let eye = setup.camera.pos.to_array();
         let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
         let bodies = &self.bodies;
-        let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
+        let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
         let gases = self.gas.prepare(gas_parity, &view, &self.gas_list);
         self.inner.set_gases(gases);
@@ -274,7 +276,9 @@ impl HeadlessRenderer {
     }
 
     /// Like [`render`](Self::render), first applying streamed world
-    /// updates so the frame sees them.
+    /// updates so the frame sees them - and taking with them where the
+    /// trees' windows stand once they are in (`TraceRenderer::take_window`:
+    /// this is where a packet is applied).
     pub fn render_streamed(
         &mut self,
         gpu: &Gpu,
@@ -282,12 +286,13 @@ impl HeadlessRenderer {
         packets: &[crate::stream::Packet],
         setup: &FrameSetup,
     ) -> Result<PassTimes> {
-        let draws = self.draws(setup)?;
+        self.inner.take_window(packets);
+        let eye = self.inner.eye(&setup.camera, &[]).to_array();
+        let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
-        let eye = setup.camera.pos.to_array();
         let body_count = self.bodies.upload(self.inner.next_parity(), eye, &self.body_list);
         let bodies = &self.bodies;
-        let view = GasView::of(&setup.camera, self.inner.width as f32 / self.inner.height as f32);
+        let view = GasView::of(&setup.camera, eye, self.inner.width as f32 / self.inner.height as f32);
         let gas_parity = self.inner.next_parity();
         let gases = self.gas.prepare(gas_parity, &view, &self.gas_list);
         self.inner.set_gases(gases);
@@ -298,9 +303,6 @@ impl HeadlessRenderer {
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
         let inner = &mut self.inner;
-        if !packets.is_empty() {
-            inner.note_world_changed();
-        }
         let mut recorded: Result<usize> = Ok(0);
         gpu.one_shot(|d, cb| {
             gas.record_sends(d, cb, gas_parity);

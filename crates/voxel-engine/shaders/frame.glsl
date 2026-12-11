@@ -1,7 +1,15 @@
 // Per-frame parameters shared by every pass (mirrors types.rs FrameParams).
+//
+// A tree is a window on the world that moves (window.rs): every place
+// here is said from the corner of the tree it is a place of - the
+// detailed tree's where none is named - and so is every place a pass
+// works out. A walk wants nothing else. What is made of a place and has
+// to be the same whichever corner the place is said from - a hash of its
+// cell, a lattice of noise, a wave - takes the corner from `corner`,
+// `drift`, `ripple`, `phase` and `pos.w`, as each says (corner.rs).
 
 layout(std140, binding = 12) uniform Frame {
-    vec4 pos;         // camera position (meters)
+    vec4 pos;         // xyz = camera position (meters, from the detailed tree's corner), w = how high it is over the world's datum (m)
     vec4 right;
     vec4 up;
     vec4 forward;
@@ -12,7 +20,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
     vec4 misc2;       // x = beam grid width, y = beam grid height (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
-    vec4 misc3;       // far tree: x = root index (bits), y = near-origin offset (far units), z = far/near scale, w = enabled
+    vec4 misc3;       // far tree: x = root index (bits), y = unused (see farAt), z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
     vec4 atmo;        // x = haze extinction at 800 m (1/m), y = haze scale height (m), z = sun irradiance above the atmosphere, w = unused
@@ -26,9 +34,9 @@ layout(std140, binding = 12) uniform Frame {
     vec4 cloudA[2];   // xyz = the middle of a cloud's base (m), w = its radius (m)
     vec4 cloudB[2];   // x = height (m), y = share of the sun let through beneath, z = veil beneath (1/m), w = cells high
     vec4 cloudC[2];   // rgb = colour, w = cell size (m)
-    vec4 wind;        // xy = where the wind blows to (x, z; unit length), z = how far a gust moves what sways (voxels; 0: calm), w = how far the gusts have travelled (radians of their wave)
-    vec4 wind2;       // x = how far from the eye sway is worked out (voxels), y = radians of a gust's wave per voxel along the wind, z = how many wind zones, w = the swell's phase (radians)
-    vec4 windZone[2]; // where the wind blows harder: xy = centre (world m: x, z), z = radius (m), w = how much harder (in multiples, added)
+    vec4 wind;        // xy = where the wind blows to (x, z; unit length), z = how far a gust moves what sways (voxels; 0: calm), w = how far the gusts have travelled past the detailed tree's corner (radians of their wave)
+    vec4 wind2;       // x = how far from the eye sway is worked out (voxels), y = radians of a gust's wave per voxel along the wind, z = how many wind zones, w = the swell's phase at that corner (radians)
+    vec4 windZone[2]; // where the wind blows harder: xy = centre (m from the corner: x, z), z = radius (m), w = how much harder (in multiples, added)
     vec4 hotLo[4];    // boxes of the world just changed: xyz = corner (voxels), w = 1 if in use
     vec4 hotHi[4];    // ... and the opposite corner
     vec4 gasN;        // the gases (see weather.glsl): x = how many grids of them (four - cells of a metre, three, nine, twenty-seven - or none), y = how far this frame is from their state of a step ago to their last (0..1)
@@ -41,9 +49,26 @@ layout(std140, binding = 12) uniform Frame {
     vec4 gasInnerHi[8];// unused
     vec4 sheetN;      // liquid lying in sheets (sheet.glsl): x = 1 if there is any - 2 if within a tile of the eye, y = a cell's edge (m), z = its material, w = a tile's edge (m)
     vec4 sheetMap;    // xy = the low corner of the map of its tiles from the eye (m: x, z), z = how high the eye is (m), w = tiles to the map's edge
+    vec4 farAt;       // the far tree: xyz = where the detailed tree's corner stands in it (far units), w = its root's size (far units)
+    ivec4 corner[2];  // where each tree's window stands in the world: xyz = its corner in its own units, in 32 bits ([0] the detailed tree, [1] the far one)
+    vec4 drift[2];    // the tint that drifts over metres, for a place said from each tree's corner: xy = what to add to it in the lattice of 9 m, zw = in that of 47 m (svo.glsl, valueNoise2)
+    uvec4 driftK[2];  // ... and x, y = what to add to those lattices' hashes
+    vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
+    uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
+    vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
 } pc;
 
 const float VOXEL_M = 0.0625;
+
+// The world's cell that the cell `q` of tree `tree` is, for cells of
+// 2^level of that tree's units: what a hash of a cell is to be a hash
+// of - a voxel's grain, the key of a lighting texel - so that it is the
+// same cell's whichever corner the tree stands at. (A corner is a whole
+// number of shift cells, and no cell that is hashed is larger than one.
+// With every corner at the world's origin this is `q`.)
+ivec3 worldCell(ivec3 q, uint tree, uint level) {
+    return q + (pc.corner[tree].xyz >> int(level));
+}
 
 // Does the ray from `ro` (voxels) along `dir`, as far as `tMost`, pass
 // through a box of the world that has just been changed?

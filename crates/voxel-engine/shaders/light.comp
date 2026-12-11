@@ -29,7 +29,7 @@ void main() {
     bool volumetric = (r.flags & 4u) != 0u;
     float farScale = pc.misc3.z;
     uint farRoot = floatBitsToUint(pc.misc3.x);
-    float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
+    float farS = pc.farAt.w;
     bool farOn = pc.misc3.w > 0.5;
 
     uint root = farTree ? farRoot : 0u;
@@ -92,7 +92,7 @@ void main() {
             float capN = sd.y > 0.0 ? min(tNear, (topNear - org.y) / sd.y) : tNear;
             sunVis = traceOcc(0u, S, org, sd, kSun, 0.0, capN, fl, true);
             if (sunVis > 0.0 && farOn) {
-                vec3 orgF = org / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+                vec3 orgF = org / farScale + pc.farAt.xyz;
                 float capF = sd.y > 0.0 ? min(1250.0, (topFar - orgF.y) / sd.y) : 1250.0;
                 sunVis = traceOcc(farRoot, farS, orgF, sd, kSun, tNear / farScale,
                                   capF, 0.5, true);

@@ -3,11 +3,20 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat3, Vec3};
 
-/// Per-frame uniform block (std140, 32 vec4).
+/// Per-frame uniform block (std140).
+///
+/// Every place in it is said from the corner of the tree it is a place
+/// of - the detailed tree's, where no tree is named - which is where the
+/// shaders walk. What they make of a place that has to be the same from
+/// any corner has the corner handed to it here, each in its own way:
+/// `corner`, `drift`, `ripple`, `phase`, and the eye's height in `pos`
+/// (corner.rs).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameParams {
-    pub pos: [f32; 4], // camera position, world meters (w unused)
+    /// xyz = the camera, metres from the detailed tree's corner; w = how
+    /// high it is over the world's datum (m): what the air is thinned by
+    pub pos: [f32; 4],
     pub right: [f32; 4],
     pub up: [f32; 4],
     pub forward: [f32; 4],
@@ -22,8 +31,9 @@ pub struct FrameParams {
     /// x = beam grid width, y = beam grid height (0 disables the beam skip),
     /// z = frame index mod 8, w = trace mode (0 all, 1 checkerboard, 2 quarter, 3 eighth)
     pub misc2: [f32; 4],
-    /// far tree: x = root index (f32 bit-cast of u32), y = near-origin offset
-    /// in far units, z = far/near voxel scale, w = enabled
+    /// far tree: x = root index (f32 bit-cast of u32), y = unused (where
+    /// the detailed tree stands in it is `far_at`), z = far/near voxel
+    /// scale, w = enabled
     pub misc3: [f32; 4],
     /// xyz = direction to the sun, w = angular radius
     pub sun: [f32; 4],
@@ -46,7 +56,8 @@ pub struct FrameParams {
     pub tops: [f32; 4],
     /// x = how many clouds follow, y = how strong the wind is at the eye
     pub cloud_n: [f32; 4],
-    /// xyz = the middle of a cloud's base (m), w = its radius (m)
+    /// xyz = the middle of a cloud's base (m, from the detailed tree's
+    /// corner), w = its radius (m)
     pub cloud_a: [[f32; 4]; 2],
     /// x = height (m), y = share of the sun let through beneath, z = veil
     /// beneath (1/m), w = how many cells high its volume is
@@ -55,19 +66,22 @@ pub struct FrameParams {
     pub cloud_c: [[f32; 4]; 2],
     /// xy = where the wind blows to (x, z; unit length), z = how far a
     /// gust moves what sways (voxels; 0: calm), w = how far the gusts have
-    /// travelled (radians of their wave)
+    /// travelled (radians of their wave) - past the detailed tree's
+    /// corner: the wave at a place is `along * k - w`, with `along` said
+    /// from that corner
     pub wind: [f32; 4],
     /// x = how far from the eye sway is worked out (voxels), y = radians of
     /// a gust's wave per voxel along the wind, z = how many wind zones,
-    /// w = the swell's phase
+    /// w = the swell's phase (at the detailed tree's corner, likewise)
     pub wind2: [f32; 4],
-    /// Where the wind blows harder: xy = centre (world m: x, z), z =
-    /// radius (m), w = how much harder (in multiples, added)
+    /// Where the wind blows harder: xy = centre (m from the detailed
+    /// tree's corner: x, z), z = radius (m), w = how much harder (in
+    /// multiples, added)
     pub wind_zone: [[f32; 4]; 2],
     /// Boxes of the world that have just been changed (dug, built on, a
-    /// liquid run through): xyz = their corners (voxels), `hot_lo.w` = 1
-    /// for one in use. What is seen through one takes its new samples as
-    /// a moving picture does (resolve.comp).
+    /// liquid run through): xyz = their corners (voxels of the detailed
+    /// tree), `hot_lo.w` = 1 for one in use. What is seen through one
+    /// takes its new samples as a moving picture does (resolve.comp).
     pub hot_lo: [[f32; 4]; 4],
     pub hot_hi: [[f32; 4]; 4],
     /// The gases there are to draw (see [`GasParams`]).
@@ -81,6 +95,32 @@ pub struct FrameParams {
     pub gas_inner_hi: [[f32; 4]; 8],
     pub sheet_n: [f32; 4],
     pub sheet_map: [f32; 4],
+    /// The far tree, for a ray that goes on into it: xyz = where the
+    /// detailed tree's corner stands in it (far units), w = its root's
+    /// size (far units).
+    pub far_at: [f32; 4],
+    /// Where each tree's window stands in the world: xyz = its corner, in
+    /// its own units, in 32 bits (`corner::wrapped`). `[0]` the detailed
+    /// tree, `[1]` the far one.
+    pub corner: [[i32; 4]; 2],
+    /// The tint that drifts over metres (svo.glsl, `valueNoise2`), for a
+    /// place said from each tree's corner: xy = what to add to it in the
+    /// lattice of 9 m, zw = in the lattice of 47 m (that lattice's own
+    /// 31.7 with it) ...
+    pub drift: [[f32; 4]; 2],
+    /// ... and x, y = what to add to those two lattices' hashes
+    /// (`corner::lattice`).
+    pub drift_k: [[u32; 4]; 2],
+    /// The ripples of still water (water.glsl), three lattices: of each,
+    /// xy = what to add to a place in it (its own offset with it) ...
+    pub ripple: [[f32; 4]; 3],
+    /// ... and x, y, z = what to add to each one's hashes.
+    pub ripple_k: [u32; 4],
+    /// x = the tremble of a blade held over by the wind, past what `wind`
+    /// has (turns: svo.glsl `leanAt`); y, z = the two waves a front of
+    /// swash is bent by, at the detailed tree's corner (radians:
+    /// particle.vert)
+    pub phase: [f32; 4],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

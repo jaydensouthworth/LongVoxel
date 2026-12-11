@@ -157,8 +157,8 @@ void main() {
     if (!h.valid && !spent && farOn) {
         // ... and on into the far tree, as the eye's rays go (trace.comp)
         uint farRoot = floatBitsToUint(pc.misc3.x);
-        float farS = pc.misc.y / farScale + 2.0 * pc.misc3.y;
-        vec3 roF = roR / farScale + vec3(pc.misc3.y, 0.0, pc.misc3.y);
+        float farS = pc.farAt.w;
+        vec3 roF = roR / farScale + pc.farAt.xyz;
         vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
         vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
         float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
@@ -194,7 +194,7 @@ void main() {
     float cs = h.cellSize;
     vec3 hp = roH + r * h.t;
     vec3 n = nodeNormal(h.normalIdx);
-    vec3 albedo = h.color * voxelShade(h.matId, h.cellPos, cs, hp.xz * (VOXEL_M * scale));
+    vec3 albedo = h.color * voxelShade(h.matId, h.cellPos, cs, hp.xz * (VOXEL_M * scale), tree);
 
     // Its lighting texel is the one a straight look from as far would
     // give it (trace.comp) - without a face of its own: an image in
@@ -205,8 +205,10 @@ void main() {
     bool volumetric = s == cs && cs >= 2.0 * F && h.foliage;
     vec3 cellMid = h.cellPos + 0.5 * cs;
     uint lvl = uint(log2(s) + 0.5);
+    // (keyed by the world's cell, as in trace.comp)
+    ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
     bool claimed;
-    uint slot = lcFindOrInsert(ivec3(floor(cellMid / s)), lvl | (6u << 5) | (tree << 8), claimed);
+    uint slot = lcFindOrInsert(q, lvl | (6u << 5) | (tree << 8), claimed);
     // (with no texel to be had: most of the sun, most of the sky)
     uint light = 39321u | (49151u << 16);
     if (slot != LC_NONE) {
@@ -218,7 +220,7 @@ void main() {
             // (a new texel starts from the coarser one around it, as in
             // trace.comp)
             for (uint k = 1u; k <= 3u && !seeded; k++) {
-                ivec3 qp = ivec3(floor(cellMid / (s * exp2(float(k)))));
+                ivec3 qp = q >> int(k);
                 uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
                 if (ps == LC_NONE) continue;
                 uvec2 pv = lcValue(ps);

@@ -172,6 +172,25 @@ struct Args {
     shift_test: bool,
     /// `--sheet-truth x,z[,r[,dip[,under]]]`: see `sheet_truth`.
     sheet_truth: Option<Vec<f32>>,
+    /// `--follow`: the trees' windows follow the camera
+    /// (`Streamer::follow`). Not unless asked, yet.
+    follow: bool,
+    /// `--shift-at <frame>:<dx>,<dy>,<dz>[:<tree>]`, as often as wanted:
+    /// before that frame of a run without a window, tree `tree`'s window
+    /// (0, the detailed one, if not said) is moved that many shift cells
+    /// (`Streamer::shift`) - and from a dozen frames before the first of
+    /// them, how far each frame is from the one before it is said, with
+    /// the frame each move's packet was applied in: a shift is not to be
+    /// seen.
+    shift_at: Vec<(u32, [i32; 3], usize)>,
+    /// `--watch <from>:<upto>`: how far each of those frames is from the
+    /// one before it, said as `--shift-at` says it and with no window
+    /// moved: what two frames at rest differ by, to set a shift against.
+    watch: Option<(u32, u32)>,
+    /// `--settle-first`: the first view held until the streamer has
+    /// caught up with it - and on to a whole number of times three
+    /// thousand frames - before the run's frames begin (and are counted).
+    settle_first: bool,
 }
 
 fn parse_args() -> Args {
@@ -257,6 +276,10 @@ fn parse_args() -> Args {
         edit_test: false,
         shift_test: false,
         sheet_truth: None,
+        follow: false,
+        shift_at: Vec::new(),
+        watch: None,
+        settle_first: false,
     };
     let vec3 = |s: String| {
         let v: Vec<f32> = s.split(',').map(|s| s.parse().unwrap()).collect();
@@ -377,6 +400,21 @@ fn parse_args() -> Args {
             "--edit-test" => a.edit_test = true,
             "--shift-test" => a.shift_test = true,
             "--sheet-truth" => a.sheet_truth = Some(val().split(',').map(|s| s.parse().unwrap()).collect()),
+            "--follow" => a.follow = true,
+            "--settle-first" => a.settle_first = true,
+            "--watch" => {
+                let v = val();
+                let (from, upto) = v.split_once(':').expect("--watch <from>:<upto>");
+                a.watch = Some((from.parse().unwrap(), upto.parse().unwrap()));
+            }
+            "--shift-at" => {
+                let v = val();
+                let mut parts = v.split(':');
+                let frame: u32 = parts.next().and_then(|f| f.parse().ok()).expect("--shift-at <frame>:<dx>,<dy>,<dz>[:<tree>]");
+                let by: Vec<i32> = parts.next().expect("--shift-at: how far").split(',').map(|c| c.parse().unwrap()).collect();
+                let tree: usize = parts.next().map_or(0, |t| t.parse().unwrap());
+                a.shift_at.push((frame, [by[0], by[1], by[2]], tree));
+            }
             other => panic!("unknown flag {other}"),
         }
     }
@@ -1739,7 +1777,7 @@ fn stream_test(
         .map(|t| {
             let a = vec_f64(to);
             (
-                t.source.clone(),
+                t.window(),
                 BuildParams {
                     depth: t.depth,
                     anchor_vox: [0, 1, 2].map(|i| a[i] * t.units_per_m + t.offset[i]),
@@ -2200,7 +2238,9 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
             content: t.source.clone(),
             depth: t.depth,
             units_per_m: t.units_per_m,
-            offset: t.offset,
+            // (as it would be with the tree's corner at its content's
+            // origin: a corner the streamer says is counted from there)
+            offset: [0, 1, 2].map(|a| t.offset[a] + t.corner[a] as f64),
             root: t.root,
             prefabs: t.prefabs.clone(),
         })
@@ -2907,8 +2947,8 @@ fn sheet_truth(
             streamer.set_view(vec_f64(camera.basis().z_axis));
             made += 1;
             if made % 4 == 0 {
-                renderer.inner.take_seen(&mut seen);
-                streamer.set_seen(&seen);
+                let drawn_at = renderer.inner.take_seen(&mut seen);
+                streamer.set_seen(&seen, drawn_at);
             }
             let writes = streamer.drain_some(UPLOAD_SEGMENT as usize / 2);
             let setup = FrameSetup {
@@ -3125,18 +3165,56 @@ fn main() -> Result<()> {
     if args.probe {
         // grid of ground height / forest density around world center,
         // for choosing camera and tour positions
+        // (about `--pos`, if one is said: the ground is asked wherever
+        // the world goes, and a place a thousand kilometres out is
+        // chosen as one at its middle is. Lakes are where the ground is
+        // under the water's level, which is said; and with it the place
+        // the scene's own start would be looked for from here - the
+        // most forested near 1,350 m - and how far the nearest water is.)
         let near_src = alpine_of(&near_src, "--probe")?;
         let c = world_m as f64 * 0.5;
+        let (cx, cz) = args.pos.map_or((c, c), |p| (p.x as f64, p.z as f64));
+        let level = near_src.water_level();
+        log::info!("about {cx:.0},{cz:.0}: ground height / forest density (%), every 500 m; water stands at {level:.1} m");
         for dz in (-16..=16).step_by(2) {
             let mut row = String::new();
             for dx in (-16..=16).step_by(2) {
-                let (x, z) = (c + dx as f64 * 250.0, c + dz as f64 * 250.0);
+                let (x, z) = (cx + dx as f64 * 250.0, cz + dz as f64 * 250.0);
                 let h = near_src.height_m(x, z, 0.5).0;
                 let d = near_src.forest_density(x, z, h);
                 row.push_str(&format!("{:5.0}/{:3.0} ", h, d * 100.0));
             }
             log::info!("z{:+05}: {}", dz * 250, row);
         }
+        let (mut best, mut wet) = ((cx, cz, f64::MIN), None::<(f64, f64, f64)>);
+        for dz in -14..=14 {
+            for dx in -14..=14 {
+                let (x, z) = (cx + dx as f64 * 220.0, cz + dz as f64 * 220.0);
+                let h = near_src.height_m(x, z, 2.0).0;
+                let score = near_src.forest_density(x, z, h) * 3.0 - (h - 1350.0).abs() / 1500.0;
+                if score > best.2 {
+                    best = (x, z, score);
+                }
+            }
+        }
+        for dz in -40..=40 {
+            for dx in -40..=40 {
+                let (x, z) = (best.0 + dx as f64 * 50.0, best.1 + dz as f64 * 50.0);
+                let far = ((dx * dx + dz * dz) as f64).sqrt() * 50.0;
+                if near_src.height_m(x, z, 2.0).0 < level - 1.0 && wet.is_none_or(|w| far < w.2) {
+                    wet = Some((x, z, far));
+                }
+            }
+        }
+        let y = near_src.height_m(best.0, best.1, 0.1).0 + 24.0;
+        log::info!(
+            "the most forested place near 1,350 m within 3 km: --pos {:.0},{:.1},{:.0} (forest {:.0}%); the nearest water within 2 km of it: {}",
+            best.0,
+            y,
+            best.1,
+            near_src.forest_density(best.0, best.1, y - 24.0) * 100.0,
+            wet.map_or("none".to_string(), |w| format!("{:.0} m off, at {:.0},{:.0}", w.2, w.0, w.1))
+        );
         return Ok(());
     }
 
@@ -3381,6 +3459,15 @@ fn main() -> Result<()> {
         hysteresis: args.exact_stream.then_some(1.0),
     });
     drop(world);
+    // The trees are windows on the world, and follow the camera where
+    // that is asked for (`--follow`), of a scene whose world has no edge
+    // (`Scene::follows`). What draws them takes where each stands with
+    // the streamer's packets (`TraceRenderer::take_window`).
+    if scene.follows() && args.follow {
+        for tree in 0..1 + far_root.is_some() as usize {
+            streamer.follow(tree, true);
+        }
+    }
     let streaming = !args.no_stream;
 
     if args.view {
@@ -3909,7 +3996,38 @@ fn main() -> Result<()> {
             let n: Vec<u32> = v.split(',').filter_map(|c| c.parse().ok()).collect();
             (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]])
         });
+        // (`--path bench`: where its f32 steps are counted from)
+        let bench_from = glam::DVec3::from(world_info.corners[0].map(|c| c as f64 * VOXEL_SIZE_M as f64));
+        // (`--shift-at`: the frames each forced move's packet was applied
+        // in, and - from a dozen frames before the first - how far each
+        // frame is from the one before it)
+        let watch_from = args.shift_at.iter().map(|s| s.0).min().map(|f| f.saturating_sub(12)).or(args.watch.map(|w| w.0));
+        // (... to sixty frames past the last: a picture read back every
+        // frame is forty milliseconds of each)
+        let watch_upto = args.shift_at.iter().map(|s| s.0).max().map_or(args.watch.map_or(0, |w| w.1), |f| f + 60);
+        if args.settle_first && streaming {
+            let mut held = 0u32;
+            // (said in the same place for a moment first: until then the
+            // streamer has not heard of this camera at all. And for a
+            // whole number of times three thousand frames: what the
+            // scene's clock moves - the wind, the rain, the clouds'
+            // shadows - is then at the same moment in every run that
+            // settles within the same three thousand, and two such runs
+            // can be set side by side frame for frame.)
+            while (held < 60 || !live.streamer().settled() || held % 3000 != 0) && held < 60_000 {
+                frame(&mut live, &mut renderer, camera)?;
+                held += 1;
+            }
+            log::info!("--settle-first: the streamer caught up with the first view in {held} frames");
+        }
+        let mut watched: Option<Vec<u8>> = None;
+        let mut moved_at: Vec<u32> = Vec::new();
         for i in 0..args.frames.max(1) {
+            for (_, by, tree) in args.shift_at.iter().filter(|s| s.0 == i) {
+                log::info!("frame {i}: tree {tree}'s window asked to move {by:?} shift cells");
+                live.streamer().shift(*tree, *by);
+            }
+            let corners_before = renderer.inner.corners();
             if let Some(p) = &args.path {
                 if let Some(speed) = p.strip_prefix("bench:") {
                     // The viewer's benchmark flight: forward with a slow
@@ -3929,17 +4047,20 @@ fn main() -> Result<()> {
                     // (Each frame's place is the last one's and a step,
                     // rounded to f32 as it was when the camera was one:
                     // the flight this is measured against is that one,
-                    // frame for frame.)
-                    let mut at = camera.pos.as_vec3();
+                    // frame for frame. In f32 from where the detailed
+                    // tree was built, which at the scene's own start is
+                    // the world's origin, as it was - and a thousand
+                    // kilometres out is still a step of millimetres.)
+                    let mut at = (camera.pos - bench_from).as_vec3();
                     at += heading * speed * step;
                     let q = at;
-                    let mut g = height(q.x as f64, q.z as f64, 1.0, "--path bench")?;
+                    let mut g = height(q.x as f64 + bench_from.x, q.z as f64 + bench_from.z, 1.0, "--path bench")?;
                     for ahead in [40.0f32, 90.0, 160.0] {
                         let a = q + heading * ahead;
-                        g = g.max(height(a.x as f64, a.z as f64, 1.0, "--path bench")?);
+                        g = g.max(height(a.x as f64 + bench_from.x, a.z as f64 + bench_from.z, 1.0, "--path bench")?);
                     }
                     at.y += (g as f32 + args.bench_agl - at.y) * (step * 1.5).min(1.0);
-                    camera.pos = at.as_dvec3();
+                    camera.pos = bench_from + at.as_dvec3();
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);
@@ -3956,6 +4077,42 @@ fn main() -> Result<()> {
             }
             times.push(frame(&mut live, &mut renderer, camera)?);
             walls.push(wall.elapsed().as_secs_f32() * 1e3);
+            let corners = renderer.inner.corners();
+            if corners != corners_before {
+                moved_at.push(i);
+                log::info!(
+                    "frame {i}: a window's move applied: the trees' corners {:?} (shift cells: {:?}, {:?}); the frame {:.2} ms of the GPU, {:.2} ms by the clock",
+                    corners,
+                    corners[0].map(|c| c / (world_info.root_size_vox as i64 / 16).max(1)),
+                    corners[1].map(|c| c / (world_info.far_size as i64 / 16).max(1)),
+                    times.last().unwrap().total(),
+                    walls.last().unwrap()
+                );
+            }
+            if watch_from.is_some_and(|from| i >= from && i <= watch_upto) {
+                let px = renderer.read_pixels(&gpu)?;
+                if let Some(before) = &watched {
+                    let n = (args.width * args.height) as f64;
+                    let (mut sum, mut over, mut most) = (0u64, 0u64, 0u8);
+                    for (a, b) in before.chunks_exact(4).zip(px.chunks_exact(4)) {
+                        let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+                        sum += d as u64;
+                        over += (d > 8) as u64;
+                        most = most.max(d);
+                    }
+                    // (at rest N: the frame was drawn as the Nth with
+                    // neither the camera moved nor the world edited
+                    // within sight; 0: as one in which either was)
+                    log::info!(
+                        "frame {i} against the one before: mean {:.4}/255, {:.4}% of pixels beyond 8, most {most}, at rest {}{}",
+                        sum as f64 / n,
+                        over as f64 * 100.0 / n,
+                        renderer.inner.at_rest(),
+                        if corners != corners_before { "  <- the move" } else { "" }
+                    );
+                }
+                watched = Some(px);
+            }
             if let Some((prefix, every, from)) = &seq {
                 if i >= *from && (i - *from) % *every == 0 {
                     let px = renderer.read_pixels(&gpu)?;
@@ -4001,6 +4158,24 @@ fn main() -> Result<()> {
             worst_px.push(
                 live.streamer().stats().worst_px_milli.load(std::sync::atomic::Ordering::Relaxed) as f32
                     / 1000.0,
+            );
+        }
+        for &at in &moved_at {
+            // (a window's move in a flight: its frame and the ten after,
+            // against the flight's own slowest hundredth)
+            let mut all: Vec<f64> = times.iter().map(|t| t.total()).collect();
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p99 = all[(all.len() * 99 / 100).min(all.len() - 1)];
+            let mut by_clock = walls.clone();
+            by_clock.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let clock99 = by_clock[(by_clock.len() * 99 / 100).min(by_clock.len() - 1)];
+            let upto = (at as usize + 11).min(times.len());
+            let span: Vec<String> = times[at as usize..upto].iter().map(|t| format!("{:.2}", t.total())).collect();
+            let clock: Vec<String> = walls[at as usize..upto].iter().map(|w| format!("{w:.2}")).collect();
+            log::info!(
+                "the move applied in frame {at}: that frame and the ten after, ms of the GPU: {}; by the clock: {}; the run's slowest hundredth is from {p99:.2} ms of the GPU, {clock99:.2} ms by the clock",
+                span.join(" "),
+                clock.join(" ")
             );
         }
         if args.path.is_some() && streaming {
