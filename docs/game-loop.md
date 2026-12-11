@@ -36,3 +36,21 @@ cargo test --release -p voxel-scene --test game_loop measure_game_frames -- --ig
 ```
 
 The `--game-fps` option changes the host cadence. Runs at 30, 60, 144, 250 and 1,000 Hz take the same 120 physics steps over two seconds. The regression test compares the falling body’s position and the game system’s command history on every tick. It also samples interpolated body poses between ticks.
+
+## Save and resume the walking game
+
+The example walking game can checkpoint between presentation frames. This saves the live character and rigid-body simulation to a separate slot. The first command stops 417 ms into the two-second course, while the player is jumping and the crate is falling. The second opens the slot in a fresh process and finishes the remaining time at another presentation rate.
+
+```sh
+cargo run -p voxel-app -- --scene walk-course --game assets/scenes/walk-course/walk.run.ron --game-for-ms 417 --game-save /tmp/course.lvsave
+cargo run -p voxel-app -- --game-load /tmp/course.lvsave --game-fps 144
+cargo test --release -p voxel-app --test game_save
+```
+
+Use `--game-for-ms` to control how many milliseconds this launch advances. Zero inspects the restored state. `--game-save` can replace the same slot after another segment. The slot remembers the scene argument, the unspent duration and all future inputs. Open it from the same project, or pass `--scene` to locate a moved copy. To submit more actions after loading, also supply a new `--game` recipe. Its duration belongs to this launch and its input ticks are absolute, greater than the restored tick. Already queued inputs execute first at a shared tick.
+
+Version 1 stores the player's world position, collision dimensions, step height, jump velocity, grounded state, held actions and run counters. The fixed clock retains its fractional phase and queued commands. Authored rigid bodies retain stable scene IDs, previous and current poses, linear and angular velocities, sleep and immersion state, and solver contact impulses. Restore installs these values before the worker starts. Load time is independent of elapsed play time.
+
+A slot checks its version, payload checksum and authored scene fingerprint. The fingerprint includes effective entity and definition rows, pack fingerprints, file-backed models, authored voxel edit indices and physical definitions. Keep the same build, project and scene overrides for deterministic continuation. Saving writes and syncs a sibling file before an atomic rename. On Unix it also syncs the parent directory. V1 slots have a 64 MiB limit.
+
+The walking host supports scenes with static world collision and optional authored rigid bodies. Saving a changed body roster, joints, custom simulation components, rubble, gas, fluids or soft bodies requires additional state codecs. The walking game has no runtime voxel brush or entity-authoring commands. Session voxel edits are rejected. Editor Play, runtime-spawned entities, game-specific ECS resources and session edit layers need their own save integration. The regression compares complete slot bytes after both an airborne cut and a ground-contact cut across independent processes.

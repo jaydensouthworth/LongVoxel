@@ -51,6 +51,29 @@ pub struct Frame {
 const HZ_SCALE: f64 = 10_000.;
 const TICK: u128 = 1_000_000_000 * HZ_SCALE as u128;
 
+/// The host serializes this beside its game and physics state. The clock
+/// alone cannot recreate a simulation or a game's callback-owned state.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameClock<C> {
+    tick: u64,
+    phase: u64,
+    dt: f64,
+    rate: u64,
+    limit: u32,
+    paused: bool,
+    show_current: bool,
+    commands: BTreeMap<u64, Vec<C>>,
+}
+
+impl<C> GameClock<C> {
+    pub fn pending(&self) -> impl Iterator<Item = (u64, &C)> {
+        self.commands
+            .iter()
+            .flat_map(|(&tick, commands)| commands.iter().map(move |c| (tick, c)))
+    }
+}
+
 pub struct GameLoop<'a, C> {
     scene: &'a mut Scene,
     commands: BTreeMap<u64, Vec<C>>,
@@ -120,6 +143,60 @@ impl<'a, C> GameLoop<'a, C> {
     }
     pub fn scene(&self) -> &Scene {
         self.scene
+    }
+
+    /// Capture between frames. No cloning or bookkeeping on ordinary ticks.
+    pub fn clock(&self) -> Result<GameClock<C>>
+    where
+        C: Clone,
+    {
+        ensure!(
+            self.state != State::Failed,
+            "cannot save a partial fixed update"
+        );
+        Ok(GameClock {
+            tick: self.tick,
+            phase: self.phase as u64,
+            dt: self.dt,
+            rate: self.rate,
+            limit: self.limit,
+            paused: self.state == State::Paused,
+            show_current: self.show_current,
+            commands: self.commands.clone(),
+        })
+    }
+
+    /// Install into a freshly started game. For a simulated scene, restore
+    /// its corresponding world in the `start_with` preparation callback.
+    pub fn restore_clock(&mut self, saved: GameClock<C>) -> Result<()> {
+        ensure!(
+            self.tick == 0
+                && self.phase == 0
+                && self.commands.is_empty()
+                && self.state == State::Running,
+            "restore into a fresh game clock"
+        );
+        ensure!(
+            self.dt.to_bits() == saved.dt.to_bits()
+                && self.rate == saved.rate
+                && self.limit == saved.limit,
+            "save uses a different fixed clock policy"
+        );
+        ensure!(
+            u128::from(saved.phase) < TICK
+                && saved.tick < u64::MAX
+                && saved.commands.keys().all(|t| *t > saved.tick),
+            "invalid saved clock phase or command tick"
+        );
+        ensure!(
+            self.snapshot.as_ref().is_none_or(|s| s.step == saved.tick),
+            "saved clock and restored simulation steps differ"
+        );
+        self.tick = saved.tick;
+        self.phase = saved.phase.into();
+        self.commands = saved.commands;
+        self.show_current = saved.show_current;
+        self.set_paused(saved.paused)
     }
 
     /// Same-tick commands retain submission order. Late commands are rejected.

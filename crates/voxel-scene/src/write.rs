@@ -149,7 +149,7 @@ impl Layer {
     }
 }
 
-fn record_text(record: &Record, reg: Option<&Registry>) -> String {
+pub(crate) fn record_text(record: &Record, reg: Option<&Registry>) -> String {
     let mut said = vec![format!("id: {}", quoted(&record.id.0))];
     if !record.name.is_empty() {
         said.push(format!("name: {}", quoted(&record.name)));
@@ -232,6 +232,15 @@ pub fn write_file(path: &Path, text: &str) -> Result<()> {
 
 /// Replace a layer or generated model with a completely written sibling.
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_bytes(path, bytes, false)
+}
+
+/// Atomic slot replacement with file and (on Unix) directory durability.
+pub fn write_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_bytes(path, bytes, true)
+}
+
+fn replace_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -246,8 +255,15 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     };
     let result = file.write_all(bytes).and_then(|()| {
+        if durable { file.sync_all()?; }
         drop(file);
-        std::fs::rename(&beside, path)
+        std::fs::rename(&beside, path)?;
+        #[cfg(unix)]
+        if durable {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     });
     if result.is_err() { let _ = std::fs::remove_file(&beside); }
     result.with_context(|| format!("writing {}", path.display()))

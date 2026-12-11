@@ -10,7 +10,7 @@ rayon.workspace = true
 # run in: handed on as `voxel_sim::ecs` and `voxel_sim::app`, lib.rs)
 voxel-ecs = { path = "../voxel-ecs" }
 voxel-engine = { path = "../voxel-engine" }
-glam.workspace = true
+glam = { workspace = true, features = ["serde"] }
 log.workspace = true
 anyhow.workspace = true
 serde = { version = "1", features = ["derive"] }
