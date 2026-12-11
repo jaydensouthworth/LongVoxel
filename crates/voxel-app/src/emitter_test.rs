@@ -7,7 +7,7 @@
 //! from its rows whenever one of them changes (voxel-scene,
 //! `effects.rs`), and an emitter taken out of it moves every one after
 //! it up a place. The particles are told where each has gone
-//! (`particles::remap_emitters`); told nothing, the emitter that moves
+//! (`HeadlessRenderer::remap_emitters`); told nothing, the emitter that moves
 //! into the first one's place lets off its burst a second time.
 //!
 //! The test, of a scene with three emitters or more (its first no
@@ -55,7 +55,7 @@ fn differ(a: &[u8], b: &[u8]) -> (f64, usize) {
 pub fn run(
     scene: &mut Scene,
     gpu: &mut Gpu,
-    renderer_for: &mut dyn FnMut(&mut Gpu) -> Result<HeadlessRenderer>,
+    renderer_for: &mut dyn FnMut(&mut Gpu, u32, u32) -> Result<HeadlessRenderer>,
     (width, height): (u32, u32),
     setup: &dyn Fn(u32) -> FrameSetup,
     frames: u32,
@@ -73,39 +73,50 @@ pub fn run(
     let mut pictures: Vec<Vec<u8>> = Vec::new();
     // (taken away?, the particles told?)
     for (name, away, told) in [("kept", false, false), ("kept_again", false, false), ("told", true, true), ("untold", true, false)] {
-        let mut renderer = renderer_for(gpu)?;
-        renderer.set_effects(gpu, scene.effects().clone())?;
+        let mut renderer = renderer_for(gpu, width, height)?;
         let mut undo = None;
-        for frame in 0..frames {
-            if away && frame == half {
-                let (before, version) = (scene.emitters().to_vec(), scene.effects_version());
-                // (put out of use, which is how a thing of any layer is
-                // taken out of a scene from the layer being written: its
-                // emitter is in the list no longer)
-                undo = Some(scene.apply(Change::SetOff { target: Target::Entity(first.clone()), off: true })?);
-                // (what whoever draws a scene does when its effects have
-                // been made again: the particles told where each emitter
-                // has gone, and the effects set anew)
-                ensure!(scene.effects_version() != version, "--emitter-test: an emitter was taken away and the scene's effects are as they were");
-                if told {
-                    voxel_engine::particles::remap_emitters(&emitters_moved(&before, scene.emitters()));
+        let draw = (|| -> Result<Vec<u8>> {
+            renderer.set_effects(gpu, scene.effects().clone())?;
+            for frame in 0..frames {
+                if away && frame == half {
+                    let (before, version) = (scene.emitters().to_vec(), scene.effects_version());
+                    // (put out of use, which is how a thing of any layer is
+                    // taken out of a scene from the layer being written: its
+                    // emitter is in the list no longer)
+                    undo = Some(scene.apply(Change::SetOff { target: Target::Entity(first.clone()), off: true })?);
+                    // (what whoever draws a scene does when its effects have
+                    // been made again: the particles told where each emitter
+                    // has gone, and the effects set anew)
+                    ensure!(scene.effects_version() != version, "--emitter-test: an emitter was taken away and the scene's effects are as they were");
+                    renderer.set_effects(gpu, scene.effects().clone())?;
+                    if told {
+                        renderer.remap_emitters(&emitters_moved(&before, scene.emitters()))?;
+                        // A different viewport renders first. A process-wide
+                        // remap would be consumed here and the main view's
+                        // near brazier would fire again.
+                        let mut preview = renderer_for(gpu, 64, 64)?;
+                        let draw = preview.set_effects(gpu, scene.effects().clone())
+                            .and_then(|()| preview.render(gpu, &setup(frame + 1)));
+                        preview.destroy(gpu);
+                        draw?;
+                    }
                 }
-                renderer.set_effects(gpu, scene.effects().clone())?;
+                renderer.render(gpu, &setup(frame + 1))?;
             }
-            renderer.render(gpu, &setup(frame + 1))?;
+            renderer.read_pixels(gpu)
+        })();
+        renderer.destroy(gpu);
+        // Even a failed frame leaves the scene as the caller handed it to us.
+        if let Some(undo) = undo {
+            scene.apply(undo)?;
         }
-        let pixels = renderer.read_pixels(gpu)?;
+        let pixels = draw?;
         let file = out.with_file_name(format!(
             "{}_{name}.png",
             out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "emitter_test".into())
         ));
         save_png(&file, width, height, &pixels)?;
         pictures.push(pixels);
-        renderer.destroy(gpu);
-        // (the scene as it was, for the next run)
-        if let Some(undo) = undo {
-            scene.apply(undo)?;
-        }
     }
 
     let said = |what: &str, (mean, over): (f64, usize)| log::info!("emitter-test: {what}: {mean:.4}/255 in the mean, {over} px beyond 8/255");
@@ -118,8 +129,8 @@ pub fn run(
     let within = |d: (f64, usize)| d.0 <= 2.0 * noise.0 + 0.02 && d.1 <= 2 * noise.1 + 16;
     match (within(told), within(untold)) {
         (true, false) => log::info!("ok: an emitter taken away leaves the others what they were in the middle of; left untold, they are not what they were"),
-        (false, _) => log::error!("FAILED: with the particles told, the picture is not the one the scene left as it is gives"),
-        (true, true) => log::error!("FAILED: the test saw nothing of the fault: with the particles told nothing the picture is the same (is the second emitter's effect a burst's, and in view?)"),
+        (false, _) => anyhow::bail!("FAILED: an emitter edit changed the picture after another viewport rendered"),
+        (true, true) => anyhow::bail!("FAILED: the test saw nothing of the fault: with the particles told nothing the picture is the same (is the second emitter's effect a burst's, and in view?)"),
     }
     Ok(())
 }

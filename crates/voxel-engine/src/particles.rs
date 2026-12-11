@@ -629,8 +629,6 @@ impl ParticleRenderer {
         wind_speed: f32,
         clearance_m: f32,
     ) -> Result<SimStep> {
-        // (emitters that have changed places in the list: `remap_emitters`)
-        self.sim.take_moved();
         let fxs = &effects.particle_effects[..effects.particle_effects.len().min(MAX_EFFECTS)];
         if fxs.is_empty() {
             return Ok(SimStep::default());
@@ -1090,52 +1088,31 @@ mod ring_tests {
     }
 }
 
-/// Lists of emitters that have been renumbered, in the order they were:
-/// kept until the particles next work a frame out (`remap_emitters`).
-static MOVED: std::sync::Mutex<Vec<Vec<Option<usize>>>> = std::sync::Mutex::new(Vec::new());
-
-/// The list of emitters (`Effects::emitters`) is to be another from the
-/// next frame on, with the emitters that are still in it at other
-/// places: `old_to_new[k]` is where the emitter that was at place `k` is
-/// in the new list, or none if it is not in it. To be said before the
-/// frame that is given the new list.
-///
-/// What an emitter is in the middle of is kept by its place in the list:
-/// whether it has let off its burst, when the next is due, the fraction
-/// of a particle it is owed. Without this, an emitter taken out of the
-/// list hands all of that to the one that moves into its place - which
-/// then lets off its burst a second time, or never - and so on down the
-/// list.
-///
-/// (Said to the program and not to a `ParticleRenderer`, and taken by
-/// whichever next works a frame out: a renderer that draws without a
-/// window keeps its particles to itself, and there is one set of
-/// particles in a program. When whoever sets the effects can reach the
-/// particles they are set for, this is theirs to be told directly.)
-pub fn remap_emitters(old_to_new: &[Option<usize>]) {
-    MOVED.lock().unwrap_or_else(|held| held.into_inner()).push(old_to_new.to_vec());
+impl ParticleRenderer {
+    /// Move each surviving emitter's timers and fractional particle count to
+    /// its index in the replacement list. New emitters start with fresh state.
+    pub fn remap_emitters(&mut self, old_to_new: &[Option<usize>], new_len: usize) -> Result<()> {
+        self.sim.remap_emitters(old_to_new, new_len)
+    }
 }
 
 impl Sim {
-    /// Take what `remap_emitters` was told since the last frame.
-    fn take_moved(&mut self) {
-        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|held| held.into_inner()));
-        for old_to_new in moved {
-            self.remap_emitters(&old_to_new);
-        }
-    }
-
     /// What is kept for each emitter - the part of a particle it is
     /// owed, whether it has begun, when its next burst is due, since
     /// when it has been out of reach - goes with the emitter to its new
     /// place in the list.
-    fn remap_emitters(&mut self, old_to_new: &[Option<usize>]) {
-        let places = old_to_new.iter().flatten().map(|&to| to + 1).max().unwrap_or(0);
+    fn remap_emitters(&mut self, old_to_new: &[Option<usize>], new_len: usize) -> Result<()> {
+        let mut used = vec![false; new_len];
+        for &to in old_to_new.iter().flatten() {
+            let slot = used.get_mut(to).context("emitter destination is outside the new list")?;
+            anyhow::ensure!(!*slot, "two emitters map to destination {to}");
+            *slot = true;
+        }
         // (a place no emitter of the old list has come to is a new
         // emitter's: nothing owed, not begun - as a list grown by one
         // has it)
         let (mut owed, mut begun, mut next_burst, mut out_since) =
-            (vec![0.0; places], vec![false; places], vec![0.0; places], vec![None; places]);
+            (vec![0.0; new_len], vec![false; new_len], vec![0.0; new_len], vec![None; new_len]);
         for (from, to) in old_to_new.iter().enumerate() {
             let Some(to) = *to else { continue };
             // (an emitter that no frame has yet been worked out for has
@@ -1148,6 +1125,7 @@ impl Sim {
             }
         }
         (self.owed, self.begun, self.next_burst, self.out_since) = (owed, begun, next_burst, out_since);
+        Ok(())
     }
 }
 
@@ -1179,7 +1157,7 @@ mod remap_tests {
         let was = kept(&sim());
         // the first of three taken out: the other two keep what was theirs
         let mut s = sim();
-        s.remap_emitters(&[None, Some(0), Some(1)]);
+        s.remap_emitters(&[None, Some(0), Some(1)], 2).unwrap();
         assert_eq!(kept(&s), [was[1], was[2]]);
         // (left as the list's places are, the second would have had the
         // first's: begun, and a burst due that it had let off long ago)
@@ -1187,25 +1165,28 @@ mod remap_tests {
         // one put in at the front, and two changing places behind it: the
         // new one has nothing kept, as an emitter a list has grown by
         let mut s = sim();
-        s.remap_emitters(&[Some(1), Some(3), Some(2)]);
+        s.remap_emitters(&[Some(1), Some(3), Some(2)], 4).unwrap();
         assert_eq!(kept(&s), [(0.0, false, 0.0, None), was[0], was[2], was[1]]);
         // none left
         let mut s = sim();
-        s.remap_emitters(&[None, None, None]);
+        s.remap_emitters(&[None, None, None], 0).unwrap();
         assert!(kept(&s).is_empty());
         // told of more emitters than any frame has been worked out for
         let mut s = sim();
-        s.remap_emitters(&[Some(1), Some(0), Some(2), Some(4), None]);
+        s.remap_emitters(&[Some(1), Some(0), Some(2), Some(4), None], 5).unwrap();
         assert_eq!(kept(&s), [was[1], was[0], was[2], (0.0, false, 0.0, None), (0.0, false, 0.0, None)]);
-        // told through the program, as whoever cannot reach the
-        // particles tells them: taken with the next frame, in the order
-        // told, and once
-        let mut s = sim();
-        remap_emitters(&[None, Some(0), Some(1)]);
-        remap_emitters(&[Some(1), Some(0)]);
-        s.take_moved();
-        assert_eq!(kept(&s), [was[2], was[1]]);
-        s.take_moved();
-        assert_eq!(kept(&s), [was[2], was[1]]);
+        // An edit in an editor preview only changes the particle state of
+        // the targeted viewport. Two edits before the next frame compose.
+        let mut preview = sim();
+        let mut play = sim();
+        preview.remap_emitters(&[None, Some(0), Some(1)], 2).unwrap();
+        play.remap_emitters(&[Some(2), Some(1), Some(0)], 3).unwrap();
+        preview.remap_emitters(&[Some(1), Some(0)], 2).unwrap();
+        assert_eq!(kept(&preview), [was[2], was[1]]);
+        assert_eq!(kept(&play), [was[2], was[1], was[0]]);
+        for invalid in [[Some(0), Some(0)], [Some(usize::MAX), None]] {
+            assert!(preview.remap_emitters(&invalid, 2).is_err());
+            assert_eq!(kept(&preview), [was[2], was[1]]);
+        }
     }
 }

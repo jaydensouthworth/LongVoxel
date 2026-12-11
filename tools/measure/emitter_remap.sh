@@ -4,7 +4,7 @@
 # of emitters changes (docs/design/scene-and-entities.md, step 6): the
 # engine's particles keep it by the emitter's place in the list, and are
 # told where each has gone when the list is made again
-# (`particles::remap_emitters`).
+# (`ParticleRenderer::remap_emitters`).
 #
 # The scene is the yard with two braziers in it, each of which lets off
 # its cinders once (emitter_remap.scene.ron, beside this file). The same
@@ -32,6 +32,9 @@ if pgrep -x voxel -a | grep -qE -- '--view( |$)|--bench|--fullscreen'; then
   echo "a viewer is open: not started" >&2; exit 2
 fi
 mkdir -p "$S"
+log="$S/emitters_$L.log"
+status=0
 ./target/release/voxel --scene "$T/emitter_remap.scene.ron" --emitter-test --no-stream --yaw -45 \
-  --frames 400 --out "$S/emitters_$L.png" 2>&1 \
-  | grep -E 'emitter-test|ok:|FAILED|rror|panic' | sed -E 's/^\[[^]]*\] //'
+  --frames 400 --out "$S/emitters_$L.png" > "$log" 2>&1 || status=$?
+grep -E 'emitter-test|ok:|FAILED|rror|panic' "$log" | sed -E 's/^\[[^]]*\] //'
+exit "$status"

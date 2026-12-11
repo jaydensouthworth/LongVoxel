@@ -3769,20 +3769,25 @@ fn main() -> Result<()> {
     if args.emitter_test {
         // (`--emitter-test`, emitter_test.rs: the same frames several
         // times over, each with a renderer of its own, made as the one
-        // above was - which is not used - and with the scene opened to
-        // be changed)
+        // above was. The test edits the loaded scene and discards it.)
         renderer.destroy(&mut gpu);
-        let mut scene = Scene::read(&scene_file, &code, &overrides(&args)?)?;
-        let mut renderer_for = |gpu: &mut Gpu| -> Result<HeadlessRenderer> {
-            let mut renderer = HeadlessRenderer::new(gpu, args.width, args.height)?;
+        let mut scene = scene;
+        let mut renderer_for = |gpu: &mut Gpu, width, height| -> Result<HeadlessRenderer> {
+            let mut renderer = HeadlessRenderer::new(gpu, width, height)?;
             renderer.inner.bind_world(gpu, &gpu_world.nodes, &gpu_world.mats, &gpu_world.normals, world_info);
-            renderer.inner.set_materials(gpu, &registry)?;
+            if let Err(error) = renderer.inner.set_materials(gpu, &registry) {
+                renderer.destroy(gpu);
+                return Err(error);
+            }
             renderer.inner.set_environment(env);
             Ok(renderer)
         };
         // (a frame is 1/250 s, by its number: every run draws the same times)
         let setup = |frame: u32| FrameSetup { time_s: frame as f64 / 250.0, ..setup_for(cam, live.streamer()) };
-        return emitter_test::run(&mut scene, &mut gpu, &mut renderer_for, (args.width, args.height), &setup, args.frames, &args.out);
+        let result = emitter_test::run(&mut scene, &mut gpu, &mut renderer_for, (args.width, args.height), &setup, args.frames, &args.out);
+        drop(live);
+        gpu_world.destroy(&mut gpu);
+        return result;
     }
     // one frame: tell the streamer where we are, apply what it has, render
     // (LV_SIM_AFTER=n: the simulation stands still for the first n frames -

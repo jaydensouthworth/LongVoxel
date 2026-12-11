@@ -704,7 +704,7 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
 /// place of `old`, the place in `new` of the emitter that is the same
 /// entity's, or none if it is there no longer. What the engine's
 /// particles are told when a scene's effects have been made again
-/// (voxel-engine, `particles::remap_emitters`), so that what each
+/// (voxel-engine, `ParticleRenderer::remap_emitters`), so that what each
 /// emitter was in the middle of stays with it. (One handed over whole is
 /// no entity's and never moves: it is found where it stood.)
 pub fn emitters_moved(old: &[Option<IdText>], new: &[Option<IdText>]) -> Vec<Option<usize>> {
