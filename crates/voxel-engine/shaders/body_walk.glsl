@@ -190,4 +190,3 @@ bool marchBody(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyIns
 vec3 nonzero(vec3 d) {
     return mix(d, vec3(1e-7), lessThan(abs(d), vec3(1e-7)));
 }
-

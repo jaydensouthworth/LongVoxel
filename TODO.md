@@ -393,9 +393,9 @@ Open:
   blinks as it is written; one search for what hangs at a time; walls a
   voxel thin are left standing; what was written is remembered without
   limit; the blast test passes when the simulation falls behind.
-- **Bodies as drawn**: no shadow on one another, not in the water's mirror,
-  edges not anti-aliased, shaded at half resolution while moving (unseen by
-  the user).
+- **Bodies as drawn.** Water reflects opaque moving voxel bodies. Mutual
+  shadows and anti-aliased edges remain open. Moving bodies use 2×2-pixel
+  fragment shading on supported hardware.
 - **Shimmer where rubble settles** (suspected, not confirmed): every settled
   piece marks a box of the picture as just changed for 96 frames, and a
   fifth box is merged into the first (`renderer.rs`, `note_changed_box`).

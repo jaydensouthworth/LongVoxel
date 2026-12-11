@@ -365,3 +365,62 @@ zero validation errors. A separate 1,000-frame run with the default worker
 priority also settled all 3,930 regions at frame 313. The CPU mirror checked
 the streamed tree against a fresh build, including reachable node records,
 material bytes and packed normals at 0, 1,000 and 100,000 extra placements.
+
+## Moving voxel bodies in water
+
+The terrain mirror cache contains world-tree hits. The water shader now
+tests the current pose of opaque voxel bodies before shading its terrain
+or sky sample. A bounding-volume hierarchy skips groups of bodies. Only a
+ray that hits body voxels needs a terrain occlusion query. The renderer
+keeps the body sample out of the terrain cache so an old pose cannot
+reappear from a cached hit. Each resampled water pixel can replace its
+previous body colour immediately.
+
+The test room contains a red L-shaped body above dark water. At
+2560×1440, after a 48-frame translation and rotation, the direct and
+reflected centroids moved 577.5 and 556.0 pixels respectively. The old
+renderer at `d61bf57` drew 56,178 red pixels in the initial direct view
+and zero in the reflection. The new renderer drew 73,664 red reflection
+pixels in that pose and 69,312 after movement. The missing quadrant of
+the L appeared on the expected side in both views. Removing the resting
+body cleared all 69,312 pixels within four quarter-rate frames. Closing
+an opaque shutter across the reflection ray or replacing the water with
+solid floor left the direct body visible and cleared the reflection.
+
+RTX 2080 SUPER, quarter-rate at 2560×1440, two runs of each build. Each
+cell gives the result of both runs, in ms. Each condition rendered 128
+frames and measured the last 80 with GPU timestamps.
+
+| Room condition | Original shade p50 | Body reflections shade p50 | Original full GPU p99 | Body reflections full GPU p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty after removal | 0.438 / 0.441 | 0.441 / 0.443 | 3.533 / 3.553 | 4.300 / 3.550 |
+| One visible moving body | 0.440 / 0.442 | 0.650 / 0.649 | 3.709 / 4.147 | 4.683 / 3.926 |
+| One visible, 127 off-axis | 0.438 / 0.442 | 0.705 / 0.705 | 4.438 / 4.408 | 3.982 / 4.867 |
+| Solid floor with body | 0.302 / 0.303 | 0.382 / 0.382 | 2.226 / 2.230 | 2.817 / 3.053 |
+
+The GPU-only room p99 exceeded 4.00 ms on some runs. The separate empty
+Alpine flight used the 1,200-frame quarter-rate command above with
+`--path bench:40@300 --no-stream --no-effects --full-start`. For the
+last 900 frames, in baseline/candidate/candidate/baseline order, median
+shade was 0.113 ms in all four, and median full GPU time was
+2.603/2.611/2.611/2.615 ms. Mean colour difference was 0.0240/255
+between builds and 0.0238/255 between baseline repeats. Windowed
+presentation has its own benchmark above.
+
+The 640×400 fixture and 300-frame 1440p yard run with two simulated
+bodies passed Khronos synchronization validation. Independent compilation
+found all 27 shader programs inside the release executable at `cc77a77`,
+including `shade_bodies.comp.spv`, `resolve_bodies.comp.spv`, and the
+byte-identical original `shade.comp.spv` and `resolve.comp.spv` for the
+empty scene. These commands repeat the bounds and GPU tests from the
+repository root.
+
+```sh
+nix develop -c cargo test --release -p voxel-engine --lib bodies::bounds::tests
+nix develop -c env LV_BODY_REFLECTION_1440P=1 cargo test --release \
+  -p voxel-scene --test body_reflections -- --ignored --nocapture
+```
+
+Set `LV_BODY_REFLECTION_IMAGES` to a directory to save each fixture
+image. Use the validation settings from the preceding section to check
+synchronization separately from timing.
