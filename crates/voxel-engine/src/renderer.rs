@@ -918,7 +918,7 @@ impl TraceRenderer {
             use crate::shaders;
             let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
             let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (64, 1))?;
-            let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (32, 32))?;
+            let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (128, 1))?;
             let holes_pipeline = make_pipeline(gpu, shaders::HOLES, (64, 1))?;
             let hold_pipeline = make_pipeline(gpu, shaders::HOLD, (16, 8))?;
             let trace_pipeline = make_pipeline(gpu, shaders::TRACE, (64, 1))?;
@@ -2106,7 +2106,7 @@ impl TraceRenderer {
             }
             stamp(2);
 
-            // schedule: start depth + cost-sorted ray list, 32x32 rays a tile
+            // Eight groups of 128 rays per 32x32 Morton-ordered tile.
             let mode = Self::trace_mode(setup);
             let trace_w = match mode {
                 0 => self.width,
@@ -2120,7 +2120,7 @@ impl TraceRenderer {
             };
             let (tiles_x, tiles_y) = (trace_w.div_ceil(32), trace_h.div_ceil(32));
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.schedule_pipeline);
-            d.cmd_dispatch(cb, tiles_x, tiles_y, 1);
+            d.cmd_dispatch(cb, tiles_x * 8, tiles_y, 1);
             compute_to_compute();
             stamp(3);
 

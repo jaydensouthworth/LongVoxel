@@ -25,7 +25,7 @@
 
 #extension GL_GOOGLE_include_directive : enable
 
-layout(local_size_x = 32, local_size_y = 32) in;
+layout(local_size_x = 128) in;
 
 #include "frame.glsl"
 #include "depthpyr.glsl"
@@ -33,7 +33,16 @@ layout(local_size_x = 32, local_size_y = 32) in;
 #include "raystart.glsl"
 
 void main() {
-    uvec2 pix = tracedPixel(gl_GlobalInvocationID.xy);
+    // Eight independent groups schedule a 32x32 tile. Consecutive lanes
+    // write adjacent ray entries. Compact the even and odd bits of the
+    // Morton slot to recover the same x and y that tracing expects.
+    uint slot = (gl_WorkGroupID.x % 8u) * 128u + gl_LocalInvocationIndex;
+    uvec2 tileCoord = uvec2(gl_WorkGroupID.x / 8u, gl_WorkGroupID.y);
+    uvec2 l = uvec2(slot, slot >> 1) & 0x155u;
+    l = (l | (l >> 1)) & 0x133u;
+    l = (l | (l >> 2)) & 0x10fu;
+    l = (l | (l >> 4)) & 0x1fu;
+    uvec2 pix = tracedPixel(tileCoord * 32u + l);
     uvec2 res = uvec2(pc.params.zw);
     RayEntry e;
     e.pix = 0xFFFFFFFFu;
@@ -44,19 +53,13 @@ void main() {
     // (modes 3 and 4) a quarter
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     if (traceMode() >= 3) traceW = (traceW + 1u) / 2u;
-    uint tile = gl_WorkGroupID.y * ((traceW + 31u) / 32u) + gl_WorkGroupID.x;
+    uint tile = tileCoord.y * ((traceW + 31u) / 32u) + tileCoord.x;
     // which pass traces this tile: the sway pass's rays go into its
     // copy of the list, and leave an empty entry in the plain pass's
     uint pass = tilePass[tile];
     if (pix.x < res.x && pix.y < res.y) {
         rayStart(pix, res, (pass & 1u) != 0u, e.tStart, e.tGap0, e.tGap1);
         e.pix = pix.x | (pix.y << 16);
-    }
-    // the place in the tile: the bits of x and y interleaved
-    uvec2 l = gl_LocalInvocationID.xy;
-    uint slot = 0u;
-    for (uint b = 0u; b < 5u; b++) {
-        slot |= ((l.x >> b) & 1u) << (2u * b) | ((l.y >> b) & 1u) << (2u * b + 1u);
     }
     if ((pass & 1u) != 0u) {
         rays[swayBase() + tile * 1024u + slot] = e;
