@@ -4,24 +4,31 @@
 //! - `defs` and `entities` define. A key defined twice anywhere in the
 //!   stack is an error that names both files.
 //! - `over` lays fields onto what weaker layers defined, each field
-//!   whole. A target that is not there is noted and dropped.
+//!   whole. A target that is not there is noted and dropped - unless it
+//!   is of a place that is not resident: then it waits for the place.
 //! - `hide` and `off` put a thing out of use; nothing is erased from the
-//!   layers.
+//!   layers. What stands on a thing that is off is out of use with it.
 //! - Tables keep the order of the weakest layer that mentions a key; new
 //!   keys go at the end.
 //!
 //! The stage is derived: nothing is ever written to it, only to a layer,
-//! and it is made again.
+//! and it is made again. Which layer is written to is the stack's
+//! *target*; over all the layers there is one more that is no file's,
+//! for what a running scene says of its things from moment to moment
+//! (`Scene::set`).
 
-use crate::file::{raw, Fields, IdText, Layer, LayerRef, Record, Table};
+use crate::file::{raw, whereabouts, Fields, IdText, Layer, LayerRef, Record, Role, Spot, Table};
 use crate::key::KeyHasher;
-use crate::kinds::{Air, LayerDef, LayerIs, Sun, WorldDef};
-use crate::registry::{pack_of, Build, Prebuilt, Registry};
+use crate::kinds::{yaw_pitch_of, LayerDef, LayerIs, Transform, WorldDef};
+use crate::place::{hash_of, Place, PlaceHead, PlaceIndex};
+use crate::registry::{pack_of, Build, Kind, Prebuilt, RefTo, Registry};
+use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use voxel_ecs::id::Id;
 use voxel_engine::material::{GpuMaterial, MaterialRegistry};
 
 /// What whoever opens a scene changes of it without a file: the command
@@ -58,13 +65,199 @@ impl std::fmt::Display for Note {
     }
 }
 
+/// What opening a scene read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Opened {
+    /// The files of layers looked into at all (a place's, to see that it
+    /// is the file its header was read from).
+    pub files: usize,
+    /// The rows of places that were read: none, when the index of places
+    /// has every place as its file is.
+    pub place_rows: usize,
+}
+
+/// What the stack keeps beside each layer.
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    /// Made by registered code: it has no file, and nothing is written to
+    /// it.
+    made: bool,
+    /// Changed since it was read or written.
+    dirty: bool,
+    /// A layer that says where it is. While it is not resident, the layer
+    /// kept for it is its header and no rows.
+    place: Option<Place>,
+}
+
 /// The layers of an opened scene, weakest first, with what their makers
 /// handed over whole.
 pub struct Stack {
     layers: Vec<Layer>,
+    slots: Vec<Slot>,
+    /// Over all of them, and no file's: what the running scene says.
+    pub(crate) live: Layer,
+    target: usize,
     pub(crate) built: Prebuilt,
     over: Overrides,
     notes: Vec<Note>,
+    index: PlaceIndex,
+    opened: Opened,
+}
+
+/// How many rows a layer holds.
+fn rows_of(layer: &Layer) -> usize {
+    let defs = |tables: &Table<Table<Fields>>| tables.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+    defs(&layer.defs) + layer.entities.len() + defs(&layer.over.defs) + layer.over.entities.len()
+}
+
+/// A place that is not resident: its header, as a layer with no rows.
+fn shell(file: &Path, head: &PlaceHead) -> Layer {
+    let mut layer = Layer::new(&head.name, Role::Layer);
+    layer.path = file.to_path_buf();
+    layer.region = Some(head.region);
+    layer.reach = head.reach;
+    layer
+}
+
+/// A layer as read, made ready to be composed: kinds that have been
+/// renamed are called what they are called now, rows written in an older
+/// version of their kind are brought to the one this build reads, and
+/// what cannot be right whatever lies under or over the layer is refused
+/// here, where the file and the line can be named - an id that is no id,
+/// a part an entity is given twice, a field its kind has not.
+fn prepare(layer: &mut Layer, reg: &Registry) -> Result<()> {
+    let file = layer.path.clone();
+    let called = |name: &str| reg.called(name).to_string();
+
+    // Names kinds used to have.
+    let rename = |key: &mut String| {
+        if let Some(now) = reg.aliases.get(key.as_str()) {
+            *key = now.to_string();
+        }
+    };
+    for (kind, _) in layer.defs.0.iter_mut().chain(&mut layer.over.defs.0) {
+        rename(kind);
+    }
+    for (kind, _) in &mut layer.over.hide.0 {
+        rename(kind);
+    }
+    for record in &mut layer.entities {
+        record.parts.0.iter_mut().for_each(|(kind, _)| rename(kind));
+    }
+    for (_, change) in &mut layer.over.entities.0 {
+        change.parts.0.iter_mut().for_each(|(kind, _)| rename(kind));
+        change.without.iter_mut().for_each(rename);
+    }
+    for (old, now) in &reg.aliases {
+        if let Some(version) = layer.kinds.remove(*old) {
+            layer.kinds.insert(now.to_string(), version);
+        }
+    }
+
+    // Ids, and an entity's parts.
+    for record in &layer.entities {
+        record.id.id().with_context(|| format!("{}", file.display()))?;
+        if let Some(parent) = &record.parent {
+            parent.id().with_context(|| format!("{}: the parent of \"{}\"", file.display(), record.id))?;
+        }
+        let mut kinds = BTreeSet::new();
+        for (kind, _) in record.parts.iter() {
+            ensure!(kinds.insert(kind), "{}: the entity \"{}\" is given a {kind} twice", whereabouts(&file, Spot::Part { id: &record.id.0, kind }, None, &called), record.id);
+        }
+    }
+
+    // Versions. (Of the kinds this build knows: one it does not is kept
+    // as written, whatever version its rows say they are in.)
+    let mut parts_used: BTreeSet<String> = layer.entities.iter().flat_map(|r| r.parts.iter().map(|(k, _)| k.to_string())).collect();
+    parts_used.extend(layer.over.entities.iter().flat_map(|(_, r)| r.parts.iter().map(|(k, _)| k.to_string())));
+    let defs_used: BTreeSet<String> = layer.defs.iter().chain(layer.over.defs.iter()).map(|(k, _)| k.to_string()).collect();
+    for (used, known, is_part) in [(&parts_used, &reg.parts, true), (&defs_used, &reg.defs, false)] {
+        for name in used {
+            let Some(kind) = known.get(name.as_str()) else { continue };
+            let mut have = layer.kinds.get(name).copied().unwrap_or(1);
+            ensure!(
+                have <= kind.version,
+                "{}: its {name} rows are written in version {have}; this build reads version {}",
+                file.display(),
+                kind.version
+            );
+            while have < kind.version {
+                let migrate = kind
+                    .migrate
+                    .ok_or_else(|| anyhow!("{}: its {name} rows are written in version {have}, and nothing reads that into version {}", file.display(), have + 1))?;
+                let mut each = |fields: &mut Fields| migrate(have, fields).with_context(|| format!("{}: a {name} row, read from version {have}", file.display()));
+                if is_part {
+                    for record in &mut layer.entities {
+                        record.parts.get_mut(name).map(&mut each).transpose()?;
+                    }
+                    for (_, change) in &mut layer.over.entities.0 {
+                        change.parts.get_mut(name).map(&mut each).transpose()?;
+                    }
+                } else {
+                    for (_, rows) in layer.defs.0.iter_mut().chain(&mut layer.over.defs.0).filter(|(k, _)| k == name) {
+                        for (_, fields) in &mut rows.0 {
+                            each(fields)?;
+                        }
+                    }
+                }
+                have += 1;
+            }
+            // (the newest is what is written back)
+            if kind.version == 1 {
+                layer.kinds.remove(name);
+            } else {
+                layer.kinds.insert(name.clone(), kind.version);
+            }
+        }
+    }
+
+    // Fields a kind has not. (By name, of each row as this layer says
+    // it: a row laid over another says only some of its kind's fields,
+    // and each of those has still to be one of them.)
+    let known = |kind: &Kind, fields: &Fields, spot: Spot, what: String| -> Result<()> {
+        let Some(has) = kind.fields else { return Ok(()) };
+        for (field, _) in &fields.0 {
+            if !has.contains(&field.as_str()) {
+                let near = crate::text::nearest(field, has.iter().copied()).map(|n| format!(" - did you mean \"{n}\"?")).unwrap_or_default();
+                bail!(
+                    "{}: {what} has a field \"{field}\", and a {} has none of that name (it has: {}){near}",
+                    whereabouts(&file, spot, Some(field), &called),
+                    kind.name,
+                    has.join(", ")
+                );
+            }
+        }
+        Ok(())
+    };
+    for (kind, rows) in layer.defs.iter() {
+        if let Some(def) = reg.defs.get(kind) {
+            for (name, fields) in rows.iter() {
+                known(def, fields, Spot::Def { kind, name }, format!("{kind} \"{name}\""))?;
+            }
+        }
+    }
+    for (kind, rows) in layer.over.defs.iter() {
+        if let Some(def) = reg.defs.get(kind) {
+            for (name, fields) in rows.iter() {
+                known(def, fields, Spot::OverDef { kind, name }, format!("what is laid over {kind} \"{name}\""))?;
+            }
+        }
+    }
+    for record in &layer.entities {
+        for (kind, fields) in record.parts.iter() {
+            if let Some(part) = reg.parts.get(kind) {
+                known(part, fields, Spot::Part { id: &record.id.0, kind }, format!("the entity \"{}\", its {kind}", record.id))?;
+            }
+        }
+    }
+    for (id, change) in layer.over.entities.iter() {
+        for (kind, fields) in change.parts.iter() {
+            if let Some(part) = reg.parts.get(kind) {
+                known(part, fields, Spot::OverPart { id, kind }, format!("what is laid over the entity \"{id}\", its {kind}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Stack {
@@ -75,44 +268,118 @@ impl Stack {
 
     /// As [`Stack::open`], of a root layer that is already read.
     pub fn open_layer(root: Layer, reg: &Registry, over: &Overrides) -> Result<Stack> {
-        let mut stack = Stack { layers: Vec::new(), built: Prebuilt::default(), over: over.clone(), notes: Vec::new() };
+        let dir = root.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut notes = Vec::new();
+        let index = PlaceIndex::read(&dir, &mut notes);
+        let mut live = Layer::new("what the running scene says", Role::Layer);
+        live.path = dir.join("(no file: what the running scene says)");
+        let mut stack = Stack {
+            layers: Vec::new(),
+            slots: Vec::new(),
+            live,
+            target: 0,
+            built: Prebuilt::default(),
+            over: over.clone(),
+            notes,
+            index,
+            opened: Opened { files: 1, place_rows: 0 },
+        };
         let mut replaced = vec![false; over.replace.len()];
         let mut open = vec![root.path.clone()];
-        stack.gather(root, reg, &mut replaced, &mut open)?;
+        stack.gather(root, false, reg, &mut replaced, &mut open)?;
         for ((which, _), done) in over.replace.iter().zip(replaced) {
             if !done {
                 stack.notes.push(Note(format!("no layer \"{which}\" to put another in the place of")));
             }
         }
+        stack.index.settle(&mut stack.notes);
+        // (what is changed is written to the scene's own file, until
+        // someone says another)
+        stack.target = stack.layers.len() - 1;
         Ok(stack)
     }
 
+    /// The layer file at `path`, which a scene lists: a place, if the
+    /// index has it as it is or its header says where it is (kept as its
+    /// header, and nothing handed back); else the layer, read.
+    fn file(&mut self, path: &Path, in_places: bool, reg: &Registry) -> Result<Option<Layer>> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        self.opened.files += 1;
+        let hash = hash_of(&bytes);
+        let key = self.index.key(path);
+        let head = match self.index.fresh(&key, hash) {
+            Some(head) => head,
+            None => {
+                let text = String::from_utf8(bytes).map_err(|_| anyhow!("{}: not text", path.display()))?;
+                let mut layer = Layer::parse(path, &text)?;
+                if layer.region.is_none() {
+                    ensure!(!in_places, "{}: it is in a folder of places, and says no `region`", path.display());
+                    return Ok(Some(layer));
+                }
+                // (a place the index has not, or has as another file:
+                // read whole, for what its header is)
+                ensure!(layer.layers.is_empty(), "{}: a place has no layers under it", path.display());
+                prepare(&mut layer, reg)?;
+                self.opened.place_rows += rows_of(&layer);
+                let head = PlaceHead::of(&layer, hash)?;
+                self.index.put(&key, head.clone());
+                head
+            }
+        };
+        self.layers.push(shell(path, &head));
+        self.slots.push(Slot { made: false, dirty: false, place: Some(Place { head, file: path.to_path_buf(), resident: false, key }) });
+        Ok(None)
+    }
+
     /// `layer`'s weaker layers, weakest first, and then itself.
-    fn gather(&mut self, layer: Layer, reg: &Registry, replaced: &mut [bool], open: &mut Vec<PathBuf>) -> Result<()> {
+    fn gather(&mut self, mut layer: Layer, made: bool, reg: &Registry, replaced: &mut [bool], open: &mut Vec<PathBuf>) -> Result<()> {
+        prepare(&mut layer, reg)?;
         let dir = layer.path.parent().map(Path::to_path_buf).unwrap_or_default();
         for under in &layer.layers {
             let mut under = under.clone();
+            if let LayerRef::Places(folder) = &under {
+                let folder = dir.join(folder);
+                let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
+                    .with_context(|| format!("{}: the folder of places {}", layer.path.display(), folder.display()))?
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".layer.ron")))
+                    .collect();
+                // (in the order of their names, whatever order the
+                // system lists a folder in)
+                files.sort();
+                for file in files {
+                    self.file(&file, true, reg)?;
+                }
+                continue;
+            }
             // (a file is read to know its name; a made layer is not made
             // for that)
-            let mut read = match &under {
-                LayerRef::File(file) => Some(Layer::read(&dir.join(file))?),
-                LayerRef::Made { .. } => None,
+            let read_file = |stack: &mut Stack, under: &LayerRef| match under {
+                LayerRef::File(file) => stack.file(&dir.join(file), false, reg).map(Some),
+                _ => Ok(None),
+            };
+            let mut read = match read_file(self, &under)? {
+                // (a place: kept as its header, and there is no more to do)
+                Some(None) => continue,
+                Some(Some(layer)) => Some(layer),
+                None => None,
             };
             let is = match (&under, &read) {
                 (LayerRef::Made { by, .. }, _) => by.as_str(),
                 (_, Some(l)) => l.name.as_str(),
-                (LayerRef::File(_), None) => unreachable!(),
+                _ => unreachable!(),
             };
             if let Some(at) = self.over.replace.iter().position(|(which, _)| which == is) {
                 replaced[at] = true;
                 under = self.over.replace[at].1.clone();
-                read = match &under {
-                    LayerRef::File(file) => Some(Layer::read(&dir.join(file))?),
-                    LayerRef::Made { .. } => None,
+                read = match read_file(self, &under)? {
+                    Some(None) => continue,
+                    Some(Some(layer)) => Some(layer),
+                    None => None,
                 };
             }
-            let made = match (under, read) {
-                (_, Some(read)) => read,
+            let (found, was_made) = match (under, read) {
+                (_, Some(read)) => (read, false),
                 (LayerRef::Made { by, with }, None) => {
                     let maker = reg.makers.get(by.as_str()).ok_or_else(|| {
                         anyhow!("{}: a layer made by \"{by}\", which is not registered", layer.path.display())
@@ -142,22 +409,138 @@ impl Stack {
                     self.built.effects = self.built.effects.take().or(built.effects);
                     self.built.physics = self.built.physics.take().or(built.physics);
                     self.built.content.extend(built.content);
-                    made.layer
+                    (made.layer, true)
                 }
-                (LayerRef::File(_), None) => unreachable!(),
+                _ => unreachable!(),
             };
-            ensure!(!open.contains(&made.path), "{} is a layer under itself", made.path.display());
-            open.push(made.path.clone());
-            self.gather(made, reg, replaced, open)?;
+            ensure!(!open.contains(&found.path), "{} is a layer under itself", found.path.display());
+            open.push(found.path.clone());
+            self.gather(found, was_made, reg, replaced, open)?;
             open.pop();
         }
         self.layers.push(layer);
+        self.slots.push(Slot { made, dirty: false, place: None });
         Ok(())
     }
 
-    /// Weakest first; the last is the scene's own file.
+    /// Weakest first; the last is the scene's own file. (A place that is
+    /// not resident is here as its header, with no rows.)
     pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+
+    /// What opening it read.
+    pub fn opened(&self) -> Opened {
+        self.opened
+    }
+
+    /// The scene's places: each with which layer of the stack it is.
+    pub fn places(&self) -> impl Iterator<Item = (usize, &Place)> {
+        self.slots.iter().enumerate().filter_map(|(i, slot)| Some((i, slot.place.as_ref()?)))
+    }
+
+    /// A place made resident - its file read, and its rows the layer's -
+    /// or let go, back to its header. (The stage is as it was until the
+    /// stack is composed again.)
+    pub(crate) fn set_resident(&mut self, i: usize, resident: bool, reg: &Registry) -> Result<()> {
+        let slot = self.slots.get_mut(i).context("no such layer")?;
+        let place = slot.place.as_mut().with_context(|| format!("{} is no place: it is always there", self.layers[i].path.display()))?;
+        if place.resident == resident {
+            return Ok(());
+        }
+        if !resident {
+            ensure!(!slot.dirty, "{} has changes that are not written: it is not let go before it is saved", place.file.display());
+            self.layers[i] = shell(&place.file, &place.head);
+            place.resident = false;
+            return Ok(());
+        }
+        let bytes = std::fs::read(&place.file).with_context(|| format!("reading {}", place.file.display()))?;
+        let text = String::from_utf8(bytes).map_err(|_| anyhow!("{}: not text", place.file.display()))?;
+        let mut layer = Layer::parse(&place.file, &text)?;
+        prepare(&mut layer, reg)?;
+        ensure!(layer.layers.is_empty(), "{}: a place has no layers under it", place.file.display());
+        let head = PlaceHead::of(&layer, hash_of(text.as_bytes()))?;
+        if head != place.head {
+            // (its file is not the one its header was read from when the
+            // scene was opened: the header is read again with the rows,
+            // and whether its ids are still its own is for the stage)
+            self.notes.push(Note(format!("{}: changed since the scene was opened; its header is read again", place.file.display())));
+            place.head = head.clone();
+            let key = place.key.clone();
+            if let Err(e) = self.index.written(&key, head) {
+                self.notes.push(Note(format!("the index of places could not be written: {e:#}")));
+            }
+        }
+        place.resident = true;
+        self.layers[i] = layer;
+        Ok(())
+    }
+
+    /// Which layer changes are written to.
+    pub fn target(&self) -> usize {
+        self.target
+    }
+
+    /// Can this layer be written to? What says why not.
+    fn writable(&self, i: usize) -> Result<()> {
+        let layer = self.layers.get(i).context("no such layer")?;
+        let slot = &self.slots[i];
+        ensure!(!slot.made, "{} is made by registered code each time the scene is opened: it has no file to write", layer.path.display());
+        ensure!(layer.role != Role::Defs, "{} is kept by hand (its role is Defs): no tool writes it", layer.path.display());
+        ensure!(slot.place.as_ref().is_none_or(|place| place.resident), "{} is a place that is not resident: its rows are not here to change", layer.path.display());
+        Ok(())
+    }
+
+    /// Changes are written to this layer from now on.
+    pub fn set_target(&mut self, i: usize) -> Result<()> {
+        self.writable(i)?;
+        self.target = i;
+        Ok(())
+    }
+
+    /// A layer, to change; it is marked as changed. (Not one that cannot
+    /// be written.)
+    pub(crate) fn layer_mut(&mut self, i: usize) -> Result<&mut Layer> {
+        self.writable(i)?;
+        self.slots[i].dirty = true;
+        Ok(&mut self.layers[i])
+    }
+
+    /// The layers that have been changed and not written.
+    pub fn dirty(&self) -> Vec<usize> {
+        (0..self.layers.len()).filter(|&i| self.slots[i].dirty).collect()
+    }
+
+    /// (For putting a layer back as it was before a change that failed.)
+    pub(crate) fn set_dirty(&mut self, i: usize, dirty: bool) {
+        self.slots[i].dirty = dirty;
+    }
+
+    /// Write a layer to its file, changed or not: the file is then the
+    /// layer in the writer's one spelling (`write.rs`). Not a layer kept
+    /// by hand, nor one that code makes.
+    pub fn write(&mut self, i: usize, reg: &Registry) -> Result<()> {
+        self.writable(i)?;
+        let (layer, slot) = (&self.layers[i], &mut self.slots[i]);
+        let text = layer.text(Some(reg));
+        crate::write::write_file(&layer.path, &text)?;
+        slot.dirty = false;
+        if let Some(place) = &mut slot.place {
+            // (its header is the index's to keep as the file now is)
+            place.head = PlaceHead::of(layer, hash_of(text.as_bytes()))?;
+            self.index.written(&place.key, place.head.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Write every layer that has been changed; the files written.
+    pub fn save(&mut self, reg: &Registry) -> Result<Vec<PathBuf>> {
+        let mut written = Vec::new();
+        for i in self.dirty() {
+            self.write(i, reg)?;
+            written.push(self.layers[i].path.clone());
+        }
+        Ok(written)
     }
 
     /// What the layers come to.
@@ -171,42 +554,82 @@ impl Stack {
             extra: BTreeMap::new(),
             procedural_hash: 0,
             notes: self.notes.clone(),
+            waiting: Vec::new(),
+            hidden: Vec::new(),
+            files: self.layers.iter().map(|l| l.path.clone()).chain([self.live.path.clone()]).collect(),
+            made: self.slots.iter().map(|slot| slot.made).chain([false]).collect(),
+            from: Vec::new(),
+            def_from: BTreeMap::new(),
+            ids: Vec::new(),
+            parents: Vec::new(),
+            placed: Vec::new(),
+            in_use: Vec::new(),
         };
-        // (which layer defined each thing: to name both files of a clash)
-        let mut def_from: BTreeMap<(String, String), usize> = BTreeMap::new();
+        // (which layer defined each thing: to name both files of a clash
+        // - a place that is not resident among them, by its header)
         let mut entity_from: BTreeMap<IdText, usize> = BTreeMap::new();
-        let file = |i: usize| self.layers[i].path.display();
-        for (li, layer) in self.layers.iter().enumerate() {
+        let mut away_entities: BTreeMap<IdText, usize> = BTreeMap::new();
+        let mut away_defs: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let file = |i: usize| self.layers.get(i).unwrap_or(&self.live).path.display();
+        let layers = self.layers.iter().zip(&self.slots).map(|(layer, slot)| (layer, slot.place.as_ref())).chain([(&self.live, None)]);
+        for (li, (layer, place)) in layers.enumerate() {
             for need in &layer.needs {
                 if !stage.needs.contains(need) {
                     stage.needs.push(need.clone());
                 }
             }
+            if let Some(place) = place.filter(|place| !place.resident) {
+                // (not here: what it defines is known, and is its own)
+                for (kind, name) in &place.head.defs {
+                    let key = (kind.clone(), name.clone());
+                    if let Some(first) = stage.def_from.get(&key).or(away_defs.get(&key)) {
+                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(*first), file(li));
+                    }
+                    away_defs.insert(key, li);
+                }
+                for id in &place.head.entities {
+                    if let Some(first) = entity_from.get(id).or(away_entities.get(id)) {
+                        bail!("the entity \"{id}\" is defined twice: in {} and in {}", file(*first), file(li));
+                    }
+                    away_entities.insert(id.clone(), li);
+                }
+                continue;
+            }
             for (kind, rows) in layer.defs.iter() {
                 for (name, fields) in rows.iter() {
-                    if let Some(first) = def_from.insert((kind.to_string(), name.to_string()), li) {
-                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(first), file(li));
+                    let key = (kind.to_string(), name.to_string());
+                    if let Some(first) = stage.def_from.get(&key).or(away_defs.get(&key)) {
+                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(*first), file(li));
                     }
+                    stage.def_from.insert(key, li);
                     stage.defs.entry(kind).0.push((name.to_string(), fields.clone()));
                 }
             }
             for record in &layer.entities {
-                if let Some(first) = entity_from.insert(record.id.clone(), li) {
-                    bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(first), file(li));
+                if let Some(first) = entity_from.get(&record.id).or(away_entities.get(&record.id)) {
+                    bail!("the entity \"{}\" is defined twice: in {} and in {}", record.id, file(*first), file(li));
                 }
+                entity_from.insert(record.id.clone(), li);
                 stage.entities.push(record.clone());
+                stage.from.push(li);
             }
             for (kind, rows) in layer.over.defs.iter() {
                 for (name, fields) in rows.iter() {
                     match stage.defs.get_mut(kind).and_then(|t| t.get_mut(name)) {
                         Some(under) => under.overlay(fields),
-                        None => stage.notes.push(Note(format!("{}: changes {kind} \"{name}\", which nothing under it defines: dropped", file(li)))),
+                        None => match away_defs.get(&(kind.to_string(), name.to_string())) {
+                            Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("{kind} \"{name}\""), place: file(*away).to_string() }),
+                            None => stage.notes.push(Note(format!("{}: changes {kind} \"{name}\", which nothing under it defines: dropped", file(li)))),
+                        },
                     }
                 }
             }
             for (id, change) in layer.over.entities.iter() {
                 let Some(record) = stage.entities.iter_mut().find(|r| r.id.0 == id) else {
-                    stage.notes.push(Note(format!("{}: changes the entity \"{id}\", which nothing under it defines: dropped", file(li))));
+                    match away_entities.get(&IdText(id.to_string())) {
+                        Some(away) => stage.waiting.push(Waiting { file: layer.path.clone(), what: format!("the entity \"{id}\""), place: file(*away).to_string() }),
+                        None => stage.notes.push(Note(format!("{}: changes the entity \"{id}\", which nothing under it defines: dropped", file(li)))),
+                    }
                     continue;
                 };
                 if let Some(name) = &change.name {
@@ -266,13 +689,26 @@ impl Stack {
             let value = raw(value).with_context(|| format!("{kind}.{field}"))?;
             stage.entities[at].parts.entry(kind).set(field, value);
         }
-        stage.check(reg)?;
+        stage.check(reg, &self.built)?;
         stage.procedural_hash = stage.what_decides_voxels(reg, self.built.materials.as_ref())?;
         Ok(stage)
     }
 }
 
+/// A change that waits: what a layer lays over something of a place that
+/// is not resident. It is made when the place is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    /// The file that says the change.
+    pub file: PathBuf,
+    /// What it is a change to.
+    pub what: String,
+    /// The place's file.
+    pub place: String,
+}
+
 /// What the layers come to: flat, checked, nothing left to resolve.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     /// The scene's name: its own file's.
     pub name: String,
@@ -287,12 +723,33 @@ pub struct Stage {
     /// they are once read - defaults filled in - and not of any text.
     pub procedural_hash: u64,
     pub notes: Vec<Note>,
+    /// Changes to things of places that are not resident.
+    pub waiting: Vec<Waiting>,
+    /// Definitions put out of use: (kind, name).
+    pub hidden: Vec<(String, String)>,
+    /// The files of the stack's layers, weakest first; and which of them
+    /// code made.
+    files: Vec<PathBuf>,
+    made: Vec<bool>,
+    /// Which layer defines each entity, and each definition.
+    from: Vec<usize>,
+    def_from: BTreeMap<(String, String), usize>,
+    /// Of each entity, in the order of `entities`: the number its id is;
+    /// the row it stands on; where it is in the world with everything it
+    /// stands on reckoned in; and whether it is in use - neither it nor
+    /// anything it stands on is off.
+    pub(crate) ids: Vec<Id>,
+    pub(crate) parents: Vec<Option<usize>>,
+    pub(crate) placed: Vec<WorldTransform>,
+    pub(crate) in_use: Vec<bool>,
 }
 
 impl Stage {
     fn hide(&mut self, kind: &str, name: &str, who: &str) {
         if self.defs.get_mut(kind).and_then(|t| t.remove(name)).is_none() {
             self.notes.push(Note(format!("{who}: hides {kind} \"{name}\", which nothing defines: dropped")));
+        } else {
+            self.hidden.push((kind.to_string(), name.to_string()));
         }
     }
 
@@ -307,7 +764,12 @@ impl Stage {
     /// The entities in use that carry a part of this kind, with it.
     pub fn carrying<T: Part>(&self) -> Result<Vec<(&Record, T)>> {
         let mut found = Vec::new();
-        for record in self.entities.iter().filter(|r| !r.off) {
+        for (row, record) in self.entities.iter().enumerate() {
+            // (before the stage has reckoned who stands on what, a thing
+            // is in use if it is not itself off)
+            if !self.in_use.get(row).copied().unwrap_or(!record.off) {
+                continue;
+            }
             if let Some(fields) = record.parts.get(T::NAME) {
                 found.push((record, fields.to::<T>().map_err(|e| anyhow!("the entity \"{}\", its {}: {e}", record.id, T::NAME))?));
             }
@@ -322,6 +784,58 @@ impl Stage {
             .get(T::NAME)
             .map(|fields| fields.to::<T>().map_err(|e| anyhow!("the entity \"{}\", its {}: {e}", record.id, T::NAME)))
             .transpose()
+    }
+
+    /// Which row the entity of this id is.
+    pub fn row(&self, id: &str) -> Option<usize> {
+        self.entities.iter().position(|record| record.id.0 == id)
+    }
+
+    /// The entity of this id.
+    pub fn entity(&self, id: &str) -> Option<&Record> {
+        self.row(id).map(|row| &self.entities[row])
+    }
+
+    /// The file of the layer that defines an entity, and whether code
+    /// made that layer.
+    pub fn defined_in(&self, row: usize) -> (&Path, bool) {
+        let layer = self.from[row];
+        (&self.files[layer], self.made[layer])
+    }
+
+    /// The file of the layer that defines a definition.
+    pub fn def_defined_in(&self, kind: &str, name: &str) -> Option<&Path> {
+        self.def_from.get(&(kind.to_string(), name.to_string())).map(|layer| self.files[*layer].as_path())
+    }
+
+    /// Where an entity is in the world, with everything it stands on
+    /// reckoned in.
+    pub fn placed(&self, row: usize) -> WorldTransform {
+        self.placed[row]
+    }
+
+    /// Is an entity in use: neither it nor anything it stands on off?
+    pub fn in_use(&self, row: usize) -> bool {
+        self.in_use[row]
+    }
+
+    /// The number an entity's id is.
+    pub fn id(&self, row: usize) -> Id {
+        self.ids[row]
+    }
+
+    /// Which way an entity looks, degrees: as its own turn was written,
+    /// if nothing it stands on is turned; else as all of them come to.
+    pub fn looks(&self, row: usize) -> Result<(f32, f32)> {
+        let own: Transform = self.part(&self.entities[row])?.unwrap_or_default();
+        let mut up = self.parents[row];
+        while let Some(parent) = up {
+            if self.placed[parent].rot != glam::Quat::IDENTITY {
+                return Ok(yaw_pitch_of(self.placed[row].rot));
+            }
+            up = self.parents[parent];
+        }
+        Ok(own.rot.yaw_pitch())
     }
 
     /// The world's frame: the one `world` row there is.
@@ -344,9 +858,17 @@ impl Stage {
         Ok((name, kind, with))
     }
 
+    /// Where an entity's part is written, for a message.
+    fn where_part(&self, row: usize, kind: &str, reg: &Registry) -> String {
+        whereabouts(&self.files[self.from[row]], Spot::Part { id: &self.entities[row].id.0, kind }, None, &|name| reg.called(name).to_string())
+    }
+
     /// Every row reads as its kind; a kind nobody registered is noted,
-    /// once, and its rows kept as they were written.
-    fn check(&mut self, reg: &Registry) -> Result<()> {
+    /// once, and its rows kept as they were written. Then what the rows
+    /// are to one another: who stands on whom, what each names, and how
+    /// many of a kind there may be.
+    fn check(&mut self, reg: &Registry, built: &Prebuilt) -> Result<()> {
+        let called = |name: &str| reg.called(name).to_string();
         let mut unknown: Vec<String> = Vec::new();
         for (kind, rows) in self.defs.iter() {
             // (the one table whose rows are not all of one kind: each is
@@ -357,30 +879,33 @@ impl Stage {
                         let known: Vec<&str> = reg.subsystems.keys().copied().collect();
                         anyhow!("{kind} \"{name}\": no such part of a simulation is registered (there are: {})", known.join(", "))
                     })?;
-                    (subsystem.check)(fields).map_err(|e| anyhow!("{kind} \"{name}\": {e}"))?;
+                    (subsystem.check)(fields).map_err(|e| {
+                        let file = self.def_defined_in(kind, name).map(|file| whereabouts(file, Spot::Def { kind, name }, None, &called)).unwrap_or_default();
+                        anyhow!("{file}: {kind} \"{name}\": {e}")
+                    })?;
                 }
                 continue;
             }
             match reg.defs.get(kind) {
                 Some(known) => {
                     for (name, fields) in rows.iter() {
-                        (known.check)(fields).map_err(|e| anyhow!("{kind} \"{name}\": {e}"))?;
+                        (known.check)(fields).map_err(|e| {
+                            let file = self.def_defined_in(kind, name).map(|file| whereabouts(file, Spot::Def { kind, name }, None, &called)).unwrap_or_default();
+                            anyhow!("{file}: {kind} \"{name}\": {e}")
+                        })?;
                     }
                 }
                 None if !rows.is_empty() => unknown.push(format!("definitions of kind \"{kind}\"")),
                 None => {}
             }
         }
-        for record in &self.entities {
+        for (row, record) in self.entities.iter().enumerate() {
             for (kind, fields) in record.parts.iter() {
                 match reg.parts.get(kind) {
-                    Some(known) => (known.check)(fields).map_err(|e| anyhow!("the entity \"{}\", its {kind}: {e}", record.id))?,
+                    Some(known) => {
+                        (known.check)(fields).map_err(|e| anyhow!("{}: the entity \"{}\", its {kind}: {e}", self.where_part(row, kind, reg), record.id))?
+                    }
                     None => unknown.push(format!("parts of kind \"{kind}\"")),
-                }
-            }
-            if let Some(parent) = &record.parent {
-                if !self.entities.iter().any(|r| r.id == *parent) {
-                    self.notes.push(Note(format!("the entity \"{}\" names a parent \"{parent}\" that is not there", record.id)));
                 }
             }
         }
@@ -392,9 +917,139 @@ impl Stage {
         for need in &self.needs {
             ensure!(reg.packs.contains_key(need.as_str()), "the scene needs the pack \"{need}\", which is not registered");
         }
-        // (one of each: there is one sun in the sky)
-        ensure!(self.carrying::<Sun>()?.len() <= 1, "more than one entity carries a Sun");
-        ensure!(self.carrying::<Air>()?.len() <= 1, "more than one entity carries Air");
+
+        // The number each id is: one thing's.
+        let mut numbers: BTreeMap<Id, usize> = BTreeMap::new();
+        self.ids.clear();
+        for (row, record) in self.entities.iter().enumerate() {
+            let id = record.id.id().with_context(|| format!("{}", self.files[self.from[row]].display()))?;
+            if let Some(first) = numbers.insert(id, row) {
+                bail!(
+                    "the ids \"{}\" ({}) and \"{}\" ({}) come to one number: one of them has to be called something else",
+                    self.entities[first].id,
+                    self.files[self.from[first]].display(),
+                    record.id,
+                    self.files[self.from[row]].display()
+                );
+            }
+            self.ids.push(id);
+        }
+
+        // Who stands on whom. A parent that is not there, and a ring of
+        // things each standing on the next, are refused: there is no
+        // place such a thing could be.
+        self.parents = Vec::with_capacity(self.entities.len());
+        for (row, record) in self.entities.iter().enumerate() {
+            self.parents.push(match &record.parent {
+                None => None,
+                Some(parent) => Some(self.row(&parent.0).ok_or_else(|| {
+                    let near = crate::text::nearest(&parent.0, self.entities.iter().map(|r| r.id.0.as_str())).map(|n| format!(" - did you mean \"{n}\"?")).unwrap_or_default();
+                    anyhow!(
+                        "the entity \"{}\" ({}) stands on \"{parent}\", and there is no such entity{near}",
+                        record.id,
+                        self.files[self.from[row]].display()
+                    )
+                })?),
+            });
+        }
+        for start in 0..self.entities.len() {
+            let (mut at, mut steps) = (start, 0);
+            while let Some(parent) = self.parents[at] {
+                at = parent;
+                steps += 1;
+                if at == start || steps > self.entities.len() {
+                    // (name the ring, from a row of it round to itself)
+                    let mut ring = vec![at];
+                    let mut next = self.parents[at].expect("a row of a ring stands on one");
+                    while next != at {
+                        ring.push(next);
+                        next = self.parents[next].expect("a row of a ring stands on one");
+                    }
+                    let said: Vec<String> = ring.iter().map(|&r| format!("\"{}\" ({})", self.entities[r].id, self.files[self.from[r]].display())).collect();
+                    bail!("the entities {} stand on one another in a ring: \"{}\" on \"{}\"", said.join(" and "), self.entities[ring[0]].id, self.entities[self.parents[ring[0]].unwrap()].id);
+                }
+            }
+        }
+        // Where each is, and whether it is in use: a row after the row
+        // it stands on. (No ring: every walk up ends.)
+        let n = self.entities.len();
+        let (mut placed, mut in_use): (Vec<Option<WorldTransform>>, Vec<bool>) = (vec![None; n], vec![false; n]);
+        for row in 0..n {
+            let mut chain = vec![row];
+            while let Some(parent) = self.parents[*chain.last().unwrap()].filter(|parent| placed[*parent].is_none()) {
+                chain.push(parent);
+            }
+            for &at in chain.iter().rev() {
+                let own: Transform = self.part(&self.entities[at])?.unwrap_or_default();
+                let on = self.parents[at];
+                placed[at] = Some(WorldTransform::of(on.and_then(|p| placed[p].as_ref()), &own));
+                in_use[at] = !self.entities[at].off && on.is_none_or(|p| in_use[p]);
+            }
+        }
+        self.placed = placed.into_iter().map(|at| at.expect("every row was reckoned")).collect();
+        self.in_use = in_use;
+
+        // How many of a kind there may be.
+        for kind in reg.parts.values() {
+            if let Some(most) = kind.most {
+                let carriers: Vec<&str> = (0..n).filter(|&row| self.in_use[row] && self.entities[row].parts.get(kind.name).is_some()).map(|row| self.entities[row].id.0.as_str()).collect();
+                ensure!(
+                    carriers.len() <= most as usize,
+                    "{} entities carry a {} ({}): a scene has {most} at most",
+                    carriers.len(),
+                    kind.name,
+                    carriers.join(", ")
+                );
+            }
+        }
+
+        // What each row names: a name that names nothing is said, with
+        // the nearest there is. (What is made of the row then leaves it
+        // out.)
+        let mut dangling = Vec::new();
+        {
+            let defined = |kind: &str, name: &str| self.defs.get(kind).is_some_and(|rows| rows.get(name).is_some()) || handed_over(built, kind, name);
+            let names = |kind: &str| -> Vec<String> {
+                let mut names: Vec<String> = self.defs.get(kind).map(|rows| rows.iter().map(|(name, _)| name.to_string()).collect()).unwrap_or_default();
+                names.extend(handed_over_names(built, kind));
+                names
+            };
+            let mut look = |who: String, kind: &Kind, fields: &Fields| {
+                let Some(refs) = kind.refs else { return };
+                refs(fields, &mut |named| {
+                    let (what, there, near) = match named {
+                        RefTo::Entity(id) => (
+                            format!("the entity \"{id}\""),
+                            self.row(id).is_some(),
+                            crate::text::nearest(id, self.entities.iter().map(|r| r.id.0.as_str())).map(str::to_string),
+                        ),
+                        RefTo::Def { kind, name } => {
+                            let known = names(kind);
+                            (format!("the {kind} \"{name}\""), defined(kind, name), crate::text::nearest(name, known.iter().map(String::as_str)).map(str::to_string))
+                        }
+                    };
+                    if !there {
+                        let near = near.map(|n| format!(" - did you mean \"{n}\"?")).unwrap_or_default();
+                        dangling.push(Note(format!("{who} names {what}, and there is none{near}")));
+                    }
+                });
+            };
+            for (kind, rows) in self.defs.iter() {
+                if let Some(known) = reg.defs.get(kind) {
+                    for (name, fields) in rows.iter() {
+                        look(format!("{kind} \"{name}\""), known, fields);
+                    }
+                }
+            }
+            for (row, record) in self.entities.iter().enumerate().filter(|(row, _)| self.in_use[*row]) {
+                for (kind, fields) in record.parts.iter() {
+                    if let Some(known) = reg.parts.get(kind) {
+                        look(format!("{}: the entity \"{}\", its {kind},", self.files[self.from[row]].display(), record.id), known, fields);
+                    }
+                }
+            }
+        }
+        self.notes.extend(dangling);
         Ok(())
     }
 
@@ -441,5 +1096,56 @@ impl Stage {
             (None, Some(rows)) => crate::kinds::material_table(rows),
             (None, None) => bail!("the scene has no materials"),
         }
+    }
+
+    /// One part of one entity said anew, in the stage as it stands: what
+    /// `Scene::set` does in place of composing every layer again. Where
+    /// the entity and everything that stands on it are is reckoned
+    /// again. (The rows that changed place, the entity's own first.)
+    pub(crate) fn set_part(&mut self, row: usize, kind: &str, fields: &Fields) -> Result<Vec<usize>> {
+        // (laid over the row as a layer's `over` is, so that the row is
+        // field for field what composing the layers again would make it)
+        self.entities[row].parts.entry(kind).overlay(fields);
+        if kind != Transform::NAME {
+            return Ok(vec![row]);
+        }
+        // (rows in an order that has each after the row it stands on:
+        // the entity, then whatever stands on something already moved)
+        let mut moved = vec![row];
+        let mut at = 0;
+        while at < moved.len() {
+            let on = moved[at];
+            moved.extend((0..self.entities.len()).filter(|&r| self.parents[r] == Some(on)));
+            at += 1;
+        }
+        for &r in &moved {
+            let own: Transform = self.part(&self.entities[r])?.unwrap_or_default();
+            self.placed[r] = WorldTransform::of(self.parents[r].map(|p| &self.placed[p]), &own);
+        }
+        Ok(moved)
+    }
+}
+
+/// Is a definition of this kind and name among what a scene's maker
+/// handed over whole? (Its effects, its kinds of particle, its
+/// materials, its bodies: what a row may name without there being a row
+/// of it.)
+fn handed_over(built: &Prebuilt, kind: &str, name: &str) -> bool {
+    handed_over_names(built, kind).iter().any(|known| known == name)
+}
+
+fn handed_over_names(built: &Prebuilt, kind: &str) -> Vec<String> {
+    use crate::effects::{EffectDef, ParticleDef};
+    use crate::kinds::{BodyDef, MaterialDef};
+    if kind == EffectDef::NAME {
+        built.effects.iter().flat_map(|effects| effects.particle_effects.iter().map(|effect| effect.name.clone())).collect()
+    } else if kind == ParticleDef::NAME {
+        built.effects.iter().flat_map(|effects| effects.particle_kinds.iter().map(|kind| kind.name.clone())).collect()
+    } else if kind == MaterialDef::NAME {
+        built.materials.iter().flat_map(|table| (1..table.len()).map(|id| table.name(id as u8).to_string())).collect()
+    } else if kind == BodyDef::NAME {
+        built.physics.iter().flat_map(|physics| physics.bodies.keys().cloned()).collect()
+    } else {
+        Vec::new()
     }
 }

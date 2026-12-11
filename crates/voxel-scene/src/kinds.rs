@@ -1,16 +1,22 @@
 //! The engine's own kinds, as a file writes them, and what the engine
 //! takes each for.
 //!
-//! Only the ones the first scenes are opened with: the world's frame, a
-//! layer of its voxels, a material (how it looks, and what it is to a
-//! body), a kind of body, a part a material plays; a sun, the air, a
-//! place and a turn, a view, and the mark of where a session starts.
-//! (The rows of a simulation's parts are with the parts: `sim.rs`.) Each
-//! engine struct is made from its kind by a literal that names every
-//! field, so one added to the engine does not compile until its kind has
-//! said what it is.
+//! Here: the world's frame, a layer of its voxels, a material (how it
+//! looks, and what it is to a body), a kind of body, of soft thing and of
+//! gas, a part a material plays; a sun, the air, a place and a turn, a
+//! view, the mark of where a session starts, and a stop of a tour. (What
+//! a scene has besides voxels - particles, effects, and the things that
+//! have them - is `effects.rs`; the rows of a simulation's parts are with
+//! the parts, `sim.rs`.) Each engine struct is made from its kind by a
+//! literal that names every field, so one added to the engine does not
+//! compile until its kind has said what it is.
+//!
+//! Not yet: a model and a thing placed, a keep-out, a body standing
+//! somewhere, a joint, a spring, a source of gas - each comes with what
+//! reads it (placed models, the simulation mirrored by id).
 
 use crate::file::{Fields, Table};
+use crate::registry::{Cost, RefTo, Registry};
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Result};
 use ron::value::RawValue;
@@ -43,6 +49,9 @@ impl Default for WorldDef {
 
 impl Part for WorldDef {
     const NAME: &'static str = "world";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -319,6 +328,9 @@ impl Default for Sun {
 
 impl Part for Sun {
     const NAME: &'static str = "Sun";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -337,6 +349,9 @@ impl Default for Air {
 
 impl Part for Air {
     const NAME: &'static str = "Air";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
 }
 
 /// What the engine takes a sun, the air and a view's exposure for.
@@ -352,9 +367,10 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
     }
 }
 
-/// Where a thing is: metres in the world's own space, y up, and turned by
-/// so many degrees. (A turn about any axis is to come with the things
-/// that can be turned so; a view has these two.)
+/// Where a thing is: metres, y up, and turned by so many degrees - in
+/// the world's own space, or, of a thing that has a parent, in its
+/// parent's: from where the parent is, turned as the parent is turned
+/// (`world.rs` reckons where that is in the world).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Transform {
@@ -363,23 +379,50 @@ pub struct Transform {
     pub scale: f32,
 }
 
+/// A turn. In degrees where it can be, so that an angle a person wrote
+/// is the angle that is read: yaw from +x towards +z about the upright,
+/// then pitch upward - how a camera says where it looks. Any other turn
+/// is four numbers (x, y, z, w).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
 pub enum Rot {
     #[default]
     None,
     Yaw(f32),
     YawPitch(f32, f32),
+    Quat(f32, f32, f32, f32),
 }
 
 impl Rot {
-    /// Yaw and pitch, degrees.
+    /// Yaw and pitch, degrees: as written, where it was written in them;
+    /// else where the turn takes what looked along +x to be looking.
     pub fn yaw_pitch(self) -> (f32, f32) {
         match self {
             Rot::None => (0.0, 0.0),
             Rot::Yaw(yaw) => (yaw, 0.0),
             Rot::YawPitch(yaw, pitch) => (yaw, pitch),
+            Rot::Quat(..) => yaw_pitch_of(self.quat()),
         }
     }
+
+    /// As one turn. What stands unturned looks along +x with +y up and
+    /// +z to its right, as a camera at no yaw and no pitch does.
+    pub fn quat(self) -> glam::Quat {
+        match self {
+            Rot::None => glam::Quat::IDENTITY,
+            // (yaw runs from +x towards +z, which about +y is the
+            // negative way round)
+            Rot::Yaw(yaw) => glam::Quat::from_rotation_y(-yaw.to_radians()),
+            Rot::YawPitch(yaw, pitch) => glam::Quat::from_rotation_y(-yaw.to_radians()) * glam::Quat::from_rotation_z(pitch.to_radians()),
+            Rot::Quat(x, y, z, w) => glam::Quat::from_xyzw(x, y, z, w).normalize(),
+        }
+    }
+}
+
+/// Which way a turn leaves what looked along +x looking: yaw and pitch,
+/// degrees. (What it does about that line - a roll - a camera has not.)
+pub fn yaw_pitch_of(turn: glam::Quat) -> (f32, f32) {
+    let ahead = turn * glam::Vec3::X;
+    (ahead.z.atan2(ahead.x).to_degrees(), ahead.y.clamp(-1.0, 1.0).asin().to_degrees())
 }
 
 impl Default for Transform {
@@ -390,6 +433,9 @@ impl Default for Transform {
 
 impl Part for Transform {
     const NAME: &'static str = "Transform";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
 }
 
 /// A camera standing where its entity is.
@@ -408,6 +454,9 @@ impl Default for View {
 
 impl Part for View {
     const NAME: &'static str = "View";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
 }
 
 /// Where a session starts: the view it is on.
@@ -417,6 +466,179 @@ pub struct Spawn {}
 
 impl Part for Spawn {
     const NAME: &'static str = "Spawn";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
+}
+
+/// A stop of a scene's guided tour: a view worth showing, and what to
+/// say of it. Its entity's `Transform` and `View` are where the camera
+/// stands and how it looks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tour {
+    /// Where it comes among the stops: least first.
+    pub order: u32,
+    /// How long the camera stays, seconds, and how it moves meanwhile:
+    /// forward (metres a second - keeping its height over the ground, if
+    /// it is on foot) and turning (degrees a second).
+    pub stay_s: f32,
+    pub walk_m_s: f32,
+    pub turn_deg_s: f32,
+    pub on_foot: bool,
+    pub caption: String,
+}
+
+impl Part for Tour {
+    const NAME: &'static str = "Tour";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
+}
+
+/// A stop of the tour as whoever plays it takes it: where the camera
+/// stands (metres) and how it looks (degrees), reckoned from its entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TourStop {
+    pub caption: String,
+    pub pos: [f64; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub stay_s: f32,
+    pub walk_m_s: f32,
+    pub turn_deg_s: f32,
+    pub on_foot: bool,
+}
+
+/// A kind of soft thing: the body its pieces are (one of the scene's
+/// `body` rows, by name), and how its points and the links between them
+/// behave. A number left out is the simulation's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoftDef {
+    pub piece: String,
+    pub mass: f32,
+    pub stretch: f32,
+    pub shear: f32,
+    pub bend: f32,
+    pub damping: f32,
+    pub friction: f32,
+}
+
+impl Default for SoftDef {
+    fn default() -> Self {
+        // (every field named, both ways: one added to the simulation's
+        // is asked of this kind by the compiler)
+        let voxel_sim::data::SoftDef { piece, mass, stretch, shear, bend, damping, friction } = voxel_sim::data::SoftDef::default();
+        Self { piece, mass, stretch, shear, bend, damping, friction }
+    }
+}
+
+impl Part for SoftDef {
+    const NAME: &'static str = "soft";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
+}
+
+impl SoftDef {
+    /// As the simulation reads one.
+    pub fn def(&self) -> voxel_sim::data::SoftDef {
+        voxel_sim::data::SoftDef {
+            piece: self.piece.clone(),
+            mass: self.mass,
+            stretch: self.stretch,
+            shear: self.shear,
+            bend: self.bend,
+            damping: self.damping,
+            friction: self.friction,
+        }
+    }
+}
+
+/// A kind of gas: how it rises, spreads and is lost, and what it looks
+/// like (voxel-sim, `gas`, says what each number is). A number left out
+/// is the simulation's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GasDef {
+    pub rise: f32,
+    pub settle: f32,
+    pub spread: f32,
+    pub press: f32,
+    pub swirl: f32,
+    pub fade: f32,
+    pub gone: f32,
+    pub cool: f32,
+    pub drift: f32,
+    pub colour: [f32; 3],
+    pub thick: f32,
+}
+
+impl Default for GasDef {
+    fn default() -> Self {
+        let voxel_sim::gas::GasKind { rise, settle, spread, press, swirl, fade, gone, cool, drift, colour, thick } = voxel_sim::gas::GasKind::default();
+        Self { rise, settle, spread, press, swirl, fade, gone, cool, drift, colour, thick }
+    }
+}
+
+impl Part for GasDef {
+    const NAME: &'static str = "gas";
+    fn blank() -> Option<Self> {
+        Some(Self::default())
+    }
+}
+
+impl GasDef {
+    /// As the simulation has one.
+    pub fn kind(&self) -> voxel_sim::gas::GasKind {
+        voxel_sim::gas::GasKind {
+            rise: self.rise,
+            settle: self.settle,
+            spread: self.spread,
+            press: self.press,
+            swirl: self.swirl,
+            fade: self.fade,
+            gone: self.gone,
+            cool: self.cool,
+            drift: self.drift,
+            colour: self.colour,
+            thick: self.thick,
+        }
+    }
+}
+
+/// What the engine's kinds that are no voxel are registered with, and
+/// what each of the first ones costs to change. (Apart from `builtin.rs`,
+/// whose text is the fingerprint of the worlds `core:flat` makes: nothing
+/// here decides a voxel.)
+pub(crate) fn register(reg: &mut Registry) {
+    // The world's frame, a layer of its voxels and a material decide what
+    // the voxels are: changed, the world is opened again. (A material's
+    // albedo and its flags are baked into a built tree, and are in the
+    // key a built world is kept under.) What a material is to a body is
+    // the simulation's alone.
+    for name in [WorldDef::NAME, LayerDef::NAME, MaterialDef::NAME] {
+        reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
+    }
+    let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");
+    material.field_cost = &[("matter", Cost::Sim)];
+    // There is one sun in the sky and one air, and a session starts in
+    // one place. The clouds are worked out for where the sun stands.
+    let sun = reg.part_kind_mut(Sun::NAME).expect("registered with the engine's own");
+    sun.most = Some(1);
+    sun.cost = Cost::CloudBake;
+    reg.part_kind_mut(Air::NAME).expect("registered with the engine's own").most = Some(1);
+    reg.part_kind_mut(Spawn::NAME).expect("registered with the engine's own").most = Some(1);
+    reg.part::<Tour>();
+    let soft = reg.def::<SoftDef>();
+    soft.cost = Cost::Sim;
+    soft.refs = Some(|fields, say| {
+        if let Ok(row) = fields.to::<SoftDef>() {
+            say(RefTo::Def { kind: BodyDef::NAME, name: &row.piece });
+        }
+    });
+    reg.def::<GasDef>().cost = Cost::Sim;
 }
 
 #[cfg(test)]
@@ -458,7 +680,7 @@ mod tests {
         // (what it is to a body is written bare, and left out is not said)
         assert!(Fields::of(&water).unwrap().get("matter").is_none());
         let oak = MaterialDef { matter: Some(Matter::Solid { density: 700.0, friction: 0.55, restitution: 0.1 }), ..water.clone() };
-        assert_eq!(Fields::of(&oak).unwrap().get("matter").unwrap().get_ron(), "Solid(density:700.0,friction:0.55,restitution:0.1)");
+        assert_eq!(Fields::of(&oak).unwrap().get("matter").unwrap().get_ron(), "Solid(density: 700.0, friction: 0.55, restitution: 0.1)");
         assert_eq!(Fields::of(&oak).unwrap().to::<MaterialDef>().unwrap(), oak);
         let a_crate = BodyDef { shape: Shape::Box(12, 12, 12), material: "oak".into() };
         assert_eq!(Fields::of(&a_crate).unwrap().to::<BodyDef>().unwrap(), a_crate);

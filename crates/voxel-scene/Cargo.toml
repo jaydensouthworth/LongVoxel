@@ -8,14 +8,15 @@ license.workspace = true
 voxel-engine = { path = "../voxel-engine" }
 # (the simulation a scene asks for is made here: sim.rs)
 voxel-sim = { path = "../voxel-sim" }
+# (the scene's own world of entities, and what a thing is called in one:
+# world.rs)
+voxel-ecs = { path = "../voxel-ecs" }
 anyhow.workspace = true
 log.workspace = true
 bytemuck.workspace = true
+# (turns, and where a thing is once what it stands on is reckoned in)
+glam.workspace = true
 serde = { version = "1", features = ["derive"] }
 # (pinned: how a part's fields are kept as text leans on how this version
 # hands a struct to a visitor - file.rs, `Fields`)
 ron = "=0.12.2"
-
-[dev-dependencies]
-# (a test lets a body fall: where from, and how it is turned)
-glam.workspace = true
