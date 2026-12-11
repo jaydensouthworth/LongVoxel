@@ -837,7 +837,11 @@ impl Grounds {
                         level = level.max(l[i]);
                         if l[i] > g[i] {
                             cut |= lf[i] < l[i];
-                            stands += (lf[i] - g[i]).max(0);
+                            // A drained column has no remaining liquid level
+                            // (i64::MIN). Only an actual depth contributes.
+                            if lf[i] > g[i] {
+                                stands += lf[i] - g[i];
+                            }
                         }
                     }
                 }
