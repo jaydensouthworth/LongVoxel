@@ -489,7 +489,7 @@ impl Editor {
             self.picture = Some(if let Some(menu) = &self.graphics {
                 menu.panel(scale)
             } else if let Some(browser) = &self.browser {
-                browser.panel(scale)
+                browser.panel(scale, self.notice.as_deref())
             } else if let Some(palette) = &self.palette {
                 palette.panel(scale, self.notice.as_deref())
             } else {

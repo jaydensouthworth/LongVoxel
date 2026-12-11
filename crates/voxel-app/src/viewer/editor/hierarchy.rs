@@ -1,4 +1,5 @@
 //! Paged access to the composed stage. Only the visible rows are copied into the panel.
+mod light;
 use super::*;
 use voxel_scene::{Stage, Target};
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -35,6 +36,7 @@ pub(super) struct Browser {
     lines: Vec<Line>,
     query: Option<String>,
     missing_id: bool,
+    light: Option<light::Draft>,
 }
 
 fn row_of(scene: &Scene, id: Id) -> Option<usize> {
@@ -68,6 +70,7 @@ impl Browser {
             lines: Vec::with_capacity(ROWS),
             query: None,
             missing_id: false,
+            light: None,
         }
     }
 
@@ -217,13 +220,17 @@ impl Browser {
         true
     }
 
-    pub(super) fn panel(&self, scale: f64) -> Panel {
+    pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
         let size = [WIDTH, 242].map(|n| (f64::from(n) * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
             size,
             scale,
         };
+        if let Some(light) = &self.light {
+            light.draw(&mut p, &self.heading);
+            return p;
+        }
         match &self.page {
             Page::Children { .. } => {
                 p.text(15., 8., 18., "Scene entities", ACCENT);
@@ -284,11 +291,26 @@ impl Browser {
                 for (i, line) in self.lines.iter().enumerate() {
                     let y = (FIELD_Y + i as f64 * FIELD_H) as f32;
                     p.column(15., 144., y, 14., &line.label, MUTED);
-                    p.column(151., 362., y, 15., &line.value, LIGHT);
+                    p.column(
+                        151.,
+                        362.,
+                        y,
+                        15.,
+                        &line.value,
+                        if kind == "Light" { LINK } else { LIGHT },
+                    );
                 }
             }
         }
-        if self.total > 0 {
+        if matches!(&self.page, Page::Parts {kind,..} if kind == "Light") {
+            p.text(
+                15.,
+                215.,
+                14.,
+                notice.unwrap_or("Click a value to edit"),
+                LINK,
+            );
+        } else if self.total > 0 {
             let end = (self.offset + self.page_size()).min(self.total);
             p.text(
                 15.,
@@ -389,6 +411,9 @@ impl Editor {
         let Some(b) = &mut self.browser else {
             return false;
         };
+        if b.light.is_some() {
+            return true;
+        }
         b.scroll(delta);
         self.refresh_browser(scene);
         true
@@ -557,8 +582,14 @@ impl Editor {
                         }
                     }
                 }
-                Page::Parts { .. } => {
-                    if y < 29. && x >= 252. {
+                Page::Parts { owner, ref kind } => {
+                    if kind == "Light"
+                        && (FIELD_Y..FIELD_Y + FIELD_H * b.lines.len() as f64).contains(&y)
+                    {
+                        let field = &b.lines[((y - FIELD_Y) / FIELD_H) as usize];
+                        b.light = light::Draft::open(scene, owner, &field.label);
+                        self.picture = None;
+                    } else if y < 29. && x >= 252. {
                         self.close_browser();
                     } else if y < 29. && x >= 133. {
                         self.toggle_list(scene);
@@ -752,6 +783,129 @@ mod tests {
         Ok(())
     }
 
+    fn draft_field(editor: &mut Editor, scene: &mut Scene, index: usize, text: &str) -> Result<()> {
+        click(editor, scene, 201., FIELD_Y + index as f64 * FIELD_H + 4.)?;
+        assert_eq!(
+            editor.light_key(scene, KeyCode::Digit1, Some(text), ModifiersState::empty()),
+            Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_light_fields_in_the_target_layer_and_preserve_history_and_reopen() -> Result<()> {
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let dir = std::env::temp_dir().join(format!("lv-light-field-test-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let base = project.scene("yard").canonicalize()?;
+        let base_source = fs::read(&base)?;
+        let middle = dir.join("lighting.layer.ron");
+        fs::write(
+            &middle,
+            format!(r#"(format:1,name:"lighting",role:Layer,layers:[File({base:?})])"#),
+        )?;
+        let file = dir.join("test.scene.ron");
+        fs::write(
+            &file,
+            r#"(format:1,name:"test",role:Scene,layers:[File("lighting.layer.ron")])"#,
+        )?;
+        let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+        let mut scene = open()?;
+        let lamp = scene.id("lantern").unwrap();
+        let mut e = Editor::default();
+        e.toggle(true);
+        e.select_row(&scene, None, scene.stage().row("lantern").unwrap())?;
+        let original = scene.local_lights().1[0];
+        let version = scene.local_lights().0;
+        let plain = ModifiersState::empty();
+        let control = ModifiersState::CONTROL;
+        for (index, text) in [(0, "#3366FF"), (1, "90"), (2, "18.5")] {
+            draft_field(&mut e, &mut scene, index, text)?;
+            assert_eq!(
+                e.light_key(&mut scene, KeyCode::Enter, None, plain),
+                Some(true)
+            );
+        }
+        let edited = scene.local_lights().1[0];
+        assert_eq!(edited.position, original.position);
+        assert_eq!((edited.intensity, edited.radius_m), (90., 18.5));
+        assert!(edited.color[2] == 1. && (edited.color[0] - 0.03310477).abs() < 1e-6);
+        assert_eq!(scene.local_lights().0, version + 3);
+        draft_field(&mut e, &mut scene, 1, "5")?;
+        e.light_key(&mut scene, KeyCode::Escape, None, plain);
+        assert_eq!(scene.local_lights().1[0], edited);
+        draft_field(&mut e, &mut scene, 2, "-2")?;
+        assert_eq!(
+            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            Some(false)
+        );
+        e.light_key(&mut scene, KeyCode::KeyA, None, control);
+        e.light_key(&mut scene, KeyCode::Digit0, Some("0"), plain);
+        assert_eq!(
+            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            Some(false)
+        );
+        assert!(e.cancel_light_field());
+        assert_eq!(scene.local_lights().0, version + 3);
+        for _ in 0..3 {
+            assert!(e.key(&mut scene, KeyCode::KeyZ, control)?);
+        }
+        assert_eq!(scene.local_lights().1[0], original);
+        assert!(!e.key(&mut scene, KeyCode::KeyZ, control)?);
+        for _ in 0..3 {
+            assert!(e.key(&mut scene, KeyCode::KeyY, control)?);
+        }
+        e.key(&mut scene, KeyCode::KeyS, control)?;
+        let saved = fs::read_to_string(&file)?;
+        assert!(saved.contains("lantern") && saved.contains("90.0") && !saved.contains("embers"));
+        assert_eq!(open()?.local_lights().1[0], edited);
+        assert_eq!(fs::read(&base)?, base_source);
+        let top = scene.stack().target();
+        let lower = scene
+            .stack()
+            .layers()
+            .iter()
+            .position(|l| l.path == middle)
+            .unwrap();
+        scene.set_target(lower)?;
+        draft_field(&mut e, &mut scene, 1, "30")?;
+        assert_eq!(
+            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            Some(true)
+        );
+        assert!(e.notice.as_ref().unwrap().contains("stronger"));
+        assert_eq!(scene.local_lights().1[0].intensity, 90.);
+        e.key(&mut scene, KeyCode::KeyS, control)?;
+        assert!(fs::read_to_string(&middle)?.contains("30.0"));
+        assert_eq!(fs::read_to_string(&file)?, saved);
+        scene.set_target(top)?;
+        e.key(&mut scene, KeyCode::KeyZ, control)?;
+        e.key(&mut scene, KeyCode::KeyS, control)?;
+        assert!(!fs::read_to_string(&middle)?.contains("30.0"));
+        assert_eq!(scene.local_lights().1[0], edited);
+        // A draft is tied to the active layer and fails without publishing on a target change.
+        draft_field(&mut e, &mut scene, 0, "1,2,3")?;
+        scene.set_target(lower)?;
+        assert_eq!(
+            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            Some(false)
+        );
+        assert_eq!(e.selected_id(), Some(lamp));
+        assert!(e.cancel_light_field());
+        scene.set_target(top)?;
+        // Even individually finite values cannot overflow the submitted light colour.
+        draft_field(&mut e, &mut scene, 0, "3e38,0,0")?;
+        assert_eq!(
+            e.light_key(&mut scene, KeyCode::Enter, None, plain),
+            Some(false)
+        );
+        assert!(e.cancel_light_field());
+        assert_eq!(scene.local_lights().1[0], edited);
+        assert!(scene.save()?.is_empty());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "profile a 100,000-row authored hierarchy"]
     fn hierarchy_100k_profile() -> Result<()> {
@@ -762,14 +916,14 @@ mod tests {
             "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))) }},
             entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#,
         );
-        for n in 1..100000 {
+        for n in 1..99999 {
             writeln!(text, r#"(id:"item.{n:06}",name:"Item {n}"),"#)?;
         }
-        text.push_str("])");
+        text.push_str(r#"(id:"item.099999",name:"Item 99999",parts:{"Light":(intensity:7.0)})])"#);
         let file =
             std::env::temp_dir().join(format!("lv-browse-large-{}.scene.ron", std::process::id()));
         fs::write(&file, text)?;
-        let scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
         let mut editor = Editor::default();
         editor.toggle(true);
         editor.toggle_list(&scene);
@@ -800,6 +954,22 @@ mod tests {
         editor.select_row(&scene, None, scene.stage().row("item.099999").unwrap())?;
         editor.toggle_list(&scene);
         assert_eq!(editor.browser.as_ref().unwrap().offset, 99_994);
+        editor.toggle_parts(&scene);
+        let mut edits = Vec::new();
+        for _ in 0..256 {
+            draft_field(&mut editor, &mut scene, 1, "15.25")?;
+            let tick = Instant::now();
+            assert_eq!(
+                editor.light_key(&mut scene, KeyCode::Enter, None, ModifiersState::empty()),
+                Some(true)
+            );
+            assert_eq!(scene.local_lights().1[0].intensity, 15.25);
+            assert!(editor.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?);
+            assert_eq!(scene.local_lights().1[0].intensity, 7.);
+            edits.push(tick.elapsed());
+        }
+        edits.sort();
+        eprintln!("100000 entities, 256 authored light commit+undo pairs including composed inspector refresh: p50 {:?} p99 {:?}",edits[128],edits[253]);
         fs::remove_file(file)?;
         Ok(())
     }

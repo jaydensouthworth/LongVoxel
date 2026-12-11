@@ -1790,6 +1790,7 @@ impl App {
         let shown = shown_area(renderer.width, renderer.height, swap.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
+        if let Some(changed) = self.editor.light_click(&mut self.scene, shown) { return Ok(changed); }
         if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
             return Ok(changed);
@@ -1966,6 +1967,10 @@ impl ApplicationHandler for App {
                                 return;
                             }
                             if self.editor.active {
+                                if let Some(changed) = self.editor.light_key(&mut self.scene, code, event.text.as_deref(), self.modifiers) {
+                                    self.finish_editor_change(Ok(changed));
+                                    return;
+                                }
                                 match self.editor.id_input(&self.scene, self.live.as_ref(), code, event.text.as_deref(), self.modifiers) {
                                     Ok(true) => return,
                                     Err(e) => { self.editor.status(Some(e.to_string())); return; }
@@ -2135,6 +2140,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.editor.cancel_light_field();
                 self.restored_keys.clear();
                 self.jump_pressed = false;
                 self.editor.cancel_drag();

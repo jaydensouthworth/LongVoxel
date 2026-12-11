@@ -42,7 +42,7 @@ use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
-mod pose;
+mod component;
 use voxel_ecs::id::Id;
 
 /// What a change is a change to.
@@ -119,7 +119,7 @@ pub struct Restore {
     session: Option<u64>,
     layer: usize,
     rows: Vec<(Slot, Option<(usize, Was)>)>,
-    transform: Option<String>,
+    component: Option<(String, &'static str)>,
 }
 
 /// A row taken out of a table: where it stood, and what it was.
@@ -183,7 +183,7 @@ impl Restore {
                 rows_between(was.get(kind).unwrap_or(&none), is.get(kind).unwrap_or(&none), slot, Was::Fields, &mut rows);
             }
         }
-        Restore { session, layer, rows, transform: None }
+        Restore { session, layer, rows, component: None }
     }
 }
 
@@ -253,7 +253,7 @@ impl Scene {
             }
             _ => self.stack.target(),
         };
-        if let Some(done) = self.apply_transform(&change, layer)? { return Ok(done); }
+        if let Some(done) = self.apply_component(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);
         let (was, live_was) = (self.stack.layers().get(layer).context("no such layer")?.clone(), self.stack.live.clone());
         let done = self.put(&change, layer).and_then(|()| self.restage());

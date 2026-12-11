@@ -606,16 +606,16 @@ impl Stack {
         !self.over.set.is_empty()
     }
 
-    pub(crate) fn resolve_transform(&self, stage: &Stage, row: usize) -> Option<Fields> {
+    pub(crate) fn resolve_component(&self, stage: &Stage, row: usize, kind: &str) -> Option<Fields> {
         let (layer, at) = stage.defining_row(row);
         let record = &self.layers[layer].entities[at];
-        let mut fields = record.parts.get(Transform::NAME).cloned();
+        let mut fields = record.parts.get(kind).cloned();
         for layer in self.layers[layer..].iter().chain([&self.live]) {
             let Some(over) = layer.over.entities.get(&record.id.0) else { continue };
-            if let Some(values) = over.parts.get(Transform::NAME) {
+            if let Some(values) = over.parts.get(kind) {
                 fields.get_or_insert_with(Fields::default).overlay(values);
             }
-            if over.without.iter().any(|name| name == Transform::NAME) { fields = None; }
+            if over.without.iter().any(|name| name == kind) { fields = None; }
         }
         fields
     }
