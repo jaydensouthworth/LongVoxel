@@ -336,10 +336,7 @@ impl Asked {
         self.parts.iter().map(|(name, _, _)| name.as_str()).collect()
     }
 
-    pub(crate) fn build(&self, scene: &crate::Scene) -> Result<Simulation> {
-        let materials = scene.materials();
-        let voxels = scene.voxels()?;
-        let sheet_liquid = scene.role(crate::kinds::SHEET_LIQUID);
+    pub(crate) fn build(&self, stage: &Stage, reg: &Registry, materials: &MaterialRegistry, voxels: &Arc<voxel_engine::edit::Edited>, sheet_liquid: Option<u8>) -> Result<Simulation> {
         ensure!(self.any(), "it names no part of a simulation (it has no \"{TABLE}\" rows)");
         // What each material is to a body: as its look has it (clear is a
         // liquid, what sways is nothing) and as what was handed over says
@@ -353,11 +350,11 @@ impl Asked {
         let changed = Changed::default();
         // (sixty steps a second, until its physics says its own rate)
         let mut sim = Sim::new(PhysicsDefs::default().tick_hz);
-        let build = SimBuild { materials, voxels: &voxels, matters: &matters, library: &library, gases: &self.defs.gases, changed: &changed, sheet_liquid };
+        let build = SimBuild { materials, voxels, matters: &matters, library: &library, gases: &self.defs.gases, changed: &changed, sheet_liquid };
         for (name, part, row) in &self.parts {
             (part.add)(row, &mut sim, &build).map_err(|e| anyhow!("{TABLE} \"{name}\": {e}"))?;
         }
-        let mirror = crate::mirror::Mirror::install(scene, &mut sim)?;
+        let mirror = crate::mirror::Mirror::install_stage(stage, reg, &mut sim)?;
         Ok(Simulation { sim, mirror, library, settled: changed })
     }
 }

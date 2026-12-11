@@ -512,7 +512,8 @@ impl Scene {
         let had = self.stage.entities[row].parts.get(T::NAME).is_some();
         let live_was = self.stack.live.over.entities.get(&name).cloned();
         *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
-        if !had {
+        let home = self.reg.part_kind(T::NAME).map(|k| k.home);
+        if !had || home == Some(crate::Home::Sim) {
             return self.restage().inspect_err(|_| {
                 let live = &mut self.stack.live.over.entities;
                 match live_was {
@@ -522,22 +523,35 @@ impl Scene {
             });
         }
 
+        let check_pose = T::NAME == Transform::NAME && self.session_state.active();
+        let previous_pose = check_pose.then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
         let moved = self.stage.set_part(row, T::NAME, &fields)?;
         let mut costs: BTreeSet<Cost> = self.reg.part_kind(T::NAME).map(|kind| kind.cost).into_iter().collect();
         let mut starts = false;
-        for &at in &moved {
-            let record = &self.stage.entities[at];
-            let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
-            if at == row {
-                self.entities.insert(e, part.clone());
+        if T::NAME == Transform::NAME {
+            for &at in &moved {
+                let parts = &self.stage.entities[at].parts;
+                costs.extend(parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
+                starts |= parts.get(Spawn::NAME).is_some();
             }
+        }
+        if let Some(previous) = previous_pose.filter(|_| costs.contains(&Cost::Sim)) {
+            if let Err(error) = self.session_state.sync(&self.stage) {
+                *self.stage.entities[row].parts.entry(T::NAME) = previous;
+                self.stage.set_part(row, T::NAME, &Fields::default())?;
+                match live_was {
+                    Some(was) => *self.stack.live.over.entities.entry(&name) = was,
+                    None => drop(self.stack.live.over.entities.remove(&name)),
+                }
+                return Err(error);
+            }
+        }
+        for &at in &moved {
+            let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
+            if at == row { self.entities.insert(e, part.clone()); }
             if T::NAME == Transform::NAME {
-                // (it, and what stands on it, are somewhere else: what
-                // each carries hears of it)
                 let placed: WorldTransform = self.stage.placed[at];
                 self.entities.insert(e, placed);
-                costs.extend(record.parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
-                starts |= record.parts.get(Spawn::NAME).is_some();
             }
         }
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {

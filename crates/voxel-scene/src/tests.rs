@@ -519,7 +519,7 @@ fn the_scenes_world_is_its_rows() {
     let scene = yard_in(&scratch);
     let world = scene.world();
     // every row is an entity, found by its id and by no other
-    assert_eq!(world.len(), 5);
+    assert_eq!(world.len(), 8);
     for row in scene.list() {
         let e = world.by_id(row.number).unwrap_or_else(|| panic!("{} is no entity", row.id));
         assert_eq!(world.get::<Name>(e).unwrap().0, row.name);
@@ -1344,4 +1344,69 @@ fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
     assert!(scene.stop().unwrap().is_empty());
     scene.apply(undo_edit).unwrap();
     assert_eq!(scene.list().find(|row| row.id.0 == "post").unwrap().name, "lantern post");
+}
+
+#[test]
+fn play_validates_live_body_edits_and_rejects_them_atomically() {
+    let scratch = Scratch::new("live-body-edits");
+    let mut scene = yard_in(&scratch);
+    scene.session(crate::SimMode::Stepped).unwrap();
+    let id = scene.id("crate").unwrap();
+    let before = scene.typed::<Transform>(id).unwrap().clone();
+    let frame = scene.snapshot().unwrap();
+    let pick = scene.pick_body(&frame, [510.0, 34.0, 504.0], [0.0, 0.0, 1.0], 10.0, 1.0).unwrap();
+    assert_eq!(pick.scene, Some(id));
+    let original = scene.get(&entity("crate"), "Transform").unwrap();
+    assert!(scene.set(id, &Transform { scale: 2.0, ..before }).is_err());
+    assert_eq!(scene.typed::<Transform>(id).unwrap().scale, before.scale);
+    assert_eq!(scene.get(&entity("crate"), "Transform").unwrap(), original);
+    assert!(scene.set(id, &crate::mirror::Body { kind: "missing".into() }).is_err());
+    scene.despawn(scene.id("crate.spring").unwrap()).unwrap();
+    let moved = Transform { at: [513.0, 40.0, 514.0], ..before };
+    scene.set(id, &moved).unwrap();
+    let next = scene.step_once().unwrap();
+    let body = next.bodies.iter().find(|b| b.scene == id.0).unwrap();
+    assert_eq!(body.cur.pos.x, moved.at[0]);
+    assert_eq!(body.cur.pos.z, moved.at[2]);
+    assert!((body.cur.pos.y - moved.at[1]).abs() < 0.05);
+    scene.stop().unwrap();
+    assert_eq!(scene.get(&entity("crate"), "Transform").unwrap(), original);
+}
+
+#[test]
+fn changing_physics_settings_rebuilds_the_paused_preview() {
+    let scratch = Scratch::new("preview-physics");
+    let mut scene = yard_in(&scratch);
+    scene.session(crate::SimMode::Paused).unwrap();
+    let initial = scene.snapshot().unwrap();
+    assert_eq!(initial.stats.bodies, 1);
+    let undo = scene.apply(Change::Set {
+        target: Target::Def("sim".into(), "physics".into()), kind: String::new(),
+        field: "tick_hz".into(), value: Some(raw("120.0").unwrap()),
+    }).unwrap();
+    let changed = scene.snapshot().unwrap();
+    assert_eq!(changed.step, 0);
+    assert_eq!(changed.dt, 1.0 / 120.0);
+    assert_eq!(changed.bodies.len(), initial.bodies.len());
+    scene.apply(undo).unwrap();
+    assert_eq!(scene.snapshot().unwrap().dt, initial.dt);
+}
+
+
+#[test]
+fn removing_the_yards_support_releases_the_sleeping_crate() {
+    let scratch = Scratch::new("sleeping-joint");
+    let mut scene = yard_in(&scratch);
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
+    let id = scene.id("crate").unwrap();
+    let body = sim.world.by_id(id).unwrap();
+    for _ in 0..600 { sim.step(); }
+    let held = sim.world.get::<voxel_sim::physics::Pose>(body).unwrap().pos.y;
+    assert!((33.6..33.7).contains(&held), "crate hanging at {held} m");
+    assert!(sim.world.get::<voxel_sim::physics::Sleep>(body).unwrap().asleep);
+    scene.apply(Change::SetOff { target: entity("crate.spring"), off: true }).unwrap();
+    for command in mirror.sync(&scene).unwrap() { command.apply(&mut sim.world); }
+    for _ in 0..180 { sim.step(); }
+    let lowered = sim.world.get::<voxel_sim::physics::Pose>(body).unwrap().pos.y;
+    assert!((32.3..32.5).contains(&lowered), "crate on the ground at {lowered} m");
 }

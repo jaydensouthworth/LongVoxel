@@ -547,7 +547,11 @@ mod tests {
     /// coarsely, with no GPU and nothing of the cache.
     fn yard(quiet_settle: bool) -> (Scene, Live, Camera) {
         let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        let mut scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
+        // These fixtures measure just the bodies made by the dig.
+        for name in ["crate.spring", "crate", "pond.spring"] {
+            scene.apply(voxel_scene::Change::SetOff { target: voxel_scene::Target::Entity(voxel_scene::IdText(name.into())), off: true }).unwrap();
+        }
         let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
         let at = scene.anchor().map(|m| m as f64);
         let gen_angle = 0.004;

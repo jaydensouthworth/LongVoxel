@@ -1435,6 +1435,8 @@ The yard gains its crate, spring joint and water spring.
 - A body picked from a snapshot answers its scene id.
 - The alpine simulation tests print the golden counts; step times are inside the noise band.
 
+**Session implementation (2026-12-10).** The application test opens the yard, changes voxels through dig, pour and throw during play, stops, and compares the authored scene bytes and the packed tree with a fresh build. Old worker handles can write only to their detached play layer. The mirror tracks authored body and source IDs, including in paused snapshots. A snapshot pick resolves the actual occupied body voxel and returns its owner. In two 600-step headless runs the authored crate settled at 33.65 m on its spring. The dropped crates settled at 32.37 m. Changing a typed simulation part still serializes its row and rebuilds the affected mirror inputs. The windowed editor controls and on-disk voxel deltas have their own later steps.
+
 ### Step 9: The one step that touches fingerprinted files: the alpine crate, the new key, place.rs
 
 Done as separate commits against a scratch cache folder, so the user's caches are rebuilt once, at the end.

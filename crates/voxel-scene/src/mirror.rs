@@ -141,7 +141,7 @@ impl Mirror {
                 Spec::Soft(soft, at) => Op::Soft(Box::new(self.make_soft(soft, *at))),
                 Spec::Spring(at, rate) => Op::Spring(*at, *rate),
                 Spec::Gas(source) => Op::Gas(*source),
-                Spec::Joint(part, a, b) => Op::Joint(part.clone(), *a, *b),
+                Spec::Joint(part, a, b) => Op::Joint { part: part.clone(), a: *a, b: *b, wake: !self.rows.is_empty() },
                 Spec::Custom(name, fields, at) => Op::Custom((self.adapters[name].prepare)(fields, *at)?),
             };
             commands.push(SimCmd(id, op));
@@ -315,11 +315,19 @@ enum Op {
     Soft(Box<SoftBody>),
     Spring([f64; 3], f32),
     Gas(Emission),
-    Joint(Joint, Id, Option<Id>),
+    Joint { part: Joint, a: Id, b: Option<Id>, wake: bool },
     Unset(Slot),
     Custom(Box<dyn adapter::Update>),
     RemoveCustom(fn(&mut World, Id)),
     Remove,
+}
+
+fn wake_endpoints(world: &World, joint: &Constraint) {
+    for e in std::iter::once(joint.a).chain(joint.b) {
+        if let Some(mut state) = world.get_mut::<Sleep>(e) {
+            *state = Sleep { wet: state.wet, ..Sleep::default() };
+        }
+    }
 }
 
 impl SimCmd {
@@ -343,7 +351,9 @@ impl SimCmd {
                         world.remove::<Emission>(e);
                     }
                     Slot::Joint => {
-                        world.remove::<Constraint>(e);
+                        if let Some(old) = world.remove::<Constraint>(e) {
+                            wake_endpoints(world, &old);
+                        }
                     }
                     Slot::Spring => {}
                     Slot::Custom(_) => unreachable!("plugin removals carry their adapter"),
@@ -388,7 +398,7 @@ impl SimCmd {
             Op::Soft(body) => world.insert(e, *body),
             Op::Spring(at, rate) => world.resource_mut::<Sheeted>().scene_spring(id, Some((at, rate))),
             Op::Gas(source) => world.insert(e, source),
-            Op::Joint(j, a, b) => {
+            Op::Joint { part: j, a, b, wake } => {
                 let endpoint = |id| -> Option<(Entity, Pose)> {
                     let e = world.by_id(id)?;
                     Some((e, *world.get::<Pose>(e)?))
@@ -410,6 +420,10 @@ impl SimCmd {
                 joint.collide = j.collide;
                 joint.limits = j.limits;
                 joint.motor = j.motor;
+                if wake {
+                    if let Some(old) = world.get::<Constraint>(e) { wake_endpoints(world, &old); }
+                    wake_endpoints(world, &joint);
+                }
                 world.insert(e, joint);
             }
             Op::Custom(update) => update.apply(world, id),

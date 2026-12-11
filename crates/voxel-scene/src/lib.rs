@@ -54,7 +54,7 @@ pub use project::Project;
 pub use registry::{Build, Changed, Class, CodeInfo, Cost, Ground, Home, Kind, MadeLayer, Part, Prebuilt, RefTo, Registry, SimBuild, TagAsk, Terrain, Tree};
 pub use scene::{Built, OpenOptions, Row, Scene, Start};
 pub use sim::Simulation;
-pub use session::SimMode;
+pub use session::{BodyHit, SimMode};
 pub use stack::{Note, Opened, Overrides, Stack, Stage, Waiting};
 // (what a thing is called in a world of entities, and the store itself:
 // handed on, so that whoever reads a scene's world names one crate)

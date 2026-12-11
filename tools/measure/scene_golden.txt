@@ -33,12 +33,12 @@ ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving
    spring-test: it kept up
 == 6. the benchmark flight (its last frame: flight.png; its times: the other file)
 == 7. cargo test --workspace
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 44 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
-test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 46 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 141 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 148 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
@@ -50,5 +50,5 @@ the wall six kilometres off is a cell of the streamed tree
 == 9. a second scene, the yard: built afresh, and streamed (its still: yard.png)
 near world: nodes e39508ad0b0cf59d, materials af63bd4c8601b7df, normals 24efb84e6dc0348f
 near tree: streamed matches a fresh build
-   yard, twenty crates let fall: 20 bodies, 0 awake
-   bodies between 32.37 m and 32.37 m up; the five lowest: 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep
+   yard, one suspended crate and twenty dropped: 21 bodies, 0 awake
+   bodies between 32.37 m and 33.65 m up; the five lowest: 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep

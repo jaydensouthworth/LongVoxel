@@ -507,7 +507,9 @@ impl Stack {
         let mut play = Layer::new("play session", Role::Layer);
         play.path = frozen.path.with_file_name("(play session)");
         self.before_play = Some(self.target);
-        self.session_number += 1;
+        // An inverse from another open viewport must not target our session.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.session_number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.layers.extend([frozen, play]);
         self.slots.extend([Slot::default(), Slot::default()]);
         self.target = self.layers.len() - 1;

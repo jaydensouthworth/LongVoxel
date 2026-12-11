@@ -130,7 +130,7 @@ fn soft_shapes_use_the_parent_transform_and_restore_saved_points_without_a_tick(
 #[test]
 fn an_invalid_batch_keeps_the_previous_mirror() {
     let mut scene = fixture(&[CRATE]);
-    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
+    let crate::Simulation { mut mirror, .. } = scene.simulation().unwrap();
     let fields = ron::from_str(r#"(kind:"missing")"#).unwrap();
     let change =
         Change::SetPart { target: Target::Entity(IdText("crate".into())), kind: "Body".into(), fields: Some(fields) };
@@ -170,8 +170,7 @@ fn a_registered_part_updates_on_edit_in_a_physics_only_scene() {
     *layer.defs.entry("sim") = ron::from_str(r#"{"physics":()}"#).unwrap();
     let over = Overrides::default();
     let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
-    let mut sim = scene.simulation().unwrap().sim;
-    let mut mirror = Mirror::install_stage(scene.stage(), &reg, &mut sim).unwrap();
+    let crate::Simulation { mut sim, mut mirror, .. } = scene.simulation().unwrap();
     assert!(!sim.world.has_resource::<Sheeted>() && !sim.world.has_resource::<GasKinds>());
     assert!(sim.world.try_read::<Emission>().is_none());
     let id = scene.id("meter").unwrap();

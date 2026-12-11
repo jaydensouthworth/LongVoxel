@@ -7,6 +7,7 @@ use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
 use voxel_ecs::id::IdMint;
 use voxel_sim::runner::{SimHandle, Snapshot};
+pub use voxel_sim::runner::BodyHit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimMode {
@@ -20,7 +21,7 @@ pub enum SimMode {
 pub(crate) struct Session {
     running: Option<Running>,
     mint: IdMint,
-    restore_preview: bool,
+    pub(crate) preview: bool,
 }
 
 pub(crate) struct Running {
@@ -28,6 +29,13 @@ pub(crate) struct Running {
     mirror: crate::mirror::Mirror,
     library: voxel_sim::data::BodyLibrary,
     settled: crate::Changed,
+}
+
+impl Running {
+    fn start(simulation: crate::Simulation, mode: SimMode) -> Self {
+        let handle = if mode == SimMode::Threaded { SimHandle::spawn(simulation.sim) } else { SimHandle::spawn_paused(simulation.sim) };
+        Self { handle, mirror: simulation.mirror, library: simulation.library, settled: simulation.settled }
+    }
 }
 
 impl Session {
@@ -43,6 +51,10 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn replace_preview(&mut self, sim: Option<crate::Simulation>) {
+        self.running = sim.map(|s| Running::start(s, SimMode::Paused));
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -61,6 +73,7 @@ impl Scene {
     /// poses. Starting a clock there opens a fresh play session first.
     pub fn session(&mut self, mode: SimMode) -> Result<()> {
         if mode == SimMode::None {
+            if !self.playing() { self.session_state.preview = false; }
             self.session_state.running.take();
             return Ok(());
         }
@@ -71,11 +84,12 @@ impl Scene {
             self.stack.begin_play()?;
             self.begin_voxel_session();
             self.session_state.mint = IdMint::new();
-        } else if let Some(handle) = &self.session_state.running {
-            handle.handle.set_paused(mode != SimMode::Threaded);
+        } else if let Some(running) = &self.session_state.running {
+            running.handle.set_paused(mode != SimMode::Threaded);
         } else if self.simulates() {
             self.start_simulation(mode, |_, _| Ok(()))?;
         }
+        if !self.playing() && mode == SimMode::Paused { self.session_state.preview = true; }
         Ok(())
     }
 
@@ -89,10 +103,8 @@ impl Scene {
         ensure!(mode != SimMode::None, "play_with requires a simulation");
         self.stack.begin_play()?;
         self.begin_voxel_session();
-        let preview = self.session_state.running.is_some();
         match self.start_simulation(mode, prepare) {
             Ok(value) => {
-                self.session_state.restore_preview = preview;
                 self.session_state.mint = IdMint::new();
                 Ok(value)
             }
@@ -107,12 +119,7 @@ impl Scene {
     fn start_simulation<T>(&mut self, mode: SimMode, prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>) -> Result<T> {
         let mut simulation = self.simulation()?;
         let value = prepare(self, &mut simulation)?;
-        let handle = if mode == SimMode::Threaded {
-            SimHandle::spawn(simulation.sim)
-        } else {
-            SimHandle::spawn_paused(simulation.sim)
-        };
-        self.session_state.running = Some(Running { handle, mirror: simulation.mirror, library: simulation.library, settled: simulation.settled });
+        self.session_state.running = Some(Running::start(simulation, mode));
         Ok(value)
     }
 
@@ -132,6 +139,13 @@ impl Scene {
         self.session_state.running.as_ref().map(|r| r.handle.snapshot())
     }
 
+    /// Pick a body at the pose shown by the viewport. Supply the same
+    /// snapshot and interpolation fraction used for that frame.
+    pub fn pick_body(&self, frame: &Snapshot, origin: [f64; 3], direction: [f64; 3], reach_m: f64, alpha: f32) -> Option<BodyHit> {
+        let models = &self.session_state.running.as_ref()?.library.models;
+        frame.pick_body(models, origin.into(), direction.into(), reach_m, alpha)
+    }
+
     /// Drain the inclusive voxel boxes written by physics since the last
     /// call, for the streamer and renderer.
     pub fn take_simulated_boxes(&self) -> Vec<([i64; 3], [i64; 3])> {
@@ -141,9 +155,9 @@ impl Scene {
     /// Tell a running simulation about a brush stroke or other direct
     /// edit to its voxel source, before its next step or paused extract.
     pub fn voxels_changed(&self, lo: [i64; 3], hi: [i64; 3]) {
-        if let Some(handle) = &self.session_state.running {
+        if let Some(running) = &self.session_state.running {
             let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
-            handle.handle.send(move |world| edit.apply(world));
+            running.handle.send(move |world| edit.apply(world));
         }
     }
 
@@ -162,7 +176,7 @@ impl Scene {
         let boxes = self.end_voxel_session();
         self.stack.end_play()?;
         self.restage()?;
-        if std::mem::take(&mut self.session_state.restore_preview) {
+        if self.session_state.preview {
             self.session(SimMode::Paused)?;
         }
         Ok(boxes)

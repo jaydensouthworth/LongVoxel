@@ -1853,6 +1853,7 @@ fn extract(world: &mut World) {
     // body that is dry)
     let loose = world.has_resource::<crate::fluid::Flow>() && world.resource::<crate::fluid::Flow>().awake() > 0;
     let snap = &mut out.0;
+    let paused_edit = snap.step == time.step;
     snap.step = time.step;
     snap.dt = time.dt;
     snap.stats = stats;
@@ -1872,5 +1873,10 @@ fn extract(world: &mut World) {
             wet: sleep.wet || loose,
             sheet: soaks.get(e).is_some_and(|s| s.sheet),
         });
+    }
+    if paused_edit {
+        // No physics step ran to count the current bodies.
+        snap.stats.bodies = snap.bodies.len() as u32;
+        snap.stats.awake = snap.bodies.iter().filter(|b| !b.asleep).count() as u32;
     }
 }
