@@ -129,7 +129,8 @@ that go with how threads fall.
    persist in scene RON. Authored voxel layers save shape records and sparse
    256 m region packs with independently compressed 16 m sub-blocks. Loading
    resolves materials by name. Streaming edit regions within a memory budget,
-   voxel-brush undo, game-state saves and large-scene edit latency remain open.
+   game-state saves and large-scene edit latency remain open. A grouped brush
+   stroke, undo and redo restore the packed near/far trees and saved bytes.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
    quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
@@ -149,16 +150,21 @@ that go with how threads fall.
    both silhouettes and their fine openings, including after reassigning
    the stone material ID. A separate CPU test traces the packed far cells
    of reopened, pivoted file models at ±204.8 km and picks their stable
-   entity IDs on arrival. The clear-sky Vulkan pixel comparison is for
-   voxel towers. Live placement replay and its shading are under test.
-   The six-kilometre wall test below exercises detailed-tree LOD only.
-3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
-   provide a direct mesh path for low-poly characters. Generate coarse
-   levels by averaging and measure storage for imported assets. The present
-   edit representation costs about 4.6 KB per mixed cubic metre. Step 1
-   made single-voxel edits contribute to coarse cells, and the 6 km stream
-   test checks that a distant edited wall survives. Imported assets still
-   need their own storage and LOD checks.
+   entity IDs on arrival. A second Vulkan comparison opens two RON-authored
+   facades assembled from a shared file model. At 204.8 km they change
+   16 pixels east and 15 west in the same 1440p view. Live placement
+   replay and its shading are under test.
+   The six-kilometre wall test exercises detailed-tree LOD. Alpine's moving
+   detailed window is 65.536 km wide and its far window is 4,194.304 km
+   wide. These are window dimensions. The measured sight distance is from
+   the camera to a visible landmark.
+3. **Import.** The CLI imports a selected MagicaVoxel grid into a named
+   material model. The original yard arch contains 4,608 cells and occupies
+   124 bytes as an LVM. The test checks the material of every input and
+   near cell, the packed far silhouette, and the selectable placed entity.
+   Reproduce it with [the yard import recipe](assets/scenes/yard-import/README.md).
+   Mesh voxelisation, direct rendering of low-poly characters and broader
+   imported-asset memory and LOD measurements remain open.
 4. **Local lights.** Extend the lighting cache to torches and emissive
    voxels. Verify interiors, caves and night. The yard lantern currently
    carries a Light row and draws embers.

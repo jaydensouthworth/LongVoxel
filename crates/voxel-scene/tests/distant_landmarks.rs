@@ -248,20 +248,24 @@ fn a_live_far_edit_updates_the_uploaded_buffers_and_stop_removes_it() {
 #[test]
 #[ignore = "requires a Vulkan device and the GPU measurement slot"]
 fn authored_towers_are_visible_on_screen_from_204_km() {
+    compare_skylines("edit", |_, anchor, towers| authored_scene(anchor, towers));
+}
+
+fn compare_skylines(label: &str, scene_for: impl Fn(&Path, [f64; 3], bool) -> Scene) {
     use voxel_engine::gpu::Gpu;
     use voxel_engine::gpu_world::GpuWorld;
     use voxel_engine::headless::{save_png, HeadlessRenderer};
     use voxel_engine::types::{Camera, FrameSetup};
 
     let (width, height) = (2560u32, 1440u32);
-    let cache = std::env::temp_dir().join(format!("longvoxel-landmark-image-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("longvoxel-landmark-image-{label}-{}", std::process::id()));
     std::fs::create_dir(&cache).unwrap();
     let opts = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
     let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
     let mut gpu = Gpu::new(false).unwrap();
     let mut skies = Vec::new();
     for towers in [false, true] {
-        let scene = authored_scene(anchor, towers);
+        let scene = scene_for(&cache, anchor, towers);
         let built = scene.build_voxels(&opts).unwrap();
         let world = GpuWorld::new(&mut gpu, &built.world, 64, 256).unwrap();
         for (view, yaw_deg) in [("east", 0f32), ("west", 180f32)] {
@@ -283,7 +287,8 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
             let rgba = renderer.read_pixels(&gpu).unwrap();
             if let Some(output) = std::env::var_os("LV_LANDMARK_IMAGES") {
                 let path = Path::new(&output);
-                std::fs::create_dir_all(path).unwrap();
+                let path = if label == "edit" { path.to_owned() } else { path.join(label) };
+                std::fs::create_dir_all(&path).unwrap();
                 let content = if towers { "tower" } else { "sky" };
                 save_png(&path.join(format!("{view}_{content}.png")), width, height, &rgba).unwrap();
             }
@@ -305,7 +310,7 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
                 let y = i as u32 / width;
                 bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
             }
-            eprintln!("{view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
+            eprintln!("{label} {view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
             assert!(pixels >= 4, "{view}: visible silhouette");
             assert!(bounds[0] >= width/2 - 16 && bounds[2] <= width/2 + 16, "{view}: projected width");
             assert!(bounds[1] >= height/2 - 16 && bounds[3] <= height/2 + 16, "{view}: projected height");
@@ -364,4 +369,54 @@ fn brush_group_undo_and_redo_restore_the_packed_trees_and_saved_files() {
     assert_eq!(std::fs::read(&file).unwrap(), saved_scene);
     assert_eq!(packed(&open()), painted);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two RON-authored facades each span 512 by 1,024 metres. Their repeated
+/// 64 m panels share one thin model file with a corner pivot. The parent
+/// rotation turns that local XY grid towards the camera.
+#[test]
+#[ignore = "requires a Vulkan device and the GPU measurement slot"]
+fn reopened_file_models_change_the_skyline_from_204_km() {
+    use std::fmt::Write as _;
+    use voxel_engine::material::{Material, MaterialRegistry};
+    use voxel_engine::place::VoxelModel;
+    compare_skylines("placed", |dir, anchor, towers| {
+        let mut text = String::from(r#"(
+            format: 1, name: "facades", role: Scene,
+            defs: {
+                "world": { "main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1,
+                    far: Some((depth: 8, voxel_m: 16.0))) },
+                "material": { "stone": (id: 2, look: Hard(albedo: (0.3, 0.29, 0.27))) },
+                "layer": {
+                    "ground": (is: Generator(kind: "core:flat", with: (top_m: -1000000.0, surface: "stone"))),
+                    "props": (is: Placed(by: List)),
+                },
+                "model": { "panel": (from: File("panel.lvm")) },
+            },
+            entities: [
+                (id: "start", parts: { "Spawn": (), "View": (fov_deg: 60.0),
+                  "Transform": (at: (0.0, 1024.0, 32.0)) }),
+        "#);
+        if !towers {
+            let mut materials = MaterialRegistry::new();
+            materials.set(11, "stone", Material::hard([0.3, 0.29, 0.27], 0., 0.));
+            let panel = VoxelModel::from_fn([1024, 1024, 1], 16, |_, _, _| 11)
+                .with_pivot([0.; 3]).unwrap();
+            panel.write_lvm(&materials, std::fs::File::create(dir.join("panel.lvm")).unwrap()).unwrap();
+        } else {
+            for (id, x) in [("east", DISTANCE_M), ("west", -DISTANCE_M)] {
+                writeln!(text, r#"(id: "{id}", parts: {{ "Transform": (at: ({x}.0, 512.0, 288.0), rot: Yaw(90.0)) }}),"#).unwrap();
+                for y in 0..16 {
+                    for u in 0..8 {
+                        let (sx, sy) = (u * 64, y * 64);
+                        writeln!(text, r#"(id: "{id}.{u}.{y}", parent: Some("{id}"), parts: {{ "Placed": (layer: "props", model: "panel"), "Transform": (at: ({sx}.0, {sy}.0, 0.0)) }}),"#).unwrap();
+                    }
+                }
+            }
+        }
+        text.push_str("], )");
+        let file = dir.join("facades.scene.ron");
+        std::fs::write(&file, text).unwrap();
+        Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap()
+    });
 }

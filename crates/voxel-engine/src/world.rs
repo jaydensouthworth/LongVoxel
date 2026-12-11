@@ -19,7 +19,6 @@ use crate::material::MaterialRegistry;
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use crate::VOXEL_SIZE_M;
 use bytemuck::{Pod, Zeroable};
 
 pub const META_LEAF: u32 = 1 << 31;
@@ -1144,14 +1143,13 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
         log::info!("  {links} prefab blocks placed");
     }
     log::info!(
-        "built in {:.2}s (flatten {:.2}s): {} nodes ({:.1} MB), {} mats ({:.1} MB), world {:.1} km",
+        "built in {:.2}s (flatten {:.2}s): {} nodes ({:.1} MB), {} mats ({:.1} MB), root {size} voxels wide",
         t0.elapsed().as_secs_f32(),
         t_flatten,
         nodes.len(),
         (nodes.len() * 16) as f64 / 1e6,
         mats.len(),
         mats.len() as f64 / 1e6,
-        size as f64 * VOXEL_SIZE_M as f64 / 1000.0,
     );
     let material_count = mats.len();
     let mut materials_packed = vec![0u32; mats.len().div_ceil(4).max(1)];
