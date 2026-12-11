@@ -1,20 +1,27 @@
 //! A headless walking game host. Inputs name gameplay actions and simulation ticks.
 mod slot;
+mod world;
 use anyhow::{ensure, Context, Result};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use voxel_scene::{
     game::{GameClock, GameLoop, TimePolicy},
     input::Action,
     Scene,
 };
 use voxel_sim::{character::Character, physics::RigidCheckpoint};
+use world::{Event, WorldAction};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Slot {
     pub(super) scene: String,
+    #[serde(skip)]
+    pub(super) recovered: bool,
     basis: u64,
     remaining_ms: u32,
     player: Character,
@@ -23,6 +30,10 @@ pub(super) struct Slot {
     applied: u64,
     clock: GameClock<Input>,
     physics: Option<RigidCheckpoint>,
+    #[serde(default, skip_serializing_if = "voxel_scene::SessionEdits::is_empty")]
+    terrain: voxel_scene::SessionEdits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    events: BTreeMap<u64, Vec<WorldAction>>,
 }
 
 fn walking_action(action: Action) -> bool {
@@ -72,6 +83,8 @@ struct Run {
     duration_ms: u32,
     #[serde(default)]
     input: Vec<Input>,
+    #[serde(default)]
+    world: Vec<Event>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -112,30 +125,49 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
     }
     let (sin, cos) = f64::from(scene.start().yaw_deg).to_radians().sin_cos();
     let spawn: DVec3 = scene.start().at.into();
-    let (mut player, mut held, mut peak, mut applied, physics, clock) = match saved {
-        Some(s) => (
-            s.player,
-            s.held,
-            s.peak,
-            s.applied,
-            s.physics,
-            Some(s.clock),
-        ),
-        None => (
-            Character::from_eye(spawn),
-            BTreeSet::new(),
-            spawn.y,
-            0,
-            None,
-            None,
-        ),
-    };
-    let mut game = GameLoop::start_with(&mut scene, TimePolicy::default(), |_, sim| {
+    let (mut player, mut held, mut peak, mut applied, physics, clock, mut terrain, mut events) =
+        match saved {
+            Some(s) => (
+                s.player,
+                s.held,
+                s.peak,
+                s.applied,
+                s.physics,
+                Some(s.clock),
+                s.terrain,
+                s.events,
+            ),
+            None => (
+                Character::from_eye(spawn),
+                BTreeSet::new(),
+                spawn.y,
+                0,
+                None,
+                None,
+                Default::default(),
+                BTreeMap::new(),
+            ),
+        };
+    let simulated = scene.simulates();
+    let mut game = GameLoop::start_with(&mut scene, TimePolicy::default(), |scene, sim| {
+        if !terrain.is_empty() {
+            scene.restore_session_edits(&terrain)?;
+        }
         if let Some(physics) = physics {
             physics.restore(&mut sim.sim.world)?;
         }
         Ok(())
     })?;
+    if !simulated && !terrain.is_empty() {
+        game.scene().restore_session_edits(&terrain)?;
+    }
+    if !terrain.is_empty() {
+        let r = game.scene().voxels()?.read(|l| l.residency());
+        println!(
+            "Game restored voxel terrain: {} file bytes, {} payload bytes read, {} clean bytes",
+            r.file_bytes, r.payload_read_bytes, r.clean_bytes
+        );
+    }
     let authored_bodies = game.scene().snapshot().map_or(0, |s| s.bodies.len());
     let (mut collision, gravity) = game.scene().character_world()?;
     if let Some(clock) = clock {
@@ -155,7 +187,19 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
         )?
         .is_some_and(|h| h.normal[1] > 0 && h.fraction <= 1e-6);
     }
+    ensure!(
+        events.keys().all(|tick| *tick > game.tick()),
+        "invalid saved world action tick"
+    );
     if let Some(recipe) = recipe {
+        for event in recipe.world {
+            ensure!(
+                event.tick > game.tick(),
+                "world actions must target a future tick"
+            );
+            event.action.validate(game.scene())?;
+            events.entry(event.tick).or_default().push(event.action);
+        }
         ensure!(recipe.duration_ms > 0, "game duration must be positive");
         for input in recipe.input {
             ensure!(
@@ -166,6 +210,14 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
             game.command_at(input.tick, input)?;
         }
     }
+    let play_voxels = game.scene().voxels()?;
+    let mut clean_revision = play_voxels.revision();
+    let track_edits = !terrain.is_empty()
+        || events
+            .values()
+            .flatten()
+            .any(|a| matches!(a, WorldAction::Dig { .. } | WorldAction::Fill { .. }));
+    let mut spill_anchor = player.centre_m;
     let mut frames = 0u64;
     let mut shed = 0u128;
     let run_ms = args.game_for_ms.unwrap_or(remaining_ms);
@@ -183,6 +235,11 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
                 }
                 for b in scene.take_placement_boxes() {
                     collision.forget(b.lo, b.hi);
+                }
+                if let Some(actions) = events.remove(&tick.number) {
+                    for action in actions {
+                        action.apply(scene, &mut player, &mut collision)?;
+                    }
                 }
                 let mut jump = false;
                 for input in inputs {
@@ -207,6 +264,15 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
                     4.5
                 };
                 player.step(&mut collision, direction * speed, jump, gravity, tick.dt)?;
+                if track_edits && (player.centre_m - spill_anchor).abs().max_element() >= 256. {
+                    spill_anchor = player.centre_m;
+                    if play_voxels.revision() != clean_revision
+                        && !play_voxels.read(|l| l.is_empty())
+                    {
+                        terrain = scene.spill_session_edits(&terrain)?;
+                        clean_revision = play_voxels.revision();
+                    }
+                }
                 peak = peak.max(player.eye().y);
                 Ok(())
             },
@@ -226,10 +292,6 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
     }
     if let Some(path) = &args.game_save {
         game.scene().edit_storage_status()?;
-        ensure!(
-            game.scene().voxels()?.read(|layer| layer.is_empty()),
-            "walking save v1 cannot store session voxel edits"
-        );
         let physics = if game.scene().simulates() {
             let (send, recv) = std::sync::mpsc::channel();
             game.scene().act(move |world| {
@@ -246,6 +308,7 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
         };
         let slot = Slot {
             scene: args.scene.clone(),
+            recovered: false,
             basis: basis.unwrap(),
             remaining_ms: remaining_ms.saturating_sub(run_ms),
             player,
@@ -254,10 +317,13 @@ pub(super) fn run(mut scene: Scene, args: &super::Args, saved: Option<Slot>) -> 
             applied,
             clock: game.clock()?,
             physics,
+            terrain: game.scene().capture_session_edits(Some(&terrain))?,
+            events,
         };
         slot.write(path)?;
         println!("Game saved at tick {} to {}", game.tick(), path.display());
     }
+    game.scene().edit_storage_status()?;
     game.stop()?;
     Ok(())
 }

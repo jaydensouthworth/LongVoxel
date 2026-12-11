@@ -2,6 +2,7 @@
 //! before atomically replacing the small shapes/index file. Readers that
 //! already opened an older index can still finish reading its regions.
 mod region;
+pub use region::{SessionEdits, SessionVoxelRead};
 
 use crate::place::hash_of;
 use anyhow::{ensure, Context, Result};
@@ -48,6 +49,31 @@ struct SavedShape {
     mat: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     top: Option<i64>,
+}
+
+impl SavedShape {
+    fn capture(s: ShapeRecord, materials: &MaterialRegistry) -> Result<Self> {
+        let name = materials.name(s.material);
+        ensure!(!name.is_empty(), "no name for edit material {}", s.material);
+        Ok(Self {
+            seq: s.seq, mat: name.into(), top: (s.top != i64::MAX).then_some(s.top),
+            shape: match s.shape {
+                Shape::Box { lo, hi } => Geometry::Box { lo, hi },
+                Shape::Ball { c, r } => Geometry::Ball { c, r },
+            },
+        })
+    }
+
+    fn record(&self, materials: &MaterialRegistry) -> Result<ShapeRecord> {
+        let material = materials.id(&self.mat).with_context(|| format!("missing material {:?}", self.mat))?;
+        Ok(ShapeRecord {
+            seq: self.seq, material, top: self.top.unwrap_or(i64::MAX),
+            shape: match self.shape {
+                Geometry::Box { lo, hi } => Shape::Box { lo, hi },
+                Geometry::Ball { c, r } => Shape::Ball { c, r },
+            },
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -141,24 +167,8 @@ impl EditStore {
         let Some(index) = &self.index else {
             return Ok(EditLayer::default());
         };
-        let shapes = index
-            .shapes
-            .iter()
-            .map(|s| {
-                let material = materials.id(&s.mat).with_context(|| {
-                    format!("missing material {:?} in {}", s.mat, self.dir.display())
-                })?;
-                Ok(ShapeRecord {
-                    seq: s.seq,
-                    material,
-                    top: s.top.unwrap_or(i64::MAX),
-                    shape: match s.shape {
-                        Geometry::Box { lo, hi } => Shape::Box { lo, hi },
-                        Geometry::Ball { c, r } => Shape::Ball { c, r },
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let shapes = index.shapes.iter().map(|s| s.record(materials)).collect::<Result<Vec<_>>>()
+            .with_context(|| format!("reading edit shapes in {}", self.dir.display()))?;
         let mut layer = EditLayer::from_records(&shapes, &BTreeMap::new())?;
         layer.set_clean_budget(clean_budget);
         if !index.regions.is_empty() {
@@ -188,20 +198,7 @@ impl EditStore {
         if saved_shapes.is_empty() && records.is_empty() && self.index.is_none() {
             return Ok(Vec::new());
         }
-        let mut shapes = Vec::new();
-        for s in saved_shapes {
-            let mat = materials.name(s.material);
-            ensure!(!mat.is_empty(), "no name for edit material {}", s.material);
-            shapes.push(SavedShape {
-                seq: s.seq,
-                mat: mat.to_owned(),
-                top: (s.top != i64::MAX).then_some(s.top),
-                shape: match s.shape {
-                    Shape::Box { lo, hi } => Geometry::Box { lo, hi },
-                    Shape::Ball { c, r } => Geometry::Ball { c, r },
-                },
-            });
-        }
+        let shapes = saved_shapes.into_iter().map(|s| SavedShape::capture(s, materials)).collect::<Result<Vec<_>>>()?;
         let index_path = self.dir.join("shapes.ron");
         std::fs::create_dir_all(&self.dir)?;
         let lock = OpenOptions::new()

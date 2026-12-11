@@ -289,3 +289,82 @@ fn checkpoint_resumes_paused_fractional_clock_and_same_tick_order() -> Result<()
     game.stop()?;
     Ok(())
 }
+
+#[test]
+fn editor_play_voxel_checkpoint_restores_shapes_and_pages_without_authoring() -> Result<()> {
+    use std::{
+        fs,
+        io::{Seek, Write},
+    };
+    use voxel_engine::edit::Shape;
+    use voxel_scene::{SessionEdits, SimMode};
+    let mut scene = open(COURSE);
+    scene.set_edit_page_budget(0);
+    let far = [1_600_001, 40, -1_600_003];
+    let source = scene.streaming_voxels()?;
+    let rendered_cell = |cell: [i64; 3]| {
+        let mut materials = [0; 64];
+        let origin = cell.map(|v| v.div_euclid(4) * 4);
+        let local = [0, 1, 2].map(|i| (cell[i] - origin[i]) as usize);
+        let bit = local[0] + 4 * local[1] + 16 * local[2];
+        let mask = source.sample_block(origin, 1, &mut materials, &mut [0.; 3]);
+        if mask & (1 << bit) == 0 {
+            0
+        } else {
+            materials[bit]
+        }
+    };
+    let authored = scene.voxels()?;
+    assert_eq!(authored.voxel(far), 0);
+    scene.session(SimMode::Stepped)?;
+    scene.voxels()?.edit(|l| {
+        l.fill(
+            Shape::Box {
+                lo: [-10, -10, -10],
+                hi: [10, 10, 10],
+            },
+            0,
+        );
+        l.set(far, 2);
+        l.set([far[0] + 1, far[1], far[2]], 0);
+    });
+    let pack = scene.capture_session_edits(None)?;
+    let text = ron::to_string(&pack)?;
+    let path = std::env::temp_dir().join(format!("lv-game-layer-{}", std::process::id()));
+    let mut file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(b"prefix")?;
+    let start = file.stream_position()?;
+    pack.write_payload(&mut file)?;
+    drop(file);
+    assert!(!scene.stop()?.is_empty());
+    assert_eq!(scene.voxels()?.voxel(far), 0);
+    assert_eq!(scene.voxels()?.voxel([0, -1, 0]), 2);
+    let mut restored: SessionEdits = ron::from_str(&text)?;
+    restored.bind(fs::File::open(&path)?, start)?;
+    // The retained handle survives replacement/removal of its user-visible name.
+    fs::remove_file(&path)?;
+    scene.session(SimMode::Stepped)?;
+    scene.restore_session_edits(&restored)?;
+    let live = scene.voxels()?;
+    assert_eq!(live.read(|l| l.residency().payload_read_bytes), 0);
+    assert_eq!(live.voxel([0, -1, 0]), 0);
+    assert_eq!(rendered_cell(far), 2);
+    assert_eq!(live.voxel(far), 2);
+    assert_eq!(live.voxel([far[0] + 1, far[1], far[2]]), 0);
+    assert_eq!(live.read(|l| l.residency().clean_bytes), 0);
+    live.edit(|l| l.set(far, 0));
+    let resaved = scene.capture_session_edits(Some(&restored))?;
+    assert_ne!(ron::to_string(&resaved)?, text);
+    assert!(scene
+        .stop()?
+        .iter()
+        .any(|(lo, hi)| (0..3).all(|a| lo[a] <= far[a] && far[a] <= hi[a])));
+    assert_eq!(scene.voxels()?.voxel(far), 0);
+    assert_eq!(authored.voxel([0, -1, 0]), 2);
+    assert_eq!(rendered_cell(far), 0);
+    Ok(())
+}

@@ -30,6 +30,7 @@ pub mod import;
 pub mod builtin;
 pub mod change;
 mod edit_store;
+pub use edit_store::{SessionEdits, SessionVoxelRead};
 mod brush;
 pub use brush::VoxelRestore;
 pub mod effects;

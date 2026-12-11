@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -89,27 +89,64 @@ fn contents(path: &Path, recovery_for: Option<&Path>) -> Result<State> {
             path.display()
         );
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_SLOT as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_SLOT, "game slot exceeds 64 MiB");
+    let mut prefix = [0; 12];
     ensure!(
-        bytes.len() >= 12 && &bytes[..8] == MAGIC,
+        file.read_exact(&mut prefix).is_ok() && &prefix[..8] == MAGIC,
         "unrecognized game slot: {} contains another kind of file or a truncated header",
         path.display()
     );
-    let version = u32::from_le_bytes(bytes[8..12].try_into()?);
+    let version = u32::from_le_bytes(prefix[8..].try_into()?);
     ensure!(
-        version == VERSION,
+        matches!(version, 1 | 2),
         "unsupported walking save version {version}"
     );
-    if bytes.len() < HEADER {
+    let mut checksum = [0; 8];
+    if file.read_exact(&mut checksum).is_err() {
         return Ok(State::Damaged("truncated game slot checksum"));
     }
-    let body = &bytes[HEADER..];
-    if hash(body) != bytes[12..HEADER] {
+    let mut bytes = prefix.to_vec();
+    bytes.extend(checksum);
+    let mut body = Vec::new();
+    if version == 1 {
+        Read::by_ref(&mut file)
+            .take((MAX_SLOT - HEADER + 1) as u64)
+            .read_to_end(&mut body)?;
+        ensure!(body.len() <= MAX_SLOT - HEADER, "game slot exceeds 64 MiB");
+    } else {
+        let mut len = [0; 4];
+        if file.read_exact(&mut len).is_err() {
+            return Ok(State::Damaged("truncated game slot manifest"));
+        }
+        let size = u32::from_le_bytes(len) as usize;
+        ensure!(
+            size <= MAX_SLOT - HEADER - 4,
+            "game slot manifest exceeds 64 MiB"
+        );
+        bytes.extend(len);
+        Read::by_ref(&mut file)
+            .take(size as u64)
+            .read_to_end(&mut body)?;
+        if body.len() != size {
+            return Ok(State::Damaged("truncated game slot manifest"));
+        }
+    }
+    if hash(&body) != checksum {
         return Ok(State::Damaged("game slot checksum mismatch"));
     }
-    let slot: Slot = ron::de::from_bytes(body)?;
+    let mut slot: Slot = ron::de::from_bytes(&body)?;
+    ensure!(
+        version == 2 || (slot.terrain.is_empty() && slot.events.is_empty()),
+        "invalid v1 game slot extensions"
+    );
+    if version == 2 {
+        let start = file.stream_position()?;
+        if slot.terrain.bind(file, start).is_err() {
+            return Ok(State::Damaged(
+                "invalid session voxel payload directory or length",
+            ));
+        }
+    }
+    bytes.extend(body);
     let player = &slot.player;
     ensure!(
         player.centre_m.is_finite()
@@ -153,11 +190,22 @@ impl Slot {
             State::Damaged(reason) => reason,
             State::Valid(slot, _) => return Ok(slot),
         };
+        Self::read_previous(path, reason)
+    }
+
+    pub(crate) fn previous(path: &Path, reason: &str) -> Result<Self> {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let _guard = lock::directory(&resolved, false)?;
+        Self::read_previous(&resolved, reason)
+    }
+
+    fn read_previous(path: &Path, reason: &str) -> Result<Self> {
         let backup = previous(path)?;
         match contents(&backup, Some(path))
             .with_context(|| format!("{reason}; checking {}", backup.display()))?
         {
-            State::Valid(slot, _) => {
+            State::Valid(mut slot, _) => {
+                slot.recovered = true;
                 eprintln!(
                     "Recovered game slot {} from previous generation {} ({reason})",
                     path.display(),
@@ -176,36 +224,62 @@ impl Slot {
     pub(super) fn write(&self, path: &Path) -> Result<()> {
         let body = ron::to_string(self)?;
         ensure!(body.len() <= MAX_SLOT - HEADER, "game slot exceeds 64 MiB");
-        let mut bytes = Vec::with_capacity(HEADER + body.len());
+        let version = if self.terrain.is_empty() && self.events.is_empty() {
+            1u32
+        } else {
+            2
+        };
+        let mut bytes = Vec::with_capacity(HEADER + 4 + body.len());
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&hash(body.as_bytes()));
+        if version == 2 {
+            ensure!(
+                body.len() <= MAX_SLOT - HEADER - 4,
+                "game slot manifest exceeds 64 MiB"
+            );
+            bytes.extend_from_slice(&u32::try_from(body.len())?.to_le_bytes());
+        }
         bytes.extend_from_slice(body.as_bytes());
         let _guard = lock::directory(path, true)?;
         let backup = previous(path)?;
         let current = contents(path, None)?;
-        let previous_good = match contents(&backup, Some(path))? {
-            State::Valid(..) => Some(true),
-            State::Damaged(_) => Some(false),
-            State::Missing => None,
-        };
+        let previous_state = contents(&backup, Some(path))?;
         match current {
-            State::Valid(_, old) => {
+            State::Valid(prior, old) => {
                 // Re-saving unchanged bytes should preserve the last distinct state.
-                if old == bytes {
+                if old == bytes && prior.terrain.write_payload(&mut std::io::sink()).is_ok() {
                     return Ok(());
                 }
                 let mut record = previous_header(path)?;
                 record.extend(old);
-                voxel_scene::write::write_checkpoint(&backup, &record)?;
+                let rotation = voxel_scene::write::write_checkpoint_with(&backup, |out| {
+                    out.write_all(&record)?;
+                    prior.terrain.write_payload(out)
+                });
+                if let Err(error) = rotation {
+                    if !error.is::<voxel_scene::SessionVoxelRead>() {
+                        return Err(error);
+                    }
+                    let State::Valid(previous, _) = &previous_state else {
+                        anyhow::bail!("latest voxel payload failed and no usable previous generation: {error:#}");
+                    };
+                    previous
+                        .terrain
+                        .write_payload(&mut std::io::sink())
+                        .context(
+                            "checking recovery generation before repairing the damaged latest",
+                        )?;
+                    eprintln!("Keeping previous generation {} after latest voxel payload failed: {error:#}", backup.display());
+                }
             }
-            State::Damaged(reason) if previous_good != Some(true) => {
+            State::Damaged(reason) if !matches!(&previous_state, State::Valid(..)) => {
                 bail!(
                     "cannot replace {}: {reason} and no usable previous generation",
                     path.display()
                 );
             }
-            State::Missing if previous_good == Some(false) => {
+            State::Missing if matches!(&previous_state, State::Damaged(_)) => {
                 bail!(
                     "no primary or usable previous generation for {}",
                     path.display()
@@ -215,6 +289,9 @@ impl Slot {
             // good generation intact throughout publication of the new one.
             State::Missing | State::Damaged(_) => {}
         }
-        voxel_scene::write::write_checkpoint(path, &bytes)
+        voxel_scene::write::write_checkpoint_with(path, |out| {
+            out.write_all(&bytes)?;
+            self.terrain.write_payload(out)
+        })
     }
 }

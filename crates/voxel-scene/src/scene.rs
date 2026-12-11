@@ -1074,18 +1074,20 @@ impl Scene {
     pub fn edit_storage_status(&self) -> Result<()> {
         if let Some(near) = self.near.get() {
             for source in near.voxels.authored_layers() { source.read(EditLayer::archive_status)?; }
+            if self.playing() { near.voxels.edits().read(EditLayer::archive_status).context(crate::SessionVoxelRead)?; }
         }
         Ok(())
     }
+
+    pub(crate) fn session_edit_page_budget(&self) -> usize { self.clean_edit_budget }
 
     /// Limit retained decoded clean authored pages per edit layer (default 32 MiB). Applies immediately
     /// to resident layers and to layers subsequently opened by this scene.
     pub fn set_edit_page_budget(&mut self, bytes_per_layer: usize) {
         self.clean_edit_budget = bytes_per_layer;
         if let Some(near) = self.near.get() {
-            for source in near.voxels.authored_layers() {
-                source.set_clean_budget(bytes_per_layer);
-            }
+            for source in near.voxels.authored_layers() { source.set_clean_budget(bytes_per_layer); }
+            if self.playing() { near.voxels.edits().set_clean_budget(bytes_per_layer); }
         }
     }
 

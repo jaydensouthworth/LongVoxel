@@ -564,3 +564,164 @@ fn walking_compatibility_checks_model_bytes_and_gameplay_definitions() {
     ok(&resume);
     assert_eq!(fs::read(&slot).unwrap(), checkpoint);
 }
+
+#[test]
+fn session_excavation_round_trips_100_km_and_collides_at_both_sites() {
+    let tmp = Files::new();
+    let slot = tmp.name("far");
+    let direct = tmp.name("direct");
+    let resumed = tmp.name("returned");
+    let course = course();
+    let recipe = course.join("excavation.run.ron");
+    let scene_file = course.join("walk-course.scene.ron");
+    let before = fs::read(&scene_file).unwrap();
+    let start = |ms: &str, target: &str| {
+        ok(&[
+            "--scene",
+            scene_file.to_str().unwrap(),
+            "--game",
+            recipe.to_str().unwrap(),
+            "--game-for-ms",
+            ms,
+            "--game-save",
+            target,
+        ])
+    };
+    let initial = start("1000", &slot);
+    assert!(
+        initial.contains("Game voxel [-1600000, 7, 0] = stone (2)"),
+        "{initial}"
+    );
+    assert!(initial.contains("eye DVec3(-100000.0, 2.125"), "{initial}");
+    let data = fs::read(&slot).unwrap();
+    assert_eq!(&data[8..12], &2u32.to_le_bytes());
+    let unchanged = tmp.name("same");
+    let reopen = ok(&[
+        "--game-load",
+        &slot,
+        "--game-for-ms",
+        "0",
+        "--game-save",
+        &unchanged,
+    ]);
+    assert!(
+        reopen.contains("0 payload bytes read, 0 clean bytes"),
+        "{reopen}"
+    );
+    assert_eq!(fs::read(unchanged).unwrap(), data);
+    let pending = tmp.name("scheduled");
+    start("0", &pending);
+    assert_eq!(&fs::read(&pending).unwrap()[8..12], &2u32.to_le_bytes());
+    ok(&[
+        "--game-load",
+        &pending,
+        "--game-for-ms",
+        "1000",
+        "--game-save",
+        &pending,
+    ]);
+    assert_eq!(fs::read(pending).unwrap(), data);
+
+    let after = ok(&[
+        "--game-load",
+        &slot,
+        "--game-fps",
+        "144",
+        "--game-save",
+        &resumed,
+    ]);
+    let remote = after
+        .lines()
+        .find(|line| line.starts_with("Game voxel [-1600000, 7, 0]"))
+        .unwrap();
+    let (_, counts) = remote.split_once("file ").unwrap();
+    let (total, rest) = counts.split_once(" bytes, read ").unwrap();
+    let (read, loads) = rest.split_once(" bytes, ").unwrap();
+    let read: u64 = read.parse().unwrap();
+    assert!(read > 0 && read < total.parse::<u64>().unwrap());
+    assert_eq!(loads, "1 page loads");
+    assert!(after.contains("Game voxel [0, -1, 0] = air (0)"), "{after}");
+    assert!(
+        after.contains("Game voxel [12, -1, 0] = stone (2)"),
+        "{after}"
+    );
+    assert!(after.contains("eye DVec3(0.0, 1.125"), "{after}");
+    start("2400", &direct);
+    assert_eq!(fs::read(&resumed).unwrap(), fs::read(direct).unwrap());
+    assert_eq!(fs::read(scene_file).unwrap(), before);
+    assert!(data.len() < 32768, "{} bytes", data.len());
+}
+
+#[test]
+fn game_slot_recovers_lazy_voxel_damage_and_preserves_the_previous_cut() {
+    let tmp = Files::new();
+    let slot = tmp.name("mine");
+    let previous = tmp.name("mine.previous");
+    let copy = tmp.name("fresh");
+    let recipe = course().join("excavation.run.ron");
+    let scene = course().join("walk-course.scene.ron");
+    ok(&[
+        "--scene",
+        scene.to_str().unwrap(),
+        "--game",
+        recipe.to_str().unwrap(),
+        "--game-for-ms",
+        "1000",
+        "--game-save",
+        &slot,
+    ]);
+    let first = fs::read(&slot).unwrap();
+    ok(&[
+        "--game-load",
+        &slot,
+        "--game-for-ms",
+        "400",
+        "--game-save",
+        &slot,
+    ]);
+    let explicit = tmp.name("explicit");
+    ok(&[
+        "--game-load-previous",
+        &slot,
+        "--game-for-ms",
+        "0",
+        "--game-save",
+        &explicit,
+    ]);
+    assert_eq!(fs::read(explicit).unwrap(), first);
+    let old_previous = fs::read(&previous).unwrap();
+    // The manifest stays healthy; damage only independently compressed pages.
+    let mut bad = fs::read(&slot).unwrap();
+    let start = 24 + u32::from_le_bytes(bad[20..24].try_into().unwrap()) as usize;
+    bad[start..].fill(0);
+    fs::write(&slot, bad).unwrap();
+    let out = engine(&[
+        "--game-load",
+        &slot,
+        "--game-for-ms",
+        "1400",
+        "--game-save",
+        &slot,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("from previous generation") && stderr.contains("checksum"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&previous).unwrap(), old_previous);
+    fs::write(&copy, first).unwrap();
+    ok(&[
+        "--game-load",
+        &copy,
+        "--game-for-ms",
+        "1400",
+        "--game-save",
+        &copy,
+    ]);
+    assert_eq!(fs::read(&slot).unwrap(), fs::read(&copy).unwrap());
+}
