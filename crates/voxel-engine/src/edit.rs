@@ -1426,8 +1426,9 @@ impl SessionVoxels {
     /// Whether an authored or active session write supplies this true voxel.
     pub fn written_at(&self, voxel: [i64; 3]) -> bool {
         if !self.has_edits() { return false; }
-        self.authored.read(|l| l.get(voxel).is_some()) || self.session.read().unwrap().as_ref()
-            .is_some_and(|edits| edits.read(|l| l.get(voxel).is_some()))
+        let written = |s: &Arc<Edited>| s.any.load(Ordering::Acquire) && s.read(|l| l.get(voxel).is_some());
+        self.authored_layers().any(written) || (self.active.load(Ordering::Acquire) & 1 != 0
+            && self.session.read().unwrap().as_ref().is_some_and(written))
     }
 
     /// A tree made through this source would contain authored or play edits.
@@ -1498,6 +1499,21 @@ impl VoxelSource for SessionVoxels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picking_observes_the_written_volume_of_every_authored_layer() {
+        let (mut lower, mut upper) = (EditLayer::default(), EditLayer::default());
+        lower.set([3,4,5], 0);
+        upper.set([7,8,9], 6);
+        let stream = SessionVoxels::from_layers(Arc::new(Ground), vec![(lower, false, false), (upper, false, false)]);
+        assert!(stream.written_at([3,4,5]) && stream.written_at([7,8,9]));
+        assert!(!stream.written_at([3,4,6]));
+        stream.begin();
+        stream.edits().edit(|l| l.set([3,4,6], 0));
+        assert!(stream.written_at([3,4,6]));
+        stream.end();
+        assert!(!stream.written_at([3,4,6]) && stream.written_at([3,4,5]));
+    }
 
     #[test]
     fn a_stream_follows_play_and_stop_while_old_writers_stay_in_their_session() {

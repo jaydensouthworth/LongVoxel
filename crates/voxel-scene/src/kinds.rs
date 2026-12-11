@@ -82,8 +82,6 @@ pub enum LayerIs {
         #[serde(default)] ground: bool,
         #[serde(default)] standing: bool,
     },
-
-
 }
 
 impl Part for LayerDef {
