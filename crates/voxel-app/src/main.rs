@@ -456,7 +456,7 @@ fn find_scene(asked: &str) -> Result<(Project, std::path::PathBuf)> {
 fn overrides(args: &Args) -> Result<Overrides> {
     let mut over = Overrides {
         // (--pos: the world is built around it, and the camera starts there)
-        anchor: args.pos.map(|p| p.as_vec3().to_array()),
+        anchor: args.pos.map(|p| p.to_array()),
         no_far: args.no_far,
         ..Default::default()
     };
@@ -626,13 +626,6 @@ fn path_camera(base: Camera, path: &str, frame: u32) -> Camera {
     cam
 }
 
-fn vec_f64(v: Vec3) -> [f64; 3] {
-    [v.x as f64, v.y as f64, v.z as f64]
-}
-
-/// CPU-only check of the streamer: start from the world built at `from`,
-/// move the camera by `delta`, let the streamer settle, and compare the
-/// result node for node with a world built from scratch at the new place.
 #[allow(clippy::too_many_arguments)]
 /// `--blast-test <n>`: the simulation alone, no picture. `n` great blasts
 /// (the viewer's X: twelve metres) are set off one after another, a few
@@ -1779,24 +1772,27 @@ fn blast_test(
     Ok(())
 }
 
+/// CPU-only check of the streamer: start from the world built at `from`,
+/// move the camera by `delta`, let the streamer settle, and compare the
+/// result node for node with a world built from scratch at the new place.
 fn stream_test(
     world: World,
     trees: Vec<TreeDesc>,
     registry: &MaterialRegistry,
     gen_angle: f64,
-    from: Vec3,
+    from: DVec3,
     delta: Vec3,
     far_root: Option<u32>,
     // (--edit-test: the world's changed voxels, and the material of the
     // scene's that what the test builds is made of)
     edits: Option<(Arc<voxel_engine::edit::Edited>, u8)>,
 ) -> Result<()> {
-    let to = from + delta;
+    let to = from + delta.as_dvec3();
     let near_units = trees[0].units_per_m;
     let params: Vec<(Arc<dyn VoxelSource + Send + Sync>, BuildParams)> = trees
         .iter()
         .map(|t| {
-            let a = vec_f64(to);
+            let a = to.to_array();
             (
                 t.window(),
                 BuildParams {
@@ -1817,7 +1813,7 @@ fn stream_test(
         let v: Vec<i64> = spec.split(',').map(|s| s.parse().unwrap()).collect();
         let (target, tsize) = ([v[0], v[1], v[2]], v[3]);
         let (mut idx, mut o, mut s) = (trees[0].root as usize, [0i64; 3], 4i64.pow(trees[0].depth));
-        let a = { let f = vec_f64(from); [0, 1, 2].map(|i| f[i] * trees[0].units_per_m + trees[0].offset[i]) };
+        let a = { let f = from.to_array(); [0, 1, 2].map(|i| f[i] * trees[0].units_per_m + trees[0].offset[i]) };
         log::info!("gen_angle {gen_angle:.9}, anchor {a:?}");
         for sz in [256i64, 64, 16] {
             let o = target.map(|t| t.div_euclid(sz) * sz);
@@ -1863,7 +1859,7 @@ fn stream_test(
         trees,
         registry: registry.clone(),
         gen_angle,
-        built_for: vec_f64(from),
+        built_for: from.to_array(),
         hysteresis: Some(1.0),
     });
     // (--edit-test) Before the camera goes: a few voxels put in the air
@@ -1905,7 +1901,7 @@ fn stream_test(
     // which is every streamer but a test's.
     {
         loop {
-            streamer.set_camera(vec_f64(from));
+            streamer.set_camera(from.to_array());
             streamer.drain(usize::MAX);
             if streamer.settled() {
                 break;
@@ -1924,7 +1920,7 @@ fn stream_test(
     }
     log::info!("streaming from {from:?} to {to:?} ...");
     let t0 = std::time::Instant::now();
-    streamer.set_camera(vec_f64(to));
+    streamer.set_camera(to.to_array());
     let mut bytes = 0usize;
     let mut last = std::time::Instant::now();
     loop {
@@ -1936,7 +1932,7 @@ fn stream_test(
         // before, it went on preparing for a camera tens of metres ahead
         // for good - and its tree, settled, was that camera's and not a
         // fresh build's. This was "the streamer's round trip".)
-        streamer.set_camera(vec_f64(to));
+        streamer.set_camera(to.to_array());
         bytes += streamer
             .drain(usize::MAX)
             .iter()
@@ -1988,7 +1984,7 @@ fn stream_test(
     if let Some((edits, stone)) = &edits {
         let stone = *stone;
         let vox = |m: [f64; 3]| m.map(|c| c * near_units);
-        let eye = vec_f64(to);
+        let eye = to.to_array();
         // the ground under a point: the first voxel down from well above it
         let ground = |x: f64, z: f64| -> f64 {
             let (vx, vz) = ((x * near_units) as i64, (z * near_units) as i64);
@@ -2236,7 +2232,7 @@ fn stream_test(
 /// what it knew of slots made coarse to nothing when it moves a window:
 /// this scene's round trip is not where that shows. A unit test in
 /// stream.rs is, with a speck in the air that nothing else leads to.)
-fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, gen_angle: f64, from: Vec3) -> Result<()> {
+fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, gen_angle: f64, from: DVec3) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     use voxel_engine::window::Windowed;
     use voxel_engine::world::{leaf_bytes, GpuNode, PrefabTable, META_HOMOG, META_LEAF};
@@ -2299,7 +2295,7 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
         trees,
         registry: registry.clone(),
         gen_angle,
-        built_for: vec_f64(from),
+        built_for: from.to_array(),
         hysteresis: Some(1.0),
     });
     // (the rest of the world as it was built - its materials, a gigabyte
@@ -2396,7 +2392,7 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
         );
     };
 
-    let eye = vec_f64(from);
+    let eye = from.to_array();
     settle(eye);
     log::info!(
         "settled where it was built for: {} nodes and {} material bytes in use, of {} and {} built; {} refined, {} coarsened, {} probes found content",
@@ -2965,7 +2961,7 @@ fn sheet_truth(
                 break;
             }
             streamer.set_camera(camera.pos.to_array());
-            streamer.set_view(vec_f64(camera.basis().z_axis));
+            streamer.set_view(camera.basis().z_axis.as_dvec3().to_array());
             made += 1;
             if made % 4 == 0 {
                 let drawn_at = renderer.inner.take_seen(&mut seen);
@@ -3257,7 +3253,7 @@ fn main() -> Result<()> {
     // where the world is built around: --pos, or where the scene starts
     // (for the alpine scene, a place its maker looks for: above the most
     // forested spot near the world's centre)
-    let pos = Vec3::from(scene.anchor());
+    let pos = DVec3::from(scene.anchor());
     // what the scene has besides voxels
     let effects = if args.no_effects {
         voxel_engine::effects::Effects::default()
@@ -3490,7 +3486,7 @@ fn main() -> Result<()> {
         trees,
         registry: registry.clone(),
         gen_angle,
-        built_for: vec_f64(pos),
+        built_for: pos.to_array(),
         // without hysteresis a settled tree is exactly a fresh build
         hysteresis: args.exact_stream.then_some(1.0),
     });

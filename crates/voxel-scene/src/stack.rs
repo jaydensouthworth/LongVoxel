@@ -51,7 +51,7 @@ pub struct Overrides {
     pub replace: Vec<(String, LayerRef)>,
     /// Where the world is built around, metres, when it is not where the
     /// scene starts.
-    pub anchor: Option<[f32; 3]>,
+    pub anchor: Option<[f64; 3]>,
     /// No far tree, whatever the world's row says.
     pub no_far: bool,
 }
@@ -1119,21 +1119,19 @@ impl Stage {
         Ok(())
     }
 
-    /// See [`Stage::procedural_hash`]. The engine's own fingerprint is in
-    /// it (the tree builder's and the material table's code; the test
-    /// scene's too, while the engine holds that), then the world's row,
-    /// what of each material is baked into a tree - its byte, its albedo,
-    /// its flags - and the generator: its name, its pack's fingerprint
-    /// and its parameters. Not: any name, any entity, anything not a
-    /// voxel.
+    /// Hash the packed format, engine, world frame and baked palette, then
+    /// the registered generator and ordered rule placements with typed defaults.
     fn what_decides_voxels(&self, reg: &Registry, whole_table: Option<&MaterialRegistry>) -> Result<u64> {
         let mut h = KeyHasher::new();
-        h.u64(voxel_engine::cache::content_fingerprint());
+        h.u64(voxel_engine::cache::FORMAT);
+        h.u64(voxel_engine::cache::engine_fingerprint());
         h.value(&self.world()?);
         let table = self.materials(whole_table)?;
         let baked: &[GpuMaterial] = bytemuck::cast_slice(table.gpu_bytes());
         for (id, m) in baked.iter().enumerate() {
             h.u64(id as u64);
+            // A generator or rule can resolve a material name to this byte.
+            h.str(table.name(id as u8));
             h.value(&m.albedo);
             h.u64(m.flags as u64);
         }

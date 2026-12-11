@@ -9,7 +9,7 @@ use voxel_engine::place::Composed;
 
 struct Placed<'a> {
     name: &'a str,
-    models: Vec<ModelRef>,
+    models: Vec<(String, ModelRef)>,
     kind: String,
     with: Box<RawValue>,
 }
@@ -35,7 +35,7 @@ impl Stage {
                     .with_context(|| {
                         format!("placement layer {name:?} names missing model {model:?}")
                     })?;
-                sets.push(row.to::<ModelDef>()?.from);
+                sets.push((model, row.to::<ModelDef>()?.from));
             }
             placed.push(Placed {
                 name,
@@ -69,7 +69,8 @@ impl Stage {
             include_code(hash, &placed.kind)?;
             hash.u64((rule.key)(&placed.with)?);
             hash.u64(placed.models.len() as u64);
-            for ModelRef::Made { by, with } in placed.models {
+            for (name, ModelRef::Made { by, with }) in placed.models {
+                hash.str(&name);
                 let maker = reg
                     .model_makers
                     .get(by.as_str())
@@ -107,7 +108,7 @@ impl Stage {
         let mut composed = Composed::over_base(ground.source.clone(), block, seed);
         for placed in layers {
             let mut models = Vec::new();
-            for ModelRef::Made { by, with } in placed.models {
+            for (_, ModelRef::Made { by, with }) in placed.models {
                 models.extend(
                     reg.make_models(&by, &with, build)?
                         .into_iter()
@@ -163,7 +164,6 @@ mod tests {
             CodeInfo {
                 version: 1,
                 fingerprint: 7,
-                legacy_cache_tag: None,
             },
         );
         reg.rule("fixture:one", one);

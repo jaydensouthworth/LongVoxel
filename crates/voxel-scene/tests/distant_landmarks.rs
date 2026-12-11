@@ -25,7 +25,7 @@ fn authored_scene(anchor: [f32; 3], towers: bool) -> Scene {
         ],
     )"#;
     let reg = Registry::core();
-    let over = Overrides { anchor: Some(anchor), ..Default::default() };
+    let over = Overrides { anchor: Some(anchor.map(f64::from)), ..Default::default() };
     let layer = Layer::parse(Path::new("landmark.scene.ron"), text).unwrap();
     let scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
     if !towers { return scene; }
@@ -143,7 +143,7 @@ fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
     let reg = Registry::core();
     std::fs::write(&root, base.stack().layers()[0].text(Some(&reg))).unwrap();
     let read = |x: f32| Scene::read(&root, &reg, &Overrides {
-        anchor: Some([x, anchor[1], anchor[2]]), ..Default::default()
+        anchor: Some([x, anchor[1], anchor[2]].map(f64::from)), ..Default::default()
     }).unwrap();
     let opts = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
     let mut scene = read(0.0);
