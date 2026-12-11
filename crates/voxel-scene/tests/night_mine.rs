@@ -272,3 +272,80 @@ fn gallery_light_scaling_on_a_moving_camera() -> Result<()> {
     world.destroy(&mut gpu);
     Ok(())
 }
+
+#[test]
+#[ignore = "native 1440p light edits and synchronized frames on the shared GPU slot"]
+fn gallery_frame_with_one_edit_among_100k_lights() -> Result<()> {
+    use std::time::Instant;
+    let scene = mine()?;
+    let (mut gpu, world, mut renderer) = open_gpu(2560, 1440, &scene)?;
+    let mut lights = scene.local_lights().1.to_vec();
+    let editing = lights[0];
+    // The grid covers 2.4 km x 2.4 km x 240 m with finite local influence.
+    for i in 0..(100_000 - lights.len()) {
+        lights.push(PointLight {
+            position: [
+                32. + ((i % 100) as f64 - 50.) * 24.,
+                9. + ((i / 10000) as f64 - 5.) * 24.,
+                32. + ((i / 100 % 100) as f64 - 50.) * 24.,
+            ],
+            color: [1., 0.75, 0.5],
+            radius_m: 7.,
+            intensity: 3.,
+        });
+    }
+    renderer.inner.set_local_lights(&mut gpu, &lights)?;
+    for edit in [false, true, true, false] {
+        let mut setup = frame(*scene.start());
+        setup.checkerboard = true;
+        setup.quarter = true;
+        let mut samples = [(); 4].map(|_| Vec::new());
+        for tick in 0..720usize {
+            let p = tick.saturating_sub(120) as f64 / 599.;
+            setup.camera.pos.x = scene.start().at[0] + 16. * p;
+            setup.time_s = tick as f64 / 250.;
+            let start = Instant::now();
+            if edit {
+                if tick % 2 == 0 {
+                    lights.push(editing);
+                } else {
+                    lights.pop();
+                }
+                renderer.inner.set_local_lights(&mut gpu, &lights)?;
+            }
+            let updated = start.elapsed().as_secs_f64() * 1000.;
+            let passes = renderer.render(&gpu, &setup)?;
+            let wall = start.elapsed().as_secs_f64() * 1000.;
+            if tick >= 120 {
+                for (values, value) in
+                    samples
+                        .iter_mut()
+                        .zip([updated, passes.light, passes.total(), wall])
+                {
+                    values.push(value);
+                }
+            }
+        }
+        for (phase, mut values) in [
+            "set lights",
+            "GPU lighting",
+            "GPU frame",
+            "synchronized frame",
+        ]
+        .into_iter()
+        .zip(samples)
+        {
+            values.sort_by(f64::total_cmp);
+            let n = values.len();
+            eprintln!(
+                "100k lights edit={edit} {phase} n={n} p50={:.3} p99={:.3} max={:.3} ms",
+                values[n.div_ceil(2) - 1],
+                values[n * 99 / 100],
+                values[n - 1]
+            );
+        }
+    }
+    renderer.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    Ok(())
+}

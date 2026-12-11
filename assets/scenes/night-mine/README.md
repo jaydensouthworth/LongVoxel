@@ -29,3 +29,5 @@ On a GeForce RTX 2080 Super, the forward and reverse light-count sweeps gave the
 | 128 | 2.761–2.787 | 1.481–1.502 |
 
 Moving the pump lamp behind the divider reduced the limestone patch's mean red channel from 235 to 2.5/255 and raised the exposed shale floor from 140 to 252/255. Switching the lamp off reduced the floor patch to zero. With all point lights disabled, removing ore emission darkened 9,532 blue pixels by more than 50/255 in the entrance view.
+
+The `gallery_frame_with_one_edit_among_100k_lights` Vulkan test keeps 100,000 finite-radius lights in a 2.4 km × 2.4 km × 240 m grid and duplicates or removes a visible mine lamp on every edited frame. At 2560×1440 with quarter tracing, two 600-frame passes on the RTX 2080 SUPER measured 2.56–2.94 ms p99 GPU time and 4.03–4.34 ms p99 from light update through synchronized headless render. Control passes with steady lights measured 1.95–1.97 ms GPU and 2.48–2.67 ms synchronized. These measurements include camera-relative buffer writes and device execution. Initial buffer allocation, editor UI and window presentation are measured separately.

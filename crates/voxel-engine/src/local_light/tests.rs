@@ -1,4 +1,4 @@
-use super::*;
+use super::{edit::LightUpdate, *};
 
 #[test]
 fn bounds_cull_distant_lights_and_keep_centimetres_after_rebasing() {

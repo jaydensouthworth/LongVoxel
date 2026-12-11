@@ -5,7 +5,6 @@ use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 mod edit;
-use edit::LightUpdate;
 #[cfg(test)]
 mod profile;
 #[cfg(test)]
