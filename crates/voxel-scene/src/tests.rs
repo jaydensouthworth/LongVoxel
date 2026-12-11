@@ -1839,7 +1839,7 @@ fn interior_leaf_splices_keep_every_layer_and_derived_row_addressable() -> Resul
         assert_eq!(s.stage.entities(), expected.entities());
         assert_eq!(s.stage.child_rows(None), expected.child_rows(None));
         assert_eq!(s.stage.effects_rows, expected.effects_rows);
-        assert_eq!(s.local_lights().1, made.lamps);
+        assert_eq!(s.local_lights().1, made.lamps.values);
         assert_eq!(s.placed_bounds(box_id)?, bounds);
         assert!(s.stage.child_rows(Some(usize::MAX)).is_empty());
         for (row, record) in expected.entities().iter().enumerate() {
@@ -1930,5 +1930,122 @@ fn interior_leaf_splices_keep_every_layer_and_derived_row_addressable() -> Resul
     assert_eq!(scene.save()?, vec![lower]);
     assert_eq!(authored(&open()?)?, initial_authored);
     assert_eq!(dir.read("top.scene.ron"), upper_text);
+    Ok(())
+}
+
+#[test]
+fn structural_light_commands_match_composition_and_preserve_layer_ownership() -> Result<()> {
+    let dir = Scratch::new("structural-light");
+    dir.file("base.ron", r#"(format:1,name:"base",role:Layer,
+        defs:{"world":{"frame":(depth:5,block:16,voxel_m:0.0625)},
+              "material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+              "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock")))}},
+        entities:[(id:"start",parts:{"Spawn":(),"View":()}),
+                  (id:"early",parent:Some("pivot"),parts:{"Transform":(at:(0.25,0.,0.)),"Light":(intensity:5.)}),
+                  (id:"back",parts:{"Light":()}),(id:"shelved",off:true,parts:{"Light":(radius_m:-1.)}),
+                  (id:"pivot",parts:{"Transform":(at:(2000000.125,4.,-2000000.25),rot:Yaw(45),scale:2)}),
+                  (id:"locked",parts:{"Light":()})])"#);
+    dir.file("middle.ron", r#"(format:1,name:"middle",role:Layer,layers:[File("base.ron")],
+        over:(entities:{"early":(name:Some("inherited"),parts:{"Light":(intensity:8.)})}),
+        entities:[(id:"middle",parts:{"Light":(intensity:3.)})])"#);
+    let upper = dir.file("top.ron", r#"(format:1,name:"top",role:Scene,layers:[File("middle.ron")],
+        over:(entities:{"locked":(off:Some(false))}),
+        entities:[(id:"last",parts:{"Light":(intensity:7.)})])"#);
+    let reg = Registry::core();
+    let mut scene = Scene::read(&upper, &reg, &Overrides::default())?;
+    let first = scene.stage.defining_row(scene.stage.row("early").unwrap()).0;
+    let middle = scene.stage.defining_row(scene.stage.row("middle").unwrap()).0;
+    let top = scene.stack.target();
+    let original = scene.stack.layers().to_vec();
+    let other = scene.id("last").unwrap();
+    let handle = scene.world().by_id(other);
+    let verify = |s: &mut Scene, change| -> Result<Change> {
+        let before = s.stage.clone();
+        let (version, lights) = s.local_lights();
+        let lights = lights.to_vec();
+        let effects = s.effects_version();
+        s.drain();
+        let inverse = s.apply(change)?;
+        let expected = s.stack.compose(&reg)?;
+        assert_eq!(s.stage, expected);
+        let world = crate::world::build(&expected, &reg)?;
+        let made = crate::effects::build(&expected, &world, &s.stack.built)?;
+        assert_eq!(s.local_lights().1, made.lamps.values);
+        assert_eq!(s.local_lights().0, version + u64::from(lights != made.lamps.values));
+        let costs = crate::scene::costs_between(&before, &expected, &reg);
+        assert_eq!(s.effects_version(), effects + u64::from(costs.contains(&Cost::Effects)));
+        assert_eq!(s.drain(), costs.into_iter().filter(|c| *c != Cost::Nothing).collect::<Vec<_>>());
+        for &row in &expected.effects_rows {
+            let id = expected.id(row);
+            let e = s.world().by_id(id).unwrap();
+            assert_eq!(s.typed::<Light>(id).as_deref(), expected.part::<Light>(&expected.entities[row])?.as_ref());
+            assert_eq!(*s.world().get::<WorldTransform>(e).unwrap(), expected.placed(row));
+            assert_eq!(s.world().get::<Off>(e).is_none(), expected.in_use(row));
+        }
+        assert_eq!(s.world().by_id(other), handle);
+        Ok(inverse)
+    };
+    // Duplicate an inherited light at its composed transform, into the middle layer.
+    scene.set_target(middle)?;
+    let early = scene.id("early").unwrap();
+    let (copy, copy_id) = scene.duplicate_branch(early)?;
+    let undo_copy = verify(&mut scene, copy)?;
+    let copy_row = scene.stage.number_rows[&copy_id];
+    assert_eq!(scene.stage.defining_row(copy_row).0, middle);
+    assert_eq!(scene.stage.placed(copy_row), scene.stage.placed(scene.stage.number_rows[&early]));
+    assert_eq!(scene.typed::<Light>(copy_id).unwrap().intensity, 8.);
+    let delete = scene.delete_branch(copy_id)?;
+    let undo_delete = verify(&mut scene, delete)?;
+    scene.set_target(top)?;
+    verify(&mut scene, undo_delete)?;
+    verify(&mut scene, undo_copy)?;
+    // Physical middle removal, including a disabled row, and inherited hide/restore.
+    for (layer, name) in [(first, "back"), (first, "shelved"), (top, "early"), (middle, "locked")] {
+        scene.set_target(layer)?;
+        let delete = scene.delete_branch(scene.id(name).unwrap());
+        let change = if name == "locked" {
+            assert!(delete.is_err());
+            Change::SetOff { target: Target::Entity(IdText(name.into())), off: true }
+        } else { delete? };
+        let restore = verify(&mut scene, change)?;
+        scene.set_target(top)?;
+        let redo = verify(&mut scene, restore)?;
+        let restore = verify(&mut scene, redo)?;
+        verify(&mut scene, restore)?;
+    }
+    assert_eq!(scene.stack.layers(), original);
+    // Failed activation and a failing second group member leave every published value intact.
+    let bad = Record::new("bad", "").with(&Light { radius_m: -1., ..Default::default() })?;
+    scene.save()?;
+    let rev = (scene.effects_version(), scene.local_lights().0, scene.inspection_revision());
+    let values = scene.local_lights().1.to_vec();
+    let stage = scene.stage.clone();
+    for change in [Change::Add(bad.clone()),
+                   Change::SetOff { target: Target::Entity(IdText("shelved".into())), off: false },
+                   Change::Group(vec![Change::Remove(IdText("last".into())), Change::Add(bad)])] {
+        assert!(scene.apply(change).unwrap_err().to_string().contains("light radius"));
+        assert_eq!(scene.stage, stage);
+        assert_eq!(scene.stack.layers(), original);
+        assert!(scene.stack.dirty().is_empty());
+        assert_eq!(scene.local_lights().1, values);
+        assert_eq!((scene.effects_version(), scene.local_lights().0, scene.inspection_revision()), rev);
+    }
+    // Full composition can replace a light's ID without changing the renderer's data.
+    // The following indexed removal must find the replacement, even with no upload.
+    let identical = Record::new("same-lamp", "").with(&*scene.typed::<Light>(other).unwrap())?;
+    let swapped = scene.apply(Change::Group(vec![Change::Remove(IdText("last".into())), Change::Add(identical)]))?;
+    assert_eq!(scene.local_lights(), (rev.1, values.as_slice()));
+    let restore = scene.apply(Change::Remove(IdText("same-lamp".into())))?;
+    assert_eq!(scene.local_lights().1, &values[..values.len() - 1]);
+    scene.apply(restore)?;
+    scene.apply(swapped)?;
+    assert_eq!(scene.stack.layers(), original);
+    let mut limited = Registry::core();
+    limited.part_kind_mut("Light").unwrap().most = Some(5);
+    let mut limited = Scene::read(&upper, &limited, &Overrides::default())?;
+    let change = limited.duplicate_branch(limited.id("early").unwrap())?.0;
+    assert!(limited.apply(change).unwrap_err().to_string().contains("5 at most"));
+    assert!(limited.stack.dirty().is_empty());
+    assert_eq!(limited.local_lights().1, values);
     Ok(())
 }

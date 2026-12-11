@@ -156,7 +156,7 @@ pub struct Scene {
     materials: MaterialRegistry,
     pub(crate) effects: Effects,
     pub(crate) audio: Arc<[voxel_audio::Source]>,
-    lamps: Vec<voxel_engine::local_light::PointLight>,
+    lamps: crate::effects::Lamps,
     materials_version: u64,
     lamp_version: u64,
     /// Whose each of the effects' emitters is (`effects::Made`).
@@ -193,7 +193,7 @@ pub(crate) struct Derived {
     materials: MaterialRegistry,
     effects: Effects,
     audio: Vec<voxel_audio::Source>,
-    lamps: Vec<voxel_engine::local_light::PointLight>,
+    lamps: crate::effects::Lamps,
     emitters: Vec<Option<IdText>>,
     notes: Vec<Note>,
     env: Environment,
@@ -614,10 +614,7 @@ impl Scene {
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
             self.effects_version += 1;
         }
-        if self.lamps != made.lamps {
-            self.lamps = made.lamps;
-            self.lamp_version = self.lamp_version.wrapping_add(1);
-        }
+        self.replace_lamps(made.lamps);
         self.set_audio(made.audio);
         self.effects = made.effects;
         self.emitters = made.emitters;
@@ -649,14 +646,40 @@ impl Scene {
     /// (after a part was set in place), and counted as another.
     pub(crate) fn remake_effects(&mut self) -> Result<()> {
         let made = crate::effects::build(&self.stage, &self.entities, &self.stack.built)?;
-        if self.lamps != made.lamps {
-            self.lamps = made.lamps;
-            self.lamp_version = self.lamp_version.wrapping_add(1);
-        }
+        self.replace_lamps(made.lamps);
         self.effects = made.effects;
         self.emitters = made.emitters;
         self.effects_version += 1;
         Ok(())
+    }
+
+    fn replace_lamps(&mut self, lamps: crate::effects::Lamps) {
+        if self.lamps.values != lamps.values {
+            self.lamp_version = self.lamp_version.wrapping_add(1);
+        }
+        self.lamps = lamps;
+    }
+
+    /// Publish the activity change of one Light leaf. The row and all current
+    /// lamp IDs still resolve while its table entry is inserted or removed.
+    pub(crate) fn splice_leaf_light(&mut self, row: usize, light: Option<voxel_engine::local_light::PointLight>) {
+        let slot = self.lamps.ids.binary_search_by_key(&row, |id| self.stage.number_rows[id]);
+        match (slot, light) {
+            (Ok(at), None) => {
+                self.lamps.ids.remove(at);
+                self.lamps.values.remove(at);
+                self.lamp_version = self.lamp_version.wrapping_add(1);
+            }
+            (Err(at), Some(light)) => {
+                self.lamps.ids.insert(at, self.stage.id(row));
+                self.lamps.values.insert(at, light);
+                self.lamp_version = self.lamp_version.wrapping_add(1);
+            }
+            (Err(_), None) => {} // An inactive leaf has no renderer entry.
+            (Ok(_), Some(_)) => unreachable!("active light already in the table"),
+        }
+        self.effects_version += 1;
+        self.touched.insert(Cost::Effects);
     }
 
     /// The light and the start made again from the stage as it stands.
@@ -1022,7 +1045,7 @@ impl Scene {
     /// Enabled local lights in absolute world metres, and a revision that
     /// changes when their radiance, radius or resolved world transform does.
     pub fn local_lights(&self) -> (u64, &[voxel_engine::local_light::PointLight]) {
-        (self.lamp_version, &self.lamps)
+        (self.lamp_version, &self.lamps.values)
     }
 
     /// A count that moves when [`Scene::effects`] has been made again

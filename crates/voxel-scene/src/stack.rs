@@ -900,10 +900,13 @@ impl Stage {
         parent: Option<usize>,
         world: WorldTransform,
         active: bool,
-    ) {
+    ) -> usize {
         let at = self.leaf_position(layer, file_row);
         self.shift_leaf_rows::<true>(at, layer);
         let parent = parent.map(|p| p + usize::from(p >= at));
+        if record.parts.get(crate::effects::Light::NAME).is_some() {
+            self.effects_rows.insert(self.effects_rows.partition_point(|&r| r < at), at);
+        }
         self.rows.insert(record.id.0.clone(), at);
         self.number_rows.insert(id, at);
         self.entities.insert(at, record);
@@ -918,6 +921,7 @@ impl Stage {
             None => &mut self.roots,
         };
         siblings.insert(siblings.partition_point(|&r| r < at), at);
+        at
     }
 
     pub(crate) fn remove_leaf(&mut self, row: usize) {
@@ -935,6 +939,9 @@ impl Stage {
         }
         self.rows.remove(&self.entities[row].id.0);
         self.number_rows.remove(&self.ids[row]);
+        if let Ok(at) = self.effects_rows.binary_search(&row) {
+            self.effects_rows.remove(at);
+        }
         self.shift_leaf_rows::<false>(row + 1, self.from[row]);
         self.entities.remove(row);
         self.ids.remove(row);

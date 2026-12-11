@@ -587,6 +587,12 @@ impl Light {
     pub(crate) fn at(&self, position: [f64; 3]) -> voxel_engine::local_light::PointLight {
         voxel_engine::local_light::PointLight { position, color: self.color, intensity: self.intensity, radius_m: self.radius_m }
     }
+
+    pub(crate) fn checked_at(&self, position: [f64; 3], id: &str) -> Result<voxel_engine::local_light::PointLight> {
+        let light = self.at(position);
+        light.validate().map_err(|e| anyhow::anyhow!("entity {id:?}, Light: {e}"))?;
+        Ok(light)
+    }
 }
 
 pub(crate) fn register(reg: &mut Registry) {
@@ -645,11 +651,17 @@ pub(crate) fn register(reg: &mut Registry) {
     });
 }
 
-/// The engine's effects, made; and beside them what a caller needs to
-/// follow them from one making to the next.
+/// The renderer consumes a dense array in authored order. Stable IDs preserve
+/// each light's identity when a structural edit moves the surrounding rows.
+#[derive(Default)]
+pub(crate) struct Lamps {
+    pub ids: Vec<voxel_ecs::id::Id>,
+    pub values: Vec<voxel_engine::local_light::PointLight>,
+}
+
 pub(crate) struct Made {
     pub effects: Effects,
-    pub lamps: Vec<voxel_engine::local_light::PointLight>,
+    pub lamps: Lamps,
     /// Whose each of `effects.emitters` is, in their order: the id of
     /// the entity that carries it, or none for one handed over whole.
     pub emitters: Vec<Option<IdText>>,
@@ -678,7 +690,7 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
     #[cfg(debug_assertions)]
     BUILDS.with(|count| count.set(count.get() + 1));
     let mut effects = handed_over.effects.clone().unwrap_or_default();
-    let mut lamps = Vec::new();
+    let mut lamps = Lamps::default();
     let mut emitters: Vec<Option<IdText>> = vec![None; effects.emitters.len()];
     let mut notes = Vec::new();
 
@@ -733,9 +745,9 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
             }
         }
         if let Some(lamp) = world.get::<Light>(e) {
-            let light = lamp.at(at.at);
-            light.validate().map_err(|e| anyhow::anyhow!("entity {:?}, Light: {e}", record.id.0))?;
-            lamps.push(light);
+            let light = lamp.checked_at(at.at, &record.id.0)?;
+            lamps.ids.push(stage.id(row));
+            lamps.values.push(light);
         }
         if let Some(emitter) = world.get::<Emitter>(e) {
             if let Some(effect) = place(&emitter.effect) {
