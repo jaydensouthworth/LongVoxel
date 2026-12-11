@@ -222,26 +222,34 @@ fn fractional_authored_tick_rate_retains_its_phase() -> Result<()> {
 #[ignore = "CPU frame and fixed update costs, run in release mode"]
 fn measure_game_frames() {
     let mut scene = open(COURSE);
-    let mut game = GameLoop::<()>::start(&mut scene, TimePolicy::default()).unwrap();
     let mut idle = Vec::new();
-    let mut updated = Vec::new();
-    for i in 0..3500 {
-        let start = std::time::Instant::now();
-        let f = game
-            .advance(Duration::from_millis(4), |_, _, _| Ok(()))
-            .unwrap();
-        let us = start.elapsed().as_secs_f64() * 1e6;
-        if i >= 500 {
-            if f.steps > 0 {
-                updated.push(us);
-            } else {
+    let mut active = Vec::new();
+    let mut asleep = Vec::new();
+    for _ in 0..16 {
+        let mut game = GameLoop::<()>::start(&mut scene, TimePolicy::default()).unwrap();
+        for frame in 0..1250 {
+            let start = std::time::Instant::now();
+            let f = game
+                .advance(Duration::from_millis(4), |_, _, _| Ok(()))
+                .unwrap();
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            if frame < 16 {
+                continue;
+            }
+            if f.steps == 0 {
                 idle.push(us);
+            } else if f.snapshot.unwrap().bodies[0].asleep {
+                asleep.push(us);
+            } else {
+                active.push(us);
             }
         }
+        game.stop().unwrap();
     }
     for (name, mut samples) in [
         ("presentation only", idle),
-        ("one tick with authored physics", updated),
+        ("one tick, moving crate", active),
+        ("one tick, sleeping crate", asleep),
     ] {
         samples.sort_by(f64::total_cmp);
         eprintln!(
