@@ -19,8 +19,20 @@ fn structural_100k_profile() -> Result<()> {
         "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))) }},
         entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#,
     );
+    let siblings: usize = std::env::var("LV_STRUCTURE_FAMILY")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    eprintln!("structural profile rows={total} family size={siblings}");
     for i in 1..total {
-        writeln!(text, r#"(id:"item.{i:06}",name:"Item {i}"),"#)?;
+        if siblings > 1 && (i - 1) % siblings != 0 {
+            let parent = i - (i - 1) % siblings;
+            writeln!(
+                text,
+                r#"(id:"item.{i:06}",name:"Item {i}",parent:Some("item.{parent:06}")),"#
+            )?;
+        } else {
+            writeln!(text, r#"(id:"item.{i:06}",name:"Item {i}"),"#)?;
+        }
     }
     text.push_str("])");
     let file = std::env::temp_dir().join(format!("lv-structural-{}.scene.ron", std::process::id()));
@@ -112,12 +124,17 @@ fn structural_100k_profile() -> Result<()> {
         &upper,
         format!(r#"(format:1,name:"overlay",role:Scene,layers:[File({file:?})])"#),
     )?;
-    for (label, active) in [("local interior", &file), ("inherited interior", &upper)] {
+    for (label, active, row) in [
+        ("local near start", &file, 2),
+        ("local interior", &file, 50_000),
+        ("local near end", &file, 90_000),
+        ("inherited interior", &upper, 50_000),
+    ] {
         let mut scene = Scene::read(active, &Registry::core(), &Overrides::default())?;
         scene.voxels()?;
         let mut editor = Editor::default();
         editor.toggle(true);
-        editor.select_row(&scene, None, 50_000)?;
+        editor.select_row(&scene, None, row)?;
         let selected = editor.selected_id();
         let mut costs = [Vec::new(), Vec::new()];
         for sample in 0..=count {
