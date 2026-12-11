@@ -1373,6 +1373,7 @@ mod tests {
         let mut layer = Layer::parse(&file, &text).unwrap();
         // This fixture isolates caching of the procedural world and temporary writes.
         for entity in &mut layer.entities { entity.parts.remove("Placed"); }
+        layer.defs.get_mut("layer").unwrap().remove("built");
         let reg = Registry::core();
         let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over).unwrap(), &reg, &over).unwrap();
         let opt = OpenOptions {

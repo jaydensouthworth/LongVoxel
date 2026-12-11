@@ -57,6 +57,8 @@ fn yard_text() -> String {
 
 /// The yard, a copy of it in a folder of the test's own.
 fn yard_in(scratch: &Scratch) -> Scene {
+    let pond = include_str!("../../../assets/scenes/yard/built.edits/shapes.ron");
+    scratch.file("built.edits/shapes.ron", pond);
     let file = scratch.file("yard.scene.ron", &yard_text());
     Scene::read(&file, &Registry::core(), &Overrides::default()).unwrap()
 }
@@ -97,8 +99,9 @@ fn the_yard_opened_and_written_is_the_file_it_was() {
     assert_eq!(scratch.read("yard.scene.ron"), was);
     assert!(was.contains("            \"Light\": (color: (1.0, 0.72, 0.38), intensity: 60.0, radius_m: 12.0),\n"));
     // (and nothing is left beside it)
-    let left: Vec<String> = std::fs::read_dir(&scratch.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert_eq!(left, ["yard.scene.ron"]);
+    let mut left: Vec<String> = std::fs::read_dir(&scratch.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["built.edits", "yard.scene.ron"]);
     // what was written reads as the layer that was written
     let again = Layer::parse(&scratch.0.join("yard.scene.ron"), &was).unwrap();
     assert_eq!(&again, scene.stack().layers().last().unwrap());
@@ -1315,7 +1318,7 @@ fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
     let saved = scene.save().unwrap();
     assert_eq!(saved.len(), 3);
     assert!(saved.contains(&scratch.0.join("yard.scene.ron")));
-    assert!(saved.contains(&scratch.0.join("yard.edits/shapes.ron")));
+    assert!(saved.contains(&scratch.0.join("built.edits/shapes.ron")));
     assert_eq!(saved.iter().filter(|p| p.extension().is_some_and(|ext| ext == "lvr")).count(), 1);
     assert_eq!(scratch.read("yard.scene.ron"), authored);
     let actor = scene.spawn(Record::new("", "play guest")).unwrap();
