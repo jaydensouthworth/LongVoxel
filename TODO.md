@@ -239,6 +239,9 @@ that go with how threads fall.
    voxel character selects its actor. In the signed 204.8 km window test,
    clicks selected the worker’s shin, a foreground post, a simulated cube
    and the wall beside the worker. Clicking the ground cleared the selection.
+   The hierarchy can frame a distant selection with F. A 1,100 by 620
+   viewer jumped from spawn to a model at +2,000 km, then to another at
+   −2,000 km and back, streaming each model into the space beside the inspector.
    See [viewer controls](docs/editor.md).
    Arrow keys and Page Up/Down move the selection along world axes by a
    voxel, or by a metre with Shift. The window test moved the yard post to
@@ -262,7 +265,10 @@ that go with how threads fall.
    exposure in the target layer. In the camera preview, changing 55° to
    28° widened the test marker from 66 to 136 pixels. Changing exposure
    from 0.5 to 3 raised its median red channel from 168 to 241. The same
-   measurements returned after undo, redo and reopening.
+   measurements returned after undo, redo and reopening. After a camera cut
+   the renderer seeds one full frame before resuming sparse tracing. Across
+   14 camera, exposure and reopen checks, the flat-sky 4 by 4 tile spread
+   stayed at one 8-bit level at the 90th percentile.
    A game can draw text, translucent panels, screen lines
    and world-space wire bounds over the finished scene. F3 shows frame
    performance and point-light ranges in both Play and Edit. The private

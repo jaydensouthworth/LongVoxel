@@ -68,6 +68,23 @@ impl CameraPreview {
 }
 
 impl App {
+    pub(super) fn frame_editor_selection(&mut self) -> Result<()> {
+        let (Some(renderer), Some(swap)) = (&self.renderer, &self.swap) else { return Ok(()) };
+        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+        self.editor.refresh(&self.scene, self.live.as_ref())?;
+        let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
+        self.editor.update_scale(scale);
+        let free = self.camera_preview.original.unwrap_or(self.cam);
+        if let Some(eye) = self.editor.frame_selection(&free, shown) {
+            self.editor.end_camera_preview();
+            self.sync_editor_camera()?;
+            self.cam.pos = eye;
+            self.editor.invalidate_handles();
+            if let Some(renderer) = &mut self.renderer { renderer.discard_camera_history(); }
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_editor_camera(&mut self) -> Result<()> {
         if self.camera_preview.update(
             &self.scene,

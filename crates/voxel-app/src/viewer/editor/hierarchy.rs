@@ -340,6 +340,13 @@ impl Browser {
 }
 
 impl Editor {
+    pub fn end_camera_preview(&mut self) {
+        if let Some(preview) = self.browser.as_mut().and_then(|b| b.preview.as_mut()) {
+            *preview = false;
+            self.picture = None;
+        }
+    }
+
     pub fn preview_view(&self) -> Option<Id> {
         let b = self.browser.as_ref()?;
         match &b.page {

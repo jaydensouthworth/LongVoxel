@@ -1985,6 +1985,14 @@ impl ApplicationHandler for App {
                                     Err(e) => { self.editor.status(Some(e.to_string())); return; }
                                     Ok(false) => {}
                                 }
+                                if code == KeyCode::KeyF && self.modifiers.is_empty() {
+                                    if !event.repeat {
+                                        if let Err(error) = self.frame_editor_selection() {
+                                            self.editor.status(Some(error.to_string()));
+                                        }
+                                    }
+                                    return;
+                                }
                                 if code == KeyCode::Escape {
                                     if event.repeat || self.editor.cancel_drag() || self.editor.close_browser() || self.editor.cancel_assets() {
                                         return;
