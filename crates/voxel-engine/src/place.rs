@@ -21,7 +21,8 @@
 //! with placed models over it, seen as one [`VoxelSource`]. Nothing in a
 //! scene has to answer for a placed model at any resolution.
 
-use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
+use crate::source::{InstanceRef, Prefab, PrefabGrid, RegionClass, VoxelSource};
+use anyhow::{ensure, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -121,6 +122,9 @@ impl Placements for PlacementList {
     }
 }
 
+#[cfg(test)]
+mod model_tests;
+
 /// A model as a plain grid of voxels: what an importer or a voxelizer
 /// makes of an asset, or a generator of its idea. Nothing else has to be
 /// said of it - not how it looks from afar, nor what its blocks are.
@@ -128,6 +132,8 @@ pub struct VoxelModel {
     /// Its size, voxels.
     size: [i64; 3],
     block: i64,
+    /// Grid coordinates relative to its low corner.
+    pivot: [f64; 3],
     /// A material a voxel (0: none), `x + sx (y + sy z)`.
     vox: Vec<u8>,
 }
@@ -137,7 +143,7 @@ impl VoxelModel {
     /// `block` voxels: `voxel(x, y, z)` says what each is made of (0:
     /// nothing).
     pub fn from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Self {
-        let mut vox = Vec::with_capacity((size[0] * size[1] * size[2]) as usize);
+        let mut vox = Vec::with_capacity(grid_len(size, block).expect("valid generated model dimensions"));
         for z in 0..size[2] {
             for y in 0..size[1] {
                 for x in 0..size[0] {
@@ -145,7 +151,116 @@ impl VoxelModel {
                 }
             }
         }
-        Self { size: size.map(|s| s as i64), block, vox }
+        Self::from_voxels(size, block, vox).expect("complete generated model grid")
+    }
+
+    /// Import x-fastest material bytes. Zero is empty; every other material ID
+    /// is preserved. The initial pivot is the centre of the base.
+    pub fn from_voxels(size: [u32; 3], block: i64, vox: Vec<u8>) -> Result<Self> {
+        let len = grid_len(size, block)?;
+        ensure!(vox.len() == len, "model {size:?} needs {len} material bytes, got {}", vox.len());
+        Ok(Self { size: size.map(i64::from), block, pivot: [size[0] as f64 / 2.0, 0.0, size[2] as f64 / 2.0], vox })
+    }
+
+    pub fn grid(&self) -> PrefabGrid {
+        PrefabGrid { size: self.size.map(|s| s as u32), block: self.block, pivot: self.pivot }
+    }
+
+    /// The bytes of the exact grid, without instance-block padding.
+    pub fn voxels(&self) -> &[u8] {
+        &self.vox
+    }
+
+    /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.
+    pub fn with_pivot(mut self, pivot: [f64; 3]) -> Result<Self> {
+        ensure!(pivot.iter().all(|v| v.is_finite()), "model pivot must be finite, got {pivot:?}");
+        self.pivot = pivot;
+        Ok(self)
+    }
+
+    /// Bake a prefab to its dense fine voxels, sampling aligned 4³ blocks.
+    /// The source that placed the prefab supplies its instance block edge.
+    /// Legacy procedural prefabs declare a block box and use its base centre
+    /// as their pivot. Exact grid metadata preserves partial blocks and pivots.
+    pub fn bake(prefab: &dyn Prefab, block: i64) -> Result<Self> {
+        validate_block(block)?;
+        let blocks = prefab.dims();
+        let marked = prefab.voxel_grid();
+        let size = if let Some(grid) = marked {
+            ensure!(grid.block == block, "prefab uses {}-voxel blocks, requested {block}", grid.block);
+            ensure!(
+                grid.size.map(|n| u64::from(n).div_ceil(block as u64) as u32) == blocks,
+                "prefab's exact size {:?} does not match its block dimensions {blocks:?}",
+                grid.size
+            );
+            ensure!(grid.pivot.iter().all(|v| v.is_finite()), "prefab has a non-finite pivot");
+            grid.size
+        } else {
+            let extent = |n| {
+                u32::try_from(u64::from(n).checked_mul(block as u64).context("prefab extent overflow")?)
+                    .context("prefab extent exceeds u32 voxel coordinates")
+            };
+            [extent(blocks[0])?, extent(blocks[1])?, extent(blocks[2])?]
+        };
+        let len = grid_len(size, block)?;
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(len).context("allocating dense prefab voxels")?;
+        vox.resize(len, 0);
+        let [sx, sy, sz] = size.map(i64::from);
+        for z in (0..sz).step_by(4) {
+            for y in (0..sy).step_by(4) {
+                for x in (0..sx).step_by(4) {
+                    let mut mats = [0; 64];
+                    let mut mask = prefab.sample_block([x, y, z], 1, &mut mats, &mut [0.0; 3]);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let (px, py, pz) = (x + (bit & 3) as i64, y + ((bit >> 2) & 3) as i64, z + (bit >> 4) as i64);
+                        ensure!(
+                            px < sx && py < sy && pz < sz,
+                            "occupied prefab voxel [{px}, {py}, {pz}] outside {size:?}"
+                        );
+                        ensure!(mats[bit] != 0, "occupied prefab voxel [{px}, {py}, {pz}] has the empty material");
+                        vox[(px + sx * (py + sy * pz)) as usize] = mats[bit];
+                    }
+                }
+            }
+        }
+        let model = Self::from_voxels(size, block, vox)?;
+        match marked {
+            Some(grid) => model.with_pivot(grid.pivot),
+            None => Ok(model),
+        }
+    }
+
+    /// Make an exact grid for a cube rotation. Place it at `anchor - grid.pivot`
+    /// to leave the anchor fixed. Coarse views are built by `ModelLod` from the turned grid.
+    pub fn rotated(&self, turn: AxisRotation) -> Result<Self> {
+        let axes = turn.axes();
+        let source = axes.map(|a| a.unsigned_abs() as usize - 1);
+        let size = source.map(|a| self.size[a]);
+        let pivot = std::array::from_fn(|i| {
+            let p = self.pivot[source[i]];
+            if axes[i] < 0 {
+                size[i] as f64 - p
+            } else {
+                p
+            }
+        });
+        let strides = [1, self.size[0], self.size[0] * self.size[1]];
+        let stride = std::array::from_fn::<_, 3, _>(|i| strides[source[i]] * i64::from(axes[i].signum()));
+        let first: i64 = (0..3).filter(|&i| axes[i] < 0).map(|i| (size[i] - 1) * strides[source[i]]).sum();
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(self.vox.len()).context("allocating rotated model")?;
+        for z in 0..size[2] {
+            for y in 0..size[1] {
+                let row = first + z * stride[2] + y * stride[1];
+                for x in 0..size[0] {
+                    vox.push(self.vox[(row + x * stride[0]) as usize]);
+                }
+            }
+        }
+        Ok(Self { size, block: self.block, pivot, vox })
     }
 
     #[inline]
@@ -157,7 +272,75 @@ impl VoxelModel {
     }
 }
 
+fn validate_block(block: i64) -> Result<()> {
+    ensure!(
+        block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0,
+        "invalid instance block edge {block}, expected a power of four of at least 16 voxels"
+    );
+    Ok(())
+}
+
+fn grid_len(size: [u32; 3], block: i64) -> Result<usize> {
+    validate_block(block)?;
+    ensure!(size.iter().all(|&s| s > 0), "model extents must be positive, got {size:?}");
+    // The dense grids in ModelLod include the padding to whole instance blocks.
+    let padded = size.map(|s| u128::from(s).div_ceil(block as u128) * block as u128);
+    let fits = padded.into_iter().try_fold(1u128, u128::checked_mul).is_some_and(|n| n <= isize::MAX as u128);
+    ensure!(fits, "padded model {size:?} in blocks of {block} exceeds the addressable grid size");
+    Ok(size.into_iter().map(|s| s as usize).product())
+}
+
+/// A proper axis-aligned rotation. Each output coordinate selects a signed
+/// input axis: `[-3, 2, 1]` maps (x, y, z) to (-z, y, x).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AxisRotation([i8; 3]);
+
+impl AxisRotation {
+    pub const IDENTITY: Self = Self([1, 2, 3]);
+
+    pub fn axes(self) -> [i8; 3] {
+        self.0
+    }
+
+    /// Reflections and duplicated or missing axes are not rotations.
+    pub fn from_axes(axes: [i8; 3]) -> Option<Self> {
+        Self::all().find(|r| r.0 == axes)
+    }
+
+    /// Read an authored transform. Quarter turns tolerate f32 trigonometric
+    /// roundoff; an arbitrary angle has no exact grid rotation.
+    pub fn from_quat(rotation: glam::Quat) -> Option<Self> {
+        let length = rotation.length_squared();
+        if !length.is_finite() || length == 0.0 { return None; }
+        let rows = glam::Mat3::from_quat(rotation.normalize()).transpose().to_cols_array_2d();
+        let mut axes = [0; 3];
+        for (i, row) in rows.into_iter().enumerate() {
+            let axis = (0..3).max_by(|&a, &b| row[a].abs().total_cmp(&row[b].abs()))?;
+            let mut unit = [0.0; 3];
+            unit[axis] = row[axis].signum();
+            if !glam::Vec3::from(row).abs_diff_eq(unit.into(), 8.0 * f32::EPSILON) { return None; }
+            axes[i] = (axis as i8 + 1) * unit[axis] as i8;
+        }
+        Self::from_axes(axes)
+    }
+
+    /// The cube's 24 orientations. The third sign follows from the determinant.
+    pub fn all() -> impl Iterator<Item = Self> {
+        let permutations =
+            [([1, 2, 3], 1), ([1, 3, 2], -1), ([2, 1, 3], -1), ([2, 3, 1], 1), ([3, 1, 2], 1), ([3, 2, 1], -1)];
+        permutations.into_iter().flat_map(|(axes, parity)| {
+            [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+                .into_iter()
+                .map(move |(x, y)| Self([x * axes[0], y * axes[1], parity * x * y * axes[2]]))
+        })
+    }
+}
+
 impl Prefab for VoxelModel {
+    fn voxel_grid(&self) -> Option<PrefabGrid> {
+        Some(self.grid())
+    }
+
     fn dims(&self) -> [u32; 3] {
         self.size.map(|s| ((s + self.block - 1) / self.block) as u32)
     }
@@ -916,7 +1099,7 @@ impl Composed {
     pub fn over_base(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let own = base.instance_block();
         assert!(own == 0 || own == block, "models are placed in the base's blocks of {own}, not {block}");
-        assert!(block >= 16 && block.count_ones() == 1 && block.trailing_zeros() % 2 == 0, "block of {block}");
+        assert!(validate_block(block).is_ok(), "block of {block}");
         Self {
             id: fresh_id(),
             base_prefabs: base.prefabs().len() as u32,
