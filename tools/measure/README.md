@@ -680,7 +680,35 @@ frame's trace time while holding its other passes fixed projects a GPU
 p99 of 4.524 and 4.544 ms. To reach 4.000 ms on GPU passes alone would
 require a 2.45× and 2.48× trace speedup under that assumption.
 
-The following command uses a release build from the checkout under test.
+A private Gamescope Wayland Play cross-check used ordinary game
+presentation at each fixed rate, with a three-second warmup and a
+twelve-second capture. Both runs selected 2560×1440 five-image MAILBOX.
+On the Ryzen 7 9800X3D, the host preparation, uploads and command
+recording together took 0.183/0.859 ms median/p99 at full rate and
+0.115/0.258 ms at quarter rate. Waiting for the preceding GPU frame
+took 6.489/9.630 ms and 2.788/3.140 ms, respectively. Full-rate GPU
+passes reached 7.319 ms p99 and wall reached 10.803 ms (92.57 fps
+1% low). Quarter reached 2.980 ms GPU and 3.545 ms wall (282.06 fps
+1% low). Each presentation figure comes from one private run.
+
+At the final moving frame of the ordinary streaming flight, a quarter
+capture differed from a full-rate reference by 6.277–6.279/255 mean
+pixel error across all four pairings. Each pixel's error is the largest
+absolute difference among its RGB channels. The error exceeded 8/255
+at 24.72–24.73% of pixels. The two full-rate runs differed at this level
+at 0.126% of pixels, and the quarter-rate repeats at 0.063%.
+
+A second comparison captured eight successive moving frames (320–327)
+with the world held fixed and all effects enabled. The quarter-rate
+picture differed by over 8/255 at 24.57% of pixels against either
+full-rate repeat. The full-rate repeats differed at 0.332% of pixels.
+Averaged across RGB channels, the quarter-to-full absolute error was
+4.374/255 and the full-repeat error was 0.101/255. Across the seven
+transitions, the absolute difference between the two captures' signed
+frame-to-frame colour changes averaged 3.572/255, with 0.075/255
+between the full-rate repeats.
+
+The following command runs inside `nix develop` from the checkout root.
 All 29 modules in the measured release matched `6fa7b00`. Its SHA-256
 after `strip --strip-debug` was
 `43cd84961ba6237fd7e56b75ee2d2040a54466590701f84df68292396efc3906`.
@@ -707,6 +735,20 @@ for label in ("quarter1", "full1", "full2", "quarter2"):
     print(label, "trace/GPU/wall p99 ms", p99("trace"), p99("total"), p99("wall_ms"),
           "wall 1% low fps", round(1000 / p99("wall_ms"), 2))
 PYTHON
+```
+
+To capture the moving reference using the same `scene`, `bin`, and `out`
+variables, run the following separately from the timing flights. The
+built-in image comparison reports the largest channel error per pixel.
+It exits nonzero when any pixel exceeds the tolerance.
+
+```bash
+for tag in full_a quarter full_b; do
+    case "$tag" in quarter) rate=--quarter ;; *) rate=--no-cb ;; esac
+    LV_SEQ="$out/$tag:1:320" "$bin" "${scene[@]}" "$rate" --no-stream --frames 328 \
+        --out "$out/$tag.png" >"$out/$tag.log" 2>&1
+done
+"$bin" --diff "$out/full_a_00320.png" "$out/quarter_00320.png" 8
 ```
 
 ### Fullscreen present-stage control
