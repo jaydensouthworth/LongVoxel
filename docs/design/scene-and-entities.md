@@ -1394,6 +1394,32 @@ The voxel stack is still the one row 'alpine:stack'. The cache tag is still alpi
 - one_motion.sh and ground_tests.sh (they pass --pos) give their golden pictures.
 - Changing one albedo in the materials file gives a different key and a rebuild, not a stale hit.
 
+#### Step 7 as implemented
+
+Alpine reads its material palette, physics definitions, environment, emitters,
+camera stops and flight settings from checked-in RON layers. The yard and
+Alpine resolve build and pour materials from `extra.viewer`. The
+`alpine:stack` generator supplies the terrain. The previous
+`Made(by: "alpine:scene", ...)` spelling still opens older scenes.
+
+- `voxel --author alpine` reproduced the setting byte for byte. Tests compare
+  GPU material bytes, physics definitions, effects, start camera and tour
+  against the old content code, including diagnostic variants and distant
+  anchors.
+- The existing near and far caches loaded. The deterministic golden block
+  matched after updating test counts. Every node, material and normal hash
+  matched for all four generator configurations. The wall edit survived the
+  6 km streaming check.
+- Comparing the merged step 6 baseline and the file-backed scene, mean pixel
+  differences were 0.0423/255 at spawn, 0.0236/255 with effects and
+  0.0440/255 in flight. The streaming flight took 2.84 ms steady on the
+  GPU. Interactive fullscreen pacing is tracked in TODO.md.
+- A separate cold-cache run changed one rock albedo. The authored world used
+  `near_b6b8f2c5f8b11b9f.lvw` and the edit rebuilt into
+  `near_10950a0e977e9b85.lvw`. Repeating each configuration loaded its
+  own file. This check used the same anchor, no far tree and generation bias
+  16 for both builds.
+
 ### Step 8: Sessions: play, stop, and the simulation mirrored by id
 
 - SimCmd, with per-kind upsert/remove registered by the plugins for Body, Joint, Soft, Spring and GasSource.

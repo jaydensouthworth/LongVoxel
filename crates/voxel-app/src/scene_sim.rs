@@ -3,6 +3,7 @@
 //! where they are; `voxel-engine` draws bodies it is given.)
 
 use crate::live::Live;
+use crate::viewer_tools::{DigEffects, ViewerTools};
 use anyhow::Result;
 use glam::{DVec3, Quat, Vec3};
 use std::sync::Arc;
@@ -62,6 +63,10 @@ pub struct Simulated {
     pub breaker: Breaker,
 }
 
+/// Tool bindings resolved against this running simulation.
+struct DigGases { smoke: Option<u32>, dust: Option<u32> }
+struct PourTool(std::result::Result<(), String>);
+
 /// The simulation `scene` asks for (the parts its `sim` table names, of
 /// its own voxels and materials: `Scene::simulation`), with a [`Breaker`]
 /// for it. Everything that simulates a scene - the viewer, a picture
@@ -76,6 +81,14 @@ pub struct Simulated {
 /// the simulation just made, not from a second reading of anything.)
 pub fn simulation(scene: &Scene) -> Result<Simulated> {
     let voxel_scene::Simulation { mut sim, library, settled } = scene.simulation()?;
+    let tools = ViewerTools::read(scene)?;
+    let gas = |name: &str| {
+        sim.world.has_resource::<GasKinds>().then(|| sim.world.resource::<GasKinds>().named(name)).flatten()
+    };
+    let gases = DigGases { smoke: gas(&tools.dig.smoke), dust: gas(&tools.dig.dust) };
+    sim.world.insert_resource(gases);
+    let sheet = sim.world.has_resource::<voxel_sim::sheet::Sheeted>().then(|| sim.world.resource::<voxel_sim::sheet::Sheeted>().material);
+    sim.world.insert_resource(PourTool(tools.check_pour(scene, sheet).map_err(|error| error.to_string())));
     let breaker = Breaker::new(&mut sim, scene.voxels()?, scene.materials(), library.models.len())?;
     Ok(Simulated { sim, library, settled, breaker })
 }
@@ -142,13 +155,13 @@ pub struct Thrown {
 /// What a dig of `radius` metres throws up at once, of the scene's
 /// effects by name, each with its scale: dust from a spade, smoke and
 /// dust from a blast, and from a great one the cloud that goes with it.
-pub fn dig_throws(radius: f32) -> Vec<(&'static str, f32)> {
+pub fn dig_throws(dig: &DigEffects, radius: f32) -> Vec<(&str, f32)> {
     if radius < 5.0 {
         // (its dust and smoke are gases: `dig_gases`)
         Vec::new()
     } else {
         let s = (radius / 4.0).min(10.0);
-        vec![("blast flash", s), ("blast fire", s)]
+        vec![(&dig.flash, s), (&dig.fire, s)]
     }
 }
 
@@ -156,21 +169,21 @@ pub fn dig_throws(radius: f32) -> Vec<(&'static str, f32)> {
 /// by name: how many cubic metres of each (at density 1), within how far
 /// of the middle of the dig, and how hot (0..1). A spade raises dust; a
 /// blast, smoke that goes up and dust that hangs about and settles.
-pub fn dig_gases(radius: f32) -> Vec<(&'static str, f32, f32, f32)> {
+fn dig_gases(gases: &DigGases, radius: f32) -> Vec<(Option<u32>, f32, f32, f32)> {
     let r3 = radius * radius * radius;
     if radius < 1.5 {
-        vec![("dust", 2.5 * r3, radius, 0.15)]
+        vec![(gases.dust, 2.5 * r3, radius, 0.15)]
     } else if radius < 5.0 {
-        vec![("smoke", 1.5 * r3, 0.7 * radius, 1.0), ("dust", 2.0 * r3, radius, 0.3)]
+        vec![(gases.smoke, 1.5 * r3, 0.7 * radius, 1.0), (gases.dust, 2.0 * r3, radius, 0.3)]
     } else {
-        vec![("smoke", 1.0 * r3, 0.6 * radius, 1.0), ("dust", 1.2 * r3, radius, 0.35)]
+        vec![(gases.smoke, 1.0 * r3, 0.6 * radius, 1.0), (gases.dust, 1.2 * r3, radius, 0.35)]
     }
 }
 
 /// Let the gases of a dig of `radius` metres out at `at` (metres).
-pub fn let_out(world: &mut World, at: Vec3, radius: f32) {
-    for (name, cubic_m, within, heat) in dig_gases(radius) {
-        let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(name)).flatten();
+fn let_out(world: &mut World, at: Vec3, radius: f32) {
+    let emissions = dig_gases(&world.resource::<DigGases>(), radius);
+    for (kind, cubic_m, within, heat) in emissions {
         if let Some(kind) = kind {
             voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, within, heat);
         }
@@ -240,11 +253,11 @@ pub fn spring(world: &mut World, at: Vec3, m3_s: f32) {
 /// is, cubic metres. (No voxel of the world is made water for it: liquid
 /// in the open is the sheets' - `voxel_sim::fluid`. It used to be put
 /// into the edit layer as a ball of voxels, and run a voxel at a time.)
-pub fn pour(world: &mut World, at: Vec3, radius: f32) -> f64 {
-    if !world.has_resource::<voxel_sim::sheet::Sheeted>() {
-        return 0.0;
+pub fn pour(world: &mut World, at: Vec3, radius: f32) -> Result<f64> {
+    if let Err(reason) = &world.resource::<PourTool>().0 {
+        anyhow::bail!("{reason}");
     }
-    world.resource_mut::<voxel_sim::sheet::Sheeted>().pour_ball([at.x as f64, at.y as f64, at.z as f64], radius as f64)
+    Ok(world.resource_mut::<voxel_sim::sheet::Sheeted>().pour_ball([at.x as f64, at.y as f64, at.z as f64], radius as f64))
 }
 
 /// The simulation's gases as the renderer takes them: the grids they are
@@ -277,6 +290,7 @@ pub fn puffs(snap: &Snapshot, on: f32) -> Vec<GasPuff> {
 /// voxel-sized bits - and, for what a blast broke, of those named
 /// "debris ..." too: lumps, to be seen from as far off as a blast is.
 pub fn throw_rubble(
+    dig: &DigEffects,
     effects: &voxel_engine::effects::Effects,
     thrown: &[Thrown],
     mut burst: impl FnMut(usize, [f64; 3], f32),
@@ -296,12 +310,12 @@ pub fn throw_rubble(
         };
         // (as wide as what was broken; no more bits than there were
         // voxels, nor than a burst can well hold)
-        if let Some((effect, fx)) = nearest("rubble") {
+        if let Some((effect, fx)) = nearest(&dig.bits) {
             let scale = (t.radius / wide(fx)).min(t.voxels as f32 / fx.burst.max(1) as f32).clamp(0.05, 6.0);
             burst(effect, t.at, scale);
         }
         if t.radius >= 3.0 {
-            if let Some((effect, fx)) = nearest("debris") {
+            if let Some((effect, fx)) = nearest(&dig.lumps) {
                 burst(effect, t.at, (t.radius / wide(fx)).clamp(0.5, 10.0));
             }
         }
@@ -1568,15 +1582,18 @@ impl Live {
     /// A ball of water `radius` metres let go at `at` ([`pour`]).
     pub fn pour(&mut self, at: Vec3, radius: f32) {
         self.act(move |world| {
-            pour(world, at, radius);
+            match pour(world, at, radius) {
+                Ok(m3) => log::info!("poured {m3:.1} m3 at {:.1},{:.1},{:.1}", at.x, at.y, at.z),
+                Err(error) => log::warn!("{error}"),
+            }
         });
     }
 
     /// Let `cubic_m` of the gas `name` out at `at`, within `radius_m`, as
     /// hot as `heat` (see `voxel_sim::gas::emit`).
-    pub fn puff(&mut self, name: &'static str, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
+    pub fn puff(&mut self, name: String, at: Vec3, cubic_m: f32, radius_m: f32, heat: f32) {
         self.act(move |world| {
-            let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(name)).flatten();
+            let kind = world.has_resource::<GasKinds>().then(|| world.resource::<GasKinds>().named(&name)).flatten();
             if let Some(kind) = kind {
                 voxel_sim::gas::emit(world, kind, at.as_dvec3(), cubic_m, radius_m, heat);
             }

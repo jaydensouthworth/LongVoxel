@@ -35,6 +35,8 @@ use voxel_engine::material::{GpuMaterial, MaterialRegistry};
 /// line's flags, a test's variant.
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
+    /// Temporary row overrides composed above the files for this run.
+    pub overlay: crate::Over,
     /// Definitions put out of use: (kind, name).
     pub hide: Vec<(String, String)>,
     /// One field of one part of one entity given a value, as RON:
@@ -272,6 +274,7 @@ impl Stack {
         let mut notes = Vec::new();
         let index = PlaceIndex::read(&dir, &mut notes);
         let mut live = Layer::new("what the running scene says", Role::Layer);
+        live.over = over.overlay.clone();
         live.path = dir.join("(no file: what the running scene says)");
         let mut stack = Stack {
             layers: Vec::new(),

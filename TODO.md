@@ -75,7 +75,7 @@ its effects and environment are made from its rows and counted when
 they change, and layers that say where they are come and go
 (`place.rs`, `places.index.ron`). The yard's file is in the writer's
 one spelling and has an effect, a lantern on a post and a second view.
-The alpine scene is still made by its maker.
+Step 7 moved Alpine’s authored content to files.
 
 Put aside by step 6:
 - Nobody watches `Scene::effects_version` and `env_version` while a
@@ -111,14 +111,11 @@ numbers are under the step's check 3):
   take. Whether it is the machine's other work or the streamer's own is
   not known: nothing was run to tell.
 
-Put aside by step 3:
-- `assets/physics.ron` is no longer read when the program starts: the
-  alpine scene is handed the copy compiled into voxel-sim, and a change to
-  the file takes a build. Step 7 makes its tables rows of the scene's
-  files, read at every open.
-- The viewer's T, and `--stream-test --edit-test`, build with the scene's
-  "rock" by that name (`main.rs`, `BUILDS_WITH`): the yard has none and
-  says so. To be the scene's `extra: viewer` (step 7).
+Step 7 is integrated. Alpine loads its palette, simulation definitions,
+effects, cameras, emitters and tour from RON layers. The yard and Alpine
+choose viewer build and pour materials in their scene files. The terrain
+generator remains registered code. Regenerate the Alpine setting with
+`voxel --author alpine`. See the checks under step 7 in the design.
 
 One count the blast test prints is not a value: its pieces left hanging
 are 0 or 1 from run to run with one binary (2026-12-10: three and three,
@@ -130,8 +127,7 @@ that go with how threads fall.
 
 1. **Scene format and engine-wide entities.** Scene files already load,
    save and undo entity-row changes. Cameras, lights and emitters can be
-   listed by stable id in the scene's ECS world. Finish moving Alpine's
-   content into editable files, mirror authored entities into the simulation,
+   listed by stable id in the scene's ECS world. Alpine’s authored content now loads from files. Mirror authored entities into the simulation,
    and persist placed assets, voxel edits and game state. The acceptance
    scene is Alpine opened through the same engine API as the yard.
 2. **Free placement.** Place assets at any position and angle and keep them

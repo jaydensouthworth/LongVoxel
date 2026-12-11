@@ -128,7 +128,12 @@ impl Placements for Forest {
 /// The scene's ground alone, with everything that stands on it placed by
 /// the engine: boulders, and the forest.
 pub fn compose_all(seed: u64, forest: bool) -> Composed {
-    let ground = Arc::new(AlpineSource::new(seed).ground_only());
+    compose_ground(Arc::new(AlpineSource::new(seed).ground_only()), forest)
+}
+
+/// Place the alpine boulders and trees over this ground-only source. Its
+/// water level and terrain are shared with the scene's height queries.
+pub fn compose_ground(ground: Arc<AlpineSource>, forest: bool) -> Composed {
     let trees = tree_prefabs();
     let widest = trees.iter().map(|m| m.dims()[0].max(m.dims()[2])).max().unwrap_or(1) as f64
         * INST_VOX as f64
