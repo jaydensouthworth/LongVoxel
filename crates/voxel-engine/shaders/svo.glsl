@@ -56,11 +56,14 @@ const uint META_SWAY = 1u << 26;
 const uint META_SWAYED = 1u << 27;
 const uint META_INLINE_MATERIAL = 1u << 28;
 const uint META_MATERIAL_PAIR = 1u << 29;
+// Specialized off for ordinary raw/single-material worlds. Unspecified
+// pipelines remain able to read independently opened compact geometry.
+layout(constant_id = 7) const bool MATERIAL_PAIRS = true;
 
 // The occupancy mask still selects the occupied voxels of a single-material leaf.
 uint leafMaterial(uint base, uint meta, uint rank) {
     if ((meta & META_INLINE_MATERIAL) != 0u) return base;
-    bool pair = (meta & META_MATERIAL_PAIR) != 0u;
+    bool pair = MATERIAL_PAIRS && (meta & META_MATERIAL_PAIR) != 0u;
     uint address = base + rank;
     uint index = pair ? ((base + 3u) >> 2) + (rank >> 4) : (address >> 2);
     uint word = mats[index];

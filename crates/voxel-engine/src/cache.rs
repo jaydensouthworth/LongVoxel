@@ -8,12 +8,18 @@ use rayon::prelude::*;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+const INLINE_FORMAT: u64 = 0x4C56_5758_0009;
+/// Latest supported world-cache layout.
 pub const FORMAT: u64 = 0x4C56_5758_000A;
+
+pub fn storage_format(material_pairs: bool) -> u64 {
+    if material_pairs { FORMAT } else { INLINE_FORMAT }
+}
 
 // v8 uses packed material leaves and v9 also supports inline single materials.
 // The header, node words and compressed pieces of both versions remain readable.
 fn can_read(format: u64) -> bool {
-    matches!(format, 0x4C56_5758_0008 | 0x4C56_5758_0009 | FORMAT)
+    matches!(format, 0x4C56_5758_0008 | INLINE_FORMAT | FORMAT)
 }
 
 /// Files kept per kind of tree: the last sets of build parameters used.
@@ -104,7 +110,7 @@ pub fn save(world: &World, path: &Path, key: u64) -> Result<u64> {
     let mut f = std::io::BufWriter::new(file);
     let w64 = |f: &mut std::io::BufWriter<std::fs::File>, v: u64| f.write_all(&v.to_le_bytes());
     for v in [
-        FORMAT,
+        storage_format(world.material_pairs),
         key,
         world.root_size_vox,
         world.nodes.len() as u64,
@@ -204,7 +210,8 @@ pub fn load(path: &Path, key: u64) -> Result<World> {
     let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
     file.read_to_end(&mut bytes)?;
     let mut c = Cursor { bytes: &bytes, at: 0 };
-    anyhow::ensure!(can_read(c.u64()?), "not a world cache of this layout");
+    let format = c.u64()?;
+    anyhow::ensure!(can_read(format), "not a world cache of this layout");
     anyhow::ensure!(c.u64()? == key, "another world's cache");
     let root_size_vox = c.u64()?;
     let n_nodes = c.u64()? as usize;
@@ -269,6 +276,7 @@ pub fn load(path: &Path, key: u64) -> Result<World> {
     // (read: among the last used)
     let _ = file.set_modified(std::time::SystemTime::now());
     Ok(World {
+        material_pairs: format == FORMAT,
         nodes,
         materials_packed,
         normals_packed,
@@ -283,10 +291,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_load_preserves_the_stored_material_layout() {
+        let directory = std::env::temp_dir().join(format!("lv-cache-pair-leaf-{}", std::process::id()));
+        let file = directory.join("near_2.lvw");
+        let mut world = World {
+            material_pairs: true,
+            nodes: vec![GpuNode {
+                mask: [255, 0], base: 1,
+                meta: crate::world::META_LEAF | crate::world::META_MATERIAL_PAIR,
+            }],
+            materials_packed: vec![0, u32::from_le_bytes([241, 9, 0b0101_0101, 0])],
+            normals_packed: vec![0], material_count: 8, root_size_vox: 4, prefabs: None,
+        };
+        save(&world, &file, 2).unwrap();
+        let loaded = load(&file, 2).unwrap();
+        assert!(loaded.material_pairs);
+        let bytes = bytemuck::cast_slice(&loaded.materials_packed);
+        assert_eq!(loaded.nodes[0].leaf_material(bytes, 0), 9);
+        assert_eq!(loaded.nodes[0].leaf_material(bytes, 7), 241);
+        world.nodes[0].meta = crate::world::META_LEAF;
+        world.nodes[0].base = 0;
+        world.material_pairs = false;
+        save(&world, &file, 3).unwrap();
+        assert!(!load(&file, 3).unwrap().material_pairs);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn reads_a_v8_packed_leaf_by_its_original_key() {
         let directory = std::env::temp_dir().join(format!("lv-cache-v8-leaf-{}", std::process::id()));
         let file = directory.join("near_1.lvw");
         let world = World {
+            material_pairs: false,
             nodes: vec![GpuNode { mask: [3, 0], base: 0, meta: crate::world::META_LEAF }],
             materials_packed: vec![0x0000_ba22], normals_packed: vec![0],
             material_count: 2, root_size_vox: 4, prefabs: None,

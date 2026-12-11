@@ -32,6 +32,13 @@ pub const META_INLINE_MATERIAL: u32 = 1 << 28;
 /// Four bytes encode the palette and occupancy-rank choices for sixteen cells.
 pub const META_MATERIAL_PAIR: u32 = 1 << 29;
 
+/// Opt-in storage format for memory-constrained worlds. Immutable for one process
+/// so initial builds, background refinements and edit packets agree on the layout.
+pub fn material_pairs_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LV_MATERIAL_PAIRS").as_deref() == Ok("1"));
+    *ENABLED
+}
 
 /// Bytes in the material buffer owned by this leaf. Inline leaves use none.
 pub fn leaf_bytes(mask: u64, meta: u32) -> usize {
@@ -92,6 +99,8 @@ impl GpuNode {
 }
 
 pub struct World {
+    /// The material pool can contain two-material leaves.
+    pub material_pairs: bool,
     pub nodes: Vec<GpuNode>,
     /// Material bytes packed 4 per u32 (little-endian).
     pub materials_packed: Vec<u32>,
@@ -491,7 +500,7 @@ pub(crate) fn sample_cut(
     } else {
         None
     };
-    let pair = sway_mask == 0 && inline.is_none() && pack_material_pair(&mut compact);
+    let pair = sway_mask == 0 && inline.is_none() && material_pairs_enabled() && pack_material_pair(&mut compact);
     Some(BNode::Leaf {
         mask,
         inline,
@@ -1251,6 +1260,7 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
         normals_packed[i / 2] |= (nrm as u32) << ((i % 2) * 16);
     }
     Ok(World {
+        material_pairs: material_pairs_enabled(),
         nodes,
         materials_packed,
         normals_packed,
@@ -1422,6 +1432,7 @@ impl World {
 /// Append `far` into `near`'s buffers, rebasing node/material indices.
 /// Returns the far tree's root node index in the combined arrays.
 pub fn append_world(near: &mut World, far: &World) -> u32 {
+    near.material_pairs |= far.material_pairs;
     // normals pack 2 per u32 by node index: keep the far block word-aligned
     if near.nodes.len() % 2 == 1 {
         near.nodes.push(GpuNode {

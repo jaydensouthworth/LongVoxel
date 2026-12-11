@@ -188,6 +188,7 @@ mod tests {
     #[test]
     fn capacity_keeps_both_initial_arrays_and_fits_every_intermediate_budget() {
         let world = World {
+            material_pairs: false,
             nodes: vec![
                 voxel_engine::world::GpuNode {
                     mask: [0; 2],

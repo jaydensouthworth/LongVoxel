@@ -341,7 +341,7 @@ fn a_painted_face_survives_streaming_and_remerges_when_repainted() -> anyhow::Re
                 assert_eq!(edge, 1);
                 assert_eq!(mask.count_ones(), 48);
                 assert_eq!(n.has_direct_material(), direct);
-                assert_eq!(n.meta & voxel_engine::world::META_MATERIAL_PAIR != 0, !direct);
+                assert_eq!(n.meta & voxel_engine::world::META_MATERIAL_PAIR != 0, !direct && voxel_engine::world::material_pairs_enabled());
                 let received = n.leaf_material(&mirror.mats, rank);
                 assert_eq!(received, if direct { stone } else { oak });
                 break;

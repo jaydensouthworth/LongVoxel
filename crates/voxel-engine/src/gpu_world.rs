@@ -12,6 +12,8 @@ use gpu_allocator::MemoryLocation;
 pub const UPLOAD_SEGMENT: u64 = 8 << 20;
 
 pub struct GpuWorld {
+    /// Includes the layouts the streamer may introduce after the first upload.
+    pub material_pairs: bool,
     pub nodes: Buffer,
     pub mats: Buffer,
     pub normals: Buffer,
@@ -75,7 +77,8 @@ impl GpuWorld {
             "GPU world buffers: {} node records, {} material bytes, {} normal bytes uploaded; {} node slots, {} material bytes reserved",
             world.nodes.len(), material_bytes, world.normals_packed.len() * 4, node_cap, mat_cap
         );
-        Ok(Self { nodes, mats, normals, staging, node_cap, mat_cap })
+        let material_pairs = world.material_pairs || crate::world::material_pairs_enabled();
+        Ok(Self { nodes, mats, normals, staging, node_cap, mat_cap, material_pairs })
     }
 
     pub fn bytes(&self) -> u64 {

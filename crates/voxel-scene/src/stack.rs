@@ -780,7 +780,10 @@ impl Stack {
             stage.entities[at].parts.entry(kind).set(field, value);
         }
         stage.check(reg, &self.built)?;
-        let storage = [voxel_engine::cache::FORMAT, voxel_engine::cache::engine_fingerprint()];
+        let storage = [
+            voxel_engine::cache::storage_format(voxel_engine::world::material_pairs_enabled()),
+            voxel_engine::cache::engine_fingerprint(),
+        ];
         stage.procedural_hash = stage.what_decides_voxels(reg, self.built.materials.as_ref(), storage)?;
         Ok(stage)
     }
