@@ -46,9 +46,9 @@ impl App {
             .as_ref()
             .context("graphics settings need an open window")?;
         anyhow::ensure!(
-            editor::supports_format(swap.format),
+            editor::supports_format(swap.surface.format),
             "unsupported graphics menu format {:?}",
-            swap.format
+            swap.surface.format
         );
         self.editor
             .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
@@ -61,7 +61,7 @@ impl App {
         self.editor.show_graphics(
             self.cfg.display.settings,
             self.locked,
-            actual_mode(swap.present_mode),
+            actual_mode(swap.surface.present_mode),
         );
         self.set_locked(false);
         Ok(())

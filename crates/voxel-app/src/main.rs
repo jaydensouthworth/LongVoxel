@@ -3507,6 +3507,7 @@ fn main() -> Result<()> {
     // shown - the scene's, or none with `--no-effects`)
     let scene_wind = Vec3::from(voxel_scene::sim::gas_wind(effects.wind.as_ref()));
 
+    let event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
     let mut gpu = Gpu::new(args.view)?;
 
     // The world goes to the GPU with room for the streamer to work in; the
@@ -3611,7 +3612,7 @@ fn main() -> Result<()> {
             }
         }
         let result = viewer::run(
-            gpu,
+            event_loop.expect("interactive event loop"), gpu,
             gpu_world,
             live,
             viewer::ViewerConfig {
