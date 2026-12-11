@@ -383,7 +383,19 @@ fn experiment_knob() -> f32 {
 }
 
 impl TraceRenderer {
+    /// A renderer that can bind worlds of any supported material layout.
     pub fn new(gpu: &mut Gpu, width: u32, height: u32) -> Result<Self> {
+        Self::with_material_pairs(gpu, width, height, true)
+    }
+
+    /// Specialize terrain pipelines for this world's upload and streaming layout.
+    /// A raw-only renderer must be recreated before binding a compact world.
+    pub fn for_world(gpu: &mut Gpu, width: u32, height: u32, world: &crate::gpu_world::GpuWorld) -> Result<Self> {
+        Self::with_material_pairs(gpu, width, height, world.material_pairs)
+    }
+
+    pub(crate) fn with_material_pairs(gpu: &mut Gpu, width: u32, height: u32, material_pairs: bool) -> Result<Self> {
+        log::debug!("terrain pipelines: two-material leaves {material_pairs}");
         unsafe {
             // (sampled: the resolve pass reads its history through a filter)
             let color_usage = vk::ImageUsageFlags::STORAGE
@@ -821,7 +833,7 @@ impl TraceRenderer {
             let make_pipeline = |gpu: &Gpu, spv: &[u8], wg: (u32, u32)| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(spv)?;
                 let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-                let spec_data: [u32; 2] = [wg.0, wg.1];
+                let spec_data = [wg.0, wg.1, u32::from(material_pairs)];
                 let spec_entries = [
                     vk::SpecializationMapEntry::default()
                         .constant_id(0)
@@ -831,6 +843,7 @@ impl TraceRenderer {
                         .constant_id(1)
                         .offset(4)
                         .size(4),
+                    vk::SpecializationMapEntry::default().constant_id(7).offset(8).size(4),
                 ];
                 let spec_info = vk::SpecializationInfo::default()
                     .map_entries(&spec_entries)

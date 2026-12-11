@@ -3719,7 +3719,7 @@ fn main() -> Result<()> {
     live.animation.actors = animations;
     live.animation.time_override = args.animation_time;
 
-    let mut renderer = HeadlessRenderer::new(&mut gpu, args.width, args.height)?;
+    let mut renderer = HeadlessRenderer::for_world(&mut gpu, args.width, args.height, &gpu_world)?;
     renderer.sheet_material = sheet_liquid;
     renderer.inner.bind_world(
         &gpu,
@@ -4015,7 +4015,7 @@ fn main() -> Result<()> {
         renderer.destroy(&mut gpu);
         let mut scene = scene;
         let mut renderer_for = |gpu: &mut Gpu, width, height| -> Result<HeadlessRenderer> {
-            let mut renderer = HeadlessRenderer::new(gpu, width, height)?;
+            let mut renderer = HeadlessRenderer::for_world(gpu, width, height, &gpu_world)?;
             renderer.inner.bind_world(gpu, &gpu_world.nodes, &gpu_world.mats, &gpu_world.normals, world_info);
             if let Err(error) = renderer.inner.set_materials(gpu, &registry) {
                 renderer.destroy(gpu);

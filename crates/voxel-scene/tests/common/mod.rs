@@ -25,10 +25,8 @@ pub fn material(built: &Built, tree: usize, metres: [f64; 3]) -> Option<u8> {
         }
         let slot = (node.base + (mask & (bit - 1)).count_ones()) as usize;
         if node.meta & META_LEAF != 0 {
-            if node.has_direct_material() {
-                return Some(node.base as u8);
-            }
-            return Some((built.world.materials_packed[slot / 4] >> (8 * (slot % 4))) as u8);
+            let bytes = bytemuck::cast_slice(&built.world.materials_packed);
+            return Some(node.leaf_material(bytes, (mask & (bit - 1)).count_ones()));
         }
         index = slot;
         local = local.map(|v| v % size);

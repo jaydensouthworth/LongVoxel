@@ -176,6 +176,7 @@ mod tests {
 
     fn world(marker: u32) -> World {
         World {
+            material_pairs: false,
             nodes: vec![
                 GpuNode {
                     mask: [marker, marker],

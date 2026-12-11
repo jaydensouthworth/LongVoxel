@@ -230,12 +230,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.clear = (node.meta & META_CLEAR) != 0u;
                 if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
             } else if (isLeaf) {
-                uint mi = node.base + popBelow(node.mask, bit);
+                uint rank = popBelow(node.mask, bit);
 #ifdef SVO_WALK_SWAY
                 // (its materials are in the order of the leaf as stored)
-                if ((node.meta & META_SWAYED) != 0u) mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
+                if ((node.meta & META_SWAYED) != 0u) rank = popBelow(readNode(nodeIdx).mask, bit);
 #endif
-                h.matId = leafMaterial(node.base, node.meta, mi);
+                h.matId = leafMaterial(node.base, node.meta, rank);
                 uint fl = materials[h.matId].flags;
                 h.color = materials[h.matId].albedo;
                 h.foliage = (fl & MAT_FOLIAGE) != 0u;

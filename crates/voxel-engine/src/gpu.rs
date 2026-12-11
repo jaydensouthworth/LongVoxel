@@ -746,6 +746,7 @@ mod tests {
     fn failed_world_construction_releases_buffers_for_the_next_upload() -> Result<()> {
         let mut gpu = Gpu::new(false)?;
         let mut world = World {
+            material_pairs: false,
             nodes: vec![GpuNode { mask: [0; 2], base: 0, meta: 0 }],
             materials_packed: vec![0], normals_packed: vec![0; 2],
             root_size_vox: 4, material_count: 0, prefabs: None,

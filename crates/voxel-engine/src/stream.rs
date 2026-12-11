@@ -4065,10 +4065,10 @@ impl Worker {
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: u32::from(material),
-                    meta: crate::world::leaf_meta(avg, class, false, Some(material)),
+                    meta: crate::world::leaf_meta(avg, class, false, Some(material), false),
                 };
             }
-            BNode::Leaf { mask, mats, avg, class, sway, .. } => {
+            BNode::Leaf { mask, mut mats, avg, class, sway, pair, .. } => {
                 let off = match mats_at {
                     Some(off) => off,
                     None => {
@@ -4082,8 +4082,9 @@ impl Worker {
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: off,
-                    meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
+                    meta: crate::world::leaf_meta(avg, class, sway, None, pair),
                 };
+                crate::world::align_leaf_payload(&mut mats, off, pair);
                 writes.push(Write {
                     target: Target::Mats,
                     offset: off as u64,
@@ -4914,7 +4915,7 @@ mod shift_tests {
                     if n.has_direct_material() {
                         vec![n.base as u8]
                     } else {
-                        d.mats[n.base as usize..n.base as usize + len].to_vec()
+                        n.leaf_payload(&d.mats).to_vec()
                     }
                 } else {
                     vec![n.base as u8]

@@ -3,7 +3,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 use voxel_engine::stream::StreamInit;
-use voxel_engine::world::{leaf_bytes, GpuNode, META_LEAF};
+use voxel_engine::world::{GpuNode, META_LEAF};
 use voxel_scene::{IdText, Layer, OpenOptions, Overrides, Registry, Scene, Stack};
 
 fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<u8> {
@@ -18,9 +18,7 @@ fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<
         if n.has_direct_material() {
             out.extend(n.base.to_le_bytes());
         } else if n.meta & META_LEAF != 0 {
-            out.extend_from_slice(
-                &mats[n.base as usize..n.base as usize + leaf_bytes(bits, n.meta)],
-            );
+            out.extend_from_slice(n.leaf_payload(mats));
         } else {
             pending.extend((n.base..n.base + bits.count_ones()).rev());
         }
@@ -343,7 +341,8 @@ fn a_painted_face_survives_streaming_and_remerges_when_repainted() -> anyhow::Re
                 assert_eq!(edge, 1);
                 assert_eq!(mask.count_ones(), 48);
                 assert_eq!(n.has_direct_material(), direct);
-                let received = if direct { n.base as u8 } else { mirror.mats[(n.base + rank) as usize] };
+                assert_eq!(n.meta & voxel_engine::world::META_MATERIAL_PAIR != 0, !direct && voxel_engine::world::material_pairs_enabled());
+                let received = n.leaf_material(&mirror.mats, rank);
                 assert_eq!(received, if direct { stone } else { oak });
                 break;
             }

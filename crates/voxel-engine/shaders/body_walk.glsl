@@ -99,7 +99,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                             if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
                                 mat = cbase;
                             } else {
-                                mat = (mats[cbase >> 2] >> ((cbase & 3u) * 8u)) & 0xFFu;
+                                mat = leafMaterial(cbase, cmeta, 0u);
                             }
                             if (acceptBodyVoxel(mat, opaqueOnly)) return true;
                         }
@@ -118,8 +118,8 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                                 if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
                                     mat = cbase;
                                 } else {
-                                    uint mi = cbase + popBelow(cm, vb);
-                                    mat = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                                    uint rank = popBelow(cm, vb);
+                                    mat = leafMaterial(cbase, cmeta, rank);
                                 }
                                 if (acceptBodyVoxel(mat, opaqueOnly)) return true;
                             }

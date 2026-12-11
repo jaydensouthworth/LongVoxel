@@ -144,7 +144,16 @@ fn overlay(
 
 impl HeadlessRenderer {
     pub fn new(gpu: &mut Gpu, width: u32, height: u32) -> Result<Self> {
-        let inner = TraceRenderer::new(gpu, width, height)?;
+        Self::with_material_pairs(gpu, width, height, true)
+    }
+
+    /// Specialize for the material layout of the world bound to this renderer.
+    pub fn for_world(gpu: &mut Gpu, width: u32, height: u32, world: &crate::gpu_world::GpuWorld) -> Result<Self> {
+        Self::with_material_pairs(gpu, width, height, world.material_pairs)
+    }
+
+    fn with_material_pairs(gpu: &mut Gpu, width: u32, height: u32, material_pairs: bool) -> Result<Self> {
+        let inner = TraceRenderer::with_material_pairs(gpu, width, height, material_pairs)?;
         let readback = gpu.create_buffer(
             "hl-readback",
             (width as u64) * (height as u64) * 8,
