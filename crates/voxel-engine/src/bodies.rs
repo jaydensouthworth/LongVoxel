@@ -85,6 +85,7 @@ pub struct BodyRenderer {
     bounds: bounds::Bounds,
     bounds_buffer: Buffer,
     bounds_count: [u32; 2],
+    bounds_root: [Option<([f32; 3], [f32; 3])>; 2],
     reflected_shade: LightingPipelines,
     point_lights: [bool; 2],
     /// The world's prefabs, for bodies that are one (body_common.glsl).
@@ -346,6 +347,7 @@ impl BodyRenderer {
                 bounds: bounds::Bounds::default(),
                 bounds_buffer,
                 bounds_count: [0; 2],
+                bounds_root: [None; 2],
                 reflected_shade,
                 point_lights: [true; 2],
                 layout,
@@ -523,6 +525,7 @@ impl BodyRenderer {
 
         let nodes = self.bounds.build(&bodies[..count]);
         self.bounds_count[parity] = nodes.len() as u32;
+        self.bounds_root[parity] = nodes.first().map(|n| (n.lo, n.hi));
         if !nodes.is_empty() {
             let start = parity * bounds::CAPACITY * size_of::<bounds::Node>();
             let bytes = bytemuck::cast_slice(nodes);
@@ -570,6 +573,13 @@ impl BodyRenderer {
             self.relit[parity] = 0;
         }
         count as u32
+    }
+
+    pub(crate) fn reaches_lamps(&self, parity: usize, camera: glam::DVec3, lights: &crate::local_light::LightTree) -> bool {
+        self.bounds_root[parity].is_some_and(|(lo, hi)| {
+            let world = |p: [f32; 3]| (camera + glam::Vec3::from(p).as_dvec3()).to_array();
+            lights.reaches(world(lo), world(hi))
+        })
     }
 
     pub(crate) fn has_bounds(&self, parity: usize) -> bool {

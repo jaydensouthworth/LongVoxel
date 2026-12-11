@@ -4,10 +4,9 @@ struct LightNode { vec4 a; vec4 b; };
 layout(std430, binding = 39) readonly buffer LocalLights { LightNode lamps[]; };
 
 #ifdef BODY_POINT_SHADOWS
-vec3 sampleBodyLocalLights(vec3 surface, vec3 n, bool foliage, vec3 bodyOrigin, uint skipBody) {
-    const bool farTree = false;
-    const float cell = 1.;
-    vec3 faceNormal = n;
+vec3 sampleBodyLocalTerms(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool farTree,
+                          bool foliage, vec3 bodyOrigin, uint skipBody, bool measureBlocked, out vec3 blocked) {
+    blocked = vec3(0);
 #else
 vec3 sampleLocalLights(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool farTree, bool foliage) {
 #endif
@@ -31,7 +30,8 @@ vec3 sampleLocalLights(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool f
         float diffuse = foliage ? clamp((cosine + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-cosine, 0.0) : max(cosine, 0.0);
         if (diffuse <= 0.0) continue;
 #ifdef BODY_POINT_SHADOWS
-        if (bodyBlocksPointLight(bodyOrigin, node.a.xyz - pc.pos.xyz, skipBody)) continue;
+        bool caster = bodyBlocksPointLight(bodyOrigin, node.a.xyz - pc.pos.xyz, skipBody);
+        if (caster && !measureBlocked) continue;
 #endif
         vec3 bias = (foliage ? dir : faceNormal) * (max(cell, 1.0) * 0.501);
         vec3 ray = toLight / voxelM - bias;
@@ -57,7 +57,19 @@ vec3 sampleLocalLights(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool f
             }
         }
         float window = max(1.0 - d2 / radius2, 0.0);
-        result += node.b.rgb * (visible * diffuse * window * window / max(d2, 0.0625));
+        vec3 energy = node.b.rgb * (visible * diffuse * window * window / max(d2, 0.0625));
+#ifdef BODY_POINT_SHADOWS
+        if (caster) blocked += energy;
+        else
+#endif
+        result += energy;
     }
     return result;
 }
+
+#ifdef BODY_POINT_SHADOWS
+vec3 sampleBodyLocalLights(vec3 surface, vec3 n, bool foliage, vec3 bodyOrigin, uint skipBody) {
+    vec3 ignored;
+    return sampleBodyLocalTerms(surface, n, n, 1., false, foliage, bodyOrigin, skipBody, false, ignored);
+}
+#endif

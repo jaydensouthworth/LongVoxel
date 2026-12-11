@@ -191,11 +191,14 @@ void main() {
         vec3 incoming = sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric);
         if (pc.localLights.z != 0u) {
             vec3 dir = normalize(shading + sphere);
+            vec3 indirect = vec3(0);
             if (volumetric || dot(dir, geometric) > 0.) {
                 vec3 bias = (volumetric ? dir : geometric) * (max(cs, 1.) * 0.501);
-                incoming += sampleEmission(r.posS.xyz + bias, dir, farTree);
+                indirect = sampleEmission(r.posS.xyz + bias, dir, farTree);
             }
-            incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming, w);
+            incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, w);
+            if (pc.localLights.x != 0u)
+                lcEmission[r.slot] = localPack(mix(localUnpack(lcEmission[r.slot]), indirect, w));
         }
         LC_LOCAL(r.slot) = localPack(incoming);
     }

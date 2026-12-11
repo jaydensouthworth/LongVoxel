@@ -18,8 +18,10 @@
 // a fifth of the trace pass at rest.)
 
 #ifdef LC_READONLY
+layout(std430, binding = 40) readonly buffer EmissionCache { uint lcEmission[]; };
 layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
 #else
+layout(std430, binding = 40) buffer EmissionCache { uint lcEmission[]; };
 layout(std430, binding = 10) buffer LightCache { uint lc[]; };
 #endif
 // a slot's key, and the two words of its value
@@ -71,6 +73,11 @@ uint lcAge(uint y, uint slot) {
 }
 
 #ifndef LC_READONLY
+void lcSeedLocal(uint slot, uint parent) {
+    if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(parent);
+    if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[slot] = lcEmission[parent];
+}
+
 // Look a texel up without creating it.
 uint lcFind(ivec3 q, uint tag) {
     uint bucket, fp;
@@ -100,6 +107,7 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
         if (prev == k) {
             LC_X(base + i) = 0u;
             if (usesLocalIrradiance()) LC_LOCAL(base + i) = 0u;
+            if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[base + i] = 0u;
             LC_Y(base + i) = lcStamp(base + i) << 8;
             claimed = true;
             return base + i;

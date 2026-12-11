@@ -752,7 +752,7 @@ void main() {
                     uvec2 pv = lcValue(ps);
                     if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                         LC_X(slot) = pv.x;
-                        if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(ps);
+                        lcSeedLocal(slot, ps);
                         LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                         seeded = true;
                     }

@@ -54,7 +54,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
     uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
     vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
-    uvec4 localLights; // BVH node count, cache generation, emissive materials present
+    uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }
@@ -322,7 +322,8 @@ bool isTraced(uvec2 pix) {
 //           nearly level; 0 of all water in the tree): GBUF_DIM
 //   [21:12] transparent matter in front of the surface: 0 for none, else
 //           1 + 64 * log2(1 + how far the ray went through it, voxels)
-//   [29:22] ... and its material
+//   [30:22] on opaque terrain, face, log4(cell size), tree and lighting normal mode for body-to-lamp rays
+//   [29:22] on transparent matter, its material
 //   [30]    ... entered through a face that looks up (it mirrors the sky)
 //   [31]    the third word is the pixel's lighting itself (sun visibility
 //           | sky visibility << 16) rather than its lighting-cache slot
