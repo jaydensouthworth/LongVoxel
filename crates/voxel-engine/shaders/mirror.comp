@@ -160,7 +160,8 @@ void main() {
         float farS = pc.farAt.w;
         vec3 roF = roR / farScale + pc.farAt.xyz;
         vec3 rdz = mix(r, vec3(1e-7), lessThan(abs(r), vec3(1e-7)));
-        vec3 tB = max((vec3(0.0) - roR) / rdz, (vec3(pc.misc.y) - roR) / rdz);
+        vec3 rootLow = vec3(pc.nearRoot.xyz);
+        vec3 tB = max((rootLow - roR) / rdz, (rootLow + vec3(pc.misc.y) - roR) / rdz);
         float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
         float tCont = max(min(min(tExit, tHand), max(tTop, 0.0)), from) / farScale;
         float tTopF = r.y > 1e-6 ? (pc.tops.y - roF.y) / r.y : 1e30;

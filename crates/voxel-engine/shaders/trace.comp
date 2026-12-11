@@ -343,7 +343,8 @@ void main() {
         // continue where the near trace stopped: its box exit, the
         // footprint handoff or the top of its content, whichever came first
         vec3 rdz = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
-        vec3 tB = max((vec3(0.0) - ro) / rdz, (vec3(pc.misc.y) - ro) / rdz);
+        vec3 rootLow = vec3(pc.nearRoot.xyz);
+        vec3 tB = max((rootLow - ro) / rdz, (rootLow + vec3(pc.misc.y) - ro) / rdz);
         float tExit = max(min(min(tB.x, tB.y), tB.z), 0.0);
         float tCont = farOnly
             ? 0.0
@@ -443,7 +444,8 @@ void main() {
     if (hit.valid && hit.cellSize >= 4.0 && hit.cellSize > hit.t * lodK * 0.7) {
         uint lv = uint(findMSB(uint(hit.cellSize)));
         if ((lv & 1u) == 0u) {
-            uvec3 c = uvec3(hit.cellPos) >> lv;
+            ivec3 local = ivec3(hit.cellPos) - (tree == 0u ? pc.nearRoot.xyz : ivec3(0));
+            uvec3 c = uvec3(local) >> lv;
             uint w0 = c.x | (c.y << 18);
             uint w1 = (c.y >> 14) | (c.z << 4) | (lv << 22) | (tree << 27) | 0x80000000u;
             uint slot = (pcgHash(w0 ^ pcgHash(w1)) & (SEEN_SLOTS - 1u)) * 2u;

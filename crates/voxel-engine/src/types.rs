@@ -14,7 +14,7 @@ use glam::{DVec3, Mat3, Vec3};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameParams {
-    /// xyz = the camera, metres from the detailed tree's corner; w = how
+    /// xyz = the camera, metres from the near drawing origin; w = how
     /// high it is over the world's datum (m): what the air is thinned by
     pub pos: [f32; 4],
     pub right: [f32; 4],
@@ -95,16 +95,15 @@ pub struct FrameParams {
     pub gas_inner_hi: [[f32; 4]; 8],
     pub sheet_n: [f32; 4],
     pub sheet_map: [f32; 4],
-    /// The far tree, for a ray that goes on into it: xyz = where the
-    /// detailed tree's corner stands in it (far units), w = its root's
-    /// size (far units).
+    /// Near drawing origin in the far tree (xyz), and far root size (w),
+    /// both in far-tree units.
     pub far_at: [f32; 4],
-    /// Where each tree's window stands in the world: xyz = its corner, in
-    /// its own units, in 32 bits (`corner::wrapped`). `[0]` the detailed
-    /// tree, `[1]` the far one.
+    /// Where the detailed tree starts in drawing coordinates (whole voxels).
+    pub near_root: [i32; 4],
+    /// World origins of drawing coordinates in near and far units.
     pub corner: [[i32; 4]; 2],
     /// The tint that drifts over metres (svo.glsl, `valueNoise2`), for a
-    /// place said from each tree's corner: xy = what to add to it in the
+    /// position relative to either drawing origin: xy = what to add to it in the
     /// lattice of 9 m, zw = in the lattice of 47 m (that lattice's own
     /// 31.7 with it) ...
     pub drift: [[f32; 4]; 2],

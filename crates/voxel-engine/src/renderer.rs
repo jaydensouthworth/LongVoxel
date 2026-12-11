@@ -1249,26 +1249,10 @@ impl TraceRenderer {
         }
     }
 
-    /// A tree's corner in metres of the world (`tree`: 0 the detailed
-    /// tree, 1 the far one), for corners as `self.corners` has them.
-    fn corner_m(&self, corners: &[[i64; 3]; 2], tree: usize) -> DVec3 {
-        let unit = if tree == 0 { 1.0 } else { self.world.far[2].max(1.0) as f64 } * crate::VOXEL_SIZE_M as f64;
-        DVec3::from(corners[tree].map(|c| c as f64 * unit))
-    }
-
-    /// The camera of the frame about to be drawn, as the shaders are to
-    /// have it - where it is from the detailed tree's corner, in f32 -
-    /// with the frame before's said from the same corner, and the eye
-    /// that is in the world.
-    ///
-    /// A camera that has not been moved is drawn from the eye it was
-    /// drawn from, not from where it was told to be: the two are an f32's
-    /// step apart, and a window that has moved since has another step. A
-    /// shift is then nothing to a camera at rest when the step where the
-    /// window has come to is the same or finer, and a rounding of the
-    /// eye itself, once, when it is coarser - 2 mm at most on x and z.
-    fn eyes(&self, camera: &Camera, corners: &[[i64; 3]; 2]) -> ([[f32; 4]; 4], [[f32; 4]; 4], DVec3) {
-        let at = self.corner_m(corners, 0);
+    /// Current and previous poses in the same drawing coordinates, plus
+    /// the world position represented by the current floating-point eye.
+    fn eyes(&self, camera: &Camera, origin: [i64; 3]) -> ([[f32; 4]; 4], [[f32; 4]; 4], DVec3) {
+        let at = DVec3::from(origin.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
         let b = camera.basis();
         let basis = [b.x_axis.extend(0.0).to_array(), b.y_axis.extend(0.0).to_array(), b.z_axis.extend(0.0).to_array()];
         let target = match self.last {
@@ -1302,7 +1286,8 @@ impl TraceRenderer {
                 *mine = *c;
             }
         }
-        self.eyes(camera, &corners).2
+        let origin = corner::draw_origin(camera.pos, corners[0], self.world.root_size_vox as i64);
+        self.eyes(camera, origin).2
     }
 
     /// Take with the streamer's packets what goes with their bytes: to be
@@ -1401,13 +1386,12 @@ impl TraceRenderer {
         self.seen_corners = [self.corners; 2];
     }
 
-    fn frame_params(&self, setup: &FrameSetup, ts: bool, cam: [[f32; 4]; 4], prev: [[f32; 4]; 4]) -> FrameParams {
-        // (the detailed tree's corner, and the far one's: metres, voxels)
-        let (near_m, far_m) = (self.corner_m(&self.corners, 0), self.corner_m(&self.corners, 1));
-        let near_vox = self.corners[0];
+    fn frame_params(&self, setup: &FrameSetup, ts: bool, cam: [[f32; 4]; 4], prev: [[f32; 4]; 4], near_vox: [i64; 3]) -> FrameParams {
+        let near_m = DVec3::from(near_vox.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
         let far_scale = self.world.far[2].max(1.0) as f64;
+        let far_m = DVec3::from(self.corners[1].map(|v| v as f64 * far_scale * crate::VOXEL_SIZE_M as f64));
         let sky = sky_terms(&self.env, cam[0][3]);
-        // The wind's waves at the detailed tree's corner (corner.rs): the
+        // The wind's waves at the drawing origin (corner.rs): the
         // gust's and the swell's go into the phases the shaders have
         // always been handed, the tremble's beside them.
         let wind_k = self.wind.map(|w| std::f32::consts::TAU * crate::VOXEL_SIZE_M / w.gust_m.max(0.1));
@@ -1476,15 +1460,17 @@ impl TraceRenderer {
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {
-                // the detailed tree's corner in the far tree: each as
-                // far on as its own window has moved
+                // Origin of near drawing coordinates in far-tree units.
                 let o = self.world.far_origin;
-                let c = self.corners;
-                let at: [f64; 3] = std::array::from_fn(|a| c[0][a] as f64 / far_scale + o[a] - c[1][a] as f64);
+                let at: [f64; 3] = std::array::from_fn(|a| near_vox[a] as f64 / far_scale + o[a] - self.corners[1][a] as f64);
                 [at[0] as f32, at[1] as f32, at[2] as f32, self.world.far_size]
             },
-            corner: [0, 1].map(|t| {
-                let c = corner::wrapped(self.corners[t]);
+            near_root: {
+                let [x, y, z] = [0, 1, 2].map(|a| (self.corners[0][a] - near_vox[a]) as i32);
+                [x, y, z, 0]
+            },
+            corner: [near_vox, self.corners[1]].map(|origin| {
+                let c = corner::wrapped(origin);
                 [c[0], c[1], c[2], 0]
             }),
             drift: [drift_near.0, drift_far.0],
@@ -1526,7 +1512,7 @@ impl TraceRenderer {
             tops: [
                 // (in each tree, from its corner: the content is where
                 // it is, and a window that has moved up has it lower)
-                (self.tops[0] - self.corners[0][1]) as f32,
+                (self.tops[0] - near_vox[1]) as f32,
                 (self.tops[1] - self.corners[1][1]) as f32,
                 (glam::Vec3::from_slice(&cam[0][..3]) - glam::Vec3::from_slice(&prev[0][..3]))
                     .length()
@@ -1653,20 +1639,10 @@ impl TraceRenderer {
         if self.changed_at.take().is_some_and(|at| at < self.sight(setup)) {
             self.world_dirty = true;
         }
-        let (pose, prev_pose, eye) = self.eyes(&setup.camera, &self.corners);
-        // (A camera that was not moved, and is drawn from another eye
-        // than it was: its window has moved to where the eye it had is
-        // no f32 - `eyes`. The two frames' cameras are the same numbers
-        // from where the window stands now, and the picture is one at
-        // rest - whose depths are of an eye a step away, 2 mm at most.
-        // It is a camera that has just come to rest, again: the rays'
-        // starts are worked out anew, tile by tile, as they are when it
-        // stops (`rest_stage`), and the colours it has gathered stay.
-        // Drawn as a frame in motion instead - its history not to be
-        // trusted at all - it was a lake's mirror begun again: 0.95/255
-        // from the frame before in the mean and 3.1% of the picture
-        // beyond 8/255, for a step of a quarter of a millimetre, where
-        // frames at rest there are 0.03/255 and 0.002% apart.)
+        let origin = corner::draw_origin(setup.camera.pos, self.corners[0], self.world.root_size_vox as i64);
+        let (pose, prev_pose, eye) = self.eyes(&setup.camera, origin);
+        // A forced move to a distant, disjoint window can clamp the
+        // drawing origin. Recompute cached ray starts if the eye rounded.
         if self.last.is_some_and(|last| last.told == setup.camera.pos && last.eye != eye) {
             self.rest_frames = 0;
         }
@@ -1675,7 +1651,7 @@ impl TraceRenderer {
         let ts = self.temporal_start_active(setup);
         self.wet_frames += setup.eye_submerged as u64;
         self.unstarted_frames += !ts as u64;
-        let fp = self.frame_params(setup, ts, pose, prev_pose);
+        let fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo

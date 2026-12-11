@@ -38,8 +38,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
-    vec3 tA = (vec3(0.0) - ro) * invT;
-    vec3 tB = (vec3(S) - ro) * invT;
+    ivec3 rootLow = rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0);
+    vec3 tA = (vec3(rootLow) - ro) * invT;
+    vec3 tB = (vec3(rootLow) + vec3(S) - ro) * invT;
     vec3 tMin3 = min(tA, tB);
     vec3 tMax3 = max(tA, tB);
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
@@ -54,7 +55,8 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     // has one bit less after the point than ro, and the mirrored half of
     // the image would be drawn from a camera a millimetre or two off).
     vec3 roFloor = floor(ro);
-    ivec3 omI = mix(ivec3(roFloor), ivec3(S) - 1 - ivec3(roFloor), flip);
+    ivec3 localVoxel = ivec3(roFloor) - rootLow;
+    ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
     vec3 inv = 1.0 / dm;
@@ -207,7 +209,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             h.normal = vec3(0.0);
             h.normal[axis] = flip[axis] ? -1.0 : 1.0;
             h.cellSize = cV;
-            h.cellPos = mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
+            h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - cV, flip);
             h.normalIdx = nodeIdx;
             if (isHomog) {
                 h.matId = node.base;

@@ -1,10 +1,10 @@
 //! What a tree's corner is to whoever draws the tree.
 //!
 //! A tree is a window on a world that has no edge (window.rs): the
-//! streamer moves it in whole shift cells, and the shaders walk it in its
-//! own coordinates - the root's corner at zero, the camera an f32 a few
-//! tens of kilometres from it. A walk is right in those whatever the
-//! corner is. What is not, is everything a shader makes *of a place*: the
+//! streamer moves it in whole shift cells. The near walk keeps the
+//! floating-point eye relative to a drawing origin on the camera's grid
+//! and translates its integer voxel into the tree. The far walk draws
+//! from its own root. Both origins also locate world-space detail: the
 //! grain of a voxel and the key of a lighting texel (hashes of a cell),
 //! the tint that drifts over metres and the ripples of still water
 //! (lattices of noise), the wind's waves and the swash on a shore
@@ -110,6 +110,25 @@ pub fn wrapped(corner: [i64; 3]) -> [i32; 3] {
 /// is lost in the shift.
 pub fn cell_of_world(q: [i32; 3], corner: [i32; 3], level: u32) -> [i32; 3] {
     [0, 1, 2].map(|a| q[a].wrapping_add(corner[a] >> level))
+}
+
+/// Origin for the floating-point coordinates used to draw a frame. It
+/// follows the camera on a grid one root wide, independently of when the
+/// streamer slides a tree. A stationary camera therefore keeps the same
+/// subvoxel fraction on both sides of a shift. The nearest grid point
+/// can be 1.5 widths from a root containing the camera. Allow two widths
+/// before clamping, to keep even a distant fixed root representable.
+pub fn draw_origin(eye: DVec3, tree: [i64; 3], size_vox: i64) -> [i64; 3] {
+    if size_vox == 0 {
+        return tree;
+    }
+    let width_m = size_vox as f64 * crate::VOXEL_SIZE_M as f64;
+    let limit = size_vox.saturating_mul(2);
+    std::array::from_fn(|i| {
+        let nearest = (eye[i] / width_m).round() as i64;
+        nearest.saturating_mul(size_vox)
+            .clamp(tree[i].saturating_sub(limit), tree[i].saturating_add(limit))
+    })
 }
 
 /// The eye as the shaders have it, for a camera that is to be at
@@ -325,6 +344,53 @@ mod tests {
         let fine = DVec3::new(35_000.0 + 3.0 / 256.0, 60_000.0 + 1.0 / 256.0, 1.0 / 256.0);
         for corner in [DVec3::ZERO, DVec3::new(4096.0, 0.0, -4096.0), DVec3::new(-28672.0, 0.0, -61440.0)] {
             assert_eq!(window_eye(fine, corner).1, fine);
+        }
+    }
+
+    #[test]
+    fn owners_of_an_overlapping_voxel_draw_from_the_same_origin() {
+        let size = 1 << 20;
+        let shift = size / 16;
+        let width_m = size as f64 * crate::VOXEL_SIZE_M as f64;
+        for cell in -32..32 {
+            let low = cell * shift;
+            for fraction in [1.0 / 16.0, 0.5, 15.0 / 16.0] {
+                let eye_m = low as f64 * crate::VOXEL_SIZE_M as f64 + fraction * width_m;
+                let eye = DVec3::splat(eye_m);
+                let want = (eye_m / width_m).round() as i64 * size;
+                for by in [-shift, 0, shift] {
+                    assert_eq!(draw_origin(eye, [low + by; 3], size), [want; 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_moving_tree_preserves_the_eye_and_its_subvoxel_fraction() {
+        let size = 1 << 20;
+        let step = size / 16;
+        for eye in [
+            DVec3::new(30128.001953125, 1354.2227783203125, 30788.001953125),
+            DVec3::new(29781.7, 1153.8, 30121.2),
+            DVec3::new(-1_026_920.002, 1237.4, -29_688.003),
+        ] {
+            let width_m = size as f64 * crate::VOXEL_SIZE_M as f64;
+            let origin = eye.to_array().map(|m| (m / width_m).round() as i64 * size);
+            let render_at = DVec3::from(origin.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
+            let (seen, physical) = window_eye(eye, render_at);
+            for axis in 0..3 {
+                for by in [-step, step] {
+                    let mut tree = origin;
+                    tree[axis] += by;
+                    assert_eq!(draw_origin(eye, tree, size), origin);
+                    // The traversal receives one integer and one fraction.
+                    // Applying its root offset to the integer cannot round
+                    // any part of the fractional eye position.
+                    let vox = seen[axis] / crate::VOXEL_SIZE_M;
+                    let local = (vox.floor() as i64 - by) as f64 + (vox - vox.floor()) as f64;
+                    assert_eq!((tree[axis] as f64 + local) * crate::VOXEL_SIZE_M as f64, physical[axis]);
+                }
+            }
         }
     }
 }
