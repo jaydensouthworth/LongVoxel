@@ -31,6 +31,50 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
+    /// Zero skips the shader query, a positive value identifies the only possible
+    /// caster, and -1 selects the complete tree. Expanding the candidate boxes
+    /// by the receiver's bounds tests the entire receiver in one sunlight ray.
+    pub fn assign_sun_candidates(&self, instances: &mut [BodyInstance], sun: Option<Vec3>) {
+        for body in instances.iter_mut() {
+            body.spare[2] = 0.;
+        }
+        if self.leaves.len() <= 1 || sun.is_some_and(|dir| dir.y <= 0.) {
+            return;
+        }
+        let Some(sun) = sun else {
+            for leaf in &self.leaves {
+                instances[leaf.index as usize].spare[2] = -1.;
+            }
+            return;
+        };
+        let inv = Vec3::from_array(
+            sun.to_array()
+                .map(|d| if d == 0. { f32::MAX } else { d.recip() }),
+        );
+        for leaf in &self.leaves {
+            let mut i = 0;
+            let mut candidate = 0.;
+            while i < self.nodes.len() {
+                let node = self.nodes[i];
+                let a = (Vec3::from(node.lo) - leaf.hi) * inv;
+                let b = (Vec3::from(node.hi) - leaf.lo) * inv;
+                if a.max(b).min_element() < a.min(b).max_element().max(0.) {
+                    i = node.end as usize;
+                    continue;
+                }
+                i += 1;
+                if node.body != u32::MAX && node.body != leaf.index {
+                    if candidate != 0. {
+                        candidate = -1.;
+                        break;
+                    }
+                    candidate = (node.body + 1) as f32;
+                }
+            }
+            instances[leaf.index as usize].spare[2] = candidate;
+        }
+    }
+
     pub fn build(&mut self, bodies: &[BodyInstance]) -> &[Node] {
         self.leaves.clear();
         self.nodes.clear();
@@ -103,6 +147,84 @@ fn emit(leaves: &mut [Leaf], nodes: &mut Vec<Node>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sunlight_sweep_finds_only_other_bodies_up_sun() {
+        for x in [-204_800., 204_800.] {
+            let mut tree = Bounds {
+                models: vec![[8, 8, 8]],
+                ..Default::default()
+            };
+            let receiver = BodyInstance {
+                pos: [x, 0., 0.],
+                rot: Quat::IDENTITY.into(),
+                ..Default::default()
+            };
+            let mut bodies = [
+                receiver,
+                BodyInstance {
+                    pos: [x, 2., 0.],
+                    ..receiver
+                },
+                BodyInstance {
+                    pos: [x + 2., 2., 0.],
+                    ..receiver
+                },
+            ];
+            tree.build(&bodies);
+            tree.assign_sun_candidates(&mut bodies, Some(Vec3::Y));
+            assert_eq!(bodies.map(|b| b.spare[2]), [2., 0., 0.]);
+            tree.assign_sun_candidates(&mut bodies, Some(Vec3::new(1., 1., 0.).normalize()));
+            assert_eq!(bodies[0].spare[2], 3.);
+            bodies[2].pos = [x, 4., 0.];
+            tree.build(&bodies);
+            tree.assign_sun_candidates(&mut bodies, Some(Vec3::Y));
+            assert_eq!(bodies.map(|b| b.spare[2]), [-1., 3., 0.]);
+            tree.assign_sun_candidates(&mut bodies, Some(-Vec3::Y));
+            assert_eq!(bodies.map(|b| b.spare[2]), [0.; 3]);
+            tree.assign_sun_candidates(&mut bodies, None);
+            assert_eq!(bodies.map(|b| b.spare[2]), [-1.; 3]);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU timing"]
+    fn time_sun_candidate_selection() {
+        use std::{hint::black_box, time::Instant};
+        let sun = Vec3::new(-1., 1., 0.2).normalize();
+        for count in [1, 128, MAX_BODIES] {
+            let mut tree = Bounds {
+                models: vec![[12, 12, 12]],
+                ..Default::default()
+            };
+            let mut bodies: Vec<_> = (0..count)
+                .map(|i| BodyInstance {
+                    pos: [
+                        2.0 * (i % 64) as f32,
+                        (i % 7) as f32 * 0.5,
+                        (i / 64) as f32 * 1.75,
+                    ],
+                    rot: Quat::from_rotation_y(i as f32 * 0.07).into(),
+                    ..Default::default()
+                })
+                .collect();
+            tree.build(&bodies);
+            let mut us = Vec::new();
+            for i in 0..220 {
+                let start = Instant::now();
+                tree.assign_sun_candidates(black_box(&mut bodies), Some(sun));
+                if i >= 20 {
+                    us.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            us.sort_by(f64::total_cmp);
+            let queried = bodies.iter().filter(|b| b.spare[2] != 0.).count();
+            eprintln!(
+                "{count} bodies, {queried} potential receivers: CPU p50/p99 {:.2}/{:.2} us",
+                us[100], us[197]
+            );
+        }
+    }
 
     #[test]
     fn every_transformed_corner_and_body_survives_subtree_skips() {

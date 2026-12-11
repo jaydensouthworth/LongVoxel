@@ -65,6 +65,7 @@ pub struct BodyInstance {
     pub cut: [f32; 4],
     /// Nothing of its model lower than this (its own voxels) is there.
     pub below: f32,
+    /// Moving flag, nearby liquid flag, and a renderer-owned sunlight candidate.
     pub spare: [f32; 3],
 }
 
@@ -217,7 +218,7 @@ impl BodyRenderer {
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
 
-            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(24)];
+            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(32)];
             let layouts = [frame_layout, set_layout];
             let layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
@@ -429,6 +430,19 @@ impl BodyRenderer {
     /// The bodies of the frame of `parity`, seen from `cam` (metres): how
     /// many of them will be drawn (give it to `record`).
     pub fn upload(&mut self, parity: usize, cam: [f64; 3], bodies: &[BodyInstance]) -> u32 {
+        self.upload_with_sun(parity, cam, bodies, None)
+    }
+
+    /// Upload the frame's bodies using the renderer's sun direction to reject
+    /// bodies that cannot shadow one another. With no direction the shaders
+    /// query the full hierarchy using the actual frame uniform.
+    pub fn upload_with_sun(
+        &mut self,
+        parity: usize,
+        cam: [f64; 3],
+        bodies: &[BodyInstance],
+        sun: Option<glam::Vec3>,
+    ) -> u32 {
         // Nearest first (and, of more than there is room for, the
         // nearest): a body behind one drawn already has its pixels given
         // up before they are worked out (body.vert).
@@ -445,7 +459,9 @@ impl BodyRenderer {
         let size = std::mem::size_of::<BodyInstance>();
         let Some(out) = self.insts.mapped_slice_mut() else { return 0 };
         let first = parity * MAX_BODIES;
-        out[first * size..(first + count) * size].copy_from_slice(bytemuck::cast_slice(&bodies[..count]));
+        let instances: &mut [BodyInstance] =
+            bytemuck::cast_slice_mut(&mut out[first * size..(first + count) * size]);
+        instances.copy_from_slice(&bodies[..count]);
 
         let nodes = self.bounds.build(&bodies[..count]);
         self.bounds_count[parity] = nodes.len() as u32;
@@ -454,6 +470,8 @@ impl BodyRenderer {
             let bytes = bytemuck::cast_slice(nodes);
             self.bounds_buffer.mapped_slice_mut().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
         }
+
+        self.bounds.assign_sun_candidates(instances, sun);
 
         // whose light is worked out this frame: those that are not where
         // they were lit, then those lit longest ago
@@ -698,9 +716,10 @@ impl BodyRenderer {
                 if std::env::var_os(if mode == 1 { "LV_NO_BODY_SHADOWS" } else { "LV_NO_BODY_DRAW" }).is_some() {
                     continue; // (diagnostic)
                 }
-                let mut push = [0u8; 24];
+                let mut push = [0u8; 32];
                 push[..16].copy_from_slice(bytemuck::cast_slice(&pass));
-                push[16..20].copy_from_slice(&mode.to_ne_bytes());
+                let tree = [mode, (parity * bounds::CAPACITY) as u32, self.bounds_count[parity], first as u32];
+                push[16..].copy_from_slice(bytemuck::cast_slice(&tree));
                 d.cmd_push_constants(cb, self.layout, STAGES, 0, &push);
                 // (Shadows on the world of the nearest only - the list
                 // is nearest first: with five hundred pieces of ten
