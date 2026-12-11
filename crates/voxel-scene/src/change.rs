@@ -113,6 +113,7 @@ enum Was {
 /// stood among the rows about it, or - none - that it was not there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Restore {
+    session: Option<u64>,
     layer: usize,
     rows: Vec<(Slot, Option<(usize, Was)>)>,
 }
@@ -139,7 +140,7 @@ fn rows_between<T: PartialEq + Clone>(was: &Table<T>, is: &Table<T>, slot: impl 
 impl Restore {
     /// What makes a layer that is now `is` (and the layer that is no
     /// file's, `live_is`) what it `was`.
-    fn between(layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
+    fn between(session: Option<u64>, layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
         let mut rows = Vec::new();
         for (at, record) in was.entities.iter().enumerate() {
             if is.entities.iter().find(|r| r.id == record.id) != Some(record) {
@@ -161,7 +162,7 @@ impl Restore {
                 rows_between(was.get(kind).unwrap_or(&none), is.get(kind).unwrap_or(&none), slot, Was::Fields, &mut rows);
             }
         }
-        Restore { layer, rows }
+        Restore { session, layer, rows }
     }
 }
 
@@ -220,7 +221,10 @@ impl Scene {
         // (what was put back goes back where it came from, whichever
         // layer is being written to now)
         let layer = match &change {
-            Change::Restore(restore) => restore.layer,
+            Change::Restore(restore) => {
+                ensure!(restore.session == self.stack.session_id(), "this undo belongs to a different session");
+                restore.layer
+            }
             _ => self.stack.target(),
         };
         let was_dirty = self.stack.dirty().contains(&layer);
@@ -235,7 +239,7 @@ impl Scene {
             self.stack.set_dirty(layer, was_dirty);
             return Err(e);
         }
-        Ok(Change::Restore(Restore::between(layer, &was, &live_was, &self.stack.layers()[layer], &self.stack.live)))
+        Ok(Change::Restore(Restore::between(self.stack.session_id(), layer, &was, &live_was, &self.stack.layers()[layer], &self.stack.live)))
     }
 
     /// Is this entity one the layers have, as they now stand? (The

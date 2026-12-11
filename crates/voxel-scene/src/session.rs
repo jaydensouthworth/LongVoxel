@@ -1,0 +1,157 @@
+//! Editor preview and play sessions. A preview publishes authored bodies
+//! with the clock stopped. Play owns an additional row layer, voxel edits
+//! and a simulation that can be advanced by hand or by the real-time clock.
+
+use crate::{Change, Id, IdText, Record, Scene, Target};
+use anyhow::{ensure, Context, Result};
+use std::sync::Arc;
+use voxel_ecs::id::IdMint;
+use voxel_sim::runner::{SimHandle, Snapshot};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimMode {
+    None,
+    Paused,
+    Stepped,
+    Threaded,
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    handle: Option<SimHandle>,
+    mint: IdMint,
+    restore_preview: bool,
+}
+
+impl Scene {
+    /// Start play with the real-time clock. Tools can call
+    /// `session(SimMode::Stepped)` to start a deterministic run instead.
+    pub fn play(&mut self) -> Result<()> {
+        self.session(SimMode::Threaded)
+    }
+
+    /// Change the clock. A paused simulation in edit mode only publishes
+    /// poses. Starting a clock there opens a fresh play session first.
+    pub fn session(&mut self, mode: SimMode) -> Result<()> {
+        if mode == SimMode::None {
+            self.session_state.handle.take();
+            return Ok(());
+        }
+        if !self.stack.playing() && matches!(mode, SimMode::Threaded | SimMode::Stepped) {
+            if self.simulates() {
+                return self.play_with(mode, |_, _| Ok(()));
+            }
+            self.stack.begin_play()?;
+            self.begin_voxel_session();
+            self.session_state.mint = IdMint::new();
+        } else if let Some(handle) = &self.session_state.handle {
+            handle.set_paused(mode != SimMode::Threaded);
+        } else if self.simulates() {
+            self.start_simulation(mode, |_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Attach gameplay systems to a fresh play simulation before its first
+    /// step. The callback can return a tool bound to this session's voxels.
+    pub fn play_with<T>(
+        &mut self,
+        mode: SimMode,
+        prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(mode != SimMode::None, "play_with requires a simulation");
+        self.stack.begin_play()?;
+        self.begin_voxel_session();
+        let preview = self.session_state.handle.is_some();
+        match self.start_simulation(mode, prepare) {
+            Ok(value) => {
+                self.session_state.restore_preview = preview;
+                self.session_state.mint = IdMint::new();
+                Ok(value)
+            }
+            Err(error) => {
+                self.end_voxel_session();
+                self.stack.end_play()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn start_simulation<T>(&mut self, mode: SimMode, prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>) -> Result<T> {
+        let mut simulation = self.simulation()?;
+        let value = prepare(self, &mut simulation)?;
+        self.session_state.handle = Some(if mode == SimMode::Threaded {
+            SimHandle::spawn(simulation.sim)
+        } else {
+            SimHandle::spawn_paused(simulation.sim)
+        });
+        Ok(value)
+    }
+
+    /// Enqueue gameplay work on the simulation. The next manual step
+    /// includes every command queued before it.
+    pub fn act(&self, job: impl FnOnce(&mut crate::Entities) + Send + 'static) -> Result<()> {
+        ensure!(self.playing(), "gameplay commands require play");
+        self.session_state.handle.as_ref().context("the simulation is disabled")?.send(job);
+        Ok(())
+    }
+
+    pub fn playing(&self) -> bool {
+        self.stack.playing()
+    }
+
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.session_state.handle.as_ref().map(SimHandle::snapshot)
+    }
+
+    /// Tell a running simulation about a brush stroke or other direct
+    /// edit to its voxel source, before its next step or paused extract.
+    pub fn voxels_changed(&self, lo: [i64; 3], hi: [i64; 3]) {
+        if let Some(handle) = &self.session_state.handle {
+            let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
+            handle.send(move |world| edit.apply(world));
+        }
+    }
+
+    /// Take one fixed physics step, including any earlier edits, then
+    /// leave the clock stopped. An edit preview never steps authored voxels.
+    pub fn step_once(&self) -> Result<Arc<Snapshot>> {
+        ensure!(self.playing(), "start a stepped play session to advance the simulation");
+        self.session_state.handle.as_ref().context("the simulation is disabled")?.step_once()
+    }
+
+    /// Join the simulation before retiring its writable voxel layer.
+    /// Each returned inclusive voxel box needs a streamer rebuild.
+    pub fn stop(&mut self) -> Result<Vec<([i64; 3], [i64; 3])>> {
+        ensure!(self.playing(), "the scene is in edit mode");
+        self.session_state.handle.take();
+        let boxes = self.end_voxel_session();
+        self.stack.end_play()?;
+        self.restage()?;
+        if std::mem::take(&mut self.session_state.restore_preview) {
+            self.session(SimMode::Paused)?;
+        }
+        Ok(boxes)
+    }
+
+    /// Give a runtime entity a reproducible session ID. Its record is
+    /// visible to tools until it is despawned or the session stops.
+    pub fn spawn(&mut self, mut record: Record) -> Result<Id> {
+        ensure!(self.playing(), "spawning a runtime entity requires play");
+        let id = self.session_state.mint.mint();
+        record.id = IdText::of(id);
+        self.apply(Change::Add(record))?;
+        Ok(id)
+    }
+
+    /// An authored entity can be removed from play without deleting
+    /// the authored row. Session-created entities are removed outright.
+    pub fn despawn(&mut self, id: Id) -> Result<()> {
+        ensure!(self.playing(), "despawning a runtime entity requires play");
+        let name = self.id_text(id).context("no such scene entity")?.clone();
+        let own = self.stack.layers()[self.stack.target()].entities.iter().any(|r| r.id == name);
+        let change = if own { Change::Remove(name) } else { Change::SetOff { target: Target::Entity(name), off: true } };
+        self.apply(change)?;
+        Ok(())
+    }
+}

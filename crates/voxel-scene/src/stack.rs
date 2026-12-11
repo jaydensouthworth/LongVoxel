@@ -97,6 +97,10 @@ pub struct Stack {
     /// Over all of them, and no file's: what the running scene says.
     pub(crate) live: Layer,
     target: usize,
+    /// The authored target to restore on stop. During play, the last two
+    /// layers hold the pre-play live overrides and the session's changes.
+    before_play: Option<usize>,
+    session_number: u64,
     pub(crate) built: Prebuilt,
     over: Overrides,
     notes: Vec<Note>,
@@ -278,6 +282,8 @@ impl Stack {
             slots: Vec::new(),
             live,
             target: 0,
+            before_play: None,
+            session_number: 0,
             built: Prebuilt::default(),
             over: over.clone(),
             notes,
@@ -476,6 +482,43 @@ impl Stack {
         Ok(())
     }
 
+    pub fn playing(&self) -> bool {
+        self.before_play.is_some()
+    }
+
+    pub(crate) fn session_id(&self) -> Option<u64> {
+        self.before_play.map(|_| self.session_number)
+    }
+
+    fn file_layer_count(&self) -> usize {
+        self.layers.len() - if self.playing() { 2 } else { 0 }
+    }
+
+    /// Keep typed overrides made in edit mode visible underneath play.
+    /// Moving that layer back on stop restores those exact overrides.
+    pub(crate) fn begin_play(&mut self) -> Result<()> {
+        ensure!(!self.playing(), "the scene is already playing");
+        let mut live = Layer::new("live play changes", Role::Layer);
+        live.path = self.live.path.clone();
+        let frozen = std::mem::replace(&mut self.live, live);
+        let mut play = Layer::new("play session", Role::Layer);
+        play.path = frozen.path.with_file_name("(play session)");
+        self.before_play = Some(self.target);
+        self.session_number += 1;
+        self.layers.extend([frozen, play]);
+        self.slots.extend([Slot::default(), Slot::default()]);
+        self.target = self.layers.len() - 1;
+        Ok(())
+    }
+
+    pub(crate) fn end_play(&mut self) -> Result<()> {
+        self.target = self.before_play.take().context("the scene is in edit mode")?;
+        self.layers.pop();
+        self.live = self.layers.pop().expect("saved live layer");
+        self.slots.truncate(self.layers.len());
+        Ok(())
+    }
+
     /// Which layer changes are written to.
     pub fn target(&self) -> usize {
         self.target
@@ -483,6 +526,11 @@ impl Stack {
 
     /// Can this layer be written to? What says why not.
     fn writable(&self, i: usize) -> Result<()> {
+        ensure!(!self.playing() || i == self.layers.len() - 1, "play changes belong to the session layer");
+        self.check_layer(i)
+    }
+
+    fn check_layer(&self, i: usize) -> Result<()> {
         let layer = self.layers.get(i).context("no such layer")?;
         let slot = &self.slots[i];
         ensure!(!slot.made, "{} is made by registered code each time the scene is opened: it has no file to write", layer.path.display());
@@ -520,7 +568,10 @@ impl Stack {
     /// layer in the writer's one spelling (`write.rs`). Not a layer kept
     /// by hand, nor one that code makes.
     pub fn write(&mut self, i: usize, reg: &Registry) -> Result<()> {
-        self.writable(i)?;
+        ensure!(i < self.file_layer_count(), "a play session has no layer file");
+        // A save during play can flush pre-existing authored edits only.
+        // The session write target and its frozen overrides have no file.
+        self.check_layer(i)?;
         let (layer, slot) = (&self.layers[i], &mut self.slots[i]);
         let text = layer.text(Some(reg));
         crate::write::write_file(&layer.path, &text)?;
@@ -536,7 +587,8 @@ impl Stack {
     /// Write every layer that has been changed; the files written.
     pub fn save(&mut self, reg: &Registry) -> Result<Vec<PathBuf>> {
         let mut written = Vec::new();
-        for i in self.dirty() {
+        for i in 0..self.file_layer_count() {
+            if !self.slots[i].dirty { continue; }
             self.write(i, reg)?;
             written.push(self.layers[i].path.clone());
         }
@@ -545,7 +597,7 @@ impl Stack {
 
     /// What the layers come to.
     pub fn compose(&self, reg: &Registry) -> Result<Stage> {
-        let root = self.layers.last().context("a stack with no layer")?;
+        let root = self.layers[..self.file_layer_count()].last().context("a stack with no layer")?;
         let mut stage = Stage {
             name: root.name.clone(),
             needs: Vec::new(),

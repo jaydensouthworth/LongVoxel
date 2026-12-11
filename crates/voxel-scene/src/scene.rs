@@ -38,7 +38,7 @@ use std::sync::Arc;
 use voxel_ecs::id::Id;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::cache::Deferred;
-use voxel_engine::edit::Edited;
+use voxel_engine::edit::{Edited, SessionVoxels};
 use voxel_engine::effects::Effects;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::renderer::WorldInfo;
@@ -88,10 +88,11 @@ pub struct Built {
 /// changed since.
 struct Near {
     ground: Ground,
-    edits: Arc<Edited>,
+    voxels: Arc<SessionVoxels>,
 }
 
 pub struct Scene {
+    pub(crate) session_state: crate::session::Session,
     /// What its files may name: kept, to compose its layers again when
     /// one of them is changed.
     pub(crate) reg: Registry,
@@ -370,6 +371,7 @@ impl Scene {
         let stage = stack.compose(reg)?;
         let made = Self::derive(&stage, &stack, reg)?;
         Ok(Scene {
+            session_state: Default::default(),
             reg: reg.clone(),
             entities: made.entities,
             world: made.world,
@@ -476,6 +478,7 @@ impl Scene {
         let stage = self.stack.compose(&self.reg)?;
         let made = Self::derive(&stage, &self.stack, &self.reg)?;
         let costs = costs_between(&self.stage, &stage, &self.reg);
+        ensure!(!(self.playing() && costs.contains(&Cost::World)), "this change requires reopening the voxel world; stop play before applying it");
         self.stage = stage;
         self.entities = made.entities;
         self.world = made.world;
@@ -850,8 +853,11 @@ impl Scene {
         if self.near.get().is_none() {
             let tree = Tree { voxel_m: self.world.voxel_m, origin_m: [0.0; 3], far: false };
             let ground = (self.generator.make)(&self.generator_with, &tree, &self.build())?;
-            let edits = Arc::new(Edited::new(ground.source.clone()));
-            let _ = self.near.set(Near { ground, edits });
+            let voxels = Arc::new(SessionVoxels::new(ground.source.clone()));
+            if self.stack.playing() {
+                voxels.begin();
+            }
+            let _ = self.near.set(Near { ground, voxels });
         }
         Ok(self.near.get().expect("just set"))
     }
@@ -861,11 +867,29 @@ impl Scene {
         Ok(self.near()?.ground.terrain.clone())
     }
 
-    /// The top of the voxel stack: the world with the voxels that have
-    /// been changed since laid over it. What a streamer, a simulation
-    /// and whoever digs reads the world through.
+    /// The writable top layer. A simulation and its workers retain this
+    /// handle for the life of their session.
     pub fn voxels(&self) -> Result<Arc<Edited>> {
-        Ok(self.near()?.edits.clone())
+        Ok(self.near()?.voxels.edits())
+    }
+
+    /// A read handle that follows Play and Stop. Custom streamers can
+    /// retain this source just as the tree from `build_voxels` does.
+    pub fn streaming_voxels(&self) -> Result<Arc<dyn VoxelSource + Send + Sync>> {
+        Ok(self.near()?.voxels.clone())
+    }
+
+    /// Switch an already built stream to a fresh play layer. If the
+    /// source has yet to be asked for, `near` opens it in this mode.
+    pub(crate) fn begin_voxel_session(&mut self) {
+        if let Some(near) = self.near.get() {
+            near.voxels.begin();
+        }
+    }
+
+    /// Restore the authored stream and return inclusive changed boxes.
+    pub(crate) fn end_voxel_session(&mut self) -> Vec<([i64; 3], [i64; 3])> {
+        self.near.get().map_or_else(Vec::new, |near| near.voxels.end())
     }
 
     /// Where the detailed tree's corner stands in the far one, in the
@@ -944,28 +968,32 @@ impl Scene {
         };
         // The tree, the simulation and everything else that reads the
         // world read it through the voxels that have been changed since.
-        let world_src: Arc<dyn VoxelSource + Send + Sync> = near.edits.clone();
-        let mut world = match load_cached(&self.slot(opt, "near", gen_angle), "near") {
-            Some(w) => w,
-            None => match quick("near") {
-                Some((full, coarse, quick_angle)) => {
-                    deferred.push(Deferred {
-                        kind: "near",
-                        asked: full,
-                        instead_of: Some(coarse.clone()),
-                        source: world_src.clone(),
-                        params: near_params(gen_angle),
-                    });
-                    cached_world(&Slot::Tag(coarse), "near", world_src.as_ref(), &near_params(quick_angle), registry)?
-                }
-                None => cached_world(
-                    &self.slot(opt, "near", gen_angle),
-                    "near",
-                    world_src.as_ref(),
-                    &near_params(gen_angle),
-                    registry,
-                )?,
-            },
+        let world_src: Arc<dyn VoxelSource + Send + Sync> = near.voxels.clone();
+        // Cache keys describe only the procedural world. A previously
+        // edited scene needs a private build. Even a deferred build
+        // started in a clean scene keeps only the immutable generator.
+        let procedural = &near.ground.source;
+        let mut world = if near.voxels.has_edits() {
+            voxel_engine::world::try_build_world(world_src.as_ref(), &near_params(gen_angle), registry)
+                .map_err(|e| anyhow!("edited near world not built: {e}"))?
+        } else {
+            let slot = self.slot(opt, "near", gen_angle);
+            match load_cached(&slot, "near") {
+                Some(w) => w,
+                None => match quick("near") {
+                    Some((full, coarse, quick_angle)) => {
+                        deferred.push(Deferred {
+                            kind: "near",
+                            asked: full,
+                            instead_of: Some(coarse.clone()),
+                            source: procedural.clone(),
+                            params: near_params(gen_angle),
+                        });
+                        cached_world(&Slot::Tag(coarse), "near", procedural.as_ref(), &near_params(quick_angle), registry)?
+                    }
+                    None => cached_world(&slot, "near", procedural.as_ref(), &near_params(gen_angle), registry)?,
+                },
+            }
         };
         // (nodes and material bytes each tree will come to)
         let grown = |quick: bool| if quick { quick_growth } else { 1.0 };
@@ -1148,6 +1176,45 @@ mod tests {
             if mask & 1 != 0 { mats[0] } else { 0 }
         };
         assert_eq!([there(512), there(511), there(504), there(503), there(0)], [0, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn a_play_build_sees_its_edits_and_keeps_the_procedural_cache_clean() {
+        let over = Overrides::default();
+        let mut scene = yard_with(|text| text.replace("depth: 7", "depth: 3").replace("top_m: 32.0", "top_m: 1.0"), &over).unwrap();
+        let opt = OpenOptions {
+            cache_dir: std::env::temp_dir().join(format!("voxel-scene-play-cache-{}", std::process::id())),
+            gen_angle: 0.0,
+            quick: None,
+        };
+        let (cache, _) = scene.cache_file(&opt, "near", 0.0);
+        let _ = std::fs::remove_file(&cache);
+        // Begin before anything has asked for the source.
+        scene.stack.begin_play().unwrap();
+        scene.begin_voxel_session();
+        let paint = || voxel_engine::edit::Shape::Box { lo: [8, 40, 8], hi: [11, 43, 11] };
+        scene.voxels().unwrap().edit(|layer| layer.fill(paint(), 2));
+        let edited = scene.build_voxels(&opt).unwrap();
+        assert!(!cache.exists());
+        assert!(edited.deferred.is_empty());
+        let stream = &edited.trees[0].source;
+        let mask = || stream.sample_block([8, 40, 8], 1, &mut [0; 64], &mut [0.; 3]);
+        assert_eq!(mask(), u64::MAX);
+        assert_eq!(scene.end_voxel_session(), [paint().bounds()]);
+        scene.stack.end_play().unwrap();
+        assert_eq!(mask(), 0);
+
+        let clean = scene.build_voxels(&opt).unwrap();
+        assert_ne!(edited.world.materials_packed, clean.world.materials_packed);
+        let bytes = std::fs::read(&cache).unwrap();
+        scene.stack.begin_play().unwrap();
+        scene.begin_voxel_session();
+        scene.voxels().unwrap().edit(|layer| layer.fill(paint(), 2));
+        let warm = scene.build_voxels(&opt).unwrap();
+        assert_eq!(mask(), u64::MAX);
+        assert_eq!(warm.world.materials_packed, edited.world.materials_packed);
+        assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+        std::fs::remove_dir_all(&opt.cache_dir).unwrap();
     }
 
     /// The key audit: everything that decides the yard's voxels, or how

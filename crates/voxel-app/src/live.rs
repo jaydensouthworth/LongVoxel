@@ -146,11 +146,7 @@ pub enum Who {
     /// asked about afresh, what lay near woken, the pieces that broke
     /// off put in: `Change::apply`.
     Breaker(Change),
-    /// Something written into the edit layer by hand, where no
-    /// simulation runs over it: the tests that dig for themselves
-    /// (`--sheet-truth`). There is no telling a simulation of a box
-    /// alone yet - what it has to hear is said by a `Change` - and one
-    /// that is running is not told, which is said in the log.
+    /// A direct edit, including a brush stroke in an editor.
     Hand,
 }
 
@@ -504,9 +500,8 @@ impl Live {
                 self.tell(change);
             }
             Who::Hand => {
-                if self.sim.is_some() {
-                    log::warn!("voxels changed by hand beside a simulation, which has not been told of it");
-                }
+                let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
+                self.act(move |world| edit.apply(world));
             }
         }
     }
@@ -556,7 +551,7 @@ mod tests {
         let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
         let at = scene.anchor().map(|m| m as f64);
         let gen_angle = 0.004;
-        let source: Arc<dyn VoxelSource + Send + Sync> = scene.voxels().unwrap();
+        let source: Arc<dyn VoxelSource + Send + Sync> = scene.streaming_voxels().unwrap();
         let world = build_world(
             source.as_ref(),
             &BuildParams { depth, anchor_vox: at.map(|m| m / voxel_m), gen_angle, prefabs: None },
@@ -640,6 +635,19 @@ mod tests {
             // (what the rays met is asked for every fourth frame)
             assert!(picture.asked >= 150);
         }
+    }
+
+    #[test]
+    fn a_hand_edit_invalidates_the_running_simulations_collision_cache() {
+        let (scene, mut live, _) = yard(false);
+        live.simulate(scene_sim::simulation(&scene).unwrap(), Run::Here, Vec3::Y, Vec3::ZERO);
+        let p = [8080, 540, 8080];
+        let material = || live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1;
+        assert_eq!(material(), 0);
+        scene.voxels().unwrap().edit(|layer| layer.set(p, 2));
+        assert_eq!(material(), 0);
+        live.changed(p, p, Who::Hand, None::<&mut Told>);
+        assert_eq!(live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1, 2);
     }
 
     /// The viewer's frames, with the simulation on a thread of its own,

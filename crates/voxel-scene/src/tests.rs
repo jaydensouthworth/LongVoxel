@@ -1280,3 +1280,65 @@ fn notes_are_said_once() {
     assert!(scene.notes()[1].0.ends_with("the entity \"lantern\", its Emitter, names the effect \"ember\", and there is none - did you mean \"embers\"?"), "{:?}", scene.notes());
     assert!(scene.effects().emitters.is_empty());
 }
+
+#[test]
+fn stop_restores_authored_layers_live_overrides_and_the_edit_view() {
+    let scratch = Scratch::new("play-stop");
+    let mut scene = yard_in(&scratch);
+    let root = scene.stack().target();
+    let rename = |name: &str| Change::Rename { id: IdText("post".into()), name: name.into() };
+    let undo_edit = scene.apply(rename("editor post")).unwrap();
+    let start = scene.id("start").unwrap();
+    let edited = View { fov_deg: 69.0, ..Default::default() };
+    scene.set(start, &edited).unwrap();
+    let authored = scene.stack().layers()[root].text(Some(scene.registry()));
+    let before = *scene.start();
+    let point = [8080, 600, 8048];
+    scene.voxels().unwrap().edit(|layer| layer.set(point, 3));
+
+    scene.session(crate::SimMode::Paused).unwrap();
+    assert_eq!(scene.snapshot().unwrap().step, 0);
+    assert!(scene.step_once().is_err());
+    scene.session(crate::SimMode::Stepped).unwrap();
+    assert!(scene.playing());
+    assert_eq!(scene.name(), "yard");
+    assert_eq!(*scene.start(), before);
+    assert!(scene.apply(undo_edit.clone()).is_err());
+    let undo_play = scene.apply(rename("play post")).unwrap();
+    assert!(scene.set_target(root).is_err());
+    assert!(scene.write(scene.stack().target()).is_err());
+    scene.set(start, &View { fov_deg: 40.0, ..edited }).unwrap();
+    assert_eq!(scene.start().fov_deg, 40.0);
+    let saved = scene.save().unwrap();
+    assert_eq!(saved, [scratch.0.join("yard.scene.ron")]);
+    assert_eq!(scratch.read("yard.scene.ron"), authored);
+    let actor = scene.spawn(Record::new("", "play guest")).unwrap();
+    assert!(actor.session() && scene.typed::<Transform>(actor).is_none());
+    assert!(scene.world().by_id(actor).is_some());
+    scene.despawn(actor).unwrap();
+    scene.despawn(scene.id("lantern").unwrap()).unwrap();
+    assert!(!scene.list().find(|row| row.id.0 == "lantern").unwrap().in_use);
+    let voxels = scene.voxels().unwrap();
+    voxels.edit(|layer| layer.set(point, 0));
+    assert_eq!(voxels.voxel(point), 0);
+    assert_eq!(scene.step_once().unwrap().step, 1);
+
+    let boxes = scene.stop().unwrap();
+    assert!(boxes.iter().any(|(lo, hi)| (0..3).all(|i| lo[i] <= point[i] && point[i] <= hi[i])));
+    assert_eq!(scene.voxels().unwrap().voxel(point), 3);
+    assert_eq!(scene.snapshot().unwrap().step, 0);
+    assert_eq!(scene.stack().target(), root);
+    assert_eq!(*scene.start(), before);
+    assert!(scene.list().find(|row| row.id.0 == "lantern").unwrap().in_use);
+    assert_eq!(scene.stack().layers()[root].text(Some(scene.registry())), authored);
+    assert_eq!(scratch.read("yard.scene.ron"), authored);
+    assert!(scene.world().by_id(actor).is_none());
+    assert!(scene.save().unwrap().is_empty());
+
+    scene.session(crate::SimMode::Stepped).unwrap();
+    assert!(scene.apply(undo_play).is_err());
+    assert_eq!(scene.spawn(Record::new("", "repeatable ID")).unwrap(), actor);
+    assert!(scene.stop().unwrap().is_empty());
+    scene.apply(undo_edit).unwrap();
+    assert_eq!(scene.list().find(|row| row.id.0 == "post").unwrap().name, "lantern post");
+}
