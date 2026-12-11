@@ -478,3 +478,22 @@ nix develop -c env LV_BODY_REFLECTION_1440P=1 cargo test --release \
 Set `LV_BODY_REFLECTION_IMAGES` to a directory to save each fixture
 image. Use the validation settings from the preceding section to check
 synchronization separately from timing.
+
+
+### Atmosphere lighting at the eye
+
+The renderer computes sun irradiance and the two atmospheric densities at the
+camera once per frame. The CPU sky integral reuses the Fibonacci directions and
+air masses. Against the preceding implementation, 8,192 combinations of sun,
+altitude, haze and intensity matched bit-for-bit in all 98,304 RGB components.
+In two alternating pairs of 12,000 evaluations on the Ryzen 7 9800X3D, the
+median fell from 4.85–4.86 µs to 2.34–2.37 µs per call.
+
+Two fixed-world 4,200-frame RTX 2080 SUPER Alpine flights per build at native
+1440p gave mean shading times of 0.117 ms before and 0.114–0.115 ms after.
+Whole GPU frame p99 was 2.683/2.698 ms before and 2.694/2.692 ms after
+over the last 3,150 frames of each flight. Both binaries matched all 25
+shader modules in their respective source trees. Repeating the original
+flight gave a mean RGB difference of 0.0385/255. Across builds it was
+0.0385–0.0387/255. Other paired views covered a hazy sunset in the yard,
+a clear noon and Alpine from 10,000 m altitude.

@@ -189,6 +189,12 @@ that go with how threads fall.
    with a concave opening and sloped timber occupies 170 bytes as an LVM.
    The yard test checks its material mapping, far representation and entity
    picking after rotation. See [the OBJ recipe](assets/scenes/yard-mesh/README.md).
+   Press A in the inspector to choose an imported model. The preview follows
+   the surface under the pointer and uses the model’s pivot. Both the arch
+   and the buttress passed placement, cancellation, save, undo and redo in
+   the Vulkan viewer. The saved scene retains the entity ID. Creating the
+   first manual placement layer currently takes a save and reopen before
+   the streamer can draw it.
    Direct rendering of low-poly characters and broader imported-asset memory
    and LOD measurements remain open.
 4. **Local lights.** The yard lantern now contributes coloured, shadowed light.
@@ -220,11 +226,19 @@ that go with how threads fall.
 character with gravity, jumping and sliding along walls. Its swept box
 stops on a one-voxel wall at speed at both signed 204.8 km sites. In a
 private viewer, the character walked 2.99 m and jumped 1.27 m before
-landing. Gameplay can also raycast the physics voxel cache by phase and
+landing. A grounded character can climb or descend up to 0.25 m per step.
+The seven-tread viewer check stayed on each tread and stopped at the
+thin wall. With stepping disabled it stopped against the first riser.
+A natural 6.25 cm riser also passed in Alpine. The stair route measured
+0.86 µs p99 per controller tick on the CPU. Gameplay can also raycast the physics voxel cache by phase and
 material. The result includes the exact voxel, distance and entry faces.
 Tests check a shot through water, a patched solid in that water and
-restoration after collision-cache invalidation. Animated voxel and mesh
-characters, moving-body reflections and mutual shadows remain open.
+restoration after collision-cache invalidation. Water now reflects moving
+opaque voxel bodies. Translation and rotation moved an asymmetric
+silhouette in the reflected image. An occluder blocked it and despawning
+the body cleared its 69,312 reflected pixels within four quarter-rate
+frames. In the crowded 1440p water room the highest GPU p99 was 4.867 ms.
+Animated voxel and mesh characters and mutual body shadows remain open.
 
 **Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
 clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and
