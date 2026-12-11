@@ -69,8 +69,43 @@ Put aside by step 5:
   says what the pieces of a soft thing say).
 - `IdMint` begins at one every time: a save read in has to begin the
   count past the session ids it holds (step 13).
-- `World::kinds_of` gives the kinds as Rust names them; what a scene
-  calls them is the registry's to map (step 6).
+
+Step 6 is done: a scene is listed, changed, undone and written back
+(`voxel-scene`: `Scene::list`, `get`, `apply(Change)` and the `Restore`
+it hands back, the typed `set`, `save`), its rows are a world of
+entities found by id with their parents reckoned in (`Scene::world`),
+its effects and environment are made from its rows and counted when
+they change, and layers that say where they are come and go
+(`place.rs`, `places.index.ron`). The yard's file is in the writer's
+one spelling and has an effect, a lantern on a post and a second view.
+The alpine scene is still made by its maker.
+
+Put aside by step 6:
+- Nobody watches `Scene::effects_version` and `env_version` while a
+  scene runs: the viewer and a picture take the effects once, as they
+  did. Only `voxel --emitter-test` (`tools/measure/emitter_remap.sh`)
+  changes a scene under a renderer. Whoever comes to (the runtime, an
+  editor) sets the effects again when the count moves, and tells the
+  particles where each emitter has gone first (`effects::emitters_moved`,
+  `particles::remap_emitters`).
+- `particles::remap_emitters` is told through a list the whole program
+  shares, because `HeadlessRenderer` keeps its particles to itself and
+  headless.rs was another branch's at the time. To be a call on the
+  renderer that holds them, and the list to go.
+- A change copies the layer it is written to, to say exactly which rows
+  it left other than they were. Kilobytes for the yard; to be looked at
+  before a place has thousands of rows.
+- Every change makes everything again that is made from the stage; only
+  the typed `set` remakes one row's worth. And `set` still writes the
+  part out as a row each time (a session is to hold it typed: step 8).
+- More clouds, places of harder wind or effects than the engine's
+  tables hold: the first so many in the order of the rows, with a note.
+  The nearest to the eye is the runtime's.
+- A file's comments are not kept when it is written, but for those it
+  begins with. A file kept by hand says so by its role (`Defs`).
+- A typed error in a row (a number where a name is wanted) names the
+  file and the line of the row as its own layer has it, also when the
+  value at fault was laid over it from another.
 
 Seen while step 4 was measured, and not explained (2026-12-10; the
 numbers are under the step's check 3):
@@ -88,8 +123,6 @@ Put aside by step 3:
   alpine scene is handed the copy compiled into voxel-sim, and a change to
   the file takes a build. Step 7 makes its tables rows of the scene's
   files, read at every open.
-- `soft` and `gas` rows: a scene made of rows alone has bodies, rubble,
-  liquids and sheets, and no kinds of soft thing or gas to name.
 - The viewer's T, and `--stream-test --edit-test`, build with the scene's
   "rock" by that name (`main.rs`, `BUILDS_WITH`): the yard has none and
   says so. To be the scene's `extra: viewer` (step 7).

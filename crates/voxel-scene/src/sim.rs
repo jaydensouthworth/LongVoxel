@@ -31,8 +31,9 @@
 //! the simulation reads none either.
 
 use crate::file::Fields;
-use crate::kinds::{material_id, BodyDef, MaterialDef, RoleDef};
-use crate::registry::{Changed, Registry, SimBuild, Subsystem};
+use crate::kinds::{material_id, BodyDef, GasDef, MaterialDef, RoleDef, SoftDef};
+use crate::registry::{Changed, Cost, RefTo, Registry, SimBuild, Subsystem};
+use crate::Part as _;
 use crate::stack::Stage;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -136,8 +137,21 @@ pub struct Sheets {}
 /// The engine's own parts of a simulation, and the kinds of row its
 /// simulation is made of.
 pub(crate) fn register(reg: &mut Registry) {
-    reg.def::<BodyDef>();
-    reg.def::<RoleDef>();
+    // (a kind of body, and which material plays a part, are the
+    // simulation's to hear of when they change; each names a material)
+    for kind in [reg.def::<BodyDef>().name, reg.def::<RoleDef>().name] {
+        reg.def_kind_mut(kind).expect("just registered").cost = Cost::Sim;
+    }
+    reg.def_kind_mut(BodyDef::NAME).expect("just registered").refs = Some(|fields, say| {
+        if let Ok(row) = fields.to::<BodyDef>() {
+            say(RefTo::Def { kind: MaterialDef::NAME, name: &row.material });
+        }
+    });
+    reg.def_kind_mut(RoleDef::NAME).expect("just registered").refs = Some(|fields, say| {
+        if let Ok(row) = fields.to::<RoleDef>() {
+            say(RefTo::Def { kind: MaterialDef::NAME, name: &row.material });
+        }
+    });
     // In the order the systems of a step are to run in. (Tens apart: a
     // game's own part goes between two of these by its number.)
     reg.subsystem::<Physics>("physics", 0, physics);
@@ -284,6 +298,22 @@ impl Asked {
             ensure!(
                 defs.bodies.insert(name.to_string(), body.def()).is_none(),
                 "body \"{name}\" is a row of the scene, and is in what its maker handed over whole as well"
+            );
+        }
+        // The kinds of soft thing and of gas: rows beside what was handed
+        // over, as the bodies are. (A soft thing whose piece is no kind of
+        // body is left out by the simulation's own reading, with a
+        // warning; the stage has noted the name that names nothing.)
+        for (name, soft) in stage.defs_of::<SoftDef>()? {
+            ensure!(
+                defs.soft.insert(name.to_string(), soft.def()).is_none(),
+                "soft \"{name}\" is a row of the scene, and is in what its maker handed over whole as well"
+            );
+        }
+        for (name, gas) in stage.defs_of::<GasDef>()? {
+            ensure!(
+                defs.gases.insert(name.to_string(), gas.kind()).is_none(),
+                "gas \"{name}\" is a row of the scene, and is in what its maker handed over whole as well"
             );
         }
         let mut said = Vec::new();

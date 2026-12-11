@@ -9,6 +9,8 @@
 use crate::file::{Fields, Layer};
 use crate::kinds::material_id;
 use crate::stack::Stage;
+use crate::world::{Bounds, WorldTransform};
+use voxel_ecs::ecs::Entity;
 use anyhow::{anyhow, Result};
 use ron::value::RawValue;
 use serde::de::DeserializeOwned;
@@ -30,19 +32,170 @@ use voxel_sim::physics::Matters;
 /// is what files write.
 pub trait Part: Serialize + DeserializeOwned + Clone + Send + 'static {
     const NAME: &'static str;
+    /// Raised by its author when a row of it is written otherwise than
+    /// it was: a file says which version its rows are in (`kinds`, in its
+    /// header), and an older one is read through [`Kind::migrate`].
     const VERSION: u32 = 1;
+
+    /// The row that says nothing: every field at what it is when a file
+    /// leaves it out. None for a kind whose rows have to say what they
+    /// are - a material its look, a layer of voxels what makes it - and
+    /// have no such row.
+    ///
+    /// (A method, where a bound of `Default` on the trait would have
+    /// asked those kinds for a row that is none: a material with no
+    /// look, which every reader after would have to refuse again.)
+    fn blank() -> Option<Self> {
+        None
+    }
 }
 
-/// What is known of a registered kind. (What an editor will ask of one -
-/// its costs, hints, bounds, references - joins this as it is built.)
+/// Which files a kind's rows are written to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Whoever makes the scene writes it: any layer's.
+    Authored,
+    /// What a session comes to: a save's alone. (There is no save yet,
+    /// so such a part is written nowhere.)
+    Saved,
+    /// Worked out as the scene runs, and written by nothing.
+    Never,
+}
+
+/// Who holds a kind's rows while a scene is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Home {
+    /// The scene's own world of entities: a component there
+    /// (`world.rs`).
+    Main,
+    /// The simulation's world, on its thread: mirrored into it by id.
+    /// (Nothing is mirrored yet; such a part is kept as a row.)
+    Sim,
+    /// The voxel world.
+    Voxels,
+    /// A definition: a row of a table, no entity's.
+    Def,
+}
+
+/// What has to be done again when a row of a kind changes: what
+/// [`crate::Scene::drain`] tells whoever runs the scene. In the order of
+/// what each costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cost {
+    Nothing,
+    /// The scene's effects are made again from its rows (they are, when
+    /// the change is made: `Scene::effects_version` moves).
+    Effects,
+    /// A table goes to the graphics card again.
+    Reupload,
+    /// The clouds are worked out again, between two frames: for a cloud
+    /// that changed, or for the sun moved.
+    CloudBake,
+    /// Boxes of the voxel world are built again.
+    Boxes,
+    /// The simulation is told, or made again.
+    Sim,
+    /// The voxel world is opened again.
+    World,
+}
+
+/// Something a row names: what [`Kind::refs`] lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefTo<'a> {
+    /// An entity, by its id.
+    Entity(&'a str),
+    /// A definition, by its kind and its name.
+    Def { kind: &'static str, name: &'a str },
+}
+
+/// What is known of a registered kind: what its author says of it
+/// (public, and set on what [`Registry::part`] and [`Registry::def`] hand
+/// back), and what registering its type made.
+#[derive(Clone, Copy)]
 pub struct Kind {
     pub name: &'static str,
     pub version: u32,
+    pub class: Class,
+    pub home: Home,
+    /// What a change to a row of it costs - or to one field of it, where
+    /// `field_cost` says otherwise for that field.
+    pub cost: Cost,
+    pub field_cost: &'static [(&'static str, Cost)],
+    /// The most of them a scene may have in use: one sun. (More is an
+    /// error when the scene is composed. The sizes of the engine's
+    /// tables - two clouds, thirty-two effects - are not this: a scene
+    /// may hold more than a table does, and is told how many are drawn.)
+    pub most: Option<u32>,
+    /// A row written in version `from` made one of the next: what a
+    /// renamed field is read through. (It may be handed a row that says
+    /// only some of its fields: what a layer lays over another.)
+    pub migrate: Option<fn(from: u32, &mut Fields) -> Result<()>>,
+    /// Every id and every definition's name a row holds.
+    pub refs: Option<fn(&Fields, &mut dyn FnMut(RefTo<'_>))>,
+    /// The box a row takes up in the world, standing where its entity
+    /// does: what it is picked by, and what a gizmo is drawn about.
+    pub bounds: Option<fn(&Fields, &WorldTransform) -> Bounds>,
+    /// The type's own name, as Rust has it: what the store of entities
+    /// knows a component by (`World::kinds_of`).
+    pub(crate) type_name: &'static str,
+    /// The names of its fields in the order it declares them, if it is
+    /// a struct of named fields.
+    pub(crate) fields: Option<&'static [&'static str]>,
     /// Do these fields read as the kind?
     pub(crate) check: fn(&Fields) -> Result<()>,
+    /// The row that says nothing, every field written out.
+    pub(crate) blank: fn() -> Option<Fields>,
+    /// A row with every field written out, defaults among them.
+    pub(crate) full: fn(&Fields) -> Result<Fields>,
+    /// A part read and given to an entity as a component.
+    pub(crate) insert: fn(&mut voxel_ecs::ecs::World, Entity, &Fields) -> Result<()>,
+}
+
+impl Kind {
+    /// What a change to this field of a row costs.
+    pub fn cost_of(&self, field: &str) -> Cost {
+        self.field_cost.iter().find(|(name, _)| *name == field).map_or(self.cost, |(_, cost)| *cost)
+    }
+
+    /// The row that says nothing, every field written out (None: the
+    /// kind has no such row).
+    pub fn blank(&self) -> Option<Fields> {
+        (self.blank)()
+    }
+
+    /// The names of its fields, in the order it declares them.
+    pub fn fields(&self) -> &'static [&'static str] {
+        self.fields.unwrap_or(&[])
+    }
+}
+
+/// The names of the fields a type reads, in the order it declares them:
+/// asked of the type's own `Deserialize`, which hands them over when it
+/// asks for a struct. None: it asks for something else.
+fn field_names<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
+    use serde::de::{self, Visitor};
+    struct Asked<'a>(&'a mut Option<&'static [&'static str]>);
+    impl<'de> serde::Deserializer<'de> for Asked<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("only asked what it reads"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, fields: &'static [&'static str], _: V) -> Result<V::Value, Self::Error> {
+            *self.0 = Some(fields);
+            Err(de::Error::custom("only asked what it reads"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = None;
+    let _ = T::deserialize(Asked(&mut fields));
+    fields
 }
 
 /// A pack of registered code, as a scene's `needs` names it.
+#[derive(Clone)]
 pub struct CodeInfo {
     /// Raised by its author when what it makes changes on purpose.
     pub version: u32,
@@ -194,13 +347,20 @@ pub(crate) struct Generator {
     pub make: Box<dyn Fn(&RawValue, &Tree, &Build) -> Result<Ground> + Send + Sync>,
 }
 
-type ModelMaker = Box<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>;
+type ModelMaker = Arc<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>;
 
-#[derive(Default)]
+/// (It can be copied: an opened scene keeps the one it was read with,
+/// to compose its layers again when one of them is changed.)
+#[derive(Default, Clone)]
 pub struct Registry {
     pub(crate) packs: BTreeMap<&'static str, CodeInfo>,
     pub(crate) parts: BTreeMap<&'static str, Kind>,
     pub(crate) defs: BTreeMap<&'static str, Kind>,
+    /// The order parts were registered in: the order an entity's are
+    /// given to it in.
+    pub(crate) part_order: Vec<&'static str>,
+    /// Names kinds used to have, and what each is called now.
+    pub(crate) aliases: BTreeMap<&'static str, &'static str>,
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
     pub(crate) model_makers: BTreeMap<&'static str, ModelMaker>,
     pub(crate) makers: BTreeMap<&'static str, fn(&RawValue, &Build) -> Result<MadeLayer>>,
@@ -225,8 +385,11 @@ impl Registry {
         crate::builtin::register(&mut reg);
         // (what a simulation is made of decides no voxel: it is registered
         // apart from the file whose text is the fingerprint of the worlds
-        // made by the engine's own code)
+        // made by the engine's own code - and so are the kinds that are
+        // no voxel, and what each of the engine's kinds costs to change)
         crate::sim::register(&mut reg);
+        crate::kinds::register(&mut reg);
+        crate::effects::register(&mut reg);
         reg
     }
 
@@ -235,18 +398,86 @@ impl Registry {
         self.packs.insert(name, info);
     }
 
-    fn kind<T: Part>() -> Kind {
-        Kind { name: T::NAME, version: T::VERSION, check: |fields| fields.to::<T>().map(|_| ()) }
+    fn kind<T: Part>(home: Home) -> Kind {
+        Kind {
+            name: T::NAME,
+            version: T::VERSION,
+            class: Class::Authored,
+            home,
+            cost: Cost::Nothing,
+            field_cost: &[],
+            most: None,
+            migrate: None,
+            refs: None,
+            bounds: None,
+            type_name: std::any::type_name::<T>(),
+            fields: field_names::<T>(),
+            check: |fields| fields.to::<T>().map(|_| ()),
+            blank: || T::blank().and_then(|row| Fields::of(&row).ok()),
+            full: |fields| Fields::of(&fields.to::<T>()?),
+            insert: |world, e, fields| {
+                world.insert(e, fields.to::<T>()?);
+                Ok(())
+            },
+        }
     }
 
-    /// A kind of part an entity may carry.
-    pub fn part<T: Part>(&mut self) {
-        self.parts.insert(T::NAME, Self::kind::<T>());
+    /// A kind of part an entity may carry. What is handed back is the
+    /// kind as it is now known, for its author to say more of: what a
+    /// change to it costs, how many a scene may have, what it names.
+    pub fn part<T: Part>(&mut self) -> &mut Kind {
+        if !self.part_order.contains(&T::NAME) {
+            self.part_order.push(T::NAME);
+        }
+        self.parts.insert(T::NAME, Self::kind::<T>(Home::Main));
+        self.parts.get_mut(T::NAME).expect("just put in")
     }
 
     /// A kind of definition.
-    pub fn def<T: Part>(&mut self) {
-        self.defs.insert(T::NAME, Self::kind::<T>());
+    pub fn def<T: Part>(&mut self) -> &mut Kind {
+        self.defs.insert(T::NAME, Self::kind::<T>(Home::Def));
+        self.defs.get_mut(T::NAME).expect("just put in")
+    }
+
+    /// A kind that used to be called `old` is called `new`: a file that
+    /// says the old name is read as saying the new one, and is written
+    /// back with it. (Of a part and of a definition alike.)
+    pub fn alias(&mut self, old: &'static str, new: &'static str) {
+        self.aliases.insert(old, new);
+    }
+
+    /// What a kind is called now: the name itself, unless it is one a
+    /// kind used to have.
+    pub fn called<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).copied().unwrap_or(name)
+    }
+
+    /// What is known of the kind of part registered under this name.
+    pub fn part_kind(&self, name: &str) -> Option<&Kind> {
+        self.parts.get(name)
+    }
+
+    /// What is known of the kind of definition registered under this
+    /// name.
+    pub fn def_kind(&self, name: &str) -> Option<&Kind> {
+        self.defs.get(name)
+    }
+
+    /// As [`Registry::part_kind`], to say more of a kind registered by
+    /// someone else.
+    pub fn part_kind_mut(&mut self, name: &str) -> Option<&mut Kind> {
+        self.parts.get_mut(name)
+    }
+
+    pub fn def_kind_mut(&mut self, name: &str) -> Option<&mut Kind> {
+        self.defs.get_mut(name)
+    }
+
+    /// The name a part is registered under, by what Rust calls its type:
+    /// what turns the store's list of an entity's components
+    /// (`World::kinds_of`) into the names files write.
+    pub fn part_of_type(&self, type_name: &str) -> Option<&'static str> {
+        self.parts.values().find(|kind| kind.type_name == type_name).map(|kind| kind.name)
     }
 
     /// A generator of ground. `P`: its parameters, as their own type -
@@ -265,7 +496,7 @@ impl Registry {
     /// A maker of models: one, or a set whose members it names in an
     /// order that does not change.
     pub fn models<P: DeserializeOwned + 'static>(&mut self, by: &'static str, f: fn(&P, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>>) {
-        self.model_makers.insert(by, Box::new(move |with, build| f(&read::<P>(by, with)?, build)));
+        self.model_makers.insert(by, Arc::new(move |with, build| f(&read::<P>(by, with)?, build)));
     }
 
     /// A maker of layers: what `Made(by: .., with: ..)` in a scene's

@@ -1,25 +1,41 @@
 //! An opened scene: its files read and composed, and from that the things
-//! the engine takes - a material table, an environment, a place to start,
-//! the source of its voxels and the trees built of them, and its
-//! simulation.
+//! the engine takes - a material table, an environment, the effects, a
+//! place to start, the source of its voxels and the trees built of them,
+//! its simulation - and a world of entities, one for each of its rows.
 //!
 //! Everything here is on the CPU. [`Scene::read`] touches no voxel;
 //! [`Scene::build_voxels`] loads the world from the cache or builds it;
 //! [`Scene::simulation`] makes a simulation of the scene's voxels (of
 //! their source: it needs no tree).
+//!
+//! An opened scene is listed ([`Scene::list`], [`Scene::defs`],
+//! [`Scene::get`]), changed ([`Scene::apply`], [`Scene::set`]:
+//! `change.rs`) and written back ([`Scene::save`]). Whatever changes, the
+//! scene is at once what its rows then say: everything made from the
+//! stage is made again (`Scene::restage`). What whoever *runs* the scene
+//! holds of it - effects set on a renderer, a simulation, trees - is
+//! theirs to take again, and they are told what: by two counts
+//! ([`Scene::effects_version`], [`Scene::env_version`]) and by what each
+//! change costs ([`Scene::drain`]).
 
-use crate::file::Record;
+use crate::change::Target;
+use crate::file::{Fields, IdText, Record};
 use crate::key::KeyHasher;
-use crate::kinds::{environment, material_id, Air, Spawn, Sun, Transform, View, WorldDef, SHEET_LIQUID};
-use crate::registry::{content_of, pack_of, Build, Generator, Ground, Registry, TagAsk, Terrain, Tree};
+use crate::kinds::{environment, material_id, Air, Spawn, Sun, Tour, TourStop, View, WorldDef, SHEET_LIQUID};
+use crate::place::Place;
+use crate::registry::{content_of, pack_of, Build, Cost, Generator, Ground, Registry, TagAsk, Terrain, Tree};
 use crate::sim::{Asked, Simulation};
 use crate::stack::{Note, Overrides, Stack, Stage};
+use crate::world::Bounds;
+use crate::Part;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use ron::value::RawValue;
 use std::any::Any;
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use voxel_ecs::id::Id;
 use voxel_engine::atmosphere::Environment;
 use voxel_engine::cache::Deferred;
 use voxel_engine::edit::Edited;
@@ -76,18 +92,37 @@ struct Near {
 }
 
 pub struct Scene {
-    stage: Stage,
+    /// What its files may name: kept, to compose its layers again when
+    /// one of them is changed.
+    pub(crate) reg: Registry,
+    /// Its layers: what is changed, and what is written.
+    pub(crate) stack: Stack,
+    /// What they come to: the truth everything below is made from, and
+    /// made again from when a layer changes.
+    pub(crate) stage: Stage,
+    /// The stage's rows as a world of entities (`world.rs`).
+    pub(crate) entities: voxel_ecs::ecs::World,
     world: WorldDef,
     /// What it says of its simulation.
     sim: Asked,
     /// The byte of the material each of its `role` rows names.
     roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
-    effects: Effects,
-    content: Vec<Arc<dyn Any + Send + Sync>>,
-    sun: Sun,
-    air: Air,
-    view: View,
+    pub(crate) effects: Effects,
+    /// Whose each of the effects' emitters is (`effects::Made`).
+    pub(crate) emitters: Vec<Option<IdText>>,
+    /// Counts of how many times the effects and the environment have
+    /// been made otherwise than they were: what whoever draws the scene
+    /// compares with the count it last took them at.
+    pub(crate) effects_version: u64,
+    pub(crate) env_version: u64,
+    /// What has been changed since [`Scene::drain`] was last asked, by
+    /// what each change costs.
+    pub(crate) touched: BTreeSet<Cost>,
+    /// The stage's notes, and after them what making the engine's values
+    /// of it had to say.
+    notes: Vec<Note>,
+    pub(crate) env: Environment,
     start: Start,
     anchor: Option<[f32; 3]>,
     no_far: bool,
@@ -95,6 +130,46 @@ pub struct Scene {
     generator_with: Box<RawValue>,
     legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
     near: OnceCell<Near>,
+}
+
+/// Everything of a scene that is made from its stage, made: what an
+/// opened scene is given, and given again when its stage is another.
+pub(crate) struct Derived {
+    entities: voxel_ecs::ecs::World,
+    world: WorldDef,
+    sim: Asked,
+    roles: Vec<(String, u8)>,
+    materials: MaterialRegistry,
+    effects: Effects,
+    emitters: Vec<Option<IdText>>,
+    notes: Vec<Note>,
+    env: Environment,
+    start: Start,
+    generator: Arc<Generator>,
+    generator_with: Box<RawValue>,
+    legacy_cache_tag: Option<fn(&Stage, &TagAsk) -> Option<String>>,
+}
+
+/// One entity of a scene, as a list of them shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row<'a> {
+    pub id: &'a IdText,
+    /// The number the id is: what the scene's world finds its entity by.
+    pub number: Id,
+    pub name: &'a str,
+    pub parent: Option<&'a IdText>,
+    pub tags: &'a [String],
+    /// The kinds of its parts, as its row names them - those this build
+    /// does not read among them.
+    pub kinds: Vec<&'a str>,
+    /// The file of the layer that defines it, and whether registered
+    /// code made that layer (its rows are then changed from another
+    /// layer, and never written).
+    pub layer: &'a Path,
+    pub generated: bool,
+    /// Is it off - or, `in_use` false, is something it stands on?
+    pub off: bool,
+    pub in_use: bool,
 }
 
 /// Where a built world is kept, and the number that says it is the one
@@ -204,6 +279,85 @@ fn far_offset(world: &WorldDef) -> Option<f64> {
     Some((far.voxel_m * 4f64.powi(far.depth as i32) - world_m) / 2.0 / far.voxel_m)
 }
 
+/// The names of the fields two rows do not say the same of.
+fn fields_between<'a>(was: &'a Fields, is: &'a Fields) -> Vec<&'a str> {
+    let differs = |name: &str| was.get(name).map(|v| v.get_ron()) != is.get(name).map(|v| v.get_ron());
+    let mut names: Vec<&str> = was.0.iter().chain(&is.0).map(|(name, _)| name.as_str()).filter(|name| differs(name)).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// What it costs whoever runs a scene that its stage is `new` where it
+/// was `old`: of every row that is not what it was, what its kind says a
+/// change to it costs (`registry::Cost`) - of the field that changed,
+/// where only a field did. An entity that is somewhere else, or in use
+/// where it was not, costs what each of its parts does; so does a row
+/// that has come, gone, or changed its place among the others (the
+/// order of rows is the order of the engine's tables).
+pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSet<Cost> {
+    let mut costs = BTreeSet::new();
+    let kinds: BTreeSet<&str> = old.defs.iter().chain(new.defs.iter()).map(|(kind, _)| kind).collect();
+    for kind in kinds {
+        let (was, is) = (old.defs.get(kind), new.defs.get(kind));
+        let known = reg.defs.get(kind);
+        // (a part of a simulation switched on, off or run otherwise)
+        let whole = if kind == crate::sim::TABLE { Cost::Sim } else { known.map_or(Cost::Nothing, |known| known.cost) };
+        fn names(rows: Option<&crate::file::Table<Fields>>) -> Vec<&str> {
+            rows.map(|rows| rows.iter().map(|(name, _)| name).collect()).unwrap_or_default()
+        }
+        if names(was) != names(is) {
+            costs.insert(whole);
+        }
+        for (name, fields) in is.iter().flat_map(|rows| rows.iter()) {
+            match was.and_then(|rows| rows.get(name)) {
+                Some(before) if before != fields => match known {
+                    Some(known) => costs.extend(fields_between(before, fields).into_iter().map(|field| known.cost_of(field))),
+                    None => drop(costs.insert(whole)),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    let all_of = |record: &Record, costs: &mut BTreeSet<Cost>| {
+        costs.extend(record.parts.iter().filter_map(|(kind, _)| reg.parts.get(kind)).map(|known| known.cost));
+    };
+    for (row, record) in new.entities.iter().enumerate() {
+        let Some(before) = old.row(&record.id.0) else {
+            all_of(record, &mut costs);
+            continue;
+        };
+        let was = &old.entities[before];
+        if old.placed[before] != new.placed[row] || old.in_use[before] != new.in_use[row] {
+            all_of(was, &mut costs);
+            all_of(record, &mut costs);
+        }
+        for (kind, fields) in record.parts.iter() {
+            let Some(known) = reg.parts.get(kind) else { continue };
+            match was.parts.get(kind) {
+                Some(before) if before != fields => costs.extend(fields_between(before, fields).into_iter().map(|field| known.cost_of(field))),
+                None => drop(costs.insert(known.cost)),
+                _ => {}
+            }
+        }
+        for (kind, _) in was.parts.iter().filter(|(kind, _)| record.parts.get(kind).is_none()) {
+            costs.extend(reg.parts.get(kind).map(|known| known.cost));
+        }
+    }
+    for record in old.entities.iter().filter(|record| new.row(&record.id.0).is_none()) {
+        all_of(record, &mut costs);
+    }
+    // (the rows both have, in another order)
+    let both = |a: &Stage, b: &Stage| a.entities.iter().filter(|r| b.row(&r.id.0).is_some()).map(|r| r.id.clone()).collect::<Vec<_>>();
+    if both(old, new) != both(new, old) {
+        for record in &new.entities {
+            all_of(record, &mut costs);
+        }
+    }
+    costs
+}
+
 impl Scene {
     /// Read the scene whose own file is `root`: every layer under it,
     /// composed and checked. No voxels, no GPU.
@@ -214,6 +368,40 @@ impl Scene {
     /// As [`Scene::read`], of layers that are already open.
     pub fn of(stack: Stack, reg: &Registry, over: &Overrides) -> Result<Scene> {
         let stage = stack.compose(reg)?;
+        let made = Self::derive(&stage, &stack, reg)?;
+        Ok(Scene {
+            reg: reg.clone(),
+            entities: made.entities,
+            world: made.world,
+            sim: made.sim,
+            roles: made.roles,
+            materials: made.materials,
+            effects: made.effects,
+            emitters: made.emitters,
+            effects_version: 1,
+            env_version: 1,
+            touched: BTreeSet::new(),
+            notes: made.notes,
+            env: made.env,
+            start: made.start,
+            anchor: over.anchor,
+            no_far: over.no_far,
+            generator: made.generator,
+            generator_with: made.generator_with,
+            legacy_cache_tag: made.legacy_cache_tag,
+            near: OnceCell::new(),
+            stack,
+            stage,
+        })
+    }
+
+    /// Everything that is made from a stage: the engine's values, the
+    /// world of entities, what the scene says of its simulation. All of
+    /// it is made whenever the stage is another - a layer changed, a
+    /// place come or gone - which is what "the stage is the truth" costs
+    /// in its plainest form: some tens of rows read again. (What is redone
+    /// for one changed row alone is `Scene::set`'s.)
+    pub(crate) fn derive(stage: &Stage, stack: &Stack, reg: &Registry) -> Result<Derived> {
         let world = stage.world()?;
         ensure!(
             world.voxel_m == voxel_engine::VOXEL_SIZE_M as f64,
@@ -231,41 +419,116 @@ impl Scene {
         let generator = reg.generators.get(kind.as_str()).context("an unregistered generator")?.clone();
         let legacy_cache_tag = reg.packs.get(pack_of(&kind)).and_then(|pack| pack.legacy_cache_tag);
 
+        let (env, start) = Self::lights(stage)?;
+        // what it says of its simulation, and the parts its materials play
+        let sim = Asked::of(stage, reg, &materials, stack.built.physics.clone())?;
+        let roles = crate::sim::roles(stage, &materials)?;
+        // its rows as entities, and of those what it has besides voxels
+        let entities = crate::world::build(stage, reg)?;
+        let made = crate::effects::build(stage, &entities, &stack.built)?;
+        let mut notes = stage.notes.clone();
+        notes.extend(made.notes);
+
+        Ok(Derived {
+            entities,
+            world,
+            sim,
+            roles,
+            materials,
+            effects: made.effects,
+            emitters: made.emitters,
+            notes,
+            env,
+            start,
+            generator,
+            generator_with,
+            legacy_cache_tag,
+        })
+    }
+
+    /// The scene's light and where it starts: its sun and its air, with
+    /// the exposure of the view it starts on; and that view.
+    fn lights(stage: &Stage) -> Result<(Environment, Start)> {
         // (a scene that says nothing of its sun or its air has the engine's)
         let sun = stage.carrying::<Sun>()?.into_iter().next().map(|(_, sun)| sun).unwrap_or_default();
         let air = stage.carrying::<Air>()?.into_iter().next().map(|(_, air)| air).unwrap_or_default();
         let spawns = stage.carrying::<Spawn>()?;
         ensure!(spawns.len() == 1, "a scene starts at the one entity that carries Spawn; {} do", spawns.len());
         let spawn: &Record = spawns[0].0;
-        // (a start that rides something is to come with everything else that does)
-        ensure!(spawn.parent.is_none(), "the entity \"{}\" carries Spawn and has a parent: where it then is, is not reckoned yet", spawn.id);
-        let place: Transform = stage.part(spawn)?.unwrap_or_default();
         let view: View = stage.part(spawn)?.unwrap_or_default();
-        let (yaw_deg, pitch_deg) = place.rot.yaw_pitch();
-        let start = Start { at: place.at, yaw_deg, pitch_deg, fov_deg: view.fov_deg };
-        // what it says of its simulation, and the parts its materials play
-        let sim = Asked::of(&stage, reg, &materials, stack.built.physics)?;
-        let roles = crate::sim::roles(&stage, &materials)?;
+        let start = Self::view_of(stage, stage.row(&spawn.id.0).context("the start's own row")?)?;
+        Ok((environment(&sun, &air, &view), start))
+    }
 
-        Ok(Scene {
-            world,
-            sim,
-            roles,
-            materials,
-            effects: stack.built.effects.unwrap_or_default(),
-            content: stack.built.content,
-            sun,
-            air,
-            view,
-            start,
-            anchor: over.anchor,
-            no_far: over.no_far,
-            generator,
-            generator_with,
-            legacy_cache_tag,
-            near: OnceCell::new(),
-            stage,
-        })
+    /// The view an entity is: where it stands in the world, with what it
+    /// stands on reckoned in, and how it looks.
+    fn view_of(stage: &Stage, row: usize) -> Result<Start> {
+        let view: View = stage.part(&stage.entities[row])?.unwrap_or_default();
+        let (yaw_deg, pitch_deg) = stage.looks(row)?;
+        Ok(Start { at: stage.placed(row).at, yaw_deg, pitch_deg, fov_deg: view.fov_deg })
+    }
+
+    /// The stage is another: everything made from it is made again, and
+    /// what that costs whoever runs the scene is kept for them
+    /// ([`Scene::drain`]). Nothing of the scene is changed if anything of
+    /// the new stage does not hold.
+    pub(crate) fn restage(&mut self) -> Result<()> {
+        let stage = self.stack.compose(&self.reg)?;
+        let made = Self::derive(&stage, &self.stack, &self.reg)?;
+        let costs = costs_between(&self.stage, &stage, &self.reg);
+        self.stage = stage;
+        self.entities = made.entities;
+        self.world = made.world;
+        self.sim = made.sim;
+        self.roles = made.roles;
+        self.materials = made.materials;
+        self.notes = made.notes;
+        self.start = made.start;
+        self.generator = made.generator;
+        self.generator_with = made.generator_with;
+        self.legacy_cache_tag = made.legacy_cache_tag;
+        if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
+            self.effects_version += 1;
+        }
+        self.effects = made.effects;
+        self.emitters = made.emitters;
+        self.new_env(made.env);
+        if costs.contains(&Cost::World) {
+            // (the source of its voxels is made of rows that are no
+            // longer what they were: the next to ask is given one made
+            // of the rows as they are. Whoever holds the old one, or
+            // trees built of it, is told by `drain`.)
+            self.near.take();
+        }
+        self.touched.extend(costs);
+        Ok(())
+    }
+
+    /// The environment as it now comes out: counted as another if it is.
+    pub(crate) fn new_env(&mut self, env: Environment) {
+        let bits = |e: &Environment| [e.sun_dir.x, e.sun_dir.y, e.sun_dir.z, e.sun_radius, e.sun_intensity, e.haze, e.haze_height, e.exposure].map(f32::to_bits);
+        if bits(&env) != bits(&self.env) {
+            self.env_version += 1;
+        }
+        self.env = env;
+    }
+
+    /// The effects made again from the stage and the world as they stand
+    /// (after a part was set in place), and counted as another.
+    pub(crate) fn remake_effects(&mut self) -> Result<()> {
+        let made = crate::effects::build(&self.stage, &self.entities, &self.stack.built)?;
+        self.effects = made.effects;
+        self.emitters = made.emitters;
+        self.effects_version += 1;
+        Ok(())
+    }
+
+    /// The light and the start made again from the stage as it stands.
+    pub(crate) fn remake_lights(&mut self) -> Result<()> {
+        let (env, start) = Self::lights(&self.stage)?;
+        self.start = start;
+        self.new_env(env);
+        Ok(())
     }
 
     pub fn name(&self) -> &str {
@@ -277,9 +540,208 @@ impl Scene {
         &self.stage
     }
 
+    /// Its layers.
+    pub fn stack(&self) -> &Stack {
+        &self.stack
+    }
+
+    /// What its files may name: the registry it was read with.
+    pub fn registry(&self) -> &Registry {
+        &self.reg
+    }
+
     /// What its files said that came to nothing or could not be read.
     pub fn notes(&self) -> &[Note] {
-        &self.stage.notes
+        &self.notes
+    }
+
+    /// The scene's own world of entities: one for each of its rows,
+    /// found by the row's id, with its parts of the kinds this build
+    /// knows as components (`world.rs`). On the thread that opened the
+    /// scene.
+    pub fn world(&self) -> &voxel_ecs::ecs::World {
+        &self.entities
+    }
+
+    /// The number the entity of this id is found by, if there is one.
+    pub fn id(&self, id: &str) -> Option<Id> {
+        self.stage.row(id).map(|row| self.stage.id(row))
+    }
+
+    /// The id, as files write it, of the entity this number is.
+    pub fn id_text(&self, id: Id) -> Option<&IdText> {
+        self.row_of(id).map(|row| &self.stage.entities[row].id)
+    }
+
+    /// Which row of the stage the entity of this number is.
+    pub(crate) fn row_of(&self, id: Id) -> Option<usize> {
+        self.stage.ids.iter().position(|&has| has == id)
+    }
+
+    /// One entity's part of a kind, as its own type: read from the
+    /// scene's world.
+    pub fn typed<T: Part>(&self, id: Id) -> Option<std::cell::Ref<'_, T>> {
+        self.entities.get::<T>(self.entities.by_id(id)?)
+    }
+
+    /// Every entity of the scene, in the order of its rows.
+    pub fn list(&self) -> impl Iterator<Item = Row<'_>> {
+        self.stage.entities.iter().enumerate().map(|(row, record)| {
+            let (layer, generated) = self.stage.defined_in(row);
+            Row {
+                id: &record.id,
+                number: self.stage.id(row),
+                name: &record.name,
+                parent: record.parent.as_ref(),
+                tags: &record.tags,
+                kinds: record.parts.iter().map(|(kind, _)| kind).collect(),
+                layer,
+                generated,
+                off: record.off,
+                in_use: self.stage.in_use(row),
+            }
+        })
+    }
+
+    /// The definitions of a kind that are in use, in their order.
+    pub fn defs(&self, kind: &str) -> impl Iterator<Item = (&str, &Fields)> {
+        self.stage.defs.get(self.reg.called(kind)).into_iter().flat_map(|rows| rows.iter())
+    }
+
+    /// A row with every field of its kind written out, those it leaves
+    /// to the kind's defaults among them: what an inspector shows. (Of a
+    /// kind this build does not read: the fields as they are written.)
+    pub fn get(&self, target: &Target, kind: &str) -> Option<Fields> {
+        let kind = self.reg.called(kind);
+        let (fields, known) = match target {
+            Target::Entity(id) => (self.stage.entity(&id.0)?.parts.get(kind)?, self.reg.part_kind(kind)),
+            Target::Def(def, name) => {
+                let def = self.reg.called(def);
+                (self.stage.defs.get(def)?.get(name)?, self.reg.def_kind(def))
+            }
+        };
+        Some(known.and_then(|known| (known.full)(fields).ok()).unwrap_or_else(|| fields.clone()))
+    }
+
+    /// The view an entity is, if it carries one: where a camera on it
+    /// stands and how it looks.
+    pub fn view(&self, id: &str) -> Result<Option<Start>> {
+        let Some(row) = self.stage.row(id) else { return Ok(None) };
+        if self.stage.entities[row].parts.get(View::NAME).is_none() {
+            return Ok(None);
+        }
+        Self::view_of(&self.stage, row).map(Some)
+    }
+
+    /// The scene's guided tour: its entities in use that carry `Tour`,
+    /// in the order they say.
+    pub fn tour(&self) -> Result<Vec<TourStop>> {
+        let mut stops = Vec::new();
+        for (record, tour) in self.stage.carrying::<Tour>()? {
+            let view = Self::view_of(&self.stage, self.stage.row(&record.id.0).context("the stop's own row")?)?;
+            stops.push((
+                tour.order,
+                TourStop {
+                    caption: tour.caption,
+                    pos: view.at,
+                    yaw_deg: view.yaw_deg,
+                    pitch_deg: view.pitch_deg,
+                    stay_s: tour.stay_s,
+                    walk_m_s: tour.walk_m_s,
+                    turn_deg_s: tour.turn_deg_s,
+                    on_foot: tour.on_foot,
+                },
+            ));
+        }
+        // (two that say one place among the stops keep the order of
+        // their rows)
+        stops.sort_by_key(|(order, _)| *order);
+        Ok(stops.into_iter().map(|(_, stop)| stop).collect())
+    }
+
+    /// The box an entity takes up in the world: every box its parts'
+    /// kinds give it, as one. None: it has no part that has a size.
+    pub fn bounds(&self, id: &str) -> Option<Bounds> {
+        let row = self.stage.row(id)?;
+        let at = self.stage.placed(row);
+        self.stage.entities[row]
+            .parts
+            .iter()
+            .filter_map(|(kind, fields)| Some((self.reg.part_kind(kind)?.bounds?)(fields, &at)))
+            .reduce(Bounds::with)
+    }
+
+    /// What has been changed since this was last asked, by what each
+    /// change costs whoever runs the scene (`registry::Cost`): the
+    /// costliest last. The scene itself is already as its rows say -
+    /// its effects, its environment, its materials, its simulation the
+    /// next time one is asked for, the source of its voxels the next
+    /// time that is. What is told here is what the caller holds of it:
+    /// a cloud volume to work out again, a table on the graphics card,
+    /// a simulation running, trees built.
+    pub fn drain(&mut self) -> Vec<Cost> {
+        std::mem::take(&mut self.touched).into_iter().filter(|cost| *cost != Cost::Nothing).collect()
+    }
+
+    /// Write every layer that has been changed to its file, in the
+    /// writer's one spelling (`write.rs`); the files written. A layer
+    /// nothing has changed is not touched.
+    pub fn save(&mut self) -> Result<Vec<PathBuf>> {
+        self.stack.save(&self.reg)
+    }
+
+    /// Write one layer of the stack to its file whether or not it has
+    /// been changed: the file is then the layer in the writer's
+    /// spelling. (Not a layer kept by hand, nor one that code makes.)
+    pub fn write(&mut self, layer: usize) -> Result<()> {
+        self.stack.write(layer, &self.reg)
+    }
+
+    /// Changes are written to this layer of the stack from now on
+    /// (`Stack::layers`; at first: the scene's own file).
+    pub fn set_target(&mut self, layer: usize) -> Result<()> {
+        self.stack.set_target(layer)
+    }
+
+    /// The scene's places, and whether each is resident.
+    pub fn places(&self) -> Vec<&Place> {
+        self.stack.places().map(|(_, place)| place).collect()
+    }
+
+    /// Make the place of this name resident - its file read, its rows in
+    /// the stage, and whatever waited for it laid over them - or let it
+    /// go.
+    pub fn set_resident(&mut self, name: &str, resident: bool) -> Result<()> {
+        let (layer, was) = self.stack.places().find(|(_, place)| place.head.name == name).map(|(i, place)| (i, place.resident)).with_context(|| format!("the scene has no place \"{name}\""))?;
+        if was == resident {
+            return Ok(());
+        }
+        self.stack.set_resident(layer, resident, &self.reg)?;
+        self.restage().or_else(|e| {
+            // (it does not hold with the place as it now is: as it was)
+            self.stack.set_resident(layer, was, &self.reg)?;
+            Err(e.context(format!("the place \"{name}\"")))
+        })
+    }
+
+    /// The places within reach of where the scene is looked at from are
+    /// made resident, and those well out of it let go: a place comes
+    /// when the eye is within `reach_m` of its box (its own `reach`,
+    /// where its header says one), and goes when the eye is half as far
+    /// again from it - so that one stood at the edge of does not come
+    /// and go with every step. What came (true) and went, by name.
+    pub fn keep_resident_about(&mut self, eye: [f64; 3], reach_m: f64) -> Result<Vec<(String, bool)>> {
+        let mut changed = Vec::new();
+        let places: Vec<(String, f64, f64, bool)> =
+            self.stack.places().map(|(_, place)| (place.head.name.clone(), place.head.distance(eye), place.head.reach.unwrap_or(reach_m), place.resident)).collect();
+        for (name, away, reach, resident) in places {
+            let wanted = if resident { away <= 1.5 * reach } else { away <= reach };
+            if wanted != resident {
+                self.set_resident(&name, wanted)?;
+                changed.push((name, wanted));
+            }
+        }
+        Ok(changed)
     }
 
     /// The world's frame: its `world` row.
@@ -325,14 +787,42 @@ impl Scene {
             .with_context(|| format!("the simulation of the scene \"{}\"", self.name()))
     }
 
-    /// Sun and air, with the start view's exposure.
+    /// Sun and air, with the start view's exposure: as the scene's rows
+    /// say now.
     pub fn env(&self) -> Environment {
-        environment(&self.sun, &self.air, &self.view)
+        self.env
     }
 
-    /// What the scene has besides voxels.
+    /// A count that moves when [`Scene::env`] comes to be another: what
+    /// whoever draws the scene keeps beside the one it was handed, to
+    /// know without comparing when to take it again.
+    pub fn env_version(&self) -> u64 {
+        self.env_version
+    }
+
+    /// What the scene has besides voxels, as its rows say now: what its
+    /// maker handed over whole, if anything was, and after it what its
+    /// rows make (`effects.rs`).
     pub fn effects(&self) -> &Effects {
         &self.effects
+    }
+
+    /// A count that moves when [`Scene::effects`] has been made again
+    /// from rows that changed. (It is beside the effects and not handed
+    /// back with them, so that whoever only reads them goes on reading
+    /// them as before.)
+    pub fn effects_version(&self) -> u64 {
+        self.effects_version
+    }
+
+    /// Whose each emitter of [`Scene::effects`] is, in their order: the
+    /// id of the entity that carries it, or none for one handed over
+    /// whole. Kept beside the effects by whoever draws them; when the
+    /// effects have been made again, the two lists say where each
+    /// emitter has gone ([`crate::effects::emitters_moved`]), which is
+    /// what the particles are to be told.
+    pub fn emitters(&self) -> &[Option<IdText>] {
+        &self.emitters
     }
 
     pub fn start(&self) -> &Start {
@@ -348,11 +838,11 @@ impl Scene {
     /// What a maker of the scene handed over whole, by its type: the
     /// door for a pack's own code to what only it knows the type of.
     pub fn content<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        content_of(&self.content)
+        content_of(&self.stack.built.content)
     }
 
     fn build(&self) -> Build<'_> {
-        Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.content }
+        Build { materials: &self.materials, block: self.world.block, anchor: self.anchor, content: &self.stack.built.content }
     }
 
     /// The detailed tree's source, made when first asked for.
@@ -624,7 +1114,8 @@ mod tests {
         let reg = Registry::core();
         let scene = Scene::read(&yard_file(), &reg, &Overrides::default()).unwrap();
         assert_eq!(scene.name(), "yard");
-        assert!(scene.notes().is_empty(), "{:?}", scene.notes());
+        // (its lantern's light is a kind no build reads yet: said, once)
+        assert_eq!(scene.notes(), &[Note("parts of kind \"Light\": not read by this build; kept as written".into())]);
         assert!(scene.stage().needs.is_empty());
         let frame = scene.frame();
         assert_eq!((frame.depth, frame.block, frame.place_seed, &frame.far), (7, 16, 1, &None));
@@ -642,7 +1133,8 @@ mod tests {
         assert_eq!(bits(&scene.env()), bits(&Environment::with_sun_angles(220.0, 28.0)));
         assert_eq!(*scene.start(), Start { at: [505.0, 33.7, 503.0], yaw_deg: 30.0, pitch_deg: -4.0, fov_deg: 60.0 });
         assert_eq!(scene.anchor(), [505.0, 33.7, 503.0]);
-        assert!(scene.effects().emitters.is_empty() && scene.effects().wind.is_none());
+        // (what it has besides voxels is its lantern's embers: `the_yards_effects_are_its_rows`)
+        assert!(scene.effects().wind.is_none() && scene.effects().clouds.is_empty());
 
         // the ground: level at 32 m; a shell of turf drawn, and under it
         // what is there - half a metre of turf in all, on stone
@@ -682,7 +1174,7 @@ mod tests {
             ("place_seed: 1", "place_seed: 2"),
             ("(1024.0, 1024.0, 1024.0)", "(512.0, 1024.0, 512.0)"),
             // what of a material is in a tree: its byte, its albedo, what kind of thing it is
-            ("\"oak\":   (id: 3", "\"oak\":   (id: 7"),
+            ("\"oak\": (id: 3", "\"oak\": (id: 7"),
             ("albedo: (0.11, 0.18, 0.05)", "albedo: (0.11, 0.19, 0.05)"),
             ("\"stone\": (id: 2, look: Hard(", "\"stone\": (id: 2, look: Solid("),
             ("f0: 0.02))", "f0: 0.02), sways: true)"),
@@ -742,6 +1234,15 @@ mod tests {
             ("shape: Box(12, 12, 12)", "shape: Ball(6.0)"),
             ("\"rubble\": ()", "\"rubble\": (after_s: 3.0)"),
             ("\"sheet-liquid\": (material: \"water\")", "\"sheet-liquid\": (material: \"oak\")"),
+            // ... nor what it has besides voxels: an effect, the thing
+            // that emits it and where that stands, a part of a kind this
+            // build does not read, a second place to look from
+            ("rate: 24.0", "rate: 48.0"),
+            ("\"Emitter\": (effect: \"embers\")", "\"Emitter\": (effect: \"embers\", scale: 3.0)"),
+            ("at: (515.0, 32.0, 507.0)", "at: (520.0, 32.0, 500.0)"),
+            ("at: (0.0, 3.1, 0.0)", "at: (0.0, 4.0, 0.0)"),
+            ("intensity: 60.0", "intensity: 5.0"),
+            ("at: (498.0, 33.7, 512.0)", "at: (400.0, 33.7, 512.0)"),
         ];
         for (from, to) in still {
             let same = yard_with(swap(from, to), &fixed).unwrap();
@@ -827,6 +1328,7 @@ mod tests {
                 "the command line: hides layer \"forest\", which nothing defines: dropped",
                 "Air.haze = 1e-5: no entity of this scene carries Air; nothing is changed",
                 "Sun.azimuth_deg = 1.0: this scene has no entity \"moon\"; nothing is changed",
+                "parts of kind \"Light\": not read by this build; kept as written",
             ]
         );
         // a float as a command line writes it, whatever its size, is the float
@@ -858,10 +1360,10 @@ mod tests {
         assert!(refused("kind: \"core:flat\"", "kind: \"core:hills\"").contains("the generator \"core:hills\", which is not registered"));
         assert!(refused("kind: \"core:flat\"", "kind: \"harrow:moor\"").contains("\"harrow:moor\", which is not registered"));
         assert!(refused("voxel_m: 0.0625", "voxel_m: 0.25").contains("this engine's are 0.0625 m"));
-        assert!(refused("\"Spawn\": ()", "").contains("carries Spawn; 0 do"));
+        assert!(refused("\"Spawn\": (),", "").contains("carries Spawn; 0 do"));
         assert!(refused("elevation_deg: 28.0", "elevation: 28.0").contains("the entity \"sun\", its Sun"));
         assert!(refused("(id: \"start\"", "(id: \"sun\"").contains("the entity \"sun\" is defined twice"));
-        assert!(refused("\"View\": (fov_deg: 60.0)", "\"Sun\": ()").contains("more than one entity carries a Sun"));
+        assert!(refused("\"View\": (fov_deg: 60.0)", "\"Sun\": ()").contains("2 entities carry a Sun (sun, start): a scene has 1 at most"));
         assert!(refused("\"material\": {", "\"nothing\": {").contains("no materials"));
         assert!(refused("top_m: 32.0", "top: 32.0").contains("layer \"ground\""));
         // (a material the ground names and the scene has not is found
@@ -1075,7 +1577,7 @@ mod tests {
             Scene::of(Stack::open_layer(Layer::parse(&file, &changed)?, &reg, over)?, &reg, over)
         };
         let none = Overrides::default();
-        let table = "\"sim\": { \"physics\": (), \"rubble\": (), \"liquids\": (), \"sheets\": () }";
+        let table = "\"sim\": {\n            \"physics\": (),\n            \"rubble\": (),\n            \"liquids\": (),\n            \"sheets\": (),\n        }";
         let with = |rows: &'static str| move |text: &str| swap(table, rows)(text);
 
         // written backwards, with a game's part first: the engine's order
@@ -1122,7 +1624,7 @@ mod tests {
         assert!(said(open(&swap("\"sheet-liquid\": (material: \"water\")", "\"sheet-liquid\": (material: \"brine\")"), &none)).contains("role \"sheet-liquid\" is given to the material \"brine\""));
         assert!(said(open(&swap("material: \"oak\")", "material: \"pine\")"), &none)).contains("body \"yard:crate\" is of the material \"pine\""));
         // with no role said, the sheets are of the first liquid the materials have
-        let scene = open(&swap("\"role\": { \"sheet-liquid\": (material: \"water\") },", ""), &none).unwrap();
+        let scene = open(&swap("\"role\": {\n            \"sheet-liquid\": (material: \"water\"),\n        },", ""), &none).unwrap();
         assert_eq!(scene.role("sheet-liquid"), None);
         assert_eq!(scene.simulation().unwrap().sim.world.resource::<voxel_sim::sheet::Sheeted>().material, 4);
     }

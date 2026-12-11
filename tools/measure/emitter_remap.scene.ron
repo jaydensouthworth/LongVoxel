@@ -1,0 +1,30 @@
+// For tools/measure/emitter_remap.sh: the yard, and in it two braziers. Each lets off its cinders once,
+// as it begins, and they hang where they were thrown for half a minute: a brazier that let off a second
+// lot would show it. The yard's lantern is the first emitter of the three (it is the weaker layer's, and
+// so comes first), and gives off embers all the time, with no burst.
+//
+// Seen from where the yard starts, turned an eighth to the right (--yaw -45): both braziers ahead, the
+// lantern out of the picture to the left.
+(
+    format: 1,
+    name: "yard-cinders",
+    role: Scene,
+    layers: [
+        File("../../assets/scenes/yard/yard.scene.ron"),
+    ],
+    defs: {
+        "effect": {
+            "cinders": (shape: Sphere(0.4), burst: 600, life_s: (30.0, 30.0), spread: 1.0, speed: (0.2, 0.8), gravity: 0.1, drag: 1.5, size_m: (0.05, 0.05), color: ((0.5, 0.25, 0.08, 1.0), (0.5, 0.2, 0.05, 1.0), (0.4, 0.1, 0.02, 1.0)), glow: 1.0, lit: 0.0, range_m: 120.0),
+        },
+    },
+    entities: [
+        (id: "brazier.near", name: "the near brazier", parts: {
+            "Transform": (at: (509.6, 33.4, 496.3)),
+            "Emitter": (effect: "cinders"),
+        }),
+        (id: "brazier.far", name: "the far brazier", parts: {
+            "Transform": (at: (514.9, 33.6, 495.9)),
+            "Emitter": (effect: "cinders"),
+        }),
+    ],
+)

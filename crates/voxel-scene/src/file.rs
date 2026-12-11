@@ -21,12 +21,14 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use voxel_ecs::id::Id;
 
 /// The one format there is so far.
 pub const FORMAT: u32 = 1;
 
-/// What a layer file is for. (`Defs`: kept by hand; no tool will rewrite
-/// it once there is a writer.)
+/// What a layer file is for. (`Defs`: kept by hand, comments and all; no
+/// tool writes it - `write.rs` - and what is changed of its rows is laid
+/// over them from another layer.)
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Scene,
@@ -34,7 +36,7 @@ pub enum Role {
     Defs,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
     /// Where it was read from - or, of a layer made by registered code,
@@ -42,12 +44,32 @@ pub struct Layer {
     /// the paths it names, which are relative to its folder.
     #[serde(skip)]
     pub path: PathBuf,
+    /// The comments its file begins with: the one thing of a file's
+    /// wording that is kept when it is written again (`write.rs`).
+    #[serde(skip)]
+    pub heading: String,
     pub format: u32,
     pub name: String,
     pub role: Role,
     /// Packs whose registered code this layer names.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// The versions of the kinds its rows are written in, where not 1. A
+    /// kind that has moved on since is read through its `migrate`
+    /// (`registry.rs`), and the newest is what is written back.
+    #[serde(default)]
+    pub kinds: BTreeMap<String, u32>,
+    /// Where it is, metres (the two corners): a layer that says so is a
+    /// *place* - a settlement, one building site - and its rows are in
+    /// the scene only while it is resident (`place.rs`). One that does
+    /// not is always there.
+    #[serde(default)]
+    pub region: Option<([f64; 3], [f64; 3])>,
+    /// How near its region whoever looks at the scene has to come for a
+    /// place to be made resident, metres, where that is not what the one
+    /// who asks takes for every place.
+    #[serde(default)]
+    pub reach: Option<f64>,
     /// The layers under this one, weakest first.
     #[serde(default)]
     pub layers: Vec<LayerRef>,
@@ -63,9 +85,10 @@ pub struct Layer {
     pub extra: BTreeMap<String, Box<RawValue>>,
 }
 
-/// A layer under another: a file beside it, or one built by registered
-/// code when the scene is opened (`Registry::maker`).
-#[derive(Deserialize, Clone, Debug)]
+/// A layer under another: a file beside it, one built by registered
+/// code when the scene is opened (`Registry::maker`), or every place in
+/// a folder (each `*.layer.ron` in it, in the order of their names).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub enum LayerRef {
     File(PathBuf),
     Made {
@@ -73,6 +96,7 @@ pub enum LayerRef {
         #[serde(deserialize_with = "trimmed")]
         with: Box<RawValue>,
     },
+    Places(PathBuf),
 }
 
 /// A value kept as the text it was written in, less the blanks and
@@ -83,7 +107,7 @@ pub(crate) fn trimmed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<RawV
 
 /// An entity as a file has it: an id that is never reused, a name that
 /// is only for people, and its parts by the name of their kind.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub id: IdText,
@@ -100,7 +124,7 @@ pub struct Record {
 }
 
 /// What a layer changes in the layers under it.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Over {
     /// Definitions: only the fields changed.
@@ -113,7 +137,7 @@ pub struct Over {
 
 /// What is changed of one entity. A part named here that the entity has
 /// not is added to it; one named in `without` is taken from it.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct OverRec {
     pub name: Option<String>,
@@ -123,10 +147,16 @@ pub struct OverRec {
     pub without: Vec<String>,
 }
 
-/// An id as a file writes it. (What it is as a number, and the spellings
-/// a tool or a session mints, come with the entity model; here it is the
-/// label a person or an authoring function wrote, and is compared as
-/// text.)
+/// An id as a file writes it, in one of three spellings:
+/// - a label a person or an authoring function wrote (`storm.cloud`): its
+///   own id on purpose, so that a file reads as what it says;
+/// - `#` and thirteen characters, minted by a tool from 63 bits of chance
+///   ([`IdText::mint`]), so that two people adding things on two branches
+///   do not meet;
+/// - `~` and a count, made by a running session.
+///
+/// Rows are kept and compared by this text. The number it is to a world
+/// of entities ([`IdText::id`]) is made from it and never written.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(transparent)]
 pub struct IdText(pub String);
@@ -134,6 +164,69 @@ pub struct IdText(pub String);
 impl std::fmt::Display for IdText {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The thirty-two characters a minted id is written in: the digits and
+/// the capitals, less the three that are taken for digits (I, L, O) and
+/// the one that spells words (U).
+const MINTED: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+impl IdText {
+    /// The number this id is: what an entity of a world is found by
+    /// (`voxel_ecs::id`). Of a minted id, its 63 bits; of a session's,
+    /// its count with the bit that marks a session's; of a label, a hash
+    /// of it. Never 0, which is no thing's, and never with the session's
+    /// bit unless a session made it. (Two labels may hash to one number:
+    /// that is looked for when a stack is composed, and is an error that
+    /// names both.)
+    pub fn id(&self) -> Result<Id> {
+        let text = self.0.as_str();
+        if let Some(code) = text.strip_prefix('#') {
+            ensure!(code.len() == 13, "the id \"{text}\": one that begins with # is thirteen characters after it, as a tool mints them");
+            let mut n = 0u128;
+            for c in code.bytes() {
+                let digit =
+                    MINTED.iter().position(|&m| m == c).ok_or_else(|| anyhow!("the id \"{text}\": '{}' is not a character of a minted id", c as char))?;
+                n = n << 5 | digit as u128;
+            }
+            ensure!(n != 0 && n < Id::SESSION as u128, "the id \"{text}\" is no 63 bits");
+            Ok(Id(n as u64))
+        } else if let Some(count) = text.strip_prefix('~') {
+            let n: u64 = count.parse().map_err(|_| anyhow!("the id \"{text}\": one that begins with ~ is a session's count"))?;
+            ensure!(n != 0 && n < Id::SESSION, "the id \"{text}\" is no session's count");
+            Ok(Id(Id::SESSION | n))
+        } else {
+            ensure!(!text.is_empty(), "an id that is no text at all");
+            let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+            Ok(Id((hash & !Id::SESSION).max(1)))
+        }
+    }
+
+    /// The spelling of a number that was minted, or that a session made.
+    /// (A label's number has no spelling: the label is what is written.)
+    pub fn of(id: Id) -> IdText {
+        if id.session() {
+            return IdText(format!("~{}", id.0 & !Id::SESSION));
+        }
+        let mut text = String::from("#");
+        for place in (0..13).rev() {
+            text.push(MINTED[(id.0 >> (5 * place) & 31) as usize] as char);
+        }
+        IdText(text)
+    }
+
+    /// An id nothing has had: 63 bits of chance.
+    pub fn mint() -> IdText {
+        use std::hash::{BuildHasher, Hasher};
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // (the standard library's own source of chance - a hasher's keys,
+        // which it draws from the system - over the clock and a count:
+        // no crate is leaned on for it)
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        IdText::of(Id((h.finish() & !Id::SESSION).max(1)))
     }
 }
 
@@ -190,6 +283,17 @@ impl<T> Table<T> {
     pub fn remove(&mut self, key: &str) -> Option<T> {
         let at = self.0.iter().position(|(k, _)| k == key)?;
         Some(self.0.remove(at).1)
+    }
+
+    /// Where the row of this key stands among the others.
+    pub fn position(&self, key: &str) -> Option<usize> {
+        self.0.iter().position(|(k, _)| k == key)
+    }
+
+    /// A row put in at a place (at the end, if there is no such place):
+    /// what puts back one that was taken out.
+    pub fn insert(&mut self, at: usize, key: &str, value: T) {
+        self.0.insert(at.min(self.0.len()), (key.to_string(), value));
     }
 }
 
@@ -248,10 +352,38 @@ impl<'de> Deserialize<'de> for Fields {
 }
 
 impl Fields {
-    /// A value's fields, as its kind writes them.
+    /// A value's fields, every one of them, as its kind writes them and
+    /// in the writer's spelling (`text::canon`).
     pub fn of<T: Serialize>(value: &T) -> Result<Fields> {
         let text = ron::to_string(value).map_err(|e| anyhow!("{e}"))?;
-        ron::from_str::<Fields>(&text).map_err(|e| anyhow!("not a row of fields ({e}): {text}"))
+        let mut fields = ron::from_str::<Fields>(&text).map_err(|e| anyhow!("not a row of fields ({e}): {text}"))?;
+        for (_, value) in &mut fields.0 {
+            // (A variant that is called `None` - no turn, nothing a
+            // particle meets - ron writes `r#None`, to keep it apart from
+            // the `None` of an Option. A row is read as its kind's own
+            // type, which asks for the enum where there is one, and
+            // there the bare word is the variant: written bare, as a
+            // person would write it.)
+            *value = raw(&crate::text::canon_with(value.get_ron(), |word| if word == "r#None" { "None" } else { word }))?;
+        }
+        Ok(fields)
+    }
+
+    /// These fields less the ones `weaker` says the same of: what is left
+    /// to say over it. (Of a value's fields against those of its kind's
+    /// default: the row as a file writes it, defaults left out.)
+    pub fn without(&self, weaker: &Fields) -> Fields {
+        let same = |name: &str, value: &RawValue| {
+            weaker.get(name).is_some_and(|w| crate::text::canon(w.get_ron()) == crate::text::canon(value.get_ron()))
+        };
+        Fields(self.0.iter().filter(|(name, value)| !same(name, value)).cloned().collect())
+    }
+
+    /// One field taken away: where among the others it stood, and what
+    /// it said.
+    pub fn remove(&mut self, name: &str) -> Option<(usize, Box<RawValue>)> {
+        let at = self.0.iter().position(|(k, _)| k == name)?;
+        Some((at, self.0.remove(at).1))
     }
 
     /// These fields as a `T`: one left out has `T`'s default, one `T` has
@@ -308,16 +440,103 @@ pub fn raw(text: &str) -> Result<Box<RawValue>> {
     RawValue::from_boxed_ron(text.into()).map(RawValue::trim_boxed).map_err(|e| anyhow!("not a value ({}): {text}", e.code))
 }
 
+/// A row of a layer's file: for saying where it is written.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Spot<'a> {
+    Def { kind: &'a str, name: &'a str },
+    Part { id: &'a str, kind: &'a str },
+    OverDef { kind: &'a str, name: &'a str },
+    OverPart { id: &'a str, kind: &'a str },
+}
+
+/// A layer's file read once more for where its rows are written and
+/// nothing else: each row as the piece of the file's text it is, so that
+/// where the piece begins is where the row is. (Done when there is
+/// something to say of a row, and not as a file is opened.)
+#[derive(Deserialize)]
+struct Whereabouts<'a> {
+    #[serde(borrow, default)]
+    defs: Table<Table<&'a RawValue>>,
+    #[serde(borrow, default)]
+    entities: Vec<WhereRecord<'a>>,
+    #[serde(borrow, default)]
+    over: WhereOver<'a>,
+}
+
+#[derive(Deserialize)]
+struct WhereRecord<'a> {
+    id: String,
+    #[serde(borrow, default)]
+    parts: Table<&'a RawValue>,
+}
+
+#[derive(Deserialize, Default)]
+struct WhereOver<'a> {
+    #[serde(borrow, default)]
+    defs: Table<Table<&'a RawValue>>,
+    #[serde(borrow, default)]
+    entities: Table<WhereOverRec<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WhereOverRec<'a> {
+    #[serde(borrow, default)]
+    parts: Table<&'a RawValue>,
+}
+
+/// Where a row of the layer file at `path` is written, for a message:
+/// the file and the line - of the row, or of one field of it. The file
+/// alone if the row is not to be found in it (a layer that code made has
+/// no file at all). `called`: what a kind is called now, for a file that
+/// says a name the kind used to have.
+pub(crate) fn whereabouts(path: &Path, spot: Spot, field: Option<&str>, called: &dyn Fn(&str) -> String) -> String {
+    let line = || -> Option<usize> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let file: Whereabouts = ron::from_str(&text).ok()?;
+        // (a row by its name; a part by its kind, whatever the file calls
+        // the kind)
+        fn row_of<'t>(table: &Table<&'t RawValue>, key: &str, called: Option<&dyn Fn(&str) -> String>) -> Option<&'t RawValue> {
+            table.iter().find(|(k, _)| called.map_or(*k == key, |called| called(k) == key)).map(|(_, raw)| *raw)
+        }
+        fn table_of<'t>(tables: &Table<Table<&'t RawValue>>, kind: &str, name: &str, called: &dyn Fn(&str) -> String) -> Option<&'t RawValue> {
+            tables.0.iter().filter(|(k, _)| called(k) == kind).find_map(|(_, rows)| row_of(rows, name, None))
+        }
+        let raw: &RawValue = match spot {
+            Spot::Def { kind, name } => table_of(&file.defs, kind, name, called)?,
+            Spot::OverDef { kind, name } => table_of(&file.over.defs, kind, name, called)?,
+            Spot::Part { id, kind } => row_of(&file.entities.iter().find(|r| r.id == id)?.parts, kind, Some(called))?,
+            Spot::OverPart { id, kind } => row_of(file.over.entities.get(id).map(|r| &r.parts)?, kind, Some(called))?,
+        };
+        let row = raw.trim().get_ron();
+        // (the piece is of the text it was read from: where it begins in
+        // it is how far its first byte is from the text's)
+        let begins = (row.as_ptr() as usize).checked_sub(text.as_ptr() as usize).filter(|at| *at <= text.len())?;
+        let at = match field {
+            Some(field) => begins + crate::text::field_at(row, field)?,
+            None => begins,
+        };
+        Some(crate::text::line_of(&text, at))
+    };
+    match line() {
+        Some(line) => format!("{}:{line}", path.display()),
+        None => path.display().to_string(),
+    }
+}
+
 impl Layer {
     /// A layer with nothing in it yet: what registered code that makes
     /// one starts from.
     pub fn new(name: &str, role: Role) -> Layer {
         Layer {
             path: PathBuf::new(),
+            heading: String::new(),
             format: FORMAT,
             name: name.to_string(),
             role,
             needs: Vec::new(),
+            kinds: BTreeMap::new(),
+            region: None,
+            reach: None,
             layers: Vec::new(),
             defs: Table::default(),
             entities: Vec::new(),
@@ -341,6 +560,7 @@ impl Layer {
             layer.format
         );
         layer.path = path.to_path_buf();
+        layer.heading = crate::text::heading(text).to_string();
         Ok(layer)
     }
 

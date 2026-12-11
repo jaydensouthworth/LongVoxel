@@ -1,0 +1,548 @@
+//! A scene changed: the one call an editor edits anything with, and the
+//! one a game sets a thing's part with as it runs.
+//!
+//! [`Scene::apply`] takes a [`Change`] - all of it text: ids, the names
+//! of kinds and fields, values as RON - writes it into the layer the
+//! stack is writing to (its *target*), composes the layers again, and
+//! hands back the change that undoes it. Nothing of the scene is changed
+//! if the layers do not compose with it: the layer is put back as it was
+//! and the reason is the error.
+//!
+//! Where a change lands in the target layer depends on who defines the
+//! thing. A thing the target layer defines is changed where it is
+//! written. A thing a weaker layer defines - one kept by hand, one that
+//! code makes, one whose file is simply not the one being written - is
+//! changed by an `over` of the target layer: of the one field that was
+//! set, so that whatever else is changed in the weaker layer afterwards
+//! still comes through. Such a thing cannot be erased from here, only
+//! put out of use (`SetOff`).
+//!
+//! What undoes a change is a [`Restore`]: the rows of the layer that the
+//! change left other than they were, each as it was and where it stood.
+//! That is exact where the same change said backwards would not be - a
+//! field taken away and set again would be written after the others, a
+//! row taken out and added again would be the last - and applying it
+//! hands back the `Restore` that does the change again. (It is found by
+//! setting the layer as it was beside the layer as it is: a change costs
+//! a copy of the layer it is written to, and remembers only the rows
+//! that differ.)
+//!
+//! [`Scene::set`] is the other way in: one part of one entity, as its own
+//! type, with no undoing. It is for what changes many times over before
+//! anything is to be kept - a thing dragged, a thing a game moves - and
+//! says nothing to any file: it is kept in the one layer that is over
+//! all the others and is no file's.
+
+use crate::file::{Fields, IdText, Layer, OverRec, Record, Table};
+use crate::kinds::{Air, Spawn, Sun, Transform, View};
+use crate::registry::{Cost, Kind};
+use crate::scene::Scene;
+use crate::world::WorldTransform;
+use crate::Part;
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
+use ron::value::RawValue;
+use std::collections::BTreeSet;
+use voxel_ecs::id::Id;
+
+/// What a change is a change to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// An entity, by its id as files write it.
+    Entity(IdText),
+    /// A definition: its kind and its name.
+    Def(String, String),
+}
+
+/// A change to a scene. (The engine's voxels and the instances a rule
+/// places are changed by two more, which come with the layers that hold
+/// them.)
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// A new entity: the last of the target layer's.
+    Add(Record),
+    /// An entity the target layer defines, taken out of it.
+    Remove(IdText),
+    /// A new definition: the last of its kind in the target layer.
+    Define { kind: String, name: String, fields: Fields },
+    /// A definition the target layer makes, taken out of it.
+    Undefine { kind: String, name: String },
+    /// One field given a value - of a part of an entity (`kind`: the
+    /// part's), or of a definition (whose kind is the target's; `kind`
+    /// is not read). No value: the target layer says nothing of the
+    /// field any longer, and it is what lies under it, or the kind's
+    /// default.
+    Set { target: Target, kind: String, field: String, value: Option<Box<RawValue>> },
+    /// A part of an entity given whole, in place of what it was or new;
+    /// or, with no fields, taken from the entity. Of a definition: its
+    /// row given whole.
+    SetPart { target: Target, kind: String, fields: Option<Fields> },
+    Rename { id: IdText, name: String },
+    /// An entity stood on another, or on nothing.
+    Reparent { id: IdText, parent: Option<IdText> },
+    /// A thing put out of use, or back into it.
+    SetOff { target: Target, off: bool },
+    /// Several changes as one: all of them, or none.
+    Group(Vec<Change>),
+    /// Rows of a layer put back as they were: what undoes a change.
+    Restore(Restore),
+}
+
+/// Which row of a layer.
+#[derive(Clone, Debug, PartialEq)]
+enum Slot {
+    Entity(String),
+    Over(String),
+    Def(String, String),
+    OverDef(String, String),
+    /// The names of a kind that the layer hides: all of them, as one row.
+    Hide(String),
+    /// What the layer that is no file's says of an entity.
+    Live(String),
+}
+
+/// What a row was.
+#[derive(Clone, Debug, PartialEq)]
+enum Was {
+    Record(Record),
+    Over(OverRec),
+    Fields(Fields),
+    Names(Vec<String>),
+}
+
+/// Rows of one layer as they were before a change: each with where it
+/// stood among the rows about it, or - none - that it was not there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Restore {
+    layer: usize,
+    rows: Vec<(Slot, Option<(usize, Was)>)>,
+}
+
+/// A row taken out of a table: where it stood, and what it was.
+fn take<T>(table: &mut Table<T>, key: &str) -> Option<(usize, T)> {
+    let at = table.position(key)?;
+    Some((at, table.0.remove(at).1))
+}
+
+/// The rows of one table that are not in the other as they are in it:
+/// each as `was` has it.
+fn rows_between<T: PartialEq + Clone>(was: &Table<T>, is: &Table<T>, slot: impl Fn(&str) -> Slot, wrap: impl Fn(T) -> Was, out: &mut Vec<(Slot, Option<(usize, Was)>)>) {
+    for (at, (key, value)) in was.0.iter().enumerate() {
+        if is.get(key) != Some(value) {
+            out.push((slot(key), Some((at, wrap(value.clone())))));
+        }
+    }
+    for (key, _) in is.iter().filter(|(key, _)| was.get(key).is_none()) {
+        out.push((slot(key), None));
+    }
+}
+
+impl Restore {
+    /// What makes a layer that is now `is` (and the layer that is no
+    /// file's, `live_is`) what it `was`.
+    fn between(layer: usize, was: &Layer, live_was: &Layer, is: &Layer, live_is: &Layer) -> Restore {
+        let mut rows = Vec::new();
+        for (at, record) in was.entities.iter().enumerate() {
+            if is.entities.iter().find(|r| r.id == record.id) != Some(record) {
+                rows.push((Slot::Entity(record.id.0.clone()), Some((at, Was::Record(record.clone())))));
+            }
+        }
+        for record in is.entities.iter().filter(|record| !was.entities.iter().any(|r| r.id == record.id)) {
+            rows.push((Slot::Entity(record.id.0.clone()), None));
+        }
+        rows_between(&was.over.entities, &is.over.entities, |id| Slot::Over(id.to_string()), Was::Over, &mut rows);
+        rows_between(&live_was.over.entities, &live_is.over.entities, |id| Slot::Live(id.to_string()), Was::Over, &mut rows);
+        rows_between(&was.over.hide, &is.over.hide, |kind| Slot::Hide(kind.to_string()), Was::Names, &mut rows);
+        let none = Table::default();
+        for (over, was, is) in [(false, &was.defs, &is.defs), (true, &was.over.defs, &is.over.defs)] {
+            // (a kind either has a table of; one that has none of it has no rows of it)
+            let kinds: BTreeSet<&str> = was.iter().chain(is.iter()).map(|(kind, _)| kind).collect();
+            for kind in kinds {
+                let slot = |name: &str| if over { Slot::OverDef(kind.to_string(), name.to_string()) } else { Slot::Def(kind.to_string(), name.to_string()) };
+                rows_between(was.get(kind).unwrap_or(&none), is.get(kind).unwrap_or(&none), slot, Was::Fields, &mut rows);
+            }
+        }
+        Restore { layer, rows }
+    }
+}
+
+impl Scene {
+    /// Put rows back as a `Restore` has them: each taken out as it is
+    /// now, and then each that was there put in where it stood - those
+    /// that stood first, first, so that each finds the rows before it
+    /// already in their places.
+    fn put_back(&mut self, restore: &Restore) -> Result<()> {
+        let mut back: Vec<&(Slot, Option<(usize, Was)>)> = restore.rows.iter().collect();
+        back.sort_by_key(|(_, was)| was.as_ref().map(|(at, _)| *at));
+        for put in [false, true] {
+            for (slot, was) in &back {
+                // (each row is taken out on the first pass and, if it
+                // was there, put in on the second)
+                let was = was.as_ref().filter(|_| put);
+                if put && was.is_none() {
+                    continue;
+                }
+                if let Slot::Live(id) = slot {
+                    let live = &mut self.stack.live.over.entities;
+                    match was {
+                        Some((at, Was::Over(change))) => live.insert(*at, id, change.clone()),
+                        _ => drop(take(live, id)),
+                    }
+                    continue;
+                }
+                let l = self.stack.layer_mut(restore.layer)?;
+                match (slot, was) {
+                    (Slot::Entity(_), Some((at, Was::Record(record)))) => l.entities.insert((*at).min(l.entities.len()), record.clone()),
+                    (Slot::Entity(id), _) => l.entities.retain(|r| r.id.0 != *id),
+                    (Slot::Over(id), Some((at, Was::Over(change)))) => l.over.entities.insert(*at, id, change.clone()),
+                    (Slot::Over(id), _) => drop(take(&mut l.over.entities, id)),
+                    (Slot::Def(kind, name), was) | (Slot::OverDef(kind, name), was) => {
+                        let rows = if matches!(slot, Slot::Def(..)) { l.defs.entry(kind) } else { l.over.defs.entry(kind) };
+                        match was {
+                            Some((at, Was::Fields(fields))) => rows.insert(*at, name, fields.clone()),
+                            _ => drop(take(rows, name)),
+                        }
+                    }
+                    (Slot::Hide(kind), Some((at, Was::Names(names)))) => l.over.hide.insert(*at, kind, names.clone()),
+                    (Slot::Hide(kind), _) => drop(take(&mut l.over.hide, kind)),
+                    (Slot::Live(_), _) => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Change the scene: `change` is written into the target layer, the
+    /// layers are composed again and everything made from them is made
+    /// again, and the change that undoes it is handed back. If the
+    /// layers do not hold with it, nothing is changed and the error says
+    /// why. (Nothing is written to a file until [`Scene::save`].)
+    pub fn apply(&mut self, change: Change) -> Result<Change> {
+        // (what was put back goes back where it came from, whichever
+        // layer is being written to now)
+        let layer = match &change {
+            Change::Restore(restore) => restore.layer,
+            _ => self.stack.target(),
+        };
+        let was_dirty = self.stack.dirty().contains(&layer);
+        let (was, live_was) = (self.stack.layers().get(layer).context("no such layer")?.clone(), self.stack.live.clone());
+        let done = self.put(&change, layer).and_then(|()| self.restage());
+        if let Err(e) = done {
+            // (as it was: the rows, and whether the layer wants writing)
+            if self.stack.layers()[layer] != was {
+                *self.stack.layer_mut(layer)? = was;
+            }
+            self.stack.live = live_was;
+            self.stack.set_dirty(layer, was_dirty);
+            return Err(e);
+        }
+        Ok(Change::Restore(Restore::between(layer, &was, &live_was, &self.stack.layers()[layer], &self.stack.live)))
+    }
+
+    /// Is this entity one the layers have, as they now stand? (The
+    /// stage's, or one a change of the same group has just added.)
+    fn has_entity(&self, layer: usize, id: &str) -> bool {
+        self.stage.row(id).is_some() || self.stack.layers()[layer].entities.iter().any(|r| r.id.0 == id)
+    }
+
+    /// The fields a change gives are fields the kind has. (A file's are
+    /// looked at as the file is opened, where the line can be named.)
+    fn fields_known(kind: Option<&Kind>, what: &str, fields: &Fields) -> Result<()> {
+        let Some((kind, has)) = kind.and_then(|kind| Some((kind, kind.fields?))) else { return Ok(()) };
+        for (field, _) in &fields.0 {
+            ensure!(has.contains(&field.as_str()), "{what}: a {} has no field \"{field}\" (it has: {})", kind.name, has.join(", "));
+        }
+        Ok(())
+    }
+
+    /// Put a change into a layer.
+    fn put(&mut self, change: &Change, layer: usize) -> Result<()> {
+        match change {
+            Change::Group(changes) => {
+                for change in changes {
+                    ensure!(!matches!(change, Change::Restore(_)), "rows put back are a change by themselves, not one of a group");
+                    self.put(change, layer)?;
+                }
+            }
+            Change::Restore(restore) => self.put_back(restore)?,
+            Change::Add(record) => {
+                record.id.id()?;
+                ensure!(!self.has_entity(layer, &record.id.0), "there is an entity \"{}\" already", record.id);
+                for (kind, fields) in record.parts.iter() {
+                    Self::fields_known(self.reg.part_kind(kind), &format!("the entity \"{}\", its {kind}", record.id), fields)?;
+                }
+                self.stack.layer_mut(layer)?.entities.push(record.clone());
+            }
+            Change::Remove(id) => {
+                ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
+                let file = self.stack.layers()[layer].path.display().to_string();
+                ensure!(
+                    self.stack.layers()[layer].entities.iter().any(|r| r.id == *id),
+                    "the entity \"{id}\" is defined in {}, which is not the layer being written ({file}): it can be put out of use from here (SetOff), not taken away",
+                    self.stage.row(&id.0).map(|row| self.stage.defined_in(row).0.display().to_string()).unwrap_or_default()
+                );
+                // (with it goes whatever the same layer, and the running
+                // scene, laid over it)
+                take(&mut self.stack.live.over.entities, &id.0);
+                let l = self.stack.layer_mut(layer)?;
+                l.entities.retain(|r| r.id != *id);
+                take(&mut l.over.entities, &id.0);
+            }
+            Change::Define { kind, name, fields } => {
+                let kind = self.reg.called(kind).to_string();
+                Self::fields_known(self.reg.def_kind(&kind), &format!("{kind} \"{name}\""), fields)?;
+                ensure!(
+                    self.stage.defs.get(&kind).is_none_or(|rows| rows.get(name).is_none()) && self.stack.layers()[layer].defs.get(&kind).is_none_or(|rows| rows.get(name).is_none()),
+                    "there is a {kind} \"{name}\" already"
+                );
+                self.stack.layer_mut(layer)?.defs.entry(&kind).0.push((name.clone(), fields.clone()));
+            }
+            Change::Undefine { kind, name } => {
+                let kind = self.reg.called(kind).to_string();
+                let file = self.stack.layers()[layer].path.display().to_string();
+                ensure!(
+                    self.stack.layers()[layer].defs.get(&kind).is_some_and(|rows| rows.get(name).is_some()),
+                    "{kind} \"{name}\" is not a row of the layer being written ({file}){}",
+                    match self.stage.def_defined_in(&kind, name) {
+                        Some(other) => format!(": it is defined in {}, and can be put out of use from here (SetOff), not taken away", other.display()),
+                        None => ": there is none".to_string(),
+                    }
+                );
+                let l = self.stack.layer_mut(layer)?;
+                take(l.defs.entry(&kind), name);
+                if let Some(rows) = l.over.defs.get_mut(&kind) {
+                    take(rows, name);
+                }
+            }
+            Change::Set { target: Target::Entity(id), kind, field, value } => {
+                let kind = self.reg.called(kind).to_string();
+                ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
+                if let Some(value) = value {
+                    Self::fields_known(self.reg.part_kind(&kind), &format!("the entity \"{id}\", its {kind}"), &Fields(vec![(field.clone(), value.clone())]))?;
+                }
+                self.no_longer_live(&id.0, &kind);
+                let l = self.stack.layer_mut(layer)?;
+                if let Some(record) = l.entities.iter_mut().find(|r| r.id == *id) {
+                    match value {
+                        Some(value) => record.parts.entry(&kind).set(field, value.clone()),
+                        None => drop(record.parts.get_mut(&kind).and_then(|part| part.remove(field))),
+                    }
+                } else {
+                    let over = l.over.entities.entry(&id.0);
+                    match value {
+                        Some(value) => over.parts.entry(&kind).set(field, value.clone()),
+                        None => {
+                            // (a part the layer says nothing more of is
+                            // not laid over anything; nor an entity)
+                            over.parts.get_mut(&kind).and_then(|part| part.remove(field));
+                            if over.parts.get(&kind).is_some_and(|part| part.0.is_empty()) {
+                                over.parts.remove(&kind);
+                            }
+                            if over.is_empty() {
+                                l.over.entities.remove(&id.0);
+                            }
+                        }
+                    }
+                }
+            }
+            Change::Set { target: Target::Def(kind, name), field, value, .. } => {
+                let kind = self.reg.called(kind).to_string();
+                if let Some(value) = value {
+                    Self::fields_known(self.reg.def_kind(&kind), &format!("{kind} \"{name}\""), &Fields(vec![(field.clone(), value.clone())]))?;
+                }
+                let defines = self.stack.layers()[layer].defs.get(&kind).is_some_and(|rows| rows.get(name).is_some());
+                ensure!(defines || self.stage.defs.get(&kind).is_some_and(|rows| rows.get(name).is_some()), "there is no {kind} \"{name}\"");
+                let l = self.stack.layer_mut(layer)?;
+                let rows = if defines { l.defs.entry(&kind) } else { l.over.defs.entry(&kind) };
+                match value {
+                    Some(value) => rows.entry(name).set(field, value.clone()),
+                    None => {
+                        rows.get_mut(name).and_then(|row| row.remove(field));
+                        if !defines && rows.get(name).is_some_and(|row| row.0.is_empty()) {
+                            rows.remove(name);
+                        }
+                    }
+                }
+            }
+            Change::SetPart { target: Target::Entity(id), kind, fields } => {
+                let kind = self.reg.called(kind).to_string();
+                ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
+                let known = self.reg.part_kind(&kind).copied();
+                if let Some(fields) = fields {
+                    Self::fields_known(known.as_ref(), &format!("the entity \"{id}\", its {kind}"), fields)?;
+                }
+                self.no_longer_live(&id.0, &kind);
+                // (what the entity has of the kind now: for a part given
+                // whole from another layer than its own)
+                let under = self.stage.entity(&id.0).and_then(|record| record.parts.get(&kind)).cloned();
+                let l = self.stack.layer_mut(layer)?;
+                if let Some(record) = l.entities.iter_mut().find(|r| r.id == *id) {
+                    match fields {
+                        Some(fields) => *record.parts.entry(&kind) = fields.clone(),
+                        None => ensure!(record.parts.remove(&kind).is_some(), "the entity \"{id}\" has no {kind} to take away"),
+                    }
+                } else {
+                    let over = l.over.entities.entry(&id.0);
+                    match fields {
+                        Some(fields) => {
+                            // What is laid over a part lies over it field
+                            // by field: for the part to be exactly what
+                            // is given, every field of the kind is said.
+                            // Of a kind this build does not read, the
+                            // fields cannot be known: it can be given
+                            // whole only if it leaves none out.
+                            let whole = match &known {
+                                Some(known) => (known.full)(fields).with_context(|| format!("the entity \"{id}\", its {kind}"))?,
+                                None => {
+                                    let left_out = under.iter().flat_map(|part| &part.0).find(|(name, _)| fields.get(name).is_none());
+                                    if let Some((name, _)) = left_out {
+                                        bail!("the entity \"{id}\", its {kind}: a kind this build does not read, given whole from another layer than its own, has to say every field it has (it leaves out \"{name}\")");
+                                    }
+                                    fields.clone()
+                                }
+                            };
+                            over.without.retain(|gone| *gone != kind);
+                            *over.parts.entry(&kind) = whole;
+                        }
+                        None => {
+                            ensure!(under.is_some(), "the entity \"{id}\" has no {kind} to take away");
+                            over.parts.remove(&kind);
+                            over.without.push(kind.clone());
+                        }
+                    }
+                }
+            }
+            Change::SetPart { target: Target::Def(kind, name), fields, .. } => {
+                let kind = self.reg.called(kind).to_string();
+                let fields = fields.as_ref().with_context(|| format!("{kind} \"{name}\": a definition is taken away by Undefine"))?;
+                let known = self.reg.def_kind(&kind).copied();
+                Self::fields_known(known.as_ref(), &format!("{kind} \"{name}\""), fields)?;
+                let defines = self.stack.layers()[layer].defs.get(&kind).is_some_and(|rows| rows.get(name).is_some());
+                ensure!(defines || self.stage.defs.get(&kind).is_some_and(|rows| rows.get(name).is_some()), "there is no {kind} \"{name}\"");
+                let whole = match (&known, defines) {
+                    (Some(known), false) => (known.full)(fields).with_context(|| format!("{kind} \"{name}\""))?,
+                    (None, false) => bail!("{kind} \"{name}\": a kind this build does not read is given whole only in the layer that defines it"),
+                    (_, true) => fields.clone(),
+                };
+                let l = self.stack.layer_mut(layer)?;
+                *(if defines { l.defs.entry(&kind) } else { l.over.defs.entry(&kind) }).entry(name) = whole;
+            }
+            Change::Rename { id, name } => self.entity_said(layer, id, |record| record.name = name.clone(), |over| over.name = Some(name.clone()))?,
+            Change::Reparent { id, parent } => {
+                if let Some(parent) = parent {
+                    parent.id()?;
+                }
+                self.entity_said(layer, id, |record| record.parent = parent.clone(), |over| over.parent = Some(parent.clone()))?
+            }
+            Change::SetOff { target: Target::Entity(id), off } => self.entity_said(layer, id, |record| record.off = *off, |over| over.off = Some(*off))?,
+            Change::SetOff { target: Target::Def(kind, name), off } => {
+                let kind = self.reg.called(kind).to_string();
+                let hidden_here = self.stack.layers()[layer].over.hide.get(&kind).is_some_and(|names| names.contains(name));
+                if *off {
+                    ensure!(self.stage.defs.get(&kind).is_some_and(|rows| rows.get(name).is_some()), "there is no {kind} \"{name}\" in use to put out of it");
+                    self.stack.layer_mut(layer)?.over.hide.entry(&kind).push(name.clone());
+                } else {
+                    ensure!(
+                        hidden_here,
+                        "{kind} \"{name}\" is not put out of use by the layer being written ({}): what another layer hides is brought back in that layer",
+                        self.stack.layers()[layer].path.display()
+                    );
+                    let hide = &mut self.stack.layer_mut(layer)?.over.hide;
+                    hide.entry(&kind).retain(|hidden| hidden != name);
+                    if hide.get(&kind).is_some_and(|names| names.is_empty()) {
+                        hide.remove(&kind);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Something said of an entity itself - its name, what it stands on,
+    /// whether it is off: in its own row where the layer defines it,
+    /// else laid over it from there.
+    fn entity_said(&mut self, layer: usize, id: &IdText, own: impl FnOnce(&mut Record), over: impl FnOnce(&mut OverRec)) -> Result<()> {
+        ensure!(self.has_entity(layer, &id.0), "there is no entity \"{id}\"");
+        let l = self.stack.layer_mut(layer)?;
+        match l.entities.iter_mut().find(|r| r.id == *id) {
+            Some(record) => own(record),
+            None => over(l.over.entities.entry(&id.0)),
+        }
+        Ok(())
+    }
+
+    /// What the running scene said of a part gives way to what is now
+    /// written of it: the layer that is no file's is over every other,
+    /// and would go on hiding the change.
+    fn no_longer_live(&mut self, id: &str, kind: &str) {
+        let live = &mut self.stack.live.over.entities;
+        if let Some(over) = live.get_mut(id) {
+            over.parts.remove(kind);
+            if over.is_empty() {
+                live.remove(id);
+            }
+        }
+    }
+
+    /// One part of one entity said anew, as its own type: for what
+    /// changes from moment to moment as a scene runs or a thing is
+    /// dragged. Nothing is handed back to undo it, and no file hears of
+    /// it: it is kept over every layer, in the one that is no file's,
+    /// until a change is applied to the same part - which then is what
+    /// the part is.
+    ///
+    /// What is made from the entity is made again and nothing else: its
+    /// component in the scene's world, where it and whatever stands on
+    /// it are, and the effects or the environment if its kinds are what
+    /// those are made of ([`Scene::effects_version`],
+    /// [`Scene::env_version`]). The layers are not composed again -
+    /// unless the entity had no such part: then it is a part given, and
+    /// the stage is checked as for any change.
+    ///
+    /// (The part is written out as a row as it is set, which is the cost
+    /// of the stage staying the truth at every moment. What a running
+    /// session holds without writing it out comes with sessions.)
+    pub fn set<T: Part>(&mut self, id: Id, part: &T) -> Result<()> {
+        let row = self.row_of(id).ok_or_else(|| anyhow!("the scene has no entity of the number {}", id.0))?;
+        let fields = Fields::of(part)?;
+        let name = self.stage.entities[row].id.0.clone();
+        let had = self.stage.entities[row].parts.get(T::NAME).is_some();
+        let live_was = self.stack.live.over.entities.get(&name).cloned();
+        *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
+        if !had {
+            return self.restage().inspect_err(|_| {
+                let live = &mut self.stack.live.over.entities;
+                match live_was {
+                    Some(was) => *live.entry(&name) = was,
+                    None => drop(live.remove(&name)),
+                }
+            });
+        }
+
+        let moved = self.stage.set_part(row, T::NAME, &fields)?;
+        let mut costs: BTreeSet<Cost> = self.reg.part_kind(T::NAME).map(|kind| kind.cost).into_iter().collect();
+        let mut starts = false;
+        for &at in &moved {
+            let record = &self.stage.entities[at];
+            let Some(e) = self.entities.by_id(self.stage.ids[at]) else { continue };
+            if at == row {
+                self.entities.insert(e, part.clone());
+            }
+            if T::NAME == Transform::NAME {
+                // (it, and what stands on it, are somewhere else: what
+                // each carries hears of it)
+                let placed: WorldTransform = self.stage.placed[at];
+                self.entities.insert(e, placed);
+                costs.extend(record.parts.iter().filter_map(|(kind, _)| self.reg.part_kind(kind)).map(|kind| kind.cost));
+                starts |= record.parts.get(Spawn::NAME).is_some();
+            }
+        }
+        if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
+            self.remake_effects()?;
+        }
+        if [Sun::NAME, Air::NAME, View::NAME].contains(&T::NAME) || starts {
+            self.remake_lights()?;
+        }
+        self.touched.extend(costs);
+        Ok(())
+    }
+}
