@@ -44,6 +44,12 @@ const uint META_SWAY = 1u << 26;
 // the mask it holds is without the voxels the wind moves)
 const uint META_SWAYED = 1u << 27;
 const int MAX_LEVELS = 12;
+#ifdef SVO_GROUP_STACK
+// Each invocation owns one column. A group of lanes reading different
+// levels still reads different shared-memory banks. Successive walks in
+// an invocation reuse its column after the previous walk returns.
+shared uint groupStack[MAX_LEVELS][gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z];
+#endif
 
 // Octahedral 8+8 decode (y-up).
 vec3 nodeNormal(uint nodeIdx) {
