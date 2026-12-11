@@ -23,6 +23,12 @@ impl AnimatedDraw {
         self.paused = paused;
     }
 
+    /// The clock and admission count of the currently pickable pose. Camera,
+    /// authored scene and physics frame changes are tracked by the viewport.
+    pub fn editor_pose(&self) -> (u64, usize) {
+        (self.time_override.unwrap_or(self.played_seconds).to_bits(), self.pieces.len())
+    }
+
     pub fn bounds(&self, id: Id) -> Option<Bounds> {
         Animations::bounds(&self.pieces, id)
     }

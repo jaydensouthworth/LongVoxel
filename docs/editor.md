@@ -149,3 +149,7 @@ In Edit mode, click **Brush B** or press **B**. Choose **Add** or **Carve**, the
 Point at a world surface and click once per stamp. The mint outline shows the addition outside the clicked face. The coral outline shows the cut starting inside that face. Cubes are 1, 3, 7 or 15 voxels wide. The preview and stroke use the same signed voxel coordinates and the 512 m viewport picking reach. Opaque terrain and authored placed models provide surfaces. A nearer paused rigid body or animated limb blocks the brush.
 
 **Ctrl+Z** reverses one click, **Ctrl+Y** reapplies it, and **Ctrl+S** writes the edited voxel stores. **B** or **Esc** closes the brush. The editor keeps brush history alongside entity edits.
+
+The viewport computes moving brush previews on a single background worker. The outline appears when the exact result for the current pointer is ready. Clicking a completed outline reuses its terrain hit after checking current edits and occluders. Clicking before it appears resolves that ray immediately.
+
+To measure moving-pointer costs on the authored Alpine scene, run `cargo test --release -p voxel-app --bin voxel alpine_hover_latency -- --ignored --nocapture`. It compares 80 directions at spawn and 800 m above it, checking the exact result against a synchronous surface query. It reports UI submission and collection time, preview latency and the cached press time separately.

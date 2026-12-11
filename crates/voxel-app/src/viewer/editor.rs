@@ -74,6 +74,7 @@ pub(super) struct Editor {
     graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
     brush: Option<brush::Brush>,
+    brush_worker: Option<brush::worker::Worker>,
     browser: Option<hierarchy::Browser>,
     notice: Option<String>,
     picture: Option<Panel>,
@@ -423,7 +424,7 @@ impl Editor {
     pub fn toggle(&mut self, active: bool) {
         self.cancel_drag();
         self.palette = None;
-        self.brush = None;
+        self.close_brush();
         self.browser = None;
         self.handles = handles::Handles::default();
         self.notice = None;

@@ -455,21 +455,7 @@ impl crate::Scene {
     /// First occupied world voxel and the faces crossed to enter it.
     pub fn surface_hit(&self, from: [f64; 3], dir: [f64; 3], reach_m: f64)
         -> Result<Option<voxel_engine::ray::VoxelHit<()>>> {
-        let voxels = self.voxels()?;
-        // Cache the current 4x4x4 block across consecutive fine voxel visits.
-        let mut block = None;
-        let mut mask = 0;
-        let occupied = |voxel: [i64; 3]| {
-            let low = voxel.map(|n| n.div_euclid(4) * 4);
-            if block != Some(low) {
-                block = Some(low);
-                mask = voxels.sample_block(low, 1, &mut [0; 64], &mut [0.; 3]);
-                mask |= voxels.buried(low, 1, &mut [0; 64]);
-            }
-            let bit = voxel[0].rem_euclid(4) + 4 * voxel[1].rem_euclid(4) + 16 * voxel[2].rem_euclid(4);
-            (mask & (1 << bit) != 0).then_some(())
-        };
-        voxel_engine::ray::cast(from.into(), dir.into(), reach_m, self.frame().voxel_m, occupied)
+        voxel_engine::ray::cast_surface(self.voxels()?.as_ref(), from.into(), dir.into(), reach_m, self.frame().voxel_m)
     }
 }
 

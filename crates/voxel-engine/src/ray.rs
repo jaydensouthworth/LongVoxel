@@ -85,6 +85,26 @@ pub fn cast<T>(
     }
 }
 
+/// First occupied surface voxel, including buried material exposed by carving.
+/// The source can also be queried by a background worker independently of a scene.
+pub fn cast_surface(source: &dyn crate::source::VoxelSource, origin: DVec3, direction: DVec3, reach_m: f64, voxel_m: f64)
+    -> Result<Option<VoxelHit<()>>> {
+    // Cache the current 4x4x4 block across consecutive fine voxel visits.
+    let mut block = None;
+    let mut mask = 0;
+    let occupied = |voxel: [i64; 3]| {
+        let low = voxel.map(|n| n.div_euclid(4) * 4);
+        if block != Some(low) {
+            block = Some(low);
+            mask = source.sample_block(low, 1, &mut [0; 64], &mut [0.; 3]);
+            mask |= source.buried(low, 1, &mut [0; 64]);
+        }
+        let bit = voxel[0].rem_euclid(4) + 4 * voxel[1].rem_euclid(4) + 16 * voxel[2].rem_euclid(4);
+        (mask & (1 << bit) != 0).then_some(())
+    };
+    cast(origin, direction, reach_m, voxel_m, occupied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

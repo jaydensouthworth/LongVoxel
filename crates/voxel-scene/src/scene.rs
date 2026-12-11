@@ -1162,6 +1162,12 @@ impl Scene {
         self.stores.iter().find(|slot| slot.name == name).map(|slot| slot.store.path())
     }
 
+    /// Revision of every authored voxel source. A weaker layer can change
+    /// under a clean strongest store, so cached queries must check all of them.
+    pub fn edit_revisions(&self) -> Result<impl Iterator<Item = u64> + '_> {
+        Ok(self.near()?.voxels.authored_layers().map(|source| source.revision()))
+    }
+
     /// Authored voxel stores, weakest to strongest, including the implicit
     /// edits store when the scene has no explicit voxel edit layers.
     pub fn edit_layer_names(&self) -> impl DoubleEndedIterator<Item = &str> {

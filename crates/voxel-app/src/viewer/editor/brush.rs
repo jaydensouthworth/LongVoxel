@@ -1,10 +1,16 @@
 //! Face-aligned integer voxel stamps in the authored edit store.
 use super::{area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, ACCENT, SELECT_M, WIDTH};
+pub(super) mod worker;
 use anyhow::Result;
 use ash::vk;
 use glam::DVec3;
-use voxel_engine::{edit::Shape, ray::VoxelHit};
+use std::sync::Arc;
+use voxel_engine::{
+    edit::{Edited, Shape},
+    ray::{cast_surface, VoxelHit},
+};
 use voxel_scene::Change;
+use voxel_sim::runner::Snapshot;
 
 const SIZES: [i64; 4] = [1, 3, 7, 15];
 const ADD: [u8; 3] = [106, 232, 205];
@@ -18,6 +24,12 @@ pub(super) fn visible_surface(
     eye: DVec3,
     dir: DVec3,
 ) -> Result<Option<VoxelHit<()>>> {
+    let front = occluder(live, eye, dir)?;
+    let hit = scene.surface_hit(eye.into(), dir.into(), front.unwrap_or(SELECT_M))?;
+    Ok(hit.filter(|h| front.is_none_or(|d| h.distance_m < d)))
+}
+
+fn occluder(live: Option<&Live>, eye: DVec3, dir: DVec3) -> Result<Option<f64>> {
     let mut front = None;
     if let Some(live) = live {
         front = live
@@ -27,8 +39,7 @@ pub(super) fn visible_surface(
             front = Some(hit.distance_m);
         }
     }
-    let hit = scene.surface_hit(eye.into(), dir.into(), front.unwrap_or(SELECT_M))?;
-    Ok(hit.filter(|h| front.is_none_or(|d| h.distance_m < d)))
+    Ok(front)
 }
 
 /// At an edge or corner use the most front-facing face, with XYZ tie order.
@@ -85,7 +96,9 @@ struct Query {
     angles: [f32; 3],
     view: Rect,
     panel: Rect,
-    bodies: usize,
+    bodies: (usize, u32),
+    actors: Option<(u64, usize)>,
+    scene: u64,
     voxels: u64,
 }
 
@@ -100,6 +113,13 @@ pub(super) struct Brush {
     versions: (u64, u64),
     query: Option<Query>,
     stamp: Option<Stamp>,
+    complete: bool,
+    ticket: Option<u64>,
+    front: Option<f64>,
+    // Keep identities alive while the cache can refer to their addresses.
+    source: Option<Arc<Edited>>,
+    snapshot: Option<Arc<Snapshot>>,
+    revisions: Vec<u64>,
 }
 
 impl Brush {
@@ -122,6 +142,12 @@ impl Brush {
             versions: (scene.inspection_revision(), scene.materials_version()),
             query: None,
             stamp: None,
+            complete: false,
+            ticket: None,
+            front: None,
+            source: None,
+            snapshot: None,
+            revisions: Vec::new(),
         }
     }
 
@@ -154,6 +180,8 @@ impl Brush {
     pub(super) fn invalidate(&mut self) {
         self.query = None;
         self.stamp = None;
+        self.complete = false;
+        self.ticket = None;
     }
     pub(super) fn bounds(&self) -> Option<Bounds> {
         self.stamp.map(|s| s.bounds(self.unit))
@@ -166,22 +194,102 @@ impl Brush {
         }
     }
 
-    fn target(
-        &self,
+    fn resolve(
+        &mut self,
+        worker: &mut Option<worker::Worker>,
         scene: &Scene,
         live: Option<&Live>,
         camera: &Camera,
         view: Rect,
+        panel: Rect,
         cursor: [f64; 2],
+        press: bool,
     ) -> Result<Option<Stamp>> {
-        let Some(dir) = ray(camera, view, cursor) else {
-            return Ok(None);
-        };
-        if self.layers.is_empty() || (!self.carve && self.materials.is_empty()) {
+        if panel.holds(cursor)
+            || self.layers.is_empty()
+            || (!self.carve && self.materials.is_empty())
+        {
+            self.invalidate();
             return Ok(None);
         }
-        Ok(visible_surface(scene, live, camera.pos, dir)?
-            .and_then(|hit| Stamp::at(hit, dir, SIZES[self.size], self.carve)))
+        let Some(dir) = ray(camera, view, cursor) else {
+            self.invalidate();
+            return Ok(None);
+        };
+        let source = scene.voxels()?;
+        let body = live.and_then(Live::editor_body_frame);
+        let query = Query {
+            at: cursor,
+            eye: camera.pos,
+            angles: [camera.yaw, camera.pitch, camera.fov_y],
+            view,
+            panel,
+            bodies: body.map_or((0, 0), |(s, alpha)| {
+                (Arc::as_ptr(s) as usize, alpha.to_bits())
+            }),
+            actors: live.map(|live| live.animation.editor_pose()),
+            scene: scene.inspection_revision(),
+            voxels: source.revision(),
+        };
+        let same = self.query == Some(query)
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|previous| Arc::ptr_eq(previous, &source))
+            && self.revisions.iter().copied().eq(scene.edit_revisions()?);
+        // Validate the actual nearest posed limb/body again on a click.
+        let front = if !same || press {
+            occluder(live, camera.pos, dir)?
+        } else {
+            self.front
+        };
+        if !same || front != self.front {
+            self.invalidate();
+            self.query = Some(query);
+            self.front = front;
+            self.snapshot = body.map(|(s, _)| s.clone());
+            self.source = Some(source.clone());
+            self.revisions.clear();
+            self.revisions.extend(scene.edit_revisions()?);
+            if !press {
+                if worker.is_none() {
+                    *worker = Some(worker::Worker::start()?);
+                }
+                self.ticket = Some(worker.as_ref().unwrap().submit(worker::Ray {
+                    source: source.clone(),
+                    eye: camera.pos,
+                    dir,
+                    reach: front.unwrap_or(SELECT_M),
+                    unit: self.unit,
+                }));
+                return Ok(None);
+            }
+        }
+        if !self.complete {
+            let ready = self.ticket.and_then(|id| worker.as_ref()?.take(id));
+            let hit = if let Some(result) = ready {
+                result?
+            } else if press {
+                if let Some(worker) = worker {
+                    worker.cancel();
+                }
+                cast_surface(
+                    source.as_ref(),
+                    camera.pos,
+                    dir,
+                    front.unwrap_or(SELECT_M),
+                    self.unit,
+                )?
+            } else {
+                return Ok(None);
+            };
+            self.stamp = hit
+                .filter(|h| front.is_none_or(|d| h.distance_m < d))
+                .and_then(|hit| Stamp::at(hit, dir, SIZES[self.size], self.carve));
+            self.complete = true;
+            self.ticket = None;
+        }
+        Ok(self.stamp)
     }
 
     fn choose(&mut self, x: f64, y: f64) {
@@ -300,6 +408,9 @@ impl Editor {
         if self.brush.take().is_none() {
             return false;
         }
+        if let Some(worker) = &self.brush_worker {
+            worker.cancel();
+        }
         self.status(None);
         true
     }
@@ -320,23 +431,16 @@ impl Editor {
         };
         let view = area(shown);
         let panel = picture.rect(view);
-        if !view.holds(cursor) || panel.holds(cursor) {
-            brush.invalidate();
-            return Ok(());
-        }
-        let query = Query {
-            at: cursor,
-            eye: camera.pos,
-            angles: [camera.yaw, camera.pitch, camera.fov_y],
+        brush.resolve(
+            &mut self.brush_worker,
+            scene,
+            live,
+            camera,
             view,
             panel,
-            bodies: live.map_or(0, Live::editor_snapshot_id),
-            voxels: scene.voxels()?.revision(),
-        };
-        if brush.query != Some(query) {
-            brush.stamp = brush.target(scene, live, camera, view, cursor)?;
-            brush.query = Some(query);
-        }
+            cursor,
+            false,
+        )?;
         Ok(())
     }
 
@@ -369,6 +473,10 @@ impl Editor {
             }
             return Ok(None);
         };
+        // Input can arrive before the next redraw after an undo or scene recompose.
+        if brush.refresh(scene) {
+            self.picture = None;
+        }
         if panel.holds(cursor) {
             if x >= 268. && y < 29. {
                 self.close_brush();
@@ -378,9 +486,17 @@ impl Editor {
             }
             return Ok(Some(false));
         }
-        // Recast at press time so successive clicks, undo or a camera move
-        // between draws cannot stamp the previous preview.
-        let Some(stamp) = brush.target(scene, live, camera, view, cursor)? else {
+        let Some(stamp) = brush.resolve(
+            &mut self.brush_worker,
+            scene,
+            live,
+            camera,
+            view,
+            panel,
+            cursor,
+            true,
+        )?
+        else {
             return Ok(Some(false));
         };
         let material = if brush.carve {
@@ -421,6 +537,138 @@ mod tests {
     use std::{fs, path::Path};
     use voxel_scene::{Overrides, Project, Registry};
     use winit::keyboard::{KeyCode, ModifiersState};
+
+    use std::time::{Duration, Instant};
+
+    fn wait_preview(
+        e: &mut Editor,
+        scene: &Scene,
+        cam: &Camera,
+        shown: vk::Rect2D,
+    ) -> Result<Option<Stamp>> {
+        let start = Instant::now();
+        loop {
+            e.update_brush_preview(scene, None, cam, shown)?;
+            let brush = e.brush.as_ref().unwrap();
+            if brush.complete {
+                return Ok(brush.stamp);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "brush worker did not finish"
+            );
+            std::thread::sleep(Duration::from_micros(40));
+        }
+    }
+
+    #[test]
+    #[ignore = "measures moving Alpine brush rays on the CPU"]
+    fn alpine_hover_latency() -> Result<()> {
+        let root = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let mut registry = Registry::core();
+        alpine::register(&mut registry);
+        let open = || {
+            alpine::open(
+                &root.scene("alpine"),
+                &registry,
+                Overrides::default(),
+                alpine::Variant::default(),
+            )
+        };
+        let scene = open()?;
+        let reference = open()?;
+        // The normal viewer constructs its world source during startup, before any brush opens.
+        for current in [&scene, &reference] {
+            let since = Instant::now();
+            current.voxels()?;
+            eprintln!(
+                "Alpine scene source initialization {:.3} ms",
+                since.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let shown = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 100 },
+            extent: vk::Extent2D {
+                width: 1600,
+                height: 900,
+            },
+        };
+        let view = area(shown);
+        let at = [800., 550.];
+        let mut e = Editor::default();
+        e.toggle(true);
+        e.toggle_brush(&scene);
+        e.update_scale(1.);
+        e.move_pointer(at);
+        let panel = e.picture.as_ref().unwrap().rect(view);
+        for elevation in [0., 800.] {
+            let mut samples = [const { Vec::<Duration>::new() }; 5];
+            let eye = DVec3::from_array(scene.start().at) + elevation * DVec3::Y;
+            for i in 0..80 {
+                let cam = Camera {
+                    pos: eye,
+                    yaw: i as f32 * 0.055,
+                    pitch: (((i % 11) as f32 - 4.) * 0.08).atan(),
+                    fov_y: 60f32.to_radians(),
+                };
+                let since = Instant::now();
+                e.update_brush_preview(&scene, None, &cam, shown)?;
+                samples[0].push(since.elapsed());
+                while !e.brush.as_ref().unwrap().complete {
+                    assert!(since.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_micros(40));
+                    let poll = Instant::now();
+                    e.update_brush_preview(&scene, None, &cam, shown)?;
+                    if e.brush.as_ref().unwrap().complete {
+                        samples[1].push(poll.elapsed());
+                    }
+                }
+                samples[2].push(since.elapsed());
+                let brush = e.brush.as_mut().unwrap();
+                let since = Instant::now();
+                let stamp = brush.resolve(
+                    &mut e.brush_worker,
+                    &scene,
+                    None,
+                    &cam,
+                    view,
+                    panel,
+                    at,
+                    true,
+                )?;
+                samples[3].push(since.elapsed());
+                let since = Instant::now();
+                let dir = ray(&cam, view, at).unwrap();
+                let expected = reference
+                    .surface_hit(eye.into(), dir.into(), SELECT_M)?
+                    .and_then(|hit| Stamp::at(hit, dir, SIZES[brush.size], brush.carve));
+                samples[4].push(since.elapsed());
+                assert_eq!(stamp, expected);
+            }
+            for (name, sample) in [
+                "submit",
+                "collect",
+                "end-to-end",
+                "warm press",
+                "synchronous exact",
+            ]
+            .into_iter()
+            .zip(samples.iter_mut())
+            {
+                sample.sort();
+                let at =
+                    |p: usize| sample[(p * sample.len()).div_ceil(100) - 1].as_secs_f64() * 1e3;
+                eprintln!(
+                    "Alpine +{elevation}m {name} n={} p50={:.4} p95={:.4} p99={:.4} ms",
+                    sample.len(),
+                    at(50),
+                    at(95),
+                    at(99)
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn stamps_cover_one_side_of_each_signed_face_and_ties_are_stable() {
@@ -503,8 +751,7 @@ mod tests {
         panel(&mut e, &mut scene, 330., 140.)?; // 3³
         e.update_scale(1.5);
         e.move_pointer([800., 550.]);
-        e.update_brush_preview(&scene, None, &cam, shown)?;
-        let stamp = e.brush.as_ref().unwrap().stamp.unwrap();
+        let stamp = wait_preview(&mut e, &scene, &cam, shown)?.unwrap();
         assert_eq!(stamp.lo, [31_999_999, 0, -32_000_002]);
         assert_eq!(stamp.hi, [32_000_001, 2, -32_000_000]);
         assert_eq!(e.brush_click(&mut scene, None, &cam, shown)?, Some(true));
@@ -526,8 +773,7 @@ mod tests {
         panel(&mut e, &mut scene, 204., 47.)?;
         e.update_scale(1.5);
         e.move_pointer([800., 550.]);
-        e.update_brush_preview(&scene, None, &cam, shown)?;
-        let carved = e.brush.as_ref().unwrap().stamp.unwrap();
+        let carved = wait_preview(&mut e, &scene, &cam, shown)?.unwrap();
         assert_eq!(carved.lo, carved.hi);
         assert_eq!(carved.lo[1], 2);
         assert_eq!(e.brush_click(&mut scene, None, &cam, shown)?, Some(true));
@@ -538,6 +784,50 @@ mod tests {
         e.update_brush_preview(&scene, None, &cam, shown)?;
         assert!(e.brush.as_ref().unwrap().bounds().is_none());
         assert_eq!(e.brush_click(&mut scene, None, &cam, shown)?, Some(false));
+        // Each tool setting retires its outstanding preview.
+        for (x, y) in [(25., 47.), (333., 140.), (333., 80.), (333., 110.)] {
+            e.update_scale(1.5);
+            e.move_pointer([900., 575.]);
+            e.update_brush_preview(&scene, None, &cam, shown)?;
+            assert!(e.brush.as_ref().unwrap().ticket.is_some());
+            panel(&mut e, &mut scene, x, y)?;
+            assert!(e.brush.as_ref().unwrap().query.is_none());
+        }
+        // Queue a ray, move before collection and invalidate it by closing the tool.
+        e.update_scale(1.5);
+        e.move_pointer([900., 575.]);
+        e.update_brush_preview(&scene, None, &cam, shown)?;
+        let moved = e.brush.as_ref().unwrap().ticket.unwrap();
+        e.move_pointer([870., 575.]);
+        e.update_brush_preview(&scene, None, &cam, shown)?;
+        let old = e.brush.as_ref().unwrap().ticket.unwrap();
+        assert_ne!(moved, old);
+        assert!(e.brush_worker.as_ref().unwrap().take(moved).is_none());
+        e.close_brush();
+        e.toggle_brush(&scene);
+        e.update_scale(1.5);
+        e.move_pointer([800., 550.]);
+        e.update_brush_preview(&scene, None, &cam, shown)?;
+        assert_ne!(e.brush.as_ref().unwrap().ticket, Some(old));
+        assert!(e.brush_worker.as_ref().unwrap().take(old).is_none());
+        let original = wait_preview(&mut e, &scene, &cam, shown)?.unwrap();
+        // The lower layer changes directly while the strongest revision is unchanged.
+        let upper = scene.voxels()?.revision();
+        let higher = [carved.lo[0], 8, carved.lo[2]];
+        scene
+            .edit_layer("terrain-edits")?
+            .edit(|layer| layer.set(higher, 9));
+        assert_eq!(scene.voxels()?.revision(), upper);
+        assert_ne!(original.lo, [higher[0], 9, higher[2]]);
+        let brush = e.brush.as_ref().unwrap();
+        let expected_material = scene.material(&brush.materials[brush.material]).unwrap();
+        assert_eq!(e.brush_click(&mut scene, None, &cam, shown)?, Some(true));
+        assert_eq!(
+            scene
+                .edit_layer("paint")?
+                .read(|layer| layer.get([higher[0], 9, higher[2]])),
+            Some(expected_material)
+        );
         // A drop over a tool goes to Assets. Text entry retains ownership
         // of B and a subsequent drop, including the hierarchy's ID field.
         let dropped = tmp.join("arch.vox");
