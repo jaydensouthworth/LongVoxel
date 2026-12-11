@@ -160,11 +160,12 @@ that go with how threads fall.
    verify the edited skyline again. Cover voxel edits and placed models.
    Voxel edits pass the signed 204.8 km Vulkan check. Each 512 m wide,
    1,024 m tall test tower changes 22 pixels in a 4 by 6 pixel rectangle
-   on the 1440p skyline. The arrival check resolves its 6.25 cm opening.
+   on the 1440p skyline. After saving, changing the stone material ID and
+   reopening from disk, the same 22 pixel positions change in each view.
+   On arrival, the detailed tree distinguishes a single 6.25 cm air cell
+   inside each tower from the adjacent stone, including after the ID change.
    A live edit and Stop update the far buffers while the camera stays
-   still. Saving to disk, discarding the scene and reopening also restores
-   both silhouettes and their fine openings, including after reassigning
-   the stone material ID. A separate CPU test traces the packed far cells
+   still. A separate CPU test traces the packed far cells
    of reopened, pivoted file models at ±204.8 km and picks their stable
    entity IDs on arrival. A second Vulkan comparison opens two RON-authored
    facades assembled from a shared file model. At 204.8 km they change
