@@ -81,19 +81,36 @@ fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
     let cache = std::env::temp_dir().join(format!("longvoxel-landmark-{}", std::process::id()));
     let opts = OpenOptions { cache_dir: cache.clone(), gen_angle: 0.001, quick: None };
     let anchor = [0.0, HEIGHT_M as f32, Z_M as f32];
-    let mut distant = Vec::new();
     std::fs::create_dir(&cache).unwrap();
-    for pass in ["cold", "cached"] {
+    let bare = authored_scene(anchor, false);
+    let files = ["near", "far"].map(|kind| bare.cache_file(&opts, kind, opts.gen_angle).0);
+    let mut saved = None;
+    for pass in ["cold", "procedural cache present"] {
+        if pass != "cold" {
+            let base = bare.build_voxels(&opts).unwrap();
+            assert!(base.world.nodes.iter().all(|n| n.mask == [0; 2]), "unmodified sky");
+            saved = Some(files.each_ref().map(|path| std::fs::read(path).unwrap()));
+        }
+        // Runtime edits belong to this opening of the scene.
         let scene = authored_scene(anchor, true);
         let built = scene.build_voxels(&opts).unwrap();
         for sign in [-1, 1] {
             let x = (sign * DISTANCE_M) as f64;
             let target = [x + 8.0, HEIGHT_M as f64 + 8.0, Z_M as f64 + 8.0];
             assert_eq!(material_at(&built, 0, target), None, "distant near window");
-            assert_eq!(material_at(&built, 1, [x, HEIGHT_M as f64 + 1024.0, Z_M as f64]), None, "sky above");
-            let material = material_at(&built, 1, target);
-            eprintln!("{pass} far tree at {x} metres: {material:?}");
-            distant.push(material);
+            assert_eq!(material_at(&built, 1, target), Some(STONE), "{pass} far material at {x}");
+            let first_hit = |y: f64| (0..=DISTANCE_M).step_by(16).find(|distance| {
+                material_at(&built, 1, [(distance * sign) as f64, y, Z_M as f64 + 8.0]).is_some()
+            });
+            let face = first_hit(target[1]).expect("ray reaches the tower");
+            assert!((face - (DISTANCE_M - 256)).abs() <= 256, "far LOD of tower face, at {face} m");
+            assert_eq!(first_hit(HEIGHT_M as f64 + 1024.0), None, "clear sky above the tower");
+            eprintln!("{pass}, looking towards {x} metres: first occupied far cell {face} m away, sky above");
+        }
+        if let Some(bytes) = &saved {
+            assert_eq!(files.each_ref().map(|path| std::fs::read(path).unwrap()), *bytes);
+        } else {
+            assert!(files.iter().all(|path| !path.exists()), "private edited build leaves the procedural cache cold");
         }
     }
     for sign in [-1, 1] {
@@ -107,7 +124,7 @@ fn authored_towers_at_204_km_reach_the_far_tree_and_resolve_on_arrival() {
         eprintln!("near tree at {x} metres: 6.25 cm opening and adjacent stone verified");
     }
     std::fs::remove_dir_all(cache).unwrap();
-    assert_eq!(distant, vec![Some(STONE); 4], "signed far horizons, including cache reload");
+
 }
 
 /// The two cameras look horizontally in opposite directions, in weather
