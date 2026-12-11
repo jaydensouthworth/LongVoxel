@@ -40,6 +40,7 @@ pub mod mirror;
 pub mod place;
 pub mod project;
 pub mod graphics;
+pub mod game;
 pub mod input;
 pub mod registry;
 pub mod scene;

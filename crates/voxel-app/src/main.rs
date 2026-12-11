@@ -4,6 +4,7 @@ use alpine::{author::Flight, AlpineSource, VISTA_AGL_M};
 #[cfg(test)]
 mod alpine_test;
 mod emitter_test;
+mod game;
 mod governor;
 mod display;
 use voxel_scene::graphics::TraceRate;
@@ -48,6 +49,8 @@ struct Args {
     import_model: Option<std::path::PathBuf>,
     audio_out: Option<std::path::PathBuf>,
     nav_to: Option<DVec3>,
+    game: Option<std::path::PathBuf>,
+    game_fps: u32,
     audio_seconds: f64,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
@@ -215,6 +218,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         import_model: None,
         audio_out: None,
         nav_to: None,
+        game: None,
+        game_fps: 250,
         audio_seconds: 1.0,
         walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
@@ -319,6 +324,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--scene" => a.scene = val(),
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
             "--pos" => a.pos = Some(vec3(&val())),
+            "--game" => a.game = Some(val().into()),
+            "--game-fps" => a.game_fps = val().parse().expect("game presentation rate"),
             "--nav-to" => a.nav_to = Some(vec3(&val())),
             "--view-pos" => a.view_pos = Some(vec3(&val())),
             "--agl" => a.agl = Some(val().parse().unwrap()),
@@ -3200,6 +3207,9 @@ fn main() -> Result<()> {
     let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
+    }
+    if let Some(path) = &args.game {
+        return game::run(scene, path, args.game_fps);
     }
     if let Some(goal) = args.nav_to {
         use voxel_sim::navigation::{FollowStatus, GroundLimits, GroundStatus};
