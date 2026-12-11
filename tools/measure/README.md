@@ -673,7 +673,10 @@ streaming active.
 Each row covers the last 3,880 of 4,200 frames, using the viewer's
 percentile index. All four flights ended at the same position and camera
 angles. Primary tracing alone exceeded 4 ms in all 7,760 measured full-rate
-frames and consumed 75% of the median GPU frame.
+frames and consumed 75% of the median GPU frame. Inside that stage,
+the plain primary walk took 4.076/4.104 ms median and the sway dispatch
+took 0.736/0.741 ms. Those two dispatches, which include per-hit
+processing, took at least 4.622 and 4.652 ms across the two runs.
 At p99 the full-rate scheduler cost 0.405–0.406 ms, shading cost
 0.480–0.483 ms, and resolve cost 0.490–0.492 ms. Halving each measured
 frame's trace time while holding its other passes fixed projects a GPU
@@ -750,6 +753,28 @@ for tag in full_a quarter full_b; do
 done
 "$bin" --diff "$out/full_a_00320.png" "$out/quarter_00320.png" 8
 ```
+
+#### Four-row tile order
+
+The experiment at `410a944` dispatched full-rate 32×32 ray tiles in
+four-row bands to bring nearby parts of the world tree closer together
+in execution order. Each tile kept its original rays and their Morton
+order. The comparison used the same 4,200-frame streaming flight and
+dropped the first 320 frames. Both release binaries matched all 29
+shader modules of their respective checkouts. The 1279×719 material
+images after 320 frames matched in every pixel.
+
+| Full-rate trial | Trace median ms | Trace p99 ms | GPU passes p99 ms | Headless wall 1% low fps |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 4.857 | 5.395 | 7.258 | 124.04 |
+| Four-row bands | 4.841 | 5.339 | 7.242 | 123.81 |
+| Four-row bands | 4.862 | 5.405 | 7.245 | 122.82 |
+| Original | 4.888 | 5.664 | 7.350 | 121.99 |
+
+Across matching camera frame numbers, the bands saved 0.020 ms of
+median trace time and 0.018 ms of total GPU time. The first control had
+a lower trace p99 than the second banded run. Both trial wall lows fell
+inside the control range. Production retains the original tile order.
 
 ### Fullscreen present-stage control
 
