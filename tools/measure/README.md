@@ -263,3 +263,17 @@ p99 in the packed repeat exceeded the 4 ms budget during upload and after
 settling. These are headless CPU/GPU frame intervals on a stationary yard.
 The fullscreen Alpine flight measures the user's 250 fps floor with travel,
 simulation and presentation active.
+
+The Vulkan synchronization gate uses the same stationary 100,000-post scene,
+`LONGVOXEL_VALIDATE=1`, and a `vk_layer_settings.txt` containing
+`khronos_validation.validate_sync = true` in `VK_LAYER_SETTINGS_PATH`.
+The installed Khronos validation layer (1.4.363) reported ten
+`SYNC-HAZARD-WRITE-AFTER-WRITE` errors in the old uploader on `33a4c19`.
+The first 1,000-frame sleep-priority check of the integrated uploader ended
+before any packet arrived. The full check on `464e8f7` used 6,000 frames
+and `LV_NO_SCHED_IDLE=1`. All 3,930 region rebuilds settled at frame 338,
+the pending upload reached 62,504,405 bytes, and the enabled layer reported
+zero validation errors. A separate 1,000-frame run with the default worker
+priority also settled all 3,930 regions at frame 313. The CPU mirror checked
+the streamed tree against a fresh build, including reachable node records,
+material bytes and packed normals at 0, 1,000 and 100,000 extra placements.
