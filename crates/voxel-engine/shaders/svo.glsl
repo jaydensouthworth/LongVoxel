@@ -58,13 +58,14 @@ vec3 nodeNormal(uint nodeIdx) {
 }
 
 bool maskHas(uvec2 m, uint b) {
-    return ((b < 32u ? m.x >> b : m.y >> (b - 32u)) & 1u) == 1u;
+    uint word = b < 32u ? m.x : m.y;
+    return ((word >> (b & 31u)) & 1u) != 0u;
 }
 
 uint popBelow(uvec2 m, uint b) {
-    uint lo = bitCount(m.x & (b >= 32u ? 0xFFFFFFFFu : (1u << b) - 1u));
-    uint hi = (b > 32u) ? bitCount(m.y & ((1u << (b - 32u)) - 1u)) : 0u;
-    return lo + hi;
+    uint word = b < 32u ? m.x : m.y;
+    uint below = (1u << (b & 31u)) - 1u;
+    return bitCount(word & below) + (b < 32u ? 0u : bitCount(m.x));
 }
 
 // Any of the 8 cells of a 2x2x2 octant set? Bit layout is x + 4y + 16z,

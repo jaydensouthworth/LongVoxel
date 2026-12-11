@@ -125,8 +125,8 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #endif
             // an empty 2x2x2 group of cells is left in one step
             uint g = bit & 42u;
-            uint w = g >= 32u ? node.mask.y >> (g - 32u) : node.mask.x >> g;
-            if ((w & 0x00330033u) == 0u) ae = e + 1;
+            uint w = bit < 32u ? node.mask.x : node.mask.y;
+            if ((w & (0x00330033u << (g & 31u))) == 0u) ae = e + 1;
         }
         ivec3 cminI = (ip >> ae) << ae;
         float cV = float(1 << ae);
