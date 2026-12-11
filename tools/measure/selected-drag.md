@@ -57,7 +57,7 @@ The two orders below repeat the same 469 pointer positions and full-rate setup d
 | Stationary, drag, drag, stationary | 3.320 / 2.997 and 3.201 / 2.993 | 3.411 / 3.142 and 7.310 / 3.129 |
 | Pooled | **3.227 / 2.995** (4,833 frames, **310 FPS** wall) | **6.109 / 3.146** (4,403 frames, **164 FPS** wall) |
 
-In the slowest interval 240 wall frames exceeded 4 ms. The GPU p99 was 3.129 ms in that interval. Frame delays started before the gesture. In the 0.8 s ending 0.2 s before it began, 67 of 227 frames exceeded 4 ms. In the final 0.5 s of continuous motion all 175 frames met the budget. For the 11 slowest intervals the average wait on the previous frame’s fence was 5.65 ms, and that frame’s GPU work averaged 2.89 ms. The captures do not resolve the remaining host time. CPU builds and other desktop processes were running. Two of four individual drag intervals met the 4 ms wall budget.
+In the slowest interval 240 wall frames exceeded 4 ms. The GPU p99 was 3.129 ms in that interval. Frame delays started before the gesture. In the 0.8 s ending 0.2 s before it began, 67 of 226 frames exceeded 4 ms. In the final 0.5 s of continuous motion all 174 frames met the budget. For the 11 slowest intervals the average wait on the previous frame’s fence was 5.65 ms, and that frame’s GPU work averaged 2.89 ms. The captures do not resolve the remaining host time. CPU builds and other desktop processes were running. Two of four individual drag intervals met the 4 ms wall budget.
 
 ## CPU time to rasterize a new model pose
 
