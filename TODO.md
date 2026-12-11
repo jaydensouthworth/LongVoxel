@@ -1,5 +1,10 @@
 # TODO
 
+The [editor readiness ledger](#editor-readiness-ledger) tracks the current
+scene, placement, import, lighting, UI, character and audio work. The
+[performance ledger](#standing-goals-of-the-engine-not-yet-met) records the
+1440p frame-time target and the latest fullscreen measurements.
+
 What has been put aside, and where to pick each thing up. Kept true as work
 lands: an entry goes when it is done, not when it is started.
 

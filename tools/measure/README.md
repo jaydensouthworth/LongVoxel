@@ -155,6 +155,12 @@ quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
 flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
 and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
 
+Check the 250 fps floor across recorded flights with
+`python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
+It reads the wall-clock captures written by `LV_DUMP_CLOCK`, prints each
+run's p99 and 1% low, and exits with status 1 if any flight misses the
+floor. Invalid or missing captures produce status 2.
+
 The same command on `6a6c072` includes the painted-material preservation,
 emissive lighting and editor inspector. The inspector was closed during
 the flight. Both runs loaded the full near and far trees from cache.
