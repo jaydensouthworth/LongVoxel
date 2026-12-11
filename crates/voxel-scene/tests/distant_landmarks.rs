@@ -71,6 +71,9 @@ fn material_at(built: &Built, tree: usize, world_m: [f64; 3]) -> Option<u8> {
         }
         let address = (node.base + (mask & (bit - 1)).count_ones()) as usize;
         if node.meta & META_LEAF != 0 {
+            if node.has_direct_material() {
+                return Some(node.base as u8);
+            }
             let word = built.world.materials_packed[address / 4];
             return Some((word >> (8 * (address % 4))) as u8);
         }
@@ -209,7 +212,7 @@ fn subtree_bytes(image: &Built, node: usize, out: &mut Vec<u8>) {
     let normals: &[u16] = bytemuck::cast_slice(&image.world.normals_packed);
     out.extend(normals[node].to_le_bytes());
     let occupied = n.mask.iter().map(|m| m.count_ones() as usize).sum::<usize>();
-    if n.meta & META_HOMOG != 0 {
+    if n.has_direct_material() {
         out.extend(n.base.to_le_bytes());
     } else if n.meta & META_LEAF != 0 {
         let materials: &[u8] = bytemuck::cast_slice(&image.world.materials_packed);

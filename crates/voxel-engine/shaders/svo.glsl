@@ -54,6 +54,13 @@ const uint META_SWAY = 1u << 26;
 // (never stored: the sway walk's mark, on its own copy of a leaf, that
 // the mask it holds is without the voxels the wind moves)
 const uint META_SWAYED = 1u << 27;
+const uint META_INLINE_MATERIAL = 1u << 28;
+
+// The occupancy mask still selects the occupied voxels of a single-material leaf.
+uint leafMaterial(uint base, uint meta, uint address) {
+    if ((meta & META_INLINE_MATERIAL) != 0u) return base;
+    return (mats[address >> 2] >> ((address & 3u) * 8u)) & 255u;
+}
 const int MAX_LEVELS = 12;
 #ifdef SVO_GROUP_STACK
 // Each invocation owns one column. A group of lanes reading different
@@ -432,7 +439,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.cellPos = vec3(rootLow) + mix(vec3(cminI), vec3(S) - vec3(cminI) - 1.0, flip);
                 h.normalIdx = nodeIdx;
                 uint mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
-                h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                h.matId = leafMaterial(node.base, node.meta, mi);
                 uint fl = materials[h.matId].flags;
                 h.color = materials[h.matId].albedo;
                 h.foliage = (fl & MAT_FOLIAGE) != 0u;
@@ -607,7 +614,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 cm = node.meta;
             } else if (isLeaf) {
                 uint mi = node.base + popBelow(node.mask, bit);
-                matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                matId = leafMaterial(node.base, node.meta, mi);
                 one = true;
             } else {
                 nIdx = node.base + popBelow(node.mask, bit);
@@ -803,7 +810,7 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 // (the materials are counted by the mask as it is stored)
                 uint mi = node.base + popBelow((node.meta & META_SWAYED) != 0u
                                                ? readNode(nodeIdx).mask : node.mask, bit);
-                uint m = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                uint m = leafMaterial(node.base, node.meta, mi);
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
             } else {
                 clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;

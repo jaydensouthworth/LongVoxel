@@ -3,7 +3,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 use voxel_engine::stream::StreamInit;
-use voxel_engine::world::{leaf_bytes, GpuNode, META_HOMOG, META_LEAF};
+use voxel_engine::world::{leaf_bytes, GpuNode, META_LEAF};
 use voxel_scene::{IdText, Layer, OpenOptions, Overrides, Registry, Scene, Stack};
 
 fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<u8> {
@@ -15,7 +15,7 @@ fn canonical(nodes: &[GpuNode], mats: &[u8], normals: &[u16], root: u32) -> Vec<
         out.extend(bits.to_le_bytes());
         out.extend(n.meta.to_le_bytes());
         out.extend(normals[i as usize].to_le_bytes());
-        if n.meta & META_HOMOG != 0 {
+        if n.has_direct_material() {
             out.extend(n.base.to_le_bytes());
         } else if n.meta & META_LEAF != 0 {
             out.extend_from_slice(
@@ -306,6 +306,8 @@ fn a_painted_face_survives_streaming_and_remerges_when_repainted() -> anyhow::Re
     let edited = scene.voxels()?;
     edited.edit(|l| l.fill(Shape::Box { lo, hi }, stone));
     let base = scene.build_voxels(&opt)?;
+    let corner = base.trees[0].corner;
+    let root_size = base.world.root_size_vox as i64;
     let nodes = (base.world.nodes.len() + 200_000) as u32;
     let materials = (base.world.material_count + 1_000_000) as u32;
     let eye = scene.anchor();
@@ -316,6 +318,39 @@ fn a_painted_face_survives_streaming_and_remerges_when_repainted() -> anyhow::Re
         live.streamer().rebuild_world(lo, end);
         mirror.settle(live.streamer(), eye, "repaint")?;
         mirror.compare(&scene.build_voxels(&opt)?, "repaint");
+    }
+    // Carve one wall of the first 4³ leaf, paint one of its remaining voxels
+    // and repaint it. Check the exact record the uploader received each time.
+    let carved = [lo[0], lo[1] + 3, lo[2] + 3];
+    let point = [lo[0] + 1, lo[1], lo[2]];
+    for (from, to, paint, direct) in [(lo, carved, 0, true), (point, point, oak, false), (point, point, stone, true)] {
+        edited.edit(|layer| layer.fill(Shape::Box { lo: from, hi: to }, paint));
+        live.streamer().rebuild_world(from, to);
+        mirror.settle(live.streamer(), eye, "sparse repaint")?;
+        mirror.compare(&scene.build_voxels(&opt)?, "sparse repaint");
+        let mut local = [0, 1, 2].map(|axis| point[axis] - corner[axis]);
+        let mut edge = root_size;
+        let mut index = mirror.roots[0];
+        loop {
+            let n = mirror.nodes[index as usize];
+            let mask = u64::from(n.mask[0]) | u64::from(n.mask[1]) << 32;
+            edge /= 4;
+            let [x, y, z] = local.map(|v| v / edge);
+            let bit = 1u64 << (x + 4 * y + 16 * z);
+            assert_ne!(mask & bit, 0);
+            let rank = (mask & (bit - 1)).count_ones();
+            if n.meta & META_LEAF != 0 {
+                assert_eq!(edge, 1);
+                assert_eq!(mask.count_ones(), 48);
+                assert_eq!(n.has_direct_material(), direct);
+                let received = if direct { n.base as u8 } else { mirror.mats[(n.base + rank) as usize] };
+                assert_eq!(received, if direct { stone } else { oak });
+                break;
+            }
+            assert!(!n.has_direct_material());
+            index = n.base + rank;
+            local = local.map(|v| v % edge);
+        }
     }
     drop(live);
     if cache.is_dir() { std::fs::remove_dir_all(cache)?; }

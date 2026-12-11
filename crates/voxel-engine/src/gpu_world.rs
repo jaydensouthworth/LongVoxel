@@ -71,6 +71,10 @@ impl GpuWorld {
             format!("creating GPU world (nodes {nodes}, materials {materials}, normals {normals}, staging {staging} bytes), available device-local memory after cleanup: {}", gpu.device_memory_left())
         })?;
         let [nodes, mats, normals, staging] = buffers.try_into().unwrap_or_else(|_| unreachable!());
+        log::debug!(
+            "GPU world buffers: {} node records, {} material bytes, {} normal bytes uploaded; {} node slots, {} material bytes reserved",
+            world.nodes.len(), material_bytes, world.normals_packed.len() * 4, node_cap, mat_cap
+        );
         Ok(Self { nodes, mats, normals, staging, node_cap, mat_cap })
     }
 

@@ -74,11 +74,13 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                     // (a cell of four: a leaf of voxels, or all of one thing)
                     bool ch = bh;
                     uint cbase = bbase;
+                    uint cmeta = prefabData[r + 3u];
                     uvec2 cm = uvec2(0xFFFFFFFFu);
                     if (!bh) {
                         Node n = nodes[bbase + popBelow(bm, cb)];
                         ch = (n.meta & META_HOMOG) != 0u;
                         cbase = n.base;
+                        cmeta = n.meta;
                         cm = n.mask;
                     }
                     if (b.more.y > 0.5) {
@@ -94,7 +96,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                             tHit = tc;
                             axis = axc;
                             cell = at;
-                            if (ch) {
+                            if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
                                 mat = cbase;
                             } else {
                                 mat = (mats[cbase >> 2] >> ((cbase & 3u) * 8u)) & 0xFFu;
@@ -113,7 +115,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                                 tHit = tv;
                                 axis = axv;
                                 cell = at;
-                                if (ch) {
+                                if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
                                     mat = cbase;
                                 } else {
                                     uint mi = cbase + popBelow(cm, vb);

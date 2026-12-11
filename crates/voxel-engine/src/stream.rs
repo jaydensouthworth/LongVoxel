@@ -4061,6 +4061,13 @@ impl Worker {
                     meta: meta_of(avg, META_LEAF | if sway { META_SWAY } else { 0 }, class, 0),
                 };
             }
+            BNode::Leaf { mask, inline: Some(material), avg, class, .. } => {
+                nodes[idx as usize] = GpuNode {
+                    mask: [mask as u32, (mask >> 32) as u32],
+                    base: u32::from(material),
+                    meta: crate::world::leaf_meta(avg, class, false, Some(material)),
+                };
+            }
             BNode::Leaf { mask, mats, avg, class, sway, .. } => {
                 let off = match mats_at {
                     Some(off) => off,
@@ -4374,7 +4381,7 @@ impl Worker {
                 let mark = writes.len();
                 let old_normal = self.normals[idx as usize];
                 // near the materials it had, or those below it
-                let hint = if cur.meta & META_LEAF != 0 {
+                let hint = if cur.meta & META_LEAF != 0 && !cur.has_direct_material() {
                     cur.base
                 } else if let Some(&(o, _)) = old_mats.first() {
                     o
@@ -4904,7 +4911,11 @@ mod shift_tests {
                 let payload = if n.meta & META_LEAF != 0 {
                     let len = leaf_bytes(mask, n.meta);
                     bytes += len;
-                    d.mats[n.base as usize..n.base as usize + len].to_vec()
+                    if n.has_direct_material() {
+                        vec![n.base as u8]
+                    } else {
+                        d.mats[n.base as usize..n.base as usize + len].to_vec()
+                    }
                 } else {
                     vec![n.base as u8]
                 };

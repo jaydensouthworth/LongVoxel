@@ -235,7 +235,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 // (its materials are in the order of the leaf as stored)
                 if ((node.meta & META_SWAYED) != 0u) mi = node.base + popBelow(readNode(nodeIdx).mask, bit);
 #endif
-                h.matId = (mats[mi >> 2] >> ((mi & 3u) * 8u)) & 0xFFu;
+                h.matId = leafMaterial(node.base, node.meta, mi);
                 uint fl = materials[h.matId].flags;
                 h.color = materials[h.matId].albedo;
                 h.foliage = (fl & MAT_FOLIAGE) != 0u;
