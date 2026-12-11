@@ -122,10 +122,10 @@ that go with how threads fall.
 
 | Area | Working in the engine | Still open |
 |---|---|---|
-| Scene and entities | Save and reopen authored scenes, create stable-ID entities, undo edits, checkpoint the walking game | Runtime voxel edits, spawned bodies and fluids in game saves. Structural edits on large layers. |
+| Scene and entities | Save and reopen authored scenes, undo entity edits, checkpoint the walking game and its edited terrain | Spawned bodies and fluids in game saves. Structural edits to branches, lights and placed models on large layers. |
 | Placement and import | Place, rotate and scale VOX or OBJ assets. Reopened landmarks affect the skyline at 409.6 km. | Broader LOD measurements for imported models. |
 | Lighting | Local lights, emissive materials, shadows on moving bodies and terrain | Moving-body shadows on terrain seen in reflections or through transparent materials. |
-| Editor UI | Hierarchy, picking, transform handles, asset import, voxel brush and debug HUD | Full-rate 1440p arch dragging reached a pooled 216 FPS 1% low. |
+| Editor UI | Hierarchy, picking, live model transforms, asset import, voxel brush and debug HUD | Full-rate 1440p arch dragging measured 164 and 277 FPS at the 1% low across runs. Free rotation of the 8 MiB gallery still takes over 4 ms. |
 | Characters and audio | Animated voxel rigs, walking, stairs, collision queries, navigation and spatial WAV playback on Linux | Skinned mesh characters. Crowded water reflections still exceed 4 ms GPU p99. |
 | Input and runtime | Rebindable keyboard and mouse, fixed simulation ticks and live graphics settings | Gamepad support. |
 | Full-quality performance | Full-rate 1440p Alpine flight measures about 124 FPS at the 1% low on the RTX 2080 SUPER | Minimum 250 FPS at the 1% low, including streaming, effects and simulation. |
@@ -150,8 +150,13 @@ that go with how threads fall.
    region descriptors. A 2,048-region test spanning 524 km opened and
    recovered all sites under a 12-descriptor process limit. Legacy files
    rebuild the index one page at a time. The walking game can save a running
-   session. Saving live terrain changes, spawned bodies and fluid simulation
-   remains open, as does the cost of structural edits on large layers.
+   session with its exact terrain edits. Runtime-spawned bodies and fluids
+   still need persistence. Simple structural edits now update individual
+   rows. In a 100,000-entity layer, deleting and restoring a middle leaf
+   took 0.405 and 0.517 ms p99 on the CPU, including inspector drawing.
+   The previous path took 80.54 and 76.92 ms. With 50,000 parent-child
+   pairs, the new timings were 0.767 and 0.772 ms. Branches, placed models,
+   lights and simulation components still take the full composition path.
    [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
@@ -322,11 +327,21 @@ that go with how threads fall.
    Handle tests cover projection at 500 km, letterboxing, display scaling and
    occlusion by a voxel, a placed model and a simulated body. Two fixed-quarter
    native 1440p Alpine flights with the inspector open measured 232 and 201 fps
-   at the 1% low. In a separate full-rate 1440p arch scene, the pooled
-   wall p99 was 3.502 ms with a stationary selection and 4.631 ms while
-   dragging (286 and 216 fps). All six releases moved the arch 23.094 cm.
-   Five of the six drag intervals met the 4 ms target.
-   [Selected-object drag timings](tools/measure/selected-drag.md).
+   at the 1% low. The model, its children and attached lights now follow the
+   pointer before release. Escape restores the original pose and release
+   writes one undo entry. In the 1440p window the imported arch rose 87 pixels
+   while held. Two full-rate runs pooled 3.227 ms wall p99 when stationary
+   and 6.109 ms while dragging (310 and 164 fps). Drag GPU p99 was 3.146 ms.
+   Two of the four drag intervals met the 4 ms wall budget. A further
+   two-interval run after the release optimization reached 3.607 ms while
+   dragging (277 fps) and 4.803 ms stationary (208 fps).
+   Scaling the 8 MiB gallery on the CPU now takes 0.68 ms median, down from
+   23.53 ms. Rasterizing a new 0.25 radian rotation takes 10.45 ms,
+   down from 72.85 ms. The full file-backed scene update took 16.47 ms
+   median. Releasing the displayed rotation committed it in 0.023 ms
+   median and generated zero further geometry updates. Preparing large new
+   rotation variants off the UI thread remains open.
+   [Selected-object drag timings and viewport captures](tools/measure/selected-drag.md).
    W, E and R select move, world-axis rotation and uniform scale for a
    placed model. In the Vulkan viewer a drag around its authored pivot
    changed the silhouette and the model could be picked again. The
@@ -422,7 +437,14 @@ final rename, a new process restored tick 56. After the primary was
 damaged, restoring the previous generation reproduced the same bytes.
 The upgraded host read walking checkpoints from before and after the voxel
 material layout change, reproduced both airborne and grounded continuations,
-and rejected changes to gravity or model contents.
+and rejected changes to gravity or model contents. A ticked digging and
+building run now survives a fresh-process round trip from the origin to
+−100 km. Its 3,636-byte checkpoint reads zero terrain payload bytes on
+open and 50 bytes on first inspection of the distant platform. Collision
+restored the 2.125 m eye height on the platform and the 1.125 m eye
+height in the excavated floor. After 144 ticks the resumed and
+uninterrupted games wrote identical checkpoints. The interactive editor
+can use the same session layer and still needs checkpoint controls.
 [Game loop and sample command](docs/game-loop.md).
 
 **Graphics settings.** F2 opens project and player display settings in
@@ -467,6 +489,15 @@ upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-
   tree in host memory saved 0.048 ms and reduced traversal from 22.8 to
   22.5 iterations per ray. An offline reference starting 1 m before the
   known hit took 11.4 iterations. [Matched ray replay](tools/measure/README.md#replaying-subtree-bounds-in-the-actual-primary-walk).
+  Opt-in storage for leaves with exactly two materials removes 288,604,604
+  bytes (9.46%) from the measured full Alpine geometry. On the 1440p forest
+  it added 0.028 ms to median primary trace time. The default keeps the
+  faster raw/single-material decoder. Full Alpine was compared on the CPU.
+  Native albedo and depth matched in four smaller scenes.
+  [Two-material residency and frame times](tools/measure/two-material-leaves.md).
+  Alpine's near and far forests now use separate generator cache identities.
+  Four fresh builds of the same 1.024 km far window using one, four and
+  seven worker threads produced byte-identical cache files.
   Aligned 16-byte node
   reads brought the fixed-quarter native Alpine Play 1% lows to 237.69
   and 246.50 fps. The controls measured 225.74 and 237.22 fps. GPU-pass
