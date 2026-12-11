@@ -264,8 +264,15 @@ jumped 1.274 m. Focus changes and entering the inspector released held
 actions. Mouse and gamepad bindings and an in-window settings UI remain open.
 See [project input bindings](docs/editor.md).
 
-A game loop outside the test viewer, voxel navigation and graphics
-settings remain open.
+**Voxel navigation.** A game can search the live collision voxels for a
+grounded character route, with a bound on work per tick. The headless
+scene command walked around an obstacle and up the authored steps to
+(4.75, 0.25, 0.1375) m in 417 ticks. Tests cover blocked headroom,
+unsupported crossings, signed ±204.8 km endpoints and replanning after
+an edit or undo. The 29-node release search took 0.566 ms p99 warm.
+Four-node slices took 0.104 ms p99. [Navigation guide](docs/navigation.md).
+
+A game loop outside the test viewer and graphics settings remain open.
 
 ## Standing goals of the engine not yet met
 
