@@ -1551,3 +1551,205 @@ fn overridden_model_and_edit_store_paths_resolve_beside_the_field() {
     assert!(scratch.0.join("ground.edits/shapes.ron").is_file());
     assert!(!scratch.0.join("terrain/ground.edits").exists());
 }
+
+#[test]
+fn structural_leaf_history_preserves_layer_order_parent_links_and_ecs() -> Result<()> {
+    use crate::world::Tags;
+    let dir = Scratch::new("structural-leaf");
+    let base = r#"(format:1,name:"studio",role:Layer,
+        defs:{"world":{"frame":(depth:5,block:16,voxel_m:0.0625)},
+            "material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+            "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock")))}},
+        entities:[(id:"start",parts:{"Spawn":(),"View":()}),
+          (id:"mount",parts:{"Transform":(at:(2000000.125,4.,-2000000.25),rot:Yaw(70),scale:2)}),
+          (id:"inherited",parent:Some("mount"),parts:{"View":(fov_deg:37.)})])"#;
+    dir.file("base.layer.ron", base);
+    let upper = dir.file(
+        "studio.scene.ron",
+        r#"(format:1,name:"top",role:Scene,layers:[File("base.layer.ron")],
+        over:(entities:{"inherited":(name:Some("Upper camera"))}))"#,
+    );
+    let reg = Registry::core();
+    let open = || Scene::read(&upper, &reg, &Overrides::default());
+    let mut scene = open()?;
+    let inherited = scene.id("inherited").unwrap();
+    let mount = scene.id("mount").unwrap();
+    let initial_mount = scene.world().by_id(mount).unwrap();
+    let initial_source = scene.voxels()?;
+    let initial_start = *scene.start();
+    let versions = (
+        scene.env_version(),
+        scene.effects_version(),
+        scene.local_lights().0,
+    );
+
+    let verify = |s: &Scene| -> Result<()> {
+        let reference = s.stack.compose(&reg)?;
+        assert_eq!(s.stage.entities(), reference.entities());
+        assert_eq!(s.stage.procedural_hash, reference.procedural_hash);
+        assert_eq!(s.stage.notes, reference.notes);
+        assert_eq!(s.start(), &initial_start);
+        assert_eq!(
+            (s.env_version(), s.effects_version(), s.local_lights().0),
+            versions
+        );
+        assert_eq!(s.stage.child_rows(None), reference.child_rows(None));
+        assert_eq!(s.world().ids().len(), reference.entities().len());
+        for (r, rec) in reference.entities().iter().enumerate() {
+            let id = reference.id(r);
+            let w = s.world();
+            let e = w.by_id(id).unwrap();
+            assert_eq!(s.stage.row(&rec.id.0), Some(r));
+            assert_eq!(s.stage.defining_row(r), reference.defining_row(r));
+            assert_eq!(s.stage.child_rows(Some(r)), reference.child_rows(Some(r)));
+            assert_eq!(s.stage.in_use(r), reference.in_use(r));
+            assert_eq!(s.stage.placed(r), reference.placed(r));
+            assert_eq!(*w.get::<WorldTransform>(e).unwrap(), reference.placed(r));
+            assert_eq!(w.get::<Off>(e).is_none(), reference.in_use(r));
+            assert_eq!(w.get::<Name>(e).unwrap().0, rec.name);
+            assert_eq!(
+                w.get::<Tags>(e)
+                    .map(|tags| tags.0.clone())
+                    .unwrap_or_default(),
+                rec.tags
+            );
+            assert_eq!(
+                s.typed::<View>(id).as_deref(),
+                reference.part::<View>(rec)?.as_ref()
+            );
+            assert_eq!(
+                w.get::<Parent>(e).map(|p| p.0),
+                rec.parent
+                    .as_ref()
+                    .map(|p| w.by_id(p.id().unwrap()).unwrap())
+            );
+        }
+        Ok(())
+    };
+    let hide = scene.delete_branch(inherited)?;
+    let unhide = scene.apply(hide)?;
+    verify(&scene)?;
+    assert_eq!(scene.world().by_id(mount), Some(initial_mount));
+    assert!(scene
+        .world()
+        .get::<Off>(scene.world().by_id(inherited).unwrap())
+        .is_some());
+    let hide_again = scene.apply(unhide)?;
+    verify(&scene)?;
+    scene.apply(hide_again)?;
+    let mut leaf = Record::new("appended", "New editor camera")
+        .with(&Transform {
+            at: [2., 3., 4.],
+            ..Default::default()
+        })?
+        .with(&View {
+            fov_deg: 63.,
+            exposure: 1.5,
+        })?;
+    leaf.tags.push("camera".into());
+    leaf.parent = Some(IdText("mount".into()));
+    let add = Change::Add(leaf.clone());
+    let unadd = scene.apply(add.clone())?;
+    assert!(scene.apply(Change::Group(vec![unadd.clone()])).is_err());
+    verify(&scene)?;
+    assert!(scene.apply(add).is_err());
+    let (copy, id) = scene.duplicate_branch(leaf.id.id()?)?;
+    let uncopy = scene.apply(copy)?;
+    verify(&scene)?;
+    let record = scene.id_text(id).unwrap().clone();
+    let erase = scene.delete_branch(id)?;
+    let restore = scene.apply(erase)?;
+    assert!(scene.id(&record.0).is_none());
+    verify(&scene)?;
+    scene.apply(restore)?;
+    verify(&scene)?;
+    scene.apply(uncopy)?;
+    let readd = scene.apply(unadd)?;
+    verify(&scene)?;
+    assert!(scene.id("appended").is_none());
+    scene.apply(readd)?;
+    verify(&scene)?;
+    assert_eq!(scene.world().by_id(mount), Some(initial_mount));
+    assert!(scene.drain().is_empty());
+    assert!(std::sync::Arc::ptr_eq(&initial_source, &scene.voxels()?));
+    assert_eq!(scene.save()?, vec![upper.clone()]);
+    assert_eq!(dir.read("base.layer.ron"), base);
+    let reopened = open()?;
+    verify(&reopened)?;
+    assert_eq!(scene.stage.entities(), reopened.stage.entities());
+    Ok(())
+}
+
+#[test]
+fn structural_leaf_falls_back_for_referrers_order_and_stronger_opinions() -> Result<()> {
+    #[derive(Clone, Serialize, Deserialize)]
+    struct LooksAt {
+        target: String,
+    }
+    impl Part for LooksAt {
+        const NAME: &'static str = "LooksAt";
+    }
+    let mut reg = Registry::core();
+    reg.part::<LooksAt>().refs = Some(|f, emit| {
+        if let Ok(link) = f.to::<LooksAt>() {
+            emit(crate::RefTo::Entity(&link.target));
+        }
+    });
+    let dir = Scratch::new("structural-dependencies");
+    dir.file(
+        "base.layer.ron",
+        r#"(format:1,name:"studio",role:Layer,
+        defs:{"world":{"frame":(depth:5,block:16,voxel_m:0.0625)},
+            "material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
+            "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock")))}},
+        entities:[(id:"start",parts:{"Spawn":(),"View":()}),(id:"referent")])"#,
+    );
+    let upper = dir.file("top.scene.ron",r#"(format:1,name:"top",role:Scene,layers:[File("base.layer.ron")],
+        entities:[(id:"looker",parts:{"LooksAt":(target:"last")}),(id:"last",parts:{"Transform":()})])"#);
+    let mut s = Scene::read(&upper, &reg, &Overrides::default())?;
+    let last = s.id("last").unwrap();
+    let undo = s.apply(s.delete_branch(last)?)?;
+    assert!(s.notes().iter().any(|note| note
+        .0
+        .contains("names the entity \"last\", and there is none")));
+    s.apply(undo)?;
+    assert!(s.notes().is_empty());
+    // The last row of a weaker layer belongs before the stronger entity rows.
+    let top = s.stack.target();
+    let lower = s.stage.defining_row(s.stage.row("referent").unwrap()).0;
+    s.set_target(lower)?;
+    let undo = s.apply(Change::Add(Record::new("middle", "middle")))?;
+    assert!(s.stage.row("middle").unwrap() < s.stage.row("looker").unwrap());
+    s.apply(undo)?;
+    s.set_target(top)?;
+    let id = IdText("referent".into());
+    let undo = s.apply(Change::SetOff {
+        target: Target::Entity(id.clone()),
+        off: true,
+    })?;
+    s.apply(Change::Rename {
+        id: id.clone(),
+        name: "temporary".into(),
+    })?;
+    s.apply(undo)?;
+    assert_eq!(s.stage.entity(&id.0).unwrap().name, "");
+    assert!(s.stage.in_use(s.stage.row(&id.0).unwrap()));
+    // A frozen command-line selector retains precedence across adds and undo.
+    let cli = Overrides {
+        set: vec![(
+            "?Spawn".into(),
+            "View".into(),
+            "fov_deg".into(),
+            "43.".into(),
+        )],
+        ..Default::default()
+    };
+    let mut cli = Scene::read(&upper, &reg, &cli)?;
+    let undo = cli.apply(Change::Add(
+        Record::new("lens", "camera").with(&View::default())?,
+    ))?;
+    assert_eq!(cli.start().fov_deg, 43.);
+    cli.apply(undo)?;
+    assert_eq!(cli.start().fov_deg, 43.);
+    Ok(())
+}

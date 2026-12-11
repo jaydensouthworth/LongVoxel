@@ -977,3 +977,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod structural_profile;

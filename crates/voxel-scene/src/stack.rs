@@ -646,6 +646,7 @@ impl Stack {
             children: HashMap::new(),
             roots: Vec::new(),
             effects_rows: Vec::new(),
+            referenced_entities: BTreeSet::new(),
             placed: Vec::new(),
             in_use: Vec::new(),
         };
@@ -841,11 +842,52 @@ pub struct Stage {
     roots: Vec<usize>,
     /// Rows contributing scene effects, in authored order, including temporarily hidden rows.
     pub(crate) effects_rows: Vec<usize>,
+    /// Incoming entity references carried by active parts or definitions, excluding parent links.
+    pub(crate) referenced_entities: BTreeSet<Id>,
     pub(crate) placed: Vec<WorldTransform>,
     pub(crate) in_use: Vec<bool>,
 }
 
 impl Stage {
+    /// Append a validated leaf to the authored order and the same indices used by full composition.
+    pub(crate) fn append_leaf(&mut self, layer: usize, file_row: usize, record: Record,
+        id: Id, parent: Option<usize>, world: WorldTransform, active: bool) {
+        let row = self.entities.len();
+        self.rows.insert(record.id.0.clone(), row);
+        self.number_rows.insert(id, row);
+        self.entities.push(record);
+        self.from.push(layer);
+        self.file_rows.push(file_row);
+        self.ids.push(id);
+        self.parents.push(parent);
+        self.placed.push(world);
+        self.in_use.push(active);
+        match parent {
+            Some(p) => self.children.entry(p).or_default().push(row),
+            None => self.roots.push(row),
+        }
+    }
+
+    pub(crate) fn pop_leaf(&mut self) {
+        let row = self.entities.len() - 1;
+        debug_assert!(self.child_rows(Some(row)).is_empty());
+        self.rows.remove(&self.entities.pop().unwrap().id.0);
+        self.number_rows.remove(&self.ids.pop().unwrap());
+        self.from.pop();
+        self.file_rows.pop();
+        self.placed.pop();
+        self.in_use.pop();
+        match self.parents.pop().unwrap() {
+            Some(p) => {
+                let siblings = self.children.get_mut(&p).expect("indexed parent");
+                let last = siblings.pop();
+                debug_assert_eq!(last, Some(row));
+                if siblings.is_empty() { self.children.remove(&p); }
+            }
+            None => { let last = self.roots.pop(); debug_assert_eq!(last, Some(row)); }
+        }
+    }
+
     fn hide(&mut self, kind: &str, name: &str, who: &str) {
         if self.defs.get_mut(kind).and_then(|t| t.remove(name)).is_none() {
             self.notes.push(Note(format!("{who}: hides {kind} \"{name}\", which nothing defines: dropped")));
@@ -1146,6 +1188,7 @@ impl Stage {
         // the nearest there is. (What is made of the row then leaves it
         // out.)
         let mut dangling = Vec::new();
+        let mut referenced_entities = BTreeSet::new();
         {
             let defined = |kind: &str, name: &str| self.defs.get(kind).is_some_and(|rows| rows.get(name).is_some()) || handed_over(built, kind, name);
             let names = |kind: &str| -> Vec<String> {
@@ -1157,11 +1200,14 @@ impl Stage {
                 let Some(refs) = kind.refs else { return };
                 refs(fields, &mut |named| {
                     let (what, there, near) = match named {
-                        RefTo::Entity(id) => (
-                            format!("the entity \"{id}\""),
-                            self.row(id).is_some(),
-                            crate::text::nearest(id, self.entities.iter().map(|r| r.id.0.as_str())).map(str::to_string),
-                        ),
+                        RefTo::Entity(id) => {
+                            if let Some(row) = self.row(id) {
+                                referenced_entities.insert(self.ids[row]);
+                                return;
+                            }
+                            (format!("the entity \"{id}\""), false,
+                             crate::text::nearest(id, self.entities.iter().map(|r| r.id.0.as_str())).map(str::to_string))
+                        }
                         RefTo::Def { kind, name } => {
                             let known = names(kind);
                             (format!("the {kind} \"{name}\""), defined(kind, name), crate::text::nearest(name, known.iter().map(String::as_str)).map(str::to_string))
@@ -1188,6 +1234,7 @@ impl Stage {
                 }
             }
         }
+        self.referenced_entities = referenced_entities;
         self.notes.extend(dangling);
         Ok(())
     }

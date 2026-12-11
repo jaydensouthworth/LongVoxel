@@ -103,6 +103,28 @@ pub struct Off;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tags(pub Vec<String>);
 
+pub(crate) fn spawn_record(world: &mut World, reg: &Registry, record: &crate::Record, id: voxel_ecs::id::Id,
+    pose: WorldTransform, active: bool) -> Result<voxel_ecs::ecs::Entity> {
+    let e = world.spawn_id(id, (Name(record.name.clone()), pose));
+    if !record.tags.is_empty() {
+        world.insert(e, Tags(record.tags.clone()));
+    }
+    if !active {
+        world.insert(e, Off);
+    }
+    for (kind, fields) in record.parts.iter() {
+        // (one nobody registered is no component; one whose home is
+        // another world is that world's to hold)
+        if let Some(known) = reg.parts.get(kind).filter(|known| known.home == Home::Main) {
+            if let Err(error) = (known.insert)(world, e, fields) {
+                world.despawn(e);
+                return Err(anyhow!("the entity {:?}, its {kind}: {error}", record.id.0));
+            }
+        }
+    }
+    Ok(e)
+}
+
 /// The world a stage's rows make. Every row is an entity, those out of
 /// use among them (marked): a row is found by its id whatever it is.
 pub(crate) fn build(stage: &Stage, reg: &Registry) -> Result<World> {
@@ -112,20 +134,7 @@ pub(crate) fn build(stage: &Stage, reg: &Registry) -> Result<World> {
         // (two rows under one id, or one that is no number, were refused
         // when the stage was composed: the store stops the program on
         // either)
-        let e = world.spawn_id(stage.ids[row], (Name(record.name.clone()), stage.placed[row]));
-        if !record.tags.is_empty() {
-            world.insert(e, Tags(record.tags.clone()));
-        }
-        if !stage.in_use[row] {
-            world.insert(e, Off);
-        }
-        for (kind, fields) in record.parts.iter() {
-            // (one nobody registered is no component; one whose home is
-            // another world is that world's to hold)
-            if let Some(known) = reg.parts.get(kind).filter(|known| known.home == Home::Main) {
-                (known.insert)(&mut world, e, fields).map_err(|e| anyhow!("the entity \"{}\", its {kind}: {e}", record.id))?;
-            }
-        }
+        let e = spawn_record(&mut world, reg, record, stage.ids[row], stage.placed[row], stage.in_use[row])?;
         made.push(e);
     }
     // (a parent is an entity of this world, and has to be in it before

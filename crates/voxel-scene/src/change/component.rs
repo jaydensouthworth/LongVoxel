@@ -1,16 +1,16 @@
 //! Recompose a single authored component and construct its layer-aware inverse.
-//! Structural changes continue through the full composer.
+//! Other edit shapes use their own transaction path or the full composer.
 use super::*;
 use crate::effects::Light;
 
 type SavedRow = (Slot, Option<(usize, Was)>);
 
-fn saved_over(id: &str, rows: &Table<OverRec>) -> Option<(usize, Was)> {
+pub(super) fn saved_over(id: &str, rows: &Table<OverRec>) -> Option<(usize, Was)> {
     rows.position(id)
         .map(|at| (at, Was::Over(rows.0[at].1.clone())))
 }
 
-fn put_over(id: &str, rows: &mut Table<OverRec>, value: &Option<(usize, Was)>) {
+pub(super) fn put_over(id: &str, rows: &mut Table<OverRec>, value: &Option<(usize, Was)>) {
     match value {
         Some((at, Was::Over(over))) => {
             if rows.0.get(*at).is_some_and(|(name, _)| name == id) {
