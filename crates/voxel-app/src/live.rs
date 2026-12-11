@@ -201,6 +201,8 @@ pub struct Live {
     /// The simulation's bodies as the last frame shows them (see
     /// `scene_sim::instances`); none, with no simulation.
     pub bodies: Vec<BodyInstance>,
+    editing: bool,
+    editor_frame: Option<(Arc<voxel_sim::runner::Snapshot>, f32)>,
     /// ... its puffs of gas ...
     pub gases: Vec<GasPuff>,
     /// ... and the tiles of liquid lying in sheets.
@@ -257,6 +259,8 @@ impl Live {
             undrawn: Undrawn::asked(),
             no_gases: std::env::var_os("LV_NO_GAS_DRAW").is_some(),
             bodies: Vec::new(),
+            editing: false,
+            editor_frame: None,
             gases: Vec::new(),
             sheets: Vec::new(),
             stats: PhysStats::default(),
@@ -318,6 +322,63 @@ impl Live {
     /// What digs, builds and breaks in the simulation's world.
     pub fn breaker(&self) -> Option<&Breaker> {
         self.sim.as_ref().map(|held| &held.breaker)
+    }
+
+    /// Freeze the ordinary viewport at its current simulated state while inspecting it.
+    pub fn edit_mode(&mut self, on: bool) {
+        self.editing = on;
+        self.editor_frame = None;
+        if let Some(Held {
+            run: Stepped::Apart(handle),
+            ..
+        }) = &self.sim
+        {
+            handle.set_paused(on);
+        }
+    }
+
+    pub fn pick_editor_body(
+        &self,
+        from: DVec3,
+        dir: DVec3,
+        reach: f64,
+    ) -> Option<(
+        voxel_sim::runner::BodyHit,
+        voxel_scene::Bounds,
+        voxel_scene::WorldTransform,
+    )> {
+        let (frame, alpha) = self.editor_frame.as_ref()?;
+        let models = &self.sim.as_ref()?.models;
+        let hit = frame.pick_body(models, from, dir, reach, *alpha)?;
+        let body = frame.bodies.iter().find(|b| b.id == hit.body)?;
+        let model = models.get(body.model as usize)?;
+        let pose = body.at(*alpha);
+        let size = DVec3::from_array(model.dims.map(f64::from)) * f64::from(model.cell);
+        let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+        for n in 0..8 {
+            let corner = DVec3::from_array(std::array::from_fn(|a| {
+                if n & (1 << a) == 0 {
+                    0.
+                } else {
+                    size[a]
+                }
+            }));
+            let p = pose.pos + pose.rot.as_dquat() * (corner - body.com.as_dvec3());
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        Some((
+            hit,
+            voxel_scene::Bounds {
+                lo: lo.to_array(),
+                hi: hi.to_array(),
+            },
+            voxel_scene::WorldTransform {
+                at: pose.pos.to_array(),
+                rot: pose.rot,
+                scale: 1.,
+            },
+        ))
     }
 
     /// The kinds of body the simulation has to spawn.
@@ -389,7 +450,7 @@ impl Live {
                     Pace::Here { step, on } => (step, on),
                     Pace::Clock => (false, 1.0),
                 };
-                if step {
+                if step && !self.editing {
                     // What digs have done, and what the simulation says
                     // has lost the liquid that bore it (waited for: a
                     // run without a window is to be the same every time
@@ -463,11 +524,22 @@ impl Live {
         // (the step that is shown, how far between its two poses each
         // body is, and how far past it the gases are)
         let taken;
+        let local;
         let (snap, alpha, on) = match &held.run {
-            Stepped::Here(sim) => (&sim.world.resource::<SnapshotOut>().0, 1.0, on),
+            Stepped::Here(sim) => {
+                local = sim.world.resource::<SnapshotOut>();
+                let snap = &local.0;
+                if self.editing && self.editor_frame.is_none() {
+                    self.editor_frame = Some((Arc::new(snap.clone()), 1.));
+                }
+                (snap, 1.0, on)
+            }
             Stepped::Apart(handle) => {
                 taken = handle.snapshot();
                 let alpha = taken.alpha(std::time::Instant::now());
+                if self.editing {
+                    self.editor_frame = Some((Arc::clone(&taken), alpha));
+                }
                 (&*taken, alpha, alpha)
             }
         };
@@ -701,6 +773,60 @@ mod tests {
             // (what the rays met is asked for every fourth frame)
             assert!(picture.asked >= 150);
         }
+    }
+
+    #[test]
+    fn editor_picks_the_body_at_its_rendered_pose_and_freezes_it() {
+        let (mut scene, mut live, camera) = yard(true);
+        scene
+            .apply(voxel_scene::Change::SetOff {
+                target: voxel_scene::Target::Entity(voxel_scene::IdText("crate".into())),
+                off: false,
+            })
+            .unwrap();
+        live.simulate(
+            scene_sim::simulation(&scene).unwrap(),
+            Run::Here,
+            Vec3::Y,
+            Vec3::ZERO,
+        );
+        let mut picture = Told::default();
+        let stepping = || Pace::Here {
+            step: true,
+            on: 1.0,
+        };
+        live.frame(&camera, stepping(), &mut picture, &mut |_, _| Ok(()))
+            .unwrap();
+        live.edit_mode(true);
+        let from = DVec3::new(510., 34., 505.);
+        let mut first = None;
+        for _ in 0..3 {
+            live.frame(&camera, stepping(), &mut picture, &mut |_, _| Ok(()))
+                .unwrap();
+            let (hit, bounds, transform) = live.pick_editor_body(from, DVec3::Z, 20.).unwrap();
+            assert_eq!(hit.scene, scene.id("crate"));
+            assert!(bounds.lo[2] <= from.z + hit.distance + 1e-6);
+            assert!(bounds.hi[2] > from.z + hit.distance);
+            assert!(scene
+                .pick_world(from.to_array(), DVec3::Z.to_array(), hit.distance)
+                .unwrap()
+                .is_none());
+            if let Some(before) = first {
+                assert_eq!(transform, before);
+            }
+            first = Some(transform);
+        }
+        let below = [510., 31., 510.];
+        let (hit, _, _) = live
+            .pick_editor_body(DVec3::from(below), DVec3::Y, 20.)
+            .unwrap();
+        let blocker = scene
+            .pick_world(below, DVec3::Y.to_array(), hit.distance)
+            .unwrap()
+            .unwrap();
+        assert!(blocker.0 < hit.distance && blocker.1.is_none());
+        live.edit_mode(false);
+        assert!(live.pick_editor_body(from, DVec3::Z, 20.).is_none());
     }
 
     #[test]
