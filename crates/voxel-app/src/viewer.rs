@@ -70,9 +70,7 @@ pub struct ViewerConfig {
     pub sheet_liquid: u8,
     pub env: Environment,
     pub light_budget: u32,
-    pub spawn: DVec3, // metres of the world
-    pub yaw: f32,
-    pub pitch: f32,
+    pub start_camera: Camera,
 }
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -204,6 +202,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
     let effects_version = scene.effects_version();
     let env_version = scene.env_version();
     let mut app = App {
+        cam: cfg.start_camera,
         cfg,
         scene,
         gpu: Some(gpu),
@@ -216,12 +215,6 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         frames: Vec::new(),
         renderer: None,
         frame_idx: 0,
-        cam: Camera {
-            pos: DVec3::ZERO,
-            yaw: 0.0,
-            pitch: 0.0,
-            fov_y: 60f32.to_radians(),
-        },
         walking: None,
         jump_pressed: false,
         input,
@@ -280,9 +273,6 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         tour_on,
         tour_shown: None,
     };
-    app.cam.pos = app.cfg.spawn;
-    app.cam.yaw = app.cfg.yaw;
-    app.cam.pitch = app.cfg.pitch;
     let result = event_loop.run_app(&mut app);
     result?;
     match app.error.take() { Some(error) => Err(error), None => Ok(()) }
@@ -928,7 +918,7 @@ impl App {
             if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
                 self.bench_skip = Some(self.dts.len());
             }
-            self.cam.yaw = self.cfg.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
+            self.cam.yaw = self.cfg.start_camera.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
             let heading = Vec3::new(cy, 0.0, sy);
             self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
@@ -941,7 +931,7 @@ impl App {
             }
             let want = g + self.cfg.flight.over_ground_m as f64;
             self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
-            self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
+            self.cam.pitch = self.cfg.start_camera.pitch + 0.05 * (t * 0.23).sin();
             if t > BENCH_WARMUP_S + self.cfg.bench_secs {
                 self.exit_requested = true;
             }
@@ -1623,9 +1613,7 @@ impl App {
         if self.cfg.bench_secs > 0.0 && self.bench_present.is_none() && !self.needs_recreate
             && (self.presented_before || self.swap.as_ref().is_some_and(|s| !s.surface.two_held)) {
             self.bench_present = Some(Instant::now());
-            self.cam.pos = self.cfg.spawn;
-            self.cam.yaw = self.cfg.yaw;
-            self.cam.pitch = self.cfg.pitch;
+            self.cam = self.cfg.start_camera;
             self.dts.clear();
             self.clocks.clear();
             self.phases.clear();

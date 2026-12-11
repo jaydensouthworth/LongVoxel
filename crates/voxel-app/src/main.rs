@@ -3588,6 +3588,12 @@ fn main() -> Result<()> {
         }
     }
     let streaming = !args.no_stream;
+    let cam = Camera {
+        pos: cam_pos,
+        yaw: args.yaw_deg.to_radians(),
+        pitch: args.pitch_deg.to_radians(),
+        fov_y,
+    };
 
     #[cfg(debug_assertions)]
     let effects_builds = voxel_scene::effects::build_count();
@@ -3652,9 +3658,7 @@ fn main() -> Result<()> {
                 sheet_liquid,
                 env,
                 light_budget: args.light_budget,
-                spawn: cam_pos,
-                yaw: args.yaw_deg.to_radians(),
-                pitch: args.pitch_deg.to_radians(),
+                start_camera: cam,
             },
             scene,
             gameplay_input,
@@ -3928,12 +3932,6 @@ fn main() -> Result<()> {
         }
     }
 
-    let cam = Camera {
-        pos: cam_pos,
-        yaw: args.yaw_deg.to_radians(),
-        pitch: args.pitch_deg.to_radians(),
-        fov_y,
-    };
     // diagnostic: LV_REPLAY=file renders the exact cameras a viewer run
     // recorded (hex bits: pos xyz in f64, then yaw, pitch and clearance
     // in f32, per line)
