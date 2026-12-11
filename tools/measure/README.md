@@ -587,3 +587,14 @@ shader modules in their respective source trees. Repeating the original
 flight gave a mean RGB difference of 0.0385/255. Across builds it was
 0.0385–0.0387/255. Other paired views covered a hazy sunset in the yard,
 a clear noon and Alpine from 10,000 m altitude.
+
+### Half-precision history rounding trial
+
+A resolve variant rounded positive normal colours by adding ten dither bits
+to the float32 significand and clearing its low thirteen bits. It used the
+binary16 subnormal step below 2⁻¹⁴. On the fixed-world 1440p quarter-rate
+flight, mean resolve time was 0.4932/0.4961 ms with the release rule and
+0.4925/0.4926 ms with the trial. The four 4,200-frame runs used one diagnostic
+executable that reported loading each selected module. An earlier invocation
+without module overrides was excluded. The difference was within the spread
+between control runs, so the release keeps its existing rounding rule.
