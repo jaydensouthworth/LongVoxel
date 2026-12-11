@@ -129,7 +129,8 @@ that go with how threads fall.
    persist in scene RON. Authored voxel layers save shape records and sparse
    256 m region packs with independently compressed 16 m sub-blocks. Loading
    resolves materials by name. Streaming edit regions within a memory budget,
-   voxel-brush undo, game-state saves and large-scene edit latency remain open.
+   game-state saves and large-scene edit latency remain open. A grouped brush
+   stroke, undo and redo restore the packed near/far trees and saved bytes.
 2. **Free placement.** Place assets at any position and angle and keep them
    recognizable at coarse LOD. Hand-placed models now accept position, pivot,
    quaternion rotation and uniform scale. Sampling uses the world’s 6.25 cm
@@ -149,8 +150,10 @@ that go with how threads fall.
    both silhouettes and their fine openings, including after reassigning
    the stone material ID. A separate CPU test traces the packed far cells
    of reopened, pivoted file models at ±204.8 km and picks their stable
-   entity IDs on arrival. The clear-sky Vulkan pixel comparison is for
-   voxel towers. Live placement replay and its shading are under test.
+   entity IDs on arrival. A second Vulkan comparison opens two RON-authored
+   facades assembled from a shared file model. At 204.8 km they change
+   16 pixels east and 15 west in the same 1440p view. Live placement
+   replay and its shading are under test.
    The six-kilometre wall test below exercises detailed-tree LOD only.
 3. **Import.** Read `.vox`, voxelise meshes with a material palette, and
    provide a direct mesh path for low-poly characters. Generate coarse
