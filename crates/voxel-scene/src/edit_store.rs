@@ -13,11 +13,26 @@ use voxel_engine::edit::archive::{ChunkRecord, RegionKey, ShapeRecord};
 use voxel_engine::edit::{EditLayer, Shape};
 use voxel_engine::material::MaterialRegistry;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum ProbeBasis {
+    #[default]
+    TreeCache,
+    Ground,
+}
+
+impl ProbeBasis {
+    fn legacy(&self) -> bool {
+        matches!(self, Self::TreeCache)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct GroundStamp {
     pub generator: String,
     pub version: u32,
     pub probe: u64,
+    #[serde(default, skip_serializing_if = "ProbeBasis::legacy")]
+    pub basis: ProbeBasis,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,6 +118,10 @@ impl EditStore {
 
     pub fn ground_note(&self, stamp: &GroundStamp) -> Option<String> {
         self.index.as_ref().filter(|i| i.over != *stamp).map(|i| {
+            if i.over.generator == stamp.generator && i.over.version == stamp.version && i.over.basis != stamp.basis {
+                return format!("{} uses an older tree-cache ground probe; its edits were read over {} v{}",
+                    self.dir.display(), stamp.generator, stamp.version);
+            }
             format!(
                 "{} was authored over {} v{} probe {:016x}; current ground is {} v{} probe {:016x}",
                 self.dir.display(),
@@ -292,22 +311,28 @@ impl StoredLayer {
 }
 
 impl GroundStamp {
-    /// Sample generated geometry in absolute coordinates. Include the
-    /// resolved procedural definition so changes outside the probes are
-    /// detected too. The view anchor and all authored edits are excluded.
+    /// Sample generated ground and procedural instances at fixed absolute
+    /// coordinates. World units and typed generator settings can change
+    /// ground outside the samples. Render cache formats, window dimensions
+    /// and packing code have no bearing on an authored edit's substrate.
     pub fn of(
         stage: &crate::Stage,
         reg: &crate::Registry,
         source: &dyn voxel_engine::source::VoxelSource,
     ) -> Result<Self> {
-        let (_, generator, _) = stage.generator()?;
+        let (_, generator, params) = stage.generator()?;
         let version = reg
             .packs
             .get(crate::registry::pack_of(&generator))
             .context("generator pack missing")?
             .version;
         let mut hash = crate::key::KeyHasher::new();
-        hash.u64(stage.procedural_hash);
+        let world = stage.world()?;
+        hash.value(&world.voxel_m);
+        hash.value(&world.block);
+        hash.u64(world.place_seed);
+        let make = reg.generators.get(generator.as_str()).context("generator missing")?;
+        hash.u64((make.key)(&params)?);
         for (x, z) in [
             (0, 0),
             (8192, 8192),
@@ -343,6 +368,7 @@ impl GroundStamp {
             generator,
             version,
             probe: hash.finish(),
+            basis: ProbeBasis::Ground,
         })
     }
 }
@@ -390,7 +416,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lv-saved-shapes-{}", std::process::id()));
         let mut first = EditStore::open(dir.clone()).unwrap();
         let mut competing = EditStore::open(dir.clone()).unwrap();
-        let stamp = GroundStamp { generator: "core:flat".into(), version: 1, probe: 99 };
+        let stamp = GroundStamp { generator: "core:flat".into(), version: 1, probe: 99, basis: ProbeBasis::Ground };
         let mut table = MaterialRegistry::new();
         table.set(9, "ice", Material::solid([1.0;3], 0., 0.));
         let c = [-0.0, f64::from_bits(0x4027000000000001), -3276800.125];
@@ -407,7 +433,10 @@ mod tests {
         assert_eq!(restored.map(f64::to_bits), c.map(f64::to_bits));
         assert_eq!(radius.to_bits(), r.to_bits());
         assert_eq!((records[0].seq, records[0].top), (rise as u64, 20));
-        assert!(reopened.ground_note(&GroundStamp {probe: 5, ..stamp}).is_some());
+        assert!(reopened.ground_note(&GroundStamp {probe: 5, ..stamp.clone()}).is_some());
+        let mut older = reopened.clone();
+        older.index.as_mut().unwrap().over = ron::from_str(r#"(generator:"core:flat",version:1,probe:123)"#).unwrap();
+        assert!(older.ground_note(&stamp).unwrap().contains("older tree-cache ground probe"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
