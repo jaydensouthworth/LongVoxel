@@ -547,6 +547,31 @@ impl Gpu {
         }
     }
 
+    pub(crate) fn surface_pipeline(
+        &self, vert: &[u8], frag: &[u8],
+        create: impl FnOnce(&[vk::PipelineShaderStageCreateInfo<'_>]) -> std::result::Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+    ) -> Result<vk::Pipeline> {
+        let vs = self.create_shader_module(vert)?;
+        unsafe {
+            let fs = match self.create_shader_module(frag) {
+                Ok(shader) => shader,
+                Err(error) => { self.device.destroy_shader_module(vs, None); return Err(error); }
+            };
+            let stages = [(vk::ShaderStageFlags::VERTEX, vs), (vk::ShaderStageFlags::FRAGMENT, fs)]
+                .map(|(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"));
+            let result = create(&stages);
+            self.device.destroy_shader_module(fs, None);
+            self.device.destroy_shader_module(vs, None);
+            match result {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((partial, error)) => {
+                    for pipeline in partial { self.device.destroy_pipeline(pipeline, None); }
+                    Err(error.into())
+                }
+            }
+        }
+    }
+
     /// Record + submit a one-shot command buffer and wait for completion.
     pub fn one_shot<F: FnOnce(&ash::Device, vk::CommandBuffer)>(&self, f: F) -> Result<()> {
         unsafe {

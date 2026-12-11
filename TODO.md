@@ -298,7 +298,13 @@ project defaults and command-line overrides. [Graphics controls](docs/editor.md#
 
 ## Standing goals of the engine not yet met
 
-- **250 fps 1% low at 1440p at the best picture.** The fixed-quarter
+- **250 fps 1% low at 1440p at the best picture.** The latest native
+  fixed-quarter Alpine Play flights on `4a1991c` measured 237.85 and
+  230.44 fps at the 1% low. The matched controls measured 236.22 and
+  226.87 fps. Reusing the completed render fence increased the interval
+  between recurring driver stalls from 170–171 to 204–205 draws.
+  [Native comparison](tools/measure/README.md#native-desktop-frame-times-after-the-presentation-change).
+  The earlier fixed-quarter
   Alpine flights on `9e8e0af` measured 234/235 fps in play and 232/201 fps
   with the inspector open. Across the four runs, 84 of the 137 slowest
   paired wall intervals spent at least 0.5 ms inside the presentation call

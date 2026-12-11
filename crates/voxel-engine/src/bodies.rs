@@ -128,6 +128,64 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 );
 
 impl BodyRenderer {
+    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format) -> Result<vk::Pipeline> {
+        let d = &gpu.device;
+        gpu.surface_pipeline(if gpu.coarse_shading { crate::shaders::BODY_VERT_COARSE } else { crate::shaders::BODY_VERT }, crate::shaders::BODY_FRAG, |stages| unsafe {
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly =
+                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample =
+                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::LESS);
+            // (the image's fourth component is left as it is)
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
+                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
+            )];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let formats = [format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(&formats)
+                .depth_attachment_format(depth_format);
+            // (a fragment a pixel, unless the primitive says otherwise)
+            let mut rate = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+                .fragment_size(vk::Extent2D { width: 1, height: 1 })
+                .combiner_ops([vk::FragmentShadingRateCombinerOpKHR::REPLACE, vk::FragmentShadingRateCombinerOpKHR::KEEP]);
+            let mut info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_state)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic_state)
+                .layout(layout)
+                .push_next(&mut rendering);
+            if gpu.coarse_shading {
+                info = info.push_next(&mut rate);
+            }
+            d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+        })
+    }
+
+    /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
+    pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
+        let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format)?;
+        unsafe { gpu.device.destroy_pipeline(std::mem::replace(&mut self.pipeline, next), None); }
+        Ok(())
+    }
+
     /// `frame_layout`: the layout of the trace renderer's descriptor sets;
     /// `format` and `extent`: of the images bodies will be drawn onto.
     pub fn new(
@@ -225,67 +283,7 @@ impl BodyRenderer {
                 None,
             )?;
             let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-            // (where the device can: a body that is moving is shaded a
-            // fragment to four pixels - body.vert says which)
-            let coarse = gpu.coarse_shading;
-            let vert = gpu
-                .create_shader_module(if coarse { crate::shaders::BODY_VERT_COARSE } else { crate::shaders::BODY_VERT })?;
-            let frag = gpu.create_shader_module(crate::shaders::BODY_FRAG)?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vert).name(entry),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(frag)
-                    .name(entry),
-            ];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly =
-                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample =
-                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(true)
-                .depth_write_enable(true)
-                .depth_compare_op(vk::CompareOp::LESS);
-            // (the image's fourth component is left as it is)
-            let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
-                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
-            )];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
-            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-            let formats = [format];
-            let mut rendering = vk::PipelineRenderingCreateInfo::default()
-                .color_attachment_formats(&formats)
-                .depth_attachment_format(depth.format);
-            // (a fragment a pixel, unless the primitive says otherwise)
-            let mut rate = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
-                .fragment_size(vk::Extent2D { width: 1, height: 1 })
-                .combiner_ops([vk::FragmentShadingRateCombinerOpKHR::REPLACE, vk::FragmentShadingRateCombinerOpKHR::KEEP]);
-            let mut info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .depth_stencil_state(&depth_state)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic_state)
-                .layout(layout)
-                .push_next(&mut rendering);
-            if coarse {
-                info = info.push_next(&mut rate);
-            }
-            let pipeline =
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
-            d.destroy_shader_module(vert, None);
-            d.destroy_shader_module(frag, None);
+            let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format)?;
             let compute = |code: &[u8]| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(code)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -566,8 +564,14 @@ impl BodyRenderer {
         }
     }
 
-    /// The depths of the bodies drawn (`record`), a pixel of the target
-    /// each: for what is laid over them afterwards (the gases).
+    /// Replace the window-sized depth attachment, with the device idle.
+    pub fn resize_depth(&mut self, gpu: &mut Gpu, extent: vk::Extent2D) -> Result<()> {
+        let next = gpu.create_depth_image("body-depth", extent.width, extent.height)?;
+        gpu.destroy_image(std::mem::replace(&mut self.depth, next));
+        Ok(())
+    }
+
+    /// The sampled depth of the bodies drawn for each pixel of the window.
     pub fn depth_view(&self) -> vk::ImageView {
         self.depth.view
     }

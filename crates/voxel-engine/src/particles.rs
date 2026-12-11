@@ -348,6 +348,66 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 );
 
 impl ParticleRenderer {
+    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format) -> Result<vk::Pipeline> {
+        let d = &gpu.device;
+        gpu.surface_pipeline(crate::shaders::PARTICLE_VERT, crate::shaders::PARTICLE_FRAG, |stages| unsafe {
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            // (what the shader puts out is colour times strength, and how
+            // much of what is behind it covers: a particle's light can be
+            // laid over the image, added to it, or anything between)
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic_state =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let formats = [format];
+            let mut rendering =
+                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            d
+                .create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::GraphicsPipelineCreateInfo::default()
+                        .stages(stages)
+                        .vertex_input_state(&vertex_input)
+                        .input_assembly_state(&assembly)
+                        .viewport_state(&viewport)
+                        .rasterization_state(&raster)
+                        .multisample_state(&multisample)
+                        .color_blend_state(&blend)
+                        .dynamic_state(&dynamic_state)
+                        .layout(layout)
+                        .push_next(&mut rendering)],
+                    None,
+                )
+        })
+    }
+
+    /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
+    pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
+        let next = Self::draw_pipeline(gpu, self.layout, format)?;
+        unsafe { gpu.device.destroy_pipeline(std::mem::replace(&mut self.pipeline, next), None); }
+        Ok(())
+    }
+
     /// `frame_layout`: the layout of the trace renderer's descriptor sets
     /// (its frame parameters, depths and tree are what the shaders read).
     /// `gas_layout`: of the set the gases' picture is read through
@@ -491,68 +551,7 @@ impl ParticleRenderer {
                 .map_err(|(_, e)| e)?[0];
             d.destroy_shader_module(psim, None);
 
-            let vert = gpu.create_shader_module(crate::shaders::PARTICLE_VERT)?;
-            let frag = gpu.create_shader_module(crate::shaders::PARTICLE_FRAG)?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vert)
-                    .name(entry),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(frag)
-                    .name(entry),
-            ];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            // (what the shader puts out is colour times strength, and how
-            // much of what is behind it covers: a particle's light can be
-            // laid over the image, added to it, or anything between)
-            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
-            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic_state =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-            let formats = [format];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let pipeline = d
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&multisample)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic_state)
-                        .layout(layout)
-                        .push_next(&mut rendering)],
-                    None,
-                )
-                .map_err(|(_, e)| e)?[0];
-            d.destroy_shader_module(vert, None);
-            d.destroy_shader_module(frag, None);
+            let pipeline = Self::draw_pipeline(gpu, layout, format)?;
             Ok(Self {
                 layout,
                 pipeline,
