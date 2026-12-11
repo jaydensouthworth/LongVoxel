@@ -1,0 +1,208 @@
+//! Opt-in Vulkan checks of the integrated skinned triangle path.
+use anyhow::Result;
+use glam::{DVec3, Quat, Vec3};
+use std::path::Path;
+use voxel_engine::{
+    bodies::BodyInstance,
+    edit::Shape,
+    gpu::Gpu,
+    gpu_world::GpuWorld,
+    headless::{save_png, HeadlessRenderer},
+    local_light::PointLight,
+    types::{Camera, FrameSetup},
+};
+use voxel_scene::{mesh::Poses, OpenOptions, Overrides, Registry, Scene};
+
+fn world(scene: &Scene, gpu: &mut Gpu, renderer: &mut HeadlessRenderer) -> Result<GpuWorld> {
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: std::env::temp_dir().join("lv-courier-render"),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let world = GpuWorld::new(gpu, &built.world, 64, 256)?;
+    renderer
+        .inner
+        .bind_world(gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    Ok(world)
+}
+
+fn snap(
+    r: &mut HeadlessRenderer,
+    gpu: &Gpu,
+    setup: &FrameSetup,
+    poses: Option<&Poses>,
+    name: &str,
+) -> Result<Vec<u8>> {
+    for _ in 0..6 {
+        if let Some(poses) = poses {
+            r.set_mesh_frame(poses.frame())?;
+        }
+        r.render(gpu, setup)?;
+    }
+    let pixels = r.read_pixels(gpu)?;
+    if let Some(path) = std::env::var_os("LV_MESH_IMAGES") {
+        std::fs::create_dir_all(&path)?;
+        let file = Path::new(&path).join(format!("{}-{name}.png", setup.camera.pos.x as i64));
+        save_png(&file, r.inner.width, r.inner.height, &pixels)?;
+    }
+    Ok(pixels)
+}
+
+fn difference(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(p, q)| p.iter().zip(*q).any(|(&x, &y)| x.abs_diff(y) > 30))
+        .count()
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometry() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    let mut masks = Vec::new();
+    for x in [-2_000_000., 2_000_000.] {
+        let at = DVec3::new(x, 8., -x);
+        let eye = at + DVec3::new(3.75, 1., 0.);
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/scenes/courier/courier.scene.ron");
+        let scene = Scene::read(
+            &file,
+            &Registry::core(),
+            &Overrides {
+                anchor: Some(eye.to_array()),
+                ..Default::default()
+            },
+        )?;
+        let mut actors = scene.meshes()?;
+        actors.actors_mut().next().unwrap().root.at = at.to_array();
+        let mut r = HeadlessRenderer::new(&mut gpu, 641, 407)?;
+        let mut env = scene.env();
+        env.sun_dir = Vec3::new(1., 1., 0.5).normalize();
+        env.haze = 0.;
+        r.inner.set_environment(env);
+        let terrain = world(&scene, &mut gpu, &mut r)?;
+        r.inner.set_materials(&mut gpu, scene.materials())?;
+        let setup = FrameSetup {
+            camera: Camera {
+                pos: eye,
+                yaw: std::f32::consts::PI,
+                pitch: 0.,
+                fov_y: 38f32.to_radians(),
+            },
+            lod_bias: 1.,
+            debug: 0.,
+            beam: false,
+            checkerboard: false,
+            quarter: true,
+            eighth: false,
+            sixteenth: false,
+            temporal_start: true,
+            eye_submerged: false,
+            clearance_vox: 12.,
+            time_s: 0.,
+        };
+        let mut poses = Poses::default();
+        actors.pose(0., eye, &mut poses)?;
+        assert!(r.set_mesh_frame(poses.frame()).is_err());
+        r.set_meshes(
+            &mut gpu,
+            &[actors.asset("fox").unwrap().geometry()],
+            actors.joint_count(),
+        )?;
+        let background = snap(&mut r, &gpu, &setup, None, "background")?;
+        let rest = snap(&mut r, &gpu, &setup, Some(&poses), "rest")?;
+        actors.pose(0.30, eye, &mut poses)?;
+        let stride = snap(&mut r, &gpu, &setup, Some(&poses), "stride")?;
+        let removed = snap(&mut r, &gpu, &setup, None, "removed")?;
+        let pixels = difference(&stride, &removed);
+        let motion = difference(&rest, &stride);
+        let residual = difference(&background, &removed);
+        eprintln!("site {x} visible {pixels}, motion {motion}, residual {residual}");
+        let mask: Vec<_> = stride
+            .chunks_exact(4)
+            .zip(removed.chunks_exact(4))
+            .map(|(p, q)| p.iter().zip(q).any(|(&x, &y)| x.abs_diff(y) > 30))
+            .collect();
+        masks.push(mask);
+
+        // A full-height mobile voxel box should cover the whole actor.
+        let dims = [2, 24, 24];
+        r.set_body_models(&[(dims, &vec![1; 2 * 24 * 24])])?;
+        r.set_bodies(vec![BodyInstance {
+            model: 0.,
+            pos: [-1.75, 0., 0.],
+            com: [0.0625, 0.75, 0.75],
+            rot: Quat::IDENTITY.to_array(),
+            ..Default::default()
+        }]);
+        let body = snap(&mut r, &gpu, &setup, None, "body")?;
+        let both = snap(&mut r, &gpu, &setup, Some(&poses), "body-mesh")?;
+        // Restrict this check to the original silhouette. Body edges
+        // outside the actor can move a pixel with the terrain history.
+        let behind = body
+            .chunks_exact(4)
+            .zip(both.chunks_exact(4))
+            .zip(masks.last().unwrap())
+            .filter(|((a, b), in_actor)| **in_actor && difference(a, b) > 0)
+            .count();
+        r.set_bodies(Vec::new());
+
+        let grid = |offset: DVec3| ((at + offset) * 16.).as_i64vec3().to_array();
+        scene.voxels()?.edit(|v| {
+            v.fill(
+                Shape::Box {
+                    lo: grid(DVec3::new(1.5, 0., -2.)),
+                    hi: grid(DVec3::new(2., 1., 2.)),
+                },
+                1,
+            )
+        });
+        let other = world(&scene, &mut gpu, &mut r)?;
+        terrain.destroy(&mut gpu);
+        let wall = snap(&mut r, &gpu, &setup, None, "wall")?;
+        let visible = snap(&mut r, &gpu, &setup, Some(&poses), "over-wall")?;
+        let upper = difference(&wall, &visible);
+        let lower = difference(&wall[641 * 210 * 4..], &visible[641 * 210 * 4..]);
+        eprintln!("above wall {upper}, below wall {lower}, through body {behind}");
+
+        env.sun_dir = -Vec3::Y;
+        r.inner.set_environment(env);
+        let dark = snap(&mut r, &gpu, &setup, Some(&poses), "dark")?;
+        r.inner.set_local_lights(
+            &mut gpu,
+            &[PointLight {
+                position: (at + DVec3::new(1., 1.65, 0.)).to_array(),
+                color: [1., 0.2, 0.05],
+                intensity: 35.,
+                radius_m: 3.,
+            }],
+        )?;
+        let lit = snap(&mut r, &gpu, &setup, Some(&poses), "lit")?;
+        // Count only pixels of the visible mesh, excluding the scene
+        // behind it while the sky and terrain adapt to night.
+        let changed = dark
+            .chunks_exact(4)
+            .zip(lit.chunks_exact(4))
+            .zip(wall.chunks_exact(4).zip(visible.chunks_exact(4)))
+            .take(641 * 180)
+            .filter(|((a, b), (w, v))| difference(w, v) > 0 && difference(a, b) > 0)
+            .count();
+        eprintln!("local light changed {changed} character pixels above wall");
+        r.set_meshes(&mut gpu, &[], 0)?;
+        assert!(r.set_mesh_frame(poses.frame()).is_err());
+        r.destroy(&mut gpu);
+        other.destroy(&mut gpu);
+        assert!(pixels > 6000 && motion > 1000 && residual < 300);
+        assert_eq!(behind, 0, "visible through a voxel body");
+        assert!(upper > 2500 && upper < pixels - 1000 && lower < 100);
+        assert!(changed > 1000);
+    }
+    let mismatch = masks[0]
+        .iter()
+        .zip(&masks[1])
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!("signed-site mask difference {mismatch}");
+    assert!(mismatch < 100);
+    Ok(())
+}

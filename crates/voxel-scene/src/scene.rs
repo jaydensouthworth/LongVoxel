@@ -1303,6 +1303,11 @@ impl Scene {
                         let content = crate::place::hash_of(&bytes);
                         for key in &mut keys { key.u64(content); }
                     }
+                } else if kind == "mesh" {
+                    let path = crate::mesh::source_path(&self.stage, name)?;
+                    let bytes = crate::mesh::read_source(&path)?;
+                    let content = crate::place::hash_of(&bytes);
+                    for key in &mut keys { key.u64(content); }
                 }
             }
         }

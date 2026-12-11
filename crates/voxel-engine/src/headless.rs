@@ -28,6 +28,7 @@ pub struct HeadlessRenderer {
     pub sheet_material: u8,
     /// The bodies to draw over the next frame (see `set_bodies`).
     body_list: Vec<BodyInstance>,
+    mesh_frame_ready: bool,
     /// The frame with its effects drawn over it, when it had any (the
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
@@ -186,6 +187,7 @@ impl HeadlessRenderer {
             sheet_list: Vec::new(),
             sheet_material: 0,
             body_list: Vec::new(),
+            mesh_frame_ready: false,
             present,
             hud: None,
             overlaid: false,
@@ -227,6 +229,28 @@ impl HeadlessRenderer {
     /// The bodies to draw over the frames from now on.
     pub fn set_bodies(&mut self, bodies: Vec<BodyInstance>) {
         self.body_list = bodies;
+    }
+
+    /// Install the triangle table used by subsequent mesh frames.
+    pub fn set_meshes(&mut self, gpu: &mut Gpu, meshes: &[&crate::mesh::Geometry], joints: usize) -> Result<()> {
+        self.bodies.set_meshes(gpu, meshes, joints)?;
+        self.mesh_frame_ready = false;
+        Ok(())
+    }
+
+    /// Poses are relative to this camera. They apply to the next frame only.
+    pub fn set_mesh_frame(&mut self, frame: &crate::mesh::Frame) -> Result<()> {
+        self.bodies.upload_meshes(self.inner.next_parity(), frame)?;
+        self.mesh_frame_ready = true;
+        Ok(())
+    }
+
+    fn prepare_mesh_frame(&mut self) -> Result<()> {
+        let parity = self.inner.next_parity();
+        if !std::mem::take(&mut self.mesh_frame_ready) && self.bodies.has_meshes(parity) {
+            self.bodies.upload_meshes(parity, &crate::mesh::Frame::default())?;
+        }
+        Ok(())
     }
 
     /// The gases to draw over the frames from now on: the grids of them
@@ -272,6 +296,7 @@ impl HeadlessRenderer {
         // (what is laid over the tree from the eye is laid from the eye
         // the shaders have: `TraceRenderer::eye`)
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
+        self.prepare_mesh_frame()?;
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);
@@ -330,6 +355,7 @@ impl HeadlessRenderer {
     ) -> Result<PassTimes> {
         self.inner.take_window(packets);
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
+        self.prepare_mesh_frame()?;
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);

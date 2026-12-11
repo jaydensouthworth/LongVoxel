@@ -90,6 +90,8 @@ pub enum Cost {
     Reupload,
     /// An animation rig or the geometry of one of its bones changed.
     Rig,
+    /// A triangle mesh definition changed.
+    Mesh,
     /// The clouds are worked out again, between two frames: for a cloud
     /// that changed, or for the sun moved.
     CloudBake,
@@ -391,6 +393,7 @@ impl Registry {
         crate::effects::register(&mut reg);
         crate::audio::register(&mut reg);
         crate::animation::register(&mut reg);
+        crate::mesh::register(&mut reg);
         crate::mirror::register(&mut reg);
         reg
     }

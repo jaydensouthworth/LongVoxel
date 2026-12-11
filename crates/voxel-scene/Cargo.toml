@@ -22,6 +22,8 @@ serde = { version = "1", features = ["derive"] }
 # hands a struct to a visitor - file.rs, `Fields`)
 ron = "=0.12.3"
 flate2 = "1"
+# GLB is self-contained. No network, external images or texture decoding.
+gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_Threading"] }

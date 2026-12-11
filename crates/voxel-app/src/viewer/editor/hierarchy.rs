@@ -546,20 +546,21 @@ impl Editor {
         } else {
             None
         };
-        let animated = stage.in_use(row) && rec.parts.get("Animated").is_some();
         let geometry = if let Some((body, _, _)) = body {
             Some(super::Geometry::Body(body))
         } else if bounds.is_some() {
             Some(super::Geometry::Placed)
+        } else if stage.in_use(row) && rec.parts.get("Animated").is_some() {
+            Some(super::Geometry::Animated)
         } else {
-            animated.then_some(super::Geometry::Animated)
+            (stage.in_use(row) && rec.parts.get("MeshActor").is_some()).then_some(super::Geometry::Mesh)
         };
         let selected = Selected {
             id,
             name: name(stage, row).to_owned(),
             text: rec.id.0.clone(),
             bounds: match geometry {
-                Some(super::Geometry::Animated) => live.and_then(|l| l.animation.bounds(id)),
+                Some(super::Geometry::Animated | super::Geometry::Mesh) => live.and_then(|l| l.animation.bounds(id)),
                 _ => body.map(|(_, b, _)| b).or(bounds),
             },
             geometry,

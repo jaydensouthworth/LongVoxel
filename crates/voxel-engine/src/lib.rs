@@ -11,6 +11,7 @@ pub mod gpu_world;
 pub mod headless;
 pub mod local_light;
 pub mod material;
+pub mod mesh;
 pub mod overlay;
 pub mod particles;
 pub mod place;
@@ -52,6 +53,8 @@ pub mod shaders {
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
+    pub const MESH_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
+    pub const MESH_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.spv"));
     pub const BODY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.vert.spv"));
     pub const BODY_VERT_COARSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body_coarse.vert.spv"));
     pub const BODY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body.frag.spv"));

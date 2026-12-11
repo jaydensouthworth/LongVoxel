@@ -14,6 +14,7 @@
 //! those that have moved, and for the rest in turn.
 
 mod bounds;
+mod mesh;
 
 use crate::gpu::{Buffer, Gpu, Image};
 use anyhow::{Context, Result};
@@ -106,6 +107,8 @@ pub struct BodyInstance {
 pub const PREFAB_BASE: u32 = 0x8000;
 
 pub struct BodyRenderer {
+    format: vk::Format,
+    meshes: Option<mesh::MeshDraw>,
     layout: vk::PipelineLayout,
     pipeline: LightingPipelines,
     set_layout: vk::DescriptorSetLayout,
@@ -196,16 +199,25 @@ impl LightingPipelines {
 }
 
 impl BodyRenderer {
-    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format) -> Result<LightingPipelines> {
+    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format, triangles: bool) -> Result<LightingPipelines> {
         let d = &gpu.device;
-        let vertex = if gpu.coarse_shading {
+        let vertex = if triangles {
+            crate::shaders::MESH_VERT
+        } else if gpu.coarse_shading {
             crate::shaders::BODY_VERT_COARSE
         } else {
             crate::shaders::BODY_VERT
         };
-        LightingPipelines::new(d, |spec| gpu.surface_pipeline(vertex, crate::shaders::BODY_FRAG, |stages| unsafe {
+        let fragment = if triangles { crate::shaders::MESH_FRAG } else { crate::shaders::BODY_FRAG };
+        LightingPipelines::new(d, |spec| gpu.surface_pipeline(vertex, fragment, |stages| unsafe {
             let stages = [stages[0], stages[1].specialization_info(spec)];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let bindings = [vk::VertexInputBindingDescription::default()
+                .stride(size_of::<crate::mesh::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let attributes = mesh::attributes();
+            let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            if triangles {
+                vertex_input = vertex_input.vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+            }
             let assembly =
                 vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
@@ -246,7 +258,7 @@ impl BodyRenderer {
                 .dynamic_state(&dynamic_state)
                 .layout(layout)
                 .push_next(&mut rendering);
-            if gpu.coarse_shading {
+            if gpu.coarse_shading && !triangles {
                 info = info.push_next(&mut rate);
             }
             d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
@@ -255,8 +267,16 @@ impl BodyRenderer {
 
     /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
     pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
-        let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format)?;
+        let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format, false)?;
+        if let Some(mesh) = &mut self.meshes {
+            let pipeline = match Self::draw_pipeline(gpu, self.layout, format, self.depth.format, true) {
+                Ok(pipeline) => pipeline,
+                Err(error) => { next.destroy(&gpu.device); return Err(error); }
+            };
+            std::mem::replace(&mut mesh.pipeline, pipeline).destroy(&gpu.device);
+        }
         std::mem::replace(&mut self.pipeline, next).destroy(&gpu.device);
+        self.format = format;
         Ok(())
     }
 
@@ -314,7 +334,7 @@ impl BodyRenderer {
         gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3, 4, 5].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4, 5, 6].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -328,14 +348,14 @@ impl BodyRenderer {
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 6,
+                    descriptor_count: 7,
                 }]),
                 None,
             )?;
             let set = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]),
             )?[0];
-            let infos = [&models, &insts, &light, &relight, &prefabs, &bounds_buffer]
+            let infos = [&models, &insts, &light, &relight, &prefabs, &bounds_buffer, &models]
                 .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.raw).offset(0).range(vk::WHOLE_SIZE)]);
             let writes: Vec<_> = infos
                 .iter()
@@ -357,7 +377,7 @@ impl BodyRenderer {
                 None,
             )?;
             let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-            let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format)?;
+            let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format, false)?;
             let compute = |code: &[u8], spec: Option<&vk::SpecializationInfo>| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(code)?;
                 let mut stage = vk::PipelineShaderStageCreateInfo::default()
@@ -375,6 +395,8 @@ impl BodyRenderer {
             let light_pipeline = compute(crate::shaders::BODY_LIGHT, None)?;
             let reflected_shade = LightingPipelines::new(d, |spec| compute(crate::shaders::SHADE_BODIES, Some(spec)))?;
             Ok(Self {
+                format,
+                meshes: None,
                 bounds: bounds::Bounds::default(),
                 bounds_buffer,
                 bounds_count: [0; 2],
@@ -739,7 +761,7 @@ impl BodyRenderer {
     ) -> bool {
         let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
             && area.offset.y as u32 + area.extent.height <= self.depth.height;
-        if count == 0 || !fits {
+        if (count == 0 && !self.has_meshes(parity)) || !fits {
             return false;
         }
         let first = parity * MAX_BODIES;
@@ -820,6 +842,7 @@ impl BodyRenderer {
             ];
             // their shadows on the world, then the bodies (body.frag)
             for mode in [1u32, 0] {
+                if count == 0 { break; }
                 if std::env::var_os(if mode == 1 { "LV_NO_BODY_SHADOWS" } else { "LV_NO_BODY_DRAW" }).is_some() {
                     continue; // (diagnostic)
                 }
@@ -836,12 +859,16 @@ impl BodyRenderer {
                 let of = if mode == 1 { count.min(SHADOWS_MOST) } else { count };
                 d.cmd_draw(cb, 36, of, 0, first as u32);
             }
+            if let Some(meshes) = &self.meshes {
+                meshes.record(d, cb, self.layout, parity, pass, self.point_lights[parity]);
+            }
             d.cmd_end_rendering(cb);
         }
         true
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
+        if let Some(meshes) = self.meshes { meshes.destroy(gpu); }
         unsafe {
             self.pipeline.destroy(&gpu.device);
             gpu.device.destroy_pipeline(self.light_pipeline, None);

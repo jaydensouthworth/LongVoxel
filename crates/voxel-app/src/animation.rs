@@ -2,12 +2,15 @@
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::bodies::{BodyInstance, MAX_BODIES, PREFAB_BASE};
-use voxel_scene::animation::{Animations, Hit, Piece};
+use voxel_scene::animation::{Animations, Piece};
+use voxel_scene::mesh::{Meshes, Poses};
 use voxel_scene::{Bounds, Id, Scene};
 
 #[derive(Default)]
 pub struct AnimatedDraw {
     pub actors: Animations,
+    pub meshes: Meshes,
+    pub poses: Poses,
     pub time_override: Option<f64>,
     // After submission these are exactly the limbs admitted to the draw list.
     pieces: Vec<Piece>,
@@ -17,6 +20,14 @@ pub struct AnimatedDraw {
     played_seconds: f64,
     combined: Vec<BodyInstance>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub entity: Id,
+    pub distance_m: f64,
+    pub voxel_part: Option<usize>,
+}
+
 impl AnimatedDraw {
     pub fn replace_actors(&mut self, actors: Animations) {
         self.pieces.clear();
@@ -31,21 +42,35 @@ impl AnimatedDraw {
     /// The clock and admission count of the currently pickable pose. Camera,
     /// authored scene and physics frame changes are tracked by the viewport.
     pub fn editor_pose(&self) -> (u64, usize) {
-        (self.time_override.unwrap_or(self.played_seconds).to_bits(), self.pieces.len())
+        (self.time_override.unwrap_or(self.played_seconds).to_bits(), self.pieces.len() + self.poses.frame().joints.len())
     }
 
     pub fn bounds(&self, id: Id) -> Option<Bounds> {
-        Animations::bounds(&self.pieces, id)
+        match (Animations::bounds(&self.pieces, id), self.poses.bounds(id)) {
+            (Some(rig), Some(mesh)) => Some(rig.with(mesh)),
+            (rig, mesh) => rig.or(mesh),
+        }
     }
 
     pub fn pick(&self, origin: DVec3, dir: DVec3, reach: f64) -> Result<Option<Hit>> {
-        if self.pieces.is_empty() { return Ok(None); }
-        self.actors.pick(&self.pieces, origin, dir, reach)
+        let rig = if self.pieces.is_empty() { None } else {
+            self.actors.pick(&self.pieces, origin, dir, reach)?
+                .map(|h| Hit {entity: h.entity, distance_m: h.distance_m, voxel_part: Some(h.part)})
+        };
+        if self.poses.frame().batches.is_empty() { return Ok(rig); }
+        let triangle = self.meshes.pick(&self.poses, origin, dir, rig.map_or(reach, |h| h.distance_m))?;
+        Ok(triangle.map(|h| Hit {entity: h.entity, distance_m: h.distance_m, voxel_part: None}).or(rig))
     }
 
     /// Preserve a rig's compiled models when a scene edit moves its parent or root.
     pub fn sync_roots(&mut self, scene: &Scene) {
         let stage = scene.stage();
+        for actor in self.meshes.actors_mut() {
+            let row = scene.id_text(actor.id).and_then(|id| stage.row(&id.0))
+                .filter(|&r| stage.in_use(r) && stage.entities()[r].parts.get("MeshActor").is_some());
+            actor.enabled = row.is_some();
+            if let Some(row) = row { actor.root = stage.placed(row); }
+        }
         for actor in &mut self.actors.actors {
             let row = scene.id_text(actor.id).and_then(|id| stage.row(&id.0))
                 .filter(|&r| stage.in_use(r) && stage.entities()[r].parts.get("Animated").is_some());
@@ -71,15 +96,22 @@ impl AnimatedDraw {
         seconds: f64,
     ) -> Result<&'a [BodyInstance]> {
         let added = self.actors.models().count();
-        if self.actors.actors.is_empty() && added == 0 {
+        if self.actors.actors.is_empty() && added == 0 && self.meshes.actors().is_empty() {
             self.pieces.clear();
+            self.poses.clear();
             return Ok(physics);
         }
         if !self.paused && !std::mem::take(&mut self.resuming) {
             self.played_seconds += seconds - self.last_seconds;
         }
         self.last_seconds = seconds;
-        self.actors.pose(self.time_override.unwrap_or(self.played_seconds), &mut self.pieces)?;
+        let time = self.time_override.unwrap_or(self.played_seconds);
+        self.meshes.pose(time, camera, &mut self.poses)?;
+        if self.actors.actors.is_empty() && added == 0 {
+            self.pieces.clear();
+            return Ok(physics);
+        }
+        self.actors.pose(time, &mut self.pieces)?;
         self.combined.clear();
         // Dynamic physics models follow the complete static GPU model table.
         let mut occupied = [0u64; MAX_BODIES.div_ceil(64)];

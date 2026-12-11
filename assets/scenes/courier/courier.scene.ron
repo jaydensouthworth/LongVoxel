@@ -1,0 +1,15 @@
+(
+    format: 1, name: "courier", role: Scene,
+    defs: {
+        "world": {"main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1)},
+        "material": {"floor": (id: 1, look: Hard(albedo: (0.18, 0.23, 0.21)))},
+        "layer": {"floor": (is: Generator(kind: "core:flat", with: (top_m: 8.0, surface: "floor")))},
+        "mesh": {"fox": (file: "courier.glb")},
+    },
+    entities: [
+        (id: "view", parts: {"Spawn": (), "View": (fov_deg: 36.0),
+            "Transform": (at: (35.2, 9.44, 34.4), rot: YawPitch(-143.13, -6.0))}),
+        (id: "courier", parts: {"Transform": (at: (32,8,32)),
+            "MeshActor": (mesh: "fox", clip: "stride")}),
+    ],
+)

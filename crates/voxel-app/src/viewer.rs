@@ -661,6 +661,8 @@ impl App {
                 if let Some(table) = &self.cfg.prefabs { bodies.set_prefabs(gpu, table)?; }
                 if let Some(live) = &self.live {
                     bodies.set_models(&live.render_models())?;
+                    let meshes = &live.animation.meshes;
+                    bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
                     for (slot, shape) in live.broken_off() { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
                 }
                 voxel_engine::gas::GasRenderer::new(gpu, renderer.gas_image(), renderer.set_layout(),
@@ -1192,6 +1194,7 @@ impl App {
         let body_count = self.swap.as_mut().unwrap().bodies.upload_for_scene(
             renderer, eye, live.render_bodies(self.cam.pos, setup.time_s)?,
         );
+        self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
         // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
@@ -1794,6 +1797,17 @@ impl App {
             self.editor.invalidate_handles();
             let costs = self.scene.drain();
             if let Some(live) = &mut self.live {
+                let capacity = self.swap.as_ref().map_or(usize::MAX, |s| s.bodies.joint_capacity());
+                if costs.contains(&voxel_scene::Cost::Mesh)
+                    || (costs.contains(&voxel_scene::Cost::Reupload)
+                        && !live.animation.meshes.try_sync_with_capacity(&self.scene, capacity)?) {
+                    let meshes = self.scene.meshes()?;
+                    if let Some((gpu, swap)) = self.gpu.as_mut().zip(self.swap.as_mut()) {
+                        swap.bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
+                    }
+                    live.animation.poses.clear();
+                    live.animation.meshes = meshes;
+                }
                 if costs.contains(&voxel_scene::Cost::Rig)
                     || (costs.contains(&voxel_scene::Cost::Reupload)
                         && !live.animation.actors.try_sync_instances(&self.scene)?) {

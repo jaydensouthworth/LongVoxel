@@ -38,11 +38,12 @@ enum Geometry {
     Placed,
     Body(u32),
     Animated,
+    Mesh,
 }
 
 impl Geometry {
     fn component(self) -> &'static str {
-        match self { Self::Placed => "Placed", Self::Body(_) => "Body", Self::Animated => "Animated" }
+        match self { Self::Placed => "Placed", Self::Body(_) => "Body", Self::Animated => "Animated", Self::Mesh => "MeshActor" }
     }
 }
 
@@ -504,9 +505,10 @@ impl Editor {
             if selected.geometry.is_none() && stage.in_use(row) {
                 if record.parts.get("Placed").is_some() { selected.geometry = Some(Geometry::Placed); }
                 else if record.parts.get("Animated").is_some() { selected.geometry = Some(Geometry::Animated); }
+                else if record.parts.get("MeshActor").is_some() { selected.geometry = Some(Geometry::Mesh); }
             }
             let bounds = match selected.geometry {
-                Some(Geometry::Animated) => live.map_or(selected.bounds, |live| live.animation.bounds(id)),
+                Some(Geometry::Animated | Geometry::Mesh) => live.map_or(selected.bounds, |live| live.animation.bounds(id)),
                 Some(Geometry::Placed) => scene.placed_bounds(id)?,
                 _ => None,
             };
@@ -585,7 +587,7 @@ impl Editor {
             Some((_, None)) => None,
             None => match actor {
                 Some(hit) => live.and_then(|l| l.animation.bounds(hit.entity))
-                    .map(|b| (hit.entity, b, Geometry::Animated, None)),
+                    .map(|b| (hit.entity, b, if hit.voxel_part.is_some() { Geometry::Animated } else { Geometry::Mesh }, None)),
                 None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Geometry::Body(h.body), Some(t)))),
             },
         };
@@ -862,7 +864,7 @@ mod tests {
                 "worker" => {
                     let hit = limb.unwrap();
                     assert!(hit.distance_m < world.unwrap().0);
-                    assert_eq!(live.animation.actors.part_name(id, hit.part), Some("shin-right"));
+                    assert_eq!(live.animation.actors.part_name(id, hit.voxel_part.unwrap()), Some("shin-right"));
                     assert!(matches!(selected.geometry, Some(Geometry::Animated)));
                     assert_eq!(selected.bounds, Some(bounds));
                     assert_eq!(selected.transform, pose);

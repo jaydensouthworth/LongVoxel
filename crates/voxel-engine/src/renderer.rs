@@ -1049,6 +1049,13 @@ impl TraceRenderer {
         normals: &Buffer,
         info: WorldInfo,
     ) {
+        // A complete rebind can replace surfaces anywhere, even at the
+        // same camera and tree corners. No old ray start or lighting
+        // lookup is guaranteed to describe the new geometry.
+        if self.initialized {
+            self.discard_camera_history();
+            self.local_generation = self.local_generation.wrapping_add(1).max(1);
+        }
         self.world = info;
         self.corners = info.corners;
         self.tops = [info.near_top_vox as i64 + info.corners[0][1], info.far_top as i64 + info.corners[1][1]];

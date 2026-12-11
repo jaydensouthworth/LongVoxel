@@ -3578,6 +3578,7 @@ fn main() -> Result<()> {
     let scene_wind = Vec3::from(voxel_scene::sim::gas_wind(effects.wind.as_ref()));
 
     let animations = scene.animations()?;
+    let meshes = scene.meshes()?;
     let (event_loop, mut gpu) = match early_gpu { Some(device) => device, None => start_gpu()? };
     let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt)
         .context("initial world allocation at the requested render resolution and quality")?;
@@ -3650,6 +3651,7 @@ fn main() -> Result<()> {
             },
         );
         live.animation.actors = animations;
+        live.animation.meshes = meshes;
         live.animation.time_override = args.animation_time;
         if args.no_sim {
         } else if !scene.simulates() {
@@ -3717,6 +3719,7 @@ fn main() -> Result<()> {
     // (LV_QUIET_SETTLE is the viewer's experiment, and is not read here)
     let mut live = Live::new(streamer, live::Options { streaming, seen: !no_seen, quiet_settle: false });
     live.animation.actors = animations;
+    live.animation.meshes = meshes;
     live.animation.time_override = args.animation_time;
 
     let mut renderer = HeadlessRenderer::for_world(&mut gpu, args.width, args.height, &gpu_world)?;
@@ -3816,6 +3819,8 @@ fn main() -> Result<()> {
     let requested_sim = args.bodies > 0 || args.dig > 0.0 || !args.dig_then.is_empty() || args.pour > 0.0
         || args.bridge > 0.0 || args.cloth || args.lump || args.spring_at.is_some();
     let run_simulation = requested_sim || (!args.no_sim && !args.emitter_test && scene.has_sim_entities());
+    let triangles = &live.animation.meshes;
+    renderer.set_meshes(&mut gpu, &triangles.assets().map(|a| a.geometry()).collect::<Vec<_>>(), triangles.joint_count())?;
     if !run_simulation && !live.animation.actors.actors.is_empty() {
         renderer.set_body_models(&live.render_models())?;
     }
@@ -4105,8 +4110,9 @@ fn main() -> Result<()> {
             }
         }
         let setup = setup_for(camera, live.streamer());
-        if live.simulated() || !live.animation.actors.actors.is_empty() {
+        if live.simulated() || !live.animation.actors.actors.is_empty() || !live.animation.meshes.actors().is_empty() {
             renderer.set_bodies(live.render_bodies(camera.pos, setup.time_s)?.to_vec());
+            renderer.set_mesh_frame(live.animation.poses.frame())?;
         }
         if live.simulated() {
             // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)

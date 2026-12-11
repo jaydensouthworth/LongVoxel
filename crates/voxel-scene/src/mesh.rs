@@ -1,0 +1,269 @@
+//! Triangle actors for low-poly props and characters. One immutable GLB
+//! asset supplies geometry and named animations to all its instances.
+mod glb;
+mod pick;
+mod pose;
+use crate::{Cost, Id, Part, RefTo, Registry, Scene, Stage, WorldTransform};
+use anyhow::{ensure, Context, Result};
+use glam::{Affine3A, Vec3};
+pub use pick::Hit;
+pub use pose::Poses;
+use pose::{Clip, Local};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
+use voxel_engine::mesh::Geometry;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mesh {
+    pub file: PathBuf,
+}
+impl Part for Mesh {
+    const NAME: &'static str = "mesh";
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshActor {
+    pub mesh: String,
+    /// An empty name means the asset's authored rest pose.
+    #[serde(default)]
+    pub clip: String,
+    #[serde(default)]
+    pub phase_s: f64,
+    #[serde(default = "one")]
+    pub speed: f64,
+    #[serde(default = "yes")]
+    pub looping: bool,
+}
+fn yes() -> bool {
+    true
+}
+fn one() -> f64 {
+    1.
+}
+impl Part for MeshActor {
+    const NAME: &'static str = "MeshActor";
+}
+
+pub(crate) fn register(reg: &mut Registry) {
+    reg.def::<Mesh>().cost = Cost::Mesh;
+    let part = reg.part::<MeshActor>();
+    part.cost = Cost::Reupload;
+    part.refs = Some(|fields, say| {
+        if let Ok(actor) = fields.to::<MeshActor>() {
+            say(RefTo::Def {
+                kind: Mesh::NAME,
+                name: &actor.mesh,
+            });
+        }
+    });
+}
+
+pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
+    let mesh = stage
+        .defs
+        .get(Mesh::NAME)
+        .and_then(|defs| defs.get(name))
+        .with_context(|| format!("unknown mesh {name:?}"))?
+        .to::<Mesh>()?;
+    ensure!(
+        !mesh.file.as_os_str().is_empty(),
+        "mesh {name:?} needs a GLB file"
+    );
+    let layer = stage
+        .def_field_written_in(Mesh::NAME, name, "file")
+        .context("mesh has no source layer")?;
+    Ok(layer
+        .parent()
+        .context("mesh layer has no parent")?
+        .join(mesh.file))
+}
+
+const MAX_BYTES: usize = 128 << 20;
+
+pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file =
+        std::fs::File::open(path).with_context(|| format!("opening mesh {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected a file at {}",
+        path.display()
+    );
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_BYTES,
+        "mesh {} exceeds 128 MiB",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+struct Binding {
+    node: usize,
+    inverse_bind: Affine3A,
+    /// Rest-space box around every vertex influenced by this joint.
+    low: Vec3,
+    high: Vec3,
+}
+
+pub struct Asset {
+    geometry: Geometry,
+    rest: Vec<Local>,
+    /// Parent before child even when the source file numbers children first.
+    order: Vec<(usize, Option<usize>)>,
+    bindings: Vec<Binding>,
+    clips: BTreeMap<String, Clip>,
+}
+impl Asset {
+    pub fn from_glb(bytes: &[u8]) -> Result<Self> {
+        glb::parse(bytes)
+    }
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+    pub fn clips(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.clips
+            .iter()
+            .map(|(name, clip)| (name.as_str(), clip.seconds))
+    }
+}
+
+pub struct Actor {
+    pub id: Id,
+    pub root: WorldTransform,
+    pub clip: String,
+    pub phase_s: f64,
+    pub speed: f64,
+    pub looping: bool,
+    pub enabled: bool,
+    mesh: usize,
+}
+
+#[derive(Default)]
+pub struct Meshes {
+    assets: Vec<Asset>,
+    names: BTreeMap<String, usize>,
+    actors: Vec<Actor>,
+}
+
+impl Scene {
+    /// Load only assets with enabled users. Repeated instances share the
+    /// same vertex and index ranges and draw together.
+    pub fn meshes(&self) -> Result<Meshes> {
+        let mut out = Meshes::default();
+        for (id, actor) in instances(self)? {
+            if !out.names.contains_key(&actor.mesh) {
+                let path = source_path(self.stage(), &actor.mesh)?;
+                let asset = Asset::from_glb(&read_source(&path)?).with_context(|| {
+                    format!("loading mesh {:?} from {}", actor.mesh, path.display())
+                })?;
+                out.names.insert(actor.mesh.clone(), out.assets.len());
+                out.assets.push(asset);
+            }
+            let index = out.names[&actor.mesh];
+            out.actors.push(out.actor(self, id, actor, index)?);
+        }
+        out.actors.sort_by_key(|a| a.mesh);
+        Ok(out)
+    }
+}
+
+fn instances(scene: &Scene) -> Result<Vec<(Id, MeshActor)>> {
+    let world = scene.world();
+    let Some(actors) = world.try_read::<MeshActor>() else {
+        return Ok(Vec::new());
+    };
+    let ids = world.read::<Id>();
+    let mut list = Vec::with_capacity(actors.len());
+    for (entity, actor) in actors.iter() {
+        let id = *ids.get(entity).context("mesh actor has no ID")?;
+        let row = scene.row_of(id).context("mesh actor has no row")?;
+        if scene.stage().in_use(row) {
+            list.push((id, actor.clone()));
+        }
+    }
+    Ok(list)
+}
+
+impl Meshes {
+    pub fn assets(&self) -> impl ExactSizeIterator<Item = &Asset> {
+        self.assets.iter()
+    }
+    pub fn asset(&self, name: &str) -> Option<&Asset> {
+        self.names.get(name).map(|&i| &self.assets[i])
+    }
+    pub fn actors(&self) -> &[Actor] {
+        &self.actors
+    }
+    pub fn actors_mut(&mut self) -> impl Iterator<Item = &mut Actor> {
+        self.actors.iter_mut()
+    }
+    pub fn joint_count(&self) -> usize {
+        self.actors
+            .iter()
+            .map(|actor| self.assets[actor.mesh].bindings.len())
+            .sum()
+    }
+
+    fn actor(&self, scene: &Scene, id: Id, a: MeshActor, mesh: usize) -> Result<Actor> {
+        ensure!(
+            a.speed.is_finite() && a.phase_s.is_finite(),
+            "invalid mesh actor time"
+        );
+        ensure!(
+            a.clip.is_empty() || self.assets[mesh].clips.contains_key(&a.clip),
+            "unknown clip {:?} in mesh {:?}",
+            a.clip,
+            a.mesh
+        );
+        let row = scene.row_of(id).context("mesh actor has no row")?;
+        Ok(Actor {
+            id,
+            root: scene.stage().placed(row),
+            mesh,
+            clip: a.clip,
+            speed: a.speed,
+            phase_s: a.phase_s,
+            looping: a.looping,
+            enabled: true,
+        })
+    }
+
+    /// Update instances without opening unchanged GLB files. Return false
+    /// when a new asset must be loaded. Failures leave the old list intact.
+    pub fn try_sync_instances(&mut self, scene: &Scene) -> Result<bool> {
+        self.try_sync_with_capacity(scene, usize::MAX)
+    }
+
+    /// A host with a fixed GPU palette can decline the new instance list
+    /// before replacing anything and install a larger table separately.
+    pub fn try_sync_with_capacity(&mut self, scene: &Scene, capacity: usize) -> Result<bool> {
+        if self.actors.is_empty() && scene.world().try_read::<MeshActor>().is_none() {
+            return Ok(true);
+        }
+        let mut actors = Vec::with_capacity(self.actors.len());
+        for (id, a) in instances(scene)? {
+            let Some(&mesh) = self.names.get(&a.mesh) else {
+                return Ok(false);
+            };
+            actors.push(self.actor(scene, id, a, mesh)?);
+        }
+        if actors
+            .iter()
+            .map(|a| self.assets[a.mesh].bindings.len())
+            .sum::<usize>()
+            > capacity
+        {
+            return Ok(false);
+        }
+        actors.sort_by_key(|a| a.mesh);
+        self.actors = actors;
+        Ok(true)
+    }
+}
