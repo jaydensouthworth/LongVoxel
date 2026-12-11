@@ -514,12 +514,56 @@ monitor ran at 165 Hz. The clock measures engine frame intervals.
 
 In the first baseline flight the 21 long calls occurred every 170 or
 171 draws. In the first changed flight all 17 occurred every 204 or
-205 draws. Excluding those recurring positions gives wall p99 of
-3.9233, 3.9730, 4.0811 and 4.0895 ms in trial order. The changed flights
-still had 30 and 40 other frames that took at least 4 ms. On those frames,
-median GPU trace time rose from 1.834 to 2.276 ms and from 1.836 to
-2.200 ms. Median submission time stayed at 0.005 ms. Both changed flights
-remained above the 4.00 ms wall budget.
+205 draws. Both changed flights exceeded the 4.00 ms wall budget.
+
+### Native frame attribution and primary-ray grouping
+
+Four 2560×1440 desktop Play flights compared `1f10b96` and `4a1991c` in
+ABBA order. Each row pairs the wall interval at draw N with the presentation
+and submission at draw N−1 and the GPU timestamps for its presented frame.
+The last two columns omit only the phase-matched recurring driver calls.
+Two additional calls of at least 1.5 ms in the second control remain included.
+
+| Native Play | Wall p99 ms | Recurring slots | Remaining wall p99 ms | Remaining intervals ≥4 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Control 1 | 4.2334 | 21 | 3.9233 | 24 |
+| Candidate 1 | 4.2043 | 17 | 3.9730 | 30 |
+| Candidate 2 | 4.3396 | 17 | 4.0811 | 40 |
+| Control 2 | 4.4079 | 20 | 4.0895 | 41 |
+
+Across each candidate flight, median GPU setup, passes and copy took 3.092
+and 3.098 ms. In the remaining intervals of at least 4 ms, those medians rose
+to 3.555 and 3.515 ms. Median time in the trace pass rose from 1.834 to 2.276 ms
+and from 1.836 to 2.200 ms. Median submission stayed at 0.005 ms. After
+subtracting the GPU work, measured present and submit calls and the fixed
+0.2 ms gap from each slow wall interval, both medians were 0.098 ms. The
+CPU preparation before the awake fence wait took 0.108 and 0.124 ms on those
+frames. Device and host clocks were measured separately, so the remaining
+time cannot be divided exactly between queue delay and host scheduling.
+
+An experiment at `b838c96` grouped each 32 primary rays into a 16×2 screen
+region. The original Morton ordering at `4a1991c` covered 8×4. A 100-frame
+`--debug 2` flight traced 921,600 pattern rays per frame at 27.1 traversal
+iterations per ray in both builds. The share of active subgroup lanes
+fell from 44% to 42%. The following GPU timings use the same headless Alpine
+path, 4,200 frames per run, the first 320 omitted, on the RTX 2080 SUPER.
+Both binaries matched all 27 shader modules of their respective checkouts.
+
+| Ray group, in trial order | Schedule p99 ms | Trace p99 ms | Total GPU passes p99 ms |
+| --- | ---: | ---: | ---: |
+| 8×4 | 0.119 | 1.744 | 2.679 |
+| 16×2 | 0.109 | 1.784 | 2.713 |
+| 16×2 | 0.109 | 1.782 | 2.710 |
+| 8×4 | 0.119 | 1.747 | 2.690 |
+
+The 1279×719 material-color images matched pixel for pixel after 320
+frames. The final lit images differed by 0.028 RGB levels on average out
+of 255, with 0.020 between the two controls. Across matched flight frames,
+16×2 added a median 0.030 ms of tracing and 0.024 ms to the GPU passes.
+The renderer retains the original Morton ordering. To reproduce the
+fixed flight, use `--scene assets/scenes/alpine/alpine.scene.ron --width
+2560 --height 1440 --no-stream --no-effects --quarter --full-start --path
+bench:40@300 --frames 4200` with `LV_DUMP_TIMES` set.
 
 ### Fullscreen present-stage control
 
