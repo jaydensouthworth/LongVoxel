@@ -69,6 +69,12 @@ Select a camera in **Entities** and open its **View** component. Click `fov_deg`
 
 Click **Preview camera** or press **V** on the View component to look through that camera at its composed world transform. FOV and exposure edits, undo and redo update this view immediately. Click **Return to editor**, press **V** again or leave the component to restore the previous editor pose and the spawn camera’s exposure. Editing the spawn camera also updates the default lens used in free flight.
 
+To verify camera cuts on a Vulkan device, run the headless regression from the workspace root. It changes FOV and exposure mid-cycle at 1/16 trace rate and compares all 16 sky pixel phases to the same view traced at full rate.
+
+```sh
+cargo test -p voxel-engine --test sparse_camera -- --ignored
+```
+
 ## Graphics settings
 
 Press **F2** in play or edit mode. Click the arrows beside a setting to change it immediately. On the keyboard, use Up and Down to select a row and Left and Right to change it. **Esc** or **F2** closes the panel. **Save for next launch** writes the displayed choices to your user configuration. Closing without saving keeps them for the current session. In play mode, a project binding on F2 takes precedence. The panel is also available from edit mode.
