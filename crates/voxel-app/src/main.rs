@@ -3186,6 +3186,8 @@ fn main() -> Result<()> {
     let mut code = Registry::core();
     alpine::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
+    let gameplay_input = args.view.then(|| viewer::gameplay_bindings(&project.input)
+        .with_context(|| format!("movement bindings in {}", project.root.join("project.ron").display()))).transpose()?;
     alpine::physics_from(&project.root);
     if let Some(recipe) = &args.import_model {
         let stack = voxel_scene::Stack::open(&scene_file, &code, &Overrides::default())?;
@@ -3550,7 +3552,7 @@ fn main() -> Result<()> {
 
     #[cfg(debug_assertions)]
     let effects_builds = voxel_scene::effects::build_count();
-    if args.view {
+    if let Some(gameplay_input) = gameplay_input {
         // What the viewer's frames are made with: the streamer and, on a
         // thread of its own, the scene's simulation if it runs one.
         let mut live = Live::new(
@@ -3622,6 +3624,7 @@ fn main() -> Result<()> {
                 pitch: args.pitch_deg.to_radians(),
             },
             scene,
+            gameplay_input,
         );
         #[cfg(debug_assertions)]
         if args.bench_secs > 0.0 {

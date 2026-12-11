@@ -2,12 +2,15 @@
 //! frame-pacing numbers (1% lows) on a moving camera.
 
 mod editor;
+mod input;
+pub use input::gameplay_bindings;
+use input::control_labels;
 mod tour;
 use crate::live::{Live, Pace, Who};
 use anyhow::{Context as _, Result};
 use ash::vk;
 use glam::{DVec3, Vec3};
-use std::collections::HashSet;
+use voxel_scene::input::{Action, ActionInput};
 use std::time::Instant;
 use voxel_engine::gpu::Gpu;
 use voxel_engine::gpu_world::GpuWorld;
@@ -169,7 +172,7 @@ struct Frame {
 /// `live`: the streamer of `world`, and the scene's simulation if it runs
 /// one (on a thread of its own: `live::Run::Apart`) - its bodies are
 /// drawn, and G throws one, H drops a heap, J clears them.
-pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene) -> Result<()> {
+pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxel_scene::Scene, input: ActionInput<KeyCode>) -> Result<()> {
     let governor = (cfg.fps_floor > 0.0).then(|| crate::governor::Governor::new(cfg.fps_floor));
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -198,7 +201,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         },
         walking: None,
         jump_pressed: false,
-        keys: HashSet::new(),
+        input,
         modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
@@ -283,7 +286,7 @@ struct App {
     cam: Camera,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
-    keys: HashSet<KeyCode>,
+    input: ActionInput<KeyCode>,
     modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
@@ -766,11 +769,11 @@ impl App {
         if let Some(character) = self.walking.as_mut() {
             let (world, gravity) = self.live.as_mut().and_then(Live::walking).context("walking collision world")?;
             let (sin, cos) = f64::from(self.cam.yaw).sin_cos();
-            let pressed = |code| i32::from(self.keys.contains(&code));
-            let forward = f64::from(pressed(KeyCode::KeyW) - pressed(KeyCode::KeyS));
-            let right = f64::from(pressed(KeyCode::KeyD) - pressed(KeyCode::KeyA));
+            let pressed = |action| i32::from(self.input.held(action));
+            let forward = f64::from(pressed(Action::MoveForward) - pressed(Action::MoveBackward));
+            let right = f64::from(pressed(Action::MoveRight) - pressed(Action::MoveLeft));
             let direction = DVec3::new(cos * forward - sin * right, 0., sin * forward + cos * right);
-            let speed = if self.keys.contains(&KeyCode::ShiftLeft) { 7. } else { 4.5 };
+            let speed = if self.input.held(Action::Fast) { 7. } else { 4.5 };
             if dt > 0. {
                 character.step(world, direction.normalize_or_zero() * speed, std::mem::take(&mut self.jump_pressed), gravity, f64::from(dt))?;
                 self.cam.pos = character.eye();
@@ -779,30 +782,29 @@ impl App {
         }
         let b = self.cam.basis();
         let mut v = Vec3::ZERO;
-        let k = &self.keys;
-        if k.contains(&KeyCode::KeyW) {
+        if self.input.held(Action::MoveForward) {
             v += b.z_axis;
         }
-        if k.contains(&KeyCode::KeyS) {
+        if self.input.held(Action::MoveBackward) {
             v -= b.z_axis;
         }
-        if k.contains(&KeyCode::KeyD) {
+        if self.input.held(Action::MoveRight) {
             v += b.x_axis;
         }
-        if k.contains(&KeyCode::KeyA) {
+        if self.input.held(Action::MoveLeft) {
             v -= b.x_axis;
         }
-        if k.contains(&KeyCode::Space) {
+        if self.input.held(Action::FlyUp) {
             v += Vec3::Y;
         }
-        if k.contains(&KeyCode::KeyC) {
+        if self.input.held(Action::FlyDown) {
             v -= Vec3::Y;
         }
         let mut speed = self.speed;
-        if k.contains(&KeyCode::ShiftLeft) {
+        if self.input.held(Action::Fast) {
             speed *= 8.0;
         }
-        if k.contains(&KeyCode::ControlLeft) {
+        if self.input.held(Action::Slow) {
             speed *= 0.15;
         }
         if v.length_squared() > 0.0 {
@@ -1703,7 +1705,7 @@ impl App {
         } else {
             self.set_locked(self.editor.was_locked);
         }
-        self.keys.clear();
+        self.input.clear();
         self.tour_on = false;
         self.editor.toggle(on);
         if let Some(live) = &mut self.live {
@@ -1878,7 +1880,7 @@ impl ApplicationHandler for App {
             self.set_locked(true);
         }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform.");
-        log::info!("controls: WASD + mouse, F6 toggles walking, Space jumps while walking, Space/C fly up/down, Shift fast, Ctrl slow, scroll = speed, F11 fullscreen, Esc releases cursor; P jumps 4,096 m on, N moves the detailed tree's window a shift cell");
+        log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F11 toggles fullscreen and Esc releases the cursor.", control_labels(&self.input));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1891,10 +1893,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
+                            // Focus restoration can replay held keys without a physical press.
+                            if is_synthetic { return; }
                             if code == KeyCode::Tab {
                                 if !event.repeat {
                                     if let Err(e) = self.set_editor(!self.editor.active) {
@@ -1927,10 +1931,15 @@ impl ApplicationHandler for App {
                                     w.set_title("LongVoxel");
                                 }
                             }
+                            if self.cfg.bench_secs <= 0. {
+                                if let Some(pressed) = self.input.press(code, event.repeat) {
+                                    if pressed.contains(Action::ToggleWalk) { self.toggle_walk(); }
+                                    if pressed.contains(Action::Jump) && self.walking.is_some() { self.jump_pressed = true; }
+                                    return;
+                                }
+                            }
                             match code {
                                 KeyCode::Escape => self.set_locked(false),
-                                KeyCode::F6 if !event.repeat && self.cfg.bench_secs == 0. => self.toggle_walk(),
-                                KeyCode::Space if !event.repeat && self.walking.is_some() => self.jump_pressed = true,
                                 KeyCode::F11 => {
                                     if let Some(w) = &self.window {
                                         w.set_fullscreen(if w.fullscreen().is_some() {
@@ -2068,10 +2077,9 @@ impl ApplicationHandler for App {
                                 }
                                 _ => {}
                             }
-                            self.keys.insert(code);
                         }
                         ElementState::Released => {
-                            self.keys.remove(&code);
+                            self.input.release(code);
                         }
                     }
                 }
@@ -2080,7 +2088,7 @@ impl ApplicationHandler for App {
                 self.jump_pressed = false;
                 self.editor.cancel_drag();
                 self.modifiers = ModifiersState::default();
-                self.keys.clear();
+                self.input.clear();
                 self.set_locked(false);
                 self.editor.cursor = None;
                 self.editor.was_locked = false;
