@@ -1,19 +1,15 @@
 //! A headless walking game host. Inputs name gameplay actions and simulation ticks.
+mod slot;
 use anyhow::{ensure, Context, Result};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 use voxel_scene::{
     game::{GameClock, GameLoop, TimePolicy},
     input::Action,
     Scene,
 };
 use voxel_sim::{character::Character, physics::RigidCheckpoint};
-
-const MAGIC: &[u8; 8] = b"LVWALKS\0";
-const VERSION: u32 = 1;
-const HEADER: usize = 20;
-const MAX_SLOT: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,83 +23,6 @@ pub(super) struct Slot {
     applied: u64,
     clock: GameClock<Input>,
     physics: Option<RigidCheckpoint>,
-}
-
-impl Slot {
-    pub(super) fn load(path: &Path) -> Result<Self> {
-        Self::read(path).with_context(|| format!("loading game slot {}", path.display()))
-    }
-
-    fn read(path: &Path) -> Result<Self> {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_SLOT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= MAX_SLOT, "game slot exceeds 64 MiB");
-        ensure!(
-            bytes.len() >= HEADER && &bytes[..8] == MAGIC,
-            "unrecognized game slot"
-        );
-        let version = u32::from_le_bytes(bytes[8..12].try_into()?);
-        ensure!(
-            version == VERSION,
-            "unsupported walking save version {version}"
-        );
-        let body = &bytes[HEADER..];
-        let mut h = voxel_scene::key::KeyHasher::new();
-        h.bytes(body);
-        ensure!(
-            h.finish().to_le_bytes() == bytes[12..20],
-            "game slot checksum mismatch"
-        );
-        let slot: Self = ron::de::from_bytes(body)?;
-        let player = &slot.player;
-        ensure!(
-            player.centre_m.is_finite()
-                && player.half_m.is_finite()
-                && player.half_m.min_element() > 0.
-                && player.max_step_m.is_finite()
-                && player.max_step_m >= 0.
-                && player.vertical_speed.is_finite()
-                && slot.peak.is_finite(),
-            "invalid saved character state"
-        );
-        ensure!(
-            slot.held.iter().copied().all(walking_action)
-                && slot
-                    .clock
-                    .pending()
-                    .all(|(tick, input)| tick == input.tick && walking_action(input.action)),
-            "invalid saved walking input"
-        );
-        Ok(slot)
-    }
-
-    fn write(&self, path: &Path) -> Result<()> {
-        // Protect authored files and run recipes when the same path is given.
-        match File::open(path) {
-            Ok(mut file) => {
-                let mut magic = [0; 8];
-                ensure!(
-                    file.read_exact(&mut magic).is_ok() && &magic == MAGIC,
-                    "destination {} already contains another kind of file",
-                    path.display()
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let body = ron::to_string(self)?;
-        ensure!(body.len() <= MAX_SLOT - HEADER, "game slot exceeds 64 MiB");
-        let mut h = voxel_scene::key::KeyHasher::new();
-        h.bytes(body.as_bytes());
-        let mut bytes = Vec::with_capacity(HEADER + body.len());
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&h.finish().to_le_bytes());
-        bytes.extend_from_slice(body.as_bytes());
-        voxel_scene::write::write_checkpoint(path, &bytes)
-    }
 }
 
 fn walking_action(action: Action) -> bool {

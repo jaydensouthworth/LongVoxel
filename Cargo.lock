@@ -1786,6 +1786,7 @@ dependencies = [
  "voxel-engine",
  "voxel-scene",
  "voxel-sim",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

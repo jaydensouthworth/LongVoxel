@@ -1588,6 +1588,8 @@ save_game and loading a Save layer: session edit packs, entity overrides and ses
 
 Saving is at rest, with the manifest written last and two generations kept.
 
+The walking host implements two generations for its standalone v1 checkpoint. Its CLI restores the previous tick and reports the reason if the newest checkpoint is missing or its checksum fails. The process tests cover resaving after recovery, concurrent writers and refusal of unsupported versions or unrelated files. Session edit packs and the general Yard save below still need their runtime codecs. [Walking game save and recovery](../game-loop.md#save-and-resume-the-walking-game)
+
 **Check.** - Yard: play, dig, pour, throw, wait for rest, save, quit, load. The tree hash and the body and wet-cell counts equal those at the moment of saving.
 - The cached tree is not rebuilt, and no file under .cache changes (checked by modification time).
 - A save whose manifest is missing or whose hash fails loads the previous generation and says so.
