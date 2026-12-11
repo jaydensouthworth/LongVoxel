@@ -122,6 +122,8 @@ pub struct FrameParams {
     pub phase: [f32; 4],
     /// Local-light BVH node count, cache generation, emissive-material flag.
     pub local_lights: [u32; 4],
+    /// Origin and stride of the recovery rays in the geometry buffer.
+    pub hole_rect: [u32; 4],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

@@ -29,6 +29,69 @@ impl VoxelSource for RedGround {
 fn full_rate_and_sparse_rays_reach_the_last_tile_without_wrapping() -> Result<()> {
     const WIDTH: u32 = 4225;
     const HEIGHT: u32 = 1025;
+    with_red_ground(WIDTH, HEIGHT, |gpu, view, mut frame| {
+        for sparse in [false, true] {
+            frame.checkerboard = sparse;
+            frame.quarter = sparse;
+            view.inner.discard_camera_history();
+            for _ in 0..if sparse { 6 } else { 2 } {
+                view.render(gpu, &frame)?;
+            }
+            let rgba = view.read_pixels(gpu)?;
+            // The entire frustum hits the same red material. Include pixels
+            // across both tile edges and the odd last row and column.
+            for y in [0, 31, 32, 511, 992, 1023, 1024] {
+                for x in [0, 1, 31, 1024, 2080, 4095, 4096, 4159, 4223, 4224] {
+                    let p = (y * WIDTH + x) as usize * 4;
+                    let c = &rgba[p..p + 3];
+                    anyhow::ensure!(
+                        c[0] > 120
+                            && c[0] > c[1].saturating_add(50)
+                            && c[0] > c[2].saturating_add(50),
+                        "sparse={sparse}, ({x},{y}) outside red surface: {c:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn sparse_startup_with_more_holes_than_half_the_image() -> Result<()> {
+    // The first sixteenth-rate frame must guess 15 of every 16 pixels.
+    // Frame two shades every missing ray, including the tail of the queue.
+    for (w, h) in [(513, 289), (137, 263), (4, 5), (1, 9)] {
+        with_red_ground(w, h, |gpu, view, mut frame| {
+            frame.checkerboard = true;
+            frame.quarter = true;
+            frame.eighth = true;
+            frame.sixteenth = true;
+            for phase in 1..=3 {
+                view.render(gpu, &frame)?;
+                let rgba = view.read_pixels(gpu)?;
+                let bad = rgba
+                    .chunks_exact(4)
+                    .filter(|c| {
+                        c[0] <= 120
+                            || c[0] <= c[1].saturating_add(50)
+                            || c[0] <= c[2].saturating_add(50)
+                    })
+                    .count();
+                anyhow::ensure!(bad == 0, "{w}x{h} phase {phase} lost {bad} red pixels");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn with_red_ground(
+    w: u32,
+    h: u32,
+    exercise: impl FnOnce(&Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
+) -> Result<()> {
     let mut materials = MaterialRegistry::new();
     materials.set(1, "red", Material::hard([0.9, 0.03, 0.01], 0., 0.));
     let world = build_world(
@@ -43,7 +106,7 @@ fn full_rate_and_sparse_rays_reach_the_last_tile_without_wrapping() -> Result<()
     );
     let mut gpu = Gpu::new(false)?;
     let buffers = GpuWorld::new(&mut gpu, &world, 1, 4)?;
-    let mut view = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut view = HeadlessRenderer::new(&mut gpu, w, h)?;
     view.inner.bind_world(
         &gpu,
         &buffers.nodes,
@@ -59,7 +122,7 @@ fn full_rate_and_sparse_rays_reach_the_last_tile_without_wrapping() -> Result<()
         view.inner.set_materials(&mut gpu, &materials)?;
         view.inner.set_environment(Environment::default());
         view.set_effects(&mut gpu, Default::default())?;
-        let mut frame = FrameSetup {
+        let frame = FrameSetup {
             camera: Camera {
                 pos: DVec3::new(8., 17., 8.),
                 yaw: 0.,
@@ -78,30 +141,7 @@ fn full_rate_and_sparse_rays_reach_the_last_tile_without_wrapping() -> Result<()
             clearance_vox: 0.,
             time_s: 0.,
         };
-        for sparse in [false, true] {
-            frame.checkerboard = sparse;
-            frame.quarter = sparse;
-            view.inner.discard_camera_history();
-            for _ in 0..if sparse { 6 } else { 2 } {
-                view.render(&gpu, &frame)?;
-            }
-            let rgba = view.read_pixels(&gpu)?;
-            // The entire frustum hits the same red material. Include pixels
-            // across both tile edges and the odd last row and column.
-            for y in [0, 31, 32, 511, 992, 1023, 1024] {
-                for x in [0, 1, 31, 1024, 2080, 4095, 4096, 4159, 4223, 4224] {
-                    let p = (y * WIDTH + x) as usize * 4;
-                    let c = &rgba[p..p + 3];
-                    anyhow::ensure!(
-                        c[0] > 120
-                            && c[0] > c[1].saturating_add(50)
-                            && c[0] > c[2].saturating_add(50),
-                        "sparse={sparse}, ({x},{y}) outside red surface: {c:?}"
-                    );
-                }
-            }
-        }
-        Ok(())
+        exercise(&gpu, &mut view, frame)
     })();
     view.destroy(&mut gpu);
     buffers.destroy(&mut gpu);

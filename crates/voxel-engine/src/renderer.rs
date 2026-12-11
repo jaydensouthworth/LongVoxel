@@ -68,7 +68,10 @@ struct RayLayout {
     tiles: u32,
     bytes: u64,
     split: bool,
+    storage: recovery::Storage,
 }
+
+mod recovery;
 
 impl RayLayout {
     fn new(width: u32, height: u32, max_dimension: u32, max_storage: u32) -> Result<Self> {
@@ -82,7 +85,10 @@ impl RayLayout {
         let bytes = u64::from(entries) * 16 * 2;
         anyhow::ensure!(bytes <= u64::from(max_storage),
             "ray list for {width}x{height} needs {bytes} bytes, storage buffer limit is {max_storage}");
-        Ok(Self {tiles, bytes, split: entries / 64 > 65535})
+        let storage = recovery::Storage::new(width, height);
+        anyhow::ensure!(storage.width <= max_dimension && storage.height <= max_dimension,
+            "geometry buffer for {width}x{height} exceeds image dimension limit {max_dimension}");
+        Ok(Self {tiles, bytes, split: entries / 64 > 65535, storage})
     }
 }
 
@@ -480,8 +486,8 @@ impl TraceRenderer {
                 gpu.create_storage_image("near-hold", width, height, vk::Format::R32_UINT, t_usage)?;
             let gbuf = gpu.create_storage_image(
                 "gbuffer",
-                width,
-                height,
+                rays.storage.width,
+                rays.storage.height,
                 vk::Format::R32G32B32A32_UINT,
                 t_usage,
             )?;
@@ -1433,7 +1439,7 @@ impl TraceRenderer {
 
     fn rest_cycles(&self, setup: &FrameSetup) -> f32 {
         self.rest_frames as f32
-            / match Self::trace_mode(setup) {
+            / match self.trace_mode(setup) {
                 4 => REST_WARMUP_SIXTEENTH,
                 3 => REST_WARMUP_EIGHTH,
                 2 => REST_WARMUP_QUARTER,
@@ -1454,7 +1460,9 @@ impl TraceRenderer {
     /// 43% of the pass over the forest and 60% in the long view, but far
     /// forest is as fine-grained on screen as near, and measured
     /// separately its error in motion rises by the same fifth.)
-    fn trace_mode(setup: &FrameSetup) -> u32 {
+    fn trace_mode(&self, setup: &FrameSetup) -> u32 {
+        // All four phases need at least one valid sample per axis.
+        if self.width < 4 || self.height < 4 { return 0; }
         match (setup.checkerboard, setup.quarter, setup.eighth) {
             (false, _, _) => 0,
             (true, false, _) => 1,
@@ -1672,10 +1680,11 @@ impl TraceRenderer {
                 beam[0],
                 beam[1],
                 (self.frame_index & 15) as f32,
-                Self::trace_mode(setup) as f32,
+                self.trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
             local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
+            hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {
@@ -1747,7 +1756,7 @@ impl TraceRenderer {
                 // traced grid has been the same one for a few frames; and
                 // never where every pixel is traced, which is the
                 // reference.)
-                let mode = Self::trace_mode(setup);
+                let mode = self.trace_mode(setup);
                 let known = mode != 0 && self.prev_mode.0 == mode && self.prev_mode.1 >= 8;
                 n[3] = if known && self.mirror_hints { 1.0 } else { 0.0 };
                 if let Some(w) = self.wind {
@@ -2123,7 +2132,7 @@ impl TraceRenderer {
             stamp(2);
 
             // Eight groups of 128 rays per 32x32 Morton-ordered tile.
-            let mode = Self::trace_mode(setup);
+            let mode = self.trace_mode(setup);
             let trace_w = match mode {
                 0 => self.width,
                 3 | 4 => self.width.div_ceil(2).div_ceil(2),
@@ -2350,7 +2359,7 @@ impl TraceRenderer {
         self.last = Some(Last { told: setup.camera.pos, eye, basis: [pose[1], pose[2], pose[3]] });
         self.seen_corners[parity] = self.corners;
         self.prev_time_s = Some(setup.time_s);
-        let mode = Self::trace_mode(setup);
+        let mode = self.trace_mode(setup);
         self.prev_mode = if self.prev_mode.0 == mode { (mode, self.prev_mode.1.saturating_add(1)) } else { (mode, 0) };
         self.last_parity = parity;
         self.frame_index += 1;

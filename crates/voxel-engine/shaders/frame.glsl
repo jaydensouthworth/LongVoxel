@@ -55,6 +55,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
     vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
     uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
+    uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }
@@ -252,12 +253,9 @@ ivec2 gbufCell(uvec2 pix) {
     return ivec2(pix);
 }
 ivec2 gbufHole(uint i) {
-    ivec2 res = ivec2(pc.params.zw);
-    if (traceMode() == 1) {
-        int w = res.x / 2;
-        return ivec2((res.x + 1) / 2 + int(i) % w, int(i) / w);
-    }
-    return ivec2(int(i) % res.x, (res.y + 1) / 2 + int(i) / res.x);
+    // The list index can exceed half the pixel count on small targets,
+    // especially just after a camera cut or a change of sampling rate.
+    return ivec2(pc.holeRect.xy + uvec2(i % pc.holeRect.z, i / pc.holeRect.z));
 }
 
 // The integer stamp identifies a hole actually written to the full-size shaded
