@@ -300,6 +300,20 @@ impl Scene {
         Ok(())
     }
 
+    /// Records also arrive from tools and game code without passing through
+    /// the scene file reader. A saved record must pass its uniqueness check.
+    fn check_added_parts(&self, record: &Record) -> Result<()> {
+        for (i, (name, fields)) in record.parts.iter().enumerate() {
+            let kind = self.reg.called(name);
+            ensure!(
+                !record.parts.iter().take(i).any(|(old, _)| self.reg.called(old) == kind),
+                "the entity \"{}\" is given a {kind} twice", record.id
+            );
+            Self::fields_known(self.reg.part_kind(kind), &format!("the entity \"{}\", its {kind}", record.id), fields)?;
+        }
+        Ok(())
+    }
+
     /// Put a change into a layer.
     fn put(&mut self, change: &Change, layer: usize) -> Result<()> {
         match change {
@@ -314,9 +328,7 @@ impl Scene {
             Change::Add(record) => {
                 record.id.id()?;
                 ensure!(!self.has_entity(layer, &record.id.0), "there is an entity \"{}\" already", record.id);
-                for (kind, fields) in record.parts.iter() {
-                    Self::fields_known(self.reg.part_kind(kind), &format!("the entity \"{}\", its {kind}", record.id), fields)?;
-                }
+                self.check_added_parts(record)?;
                 self.stack.layer_mut(layer)?.entities.push(record.clone());
             }
             Change::Remove(id) => {

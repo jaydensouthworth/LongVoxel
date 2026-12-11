@@ -24,11 +24,30 @@ fn bin(p: Placement) -> [i64; 2] {
 struct Index {
     by_id: BTreeMap<u64, Placement>,
     users: HashMap<u32, usize>,
+    // Dimensions of loaded slots. Removing an outlier should shrink future
+    // near and far placement queries without a scan of the other models.
+    extents: [BTreeMap<i64, usize>; 3],
     // Ordered axes support ranges spanning many empty kilometres.
     columns: BTreeMap<i64, BTreeMap<i64, BTreeMap<u64, Placement>>>,
 }
 
 impl Index {
+    fn resize_slot(&mut self, sampler: &mut Composed, slot: usize, size: [i64; 3]) {
+        let old = sampler.sizes.get(slot).copied().unwrap_or_default();
+        for (a, counts) in self.extents.iter_mut().enumerate() {
+            if old[a] == size[a] { continue; }
+            if old[a] != 0 {
+                let count = counts.get_mut(&old[a]).expect("loaded model size");
+                *count -= 1;
+                if *count == 0 { counts.remove(&old[a]); }
+            }
+            if size[a] != 0 {
+                *counts.entry(size[a]).or_default() += 1;
+            }
+            sampler.layers[0].reach[a] = counts.last_key_value().map_or(0, |(&n, _)| n);
+        }
+    }
+
     fn visit(&self, min: [i64; 3], max: [i64; 3], mut f: impl FnMut(u64, Placement)) {
         if (0..3).any(|a| min[a] >= max[a]) { return; }
         let range = |a: usize| min[a].div_euclid(BIN)..=(max[a] - 1).div_euclid(BIN);
@@ -86,12 +105,13 @@ pub struct ListLayer {
     sampler: RwLock<Composed>,
     index: Arc<RwLock<Index>>,
     count: AtomicUsize,
+    vacant: OnceLock<Arc<DenseCoverage>>,
 }
 
 impl ListLayer {
     pub fn new(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let index = Arc::new(RwLock::new(Index::default()));
-        Self { base: base.clone(), sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0) }
+        Self { base: base.clone(), sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0), vacant: OnceLock::new() }
     }
 
     /// Empty lists are transparent to procedural readers. No sampler or index lock
@@ -118,11 +138,11 @@ impl ListLayer {
         found
     }
 
-    /// Add an asset or an axis-rotated copy. Slots remain valid for the life of the layer.
+    /// Add an asset or a transformed copy. Other slots keep their indices.
     pub fn add_model(&self, model: Arc<VoxelModel>) -> Result<u32> {
         let mut sampler = self.sampler.write().unwrap();
         let slot = u32::try_from(sampler.models.len()).context("too many list models")?;
-        Self::store(&mut sampler, slot, model)?;
+        self.store(&mut sampler, slot, model)?;
         Ok(slot)
     }
 
@@ -137,17 +157,37 @@ impl ListLayer {
         let mut sampler = self.sampler.write().unwrap();
         ensure!((slot as usize) < sampler.models.len(), "unknown list model slot {slot}");
         ensure!(!self.index.read().unwrap().users.contains_key(&slot), "list model slot {slot} is still placed");
-        Self::store(&mut sampler, slot, model)
+        self.store(&mut sampler, slot, model)
     }
 
-    fn store(sampler: &mut Composed, slot: u32, model: Arc<VoxelModel>) -> Result<()> {
-        ensure!(model.block == sampler.block, "list model uses {}-voxel blocks, expected {}", model.block, sampler.block);
-        let reach = &mut sampler.layers[0].reach;
-        for (extent, size) in reach.iter_mut().zip(model.size) {
-            *extent = (*extent).max(size);
+    /// Drop a grid and its coarse levels when the last placement goes away.
+    /// Keep the slot number for replace_unused_model. An empty slot cannot
+    /// be placed again until it has been filled.
+    pub fn release_unused_model(&self, slot: u32) -> Result<bool> {
+        let mut sampler = self.sampler.write().unwrap();
+        let i = slot as usize;
+        ensure!(i < sampler.models.len(), "unknown list model slot {slot}");
+        let mut index = self.index.write().unwrap();
+        if index.users.contains_key(&slot) || sampler.sizes[i] == [0; 3] {
+            return Ok(false);
         }
+        let vacant = self.vacant.get_or_init(|| Arc::new(DenseCoverage {
+            id: fresh_id(),
+            model: Arc::new(VoxelModel::from_fn([1; 3], sampler.block, |_, _, _| 0)),
+        }));
+        index.resize_slot(&mut sampler, i, [0; 3]);
+        sampler.sizes[i] = [0; 3];
+        sampler.lods[i] = vacant.model.lod.clone();
+        sampler.hand_models[i] = vacant.clone();
+        sampler.models[i] = vacant.model.clone();
+        Ok(true)
+    }
+
+    fn store(&self, sampler: &mut Composed, slot: u32, model: Arc<VoxelModel>) -> Result<()> {
+        ensure!(model.block == sampler.block, "list model uses {}-voxel blocks, expected {}", model.block, sampler.block);
         let coverage = Arc::new(DenseCoverage { id: fresh_id(), model: model.clone() });
         let i = slot as usize;
+        self.index.write().unwrap().resize_slot(sampler, i, model.size);
         if i == sampler.models.len() {
             sampler.sizes.push(model.size);
             sampler.lods.push(model.lod.clone());
@@ -164,6 +204,7 @@ impl ListLayer {
 
     fn bounds(sampler: &Composed, placement: Placement) -> Result<VoxelBox> {
         let size = sampler.sizes.get(placement.model as usize).context("unknown list model slot")?;
+        ensure!(size[0] > 0, "empty list model slot {}", placement.model);
         let mut hi = placement.origin;
         for (corner, &size) in hi.iter_mut().zip(size) {
             *corner = corner.checked_add(size).context("list placement exceeds voxel coordinate range")? - 1;
@@ -402,6 +443,41 @@ mod tests {
 
     fn solid(size: [u32; 3], mat: u8) -> Arc<VoxelModel> {
         Arc::new(VoxelModel::from_fn(size, 16, |_, _, _| mat))
+    }
+
+    #[test]
+    fn releasing_a_slot_drops_its_grid_and_coarse_levels_and_shrinks_query_reach() {
+        let layer = ListLayer::new(Arc::new(Air), 16, 0);
+        let reach = || layer.sampler.read().unwrap().layers[0].reach;
+        let a = layer.add_model(solid([4, 9, 3], 3)).unwrap();
+        let grid = solid([128, 7, 9], 8);
+        grid.prepare_lod();
+        let model = Arc::downgrade(&grid);
+        let lod = Arc::downgrade(&grid.lod);
+        let b = layer.add_model(grid).unwrap();
+        let c = layer.add_model(solid([128, 7, 6], 11)).unwrap();
+        let p = Placement { model: b, origin: [-70, 0, 0] };
+        let q = Placement { model: a, origin: [100, 0, 0] };
+        layer.insert(1, p).unwrap();
+        layer.insert(2, q).unwrap();
+        assert!(!layer.release_unused_model(b).unwrap());
+        assert_eq!(layer.entity_at([57, 6, 8]), Some((1, 8)));
+        assert_eq!(reach(), [128, 9, 9]);
+        layer.remove(1).unwrap();
+        assert!(layer.release_unused_model(b).unwrap());
+        assert_eq!(reach(), [128, 9, 6]);
+        assert!(model.upgrade().is_none() && lod.upgrade().is_none());
+        assert!(!layer.release_unused_model(b).unwrap());
+        assert!(layer.release_unused_model(99).is_err());
+        assert!(layer.insert(1, p).is_err());
+        assert!(layer.move_to(2, p).is_err());
+        layer.replace_unused_model(c, solid([2; 3], 1)).unwrap();
+        assert_eq!(reach(), [4, 9, 3]);
+        assert_eq!(layer.entity_at([103, 8, 2]), Some((2, 3)));
+        layer.replace_unused_model(b, solid([5, 3, 4], 7)).unwrap();
+        layer.insert(1, p).unwrap();
+        assert_eq!(reach(), [5, 9, 4]);
+        assert_eq!(layer.entity_at([-66, 2, 3]), Some((1, 7)));
     }
 
     #[test]

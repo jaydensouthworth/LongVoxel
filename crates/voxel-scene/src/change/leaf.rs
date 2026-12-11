@@ -1,6 +1,6 @@
 //! Edit a leaf in authored order while retaining unrelated ECS entities and derived state.
 use super::*;
-use crate::{effects::Light, Home};
+use crate::{effects::Light, kinds::Placed, Home};
 use voxel_ecs::id::Parent;
 
 enum Leaf<'a> {
@@ -40,6 +40,7 @@ impl Scene {
                 Transform::NAME => (Cost::Nothing, std::any::type_name::<Transform>()),
                 View::NAME => (Cost::Nothing, std::any::type_name::<View>()),
                 Light::NAME => (Cost::Effects, std::any::type_name::<Light>()),
+                Placed::NAME => (Cost::Boxes, std::any::type_name::<Placed>()),
                 _ => return false,
             };
             self.reg.part_kind(name).is_some_and(|k| {
@@ -115,13 +116,9 @@ impl Scene {
                     },
                     None => None,
                 };
+                self.check_added_parts(record)?;
                 for (kind, fields) in record.parts.iter() {
                     let known = self.reg.part_kind(kind).unwrap();
-                    Self::fields_known(
-                        Some(known),
-                        &format!("the entity {:?}, its {kind}", record.id.0),
-                        fields,
-                    )?;
                     (known.check)(fields)?;
                 }
                 let pose = stage.part::<Transform>(record)?.unwrap_or_default();
@@ -129,6 +126,8 @@ impl Scene {
                 let active = !record.off && parent.is_none_or(|p| stage.in_use[p]);
                 let has_light = record.parts.get(Light::NAME).is_some();
                 let light = active_light(record, world, active)?;
+                let placements =
+                    self.plan_list_delta(true, std::iter::once((id, record, world, active)))?;
                 let e = crate::world::spawn_record(
                     &mut self.entities,
                     &self.reg,
@@ -160,15 +159,21 @@ impl Scene {
                 if has_light {
                     self.splice_leaf_light(row, light);
                 }
+                self.publish_list_delta(placements);
                 None
             }
             Leaf::Remove(_) => {
                 let row = existing.expect("validated existing leaf");
                 let id = stage.id(row);
                 let e = self.entities.by_id(id).expect("existing scene entity");
+                let placements = self.plan_list_delta(
+                    false,
+                    std::iter::once((id, record, stage.placed(row), stage.in_use[row])),
+                )?;
                 if record.parts.get(Light::NAME).is_some() {
                     self.splice_leaf_light(row, None);
                 }
+                self.publish_list_delta(placements);
                 self.entities.despawn(e);
                 self.stage.remove_leaf(row);
                 let old = self.stack.layer_mut(layer)?.entities.remove(file_row);
@@ -257,6 +262,14 @@ impl Scene {
         } else {
             None
         };
+        let placements = if self.stage.in_use[row] != active {
+            self.plan_list_delta(
+                active,
+                std::iter::once((self.stage.id(row), record, self.stage.placed(row), true)),
+            )?
+        } else {
+            None
+        };
         if let Some(was) = restore {
             component::put_over(name, &mut self.stack.layer_mut(layer)?.over.entities, was);
         } else {
@@ -265,6 +278,7 @@ impl Scene {
         if light_changed {
             self.splice_leaf_light(row, light);
         }
+        self.publish_list_delta(placements);
         self.stage.entities[row].off = resolved;
         self.stage.in_use[row] = active;
         let e = self

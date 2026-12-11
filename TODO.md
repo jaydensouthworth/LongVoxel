@@ -127,7 +127,7 @@ work from the later editor design and game-specific systems.
 | Area | Working in the engine | Still open |
 |---|---|---|
 | Scene format | Authored scenes, edited terrain, places, simulation definitions, undo and walking checkpoints survive reopening | Runtime-spawned bodies and fluids in saved games |
-| Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows | Structural changes to branches and placed models on large layers |
+| Engine-wide entities | Cameras, lights, emitters, actors and placed assets have stable IDs, parents and selectable rows. Individual model insertions and deletions update the live world directly. | Structural changes to branches and simulation components on large layers |
 | Free placement | Arbitrary position, rotation, pivot and uniform scale. Saved models and edited landmarks affect the skyline at 409.6 km. | Reduce latency when transforming large or nested models |
 | Import and storage | VOX and OBJ/MTL import, named materials, averaged coarse levels, compressed models, paged regions and compact edit palettes | Blocks with more than 16 materials still use 4,608 bytes for masks and materials |
 | Local lights | Point lights, emissive voxels, night and interior tests, incremental updates for one light among 100,000 | Moving-body shadows on terrain in reflections and through transparent materials |
@@ -164,8 +164,11 @@ work from the later editor design and game-specific systems.
    The previous path took 80.54 and 76.92 ms. With 50,000 parent-child
    pairs, the new timings were 0.767 and 0.772 ms. With 99,999 point lights
    in 3,125 families, deleting and undoing a leaf near the front each took
-   1.12 ms p99. Branches, placed models and simulation components still
-   take the full composition path.
+   1.12 ms p99. Removing and restoring a placed model in the middle of a
+   100,000-row scene fell from 73.01 and 75.12 ms p99 to 0.74 and 0.91 ms.
+   The source grid and coarse levels are released with the last user of
+   a slot. Branches and simulation components still take the full
+   composition path.
    [File-backed scene data](docs/design/scene-and-entities.md).
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,

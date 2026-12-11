@@ -2,7 +2,7 @@
 use super::*;
 use anyhow::Result;
 use std::{fmt::Write, fs, time::Instant};
-use voxel_scene::{Overrides, Registry};
+use voxel_scene::{kinds::Placed, Change, IdText, Overrides, Record, Registry};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 #[test]
@@ -16,8 +16,7 @@ fn structural_100k_profile() -> Result<()> {
     let mut text = String::from(
         r#"(format:1,name:"many",role:Scene,
         defs:{"world":{"frame":(depth:6,block:16,voxel_m:0.0625)},"material":{"rock":(id:1,look:Hard(albedo:(0.3,0.3,0.3)))},
-        "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))) }},
-        entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#,
+        "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock")))"#,
     );
     let siblings: usize = std::env::var("LV_STRUCTURE_FAMILY")
         .unwrap_or_else(|_| "0".into())
@@ -27,16 +26,32 @@ fn structural_100k_profile() -> Result<()> {
         .map(|step| step.parse::<usize>())
         .transpose()?
         .unwrap_or(0);
+    let models_every = std::env::var("LV_STRUCTURE_MODELS")
+        .ok()
+        .map(|step| step.parse::<usize>())
+        .transpose()?
+        .unwrap_or(0);
+    if models_every > 0 {
+        text.push_str(
+            r#","props":(is:Placed(by:List))},
+            "model":{"rock":(from:Made(by:"core:box",with:(size:(16,16,16),material:"rock")))"#,
+        );
+        assert_eq!(lights_every, 0, "measure lights and models separately");
+    }
+    text.push_str(r#"}},entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#);
     eprintln!(
-        "structural profile rows={total} family size={siblings} light spacing={lights_every}"
+        "structural profile rows={total} family size={siblings} light spacing={lights_every} model spacing={models_every}"
     );
     for i in 1..total {
-        let parts =
-            if lights_every > 0 && (i % lights_every == 0 || [2, 50_000, 90_000].contains(&i)) {
-                r#",parts:{"Light":(intensity:2.5)}"#
-            } else {
-                ""
-            };
+        let parts = if lights_every > 0
+            && (i % lights_every == 0 || [2, 50_000, 90_000].contains(&i))
+        {
+            r#",parts:{"Light":(intensity:2.5)}"#
+        } else if models_every > 0 && (i % models_every == 0 || [2, 50_000, 90_000].contains(&i)) {
+            r#",parts:{"Transform":(),"Placed":(model:"rock",layer:"props")}"#
+        } else {
+            ""
+        };
         if siblings > 1 && (i - 1) % siblings != 0 {
             let parent = i - (i - 1) % siblings;
             writeln!(
@@ -50,8 +65,75 @@ fn structural_100k_profile() -> Result<()> {
     text.push_str("])");
     let file = std::env::temp_dir().join(format!("lv-structural-{}.scene.ron", std::process::id()));
     fs::write(&file, text)?;
+    let upper = file.with_extension("overlay.ron");
+    fs::write(
+        &upper,
+        format!(r#"(format:1,name:"overlay",role:Scene,layers:[File({file:?})])"#),
+    )?;
+    if std::env::var_os("LV_STRUCTURE_BRANCH").is_some() {
+        assert!(siblings > 1);
+        let root = 1 + (50_000 - 1) / siblings * siblings;
+        let range = root..(root + siblings).min(total);
+        let boxes = range
+            .clone()
+            .filter(|&i| {
+                models_every > 0 && (i % models_every == 0 || [2, 50_000, 90_000].contains(&i))
+            })
+            .count();
+        for (label, path) in [("local", &file), ("inherited", &upper)] {
+            let mut scene = Scene::read(path, &Registry::core(), &Overrides::default())?;
+            scene.voxels()?;
+            scene.take_placement_boxes();
+            let mut editor = Editor::default();
+            editor.toggle(true);
+            editor.select_row(&scene, None, root)?;
+            let selected = editor.selected_id();
+            let ctrl = ModifiersState::CONTROL;
+            let steps = [
+                ("duplicate", KeyCode::KeyD, ctrl),
+                ("undo duplicate", KeyCode::KeyZ, ctrl),
+                ("delete", KeyCode::Delete, ModifiersState::empty()),
+                ("undo delete", KeyCode::KeyZ, ctrl),
+            ];
+            let mut costs = steps.map(|_| Vec::new());
+            for sample in 0..=count {
+                for (i, &(_, key, mods)) in steps.iter().enumerate() {
+                    let start = Instant::now();
+                    assert!(editor.key(&mut scene, key, mods)?);
+                    editor.refresh(&scene, None)?;
+                    editor.update_scale(1.);
+                    let elapsed = start.elapsed();
+                    assert_eq!(scene.take_placement_boxes().len(), boxes);
+                    let expected = match i {
+                        0 => total + range.len(),
+                        2 if label == "local" => total - range.len(),
+                        _ => total,
+                    };
+                    assert_eq!(scene.stage().entities().len(), expected);
+                    if sample > 0 {
+                        costs[i].push(elapsed);
+                    }
+                }
+                assert_eq!(editor.selected_id(), selected);
+            }
+            for ((step, _, _), mut samples) in steps.into_iter().zip(costs) {
+                samples.sort();
+                eprintln!(
+                    "structural branch {label} {step} len={} n={count} p50={:?} p99={:?} max={:?}",
+                    range.len(),
+                    samples[count.div_ceil(2) - 1],
+                    samples[(99 * count).div_ceil(100) - 1],
+                    samples[count - 1]
+                );
+            }
+        }
+        fs::remove_file(upper)?;
+        fs::remove_file(file)?;
+        return Ok(());
+    }
     let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
     scene.voxels()?;
+    scene.take_placement_boxes();
     let mut editor = Editor::default();
     editor.toggle(true);
     editor.select_row(&scene, None, 99_999)?;
@@ -78,7 +160,7 @@ fn structural_100k_profile() -> Result<()> {
     let mut cold = Vec::new();
     for sample in 0..=count {
         for (i, key) in keys.iter().enumerate() {
-            if i == 1 {
+            if i == 1 && models_every == 0 {
                 editor
                     .creation_key(&mut scene, camera, 1., KeyCode::KeyN, None, mods, false)
                     .unwrap()?;
@@ -107,6 +189,19 @@ fn structural_100k_profile() -> Result<()> {
                         .unwrap()?;
                     editor.close_browser();
                 }
+                "add" if models_every > 0 => {
+                    let name = IdText::mint();
+                    let model = Record::new(&name.0, "Rock")
+                        .with(&voxel_scene::kinds::Transform {
+                            at: camera.pos.into(),
+                            ..Default::default()
+                        })?
+                        .with(&Placed {
+                            model: "rock".into(),
+                            layer: "props".into(),
+                        })?;
+                    editor.apply_and_select(&mut scene, Change::Add(model), Some(name.id()?))?;
+                }
                 "add" => {
                     assert!(editor
                         .creation_key(&mut scene, camera, 1., KeyCode::Enter, None, mods, false)
@@ -125,6 +220,9 @@ fn structural_100k_profile() -> Result<()> {
             editor.refresh(&scene, None)?;
             editor.update_scale(1.);
             let elapsed = tick.elapsed();
+            if models_every > 0 {
+                assert_eq!(scene.take_placement_boxes().len(), usize::from(i != 0));
+            }
             if lights_every > 0 {
                 assert_eq!(
                     scene.local_lights().1.len(),
@@ -152,11 +250,6 @@ fn structural_100k_profile() -> Result<()> {
     }
     // Arbitrary interior physical removal and an inherited off opinion have different
     // semantics. Measure both using the same real Delete/Undo selection commands.
-    let upper = file.with_extension("overlay.ron");
-    fs::write(
-        &upper,
-        format!(r#"(format:1,name:"overlay",role:Scene,layers:[File({file:?})])"#),
-    )?;
     for (label, active, row) in [
         ("local near start", &file, 2),
         ("local interior", &file, 50_000),
@@ -165,6 +258,7 @@ fn structural_100k_profile() -> Result<()> {
     ] {
         let mut scene = Scene::read(active, &Registry::core(), &Overrides::default())?;
         scene.voxels()?;
+        scene.take_placement_boxes();
         let mut editor = Editor::default();
         editor.toggle(true);
         editor.select_row(&scene, None, row)?;
@@ -177,6 +271,9 @@ fn structural_100k_profile() -> Result<()> {
                 editor.refresh(&scene, None)?;
                 editor.update_scale(1.);
                 let elapsed = start.elapsed();
+                if models_every > 0 {
+                    assert_eq!(scene.take_placement_boxes().len(), 1);
+                }
                 if sample > 0 {
                     costs[i].push(elapsed);
                 }

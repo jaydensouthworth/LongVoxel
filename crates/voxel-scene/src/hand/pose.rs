@@ -98,7 +98,7 @@ impl Hand {
         &self,
         stage: &Stage,
         row: usize,
-        targets: &BTreeSet<Id>,
+        targets: &Targets,
     ) -> PoseModels {
         let mut saved = PoseModels::default();
         let mut visit = vec![row];
@@ -130,7 +130,7 @@ impl Hand {
         root: usize,
         local: &Transform,
         voxel_m: f64,
-        targets: &BTreeSet<Id>,
+        targets: &Targets,
         revision: u64,
     ) -> Result<Option<ModelPoseJob>> {
         if !targets.contains(&stage.id(root)) {

@@ -1,7 +1,7 @@
 //! Editable placement state retained by the scene's voxel source handles.
 use crate::kinds::{LayerDef, LayerIs, ModelRef, Placed, PlacementBy};
 use crate::registry::{Build, Part, Registry};
-use crate::Stage;
+use crate::{Record, Stage, WorldTransform};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use voxel_engine::place::{AxisRotation, Composed, ListLayer, Placement, VoxelBox
 use voxel_engine::source::VoxelSource;
 
 mod pose;
+mod targets;
+pub(crate) use targets::{validate, visible, Targets};
 pub use pose::{ModelPoseJob, PreparedModelPose};
 pub(crate) use pose::PoseModels;
 
@@ -60,6 +62,16 @@ pub(crate) struct Plan {
     names: Option<Vec<String>>,
     assets: Assets,
     instances: BTreeMap<u64, Instance>,
+    remove: Vec<u64>,
+}
+
+/// A structural transaction can be validated before the new rows exist.
+/// Apply removals while their old parents are addressable and insertions
+/// after the new rows have their final indices.
+pub(crate) struct Delta {
+    pub adding: bool,
+    pub ids: Vec<Id>,
+    pub plan: Option<Plan>,
 }
 
 /// List and procedural overlays in the order used to resolve ownership.
@@ -73,6 +85,9 @@ pub(crate) struct Hand {
     pub layers: Vec<Arc<ListLayer>>,
     names: Vec<String>,
     assets: Assets,
+    // Count live variants so deleting the last instance can release its
+    // source without scanning every slot in every list.
+    variants: HashMap<Asset, usize>,
     prepared: PoseModels,
     slots: HashMap<(usize, Variant), u32>,
     unused_slots: Vec<Vec<u32>>,
@@ -114,6 +129,7 @@ impl Hand {
             layers: vec![],
             names: vec![],
             assets: Default::default(),
+            variants: Default::default(),
             prepared: Default::default(),
             slots: Default::default(),
             unused_slots: vec![],
@@ -187,15 +203,20 @@ impl Hand {
             ensure!(names.len() <= self.layers.len(), "no live source for the new placement layer");
             Some(names)
         } else { None };
+        let visible = rows.filter(|&row| stage.in_use[row])
+            .map(|row| (stage.id(row), &stage.entities[row], stage.placed(row)));
+        self.prepare_instances(stage, reg, build, voxel_m, names, visible)
+    }
+
+    pub(crate) fn prepare_instances<'a>(
+        &self, stage: &Stage, reg: &Registry, build: &Build, voxel_m: f64,
+        names: Option<Vec<String>>, rows: impl Iterator<Item = (Id, &'a Record, WorldTransform)>,
+    ) -> Result<Plan> {
         let layers = names.as_deref().unwrap_or(&self.names);
         let mut assets = Assets::default();
         let mut instances = BTreeMap::new();
         let mut named = HashMap::new();
-        for row in rows {
-            let entity = &stage.entities[row];
-            if !stage.in_use[row] {
-                continue;
-            }
+        for (id, entity, pose) in rows {
             let Some(fields) = entity.parts.get(Placed::NAME) else { continue };
             let part: Placed = fields.to()?;
             if hidden_layer(stage, &part.layer) {
@@ -203,7 +224,6 @@ impl Hand {
             }
             let layer = layers.iter().position(|name| *name == part.layer)
                 .with_context(|| format!("Placed {:?} names missing list layer {:?}", entity.id.0, part.layer))?;
-            let pose = stage.placed(row);
             let anchor = pose.at.map(|m| m / voxel_m);
             ensure!(
                 anchor.iter().all(|v| v.is_finite())
@@ -253,9 +273,14 @@ impl Hand {
             for (a, n) in hi.iter_mut().zip(grid.size) {
                 *a = a.checked_add(i64::from(n)).context("placed model exceeds voxel coordinates")? - 1;
             }
-            instances.insert(stage.id(row).0, Instance { layer, variant, corner, bounds: VoxelBox { lo: corner, hi } });
+            instances.insert(id.0, Instance { layer, variant, corner, bounds: VoxelBox { lo: corner, hi } });
         }
-        Ok(Plan { names, assets, instances })
+        Ok(Plan { names, assets, instances, remove: Vec::new() })
+    }
+
+    pub(crate) fn prepare_remove(&self, ids: &[Id]) -> Plan {
+        let remove = ids.iter().map(|id| id.0).filter(|i| self.instances.contains_key(i)).collect();
+        Plan { names: None, assets: Assets::default(), instances: BTreeMap::new(), remove }
     }
 
     /// The plan has already checked slots, coordinates, model blocks, and IDs.
@@ -264,8 +289,12 @@ impl Hand {
         if let Some(names) = plan.names { self.names = names; }
         let mut changed = Vec::new();
         self.assets.original.extend(plan.assets.original);
-        self.assets.turned.extend(plan.assets.turned);
-        let mut remove = Vec::new();
+        for (variant, grid) in plan.assets.turned {
+            *self.variants.entry(variant.asset.clone()).or_default() += 1;
+            debug_assert!(!self.assets.turned.contains_key(&variant));
+            self.assets.turned.insert(variant, grid);
+        }
+        let mut remove = plan.remove;
         if full {
             remove.extend(self.instances.keys().copied().filter(|id| !plan.instances.contains_key(id)));
         }
@@ -309,12 +338,13 @@ impl Hand {
         for v in released {
             if !(0..self.layers.len()).any(|i| self.slots.contains_key(&(i,v.clone()))) {
                 self.assets.turned.remove(&v);
+                let count = self.variants.get_mut(&v.asset).expect("published model");
+                *count -= 1;
+                if *count == 0 {
+                    self.variants.remove(&v.asset);
+                    self.assets.original.remove(&v.asset);
+                }
             }
-        }
-        // Moving a pose cannot change its original asset.
-        if full {
-            let originals: HashSet<_> = self.slots.keys().map(|(_,v)| &v.asset).collect();
-            self.assets.original.retain(|asset, _| originals.contains(asset));
         }
         changed
     }
@@ -323,6 +353,8 @@ impl Hand {
         let key = (layer, variant);
         let slot = self.slots[&key];
         if !self.layers[layer].uses_model(slot) {
+            let freed = self.layers[layer].release_unused_model(slot).expect("published slot");
+            assert!(freed, "the placement owner releases a slot once");
             self.slots.remove(&key);
             self.unused_slots[layer].push(slot);
             released.insert(key.1);
@@ -366,46 +398,6 @@ pub(crate) fn check_pose(pose: crate::world::WorldTransform, name: &str) -> Resu
         && pose.rot.length_squared() > 0. && pose.scale.is_finite() && pose.scale > 0.,
         "invalid transform on Placed {name:?}");
     Ok(())
-}
-
-/// Validate authored references on scene open, before any generator runs.
-pub(crate) fn validate(stage: &Stage, registry: &Registry) -> Result<BTreeSet<Id>> {
-    let layers: BTreeSet<_> = stage
-        .defs_of::<LayerDef>()?
-        .into_iter()
-        .filter_map(|(name, row)| matches!(row.is, LayerIs::Placed { by: PlacementBy::List, .. }).then_some(name))
-        .collect();
-    let mut touched = BTreeSet::new();
-    let mut checked_models = BTreeSet::new();
-    for (row, entity) in stage.entities.iter().enumerate() {
-        if !stage.in_use[row] {
-            continue;
-        }
-        let Some(fields) = entity.parts.get(Placed::NAME) else { continue };
-        let part: Placed = fields.to()?;
-        if hidden_layer(stage, &part.layer) {
-            continue;
-        }
-        ensure!(layers.contains(part.layer.as_str()), "Placed {:?} names missing list layer {:?}", entity.id.0, part.layer);
-        check_pose(stage.placed(row), &entity.id.0)?;
-        if checked_models.insert(part.model.clone()) {
-            let (from, _) = model_member(stage, &part.model)?;
-            match from {
-                ModelRef::Made { by, .. } => {
-                    ensure!(registry.model_makers.contains_key(by.as_str()), "unregistered model maker {by:?}")
-                }
-                ModelRef::File(path) => ensure!(path.is_file(), "missing model file {}", path.display()),
-            }
-        }
-        let mut node = Some(row);
-        while let Some(row) = node {
-            if !touched.insert(stage.id(row)) {
-                break;
-            }
-            node = stage.parents[row];
-        }
-    }
-    Ok(touched)
 }
 
 fn hidden_layer(stage: &Stage, name: &str) -> bool {

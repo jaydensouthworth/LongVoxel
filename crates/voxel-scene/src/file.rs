@@ -585,6 +585,7 @@ impl Record {
 
     /// One more part, by its kind's name.
     pub fn with<T: crate::Part>(mut self, part: &T) -> Result<Record> {
+        ensure!(self.parts.get(T::NAME).is_none(), "the entity \"{}\" is given a {} twice", self.id, T::NAME);
         self.parts.0.push((T::NAME.to_string(), Fields::of(part)?));
         Ok(self)
     }

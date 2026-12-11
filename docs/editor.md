@@ -60,11 +60,26 @@ Click **Duplicate** or press **Ctrl+D** to copy the selected entity and its chil
 
 Click **Delete** or press **Delete** to remove a branch owned by the active layer. If the branch contains inherited entities, the editor switches its root off in that layer. The hierarchy keeps the inactive rows and the source file keeps its definitions. The parent becomes selected after deletion. Each branch operation takes one undo step. Undo and redo also restore selection. **Ctrl+S** saves the result.
 
-The editor updates affected rows directly when adding, duplicating, deleting or restoring an Empty, non-spawn Camera or Point Light with no children. A point light follows its resolved parent transform and keeps its authored position in the renderer’s light list across deletion and undo. Deleting a local leaf preserves the order of every other entity. Deleting an inherited leaf writes its enabled state in the active layer. Structural edits to branches with children, placed models, simulation components and lights with custom component limits use full scene composition.
+The editor updates affected rows directly when adding, duplicating, deleting or restoring an Empty, non-spawn Camera, Point Light or placed model with no children. A point light follows its resolved parent transform and keeps its authored position in the renderer’s light list across deletion and undo. Deleting a local leaf preserves the order of every other entity. Deleting an inherited leaf writes its enabled state in the active layer. Structural edits to branches with children, simulation components and lights with custom component limits use full scene composition.
+
+Placing a model checks its layer, source, transform and bounds before publishing geometry to a running viewport. Inactive entities and hidden layers have no visible instances. A model keeps its parent in the transform index even when its last sibling goes away. The final user of a model slot releases its grid and coarse levels. Another live instance or a retained undo pose can still own that data.
 
 Run `cargo test --release -p voxel-app --bin voxel structural_100k_profile -- --ignored --nocapture` to measure New, cancel, duplicate, delete and undo with selection and inspector drawing on 100,000 entities. The profile samples local deletion and undo near the beginning, middle and end of the authored order, plus an inherited leaf in the middle. Set `LV_STRUCTURE_FAMILY=32` to give the scene 3,125 families. Set `LV_STRUCTURE_LIGHTS=100` to exercise Point Light commands with a light every hundredth entity, or `1` to give all 99,999 non-spawn entities a light. Timings include the CPU command, selection, inspector refresh and overlay rasterization.
 
 On a Ryzen 7 9800X3D, 100,000 rows with 1,000 active point lights took 0.25–0.42 ms median and up to 3.49 ms p99 for add, duplicate, delete and undo (100 samples per command). Full scene composition took 52.9–57.5 ms median for these commands before the change (60 samples per command). With 99,999 lights in 3,125 families, local delete and undo near the beginning of the file took 1.12 ms p99 each (120 samples).
+
+Set `LV_STRUCTURE_MODELS=64` with `LV_STRUCTURE_FAMILY=32` to place a 1 m box at every 64th row and the three interior test positions. Set `LV_STRUCTURE_MODELS=1` to put the same model on every non-spawn entity. The test checks the number of changed boxes for each command. Set `LV_STRUCTURE_BRANCH=1` with a family size greater than one to measure duplicating, deleting and restoring a complete family in the middle of the layer. These tests exercise the CPU side of editing a scene with resident assets. They exclude opening files, streaming changed geometry and GPU rendering.
+
+The release profile below used 100 samples per operation after one warm-up, four CPU cores, 100,000 rows in 3,125 families and the nearest-rank p99. The model sits at the same position on all pre-existing rows, so many instances share a single grid. The new model is placed at +2,000 km X and −2,000 km Z. A separate release build was running during the indexed tests.
+
+| CPU command, p99 | Full composition, model every 64 rows | Indexed, model every 64 rows | Indexed, 99,999 models |
+| --- | ---: | ---: | ---: |
+| Add | 78.00 ms | 0.481 ms | 0.317 ms |
+| Duplicate | 72.78 ms | 0.380 ms | 0.311 ms |
+| Delete in middle | 73.01 ms | 0.739 ms | 0.732 ms |
+| Undo middle deletion | 75.12 ms | 0.913 ms | 0.674 ms |
+| Disable inherited model | 72.80 ms | 0.172 ms | 0.270 ms |
+| Undo inherited change | 86.38 ms | 0.324 ms | 0.280 ms |
 
 On the next rendered frame, an individual addition, removal or property change updates the affected branches of the light tree. A moving light is reinserted at its new position. Bulk changes and reordered lights rebuild the spatial tree. Each frame slot retains its encoded tree. The renderer writes changed leaves, affected ancestors and any rows shifted by a structural edit. A change of camera origin or buffer allocation refreshes the entire slot.
 

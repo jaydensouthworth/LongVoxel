@@ -136,7 +136,7 @@ pub struct Scene {
     /// can reattach them, and an explicit Save can write them to that layer.
     detached_edits: std::collections::BTreeMap<PathBuf, DetachedEdits>,
     pub(crate) session_state: crate::session::Session,
-    pub(crate) hand_targets: BTreeSet<Id>,
+    pub(crate) hand_targets: crate::hand::Targets,
     /// What its files may name: kept, to compose its layers again when
     /// one of them is changed.
     pub(crate) reg: Registry,
@@ -185,7 +185,7 @@ pub struct Scene {
 /// Everything of a scene that is made from its stage, made: what an
 /// opened scene is given, and given again when its stage is another.
 pub(crate) struct Derived {
-    hand_targets: BTreeSet<Id>,
+    hand_targets: crate::hand::Targets,
     entities: voxel_ecs::ecs::World,
     world: WorldDef,
     sim: Asked,
@@ -511,6 +511,43 @@ impl Scene {
         };
         let build = self.build();
         near.hand.prepare_rows(&self.stage, &self.reg, &build, self.world.voxel_m, Some(rows)).map(Some)
+    }
+
+    /// The input includes inactive placements to preserve the same cost
+    /// notifications as a full composition. Only visible ones own geometry.
+    pub(crate) fn plan_list_delta<'a>(
+        &self,
+        adding: bool,
+        rows: impl Iterator<Item = (Id, &'a Record, crate::WorldTransform, bool)>,
+    ) -> Result<Option<crate::hand::Delta>> {
+        let mut rows = rows.filter(|(_, r, _, _)| r.parts.get(crate::kinds::Placed::NAME).is_some()).peekable();
+        if rows.peek().is_none() { return Ok(None); }
+        let active = rows.filter_map(|(id, record, pose, active)| active.then_some((id, record, pose)));
+        let mut visible = Vec::new();
+        crate::hand::visible(&self.stage, &self.reg, adding, active, |id, r, pose| visible.push((id, r, pose)))?;
+        let ids: Vec<_> = visible.iter().map(|&(id, _, _)| id).collect();
+        let plan = match self.near.get().filter(|_| !ids.is_empty()) {
+            Some(near) if adding => Some(near.hand.prepare_instances(
+                &self.stage, &self.reg, &self.build(), self.world.voxel_m, None, visible.into_iter(),
+            )?),
+            Some(near) => Some(near.hand.prepare_remove(&ids)),
+            None => None,
+        };
+        Ok(Some(crate::hand::Delta { adding, ids, plan }))
+    }
+
+    pub(crate) fn publish_list_delta(&mut self, delta: Option<crate::hand::Delta>) {
+        let Some(delta) = delta else { return };
+        for id in delta.ids {
+            let row = self.stage.number_rows[&id];
+            if delta.adding {
+                self.hand_targets.add(&self.stage, row);
+            } else {
+                self.hand_targets.remove(&self.stage, row);
+            }
+        }
+        if let Some(plan) = delta.plan { self.publish_placements(plan); }
+        self.touched.insert(Cost::Boxes);
     }
 
     pub(crate) fn publish_placements(&mut self, plan: crate::hand::Plan) {
