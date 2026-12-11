@@ -2,16 +2,56 @@
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::bodies::{BodyInstance, MAX_BODIES, PREFAB_BASE};
-use voxel_scene::animation::{Animations, Piece};
+use voxel_scene::animation::{Animations, Hit, Piece};
+use voxel_scene::{Bounds, Id, Scene};
 
 #[derive(Default)]
 pub struct AnimatedDraw {
     pub actors: Animations,
     pub time_override: Option<f64>,
+    // After submission these are exactly the limbs admitted to the draw list.
     pieces: Vec<Piece>,
+    paused: bool,
+    resuming: bool,
+    last_seconds: f64,
+    played_seconds: f64,
     combined: Vec<BodyInstance>,
 }
 impl AnimatedDraw {
+    pub fn set_paused(&mut self, paused: bool) {
+        self.resuming = self.paused && !paused;
+        self.paused = paused;
+    }
+
+    pub fn bounds(&self, id: Id) -> Option<Bounds> {
+        Animations::bounds(&self.pieces, id)
+    }
+
+    pub fn pick(&self, origin: DVec3, dir: DVec3, reach: f64) -> Result<Option<Hit>> {
+        if self.pieces.is_empty() { return Ok(None); }
+        self.actors.pick(&self.pieces, origin, dir, reach)
+    }
+
+    /// Preserve a rig's compiled models when a scene edit moves its parent or root.
+    pub fn sync_roots(&mut self, scene: &Scene) {
+        let stage = scene.stage();
+        for actor in &mut self.actors.actors {
+            let row = scene.id_text(actor.id).and_then(|id| stage.row(&id.0))
+                .filter(|&r| stage.in_use(r) && stage.entities()[r].parts.get("Animated").is_some());
+            if let Some(row) = row {
+                let root = stage.placed(row);
+                let valid = (root.scale - 1.).abs() < 1e-6;
+                if actor.enabled && !valid {
+                    log::warn!("{} needs unit world scale to draw its voxel rig", stage.entities()[row].id);
+                }
+                actor.root = root;
+                actor.enabled = valid;
+            } else {
+                actor.enabled = false;
+            }
+        }
+    }
+
     pub fn bodies<'a>(
         &'a mut self,
         physics: &'a [BodyInstance],
@@ -20,10 +60,14 @@ impl AnimatedDraw {
         seconds: f64,
     ) -> Result<&'a [BodyInstance]> {
         if self.actors.actors.is_empty() {
+            self.pieces.clear();
             return Ok(physics);
         }
-        self.actors
-            .pose(self.time_override.unwrap_or(seconds), &mut self.pieces)?;
+        if !self.paused && !std::mem::take(&mut self.resuming) {
+            self.played_seconds += seconds - self.last_seconds;
+        }
+        self.last_seconds = seconds;
+        self.actors.pose(self.time_override.unwrap_or(self.played_seconds), &mut self.pieces)?;
         self.combined.clear();
         // Dynamic physics models follow the complete static GPU model table.
         let added = self.actors.models().count();
@@ -40,11 +84,17 @@ impl AnimatedDraw {
             self.combined.push(body);
         }
         let mut fallback = 0;
-        for (index, p) in self.pieces.iter().enumerate() {
+        let mut pose_index = 0;
+        self.pieces.retain(|p| {
+            let index = pose_index;
+            pose_index += 1;
+            // Physics IDs can alias one light slot. A spare light slot alone
+            // does not guarantee that the GPU has room for another instance.
+            if self.combined.len() >= MAX_BODIES { return false; }
             let rel = p.joint - camera;
             let radius = (DVec3::from(p.bounds.hi) - DVec3::from(p.bounds.lo)).length() * 0.5;
             if rel.length() > 4000. * radius {
-                continue;
+                return false;
             }
             let preferred = MAX_BODIES - 1 - index % MAX_BODIES;
             let slot = if occupied[preferred / 64] & (1 << (preferred % 64)) == 0 {
@@ -55,7 +105,7 @@ impl AnimatedDraw {
                     fallback += 1;
                 }
                 if fallback == MAX_BODIES {
-                    break;
+                    return false;
                 }
                 fallback
             };
@@ -68,7 +118,8 @@ impl AnimatedDraw {
                 slot: slot as f32,
                 ..BodyInstance::default()
             });
-        }
+            true
+        });
         Ok(&self.combined)
     }
 }
@@ -115,6 +166,14 @@ mod tests {
         let slots: Vec<_> = list[3..].iter().map(|b| b.slot).collect();
         let next = draw.bodies(&physical, 2, far, 1.)?;
         assert_eq!(next[3..].iter().map(|b| b.slot).collect::<Vec<_>>(), slots);
+        let actor = draw.actors.actors[0].id;
+        assert!(draw.bounds(actor).is_some());
+        draw.bodies(&physical, 2, DVec3::ZERO, 2.)?;
+        assert!(draw.bounds(actor).is_none());
+        let full: Vec<_> = (0..MAX_BODIES).map(|slot| body(0, slot / 2)).collect();
+        draw.bodies(&full, 2, far, 3.)?;
+        assert!(draw.bounds(actor).is_none());
+        assert!(draw.pick(far + 2. * DVec3::Y, -DVec3::Y, 4.)?.is_none());
         Ok(())
     }
 }

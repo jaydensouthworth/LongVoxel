@@ -515,7 +515,7 @@ impl Editor {
             name,
             text: text.0,
             bounds: Some(preview.bounds),
-            body: None,
+            geometry: Some(super::Geometry::Placed),
             transform: scene.stage().placed(row),
         });
         self.palette = None;

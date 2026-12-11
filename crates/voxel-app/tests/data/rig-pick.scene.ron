@@ -1,0 +1,30 @@
+(
+    format: 1, name: "rig-pick", role: Scene,
+    layers: [File("../../../../assets/scenes/walker/walker.scene.ron")],
+    defs: {
+        "layer": {"props": (is: Placed(by: List))},
+        "model": {
+            "post": (from: Made(by: "core:box", with: (size: (3, 26, 3), material: "visor"))),
+            "back": (from: Made(by: "core:box", with: (size: (4, 32, 40), material: "trim"))),
+        },
+        "sim": {"physics": (gravity: (0.0, 0.0, 0.0))},
+        "body": {"box": (shape: Box(4, 4, 4), material: "stripe")},
+    },
+    entities: [
+        (id: "mount", parts: {"Transform": (at: (204800.125, 8, -204800.25), rot: Yaw(27), scale: 2)}),
+        (id: "foreground", name: "Front post", parts: {
+            "Transform": (at: (204798.125, 8, -204800.55)), "Placed": (model: "post", layer: "props"),
+        }),
+        (id: "backdrop", name: "Rear wall", parts: {
+            "Transform": (at: (204802.125, 8, -204801.5)), "Placed": (model: "back", layer: "props"),
+        }),
+        (id: "box", name: "Physics cube", parts: {
+            "Transform": (at: (204799.0, 9.0, -204800.00)), "Body": (kind: "box"),
+        }),
+    ],
+    over: (entities: {
+        "view": (parts: {"Transform": (at: (204795.125, 9, -204800.25), rot: Yaw(0)), "View": (fov_deg: 60.0)}),
+        "worker": (name: Some("Marching worker"), parent: Some(Some("mount")),
+            parts: {"Transform": (at: (0, 0, 0), scale: 0.5)}),
+    }),
+)

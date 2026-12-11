@@ -10,6 +10,8 @@ Attach the rig to an entity with `"Animated": (rig: "worker", clip: "march", gro
 
 Call `Scene::animations()` to compile the current actors and deduplicate their voxel grids. Keep the result and a scratch `Vec<Piece>`. Set an actor’s `root`, `clip`, `phase_s`, `speed` or `enabled`, then call `pose(seconds, &mut pieces)` each frame. Rebuild the collection after changing rig or model definitions. `Animations::bounds` combines the current part bounds by entity. `pick` returns the nearest nonempty material, entity, part and distance on a world-space ray. `part_name` resolves its authored name. Coordinates stay in double precision until the draw list subtracts the camera position.
 
+In the viewer, Tab freezes animation on the last displayed pose. Click a visible limb to select its scene entity and outline its posed bounds. Terrain, placed models and simulation bodies can occlude limbs. The entity hierarchy selects the same actor. Returning to play resumes the clip from its frozen time.
+
 To inspect a fixed pose, render two timestamps with the same camera and frame count.
 
 ```sh

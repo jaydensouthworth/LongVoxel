@@ -353,6 +353,7 @@ impl Live {
 
     /// Freeze the ordinary viewport at its current simulated state while inspecting it.
     pub fn edit_mode(&mut self, on: bool) {
+        self.animation.set_paused(on);
         self.editing = on;
         self.editor_frame = None;
         if let Some(Held {
@@ -366,6 +367,7 @@ impl Live {
 
     /// Apply authored changes to the existing simulation, including while paused.
     pub fn sync_scene(&mut self, scene: &voxel_scene::Scene) -> anyhow::Result<()> {
+        self.animation.sync_roots(scene);
         if let Some((old, _)) = &self.walking {
             let (mut world, gravity) = scene.character_world()?;
             world.capacity = old.capacity;
@@ -774,6 +776,12 @@ pub(crate) mod tests {
         for name in ["crate.spring", "crate", "pond.spring"] {
             scene.apply(voxel_scene::Change::SetOff { target: voxel_scene::Target::Entity(voxel_scene::IdText(name.into())), off: true }).unwrap();
         }
+        let live = for_scene(&scene, quiet_settle);
+        let camera = Camera { pos: glam::DVec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
+        (scene, live, camera)
+    }
+
+    pub(crate) fn for_scene(scene: &Scene, quiet_settle: bool) -> Live {
         let (depth, voxel_m) = (scene.frame().depth, scene.frame().voxel_m);
         let at = scene.anchor();
         let gen_angle = 0.004;
@@ -804,8 +812,7 @@ pub(crate) mod tests {
             built_for: at,
             hysteresis: None,
         });
-        let camera = Camera { pos: glam::DVec3::from(scene.anchor()), yaw: 0.5, pitch: -0.1, fov_y: 1.0 };
-        (scene, Live::new(streamer, Options { streaming: true, seen: true, quiet_settle }), camera)
+        Live::new(streamer, Options { streaming: true, seen: true, quiet_settle })
     }
 
     /// Frames that step the simulation themselves, as a run without a

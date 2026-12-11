@@ -32,6 +32,19 @@ static FONT: LazyLock<FontRef> = LazyLock::new(|| {
     .expect("editor font")
 });
 
+#[derive(Clone, Copy, PartialEq)]
+enum Geometry {
+    Placed,
+    Body(u32),
+    Animated,
+}
+
+impl Geometry {
+    fn component(self) -> &'static str {
+        match self { Self::Placed => "Placed", Self::Body(_) => "Body", Self::Animated => "Animated" }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Selected {
     id: Id,
@@ -39,11 +52,11 @@ struct Selected {
     text: String,
     transform: WorldTransform,
     bounds: Option<Bounds>,
-    body: Option<u32>,
+    geometry: Option<Geometry>,
 }
 
 impl Selected {
-    fn placed(&self) -> bool { self.bounds.is_some() && self.body.is_none() }
+    fn placed(&self) -> bool { self.geometry == Some(Geometry::Placed) }
 }
 
 #[derive(Default)]
@@ -437,10 +450,10 @@ impl Editor {
         let stage = scene.stage();
         let row = scene.id_text(id).and_then(|id| stage.row(&id.0)).filter(|&r| {
             // A picked object that disappears releases its viewport selection.
-            // An inactive row explicitly opened in the hierarchy has no bounds.
+            // An inactive row explicitly opened in the hierarchy has no selected geometry.
             let selected = self.selected.as_ref().unwrap();
-            selected.bounds.is_none() || (stage.in_use(r)
-                && stage.entities()[r].parts.get(if selected.body.is_some() { "Body" } else { "Placed" }).is_some())
+            selected.geometry.is_none_or(|g| stage.in_use(r)
+                && stage.entities()[r].parts.get(g.component()).is_some())
         });
         let Some(row) = row else {
             self.selected = None;
@@ -456,10 +469,7 @@ impl Editor {
             selected.name.clone_from(name);
             self.picture = None;
         }
-        if selected.body.is_some() && (!stage.in_use(row) || record.parts.get("Body").is_none()) {
-            selected.body = None;
-        }
-        if let Some(body) = selected.body {
+        if let Some(Geometry::Body(body)) = selected.geometry {
             if let Some((bounds, transform)) = live.and_then(|live| live.editor_body_at(body, &mut self.body_row)) {
                 if selected.bounds != Some(bounds) || selected.transform != transform {
                     selected.bounds = Some(bounds);
@@ -468,10 +478,14 @@ impl Editor {
                 }
             }
         } else {
-            let bounds = if stage.in_use(row) && record.parts.get("Placed").is_some() {
-                scene.placed_bounds(selected.id)?
-            } else {
-                None
+            if selected.geometry.is_none() && stage.in_use(row) {
+                if record.parts.get("Placed").is_some() { selected.geometry = Some(Geometry::Placed); }
+                else if record.parts.get("Animated").is_some() { selected.geometry = Some(Geometry::Animated); }
+            }
+            let bounds = match selected.geometry {
+                Some(Geometry::Animated) => live.map_or(selected.bounds, |live| live.animation.bounds(id)),
+                Some(Geometry::Placed) => scene.placed_bounds(id)?,
+                _ => None,
             };
             let transform = stage.placed(row);
             if transform != selected.transform || bounds != selected.bounds {
@@ -533,14 +547,24 @@ impl Editor {
             return Ok(());
         };
         let body = live.and_then(|l| l.pick_editor_body(camera.pos, dir, SELECT_M));
-        let reach = body.as_ref().map_or(SELECT_M, |(h, _, _)| h.distance);
+        let body_distance = body.as_ref().map_or(SELECT_M, |(h, _, _)| h.distance);
+        let actor = match live {
+            Some(l) => l.animation.pick(camera.pos, dir, body_distance)?,
+            None => None,
+        };
+        let reach = actor.map_or(body_distance, |hit| hit.distance_m);
+        // The composed voxel world also contains opaque terrain without an entity.
         let world = scene.pick_world(camera.pos.to_array(), dir.to_array(), reach)?;
         let found = match world {
-            Some((_, Some(p))) => scene.placed_bounds(p.id)?.map(|b| (p.id, b, None)),
+            Some((_, Some(p))) => scene.placed_bounds(p.id)?.map(|b| (p.id, b, Geometry::Placed, None)),
             Some((_, None)) => None,
-            None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Some((h.body, t))))),
+            None => match actor {
+                Some(hit) => live.and_then(|l| l.animation.bounds(hit.entity))
+                    .map(|b| (hit.entity, b, Geometry::Animated, None)),
+                None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Geometry::Body(h.body), Some(t)))),
+            },
         };
-        let selected = found.and_then(|(id, bounds, pose)| {
+        let selected = found.and_then(|(id, bounds, geometry, pose)| {
             let text = scene.id_text(id)?;
             let stage = scene.stage();
             let row = stage.row(&text.0)?;
@@ -553,11 +577,12 @@ impl Editor {
                 name: record.name.clone(),
                 text: text.0.clone(),
                 bounds: Some(bounds),
-                body: pose.map(|(body, _)| body),
-                transform: pose.map_or_else(|| stage.placed(row), |(_, t)| t),
+                geometry: Some(geometry),
+                transform: pose.unwrap_or_else(|| stage.placed(row)),
             })
         });
         if self.selected != selected {
+            log::debug!("viewport selection: {:?}", selected.as_ref().map(|s| s.text.as_str()));
             self.selected = selected;
             self.picture = None;
         }
@@ -751,6 +776,91 @@ mod tests {
     use super::*;
     use std::path::Path;
     use voxel_scene::{Change, IdText, Overrides, Project, Registry, Target};
+
+    #[test]
+    fn visible_rig_limbs_select_the_actor_between_the_world_and_physics() -> Result<()> {
+        use crate::live::{tests::{for_scene, Told}, Pace, Run};
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rig-pick.scene.ron");
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let id = scene.id("worker").unwrap();
+        let camera = Camera {
+            pos: DVec3::new(204795.125, 9., -204800.25),
+            yaw: 0., pitch: 0., fov_y: 60f32.to_radians(),
+        };
+        let shown = super::super::shown_area(960, 540, vk::Extent2D { width: 960, height: 540 });
+        let mut live = for_scene(&scene, true);
+        live.animation.actors = scene.animations()?;
+        live.simulate(crate::scene_sim::simulation(&scene)?, Run::Here, glam::Vec3::Y, glam::Vec3::ZERO);
+        live.frame(&camera, Pace::Here { step: true, on: 1. }, &mut Told::default(), &mut |_, _| Ok(()))?;
+        live.edit_mode(true);
+        live.frame(&camera, Pace::Here { step: false, on: 0. }, &mut Told::default(), &mut |_, _| Ok(()))?;
+        live.render_bodies(camera.pos, 2.)?;
+        let bounds = live.animation.bounds(id).unwrap();
+        let pose = scene.stage().placed(scene.stage().row("worker").unwrap());
+        assert_eq!(pose.at, [204800.125, 8., -204800.25]);
+        assert_eq!(pose.scale, 1.);
+        assert_ne!(pose.rot, glam::Quat::IDENTITY);
+        let click = |scene: &Scene, live: &Live, camera: &Camera, pos| -> Result<Editor> {
+            let mut editor = Editor::default();
+            editor.toggle(true);
+            editor.cursor = Some(pos);
+            editor.click(scene, Some(live), camera, shown)?;
+            editor.refresh(scene, Some(live))?;
+            Ok(editor)
+        };
+        // The post and the physics cube both overlap the rig in this view. The
+        // shin lies in front of the rear wall; the last ray passes beside it.
+        let samples = [
+            ("foreground", [437., 260.]),
+            ("box", [505., 268.]),
+            ("worker", [472., 333.]),
+            ("backdrop", [390., 280.]),
+        ];
+        for (name, pos) in samples {
+            let dir = ray(&camera, area(shown), pos).unwrap();
+            let limb = live.animation.pick(camera.pos, dir, 12.)?;
+            let world = scene.pick_world(camera.pos.into(), dir.into(), 12.)?;
+            let body = live.pick_editor_body(camera.pos, dir, 12.);
+            let editor = click(&scene, &live, &camera, pos)?;
+            let selected = editor.selected.as_ref().unwrap();
+            assert_eq!(Some(selected.id), scene.id(name), "clicked {pos:?}");
+            match name {
+                "foreground" => assert!(world.unwrap().0 < limb.unwrap().distance_m),
+                "box" => assert!(body.unwrap().0.distance < limb.unwrap().distance_m),
+                "worker" => {
+                    let hit = limb.unwrap();
+                    assert!(hit.distance_m < world.unwrap().0);
+                    assert_eq!(live.animation.actors.part_name(id, hit.part), Some("shin-right"));
+                    assert!(matches!(selected.geometry, Some(Geometry::Animated)));
+                    assert_eq!(selected.bounds, Some(bounds));
+                    assert_eq!(selected.transform, pose);
+                    assert!(!selected.placed());
+                }
+                _ => assert!(limb.is_none()),
+            }
+        }
+        let under = Camera { pos: DVec3::new(pose.at[0], 6., pose.at[2]), pitch: std::f32::consts::FRAC_PI_2, ..camera };
+        assert!(live.animation.pick(under.pos, DVec3::Y, 5.)?.is_some());
+        assert!(click(&scene, &live, &under, [480., 270.])?.selected.is_none());
+        live.render_bodies(camera.pos, 20.)?;
+        assert_eq!(live.animation.bounds(id), Some(bounds));
+        live.edit_mode(false);
+        live.render_bodies(camera.pos, 80.)?;
+        assert_eq!(live.animation.bounds(id), Some(bounds));
+        live.render_bodies(camera.pos, 80.4)?;
+        assert_ne!(live.animation.bounds(id), Some(bounds));
+        live.edit_mode(true);
+        let mut editor = Editor::default();
+        editor.toggle(true);
+        editor.select_row(&scene, Some(&live), scene.stage().row("worker").unwrap())?;
+        assert_eq!(editor.selected.as_ref().unwrap().bounds, live.animation.bounds(id));
+        scene.apply(Change::SetOff { target: Target::Entity(IdText("mount".into())), off: true })?;
+        live.sync_scene(&scene)?;
+        live.render_bodies(camera.pos, 81.)?;
+        editor.refresh(&scene, Some(&live))?;
+        assert!(editor.selected.is_none() && live.animation.bounds(id).is_none());
+        Ok(())
+    }
 
     #[test]
     fn physical_clicks_in_a_letterboxed_yard_pick_the_visible_entity_and_follow_undo() -> Result<()>
