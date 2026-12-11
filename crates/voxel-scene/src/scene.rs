@@ -1262,6 +1262,10 @@ impl Scene {
             }
             _ => [0.0; 4],
         };
+        for (tree, name) in trees.iter().zip(["near", "far"]) {
+            let width_km = 4f64.powi(tree.depth as i32) / tree.units_per_m / 1000.0;
+            log::info!("{name} window: {width_km:.3} km wide, {:.4} m voxels", 1.0 / tree.units_per_m);
+        }
         let info = WorldInfo {
             root_size_vox: world.root_size_vox as f32,
             far,
