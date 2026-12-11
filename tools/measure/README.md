@@ -514,7 +514,12 @@ monitor ran at 165 Hz. The clock measures engine frame intervals.
 
 In the first baseline flight the 21 long calls occurred every 170 or
 171 draws. In the first changed flight all 17 occurred every 204 or
-205 draws. Both changed flights remained above the 4.00 ms wall budget.
+205 draws. Excluding those recurring positions gives wall p99 of
+3.9233, 3.9730, 4.0811 and 4.0895 ms in trial order. The changed flights
+still had 30 and 40 other frames that took at least 4 ms. On those frames,
+median GPU trace time rose from 1.834 to 2.276 ms and from 1.836 to
+2.200 ms. Median submission time stayed at 0.005 ms. Both changed flights
+remained above the 4.00 ms wall budget.
 
 ### Fullscreen present-stage control
 

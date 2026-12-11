@@ -268,6 +268,62 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 );
 
 impl GasRenderer {
+    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format) -> Result<vk::Pipeline> {
+        let d = &gpu.device;
+        gpu.surface_pipeline(crate::shaders::GAS_VERT, crate::shaders::GAS_FRAG, |stages| unsafe {
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly =
+                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample =
+                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            // (what the shader puts out is the light the gas adds, and
+            // how much of what is there already shows through it; the
+            // image's fourth component is left as it is)
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B)];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let formats = [format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            d
+                .create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::GraphicsPipelineCreateInfo::default()
+                        .stages(stages)
+                        .vertex_input_state(&vertex_input)
+                        .input_assembly_state(&assembly)
+                        .viewport_state(&viewport)
+                        .rasterization_state(&raster)
+                        .multisample_state(&multisample)
+                        .color_blend_state(&blend)
+                        .dynamic_state(&dynamic_state)
+                        .layout(layout)
+                        .push_next(&mut rendering)],
+                    None,
+                )
+        })
+    }
+
+    /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
+    pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
+        let next = Self::draw_pipeline(gpu, self.layout, format)?;
+        unsafe { gpu.device.destroy_pipeline(std::mem::replace(&mut self.over, next), None); }
+        Ok(())
+    }
+
     /// `image`: the trace renderer's (`TraceRenderer::gas_image`);
     /// `frame_layout`: the layout of its descriptor sets; `frame`: the
     /// size of the frames it traces; `format`: of the images the gas will
@@ -437,58 +493,7 @@ impl GasRenderer {
                 .map_err(|(_, e)| e)?[0];
             d.destroy_shader_module(comp, None);
 
-            let vert = gpu.create_shader_module(crate::shaders::GAS_VERT)?;
-            let frag = gpu.create_shader_module(crate::shaders::GAS_FRAG)?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vert).name(entry),
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(frag).name(entry),
-            ];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly =
-                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
-            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample =
-                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            // (what the shader puts out is the light the gas adds, and
-            // how much of what is there already shows through it; the
-            // image's fourth component is left as it is)
-            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
-            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-            let formats = [format];
-            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let over = d
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&multisample)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic_state)
-                        .layout(layout)
-                        .push_next(&mut rendering)],
-                    None,
-                )
-                .map_err(|(_, e)| e)?[0];
-            d.destroy_shader_module(vert, None);
-            d.destroy_shader_module(frag, None);
+            let over = Self::draw_pipeline(gpu, layout, format)?;
 
             Ok(Self {
                 image,
@@ -512,6 +517,14 @@ impl GasRenderer {
                 over,
             })
         }
+    }
+
+    /// Update the depth sampled behind the gas after a swapchain resize, with the device idle.
+    pub fn set_body_depth(&self, gpu: &Gpu, body_depth: vk::ImageView) {
+        let info = [vk::DescriptorImageInfo::default().sampler(self.nearest).image_view(body_depth)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        unsafe { gpu.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(self.set)
+            .dst_binding(6).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)], &[]); }
     }
 
     /// The layout of the set the gases' picture is read through, and the
