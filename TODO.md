@@ -227,7 +227,12 @@ that go with how threads fall.
    placed model. In the Vulkan viewer a drag around its authored pivot
    changed the silhouette and the model could be picked again. The
    parented arch also passed at X = −500 km and Z = +600 km with two
-   display scales. General HUD and debug drawing remain open.
+   display scales. The hierarchy lists scene entities by parent, including
+   cameras, lights and emitters. Its inspector shows the composed values
+   from the active scene layers. The private viewer selected a lantern
+   through its parent and found a camera by stable ID. At 100,000 entities
+   paging and rasterizing the list took 0.277 ms p99 on the CPU at 1×
+   display scale. General HUD and debug drawing remain open.
 
 **Characters and gameplay queries.** F6 switches the viewer to a walking
 character with gravity, jumping and sliding along walls. Its swept box

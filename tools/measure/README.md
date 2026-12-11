@@ -389,6 +389,26 @@ included a presentation call of at least 0.5 ms. Its GPU passes stayed
 below 4 ms throughout the measured run. What the driver waited on inside
 those calls is unresolved.
 
+The largest stalls recur by draw ID. Five positions in each group of
+853 draws recur roughly 170–171 draws apart. The 21 positions per flight
+accounted for 84 of the 137 slowest wall intervals across the four
+flights. At 65 of those positions the post-fence presentation call took
+at least 1.5 ms. At the other 19, queue submission took at least 1.5 ms.
+The corresponding wall intervals were 4.988–7.401 ms. GPU setup, passes
+and output copy together took at most 3.692 ms on those frames. The
+other intervals had wall p99 of 4.040, 4.008, 4.253 and 3.934 ms in
+trial order.
+
+A private 384×216 yard on Xwayland selected IMMEDIATE with five or six
+images. Each run covered 41 expected native phase positions. No call at
+those positions took 1.5 ms. Requests for MAILBOX on Xwayland fell back
+to FIFO. A headless Gamescope Wayland output provided an actual
+five-image MAILBOX control on the same RTX. Across 14,517 yard frames,
+42 of 43 events spaced exactly 341 draws apart spent at least 1.5 ms in
+presentation. The remaining event spent 1.80 ms in submission one draw
+earlier. This reproduces a periodic delay under a different compositor
+and scene. Its frequency in draws differs from the desktop flights.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
