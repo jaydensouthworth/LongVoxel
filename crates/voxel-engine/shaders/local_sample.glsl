@@ -1,0 +1,53 @@
+// Branches use a skip index to jump over every light outside the texel.
+// Leaves contain one light in metres from the same origin as the near camera.
+struct LightNode { vec4 a; vec4 b; };
+layout(std430, binding = 39) readonly buffer LocalLights { LightNode lamps[]; };
+
+vec3 sampleLocalLights(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool farTree, bool foliage) {
+    float scale = farTree ? pc.misc3.z : 1.0;
+    float voxelM = VOXEL_M * scale;
+    vec3 point = (farTree ? surface - pc.farAt.xyz : surface) * voxelM;
+    vec3 result = vec3(0);
+    for (uint i = 0u; i < pc.localLights.x;) {
+        LightNode node = lamps[i++];
+        if (node.a.w == 0.0) {
+            if (any(lessThan(point, node.a.xyz)) || any(greaterThan(point, node.b.xyz)))
+                i = floatBitsToUint(node.b.w);
+            continue;
+        }
+        vec3 toLight = node.a.xyz - point;
+        float d2 = dot(toLight, toLight);
+        float radius2 = node.a.w * node.a.w;
+        if (d2 >= radius2) continue;
+        vec3 dir = toLight * inversesqrt(max(d2, 1e-12));
+        float cosine = dot(n, dir);
+        float diffuse = foliage ? clamp((cosine + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-cosine, 0.0) : max(cosine, 0.0);
+        if (diffuse <= 0.0) continue;
+        vec3 bias = (foliage ? dir : faceNormal) * (max(cell, 1.0) * 0.501);
+        vec3 ray = toLight / voxelM - bias;
+        float distanceVox = length(ray);
+        float visible = 1.0;
+        if (distanceVox > 0.5) {
+            vec3 rd = ray / distanceVox;
+            uint root = farTree ? floatBitsToUint(pc.misc3.x) : 0u;
+            float treeSize = farTree ? pc.farAt.w : pc.misc.y;
+            visible = traceOcc(root, treeSize, surface + bias, rd, 0., 0., distanceVox - 0.5, 1., false);
+            // For a receiver near the outermost edge of the near root the
+            // source may lie beyond it. Continue in far coordinates there.
+            if (!farTree && pc.misc3.w > 0.5 && visible > 0.) {
+                vec3 start = surface + bias;
+                vec3 inv = 1.0 / (rd + vec3(equal(rd, vec3(0))) * 1e-9);
+                vec3 a = (vec3(pc.nearRoot.xyz) - start) * inv;
+                vec3 b = (vec3(pc.nearRoot.xyz) + treeSize - start) * inv;
+                vec3 edges = max(a, b);
+                float leave = min(min(edges.x, edges.y), edges.z);
+                if (leave < distanceVox - 0.5)
+                    visible *= traceOcc(floatBitsToUint(pc.misc3.x), pc.farAt.w, start / pc.misc3.z + pc.farAt.xyz, rd,
+                                        0., max(leave, 0.) / pc.misc3.z, (distanceVox - 0.5) / pc.misc3.z, 1., false);
+            }
+        }
+        float window = max(1.0 - d2 / radius2, 0.0);
+        result += node.b.rgb * (visible * diffuse * window * window / max(d2, 0.0625));
+    }
+    return result;
+}

@@ -153,6 +153,8 @@ pub struct Scene {
     roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
     pub(crate) effects: Effects,
+    lamps: Vec<voxel_engine::local_light::PointLight>,
+    lamp_version: u64,
     /// Whose each of the effects' emitters is (`effects::Made`).
     pub(crate) emitters: Vec<Option<IdText>>,
     /// Counts of how many times the effects and the environment have
@@ -186,6 +188,7 @@ pub(crate) struct Derived {
     roles: Vec<(String, u8)>,
     materials: MaterialRegistry,
     effects: Effects,
+    lamps: Vec<voxel_engine::local_light::PointLight>,
     emitters: Vec<Option<IdText>>,
     notes: Vec<Note>,
     env: Environment,
@@ -390,8 +393,10 @@ impl Scene {
             roles: made.roles,
             materials: made.materials,
             effects: made.effects,
+            lamps: made.lamps,
             emitters: made.emitters,
             effects_version: 1,
+            lamp_version: 1,
             env_version: 1,
             touched: BTreeSet::new(),
             notes: made.notes,
@@ -449,6 +454,7 @@ impl Scene {
             roles,
             materials,
             effects: made.effects,
+            lamps: made.lamps,
             emitters: made.emitters,
             notes,
             env,
@@ -573,6 +579,10 @@ impl Scene {
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
             self.effects_version += 1;
         }
+        if self.lamps != made.lamps {
+            self.lamps = made.lamps;
+            self.lamp_version = self.lamp_version.wrapping_add(1);
+        }
         self.effects = made.effects;
         self.emitters = made.emitters;
         self.new_env(made.env);
@@ -603,6 +613,10 @@ impl Scene {
     /// (after a part was set in place), and counted as another.
     pub(crate) fn remake_effects(&mut self) -> Result<()> {
         let made = crate::effects::build(&self.stage, &self.entities, &self.stack.built)?;
+        if self.lamps != made.lamps {
+            self.lamps = made.lamps;
+            self.lamp_version = self.lamp_version.wrapping_add(1);
+        }
         self.effects = made.effects;
         self.emitters = made.emitters;
         self.effects_version += 1;
@@ -918,6 +932,12 @@ impl Scene {
     /// rows make (`effects.rs`).
     pub fn effects(&self) -> &Effects {
         &self.effects
+    }
+
+    /// Enabled local lights in absolute world metres, and a revision that
+    /// changes when their radiance, radius or resolved world transform does.
+    pub fn local_lights(&self) -> (u64, &[voxel_engine::local_light::PointLight]) {
+        (self.lamp_version, &self.lamps)
     }
 
     /// A count that moves when [`Scene::effects`] has been made again
@@ -1335,7 +1355,7 @@ mod tests {
         let scene = Scene::read(&yard_file(), &reg, &Overrides::default()).unwrap();
         assert_eq!(scene.name(), "yard");
         // (its lantern's light is a kind no build reads yet: said, once)
-        assert_eq!(scene.notes(), &[Note("parts of kind \"Light\": not read by this build; kept as written".into())]);
+        assert!(scene.notes().is_empty(), "{:?}", scene.notes());
         assert!(scene.stage().needs.is_empty());
         let frame = scene.frame();
         assert_eq!((frame.depth, frame.block, frame.place_seed, &frame.far), (7, 16, 1, &None));
@@ -1556,12 +1576,12 @@ mod tests {
         assert_eq!(ids, ["sun", "start", "lamp", "air"]);
         // said, not hidden; and not an error
         let notes: Vec<&str> = scene.notes().iter().map(|n| n.0.as_str()).collect();
-        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(notes[0].ends_with("layered.scene.ron: changes material \"sand\", which nothing under it defines: dropped"), "{notes:?}");
         assert!(notes[1].ends_with("layered.scene.ron: changes the entity \"ghost\", which nothing under it defines: dropped"), "{notes:?}");
         assert_eq!(
             &notes[2..],
-            ["definitions of kind \"recipe\": not read by this build; kept as written", "parts of kind \"Light\": not read by this build; kept as written"]
+            ["definitions of kind \"recipe\": not read by this build; kept as written"]
         );
         // ... and kept: the row nobody reads is still there, as written
         assert_eq!(stage.defs.get("recipe").unwrap().get("bread").unwrap().text(), "(flour: 3)");
@@ -1602,7 +1622,6 @@ mod tests {
                 "the command line: hides layer \"forest\", which nothing defines: dropped",
                 "Air.haze = 1e-5: no entity of this scene carries Air; nothing is changed",
                 "Sun.azimuth_deg = 1.0: this scene has no entity \"moon\"; nothing is changed",
-                "parts of kind \"Light\": not read by this build; kept as written",
                 &format!("{}: the entity \"crate\", its Body, names the body \"yard:crate\", and there is none", yard_file().display()),
             ]
         );

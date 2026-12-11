@@ -9,6 +9,8 @@ layout(local_size_x = 64) in;
 #include "frame.glsl"
 #include "svo.glsl"
 #include "lightcache.glsl"
+#include "local_light.glsl"
+#include "local_sample.glsl"
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -111,6 +113,13 @@ void main() {
     float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
     float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
+
+    if (pc.localLights.x > 0u) {
+        uint face = r.pad & 7u;
+        vec3 geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
+        vec3 shading = (r.pad & 8u) == 0u ? nrm : geometric;
+        LC_LOCAL(r.slot) = localPack(sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric));
+    }
 
     uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;

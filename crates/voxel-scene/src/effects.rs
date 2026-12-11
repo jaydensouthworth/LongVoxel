@@ -565,6 +565,30 @@ impl Emitter {
     }
 }
 
+/// A finite-radius point light. Intensity is linear irradiance at one metre.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Light {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius_m: f32,
+}
+
+impl Default for Light {
+    fn default() -> Self { Self { color: [1.; 3], intensity: 1., radius_m: 8. } }
+}
+
+impl Part for Light {
+    const NAME: &'static str = "Light";
+    fn blank() -> Option<Self> { Some(Self::default()) }
+}
+
+impl Light {
+    pub(crate) fn at(&self, position: [f64; 3]) -> voxel_engine::local_light::PointLight {
+        voxel_engine::local_light::PointLight { position, color: self.color, intensity: self.intensity, radius_m: self.radius_m }
+    }
+}
+
 pub(crate) fn register(reg: &mut Registry) {
     // A table of the scene's effects changed is the effects made again;
     // an effect names what it leaves behind.
@@ -606,6 +630,12 @@ pub(crate) fn register(reg: &mut Registry) {
         let zone = fields.to::<ParticleZone>().unwrap_or_default();
         Bounds::about(at.at, zone.radius_m as f64, zone.below_m as f64, zone.above_m as f64)
     });
+    let lamp = reg.part::<Light>();
+    lamp.cost = Cost::Effects;
+    lamp.bounds = Some(|fields, at| {
+        let r = f64::from(fields.to::<Light>().unwrap_or_default().radius_m);
+        Bounds::about(at.at, r, r, r)
+    });
     let emitter = reg.part::<Emitter>();
     emitter.cost = Cost::Effects;
     emitter.refs = Some(|fields, say| {
@@ -619,6 +649,7 @@ pub(crate) fn register(reg: &mut Registry) {
 /// follow them from one making to the next.
 pub(crate) struct Made {
     pub effects: Effects,
+    pub lamps: Vec<voxel_engine::local_light::PointLight>,
     /// Whose each of `effects.emitters` is, in their order: the id of
     /// the entity that carries it, or none for one handed over whole.
     pub emitters: Vec<Option<IdText>>,
@@ -647,6 +678,7 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
     #[cfg(debug_assertions)]
     BUILDS.with(|count| count.set(count.get() + 1));
     let mut effects = handed_over.effects.clone().unwrap_or_default();
+    let mut lamps = Vec::new();
     let mut emitters: Vec<Option<IdText>> = vec![None; effects.emitters.len()];
     let mut notes = Vec::new();
 
@@ -699,6 +731,11 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
                 effects.particle_zones.push(zone.zone(kind, &at));
             }
         }
+        if let Some(lamp) = world.get::<Light>(e) {
+            let light = lamp.at(at.at);
+            light.validate().map_err(|e| anyhow::anyhow!("entity {:?}, Light: {e}", record.id.0))?;
+            lamps.push(light);
+        }
         if let Some(emitter) = world.get::<Emitter>(e) {
             if let Some(effect) = place(&emitter.effect) {
                 effects.emitters.push(emitter.emitter(effect, &at));
@@ -711,7 +748,7 @@ pub(crate) fn build(stage: &Stage, world: &World, handed_over: &Prebuilt) -> Res
             notes.push(Note(format!("the scene has {have} {what} and the engine draws {most}: the first {most} in the order of its rows")));
         }
     }
-    Ok(Made { effects, emitters, notes })
+    Ok(Made { effects, lamps, emitters, notes })
 }
 
 /// Where each emitter of a list of them has gone in the next: for every

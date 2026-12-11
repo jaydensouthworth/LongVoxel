@@ -6,12 +6,12 @@
 //! under the system's temporary one, and takes the folder away after.
 
 use crate::change::{Change, Target};
-use crate::effects::{emitters_moved, EffectDef, Emitter};
+use crate::effects::{emitters_moved, EffectDef, Emitter, Light};
 use crate::file::{raw, Fields, IdText, Layer, Record, Role};
 use crate::kinds::{Sun, Transform, View};
 use crate::place::INDEX_FILE;
 use crate::registry::{Class, Cost, Registry};
-use crate::stack::{Note, Overrides, Stack};
+use crate::stack::{Overrides, Stack};
 use crate::world::{Bounds, Off, WorldTransform};
 use crate::{Part, Project, Scene, Start};
 use anyhow::Result;
@@ -254,10 +254,10 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
     assert_eq!(none, ["Body", "GasSource", "Joint", "Placed", "Soft", "Spring", "body", "layer", "material", "model", "role"]);
-    assert_eq!(seen, 17, "a kind was registered: is it one of these?");
+    assert_eq!(seen, 18, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, [
-        "Transform", "Sun", "Air", "View", "Spawn", "Placed", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Emitter",
+        "Transform", "Sun", "Air", "View", "Spawn", "Placed", "Tour", "Wind", "WindZone", "Cloud", "ParticleZone", "Light", "Emitter",
         "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
@@ -469,7 +469,7 @@ fn a_field_a_kind_has_not_names_the_file_and_the_line() {
     let text = yard.replace("\"Sun\": (azimuth_deg: 220.0, elevation_deg: 28.0) }", "\"Sun\": (azimuth_deg: 220.0, elevation_deg: 28.0), \"Sun\": () }");
     assert!(open(&text).contains("the entity \"sun\" is given a Sun twice"));
     // (a kind nobody registered has whatever fields it is written with)
-    assert!(Scene::read(&scratch.file("yard.scene.ron", &yard.replace("intensity: 60.0", "anything: [1, 2]")), &reg, &Overrides::default()).is_ok());
+    assert!(Scene::read(&scratch.file("yard.scene.ron", &yard.replace("\"Light\":", "\"Extension\":").replace("intensity: 60.0", "anything: [1, 2]")), &reg, &Overrides::default()).is_ok());
 }
 
 /// One id defined in two layers is an error that names both files; a
@@ -541,9 +541,9 @@ fn the_scenes_world_is_its_rows() {
     assert_eq!(*scene.typed::<Sun>(scene.id("sun").unwrap()).unwrap(), Sun { azimuth_deg: 220.0, elevation_deg: 28.0, ..Sun::default() });
     assert!(scene.typed::<Emitter>(post).is_none());
     // ... and what the store says the lantern is made of, as files name kinds:
-    // its light is no component (it is kept as its row's text)
     let kinds: Vec<&str> = world.kinds_of(world.by_id(lantern).unwrap()).into_iter().filter_map(|name| scene.registry().part_of_type(name)).collect();
-    assert_eq!(kinds, ["Emitter", "Transform"]);
+    assert_eq!(kinds, ["Emitter", "Light", "Transform"]);
+    assert_eq!(scene.typed::<Light>(lantern).unwrap().radius_m, 12.0);
     assert_eq!(scene.get(&entity("lantern"), "Light").unwrap().text(), "(color: (1.0, 0.72, 0.38), intensity: 60.0, radius_m: 12.0)");
 
     // The lantern stands on its post: where it is, is the post's place
@@ -720,8 +720,8 @@ fn a_change_and_what_undoes_it_leave_nothing_behind() {
     assert!(text.contains("            \"Transform\": (at: (1.0, 2.0, 3.0)),\n            \"View\": (fov_deg: 60.0),\n            \"Spawn\": (),"), "{text}");
     let text = there_and_back(s, &file, part(entity("lantern"), "Light", None));
     assert!(text.contains("            \"Transform\": (at: (0.0, 3.1, 0.0)),\n            \"Emitter\": (effect: \"embers\"),"), "{text}");
-    let text = there_and_back(s, &file, part(entity("lantern"), "Light", Some("(lumens: 800)")));
-    assert!(text.contains("            \"Light\": (lumens: 800),\n            \"Emitter\""), "{text}");
+    let text = there_and_back(s, &file, part(entity("lantern"), "Light", Some("(intensity: 800.0)")));
+    assert!(text.contains("            \"Light\": (intensity: 800.0),\n            \"Emitter\""), "{text}");
     let text = there_and_back(s, &file, part(Target::Def("material".into(), "water".into()), "", Some("(id: 4, look: Clear(scatter: (0.1, 0.1, 0.1), absorb: (1.0, 1.0, 1.0), f0: 0.04))")));
     assert!(text.contains("\"water\": (id: 4, look: Clear(scatter: (0.1, 0.1, 0.1), absorb: (1.0, 1.0, 1.0), f0: 0.04)),"));
     // Rename, Reparent, SetOff.
@@ -801,7 +801,7 @@ fn a_change_to_what_another_layer_defines_is_laid_over_it() {
  entities: [
     (id: "start", name: "start", parts: { "Spawn": (), "View": () }),
     (id: "sun", name: "sun", parts: { "Sun": (azimuth_deg: 90.0, elevation_deg: 40.0) }),
-    (id: "stove", name: "a stove", parts: { "Transform": (at: (1.0, 2.0, 3.0)), "Emitter": (effect: "smoke", scale: 2.0), "Light": (a: 1, b: 2) }),
+    (id: "stove", name: "a stove", parts: { "Transform": (at: (1.0, 2.0, 3.0)), "Emitter": (effect: "smoke", scale: 2.0), "Extension": (a: 1, b: 2) }),
  ])"#;
     scratch.file("base.defs.ron", base);
     let file = scratch.file("s.scene.ron", "(\n    format: 1,\n    name: \"s\",\n    role: Scene,\n    layers: [\n        File(\"base.defs.ron\"),\n    ],\n)\n");
@@ -851,14 +851,14 @@ fn a_change_to_what_another_layer_defines_is_laid_over_it() {
     for (change, why) in [
         (Change::Remove(IdText("stove".into())), "base.defs.ron, which is not the layer being written"),
         (Change::Undefine { kind: "effect".into(), name: "smoke".into() }, "it is defined in"),
-        (part(entity("stove"), "Light", Some("(a: 5)")), "has to say every field it has (it leaves out \"b\")"),
+        (part(entity("stove"), "Extension", Some("(a: 5)")), "has to say every field it has (it leaves out \"b\")"),
         (part(Target::Def("recipe".into(), "bread".into()), "", Some("(flour: 4)")), "is given whole only in the layer that defines it"),
     ] {
         let e = said(scene.apply(change));
         assert!(e.contains(why), "{e}");
     }
-    scene.apply(part(entity("stove"), "Light", Some("(a: 5, b: 6, c: 7)"))).unwrap();
-    assert_eq!(scene.get(&entity("stove"), "Light").unwrap().text(), "(a: 5, b: 6, c: 7)");
+    scene.apply(part(entity("stove"), "Extension", Some("(a: 5, b: 6, c: 7)"))).unwrap();
+    assert_eq!(scene.get(&entity("stove"), "Extension").unwrap().text(), "(a: 5, b: 6, c: 7)");
     // the file kept by hand is as it was, whatever was done
     scene.save().unwrap();
     assert_eq!(scratch.read("base.defs.ron"), base);
@@ -878,8 +878,10 @@ fn the_yards_effects_are_its_rows() {
     assert_eq!(format!("{:?}", effects.emitters[0]), format!("{:?}", engine::Emitter::at(0, [515.0, 35.1, 507.0])));
     assert_eq!(scene.emitters(), &[Some(IdText("lantern".into()))]);
     assert_eq!((scene.effects_version(), scene.env_version()), (1, 1));
-    // (the lantern has no size of its own; a zone of rain would)
-    assert_eq!(scene.bounds("lantern"), None);
+    let (version, lamps) = scene.local_lights();
+    assert_eq!((version, lamps.len()), (1, 1));
+    assert_eq!((lamps[0].position, lamps[0].intensity), ([515.0, 35.1, 507.0], 60.0));
+    assert_eq!(scene.bounds("lantern"), Some(Bounds { lo: [503., 23.1, 495.], hi: [527., 47.1, 519.] }));
 }
 
 /// Effects and environment are made again when rows they are made of
@@ -894,42 +896,45 @@ fn effects_and_environment_follow_their_rows() {
     let versions = |scene: &Scene| (scene.effects_version(), scene.env_version());
     assert!(scene.drain().is_empty());
 
-    // a name, a second view moved, a part of a kind no build reads: nothing
+    // A rename and a second view moving have no lighting cost.
     scene.apply(Change::Rename { id: IdText("lantern".into()), name: "the lantern".into() }).unwrap();
     scene.apply(set(entity("gate.view"), "Transform", "at", "(400.0, 33.7, 512.0)")).unwrap();
-    scene.apply(set(entity("lantern"), "Light", "intensity", "5.0")).unwrap();
     assert_eq!((versions(&scene), scene.drain()), ((1, 1), vec![]));
+    scene.apply(set(entity("lantern"), "Light", "intensity", "5.0")).unwrap();
+    let (version, lamps) = scene.local_lights();
+    assert_eq!((version, lamps[0].intensity), (2, 5.0));
+    assert_eq!(scene.drain(), vec![Cost::Effects]);
     // the emitter: the effects
     scene.apply(set(entity("lantern"), "Emitter", "scale", "3.0")).unwrap();
-    assert_eq!((versions(&scene), scene.effects().emitters[0].scale, scene.drain()), ((2, 1), 3.0, vec![Cost::Effects]));
+    assert_eq!((versions(&scene), scene.effects().emitters[0].scale, scene.drain()), ((3, 1), 3.0, vec![Cost::Effects]));
     // the effect it emits
     scene.apply(set(Target::Def("effect".into(), "embers".into()), "", "rate", "48.0")).unwrap();
-    assert_eq!((versions(&scene), scene.effects().particle_effects[0].rate), ((3, 1), 48.0));
+    assert_eq!((versions(&scene), scene.effects().particle_effects[0].rate), ((4, 1), 48.0));
     // what the emitter stands on, moved: the emitter is somewhere else
     scene.apply(set(entity("post"), "Transform", "at", "(520.0, 32.0, 500.0)")).unwrap();
-    assert_eq!((versions(&scene), scene.effects().emitters[0].pos), ((4, 1), [520.0, 35.1, 500.0]));
+    assert_eq!((versions(&scene), scene.effects().emitters[0].pos), ((5, 1), [520.0, 35.1, 500.0]));
     // ... put out of use: it emits nothing
     let undo = scene.apply(Change::SetOff { target: entity("post"), off: true }).unwrap();
-    assert_eq!((versions(&scene), scene.effects().emitters.len(), scene.emitters().len()), ((5, 1), 0, 0));
+    assert_eq!((versions(&scene), scene.effects().emitters.len(), scene.emitters().len()), ((6, 1), 0, 0));
     scene.apply(undo).unwrap();
-    assert_eq!((versions(&scene), scene.effects().emitters.len()), ((6, 1), 1));
+    assert_eq!((versions(&scene), scene.effects().emitters.len()), ((7, 1), 1));
     assert_eq!(scene.drain(), vec![Cost::Effects, Cost::Boxes]);
     // the sun: the environment, and the clouds to be worked out again
     scene.apply(set(entity("sun"), "Sun", "azimuth_deg", "100.0")).unwrap();
     let direct = voxel_engine::atmosphere::Environment::with_sun_angles(100.0, 28.0);
-    assert_eq!((versions(&scene), scene.env().sun_dir.to_array().map(f32::to_bits)), ((7, 2), direct.sun_dir.to_array().map(f32::to_bits)));
+    assert_eq!((versions(&scene), scene.env().sun_dir.to_array().map(f32::to_bits)), ((8, 2), direct.sun_dir.to_array().map(f32::to_bits)));
     assert_eq!(scene.drain(), vec![Cost::CloudBake]);
     // the start view's exposure: the environment alone; where it stands: neither
     scene.apply(set(entity("start"), "View", "exposure", "1.5")).unwrap();
-    assert_eq!((versions(&scene), scene.env().exposure), ((7, 3), 1.5));
+    assert_eq!((versions(&scene), scene.env().exposure), ((8, 3), 1.5));
     scene.apply(set(entity("start"), "Transform", "at", "(1.0, 2.0, 3.0)")).unwrap();
-    assert_eq!((versions(&scene), scene.start().at), ((7, 3), [1.0, 2.0, 3.0]));
+    assert_eq!((versions(&scene), scene.start().at), ((8, 3), [1.0, 2.0, 3.0]));
     // air where there was none: the environment
     scene.apply(Change::Add(Record::new("air", "air").with(&crate::kinds::Air { haze: 0.0001, ..Default::default() }).unwrap())).unwrap();
-    assert_eq!((versions(&scene), scene.env().haze), ((7, 4), 0.0001));
+    assert_eq!((versions(&scene), scene.env().haze), ((8, 4), 0.0001));
     // the same value said again is no other environment
     scene.apply(set(entity("air"), "Air", "haze", "0.0001")).unwrap();
-    assert_eq!(versions(&scene), (7, 4));
+    assert_eq!(versions(&scene), (8, 4));
     assert!(scene.drain().is_empty());
 
     // What decides voxels, and what the simulation is made of: the scene
@@ -1279,11 +1284,12 @@ fn places_come_and_go() {
 fn notes_are_said_once() {
     let scratch = Scratch::new("notes");
     let scene = yard_in(&scratch);
-    assert_eq!(scene.notes(), &[Note("parts of kind \"Light\": not read by this build; kept as written".into())]);
+    assert!(scene.notes().is_empty(), "{:?}", scene.notes());
     // an emitter that names an effect there is not: said, and left out
     let file = scratch.file("yard.scene.ron", &yard_text().replace("(effect: \"embers\")", "(effect: \"ember\")"));
     let scene = Scene::read(&file, &Registry::core(), &Overrides::default()).unwrap();
-    assert!(scene.notes()[1].0.ends_with("the entity \"lantern\", its Emitter, names the effect \"ember\", and there is none - did you mean \"embers\"?"), "{:?}", scene.notes());
+    assert_eq!(scene.notes().len(), 1);
+    assert!(scene.notes()[0].0.ends_with("the entity \"lantern\", its Emitter, names the effect \"ember\", and there is none - did you mean \"embers\"?"), "{:?}", scene.notes());
     assert!(scene.effects().emitters.is_empty());
 }
 

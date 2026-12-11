@@ -224,6 +224,7 @@ pub fn run(gpu: Gpu, world: GpuWorld, live: Live, cfg: ViewerConfig, scene: voxe
         gap_on: true,
         gap_frames: 0,
         presented_before: false,
+        lamp_version: 0,
         all_cams: Vec::new(),
         present_calls: Vec::new(),
         last_submit: Instant::now(),
@@ -300,6 +301,7 @@ struct App {
     gap_on: bool,
     gap_frames: u64,
     presented_before: bool,
+    lamp_version: u64,
     all_cams: Vec<(voxel_engine::types::Camera, f32)>,
     /// What each call to present took, ms (the wait for the frame apart).
     present_calls: Vec<f32>,
@@ -676,6 +678,9 @@ impl App {
         );
         renderer.set_materials(gpu, &self.cfg.materials)?;
         renderer.set_environment(self.cfg.env);
+        let (version, lamps) = self.scene.local_lights();
+        renderer.set_local_lights(gpu, lamps)?;
+        self.lamp_version = version;
         renderer.set_effects(gpu, &self.cfg.effects)?;
         renderer.light_budget = self.cfg.light_budget;
         self.renderer = Some(renderer);
@@ -991,6 +996,11 @@ impl App {
         }
         if self.recent.len() > 12 {
             self.recent.pop_front();
+        }
+        let (version, lamps) = self.scene.local_lights();
+        if version != self.lamp_version {
+            self.renderer.as_mut().unwrap().set_local_lights(self.gpu.as_mut().unwrap(), lamps)?;
+            self.lamp_version = version;
         }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;

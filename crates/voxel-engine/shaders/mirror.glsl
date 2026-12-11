@@ -95,6 +95,9 @@ float mirrorDistMetres(uint code) {
 //   g: normal, octahedral 7 + 7 bits | sky reaching it << 14
 //      | mirrorDistCode << 22 | foliage << 31
 // `light`: its lighting texel's value (sun | sky << 16).
+// All four corners of the octahedral map encode -Z. Reserve one for
+// RGB9E5 radiance in the first word. Distance survives in either form.
+const uint MIRROR_RADIANCE = 0x3FFFu;
 uvec2 packMirror(vec3 albedo, vec3 n, uint light, float metres, bool foliage) {
     uvec3 a = uvec3(sqrt(clamp(albedo, 0.0, 1.0)) * 255.0 + 0.5);
     uint sun = min((light & 0xFFFFu) + 128u, 65535u) >> 8;
@@ -103,6 +106,7 @@ uvec2 packMirror(vec3 albedo, vec3 n, uint light, float metres, bool foliage) {
     vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0,
                                                            n.y >= 0.0 ? 1.0 : -1.0);
     uvec2 q = uvec2(clamp(e * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
+    if (all(equal(q, uvec2(127u)))) q = uvec2(0u);
     return uvec2(a.x | (a.y << 8) | (a.z << 16) | (sun << 24),
                  q.x | (q.y << 7) | (sky << 14) | (mirrorDistCode(metres) << 22)
                      | (foliage ? 1u << 31 : 0u));

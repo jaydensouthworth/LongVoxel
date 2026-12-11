@@ -12,6 +12,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "wind.glsl"
 #include "water.glsl"
 #include "mirror.glsl"
+#include "mirror_light.glsl"
 
 // the ray's depth: beside its G-buffer entry for a pattern ray, at its
 // pixel for one traced out of turn (trace.comp)
@@ -30,6 +31,7 @@ layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
 // ... and each pixel says when it was traced, and what it mirrors
 layout(binding = 24, r16f) uniform writeonly image2D stampImg;
 layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
+#include "local_light.glsl"
 struct MaterialDef {
     vec3 albedo;
     float variation;
@@ -50,27 +52,9 @@ ivec2 gAt; // where the trace pass left its G-buffer entry
 // `image` metres to the water. `at`: where it stands; `r`: the mirrored
 // ray.
 vec3 mirrorLit(uvec2 mg, vec3 at, vec3 r, float image) {
-    vec3 n = mirrorNormal(mg);
-    float sunVis = float(mg.x >> 24) * (1.0 / 255.0);
-    float skyVis = float((mg.y >> 14) & 255u) * (1.0 / 255.0);
-    if (pc.cloudN.x > 0.0) {
-        vec2 under = cloudShade(at);
-        sunVis *= under.x;
-        skyVis *= under.y;
-    }
-    float ndl = dot(n, pc.sun.xyz);
-    float diff;
-    if ((mg.y >> 31) != 0u) {
-        // (foliage: as in main)
-        diff = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) + 0.22 * max(-ndl, 0.0);
-        sunVis += (1.0 - sunVis) * 0.07;
-        skyVis += (1.0 - skyVis) * 0.22;
-    } else {
-        diff = max(ndl, 0.0);
-    }
-    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
-    vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
-    return aerialPerspective(mirrorAlbedo(mg) * light, r, image);
+    vec3 radiance = (mg.y & 0x3FFFu) == MIRROR_RADIANCE
+        ? localUnpack(mg.x) : mirrorAlbedo(mg) * mirrorDaylight(mg, at);
+    return aerialPerspective(radiance, r, image);
 }
 
 // Is the eye itself in transparent matter - under water? Then every ray
@@ -328,6 +312,9 @@ void main() {
         vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
+        if (pc.localLights.x > 0u && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u) {
+            light += localUnpack(lc[(g.b >> 2u) * 16u + 12u + (g.b & 3u)]);
+        }
         col = albedo * light;
         if (wet > 0.0) {
             // Wet: darker, its colour deeper, and with a film of water

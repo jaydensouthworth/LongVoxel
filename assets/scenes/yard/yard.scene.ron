@@ -20,9 +20,8 @@
 // role: "sheet-liquid" is what the liquid that lies in sheets is.
 //
 // entities: "post" is where the lantern's post is to stand (the post itself comes with placed models), and
-//   "lantern" rides it: a child's Transform is from where its parent is. Its "Light" is a kind no build
-//   reads yet - kept as written, listed, said once, written back untouched; it lights when local lights
-//   land. "gate.view" is a second place to look from.
+//   "lantern" rides it: a child's Transform is from where its parent is. Its Light has a warm colour
+//   and a 12 m radius. "gate.view" is a second place to look from.
 (
     format: 1,
     name: "yard",

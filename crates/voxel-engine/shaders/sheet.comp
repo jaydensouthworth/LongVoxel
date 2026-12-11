@@ -752,6 +752,7 @@ void main() {
                     uvec2 pv = lcValue(ps);
                     if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {
                         LC_X(slot) = pv.x;
+                        if (pc.localLights.x > 0u) LC_LOCAL(slot) = LC_LOCAL(ps);
                         LC_Y(slot) = (v.y & 0x00FFFF00u) | LC_SEEDED;
                         seeded = true;
                     }
@@ -760,8 +761,10 @@ void main() {
             float want = lcCoarseWant();
             if (((pix.x * 7u + pix.y * 13u + uint(pc.misc.x)) & 1023u) == 0u) want = 300.0;
             if (float(cnt) >= want) {
-                light = v.x;
-                settled = GBUF_LIGHT_INLINE;
+                if (pc.localLights.x == 0u) {
+                    light = v.x;
+                    settled = GBUF_LIGHT_INLINE;
+                }
             } else {
                 float cover = max((s / litF) * (s / litF) * exp2(-float(traceMode())), 1.0);
                 uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x5EE7u);

@@ -54,6 +54,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
     uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
     vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
+    uvec4 localLights; // BVH node count, light-cache generation
 } pc;
 
 const float VOXEL_M = 0.0625;

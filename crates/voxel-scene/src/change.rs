@@ -533,6 +533,9 @@ impl Scene {
     pub fn set<T: Part>(&mut self, id: Id, part: &T) -> Result<()> {
         let row = self.row_of(id).ok_or_else(|| anyhow!("the scene has no entity of the number {}", id.0))?;
         let fields = Fields::of(part)?;
+        if T::NAME == crate::effects::Light::NAME {
+            fields.to::<crate::effects::Light>()?.at([0.; 3]).validate()?;
+        }
         let name = self.stage.entities[row].id.0.clone();
         let had = self.stage.entities[row].parts.get(T::NAME).is_some();
         let live_was = self.stack.live.over.entities.get(&name).cloned();
