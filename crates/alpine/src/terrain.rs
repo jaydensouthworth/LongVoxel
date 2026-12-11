@@ -308,6 +308,7 @@ const H_CLASS_STEP: f64 = 1.5;
 const H_CLASSES: usize = 15;
 /// Shapes per species and height class.
 const VARIANTS: usize = 4;
+pub(crate) const TREE_MODEL_COUNT: usize = 3 * H_CLASSES * VARIANTS;
 
 /// One instance block of a tree model.
 struct ModelBlock {
@@ -756,6 +757,13 @@ fn model_index(kind: u8, hidx: usize, var: usize) -> usize {
     (kind as usize * H_CLASSES + hidx) * VARIANTS + var
 }
 
+pub(crate) fn tree_model_name(i: usize) -> String {
+    let species = ["spruce", "larch", "arolla"][i / (H_CLASSES * VARIANTS)];
+    let height = i / VARIANTS % H_CLASSES;
+    let variant = char::from(b'a' + (i % VARIANTS) as u8);
+    format!("{species}/{height:02}/{variant}")
+}
+
 /// The forest's tree models, as the engine takes models.
 pub fn tree_prefabs() -> Vec<std::sync::Arc<dyn voxel_engine::source::Prefab>> {
     tree_models().iter().map(|m| m.clone() as std::sync::Arc<dyn voxel_engine::source::Prefab>).collect()
@@ -767,7 +775,7 @@ fn tree_models() -> &'static [std::sync::Arc<TreeModel>] {
     MODELS.get_or_init(|| {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
-        let models: Vec<_> = (0..3 * H_CLASSES * VARIANTS)
+        let models: Vec<_> = (0..TREE_MODEL_COUNT)
             .into_par_iter()
             .map(|i| {
                 let (kind, rest) = (i / (H_CLASSES * VARIANTS), i % (H_CLASSES * VARIANTS));

@@ -3221,7 +3221,7 @@ fn main() -> Result<()> {
     // one and `--no-far` does not say otherwise. (For the alpine scene
     // the stack is its ground with everything that stands on it placed
     // through the engine's placement layer - or, by `--scene-forest` and
-    // `--no-placed`, as its own source draws it: alpine_content.rs.)
+    // `--no-placed`, as the terrain generator draws it.)
     let t_world = std::time::Instant::now();
     let built = scene.build_voxels(&OpenOptions {
         cache_dir: project.cache_dir.clone(),

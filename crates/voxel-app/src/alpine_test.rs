@@ -32,7 +32,7 @@ fn its_simulation_is_the_one_that_was_built_by_hand() {
     // scene_sim::build, as it was (the file it read: assets/physics.ron,
     // which is the copy compiled in) ...
     let (registry, edits) = (alpine::terrain::materials(), scene.voxels().unwrap());
-    let defs = PhysicsDefs::parse(voxel_sim::data::BUILTIN).unwrap();
+    let defs = PhysicsDefs::parse(alpine::SAMPLE_PHYSICS).unwrap();
     let mut was = defs.into_sim(&registry, edits.clone());
     let library_was = was.world.resource::<BodyLibrary>().clone();
     // ... and scene_sim::settling

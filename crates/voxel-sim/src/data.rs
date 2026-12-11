@@ -13,9 +13,6 @@ use std::sync::Arc;
 use voxel_engine::material::MaterialRegistry;
 use voxel_engine::source::VoxelSource;
 
-/// The file compiled in (the test scene's).
-pub const BUILTIN: &str = include_str!("../../../assets/physics.ron");
-
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhysicsDefs {
@@ -161,13 +158,12 @@ impl PhysicsDefs {
         Ok(ron::from_str(text)?)
     }
 
-    /// The file at `path`, or the one compiled in if there is none there
-    /// (one that is there and wrong is an error, not a fallback).
+    /// Read the requested definitions. Missing, unreadable, and malformed
+    /// files return an error that identifies the path.
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
-            Err(_) => Self::parse(BUILTIN),
-        }
+        use anyhow::Context;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading physics definitions {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parsing physics definitions {}", path.display()))
     }
 
     pub fn config(&self) -> PhysicsConfig {
