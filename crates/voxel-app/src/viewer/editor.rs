@@ -8,7 +8,7 @@ use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};
 use anyhow::{Context, Result};
 use ash::vk;
-use glam::{DVec3, EulerRot};
+use glam::{DVec2, DVec3, EulerRot};
 use std::sync::LazyLock;
 use voxel_engine::{
     gpu::{Buffer, Gpu},
@@ -18,7 +18,7 @@ use voxel_scene::{Bounds, Id, Scene, WorldTransform};
 
 const MAX_SCALE: f64 = 2.5;
 const WIDTH: u32 = 374;
-const HEIGHT: u32 = 224;
+const HEIGHT: u32 = 247;
 const MARK_PIXELS: usize = 1024;
 const SELECT_M: f64 = 512.0;
 const ACCENT: [u8; 3] = [255, 199, 107];
@@ -45,6 +45,7 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    tool: handles::Tool,
     handles: handles::Handles,
     drag: Option<handles::Drag>,
     history: commands::History,
@@ -162,12 +163,23 @@ struct Panel {
 }
 
 impl Panel {
-    fn draw(selected: Option<&Selected>, notice: Option<&str>, scale: f64, delta: DVec3) -> Self {
-        let height = if selected.is_some() {
-            if notice.is_some() {
-                HEIGHT
-            } else {
+    fn draw(
+        selected: Option<&Selected>,
+        notice: Option<&str>,
+        scale: f64,
+        drag: Option<handles::Drag>,
+        tool: handles::Tool,
+    ) -> Self {
+        let height = if let Some(model) = selected {
+            let selected_height = if model.body.is_some() {
                 HEIGHT - 23
+            } else {
+                HEIGHT
+            };
+            if notice.is_some() {
+                selected_height
+            } else {
+                selected_height - 23
             }
         } else if notice.is_some() {
             98
@@ -186,8 +198,7 @@ impl Panel {
         if let Some(s) = selected {
             img.text(15., 32., 23., &s.name, [245, 246, 242]);
             img.text(15., 61., 14., &s.text, [169, 182, 189]);
-            let mut t = s.transform;
-            t.at = (DVec3::from(t.at) + delta).to_array();
+            let t = drag.map_or(s.transform, |d| d.pose());
             let ang = t.rot.to_euler(EulerRot::XYZ);
             let r = [ang.0, ang.1, ang.2].map(f32::to_degrees);
             for (i, (label, value)) in [
@@ -208,16 +219,35 @@ impl Panel {
                 img.text(15., y, 15., label, [169, 182, 189]);
                 img.text(112., y, 15., value, [245, 246, 242]);
             }
+            if s.body.is_none() {
+                for (x, label, mode) in [
+                    (15., "W  Move", handles::Tool::Move),
+                    (115., "E  Rotate", handles::Tool::Rotate),
+                    (221., "R  Scale", handles::Tool::Scale),
+                ] {
+                    img.text(
+                        x,
+                        154.,
+                        15.,
+                        label,
+                        if mode == tool {
+                            ACCENT
+                        } else {
+                            [175, 192, 200]
+                        },
+                    );
+                }
+            }
+            let help = match tool {
+                handles::Tool::Move => "Drag X/Y/Z   Arrows X/Z   PgUp/Dn Y   Shift 1 m",
+                handles::Tool::Rotate => "Drag an axis in the direction shown on its grip.",
+                handles::Tool::Scale => "Drag S out or in to resize around the pivot.",
+            };
+            let help_y = if s.body.is_some() { 159. } else { 179. };
+            img.text(15., help_y, 14., help, [200, 210, 215]);
             img.text(
                 15.,
-                159.,
-                14.,
-                "Drag X/Y/Z   Arrows X/Z   PgUp/Dn Y   Shift 1 m",
-                [200, 210, 215],
-            );
-            img.text(
-                15.,
-                178.,
+                help_y + 19.,
                 14.,
                 "Ctrl+S save   Ctrl+Z undo   Ctrl+Y / Ctrl+Shift+Z redo",
                 [200, 210, 215],
@@ -235,6 +265,26 @@ impl Panel {
             img.text(15., height as f32 - 23., 14., text, ACCENT);
         }
         img
+    }
+
+    /// A double-ended stroke beside the axis letter shows the projected drag direction.
+    fn direction(&mut self, direction: DVec2) {
+        let side = f64::from(self.size[0]);
+        let center = DVec2::new(side * 0.63, side * 0.67);
+        let tangent = direction.perp();
+        for y in 0..self.size[1] {
+            for x in 0..self.size[0] {
+                let from = DVec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5) - center;
+                let along = from.dot(direction).abs() / self.scale;
+                let across = from.dot(tangent).abs() / self.scale;
+                if along <= 4.5
+                    && (across <= 0.65 || (along >= 2. && (across - (4.5 - along)).abs() <= 0.75))
+                {
+                    let i = (y * self.size[0] + x) as usize * 4;
+                    self.rgba[i..i + 3].copy_from_slice(&[18, 26, 32]);
+                }
+            }
+        }
     }
 
     fn text(&mut self, x: f32, y: f32, px: f32, txt: &str, color: [u8; 3]) {
@@ -414,7 +464,8 @@ impl Editor {
                     self.selected.as_ref(),
                     self.notice.as_deref(),
                     scale,
-                    self.drag.map_or(DVec3::ZERO, |drag| drag.delta),
+                    self.drag,
+                    self.tool(),
                 )
             });
             self.revision = self.revision.wrapping_add(1);
@@ -503,6 +554,7 @@ impl Editor {
         let grip_side = handles::tile_size(panel.scale);
         let grip_bytes = (grip_side * grip_side * 4) as usize;
         let grip_offset = panel.rgba.len() + MARK_PIXELS * 4;
+        let tool = self.tool();
         let (buf, version) = &mut self.slots[slot];
         let mark_offset = panel.rgba.len();
         anyhow::ensure!(
@@ -530,13 +582,34 @@ impl Editor {
                 pixel.copy_from_slice(&mark);
             }
             for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
-                let [r, g, b] = handles::COLORS[axis];
+                let [r, g, b] = if tool == handles::Tool::Scale {
+                    [212, 174, 247]
+                } else {
+                    handles::COLORS[axis]
+                };
                 let mut label = Panel {
                     rgba: [r, g, b, 255].repeat(grip_bytes / 4),
                     size: [grip_side; 2],
                     scale: panel.scale,
                 };
-                label.text(3., 0., 16., name, [18, 26, 32]);
+                if tool == handles::Tool::Move {
+                    label.text(3., 0., 16., name, [18, 26, 32]);
+                } else {
+                    label.text(
+                        1.,
+                        -1.,
+                        13.,
+                        if tool == handles::Tool::Scale {
+                            "S"
+                        } else {
+                            name
+                        },
+                        [18, 26, 32],
+                    );
+                    if let Some(grip) = grips[axis] {
+                        label.direction(grip.screen_direction);
+                    }
+                }
                 let start = grip_offset + axis * grip_bytes;
                 for (to, from) in dest[start..start + grip_bytes]
                     .chunks_exact_mut(4)
@@ -577,13 +650,9 @@ impl Editor {
         let bounds = if let Some(palette) = &self.palette {
             palette.bounds()
         } else {
-            self.selected.as_ref().map(|s| {
-                let d = self.drag.map_or(DVec3::ZERO, |drag| drag.delta);
-                Bounds {
-                    lo: (DVec3::from(s.bounds.lo) + d).into(),
-                    hi: (DVec3::from(s.bounds.hi) + d).into(),
-                }
-            })
+            self.selected
+                .as_ref()
+                .and_then(|s| self.drag.map_or(Some(s.bounds), |d| d.bounds(s.bounds)))
         };
         if let Some(rect) = bounds.and_then(|b| screen_bounds(camera, view, b)) {
             let line = ((2. * panel.scale).round() as u32).max(1);

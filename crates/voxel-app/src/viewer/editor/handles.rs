@@ -1,9 +1,18 @@
-//! Screen-space grips on the world axes. A drag previews a translation until release.
+//! Picking, preview and release for the viewport transform controls.
 use super::{area, ray, Camera, Editor, Live, Rect, Scene};
 use anyhow::Result;
 use ash::vk;
-use glam::{DVec2, DVec3};
-use voxel_scene::{Bounds, Id};
+use glam::{DVec2, DVec3, Quat, Vec3};
+use voxel_engine::source::PrefabGrid;
+use voxel_scene::{Bounds, Id, WorldTransform};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tool {
+    #[default]
+    Move,
+    Rotate,
+    Scale,
+}
 
 pub(super) const COLORS: [[u8; 3]; 3] = [[255, 146, 126], [138, 219, 152], [129, 189, 255]];
 pub(super) fn tile_size(scale: f64) -> u32 {
@@ -75,9 +84,10 @@ pub(super) struct Grip {
     pub axis: usize,
     at: DVec3,
     direction: DVec3,
-    screen_direction: DVec2,
+    pub(super) screen_direction: DVec2,
     pixel: DVec2,
     pub rect: Rect,
+    pixels_per_unit: f64,
 }
 
 fn tile(pixel: DVec2, size: u32, view: Rect, panel: Rect) -> Option<Rect> {
@@ -119,12 +129,106 @@ impl Grip {
         let at = face + direction * t;
         let rect = tile(pixel, tile_size(scale), view.rect, panel)?;
         Some(Self {
+            pixels_per_unit: 1.,
             axis,
             at,
             direction,
             screen_direction,
             pixel,
             rect,
+        })
+    }
+
+    // Put the rotation grip on a world-space circle about the authored pivot.
+    // Prefer a position whose positive rotation projects to a long, unambiguous tangent.
+    fn rotation(
+        axis: usize,
+        pivot: DVec3,
+        bounds: Bounds,
+        view: View,
+        panel: Rect,
+        scale: f64,
+        taken: &[Option<Grip>; 3],
+        scene: &Scene,
+        live: Option<&Live>,
+    ) -> Result<Option<Self>> {
+        let direction = DVec3::AXES[axis];
+        let u = DVec3::AXES[(axis + 1) % 3];
+        let v = direction.cross(u);
+        let depth = view.components(pivot - view.pos).z;
+        if depth <= 0.01 {
+            return Ok(None);
+        }
+        let world_per_pixel =
+            2. * depth * f64::from(view.fov_y * 0.5).tan() / f64::from(view.rect.h);
+        let half = (DVec3::from(bounds.lo) - pivot)
+            .abs()
+            .max((DVec3::from(bounds.hi) - pivot).abs());
+        let radius = half.dot(u).hypot(half.dot(v)) + world_per_pixel * 25. * scale;
+        let mut candidates = Vec::with_capacity(12);
+        for i in 0..12 {
+            let theta = (i as f64) * std::f64::consts::TAU / 12.;
+            let radial = radius * (u * theta.cos() + v * theta.sin());
+            let at = pivot + radial;
+            let Some(pixel) = view.project(at) else {
+                continue;
+            };
+            let Some(rect) = tile(pixel, tile_size(scale), view.rect, panel) else {
+                continue;
+            };
+            if taken.iter().flatten().any(|g| g.rect.overlaps(rect)) {
+                continue;
+            }
+            let tangent = direction.cross(radial);
+            let Some(a) = view.project(at - 0.001 * tangent) else {
+                continue;
+            };
+            let Some(b) = view.project(at + 0.001 * tangent) else {
+                continue;
+            };
+            let derivative = (b - a) * 500.;
+            let pixels_per_unit = derivative.length();
+            if pixels_per_unit < 8. * scale {
+                continue;
+            }
+            candidates.push(Self {
+                axis,
+                at,
+                direction,
+                pixel,
+                screen_direction: derivative / pixels_per_unit,
+                rect,
+                pixels_per_unit,
+            });
+        }
+        candidates.sort_by(|a, b| b.pixels_per_unit.total_cmp(&a.pixels_per_unit));
+        for grip in candidates {
+            if grip.visible(scene, live, view.pos)? {
+                return Ok(Some(grip));
+            }
+        }
+        Ok(None)
+    }
+
+    fn scale(bounds: Bounds, view: View, panel: Rect, scale: f64) -> Option<Self> {
+        let rect = super::screen_bounds(&view.camera(), view.rect, bounds)?;
+        let pixel = DVec2::new(
+            f64::from(rect.x) + f64::from(rect.w) + 17. * scale,
+            f64::from(rect.y) - 17. * scale,
+        );
+        let rect = tile(pixel, tile_size(scale), view.rect, panel)?;
+        let direction = ray(&view.camera(), view.rect, pixel.into())?;
+        let center = (DVec3::from(bounds.lo) + DVec3::from(bounds.hi)) * 0.5;
+        let forward = view.camera().basis().z_axis.as_dvec3();
+        let at = view.pos + direction * ((center - view.pos).dot(forward) / direction.dot(forward));
+        Some(Self {
+            axis: 0,
+            at,
+            direction,
+            pixel,
+            screen_direction: DVec2::new(1., -1.).normalize(),
+            rect,
+            pixels_per_unit: 96. * scale,
         })
     }
 
@@ -135,6 +239,8 @@ impl Grip {
             return Ok(false);
         }
         let dir = offset / reach;
+        // A grip exactly on a supporting floor is visible up to that point.
+        let reach = (reach - 1e-6).max(0.);
         if live
             .and_then(|l| l.pick_editor_body(eye, dir, reach))
             .is_some()
@@ -156,6 +262,8 @@ struct LayoutKey {
     scale: f64,
     voxels: u64,
     snapshot: usize,
+    tool: Tool,
+    pivot: DVec3,
 }
 
 #[derive(Default)]
@@ -171,9 +279,62 @@ pub(super) struct Drag {
     pressed: DVec2,
     id: Id,
     pub delta: DVec3,
+    tool: Tool,
+    amount: f64,
+    initial: WorldTransform,
+    source: Option<PrefabGrid>,
+    voxel_m: f64,
+}
+
+impl Drag {
+    pub(super) fn pose(self) -> WorldTransform {
+        let mut pose = self.initial;
+        match self.tool {
+            Tool::Move => pose.at = (DVec3::from(pose.at) + self.delta).into(),
+            Tool::Rotate => {
+                pose.rot = (Quat::from_axis_angle(Vec3::AXES[self.grip.axis], self.amount as f32)
+                    * pose.rot)
+                    .normalize()
+            }
+            Tool::Scale => pose.scale *= self.amount.exp2() as f32,
+        }
+        pose
+    }
+    pub(super) fn bounds(self, old: Bounds) -> Option<Bounds> {
+        if self.tool == Tool::Move {
+            return Some(Bounds {
+                lo: (DVec3::from(old.lo) + self.delta).into(),
+                hi: (DVec3::from(old.hi) + self.delta).into(),
+            });
+        }
+        let pose = self.pose();
+        let anchor = DVec3::from(pose.at) / self.voxel_m;
+        let phase = anchor.to_array().map(|a| a.rem_euclid(1.) % 1.);
+        let grid = self.source?.transformed(pose.rot, pose.scale, phase).ok()?;
+        let lo = (anchor - DVec3::from(grid.pivot) + DVec3::splat(0.5)).floor();
+        Some(Bounds {
+            lo: (lo * self.voxel_m).into(),
+            hi: ((lo + DVec3::from(grid.size.map(f64::from))) * self.voxel_m).into(),
+        })
+    }
 }
 
 impl Editor {
+    pub(super) fn set_tool(&mut self, tool: Tool) {
+        if self.drag.is_none() && self.selected.as_ref().is_some_and(|s| s.body.is_none()) {
+            self.tool = tool;
+            self.invalidate_handles();
+            self.status(None);
+        }
+    }
+    pub(super) fn tool(&self) -> Tool {
+        if self.selected.as_ref().is_some_and(|s| s.body.is_none()) {
+            self.tool
+        } else {
+            Tool::Move
+        }
+    }
+
     pub fn invalidate_handles(&mut self) {
         self.handles.key = None;
         if let Some(palette) = &mut self.palette {
@@ -204,19 +365,37 @@ impl Editor {
             panel: panel.rect(view.rect),
             voxels: scene.voxels()?.revision(),
             snapshot: live.map_or(0, Live::editor_snapshot_id),
+            tool: self.tool(),
+            pivot: selected.transform.at.into(),
         };
         if self.handles.key == Some(key) {
             return Ok(());
         }
         let mut grips: [Option<Grip>; 3] = [None; 3];
         for axis in 0..3 {
-            if let Some(grip) = Grip::for_axis(axis, key.bounds, view, key.panel, key.scale) {
+            let candidate = match key.tool {
+                Tool::Move => Grip::for_axis(axis, key.bounds, view, key.panel, key.scale),
+                Tool::Rotate => {
+                    grips[axis] = Grip::rotation(
+                        axis, key.pivot, key.bounds, view, key.panel, key.scale, &grips, scene,
+                        live,
+                    )?;
+                    continue;
+                }
+                Tool::Scale if axis == 0 => Grip::scale(key.bounds, view, key.panel, key.scale),
+                Tool::Scale => None,
+            };
+            if let Some(grip) = candidate {
                 if !grips.iter().flatten().any(|g| g.rect.overlaps(grip.rect))
                     && grip.visible(scene, live, view.pos)?
                 {
                     grips[axis] = Some(grip);
                 }
             }
+        }
+        if key.tool != Tool::Move {
+            // The tile contains the gesture direction, which depends on the camera and pivot.
+            self.revision = self.revision.wrapping_add(1);
         }
         self.handles = Handles {
             key: Some(key),
@@ -258,6 +437,15 @@ impl Editor {
             pressed: DVec2::from(pos),
             id,
             delta: DVec3::ZERO,
+            tool: self.tool(),
+            initial: self.selected.as_ref().unwrap().transform,
+            source: if self.tool() == Tool::Move {
+                None
+            } else {
+                scene.placed_model_grid(id)?
+            },
+            voxel_m: scene.frame().voxel_m,
+            amount: 0.,
         });
         self.status(None);
         Ok(true)
@@ -276,6 +464,18 @@ impl Editor {
         // Orthogonal screen motion has no effect. Invert perspective at the
         // resulting pixel rather than extrapolating metres from a pixel scale.
         let along = (DVec2::from(pos) - drag.pressed).dot(grip.screen_direction);
+        if drag.tool != Tool::Move {
+            let amount = if along.abs() < 0.5 {
+                0.
+            } else {
+                along / grip.pixels_per_unit
+            };
+            if drag.amount != amount {
+                drag.amount = amount;
+                self.picture = None;
+            }
+            return;
+        }
         let pixel = grip.pixel + grip.screen_direction * along;
         let distance = if along.abs() < 0.5 {
             0.
@@ -306,8 +506,15 @@ impl Editor {
             return Ok(false);
         };
         self.picture = None;
-        if self.selected_id() == Some(drag.id) && drag.delta != DVec3::ZERO {
+        if self.selected_id() != Some(drag.id) {
+            return Ok(false);
+        }
+        if drag.tool == Tool::Move && drag.delta != DVec3::ZERO {
             return self.translate_selection(scene, drag.delta);
+        }
+        if drag.tool != Tool::Move && drag.amount != 0. {
+            self.commit_pose(scene, drag.id, drag.tool, drag.pose())?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -318,11 +525,21 @@ impl Editor {
         };
         let mut grip = drag.grip;
         let mut grips = [None; 3];
-        if let Some(rect) = drag
-            .view
-            .project(grip.at + drag.delta)
-            .and_then(|p| tile(p, tile_size(scale), view, panel))
-        {
+        let pixel = match drag.tool {
+            Tool::Move => drag.view.project(grip.at + drag.delta),
+            Tool::Rotate => {
+                let pivot = DVec3::from(drag.initial.at);
+                drag.view.project(
+                    pivot
+                        + glam::DQuat::from_axis_angle(grip.direction, drag.amount)
+                            * (grip.at - pivot),
+                )
+            }
+            Tool::Scale => {
+                Some(grip.pixel + grip.screen_direction * (drag.amount * grip.pixels_per_unit))
+            }
+        };
+        if let Some(rect) = pixel.and_then(|p| tile(p, tile_size(scale), view, panel)) {
             grip.rect = rect;
             grips[grip.axis] = Some(grip);
         }
@@ -513,6 +730,139 @@ mod tests {
         live.frame(&camera, Pace::Clock, &mut picture, &mut |_, _| Ok(()))?;
         assert!(grip.visible(&scene, None, camera.pos)?);
         assert!(!grip.visible(&scene, Some(&live), camera.pos)?);
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_and_scale_an_import_at_signed_world_coordinates_with_a_transformed_parent(
+    ) -> Result<()> {
+        use voxel_scene::kinds::Transform;
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let base = project.scene("yard-import").canonicalize()?;
+        let file = std::env::temp_dir().join(format!(
+            "longvoxel-tool-test-{}.scene.ron",
+            std::process::id()
+        ));
+        let source = format!(
+            r#"(format:1,name:"transforms",role:Scene,layers:[File({base:?})],
+          entities:[(id:"rig",parts:{{"Transform":(at:(-500000.125,48.125,600000.25),rot:YawPitch(43.0,12.0),scale:1.25)}})],
+          over:(entities:{{"imported.arch":(parent:Some(Some("rig")),parts:{{"Transform":(at:(0.375,0.5,-0.625),rot:Yaw(-17.0),scale:0.8)}})}}))"#
+        );
+        for dpi in [0.8, 1.75] {
+            std::fs::write(&file, &source)?;
+            let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+            let mut scene = open()?;
+            let id = scene.id("imported.arch").unwrap();
+            let get = |s: &Scene, id: &str| s.stage().placed(s.stage().row(id).unwrap());
+            let initial = get(&scene, "imported.arch");
+            let parent = get(&scene, "rig");
+            let unrelated = get(&scene, "post");
+            let local = scene.typed::<Transform>(id).unwrap().clone();
+            let camera = Camera {
+                pos: DVec3::from(initial.at) + DVec3::new(-5., 2.5, -5.),
+                yaw: 45f32.to_radians(),
+                pitch: -14f32.to_radians(),
+                fov_y: 60f32.to_radians(),
+            };
+            let shown = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 150 },
+                extent: vk::Extent2D {
+                    width: 1600,
+                    height: 900,
+                },
+            };
+            let mut e = Editor::default();
+            e.toggle(true);
+            e.update_scale(dpi);
+            let find = |s: &Scene, e: &mut Editor| -> Result<()> {
+                let area = area(shown);
+                let bounds =
+                    super::super::screen_bounds(&camera, area, s.placed_bounds(id)?.unwrap())
+                        .unwrap();
+                for y in (bounds.y..bounds.end().1).step_by(4) {
+                    for x in (bounds.x..bounds.end().0).step_by(4) {
+                        let px = [x as f64, y as f64];
+                        let direction = ray(&camera, area, px).unwrap();
+                        if s.pick_placed(camera.pos.into(), direction.into(), 24.)?
+                            .is_some_and(|hit| hit.id == id)
+                        {
+                            e.move_pointer(px);
+                            e.click(s, None, &camera, shown)?;
+                            if e.selected_id() == Some(id) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                anyhow::bail!("could not pick the visible arch")
+            };
+            find(&scene, &mut e)?;
+            let ctrl = ModifiersState::CONTROL;
+            for (key, tool, amount) in [
+                (KeyCode::KeyE, Tool::Rotate, 0.49),
+                (KeyCode::KeyR, Tool::Scale, 1.5f64.log2()),
+            ] {
+                let before = get(&scene, "imported.arch");
+                e.key(&mut scene, key, ModifiersState::empty())?;
+                e.update_scale(dpi);
+                e.update_handles(&scene, None, &camera, shown)?;
+                let axis = if tool == Tool::Rotate { 1 } else { 0 };
+                let grip = e.handles.grips[axis].expect("visible transform grip");
+                let motion = grip.screen_direction * (amount * grip.pixels_per_unit);
+                for cancel in [true, false] {
+                    e.update_scale(dpi);
+                    e.move_pointer(grip.pixel.into());
+                    e.click(&scene, None, &camera, shown)?;
+                    assert!(e.drag.is_some());
+                    e.move_pointer((grip.pixel + motion * 0.3).into());
+                    e.move_pointer((grip.pixel + motion).into());
+                    let drag = e.drag.unwrap();
+                    let predicted = drag.bounds(e.selected.as_ref().unwrap().bounds).unwrap();
+                    let expected = drag.pose();
+                    assert_eq!(get(&scene, "imported.arch"), before);
+                    if cancel {
+                        assert!(e.cancel_drag());
+                        assert!(!e.release_drag(&mut scene)?);
+                        continue;
+                    }
+                    assert!(e.release_drag(&mut scene)?);
+                    let after = get(&scene, "imported.arch");
+                    assert_eq!(after.at, initial.at);
+                    assert!(after.rot.abs_diff_eq(expected.rot, 1e-5));
+                    assert!((after.scale - expected.scale).abs() < 1e-5);
+                    assert_eq!(Some(predicted), scene.placed_bounds(id)?);
+                    if tool == Tool::Rotate {
+                        assert!(after.rot.abs_diff_eq(
+                            (Quat::from_rotation_y(amount as f32) * before.rot).normalize(),
+                            1e-5
+                        ));
+                        assert_eq!(after.scale, before.scale);
+                    } else {
+                        assert!((after.scale - before.scale * 1.5).abs() < 1e-5);
+                        assert_eq!(after.rot, before.rot);
+                    }
+                    assert_eq!(scene.typed::<Transform>(id).unwrap().at, local.at);
+                    assert!(e.key(&mut scene, KeyCode::KeyZ, ctrl)?);
+                    assert_eq!(get(&scene, "imported.arch"), before);
+                    assert!(e.key(&mut scene, KeyCode::KeyY, ctrl)?);
+                    assert_eq!(get(&scene, "imported.arch"), after);
+                    assert_eq!(e.selected_id(), Some(id));
+                }
+            }
+            e.key(&mut scene, KeyCode::KeyS, ctrl)?;
+            let reopened = open()?;
+            assert_eq!(get(&reopened, "rig"), parent);
+            assert_eq!(get(&reopened, "post"), unrelated);
+            assert_eq!(
+                get(&reopened, "imported.arch"),
+                get(&scene, "imported.arch")
+            );
+            assert_eq!(reopened.id("imported.arch"), Some(id));
+            e.toggle(true);
+            e.update_scale(dpi);
+            find(&reopened, &mut e)?;
+        }
+        std::fs::remove_file(file)?;
         Ok(())
     }
 

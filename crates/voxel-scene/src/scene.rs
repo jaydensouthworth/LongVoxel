@@ -792,6 +792,11 @@ impl Scene {
         Ok(stops.into_iter().map(|(_, stop)| stop).collect())
     }
 
+    /// Original voxel grid of an authored placement, before its world rotation and scale.
+    pub fn placed_model_grid(&self, id: Id) -> Result<Option<voxel_engine::source::PrefabGrid>> {
+        Ok(self.near()?.hand.source_grid(id))
+    }
+
     /// Occupied placement grid bounds in absolute metres, including the rotated model's pivot.
     pub fn placed_bounds(&self, id: Id) -> Result<Option<Bounds>> {
         let voxel = self.world.voxel_m;
