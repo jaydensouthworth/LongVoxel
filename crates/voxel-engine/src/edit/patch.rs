@@ -63,7 +63,7 @@ impl EditLayer {
             if cover == Cover::None {
                 continue;
             }
-            let source = &self.chunks[&key];
+            let source = self.chunk(&key).unwrap();
             let mut chunk = PatchChunk {
                 origin,
                 rows: Vec::new(),

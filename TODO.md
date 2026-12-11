@@ -124,8 +124,12 @@ that go with how threads fall.
    restores the yard's authored bytes and packed voxel tree. Placed entities
    persist in scene RON. Authored voxel layers save shape records and sparse
    256 m region packs with independently compressed 16 m sub-blocks. Loading
-   resolves materials by name. Streaming edit regions within a memory budget,
-   game-state saves and the cost of structural changes to large layers remain open.
+   resolves materials by name and loads decoded clean pages within a configurable
+   byte budget. In a 64-site test with 16,384 mixed chunks, peak RSS fell
+   from 93,664 to 20,008 KiB. A trip from −204.8 km to +204.8 km and back
+   restored the near-tree geometry and materials. Version 1 still reads the
+   compressed archive on open. Disk paging of that data, game-state saves and
+   the cost of structural changes to large layers remain open.
    In a 100,000-row yard, moving a placed asset or a lantern on its parent now
    updates the affected bounds, picker and emitters. Across 1,000 drag steps,
    authored changes took 17.00 µs p99 and transient previews took 15.12 µs p99.
@@ -200,11 +204,18 @@ that go with how threads fall.
    Arrow keys and Page Up/Down move the selection along world axes by a
    voxel, or by a metre with Shift. The window test moved the yard post to
    (515.0625, 33, 507), saved it, then exercised undo and both redo shortcuts.
-   General HUD and debug drawing, interactive gizmos and the fullscreen
+   The mouse can drag an axis handle. The private-window test moved the post
+   by 0.2673 m along Y, then verified single-step undo, redo and cancellation.
+   Handle tests cover projection at 500 km, letterboxing, display scaling and
+   occlusion by a voxel, a placed model and a simulated body. General HUD
+   and debug drawing, rotation and scale handles and the fullscreen
    250 fps frame-time check with UI visible remain open.
 
 **Parallel work:** animated voxel and mesh characters, a character controller,
-gameplay collision queries, body reflections and mutual shadows, and audio.
+body reflections and mutual shadows, and audio. Gameplay can raycast the
+physics voxel cache by phase and material. The result includes the exact
+voxel, distance and entry faces. Tests check a shot through water, a patched
+solid in that water and restoration after collision-cache invalidation.
 Also pending are input mapping, a game loop outside the test viewer, voxel
 navigation and graphics settings.
 
@@ -230,6 +241,10 @@ navigation and graphics settings.
   On the integrated painted-material, emissive-light and inspector build
   (`6a6c072`), the full 12 s quarter-rate repeats measured 226 and 218 fps
   at the 1% low (4.43 and 4.58 ms wall clock). The inspector was closed.
+  The traversal and resolve changes (`cecb665`) lowered GPU p99 to 3.42
+  and 3.46 ms from 3.68 and 3.70 ms. Wall-clock 1% lows were 165 and
+  234 fps versus 225 and 225 in the interleaved controls. Post-fence
+  presentation reached 2.24 ms p99 in the 165 fps run. [Four-flight comparison](tools/measure/README.md#fullscreen-traversal-and-resolve-comparison).
 - **Sub-pixel LOD at speed.** 0.1% of pixels lag at 125 m/s, 4.9% at 214 m/s.
   The streamer generates about half of what 250-300 m/s near the ground
   needs. The forest LOD-ring fix is written and off (`place.rs`): it made

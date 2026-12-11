@@ -342,6 +342,17 @@ ivec2 within(ivec2 p, ivec2 hi, ivec2 period) {
 
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
+    if (traceMode() == 2) {
+        // Keep each quarter-rate phase together. With a 32x4 group the
+        // consecutive groups of 32 lanes handle the same phase of adjacent
+        // quads. Each pixel has one owner at any hardware subgroup width.
+        uint quadColumns = gl_WorkGroupSize.x / 2u;
+        uint groupQuads = quadColumns * (gl_WorkGroupSize.y / 2u);
+        uint i = gl_LocalInvocationIndex % groupQuads;
+        uint phase = gl_LocalInvocationIndex / groupQuads;
+        uvec2 local = 2u * uvec2(i % quadColumns, i / quadColumns) + uvec2(phase & 1u, phase >> 1u);
+        pix = gl_WorkGroupID.xy * gl_WorkGroupSize.xy + local;
+    }
     uvec2 resu = uvec2(pc.params.zw);
     if (pix.x >= resu.x || pix.y >= resu.y) return;
     vec2 res = vec2(resu);

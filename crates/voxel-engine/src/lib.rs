@@ -13,6 +13,7 @@ pub mod local_light;
 pub mod material;
 pub mod particles;
 pub mod place;
+pub mod ray;
 pub mod renderer;
 pub mod source;
 pub mod stream;

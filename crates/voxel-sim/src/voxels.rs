@@ -370,6 +370,22 @@ impl WorldVoxels {
         filled > 32
     }
 
+    /// Cast against the current physics voxels, including cached simulation
+    /// changes. Choose which occupied phases and materials can stop the ray.
+    /// The hit gives the exact voxel, entry face, distance in metres and material.
+    pub fn raycast(
+        &mut self,
+        origin: glam::DVec3,
+        direction: glam::DVec3,
+        reach_m: f64,
+        accepts: impl Fn(Phase, u8) -> bool,
+    ) -> anyhow::Result<Option<voxel_engine::ray::VoxelHit<u8>>> {
+        voxel_engine::ray::cast(origin, direction, reach_m, f64::from(crate::VOXEL_M), |cell| {
+            let (phase, material) = self.at(cell);
+            (phase != Phase::Nothing && accepts(phase, material)).then_some(material)
+        })
+    }
+
     /// What the voxel at `p` is to a body, and its material (nothing: 0).
     pub fn at(&mut self, p: [i64; 3]) -> (Phase, u8) {
         let key = p.map(|v| v.div_euclid(CHUNK));

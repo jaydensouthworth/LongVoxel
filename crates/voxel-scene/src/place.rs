@@ -79,7 +79,11 @@ pub struct Place {
 
 /// FNV-1a of a file's bytes.
 pub(crate) fn hash_of(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    hash_more(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+pub(crate) fn hash_more(previous: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(previous, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 #[derive(Deserialize)]

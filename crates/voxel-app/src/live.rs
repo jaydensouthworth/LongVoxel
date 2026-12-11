@@ -385,6 +385,11 @@ impl Live {
         Ok(())
     }
 
+    /// The paused snapshot used for picking. A new publication can change grip occlusion.
+    pub(crate) fn editor_snapshot_id(&self) -> usize {
+        self.editor_frame.as_ref().map_or(0, |(frame, _)| Arc::as_ptr(frame) as usize)
+    }
+
     pub fn pick_editor_body(
         &self,
         from: DVec3,
@@ -702,7 +707,7 @@ impl Live {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
     use voxel_engine::source::VoxelSource;
@@ -712,7 +717,7 @@ mod tests {
 
     /// What a test has for a renderer: it keeps what it is told.
     #[derive(Default)]
-    pub(super) struct Told {
+    pub(crate) struct Told {
         noted: Vec<([i64; 3], [i64; 3])>,
         asked: usize,
     }
@@ -733,7 +738,7 @@ mod tests {
 
     /// The yard, and a `Live` with a streamer over its tree - built here,
     /// coarsely, with no GPU and nothing of the cache.
-    fn yard(quiet_settle: bool) -> (Scene, Live, Camera) {
+    pub(crate) fn yard(quiet_settle: bool) -> (Scene, Live, Camera) {
         let project = Project::find(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let mut scene = Scene::read(&project.scene("yard"), &Registry::core(), &Overrides::default()).unwrap();
         // These fixtures measure just the bodies made by the dig.

@@ -419,43 +419,11 @@ impl crate::Scene {
         dir: [f64; 3],
         reach_m: f64,
     ) -> Result<Option<(f64, Option<PlacedHit>)>> {
-        let direction = glam::DVec3::from_array(dir)
-            .try_normalize()
-            .context("invalid picking direction")?
-            .to_array();
-        ensure!(
-            reach_m.is_finite() && reach_m >= 0. && from.iter().all(|v| v.is_finite()),
-            "invalid picking ray"
-        );
-        let voxel_m = self.stage().world()?.voxel_m;
-        let start = from.map(|m| m / voxel_m);
-        let reach = reach_m / voxel_m;
-        let in_grid = |v: f64| v >= i64::MIN as f64 && v < -(i64::MIN as f64);
-        ensure!((0..3).all(|a| in_grid(start[a]) && in_grid(start[a] + direction[a] * reach)), "ray exceeds voxel coordinates");
-        let mut voxel = start.map(|v| v.floor() as i64);
-        let mut step = [0; 3];
-        let mut next = [f64::INFINITY; 3];
-        for a in 0..3 {
-            if direction[a] > 0. {
-                step[a] = 1;
-                next[a] = (1. - start[a].rem_euclid(1.)) / direction[a];
-            } else if direction[a] < 0. {
-                step[a] = -1;
-                let fraction = start[a].rem_euclid(1.);
-                if fraction == 0. {
-                    voxel[a] = voxel[a].checked_sub(1).context("ray left voxel coordinates")?;
-                    next[a] = 1. / -direction[a];
-                } else {
-                    next[a] = fraction / -direction[a];
-                }
-            }
-        }
         let voxels = self.voxels()?;
         // Cache the current 4x4x4 block across consecutive fine voxel visits.
         let mut block = None;
         let mut mask = 0;
-        let mut distance = 0.;
-        loop {
+        let occupied = |voxel: [i64; 3]| {
             let low = voxel.map(|n| n.div_euclid(4) * 4);
             if block != Some(low) {
                 block = Some(low);
@@ -463,21 +431,10 @@ impl crate::Scene {
                 mask |= voxels.buried(low, 1, &mut [0; 64]);
             }
             let bit = voxel[0].rem_euclid(4) + 4 * voxel[1].rem_euclid(4) + 16 * voxel[2].rem_euclid(4);
-            if mask & (1 << bit) != 0 {
-                return Ok(Some((distance * voxel_m, self.pick_placed_at(voxel)?)));
-            }
-            let t = next.into_iter().fold(f64::INFINITY, f64::min);
-            if t > reach {
-                return Ok(None);
-            }
-            distance = t;
-            for a in 0..3 {
-                if next[a] == t {
-                    voxel[a] = voxel[a].checked_add(step[a]).context("ray left voxel coordinates")?;
-                    next[a] += direction[a].abs().recip();
-                }
-            }
-        }
+            (mask & (1 << bit) != 0).then_some(())
+        };
+        let hit = voxel_engine::ray::cast(from.into(), dir.into(), reach_m, self.stage().world()?.voxel_m, occupied)?;
+        hit.map(|hit| Ok((hit.distance_m, self.pick_placed_at(hit.voxel)?))).transpose()
     }
 }
 
