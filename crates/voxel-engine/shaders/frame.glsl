@@ -122,7 +122,16 @@ vec3 cameraRay(vec2 uv) {
 // nothing gained - 1.84 ms for 1.84. What it would take is carrying a
 // tile over from the frame it was last traced in, once, not frame by
 // frame. The prototype is in the stash of that date.)
+#ifdef RESOLVE_PASS
+// A fixed mode allows the compiler to drop the other reconstruction
+// patterns, including their neighbour lookups. A negative value shares
+// the ordinary uniform path for full and checkerboard resolution.
+layout(constant_id = 9) const int RESOLVE_MODE = -1;
+#endif
 int traceMode() {
+#ifdef RESOLVE_PASS
+    if (RESOLVE_MODE >= 0) return RESOLVE_MODE;
+#endif
     return int(pc.misc2.w + 0.5);
 }
 

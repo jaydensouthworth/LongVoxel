@@ -335,8 +335,8 @@ pub struct TraceRenderer {
     seen_read: [Buffer; 2],
     light_pipeline: vk::Pipeline,
     shade_pipeline: vk::Pipeline,
-    resolve_pipeline: vk::Pipeline,
-    resolve_body_pipeline: vk::Pipeline,
+    resolve_pipeline: [vk::Pipeline; 4],
+    resolve_body_pipeline: [vk::Pipeline; 4],
     query_pools: [vk::QueryPool; 2],
     hud_timed: [std::sync::atomic::AtomicBool; 2],
     initialized: bool,
@@ -878,10 +878,10 @@ impl TraceRenderer {
                 None,
             )?;
 
-            let make_pipeline = |gpu: &Gpu, spv: &[u8], wg: (u32, u32)| -> Result<vk::Pipeline> {
+            let specialize = |gpu: &Gpu, spv: &[u8], wg: (u32, u32), mode: i32| -> Result<vk::Pipeline> {
                 let module = gpu.create_shader_module(spv)?;
                 let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
-                let spec_data = [wg.0, wg.1, u32::from(material_pairs), rays.tiles];
+                let spec_data = [wg.0, wg.1, u32::from(material_pairs), rays.tiles, mode as u32];
                 let spec_entries = [
                     vk::SpecializationMapEntry::default()
                         .constant_id(0)
@@ -893,6 +893,7 @@ impl TraceRenderer {
                         .size(4),
                     vk::SpecializationMapEntry::default().constant_id(7).offset(8).size(4),
                     vk::SpecializationMapEntry::default().constant_id(8).offset(12).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(9).offset(16).size(4),
                 ];
                 let spec_info = vk::SpecializationInfo::default()
                     .map_entries(&spec_entries)
@@ -916,6 +917,7 @@ impl TraceRenderer {
                 Ok(p)
             };
             use crate::shaders;
+            let make_pipeline = |gpu: &Gpu, spv: &[u8], wg| specialize(gpu, spv, wg, -1);
             let pyr_pipeline = make_pipeline(gpu, shaders::DEPTHPYR, (8, 8))?;
             let beam_pipeline = make_pipeline(gpu, shaders::BEAM, (64, 1))?;
             let schedule_pipeline = make_pipeline(gpu, shaders::SCHEDULE, (128, 1))?;
@@ -929,8 +931,15 @@ impl TraceRenderer {
             let sheet_pipeline = make_pipeline(gpu, shaders::SHEET, (16, 8))?;
             let mirror_pipeline = make_pipeline(gpu, shaders::MIRROR, (64, 1))?;
             let shade_pipeline = make_pipeline(gpu, shaders::SHADE, (16, 8))?;
-            let resolve_body_pipeline = make_pipeline(gpu, shaders::RESOLVE_BODIES, RESOLVE_GROUP)?;
-            let resolve_pipeline = make_pipeline(gpu, shaders::RESOLVE, RESOLVE_GROUP)?;
+            // Prebuild all adaptive rates. No compilation or history
+            // reset when changing rate at runtime. Modes 0 and 1 share
+            // the original pipeline and read their rate from the frame.
+            let resolve_set = |spv: &[u8]| -> Result<_> {
+                let make = |mode| specialize(gpu, spv, RESOLVE_GROUP, mode);
+                Ok([make(-1)?, make(2)?, make(3)?, make(4)?])
+            };
+            let resolve_body_pipeline = resolve_set(shaders::RESOLVE_BODIES)?;
+            let resolve_pipeline = resolve_set(shaders::RESOLVE)?;
 
             let mut query_pools = [vk::QueryPool::null(); 2];
             for qp in &mut query_pools {
@@ -2309,7 +2318,8 @@ impl TraceRenderer {
                 d.cmd_dispatch(cb, self.width.div_ceil(16), self.height.div_ceil(8), 1);
                 compute_to_compute();
             }
-            let resolve = if reflecting.is_some() { self.resolve_body_pipeline } else { self.resolve_pipeline };
+            let rate = mode.saturating_sub(1) as usize;
+            let resolve = if reflecting.is_some() { self.resolve_body_pipeline[rate] } else { self.resolve_pipeline[rate] };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, resolve);
             d.cmd_dispatch(
                 cb,
@@ -2451,11 +2461,9 @@ impl TraceRenderer {
                 self.sheet_pipeline,
                 self.mirror_pipeline,
                 self.shade_pipeline,
-                self.resolve_pipeline,
-                self.resolve_body_pipeline,
                 self.holes_pipeline,
                 self.hold_pipeline,
-            ] {
+            ].into_iter().chain(self.resolve_pipeline).chain(self.resolve_body_pipeline) {
                 gpu.device.destroy_pipeline(p, None);
             }
             gpu.device
