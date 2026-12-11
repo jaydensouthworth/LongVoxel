@@ -106,3 +106,41 @@ was written for.)
   build, and a still of it (flat turf to the horizon); and its simulation,
   which is all its file's - twenty crates of its own oak let fall, and
   where they lie six seconds on (`yard_bodies.png`).
+
+## Alpine fullscreen frame-time profile
+
+On 2026-12-11, revision `783fcc6` ran the authored Alpine scene on an
+NVIDIA GeForce RTX 2080 SUPER. The compositor reported a 2560×1440 fullscreen
+window on DP-4 at 165 Hz. Vulkan used a five-image MAILBOX swapchain. Frame
+rates here count presented engine frames. The monitor refreshes at 165 Hz.
+
+Build the release viewer and run this from the repository root, changing
+the last flag for each trial in the order shown below. Streaming, effects
+and simulation used the scene defaults. Each trial used its own process
+and the existing world cache.
+
+```sh
+LV_MONITOR=2560x1440 ./target/release/voxel \
+  --scene assets/scenes/alpine/alpine.scene.ron --view --fullscreen \
+  --bench 12 --full-start --quarter
+```
+
+The first successful present starts a three-second warmup. Replacing the
+swapchain restarts the clock. The viewer then measures 12 seconds on its
+benchmark flight. The 1% low is the reciprocal of p99 wall-clock frame
+time. GPU p99 is measured independently by Vulkan timestamps.
+
+| Trial | Rays per frame | Measured frames | Seconds | Average fps | 1% low fps | Frame p99 ms | GPU p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Quarter | 3,207 | 12.007 | 267 | 222 | 4.508 | 3.693 |
+| 2 | Eighth | 4,093 | 12.002 | 341 | 274 | 3.652 | 2.867 |
+| 3 | Eighth | 4,083 | 12.003 | 340 | 272 | 3.671 | 2.870 |
+| 4 | Quarter | 3,193 | 12.001 | 266 | 216 | 4.627 | 3.711 |
+
+Averaged over the slowest 1% of GPU frames, ray tracing took
+2.658–2.727 ms at quarter rate and 1.802–1.836 ms at eighth rate.
+Resolve took 0.627–0.670 ms and 0.807–0.812 ms respectively. Both
+quarter-rate flights exceeded the 4.000 ms wall-clock budget for a 250 fps
+1% low. Both eighth-rate flights cleared it. This measures a single scene,
+flight and display configuration. Set `LV_DUMP_CLOCK`, `LV_DUMP_TIMES`
+and `LV_DUMP_PHASES` to distinct output filenames for raw samples.
