@@ -400,6 +400,11 @@ upload on the same device succeeded. [Startup behavior](docs/editor.md#starting-
   traversal variants lowered iteration counts but added 0.067 and 0.050 ms
   to matched median trace times, so both stayed out of the renderer.
   [Full-rate and quarter-rate comparison](tools/measure/README.md#full-rate-tracing-at-25601440).
+  On one 1440p frame, a hardware query using 4 m boxes cost 0.635 ms
+  above its device-local control. Replaying those bounds with the voxel
+  tree in host memory saved 0.048 ms and reduced traversal from 22.8 to
+  22.5 iterations per ray. An offline reference starting 1 m before the
+  known hit took 11.4 iterations. [Matched ray replay](tools/measure/README.md#replaying-subtree-bounds-in-the-actual-primary-walk).
   Aligned 16-byte node
   reads brought the fixed-quarter native Alpine Play 1% lows to 237.69
   and 246.50 fps. The controls measured 225.74 and 237.22 fps. GPU-pass
