@@ -652,6 +652,63 @@ and 2.290 ms. Present and submit also took at least 0.5 ms combined in
 second's 24. Two off-phase present calls crossed 1.5 ms in the first
 candidate and one in the last control. All four trials are included.
 
+### Full-rate tracing at 2560×1440
+
+On the RTX 2080 SUPER, `--no-cb` traces one primary ray per output pixel.
+The 100-frame statistics run reported 3,686,400 pattern rays and zero hole
+rays per frame. At the same output dimensions, `--quarter` traced 921,600
+pattern rays and another 5,212 rays for holes. Full-rate pattern rays took
+24.3 traversal iterations on average and quarter-rate rays took 27.1.
+The counts came from separate `--debug 2 --no-stream` runs on the flight
+path. The timed runs kept ordinary shading, effects, simulation and world
+streaming active.
+
+| Alpine flight in run order | Trace p50 ms | Trace p99 ms | GPU passes p99 ms | Headless wall p99 ms | Headless wall 1% low fps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Quarter | 1.710 | 1.928 | 3.106 | 4.428 | 225.84 |
+| Full | 4.858 | 5.498 | 7.307 | 8.459 | 118.22 |
+| Full | 4.888 | 5.647 | 7.362 | 8.199 | 121.96 |
+| Quarter | 1.715 | 1.942 | 3.118 | 4.336 | 230.64 |
+
+Each row covers the last 3,880 of 4,200 frames, using the viewer's
+percentile index. All four flights ended at the same position and camera
+angles. Primary tracing alone exceeded 4 ms in all 7,760 measured full-rate
+frames and consumed 75% of the median GPU frame.
+At p99 the full-rate scheduler cost 0.405–0.406 ms, shading cost
+0.480–0.483 ms, and resolve cost 0.490–0.492 ms. Halving each measured
+frame's trace time while holding its other passes fixed projects a GPU
+p99 of 4.524 and 4.544 ms. To reach 4.000 ms on GPU passes alone would
+require a 2.45× and 2.48× trace speedup under that assumption.
+
+The following command uses a release build from the checkout under test.
+All 29 modules in the measured release matched `6fa7b00`. Its SHA-256
+after `strip --strip-debug` was
+`43cd84961ba6237fd7e56b75ee2d2040a54466590701f84df68292396efc3906`.
+
+```bash
+out=$(mktemp -d)
+bin=./target/release/voxel
+python3 tools/measure/verify_shaders.py "$bin"
+scene=(--scene assets/scenes/alpine/alpine.scene.ron --width 2560 --height 1440
+       --full-start --path bench:40@300)
+for tag in quarter1 full1 full2 quarter2; do
+    case "$tag" in full*) rate=--no-cb ;; quarter*) rate=--quarter ;; esac
+    LV_FRAME_TIMES="$out/$tag.csv" "$bin" "${scene[@]}" "$rate" --frames 4200 \
+        --out "$out/$tag.png" >"$out/$tag.log" 2>&1
+done
+python3 - "$out" <<'PYTHON'
+import csv, sys
+from pathlib import Path
+for label in ("quarter1", "full1", "full2", "quarter2"):
+    with (Path(sys.argv[1]) / f"{label}.csv").open() as f:
+        rows = list(csv.DictReader(f))[320:]
+    def p99(field):
+        return sorted(float(row[field]) for row in rows)[int(0.99 * len(rows))]
+    print(label, "trace/GPU/wall p99 ms", p99("trace"), p99("total"), p99("wall_ms"),
+          "wall 1% low fps", round(1000 / p99("wall_ms"), 2))
+PYTHON
+```
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
