@@ -688,6 +688,34 @@ mod tests {
         assert_eq!(editor.selected_id(), scene.id("start"));
         assert_eq!(field(&editor, "fov_deg"), "60.0");
         editor.select_row(&scene, None, scene.stage().row("lamp").unwrap())?;
+        let stable_lamp = editor.selected_id();
+        let undo_parent = scene.apply(Change::Reparent {
+            id: IdText("lamp".into()),
+            parent: Some(IdText("post".into())),
+        })?;
+        scene.apply(Change::Rename {
+            id: IdText("lamp".into()),
+            name: "Moved lamp".into(),
+        })?;
+        editor.refresh(&scene, None)?;
+        assert_eq!(editor.selected_id(), stable_lamp);
+        assert_eq!(editor.selected.as_ref().unwrap().name, "Moved lamp");
+        assert!(editor.browser.as_ref().unwrap().source.contains("post"));
+        editor.toggle_list(&scene);
+        assert_eq!(
+            editor.browser.as_ref().unwrap().heading,
+            "Up   /   lantern post"
+        );
+        scene.apply(undo_parent)?;
+        editor.refresh(&scene, None)?;
+        assert!(editor
+            .browser
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .all(|r| r.value != "lamp"));
+        editor.select_row(&scene, None, scene.stage().row("lamp").unwrap())?;
         scene.apply(Change::Remove(IdText("lamp".into())))?;
         editor.refresh(&scene, None)?;
         assert!(editor.selected_id().is_none() && editor.browser.is_none());

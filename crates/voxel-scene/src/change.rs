@@ -253,10 +253,7 @@ impl Scene {
             }
             _ => self.stack.target(),
         };
-        if let Some(done) = self.apply_transform(&change, layer)? {
-            self.inspection_revision = self.inspection_revision.wrapping_add(1);
-            return Ok(done);
-        }
+        if let Some(done) = self.apply_transform(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);
         let (was, live_was) = (self.stack.layers().get(layer).context("no such layer")?.clone(), self.stack.live.clone());
         let done = self.put(&change, layer).and_then(|()| self.restage());
