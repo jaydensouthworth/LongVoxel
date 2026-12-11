@@ -433,6 +433,70 @@ env -u DISPLAY -u WAYLAND_DISPLAY gamescope --backend headless --expose-wayland 
   --fullscreen --edit --bench 12 --full-start --quarter > /tmp/alpine-private.log 2>&1
 ```
 
+### Reusing the completed frame fence for presentation
+
+The usual five-image swapchain finishes the image's layout transition, signals
+its render fence and waits for that fence on the host before presenting the
+image. Commit `4a1991c` omits the redundant render-complete semaphore signal
+and wait on this path. Acquisition still waits on its semaphore on the GPU.
+Immediate presentation and `LV_NO_AWAKE=1` keep the per-image render-complete
+semaphores. Vulkan makes previously available image writes visible to the
+presentation engine. [Vulkan presentation semantics](https://docs.vulkan.org/refpages/latest/refpages/source/vkQueuePresentKHR.html).
+
+The private Gamescope command above was run with release builds from
+`1f10b96` and `4a1991c`, on the same RTX 2080 SUPER with NVIDIA 595.71.05.
+Each executable matched all 27 shader modules from its checkout. Each row
+uses the measured frame clock and verifies the presented draw ID and the GPU
+timestamp's draw ID.
+
+| Alpine inspector, 2560×1440 | Frames | Average fps | 1% low fps | Wall p99 ms | GPU passes p99 ms | Periodic stalls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 3,648 | 303.8 | 227.8 | 4.3892 | 3.078 | 11 |
+| Candidate 1 | 3,675 | 306.2 | 264.1 | 3.7865 | 3.083 | 7 |
+| Candidate 2 | 3,678 | 306.4 | 278.7 | 3.5881 | 3.079 | 7 |
+| Control 2 | 3,656 | 304.6 | 235.2 | 4.2520 | 3.088 | 11 |
+
+Count a slot when its presentation or submission takes at least 1.5 ms,
+allowing one draw on either side. In both controls the events landed every
+341 draws. In the candidates they landed every 512 draws. Thirteen of the
+fourteen candidate stalls occurred in presentation, and one occurred in
+submission one draw earlier. There were also 11 and three off-slot calls
+over the threshold in the controls and zero in the candidates. Other frame
+costs varied across trials. These measurements use a private Wayland output;
+desktop Play and inspector need their own frame-rate results.
+
+The 384×216 yard control used the same command with the smaller internal and
+output sizes, the yard scene, `--no-stream --no-sim --no-effects` and four
+measured seconds. In 19,907 control frames all 59 slow calls were spaced exactly 341 draws apart. In 19,847 candidate frames all 38 were spaced exactly 512 draws apart. The median call at those positions took 1.598 and 1.842 ms respectively.
+
+A diagnostic put presentation on another graphics queue of the same family,
+after submitting the next frame. All 33 slow yard calls split into one
+presentation every 512 draws and one submission every 1,024. In a 1440p Alpine
+pair the median time in the GPU passes rose from 2.78 to 3.06 ms with the
+second queue. Using a host fence for acquisition still produced a slow call
+every 512 draws. The released implementation keeps one graphics queue and
+the acquisition semaphore.
+
+On the original single-queue yard control, application-thread instruction
+pointers were sampled every 100 µs and aligned with the clocks of 56
+periodic stalls. Of 1,195 samples in those intervals, 1,120 were inside
+`libnvidia-eglcore.so.595.71.05`. Median thread CPU time between the first
+and last sample in each interval was 1.996 ms, against 2.005 ms elapsed.
+An independent all-syscall trace located a 1.537–1.928 ms gap between two
+short `close` calls on every one of 31 periodic stalls. These controls
+identify time executing in the user-space driver. The driver routine's
+purpose is unknown.
+
+Khronos synchronization validation ran on the normal MAILBOX path, a
+two-image MAILBOX swapchain presenting the current draw, and the deferred
+driver-wait fallback. Their final-build traces contain 14,400, 7,983 and
+13,823 frames respectively. A private Xwayland resize from 640×360 to
+551×401 produced 14,511 measured frames after recreation. All four traces
+matched their wall clocks and their expected presented and GPU frame IDs,
+with no Vulkan validation errors. Gamescope screenshots from the same
+stationary 640×360 yard material view differed by 0.060 levels per RGB
+channel on average and at most four levels out of 255.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
