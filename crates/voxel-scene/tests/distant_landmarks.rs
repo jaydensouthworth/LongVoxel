@@ -41,7 +41,7 @@ fn add_towers(scene: &Scene) {
             let lo = [0, 1, 2].map(|i| centre[i] - half_extent[i]);
             let hi = [0, 1, 2].map(|i| centre[i] + half_extent[i] - 1);
             edit.fill(Shape::Box { lo, hi }, STONE);
-            // A window one true voxel across can only be seen on arrival.
+            // On arrival, sample this single air cell inside the tower and its stone neighbour.
             edit.set(centre, 0);
         }
     });
@@ -161,19 +161,27 @@ fn scene_save_restores_distant_silhouettes_and_fine_detail_from_disk() {
     let mut scene = read(0.0);
     let built = scene.build_voxels(&opts).unwrap();
     assert!(scene.save().unwrap().is_empty(), "same logical data produces the same bytes");
-    for sign in [-1, 1] {
-        let x = (sign * DISTANCE_M) as f64;
-        assert_eq!(material_at(&built, 1, [x + 8.0, HEIGHT_M as f64 + 8.0, Z_M as f64]), Some(STONE));
-        let local = read(x).build_voxels(&opts).unwrap();
-        assert_eq!(material_at(&local, 0, [x, HEIGHT_M as f64, Z_M as f64]), None);
-        assert_eq!(material_at(&local, 0, [x+0.0625, HEIGHT_M as f64, Z_M as f64]), Some(STONE));
-    }
+    let check_sites = |built: &Built, stone| {
+        for sign in [-1, 1] {
+            let x = (sign * DISTANCE_M) as f64;
+            assert_eq!(material_at(built, 1, [x + 8.0, HEIGHT_M as f64 + 8.0, Z_M as f64]), Some(stone));
+            let local = read(x).build_voxels(&opts).unwrap();
+            assert_eq!(material_at(&local, 0, [x, HEIGHT_M as f64, Z_M as f64]), None, "opening at {x} m");
+            assert_eq!(material_at(&local, 0, [x+0.0625, HEIGHT_M as f64, Z_M as f64]), Some(stone), "wall at {x} m");
+        }
+    };
+    check_sites(&built, STONE);
     // The packs bind through material names if registration slots change.
-    let text = std::fs::read_to_string(&root).unwrap().replace("id: 2", "id: 7");
-    std::fs::write(&root, text).unwrap();
+    reassign_stone(&root);
     let recoloured = read(0.0).build_voxels(&opts).unwrap();
-    assert_eq!(material_at(&recoloured, 1, [DISTANCE_M as f64, HEIGHT_M as f64, Z_M as f64]), Some(7));
+    check_sites(&recoloured, 7);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn reassign_stone(root: &Path) {
+    let text = std::fs::read_to_string(root).unwrap();
+    assert_eq!(text.matches("id: 2").count(), 1);
+    std::fs::write(root, text.replace("id: 2", "id: 7")).unwrap();
 }
 
 /// Edits delivered after opening the scene must appear in the actual
@@ -408,10 +416,29 @@ fn a_live_far_edit_updates_the_uploaded_buffers_and_stop_removes_it() {
 #[test]
 #[ignore = "requires a Vulkan device and the GPU measurement slot"]
 fn authored_towers_are_visible_on_screen_from_204_km() {
-    compare_skylines("edit", |_, anchor, towers| authored_scene(anchor, towers));
+    use Skyline::{Empty, Reopened, Tower};
+    compare_skylines("edit", &[Empty, Tower, Reopened], |dir, anchor, stage| {
+        let file = dir.join("landmark.scene.ron");
+        let reg = Registry::core();
+        if stage == Empty {
+            let scene = authored_scene(anchor, false);
+            std::fs::write(&file, scene.stack().layers()[0].text(Some(&reg))).unwrap();
+        } else if stage == Reopened {
+            reassign_stone(&file);
+        }
+        let mut scene = Scene::read(&file, &reg, &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
+        if stage == Tower {
+            add_towers(&scene);
+            assert!(scene.save().unwrap().iter().any(|path| path.extension().is_some_and(|ext| ext == "lvr")));
+        }
+        scene
+    });
 }
 
-fn compare_skylines(label: &str, scene_for: impl Fn(&Path, [f64; 3], bool) -> Scene) {
+#[derive(Clone, Copy, PartialEq)]
+enum Skyline { Empty, Tower, Reopened }
+
+fn compare_skylines(label: &str, stages: &[Skyline], scene_for: impl Fn(&Path, [f64; 3], Skyline) -> Scene) {
     use voxel_engine::gpu::Gpu;
     use voxel_engine::gpu_world::GpuWorld;
     use voxel_engine::headless::{save_png, HeadlessRenderer};
@@ -424,8 +451,9 @@ fn compare_skylines(label: &str, scene_for: impl Fn(&Path, [f64; 3], bool) -> Sc
     let anchor = [0.0, HEIGHT_M as f64, Z_M as f64];
     let mut gpu = Gpu::new(false).unwrap();
     let mut skies = Vec::new();
-    for towers in [false, true] {
-        let scene = scene_for(&cache, anchor, towers);
+    let mut silhouettes: [Vec<usize>; 2] = Default::default();
+    for &stage in stages {
+        let scene = scene_for(&cache, anchor, stage);
         let built = scene.build_voxels(&opts).unwrap();
         let world = GpuWorld::new(&mut gpu, &built.world, 64, 256).unwrap();
         for (view, yaw_deg) in [("east", 0f32), ("west", 180f32)] {
@@ -449,31 +477,39 @@ fn compare_skylines(label: &str, scene_for: impl Fn(&Path, [f64; 3], bool) -> Sc
                 let path = Path::new(&output);
                 let path = if label == "edit" { path.to_owned() } else { path.join(label) };
                 std::fs::create_dir_all(&path).unwrap();
-                let content = if towers { "tower" } else { "sky" };
+                let content = match stage { Skyline::Empty => "sky", Skyline::Tower => "tower", Skyline::Reopened => "reopened" };
                 save_png(&path.join(format!("{view}_{content}.png")), width, height, &rgba).unwrap();
             }
             renderer.destroy(&mut gpu);
-            if !towers {
+            if stage == Skyline::Empty {
                 skies.push(rgba);
                 continue;
             }
-            let sky = &skies[usize::from(view == "west")];
-            let mut pixels = 0;
+            let direction = usize::from(view == "west");
+            let sky = &skies[direction];
+            let mut mask = Vec::new();
             let mut strongest = 0;
             let mut bounds = [width, height, 0, 0];
             for (i, (a, b)) in rgba.chunks_exact(4).zip(sky.chunks_exact(4)).enumerate() {
                 let difference = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
                 if difference < 3 { continue; }
-                pixels += 1;
+                mask.push(i);
                 strongest = strongest.max(difference);
                 let x = i as u32 % width;
                 let y = i as u32 / width;
                 bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
             }
-            eprintln!("{label} {view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
+            let pixels = mask.len();
+            let source = if stage == Skyline::Reopened { "reopened" } else { label };
+            eprintln!("{source} {view}: {pixels} pixels differ by at least 3/255, peak {strongest}/255, bounds {bounds:?}");
             assert!(pixels >= 4, "{view}: visible silhouette");
             assert!(bounds[0] >= width/2 - 16 && bounds[2] <= width/2 + 16, "{view}: projected width");
             assert!(bounds[1] >= height/2 - 16 && bounds[3] <= height/2 + 16, "{view}: projected height");
+            if stage == Skyline::Reopened {
+                assert_eq!(mask, silhouettes[direction], "{view}: saved silhouette after material reassignment");
+            } else {
+                silhouettes[direction] = mask;
+            }
         }
         world.destroy(&mut gpu);
     }
@@ -540,7 +576,7 @@ fn reopened_file_models_change_the_skyline_from_204_km() {
     use std::fmt::Write as _;
     use voxel_engine::material::{Material, MaterialRegistry};
     use voxel_engine::place::VoxelModel;
-    compare_skylines("placed", |dir, anchor, towers| {
+    compare_skylines("placed", &[Skyline::Empty, Skyline::Tower], |dir, anchor, stage| {
         let mut text = String::from(r#"(
             format: 1, name: "facades", role: Scene,
             defs: {
@@ -557,7 +593,7 @@ fn reopened_file_models_change_the_skyline_from_204_km() {
                 (id: "start", parts: { "Spawn": (), "View": (fov_deg: 60.0),
                   "Transform": (at: (0.0, 1024.0, 32.0)) }),
         "#);
-        if !towers {
+        if stage == Skyline::Empty {
             let mut materials = MaterialRegistry::new();
             materials.set(11, "stone", Material::hard([0.3, 0.29, 0.27], 0., 0.));
             let panel = VoxelModel::from_fn([1024, 1024, 1], 16, |_, _, _| 11)
