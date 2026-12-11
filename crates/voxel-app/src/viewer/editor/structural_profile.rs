@@ -22,16 +22,29 @@ fn structural_100k_profile() -> Result<()> {
     let siblings: usize = std::env::var("LV_STRUCTURE_FAMILY")
         .unwrap_or_else(|_| "0".into())
         .parse()?;
-    eprintln!("structural profile rows={total} family size={siblings}");
+    let lights_every = std::env::var("LV_STRUCTURE_LIGHTS")
+        .ok()
+        .map(|step| step.parse::<usize>())
+        .transpose()?
+        .unwrap_or(0);
+    eprintln!(
+        "structural profile rows={total} family size={siblings} light spacing={lights_every}"
+    );
     for i in 1..total {
+        let parts =
+            if lights_every > 0 && (i % lights_every == 0 || [2, 50_000, 90_000].contains(&i)) {
+                r#",parts:{"Light":(intensity:2.5)}"#
+            } else {
+                ""
+            };
         if siblings > 1 && (i - 1) % siblings != 0 {
             let parent = i - (i - 1) % siblings;
             writeln!(
                 text,
-                r#"(id:"item.{i:06}",name:"Item {i}",parent:Some("item.{parent:06}")),"#
+                r#"(id:"item.{i:06}",name:"Item {i}",parent:Some("item.{parent:06}"){parts}),"#
             )?;
         } else {
-            writeln!(text, r#"(id:"item.{i:06}",name:"Item {i}"),"#)?;
+            writeln!(text, r#"(id:"item.{i:06}",name:"Item {i}"{parts}),"#)?;
         }
     }
     text.push_str("])");
@@ -43,6 +56,7 @@ fn structural_100k_profile() -> Result<()> {
     editor.toggle(true);
     editor.select_row(&scene, None, 99_999)?;
     let parent = editor.selected_id();
+    let initial_lights = scene.local_lights().1.len();
     let camera = Camera {
         pos: DVec3::new(2_000_000.125, 5., -2_000_000.25),
         yaw: 0.3,
@@ -68,6 +82,19 @@ fn structural_100k_profile() -> Result<()> {
                 editor
                     .creation_key(&mut scene, camera, 1., KeyCode::KeyN, None, mods, false)
                     .unwrap()?;
+                if lights_every > 0 {
+                    editor
+                        .creation_key(
+                            &mut scene,
+                            camera,
+                            1.,
+                            KeyCode::ArrowRight,
+                            None,
+                            mods,
+                            false,
+                        )
+                        .unwrap()?;
+                }
             }
             let tick = Instant::now();
             match *key {
@@ -98,6 +125,12 @@ fn structural_100k_profile() -> Result<()> {
             editor.refresh(&scene, None)?;
             editor.update_scale(1.);
             let elapsed = tick.elapsed();
+            if lights_every > 0 {
+                assert_eq!(
+                    scene.local_lights().1.len(),
+                    initial_lights + [0, 1, 2, 1, 2, 1, 0][i]
+                );
+            }
             if sample > 0 {
                 times[i].push(elapsed);
             } else {

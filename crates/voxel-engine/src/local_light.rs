@@ -195,3 +195,81 @@ mod tests {
         assert!(!tree.reaches([-100.; 3], [100.; 3]));
     }
 }
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "release CPU timings for light edits and both renderer upload slots"]
+    fn local_light_refresh_profile() -> Result<()> {
+        let origin = [2_000_000., 0., -2_000_000.];
+        let light = |i: usize| PointLight {
+            position: [
+                origin[0] + (i % 97) as f64 * 24.,
+                ((i / 97) % 17) as f64 * 12.,
+                origin[2] + (i / (17 * 97)) as f64 * 24.,
+            ],
+            color: [1., 0.5, 0.25],
+            intensity: 4.,
+            radius_m: 8.,
+        };
+        for count in [1_000, 10_000, 99_999] {
+            let mut lights: Vec<_> = (0..count).map(light).collect();
+            let mut tree = LightTree::build(&lights)?;
+            let bytes = (count * 2 + 1) * size_of::<GpuLightNode>();
+            let mut slots = [vec![0u8; bytes], vec![0u8; bytes]];
+            for slot in &mut slots {
+                tree.write(origin, slot);
+            }
+            let mut times = [(); 4].map(|_| Vec::new());
+            // One light added or removed each frame. Measure the same build and
+            // rebased write as the renderer using resident CPU memory for both slots.
+            for i in 0..=120 {
+                if i % 2 == 0 {
+                    lights.push(light(count));
+                } else {
+                    lights.pop();
+                }
+                let start = Instant::now();
+                tree = LightTree::build(black_box(&lights))?;
+                let built = start.elapsed();
+                tree.write(origin, black_box(&mut slots[0]));
+                let first_frame = start.elapsed();
+                tree.write(origin, black_box(&mut slots[1]));
+                let both = start.elapsed();
+                if i > 0 {
+                    for (samples, elapsed) in times.iter_mut().zip([
+                        built,
+                        first_frame - built,
+                        first_frame,
+                        both - first_frame,
+                    ]) {
+                        samples.push(elapsed);
+                    }
+                }
+            }
+            for (label, mut samples) in [
+                "build",
+                "first slot write",
+                "build + first slot",
+                "second slot write",
+            ]
+            .into_iter()
+            .zip(times)
+            {
+                samples.sort();
+                eprintln!(
+                    "local light {label} lights={count} n={} p50={:?} p99={:?} max={:?}",
+                    samples.len(),
+                    samples[samples.len().div_ceil(2) - 1],
+                    samples[(99 * samples.len()).div_ceil(100) - 1],
+                    samples.last().unwrap()
+                );
+            }
+        }
+        Ok(())
+    }
+}

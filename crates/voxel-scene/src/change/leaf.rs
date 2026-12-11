@@ -1,6 +1,6 @@
-//! Edit a plain leaf in authored order while retaining unrelated ECS entities and derived state.
+//! Edit a leaf in authored order while retaining unrelated ECS entities and derived state.
 use super::*;
-use crate::Home;
+use crate::{effects::Light, Home};
 use voxel_ecs::id::Parent;
 
 enum Leaf<'a> {
@@ -33,17 +33,22 @@ fn single_leaf(change: &Change, file_len: usize) -> Option<Leaf<'_>> {
 }
 
 impl Scene {
-    // Only these components have no other scene-wide derived state. A pack may add
-    // further validation or effects to the registered kind, which needs full composition.
-    fn plain_leaf(&self, record: &Record) -> bool {
+    // A registered limit or custom dependency still needs full composition.
+    fn indexed_leaf(&self, record: &Record) -> bool {
         record.parts.iter().all(|(name, _)| {
-            matches!(name, Transform::NAME | View::NAME)
-                && self.reg.part_kind(name).is_some_and(|k| {
-                    k.cost == Cost::Nothing
-                        && k.most.is_none()
-                        && k.refs.is_none()
-                        && k.home == Home::Main
-                })
+            let (cost, ty) = match name {
+                Transform::NAME => (Cost::Nothing, std::any::type_name::<Transform>()),
+                View::NAME => (Cost::Nothing, std::any::type_name::<View>()),
+                Light::NAME => (Cost::Effects, std::any::type_name::<Light>()),
+                _ => return false,
+            };
+            self.reg.part_kind(name).is_some_and(|k| {
+                k.type_name == ty
+                    && k.cost == cost
+                    && k.most.is_none()
+                    && k.refs.is_none()
+                    && k.home == Home::Main
+            })
         })
     }
 
@@ -92,7 +97,7 @@ impl Scene {
         {
             return Ok(None);
         }
-        if !self.plain_leaf(record) {
+        if !self.indexed_leaf(record) {
             return Ok(None);
         }
         self.stack.writable(layer)?;
@@ -122,6 +127,8 @@ impl Scene {
                 let pose = stage.part::<Transform>(record)?.unwrap_or_default();
                 let world = WorldTransform::of(parent.map(|p| &stage.placed[p]), &pose);
                 let active = !record.off && parent.is_none_or(|p| stage.in_use[p]);
+                let has_light = record.parts.get(Light::NAME).is_some();
+                let light = active_light(record, world, active)?;
                 let e = crate::world::spawn_record(
                     &mut self.entities,
                     &self.reg,
@@ -141,14 +148,27 @@ impl Scene {
                     .layer_mut(layer)?
                     .entities
                     .insert(file_row, record.clone());
-                self.stage
-                    .insert_leaf(layer, file_row, record.clone(), id, parent, world, active);
+                let row = self.stage.insert_leaf(
+                    layer,
+                    file_row,
+                    record.clone(),
+                    id,
+                    parent,
+                    world,
+                    active,
+                );
+                if has_light {
+                    self.splice_leaf_light(row, light);
+                }
                 None
             }
             Leaf::Remove(_) => {
                 let row = existing.expect("validated existing leaf");
                 let id = stage.id(row);
                 let e = self.entities.by_id(id).expect("existing scene entity");
+                if record.parts.get(Light::NAME).is_some() {
+                    self.splice_leaf_light(row, None);
+                }
                 self.entities.despawn(e);
                 self.stage.remove_leaf(row);
                 let old = self.stack.layer_mut(layer)?.entities.remove(file_row);
@@ -190,12 +210,12 @@ impl Scene {
             || !self.stage.notes.is_empty()
             || !self.stage.child_rows(Some(row)).is_empty()
             || self.stage.referenced_entities.contains(&self.stage.id(row))
-            || !self.plain_leaf(record)
+            || !self.indexed_leaf(record)
         {
             return Ok(None);
         }
         let before = component::saved_over(name, &self.stack.layers()[layer].over.entities);
-        if let Some(was) = restore {
+        let target_off = if let Some(was) = restore {
             // Out-of-order history can also put back a name, component or parent. The
             // full composer handles that transaction with all of its dependencies.
             let rest = |value: &Option<(usize, Was)>| {
@@ -210,17 +230,41 @@ impl Scene {
             if rest(was) != rest(&before) {
                 return Ok(None);
             }
+            was.as_ref().and_then(|(_, value)| match value {
+                Was::Over(o) => o.off,
+                _ => unreachable!("entity override"),
+            })
+        } else {
+            off
+        };
+        self.stack.writable(layer)?;
+        let layers = self.stack.layers();
+        let resolved = (origin..layers.len())
+            .rev()
+            .find_map(|i| {
+                if i == layer {
+                    target_off
+                } else {
+                    layers[i].over.entities.get(name).and_then(|o| o.off)
+                }
+            })
+            .unwrap_or(layers[origin].entities[file_row].off);
+        let active = !resolved && self.stage.parents[row].is_none_or(|p| self.stage.in_use[p]);
+        let light_changed =
+            self.stage.in_use[row] != active && record.parts.get(Light::NAME).is_some();
+        let light = if light_changed {
+            active_light(record, self.stage.placed(row), active)?
+        } else {
+            None
+        };
+        if let Some(was) = restore {
             component::put_over(name, &mut self.stack.layer_mut(layer)?.over.entities, was);
         } else {
             self.stack.layer_mut(layer)?.over.entities.entry(name).off = off;
         }
-        let layers = self.stack.layers();
-        let resolved = layers[origin..]
-            .iter()
-            .rev()
-            .find_map(|l| l.over.entities.get(name).and_then(|o| o.off))
-            .unwrap_or(layers[origin].entities[file_row].off);
-        let active = !resolved && self.stage.parents[row].is_none_or(|p| self.stage.in_use[p]);
+        if light_changed {
+            self.splice_leaf_light(row, light);
+        }
         self.stage.entities[row].off = resolved;
         self.stage.in_use[row] = active;
         let e = self
@@ -246,4 +290,19 @@ impl Scene {
             component: None,
         })))
     }
+}
+
+/// Inactive records can keep values that must be validated upon activation.
+fn active_light(
+    record: &Record,
+    pose: WorldTransform,
+    active: bool,
+) -> Result<Option<voxel_engine::local_light::PointLight>> {
+    let Some(fields) = record.parts.get(Light::NAME).filter(|_| active) else {
+        return Ok(None);
+    };
+    fields
+        .to::<Light>()?
+        .checked_at(pose.at, &record.id.0)
+        .map(Some)
 }
