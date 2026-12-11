@@ -1,6 +1,6 @@
 # Selected arch drag at 2560×1440
 
-The full-rate editor delivered a pooled wall-clock p99 of **3.502 ms (286 FPS)** with the imported arch selected and stationary, and **4.631 ms (216 FPS)** during continuous Y-handle drags. Five of six drag intervals met the 4 ms budget. One missed it at 7.616 ms. This is a compact scene in a private fullscreen swapchain on the RTX 2080 SUPER. It measures the ordinary transform preview while the mouse is held. The scene commits its new transform on release.
+Before live model transforms landed, the full-rate editor delivered a pooled wall-clock p99 of **3.502 ms (286 FPS)** with the imported arch selected and stationary, and **4.631 ms (216 FPS)** during continuous Y-handle drags. Five of six drag intervals met the 4 ms budget. One missed it at 7.616 ms. This is a compact scene in a private fullscreen swapchain on the RTX 2080 SUPER. These runs measured the handle and inspector preview. In that build, model geometry moved on release.
 
 | Run order | Stationary wall / GPU p99, ms | Drag wall / GPU p99, ms |
 |---|---|---|
@@ -40,3 +40,36 @@ All three launches reported `Full`, fullscreen, and an actual `2560x1440 B8G8R8A
 Select `arch` using **H**, **Ctrl+F**, type `arch`, then **Enter**. The green Y grip was at (1280, 506). In both conditions, send 469 XTest absolute pointer positions at 120 Hz over 3.9 s. For input index `i = 0…468`, keep X fixed and set Y to `506 + round(-72*t + 56*sin(4*pi*t))` with `t = i/468`. Hold the left button only in the drag condition. Capture the preview after the final input, release, save, undo and save again before the next interval. Both captures in the reverse-order run showed the grip at (1280, 434) before release. All six saves placed the arch at (10, 0.4809401154467636, 8) and every undo restored (10, 0.25, 8).
 
 Record wall-clock epoch times at the first and last input. Discard 0.20 s at each end, excluding screenshots, release, save and undo. For each remaining draw `k`, pair the interval ending at draw `k+1` with the GPU query row whose `gpu_frame` equals `k`. Require both frame boundaries to fall inside the interval. The table uses sorted index `floor(0.99 × n)` with no outlier removal.
+
+## Moving the rendered model while the button is held
+
+The editor now applies each new pointer pose to the live scene, at most once per draw. The near and far geometry, children, lighting and picker consume that pose. Release writes one undoable change. Cancel restores the original live transform. In the same 1440p fixture, the arch moved 0.23094 m along Y. Its visible stone rose about **87 pixels before release**. In an older control build the handle rose while the stone stayed at its starting height.
+
+![Three identical crops from the native viewer showing the imported arch before the drag, during it and after undo](../../docs/notes/2026-12-scene/live-handle-model.png)
+
+The crops retain their screen positions. A stone-colour mask over the central 900 × 1180 pixels measured a mean Y of 721.53 before the drag, 634.29 while held, 633.10 after release and 721.53 after undo. A separate 960 × 540 window exercised a parented model with a rotated and scaled parent. For each of move, rotate and scale it compared the surface pixels while held, after Escape, after release, after undo and after redo.
+
+The two orders below repeat the same 469 pointer positions and full-rate setup described above, with three swapchain images. Each timing interval excludes release and save. All four saves contained the moved arch and all four undo saves contained its original transform.
+
+| Run order | Stationary wall / GPU p99, ms | Live drag wall / GPU p99, ms |
+|---|---|---|
+| Drag, stationary, stationary, drag | 3.227 / 2.991 and 3.178 / 2.997 | 3.484 / 3.150 and 4.135 / 3.391 |
+| Stationary, drag, drag, stationary | 3.320 / 2.997 and 3.201 / 2.993 | 3.411 / 3.142 and 7.310 / 3.129 |
+| Pooled | **3.227 / 2.995** (4,833 frames, **310 FPS** wall) | **6.109 / 3.146** (4,403 frames, **164 FPS** wall) |
+
+In the slowest interval 240 wall frames exceeded 4 ms. The GPU p99 was 3.129 ms in that interval. CPU builds and other desktop processes were running. Two of four individual drag intervals met the 4 ms wall budget.
+
+## CPU time to rasterize a new model pose
+
+On the Ryzen 7 9800X3D, the release profile ran each new pose 12 times after warmup. It scales by 1.125, uses a 90° Y turn for the scaled turn and a 0.25 radian Y turn at unit scale for the free turn. Timings cover allocating and sampling a new dense material grid. Stream updates, GPU work and presentation have separate costs.
+
+| Model | Pose | Prior median, ms | Updated median, ms | Updated worst, ms |
+|---|---|---:|---:|---:|
+| 256 × 128 × 256 gallery | Scale | 23.53 | 0.68 | 1.66 |
+| Gallery | Quarter turn and scale | 42.84 | 2.89 | 3.03 |
+| Gallery | Free turn | 72.85 | 10.45 | 11.89 |
+| 96 × 96 × 96 striped solid | Scale | 2.47 | 0.11 | 0.12 |
+| Striped solid | Quarter turn and scale | 2.65 | 0.16 | 0.18 |
+| Striped solid | Free turn | 14.10 | 2.41 | 2.72 |
+
+All six before/after output hashes matched. The test suite also compares the parallel path with a single-thread reference when several materials compete for a transformed cell. Reproduce the profile with `cargo test --release -p voxel-engine --lib large_model_transform_profile -- --ignored --nocapture`.
