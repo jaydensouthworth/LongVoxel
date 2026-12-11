@@ -97,6 +97,7 @@ layout(local_size_x = 64) in;
 #ifdef SWAY_PASS
 #define SVO_SWAY
 #endif
+#define SVO_GROUP_STACK
 #include "svo.glsl"
 #include "lightcache.glsl"
 

@@ -74,7 +74,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     bool oct = false;      // ... which is being walked as 2x2x2 octants
     uint nodeIdx = rootIdx;
     Node node = nodes[nodeIdx];
-    uint stk[MAX_LEVELS];  // ancestors, by level (e / 2)
+#ifdef SVO_GROUP_STACK
+#define ANCESTOR(level) groupStack[level][gl_LocalInvocationIndex]
+#else
+    uint stk[MAX_LEVELS];
+#define ANCESTOR(level) stk[level]
+#endif
 
 #ifdef SVO_WALK_CLEAR
     // (this walk is given so many turns and no more, and says how far it
@@ -175,7 +180,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 h.descents++;
                 if (!stepped) h.lead++;
 #endif
-                stk[e >> 1] = nodeIdx;
+                ANCESTOR(e >> 1) = nodeIdx;
 #ifdef SVO_WALK_CLEAR
                 nodeIdx = below;
                 node = under;
@@ -292,7 +297,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #endif
             e = de;
             oct = false;
-            nodeIdx = stk[e >> 1];
+            nodeIdx = ANCESTOR(e >> 1);
             node = nodes[nodeIdx];
         }
     }
@@ -302,3 +307,5 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #endif
     return h;
 }
+
+#undef ANCESTOR
