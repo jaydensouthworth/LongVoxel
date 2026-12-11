@@ -624,7 +624,9 @@ impl Scene {
         if costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake) {
             self.remake_effects()?;
         }
-        if [Sun::NAME, Air::NAME, View::NAME].contains(&T::NAME) || starts {
+        if T::NAME == View::NAME {
+            self.update_spawn_lens(row)?;
+        } else if [Sun::NAME, Air::NAME].contains(&T::NAME) || starts {
             self.remake_lights()?;
         }
         self.touched.extend(costs);

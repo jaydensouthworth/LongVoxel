@@ -1130,9 +1130,10 @@ mod tests {
             "layer":{"floor":(is:Generator(kind:"core:flat",with:(surface:"rock"))) }},
             entities:[(id:"start",parts:{"Spawn":(),"View":()}),"#,
         );
-        for n in 1..99999 {
+        for n in 1..99998 {
             writeln!(text, r#"(id:"item.{n:06}",name:"Item {n}"),"#)?;
         }
+        text.push_str(r#"(id:"item.099998",parts:{"View":(fov_deg:55.,exposure:0.75)}),"#);
         text.push_str(r#"(id:"item.099999",name:"Item 99999",parts:{"Light":(intensity:7.0)})])"#);
         let file =
             std::env::temp_dir().join(format!("lv-browse-large-{}.scene.ron", std::process::id()));
@@ -1184,6 +1185,27 @@ mod tests {
         }
         edits.sort();
         eprintln!("100000 entities, 256 authored light commit+undo pairs including composed inspector refresh: p50 {:?} p99 {:?}",edits[128],edits[253]);
+        let pairs = 128;
+        for name in ["start", "item.099998"] {
+            let row = scene.stage().row(name).unwrap();
+            let id = scene.stage().id(row);
+            for (field, input) in [("fov_deg", "43.5"), ("exposure", "2.25")] {
+                editor.select_row(&scene, None, row)?;
+                editor.show_browser(&scene, Browser::new(Page::Parts { owner: id, kind: "View".into() }));
+                let index = editor.browser.as_ref().unwrap().lines.iter().position(|l| l.label == field).unwrap();
+                let mut times = Vec::with_capacity(pairs);
+                for sample in 0..=pairs {
+                    draft_field(&mut editor, &mut scene, index, input)?;
+                    let tick = Instant::now();
+                    assert_eq!(editor.field_key(&mut scene, KeyCode::Enter, None, ModifiersState::empty()), Some(true));
+                    assert!(editor.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?);
+                    if sample > 0 { times.push(tick.elapsed()); }
+                }
+                times.sort();
+                eprintln!("100000 entities, {pairs} {name} View.{field} commit+undo pairs, p50 {:?} p99 {:?}",
+                    times[pairs / 2], times[(pairs - 1) * 99 / 100]);
+            }
+        }
         fs::remove_file(file)?;
         Ok(())
     }
