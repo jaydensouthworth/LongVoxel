@@ -189,6 +189,7 @@ impl GroundSearch {
         let mut agent = self.agent;
         agent.centre_m = from;
         let delta = DVec3::new(to.x - from.x, 0., to.z - from.z);
+        let radius = f64::from(self.limits.radius_voxels) * UNIT;
         let steps = (delta.abs().max_element() / UNIT).ceil() as u32;
         for i in 1..=steps {
             let next = if i == steps {
@@ -201,6 +202,7 @@ impl GroundSearch {
             // floor for a character configured with zero automatic step height.
             let moved = agent.follow_ground(world, horizontal, -UNIT * 1e-5)?;
             if moved.inside
+                || (moved.centre_m.y - self.agent.centre_m.y).abs() > radius
                 || !moved.floor
                 || !close(moved.centre_m.x, next.x)
                 || !close(moved.centre_m.z, next.z)

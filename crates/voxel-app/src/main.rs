@@ -3223,7 +3223,8 @@ fn main() -> Result<()> {
                 status => anyhow::bail!("navigation follower ended {status:?} at waypoint {next}"),
             }
         }
-        println!("Reached feet {goal:?}, {} waypoints, {} search expansions, {ticks} character ticks", route.feet_m().len(), search.expanded());
+        let arrived = agent.centre_m - DVec3::Y * agent.half_m.y;
+        println!("Reached feet {arrived:?}, {} waypoints, {} search expansions, {ticks} character ticks", route.feet_m().len(), search.expanded());
         return Ok(());
     }
     if let Some(path) = &args.audio_out {

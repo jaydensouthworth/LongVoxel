@@ -262,6 +262,28 @@ fn checked_stride_rejects_a_pit_between_two_supported_endpoints() {
 }
 
 #[test]
+fn collision_edits_invalidate_routes_but_normal_chunk_eviction_does_not() {
+    let scene = course();
+    let (mut world, _) = scene.character_world().unwrap();
+    let route = query(
+        &mut world,
+        at(DVec3::ZERO),
+        DVec3::Z,
+        GroundLimits::default(),
+    )
+    .1
+    .unwrap();
+    world.capacity = 1;
+    let cell = [300, 2, 0];
+    assert_eq!(world.at(cell).1, 0);
+    assert!(route.is_current(&world));
+    world.patch(cell, 0);
+    assert!(route.is_current(&world));
+    world.patch(cell, 2);
+    assert!(!route.is_current(&world));
+}
+
+#[test]
 #[ignore = "local CPU timings"]
 fn measure_bounded_authored_route() {
     let scene = course();
