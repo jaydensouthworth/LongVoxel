@@ -66,3 +66,20 @@ above 8. The yard has larger variations on grazing grass. Applying the
 Alpine mean threshold there would fail both yard images. The previous
 comparison gave 0.2343 on the empty yard. Keep the yard measurements
 visible alongside the exact geometry and settling checks.
+
+## Repeat after traversal and character changes
+
+Build `02fa8b5` passed 528 tests, with 53 opt-in tests skipped. All nine
+sections completed. Compared with `1ec344d`, all output lines outside
+the test counts still matched. This includes the nine tree hashes, both
+streaming moves, the post, the pile and the spring. The executable
+matched its 34 shader modules. The two yard means remain consistent
+with the previous run.
+
+| View | Mean maximum channel difference, out of 255 | Pixels beyond 8 |
+| --- | ---: | ---: |
+| Alpine, effects off | 0.0378 | 0.0307% |
+| Alpine, all effects | 0.0239 | 0.0020% |
+| Flight | 0.0469 | 0.0393% |
+| Yard | 0.2310 | 0.0093% |
+| Yard with bodies | 0.1874 | 0.0082% |
