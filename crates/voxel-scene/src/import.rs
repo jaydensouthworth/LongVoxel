@@ -44,6 +44,67 @@ pub fn model(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<P
         .and_then(|n| n.strip_suffix(".import.ron"))
         .filter(|n| !n.is_empty())
         .context("the recipe must be named <model>.import.ron")?;
+    let stage = stack.compose(registry)?;
+    let palette = stage.materials(stack.built.materials.as_ref())?;
+    let model = from_recipe(recipe_path, &palette, stage.world()?.block)?;
+    let mut bytes = Vec::new();
+    model.write_lvm(&palette, &mut bytes)?;
+    let out = recipe_path.with_file_name(format!("{stem}.lvm"));
+    crate::write::write_bytes(&out, &bytes)?;
+    Ok(out)
+}
+
+/// Convert a raw source or a fully mapped import recipe into a palette-resolved voxel model.
+/// Raw OBJ units are metres; matching material names take precedence over
+/// the supplied fallback. One VOX source cell occupies one scene voxel.
+pub fn source_model(
+    path: &Path,
+    palette: &MaterialRegistry,
+    block: i64,
+    voxel_m: f64,
+    fallback: &str,
+) -> Result<VoxelModel> {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.ends_with(".import.ron"))
+    {
+        return from_recipe(path, palette, block);
+    }
+    let id = palette
+        .id(fallback)
+        .filter(|&n| n != 0)
+        .context("choose a non-air scene material")?;
+    let model = match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "vox" => {
+            let recipe = Recipe {
+                _format: 1,
+                _source: path.into(),
+                model: None,
+                palette: BTreeMap::new(),
+                pivot: None,
+            };
+            read_vox(
+                BufReader::new(File::open(path)?),
+                &recipe,
+                palette,
+                block,
+                Some(id),
+            )?
+        }
+        "obj" => obj::raw(path, palette, block, voxel_m, id)?,
+        _ => anyhow::bail!("choose a .vox, .obj, or .import.ron source"),
+    };
+    Ok(model)
+}
+
+fn from_recipe(recipe_path: &Path, palette: &MaterialRegistry, block: i64) -> Result<VoxelModel> {
     let text = std::fs::read_to_string(recipe_path)
         .with_context(|| format!("reading {}", recipe_path.display()))?;
     let recipe: Source =
@@ -54,13 +115,10 @@ pub fn model(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<P
         recipe_path.display(),
         recipe.format
     );
-    let stage = stack.compose(registry)?;
-    let palette = stage.materials(stack.built.materials.as_ref())?;
     let source = recipe_path
         .parent()
         .unwrap_or(Path::new(""))
         .join(&recipe.source);
-    let block = stage.world()?.block;
     let ext = source
         .extension()
         .and_then(|s| s.to_str())
@@ -71,9 +129,9 @@ pub fn model(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<P
             "vox" => {
                 let recipe: Recipe = ron::from_str(&text)?;
                 let file = File::open(&source)?;
-                decode(BufReader::new(file), &recipe, &palette, block)
+                read_vox(BufReader::new(file), &recipe, palette, block, None)
             }
-            "obj" => obj::load(&source, ron::from_str(&text)?, &palette, block),
+            "obj" => obj::load(&source, ron::from_str(&text)?, palette, block, None),
             _ => anyhow::bail!("unsupported model source extension {ext:?}"),
         }
     };
@@ -84,11 +142,7 @@ pub fn model(recipe_path: &Path, stack: &Stack, registry: &Registry) -> Result<P
             recipe_path.display()
         )
     })?;
-    let mut bytes = Vec::new();
-    model.write_lvm(&palette, &mut bytes)?;
-    let out = recipe_path.with_file_name(format!("{stem}.lvm"));
-    crate::write::write_bytes(&out, &bytes)?;
-    Ok(out)
+    Ok(model)
 }
 
 fn word(r: &mut impl Read) -> Result<u32> {
@@ -123,11 +177,12 @@ impl Chunk {
     }
 }
 
-fn decode(
+fn read_vox(
     mut r: impl Read + Seek,
     recipe: &Recipe,
     palette: &MaterialRegistry,
     block: i64,
+    fallback: Option<u8>,
 ) -> Result<VoxelModel> {
     let end = r.seek(SeekFrom::End(0))?;
     r.rewind()?;
@@ -145,7 +200,8 @@ fn decode(
         "expected a MAIN chunk covering the file"
     );
 
-    let mut mapping = [None; 256];
+    let mut mapping = [fallback; 256];
+    mapping[0] = None;
     for (&index, name) in &recipe.palette {
         ensure!(index != 0, "VOX palette index 0 is reserved");
         let id = palette.id(name).with_context(|| {
