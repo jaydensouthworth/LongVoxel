@@ -98,6 +98,14 @@ impl VoxelModel {
         let size = grid.size;
         let forward = |v: DVec3| phase + turn * ((v - pivot) * scale);
         let inverse = |v: DVec3| pivot + (turn.conjugate() * (v - phase)) / scale;
+        // A yaw maps entire vertical columns together. Amortize each lookup
+        // across at least eight rows and bound both scratch table dimensions.
+        let reusable = |[x, y, z]: [u32; 3]| {
+            y >= 8 && y <= 65536 && u64::from(x) * u64::from(z) <= 512 * 1024
+        };
+        if turn.x == 0. && turn.z == 0. && reusable(self.grid().size) && reusable(size) {
+            return self.yaw_columns(grid, |v| forward(v) - low, |v| inverse(low + v));
+        }
         let [width, height, _] = size.map(|n| n as usize);
         let fill = |start_row: usize, rows: &mut [u8]| {
             for (i, row) in rows.chunks_exact_mut(width).enumerate() {
@@ -146,6 +154,64 @@ impl VoxelModel {
             }
         }
         Ok(out)
+    }
+
+    fn yaw_columns(
+        &self,
+        grid: PrefabGrid,
+        forward: impl Fn(DVec3) -> DVec3,
+        inverse: impl Fn(DVec3) -> DVec3,
+    ) -> Result<Self> {
+        let [w, h, d] = grid.size.map(|n| n as usize);
+        let [sx, sy, sz] = self.size.map(|n| n as usize);
+        let centre = |x, y, z| DVec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+        let mut columns = Vec::with_capacity(w * d);
+        for z in 0..d {
+            for x in 0..w {
+                let p = inverse(centre(x, 0, z)).floor().as_i64vec3();
+                let (ix, iz) = (p.x as usize, p.z as usize);
+                columns.push(if ix < sx && iz < sz { ix + sx * sy * iz } else { usize::MAX });
+            }
+        }
+        let heights: Vec<_> = (0..h).map(|y| inverse(centre(0, y, 0)).y.floor() as i64).collect();
+
+        // A source centre can land on an empty inverse sample, especially in
+        // thin walls. Keep all candidates in the original Z, Y, X order.
+        let mut by_depth = vec![Vec::new(); d];
+        let mut by_height = vec![Vec::new(); h];
+        for z in 0..sz {
+            for x in 0..sx {
+                let p = forward(centre(x, 0, z));
+                by_depth[(p.z as usize).min(d - 1)].push((z, x, (p.x as usize).min(w - 1)));
+            }
+        }
+        for y in 0..sy {
+            let p = forward(centre(0, y, 0));
+            by_height[(p.y as usize).min(h - 1)].push(y);
+        }
+        Self::from_rows(grid, |start, rows| {
+            for (i, row) in rows.chunks_exact_mut(w).enumerate() {
+                let (y, z) = ((start + i) % h, (start + i) / h);
+                let iy = heights[y];
+                if (0..self.size[1]).contains(&iy) {
+                    let y_offset = iy as usize * sx;
+                    for (m, &offset) in row.iter_mut().zip(&columns[z * w..]) {
+                        if offset != usize::MAX { *m = self.vox[offset + y_offset]; }
+                    }
+                }
+                if by_height[y].is_empty() { continue; }
+                for strip in by_depth[z].chunk_by(|a, b| a.0 == b.0) {
+                    for &source_y in &by_height[y] {
+                        let base = sx * (source_y + sy * strip[0].0);
+                        for &(_, source_x, target_x) in strip {
+                            if row[target_x] == 0 {
+                                row[target_x] = self.vox[base + source_x];
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 }
 

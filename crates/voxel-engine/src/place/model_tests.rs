@@ -261,8 +261,16 @@ fn parallel_turn_keeps_source_order_at_colliding_materials() {
     let model = VoxelModel::from_fn([513, 19, 31], 16, |x, y, z| {
         if (x + 7 * y + 13 * z) % 5 < 2 { (1 + (x + z * 3) % 247) as u8 } else { 0 }
     }).with_pivot([4.3, 0.2, -1.25]).unwrap();
-    let rotation = glam::Quat::from_rotation_x(-0.36) * glam::Quat::from_rotation_y(0.43);
-    let scale = 0.78;
+    let yaw = glam::Quat::from_rotation_y(0.43);
+    compare_scalar_turn(&model, glam::Quat::from_rotation_x(-0.36) * yaw, 0.78, true);
+    // Pure yaw can reuse a column across many rows. Shrinking merges
+    // several source rows into each destination, enlarging can skip rows.
+    compare_scalar_turn(&model, yaw, 0.52, true);
+    compare_scalar_turn(&model, -yaw, 1., false);
+    compare_scalar_turn(&model, glam::Quat::from_rotation_y(-1.91), 1.17, false);
+}
+
+fn compare_scalar_turn(model: &VoxelModel, rotation: glam::Quat, scale: f32, expect_collision: bool) {
     let phase = glam::DVec3::new(0.03, 0.85, 0.25);
     let actual = model.transformed(rotation, scale, phase.to_array()).unwrap();
     // Independent scalar reference. Forward-sampled voxels fill holes in
@@ -296,7 +304,7 @@ fn parallel_turn_keeps_source_order_at_colliding_materials() {
             }
         }
     }
-    assert!(collisions > 0);
+    if expect_collision { assert!(collisions > 0); }
     assert_eq!(actual.voxels(), expected.voxels());
 }
 

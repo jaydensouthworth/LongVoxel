@@ -108,3 +108,5 @@ After moving coarse preparation into the worker, four runs on four pinned CPU co
 | General | 160.63 ms | 173.90 ms |
 
 The p95 of each pose’s slowest foreground poll was 0.086–0.105 ms with the dense builder. The time before the new shape appears is still perceptible. Coarse preparation alone took 0.42–0.43 ms median for the solid grid, 3.03 ms for the sparse grid and 4.86–5.06 ms for the multicolour grid.
+
+For rotations around Y the editor can compute the horizontal mapping once per vertical column. A second comparison in the same order, again using four pinned cores, measured 50.22, 8.37, 8.04 and 46.70 ms median from pointer to exact scene. The column path took 11.13 and 9.22 ms p95. Its slowest foreground poll per pose took 0.083 and 0.063 ms p95. World generation overlapped the first control and its worst pose took 1.06 s. All six output hashes from `large_model_transform_profile` matched, including the gallery and striped model under a free turn. The scalar comparison covers partial cells, fractional pivots and order-dependent material collisions on shrinking a rotated model.
