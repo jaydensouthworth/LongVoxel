@@ -171,6 +171,82 @@ SPIR-V bytes embedded in its executable. Primary-trace SHA-256 prefixes
 in commit order were `aa42cb94fee0ae9c`, `ef0527e251dedc17` and
 `bc1da2210f249bb9`.
 
+A follow-up sign-based cell-exit test (`806b88b`) matched the forest
+geometry within 1/255. Two runs per shader averaged 1.8661 ms in trace on
+the flight with the existing exit test and 1.8668 ms with the candidate.
+On the ground they averaged 1.3264 and 1.3263 ms. The existing cell-exit
+test stays in the renderer.
+
+### Traversal stack and quarter-rate resolve
+
+On an RTX 2080 SUPER the Alpine flight compares the original shaders
+(`edefadd`), the workgroup traversal stack (`c989684`) and the stack plus
+quarter-rate resolve (`2ad3f82`). To reproduce each revision from a full
+cached Alpine scene, build its release binary and run from the project root.
+
+```sh
+nix develop -c cargo build --release -p voxel-app
+nix develop -c env LV_DUMP_TIMES=/tmp/alpine-pass-times.txt target/release/voxel \
+  --scene assets/scenes/alpine/alpine.scene.ron --width 2560 --height 1440 \
+  --quarter --no-stream --no-effects --full-start --path bench:40@300 --frames 4200 \
+  --out /tmp/alpine-quarter.png
+```
+
+The comparison used the same executable and selected GLSL modules compiled
+with `glslc --target-env=vulkan1.3 -O`. The diagnostic renderer took two
+extra timestamps around reflection work. Its GPU frame total sums the
+same passes as the release. The sample comprises frames 1,051–4,200.
+The primary-ray column times the scheduled primary-ray dispatch. The
+slowest 1% column averages the 31 longest complete GPU frames in each run.
+
+| Shaders, run | Primary rays mean ms | Resolve mean ms | Full GPU mean ms | Full GPU p99 ms | Slowest 1% mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, 1 | 1.526 | 0.548 | 2.744 | 2.904 | 3.232 |
+| Stack, 1 | 1.393 | 0.548 | 2.597 | 2.754 | 3.010 |
+| Stack, 2 | 1.392 | 0.547 | 2.595 | 2.740 | 2.994 |
+| Original, 2 | 1.524 | 0.546 | 2.737 | 2.890 | 3.145 |
+| Stack and resolve, 1 | 1.388 | 0.492 | 2.536 | 2.682 | 2.989 |
+| Stack and resolve, 2 | 1.391 | 0.492 | 2.540 | 2.685 | 2.961 |
+
+The streamed flight with effects enabled ran once per stack variant.
+Original/stack GPU p99 was 3.441/3.272 ms, and the wall-clock 1% low was
+208/149 fps. Streamer progress and CPU contention differed between runs.
+The fixed-world flights above isolate the GPU change. The desktop flight
+measures the 4.00 ms goal with presentation and the simulation thread.
+
+For a render check, replace the flight path with
+`--view-pos 30128,0,30788 --agl 2.8 --yaw 200 --pitch 2 --path forward:20
+--frames 320 --debug 8`. At 2560×1440 and 1279×719, the stack plus phase
+permutation differed from the original by at most 1/255 on every pixel.
+The final release matched all 25 independently compiled SPIR-V modules
+and passed 320 frames with Vulkan synchronization validation enabled.
+On the lit flight the mean RGB difference was 0.0389–0.0395/255 across
+builds and 0.0390/255 between original repeats. A 900-frame 8 m/s strafe
+at the lake (`--view-pos 29781.7,1153.8,30121.2 --yaw 183 --pitch -8
+--path strafe:8`) differed from three originals by 0.0925–0.1058/255.
+The originals differed from one another by 0.0906–0.1021/255.
+
+The stack uses 3 KiB of compute workgroup memory. Every invocation writes
+and reads its own ancestor indices. At quarter rate the resolve maps its
+128 local invocations onto the same 32×4 pixels in a different order. Each
+run of 32 local indices visits the same phase of 32 adjacent 2×2 quads.
+This permutation uses no subgroup operations. It covers every pixel once
+at any hardware subgroup width. The performance figures are from the RTX 2080 SUPER.
+
+Validation covers specialization with the actual 32×4 pipeline values.
+`12ca2de` passed validation before specialization but the validation layer
+reported `VUID-VkPipelineShaderStageCreateInfo-pSpecializationInfo-06849`
+when freezing a vector constant. Scalar arithmetic in `2ad3f82` passes
+both that layer check and this offline reproduction:
+
+```sh
+glslc --target-env=vulkan1.3 -O -I crates/voxel-engine/shaders \
+  crates/voxel-engine/shaders/resolve.comp -o /tmp/resolve.spv
+spirv-opt --set-spec-const-default-value "0:32 1:4" --freeze-spec-const \
+  --fold-spec-const-op-composite --eliminate-dead-const /tmp/resolve.spv -o /tmp/resolve-32x4.spv
+spirv-val --target-env vulkan1.3 /tmp/resolve-32x4.spv
+```
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
