@@ -1,0 +1,80 @@
+(
+    format: 1,
+    name: "alpine/setting",
+    role: Layer,
+    entities: [
+        (id: "sun", name: "sun", parts: { "Sun": () }),
+        (id: "air", name: "air", parts: { "Air": () }),
+        (id: "wind", name: "a breeze up the valley", parts: { "Wind": (direction: (0.8, 0.6), strength: 1.25) }),
+        (id: "storm", name: "storm", parts: { "Transform": (at: (29568.0, 1152.656402432388, 30458.0)) }),
+        (id: "storm.cloud", name: "storm cloud", parent: Some("storm"), parts: {
+            "Transform": (at: (0.0, 150.0, 0.0)),
+            "Cloud": (radius_m: 170.0, height_m: 95.0, color: (0.86, 0.87, 0.9), sun_through: 0.22, veil_per_m: 0.004, seed: 7),
+        }),
+        (id: "storm.rain", name: "rain", parent: Some("storm"), parts: { "ParticleZone": (kind: "rain", radius_m: 95.0, below_m: 110.0, above_m: 150.0) }),
+        (id: "storm.rain-far", name: "rain, from afar", parent: Some("storm"), parts: { "ParticleZone": (kind: "rain, from afar", radius_m: 95.0, below_m: 110.0, above_m: 150.0) }),
+        (id: "storm.wind", name: "wind under the storm", parent: Some("storm"), parts: { "WindZone": (radius_m: 190.0, extra: 1.6) }),
+        (id: "storm.leaves", name: "leaves torn off", parent: Some("storm"), parts: { "Emitter": (effect: "storm leaves", follow_m: 150.0, ride_m: 38.0) }),
+        (id: "storm.whitecaps", name: "whitecaps", parent: Some("storm"), parts: { "Emitter": (effect: "whitecaps", follow_m: 170.0, ride_m: 6.0) }),
+        (id: "storm.foam", name: "shore foam", parent: Some("storm"), parts: { "Emitter": (effect: "shore foam", follow_m: 900.0, ride_m: 6.0) }),
+        (id: "meadow.motes", name: "motes in the meadow", parts: {
+            "Transform": (at: (30108.0, 1321.4802769278435, 30780.0)),
+            "Emitter": (effect: "motes", follow_m: 70.0, ride_m: 0.5),
+        }),
+        (id: "meadow.sparks", name: "sparks in the meadow", off: true, parts: {
+            "Transform": (at: (30103.0, 1323.9802769278435, 30776.0)),
+            "Emitter": (effect: "sparks"),
+        }),
+        (id: "spawn", name: "spawn", parts: {
+            "Transform": (at: (30128.0, 1354.223388671875, 30788.0), rot: YawPitch(180.0, -6.0)),
+            "View": (),
+            "Spawn": (),
+            "viewer:flight": (),
+        }),
+        (id: "vista", name: "vista", parts: {
+            "Transform": (at: (30128.0, 5930.2236328125, 30788.0), rot: YawPitch(225.0, -6.0)),
+            "View": (),
+        }),
+        (id: "tour", name: "tour", parts: {}),
+        (id: "tour.1", name: "tour 1", parent: Some("tour"), parts: {
+            "Transform": (at: (30128.0, 1354.223388671875, 30788.0), rot: YawPitch(188.0, -7.0)),
+            "View": (),
+            "Tour": (order: 1, stay_s: 6.0, turn_deg_s: 3.0, caption: "the valley from where it starts: a storm stands over the lake\'s near shore"),
+        }),
+        (id: "tour.2", name: "tour 2", parent: Some("tour"), parts: {
+            "Transform": (at: (29700.0, 1156.0, 30250.0), rot: YawPitch(122.0, 5.0)),
+            "View": (),
+            "Tour": (order: 2, stay_s: 8.0, walk_m_s: 1.5, caption: "the cloud is mist in big voxels: lit through, with its shadow and its image in the lake"),
+        }),
+        (id: "tour.3", name: "tour 3", parent: Some("tour"), parts: {
+            "Transform": (at: (29560.0, 1153.7, 30455.0), rot: YawPitch(222.0, -9.0)),
+            "View": (),
+            "Tour": (order: 3, stay_s: 10.0, walk_m_s: 0.5, turn_deg_s: -1.5, on_foot: true, caption: "rain lands: each drop stops where it meets water, leaf or ground, and leaves a ring"),
+        }),
+        (id: "tour.4", name: "tour 4", parent: Some("tour"), parts: {
+            "Transform": (at: (29598.0, 1163.467303660981, 30484.0), rot: YawPitch(205.0, -16.0)),
+            "View": (),
+            "Tour": (order: 4, stay_s: 9.0, walk_m_s: 0.35, turn_deg_s: 2.0, on_foot: true, caption: "wind in the storm: the grass leans hard with the gusts"),
+        }),
+        (id: "tour.5", name: "tour 5", parent: Some("tour"), parts: {
+            "Transform": (at: (29598.0, 1164.3673036609812, 30484.0), rot: YawPitch(300.0, 6.0)),
+            "View": (),
+            "Tour": (order: 5, stay_s: 13.0, turn_deg_s: -6.0, on_foot: true, caption: "in the storm\'s wind: leaves torn from the trees in each gust and carried inland; turning to the lake, whitening under the same gusts"),
+        }),
+        (id: "tour.6", name: "tour 6", parent: Some("tour"), parts: {
+            "Transform": (at: (30114.0, 1324.9876024730818, 30782.0), rot: YawPitch(200.0, -20.0)),
+            "View": (),
+            "Tour": (order: 6, stay_s: 9.0, walk_m_s: 0.4, turn_deg_s: 2.0, on_foot: true, caption: "away from the storm, a breeze: the same grass at head height"),
+        }),
+        (id: "tour.7", name: "tour 7", parent: Some("tour"), parts: {
+            "Transform": (at: (30108.0, 1322.9802769278435, 30780.0), rot: YawPitch(215.0, -4.0)),
+            "View": (),
+            "Tour": (order: 7, stay_s: 10.0, walk_m_s: 0.3, turn_deg_s: 3.0, on_foot: true, caption: "motes: they show where the sun reaches them (a ray from each) and are gone where they touch a leaf - B throws sparks"),
+        }),
+        (id: "tour.8", name: "tour 8", parent: Some("tour"), parts: {
+            "Transform": (at: (29831.009075514346, 1154.3819623040138, 30043.561456765274), rot: YawPitch(-177.4867, -14.0)),
+            "View": (),
+            "Tour": (order: 8, stay_s: 12.0, turn_deg_s: 1.5, on_foot: true, caption: "a calm shore: foam where the waves run up it, begun where rays find the water shallow"),
+        }),
+    ],
+)

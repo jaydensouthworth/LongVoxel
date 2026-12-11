@@ -1,11 +1,13 @@
 //! LongVoxel test harness. Headless render → PNG, or interactive viewer.
 
+mod alpine_author;
 mod alpine_content;
 mod emitter_test;
 mod governor;
 mod live;
 mod scene_sim;
 mod viewer;
+mod viewer_tools;
 
 // The streamer builds what it generates as small heap blocks on a dozen
 // threads and frees them on another: the system's allocator is slow at
@@ -166,9 +168,9 @@ struct Args {
     sim_steps: u32,
     settle: bool,
     exact_stream: bool,
-    bench_speed: f32,
+    bench_speed: Option<f32>,
     /// Height the benchmark flight holds over the ground ahead, metres.
-    bench_agl: f32,
+    bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
     vista: bool,
     stream_test: Option<Vec3>,
@@ -256,8 +258,8 @@ fn parse_args() -> Args {
         sim_steps: 360,
         settle: false,
         exact_stream: false,
-        bench_speed: 40.0,
-        bench_agl: 34.0,
+        bench_speed: None,
+        bench_agl: None,
         vista: false,
         stream_test: None,
         edit_test: false,
@@ -369,15 +371,15 @@ fn parse_args() -> Args {
             "--tour-stop" => a.tour_stop = Some(val().parse().unwrap()),
             "--settle" => a.settle = true,
             "--exact-stream" => a.exact_stream = true,
-            "--bench-speed" => a.bench_speed = val().parse().unwrap(),
-            "--bench-agl" => a.bench_agl = val().parse().unwrap(),
+            "--bench-speed" => a.bench_speed = Some(val().parse().unwrap()),
+            "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
                 a.vista = true;
                 a.yaw_deg = 225.0;
                 a.pitch_deg = -6.0;
-                (a.yaw_said, a.pitch_said) = (true, true);
-                a.bench_agl = VISTA_AGL_M;
+                (a.yaw_said, a.pitch_said) = (false, false);
+                a.bench_agl = Some(VISTA_AGL_M);
             }
             "--stream-test" => a.stream_test = Some(vec3(val())),
             // (with --stream-test: then change the world, and compare again)
@@ -417,15 +419,6 @@ fn overrides(args: &Args) -> Result<Overrides> {
         no_far: args.no_far,
         ..Default::default()
     };
-    // The alpine scene's own flags: the layer its maker makes, made as
-    // they ask. (Said of a scene that has no such layer, they are noted
-    // and do nothing.)
-    if args.seed.is_some() || args.depth.is_some() || args.no_placed || args.scene_forest || args.no_forest {
-        over.replace.push((
-            alpine_content::MAKER.into(),
-            alpine_content::made(args.seed, args.depth, args.no_placed, args.scene_forest, args.no_forest)?,
-        ));
-    }
     // The sun, the air and the exposure, on whichever entity of the scene
     // carries each. (As Rust writes a float it reads back the same.)
     let mut set = |carrier: &str, kind: &str, field: &str, value: Option<f32>| {
@@ -444,10 +437,6 @@ fn overrides(args: &Args) -> Result<Overrides> {
     }
     Ok(over)
 }
-
-/// The material the test viewer builds with, by the name a scene has it
-/// under.
-const BUILDS_WITH: &str = "rock";
 
 /// The alpine scene's own source, for the tests and switches that are
 /// that scene's: they ask it of its forest and its lake, which no other
@@ -611,7 +600,7 @@ fn spring_test(
         anyhow::bail!("nothing within 800 m of where the camera looks");
     };
     let poured = if pour > 0.0 {
-        let m3 = scene_sim::pour(&mut sim.world, hit + Vec3::Y * (pour + 0.3), pour);
+        let m3 = scene_sim::pour(&mut sim.world, hit + Vec3::Y * (pour + 0.3), pour)?;
         log::info!("a ball of water of {pour} m ({m3:.2} m3) poured at {:.0},{:.0},{:.0}", hit.x, hit.y, hit.z);
         m3
     } else {
@@ -3092,6 +3081,14 @@ fn main() -> Result<()> {
             std::process::exit(if same { 0 } else { 1 });
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("--author") {
+        let argv: Vec<_> = std::env::args().skip(2).collect();
+        anyhow::ensure!(argv.as_slice() == ["alpine"], "usage: voxel --author alpine");
+        let (_, root) = find_scene("alpine")?;
+        let mut reg = Registry::core();
+        alpine_content::register(&mut reg);
+        return alpine_content::write_setting(&root, &reg);
+    }
     let args = parse_args();
     if args.sheet_bench {
         return sheet_bench();
@@ -3099,24 +3096,21 @@ fn main() -> Result<()> {
 
     // The scene, opened from its file. What its layers may name is what
     // is registered here: the engine's own, and the alpine test scene's
-    // code, which still makes every part of that scene (alpine_content.rs).
+    // generator and authoring code.
     let mut code = Registry::core();
     alpine_content::register(&mut code);
     let (project, scene_file) = find_scene(&args.scene)?;
     alpine_content::physics_from(&project.root);
-    let scene = Scene::read(&scene_file, &code, &overrides(&args)?)?;
+    let variant = alpine_content::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
+        no_forest: args.no_forest, scene_forest: args.scene_forest };
+    let scene = alpine_content::open(&scene_file, &code, overrides(&args)?, variant)?;
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
     }
     // (the alpine scene's own source, for what is that scene's alone)
-    let near_src = scene.content::<AlpineSource>();
+    let near_src = alpine_content::source(&scene)?;
     let registry = scene.materials().clone();
-    // The materials this program names: the one its viewer builds with
-    // (and `--edit-test` puts its walls up in), which is the scene's rock
-    // if it has a material of that name; and the liquid that lies in
-    // sheets, which is whichever the scene gives that part to.
-    let build_with = scene.material(BUILDS_WITH);
-    let no_build = format!("this scene has no material \"{BUILDS_WITH}\" to build with");
+    let tools = viewer_tools::ViewerTools::read(&scene)?;
     let sheet_liquid = scene.role(voxel_scene::kinds::SHEET_LIQUID).unwrap_or(0);
     let size_vox = 4i64.pow(scene.frame().depth);
     let world_m = size_vox as f32 * VOXEL_SIZE_M;
@@ -3173,17 +3167,22 @@ fn main() -> Result<()> {
     let gen_angle = (pix_angle * args.gen_bias) as f64;
     // the scene's guided tour, if it has one, and (--tour-stop) one stop
     // of it to stand at
-    let tour = scene
-        .content::<Vec<voxel_engine::alpine_effects::TourStop>>()
-        .map(|tour| (*tour).clone())
-        .unwrap_or_default();
+    let tour = scene.tour()?;
+    let vista = if args.vista { scene.view("vista")? } else { None };
+    let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
+    let mut flight = scene.stage().part::<alpine_author::Flight>(spawns[0].0)?.unwrap_or_default();
+    if let Some(speed) = args.bench_speed {
+        flight.speed_m_s = speed;
+    }
+    if let Some(height) = args.bench_agl {
+        flight.over_ground_m = height;
+    }
     let mut args = args;
-    // (the camera looks as the scene's start view does, unless told)
     if !args.yaw_said {
-        args.yaw_deg = scene.start().yaw_deg;
+        args.yaw_deg = vista.map_or_else(|| if args.vista { 225.0 } else { scene.start().yaw_deg }, |v| v.yaw_deg);
     }
     if !args.pitch_said {
-        args.pitch_deg = scene.start().pitch_deg;
+        args.pitch_deg = vista.map_or_else(|| if args.vista { -6.0 } else { scene.start().pitch_deg }, |v| v.pitch_deg);
     }
     if let Some(stop) = args.tour_stop.and_then(|n| tour.get(n.wrapping_sub(1))) {
         log::info!(
@@ -3202,7 +3201,11 @@ fn main() -> Result<()> {
             p.y = height(p.x as f64, p.z as f64, 0.1, "--agl")? as f32 + agl;
         }
         if args.vista {
-            p.y = height(p.x as f64, p.z as f64, 0.1, "--vista")? as f32 + VISTA_AGL_M;
+            if let Some(view) = vista.filter(|_| args.view_pos.is_none()) {
+                p = Vec3::from(view.at.map(|x| x as f32));
+            } else {
+                p.y = height(p.x as f64, p.z as f64, 0.1, "--vista")? as f32 + VISTA_AGL_M;
+            }
         }
         p
     };
@@ -3289,7 +3292,7 @@ fn main() -> Result<()> {
     }
     if let Some(delta) = args.stream_test {
         // (--edit-test: what it builds, it builds of the rock the viewer builds with)
-        let edits = if args.edit_test { Some((edits, build_with.ok_or_else(|| anyhow::anyhow!("--edit-test: {no_build}"))?)) } else { None };
+        let edits = if args.edit_test { Some((edits, tools.build_material(&scene)?)) } else { None };
         return stream_test(world, trees, &registry, gen_angle, pos, delta, far_root, edits);
     }
     if args.shift_test {
@@ -3382,6 +3385,8 @@ fn main() -> Result<()> {
     drop(world);
     let streaming = !args.no_stream;
 
+    #[cfg(debug_assertions)]
+    let effects_builds = voxel_scene::effects::build_count();
     if args.view {
         // What the viewer's frames are made with: the streamer and, on a
         // thread of its own, the scene's simulation if it runs one.
@@ -3407,7 +3412,7 @@ fn main() -> Result<()> {
                 live.heap(args.bodies, cam_pos + Vec3::new(cy, 0.0, sy) * 7.0 + Vec3::Y * 1.5);
             }
         }
-        return viewer::run(
+        let result = viewer::run(
             gpu,
             gpu_world,
             live,
@@ -3440,10 +3445,10 @@ fn main() -> Result<()> {
                     // what flies over it flies as over a plain at 0 m)
                     None => Arc::new(|_, _| 0.0),
                 },
-                bench_speed: args.bench_speed,
-                bench_agl: args.bench_agl,
+                flight,
                 materials: registry,
-                build_with,
+                build_with: tools.build_material(&scene).map_err(|error| error.to_string()),
+                dig: tools.dig,
                 sheet_liquid,
                 env,
                 light_budget: args.light_budget,
@@ -3452,6 +3457,11 @@ fn main() -> Result<()> {
                 pitch: args.pitch_deg.to_radians(),
             },
         );
+        #[cfg(debug_assertions)]
+        if args.bench_secs > 0.0 {
+            assert_eq!(voxel_scene::effects::build_count(), effects_builds, "effects rebuilt during the benchmark flight");
+        }
+        return result;
     }
 
     // What the frames of a run without a window are made with: the
@@ -3576,7 +3586,7 @@ fn main() -> Result<()> {
                 Some((_, before)) => {
                     // (as a sheet: no voxel of the world is made water
                     // for it, and nothing is to be built again)
-                    let m3 = scene_sim::pour(&mut sim.world, before + Vec3::Y * (args.pour + 0.3), args.pour);
+                    let m3 = scene_sim::pour(&mut sim.world, before + Vec3::Y * (args.pour + 0.3), args.pour)?;
                     log::info!("poured a ball of {:.1} m of water ({m3:.1} m3) at {:.1},{:.1},{:.1}", args.pour, before.x, before.y, before.z);
                 }
                 None => log::warn!("--pour: nothing within 200 m of where the camera looks"),
@@ -3596,7 +3606,7 @@ fn main() -> Result<()> {
                     breaker.dig(hit, args.dig, (2.0 + 3.0 * args.dig).min(24.0), if args.dig > 4.0 { 240 } else { 96 });
                     // (and throws up what the viewer's dig does - when the
                     // simulation sets off: see LV_SIM_AFTER)
-                    for (name, scale) in scene_sim::dig_throws(args.dig) {
+                    for (name, scale) in scene_sim::dig_throws(&tools.dig, args.dig) {
                         if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
                             bursts.push((*effect, [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64], scale));
                         }
@@ -3612,7 +3622,7 @@ fn main() -> Result<()> {
                         for (slot, shape) in &change.models {
                             renderer.set_body_model(*slot, shape.dims, &shape.mats)?;
                         }
-                        scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
+                        scene_sim::throw_rubble(&tools.dig, &effects_too, &change.thrown, |e, at, scale| bursts.push((e, at, scale)));
                         match change.dug {
                             Some(ms) => log::info!(
                                 "dug {:.1} m at {:.1},{:.1},{:.1}: {} pieces broke off ({:.1} ms; edits kept: {:?})",
@@ -3819,8 +3829,7 @@ fn main() -> Result<()> {
             now = sim.world.resource::<voxel_sim::app::Time>().step as f32 * sim.dt();
             for (at, radius, _) in dig_then.iter().filter(|d| d.2 >= now - half && d.2 < now + half) {
                 breaker.dig(*at, *radius, (2.0 + 3.0 * radius).min(24.0), if *radius > 4.0 { 240 } else { 96 });
-                scene_sim::let_out(&mut sim.world, *at + Vec3::Y * 0.2, *radius);
-                for (name, scale) in scene_sim::dig_throws(*radius) {
+                for (name, scale) in scene_sim::dig_throws(&tools.dig, *radius) {
                     if let Some((_, effect)) = thrown.iter().find(|(n, _)| n == name) {
                         renderer.burst(*effect, [at.x as f64, at.y as f64 + 0.2, at.z as f64], scale);
                     }
@@ -3841,7 +3850,7 @@ fn main() -> Result<()> {
             for (slot, shape) in &change.models {
                 renderer.set_body_model(*slot, shape.dims, &shape.mats)?;
             }
-            scene_sim::throw_rubble(&effects_too, &change.thrown, |e, at, scale| renderer.burst(e, at, scale));
+            scene_sim::throw_rubble(&tools.dig, &effects_too, &change.thrown, |e, at, scale| renderer.burst(e, at, scale));
             if change.dug.is_none() {
                 log::info!("at {now:.1} s: cut loose: {} whole, and {} pieces", change.wholes, change.models.len());
             }
@@ -3944,20 +3953,20 @@ fn main() -> Result<()> {
                     // distance in as many frames, on another track.)
                     let (speed, fps) = speed.split_once('@').unwrap_or((speed, "100"));
                     let (speed, step): (f32, f32) =
-                        (speed.parse().unwrap_or(40.0), 1.0 / fps.parse().unwrap_or(100.0f32));
+                        (speed.parse().unwrap_or(flight.speed_m_s), 1.0 / fps.parse().unwrap_or(100.0f32));
                     let t = i as f32 * step;
-                    camera.yaw = cam.yaw + 0.45 * (t * 0.17).sin();
+                    camera.yaw = cam.yaw + flight.weave_rad * (t * 0.17).sin();
                     let (sy, cy) = camera.yaw.sin_cos();
                     let heading = Vec3::new(cy, 0.0, sy);
                     camera.pos += heading * speed * step;
                     let q = camera.pos;
                     let mut g = height(q.x as f64, q.z as f64, 1.0, "--path bench")?;
-                    for ahead in [40.0f32, 90.0, 160.0] {
+                    for ahead in flight.look_ahead_m {
                         let a = q + heading * ahead;
                         g = g.max(height(a.x as f64, a.z as f64, 1.0, "--path bench")?);
                     }
                     camera.pos.y +=
-                        (g as f32 + args.bench_agl - camera.pos.y) * (step * 1.5).min(1.0);
+                        (g as f32 + flight.over_ground_m - camera.pos.y) * (step * 1.5).min(1.0);
                     camera.pitch = cam.pitch + 0.05 * (t * 0.23).sin();
                 } else {
                     camera = path_camera(cam, p, i);
@@ -4404,6 +4413,10 @@ fn main() -> Result<()> {
         log::info!("wrote {}", args.out.display());
     }
 
+    #[cfg(debug_assertions)]
+    if args.path.as_deref().is_some_and(|p| p.starts_with("bench:")) {
+        assert_eq!(voxel_scene::effects::build_count(), effects_builds, "effects rebuilt during the benchmark flight");
+    }
     // (the streamer goes before the world it was building; with it, the
     // simulation, if there was one)
     drop(live);

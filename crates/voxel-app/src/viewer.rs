@@ -51,20 +51,17 @@ pub struct ViewerConfig {
     pub exit_after_s: f32,
     /// The scene's guided tour (`--tour`): the camera goes from stop to
     /// stop and the window's title says what each shows. Empty: none.
-    pub tour: Vec<voxel_engine::alpine_effects::TourStop>,
+    pub tour: Vec<voxel_scene::kinds::TourStop>,
     /// What the scene has besides voxels (particles).
     pub effects: voxel_engine::effects::Effects,
     pub world: WorldInfo,
     /// Terrain height at (x, z) in meters, for the benchmark flight.
     pub ground: std::sync::Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-    /// Benchmark flight speed, m/s.
-    pub bench_speed: f32,
-    /// Height the benchmark flight holds over the ground ahead, metres.
-    pub bench_agl: f32,
+    pub flight: crate::alpine_author::Flight,
     pub materials: voxel_engine::material::MaterialRegistry,
-    /// The material T puts a ball of where the camera looks (none: the
-    /// scene has none of that name, and T says so).
-    pub build_with: Option<u8>,
+    /// The scene's material for the build tool, or why it is unavailable.
+    pub build_with: std::result::Result<u8, String>,
+    pub dig: crate::viewer_tools::DigEffects,
     /// The material of the liquid that lies in sheets (0: the scene does
     /// not say).
     pub sheet_liquid: u8,
@@ -359,7 +356,7 @@ impl App {
         let Some(live) = self.live.as_mut().filter(|live| live.simulated()) else { return };
         match live.look(self.cam.pos, self.cam.basis().z_axis, 150.0) {
             Some((_, before)) => {
-                live.puff("smoke", before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
+                live.puff(self.cfg.dig.smoke.clone(), before + glam::Vec3::Y * 0.6, 40.0, 1.2, 1.0);
                 log::info!("smoke let out at {:.1},{:.1},{:.1}", before.x, before.y, before.z);
             }
             None => log::info!("nothing within 150 m to set a smoke pot on"),
@@ -416,7 +413,7 @@ impl App {
                         // (what it throws up, if the scene has them)
                         if let Some(swap) = self.swap.as_mut() {
                             let at = [hit.x as f64, hit.y as f64 + 0.2, hit.z as f64];
-                            for (name, scale) in crate::scene_sim::dig_throws(radius) {
+                            for (name, scale) in crate::scene_sim::dig_throws(&self.cfg.dig, radius) {
                                 if let Some(effect) = self.cfg.effects.effect_named(name) {
                                     swap.particles.burst(effect, at, scale);
                                 }
@@ -433,15 +430,17 @@ impl App {
                         // it fell, is as a sheet a film on the ground
                         // within a second.)
                         live.pour(before + Vec3::Y * 1.1, 1.0);
-                        log::info!("a ball of water poured at {:.1},{:.1},{:.1}", hit.x, hit.y, hit.z);
                         return;
                     }
-                    let Some(rock) = self.cfg.build_with else {
-                        log::info!("this scene has no rock to put there");
-                        return;
+                    let material = match &self.cfg.build_with {
+                        Ok(id) => *id,
+                        Err(reason) => {
+                            log::info!("{reason}");
+                            return;
+                        }
                     };
                     let Some(breaker) = live.breaker() else { return };
-                    let change = breaker.fill(before, 0.6, rock);
+                    let change = breaker.fill(before, 0.6, material);
                     // (the simulation, the streamer and the renderer
                     // each hear of it)
                     live.changed(change.lo, change.hi, Who::Breaker(change), self.renderer.as_mut());
@@ -723,7 +722,7 @@ impl App {
     fn tour_step(&mut self) {
         let t = self.time0.elapsed().as_secs_f32();
         let stops = &self.cfg.tour;
-        let pose = |s: &voxel_engine::alpine_effects::TourStop| {
+        let pose = |s: &voxel_scene::kinds::TourStop| {
             (
                 Vec3::new(s.pos[0] as f32, s.pos[1] as f32, s.pos[2] as f32),
                 s.yaw_deg.to_radians(),
@@ -731,7 +730,7 @@ impl App {
             )
         };
         // where a stop leaves the camera when its time is up
-        let end = |s: &voxel_engine::alpine_effects::TourStop, tau: f32| {
+        let end = |s: &voxel_scene::kinds::TourStop, tau: f32| {
             let (mut p, yaw0, pitch) = pose(s);
             let yaw = yaw0 + s.turn_deg_s.to_radians() * tau;
             // (it walks the way it first faced)
@@ -869,18 +868,18 @@ impl App {
             // in view - and it never points the camera into a hillside.
             let t = self.time0.elapsed().as_secs_f32();
             let step = dt.min(0.05);
-            self.cam.yaw = self.cfg.yaw + 0.45 * (t * 0.17).sin();
+            self.cam.yaw = self.cfg.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
             let heading = Vec3::new(cy, 0.0, sy);
-            self.cam.pos += heading * self.cfg.bench_speed * step;
+            self.cam.pos += heading * self.cfg.flight.speed_m_s * step;
             // stay above the highest ground on the way ahead
             let p = self.cam.pos;
             let mut g: f64 = (self.cfg.ground)(p.x as f64, p.z as f64);
-            for ahead in [40.0f32, 90.0, 160.0] {
+            for ahead in self.cfg.flight.look_ahead_m {
                 let q = p + heading * ahead;
                 g = g.max((self.cfg.ground)(q.x as f64, q.z as f64));
             }
-            let want = g as f32 + self.cfg.bench_agl;
+            let want = g as f32 + self.cfg.flight.over_ground_m;
             self.cam.pos.y += (want - self.cam.pos.y) * (step * 1.5).min(1.0);
             self.cam.pitch = self.cfg.pitch + 0.05 * (t * 0.23).sin();
             if t > self.cfg.bench_secs {
@@ -997,7 +996,7 @@ impl App {
         // thread).
         let live = self.live.as_mut().unwrap();
         let stream_writes = {
-            let (swap, effects) = (&mut self.swap, &self.cfg.effects);
+            let (swap, effects, dig) = (&mut self.swap, &self.cfg.effects, &self.cfg.dig);
             // (what a dig has made of the world, or has been found to
             // have cut loose - a tree gone through at the trunk - which
             // leaves the world and comes down: its rubble is thrown up
@@ -1006,7 +1005,7 @@ impl App {
             live.frame(&self.cam, Pace::Clock, renderer, &mut |change, _| {
                 let (pieces, dug, wholes) = (change.models.len(), change.dug, change.wholes);
                 if let Some(swap) = swap.as_mut() {
-                    crate::scene_sim::throw_rubble(effects, &change.thrown, |e, at, scale| {
+                    crate::scene_sim::throw_rubble(dig, effects, &change.thrown, |e, at, scale| {
                         swap.particles.burst(e, at, scale)
                     });
                     for (slot, shape) in &change.models {

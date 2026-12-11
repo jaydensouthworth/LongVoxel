@@ -1,10 +1,5 @@
-// The physical side of the test scene: how the simulation runs, what the
-// scene's materials are to a body that meets them, and the bodies there
-// are to spawn. Read from here each time the test scene is opened (by
-// the scene's own code: voxel-app, alpine_content.rs), so a change is a
-// start away; a copy is compiled into voxel-sim (`data`) for a binary
-// run where there is no project. Until these tables are rows of the
-// scene's own files.
+// Original alpine physics definitions, kept for legacy scene makers and
+// for parity checks on the authored tables in scenes/alpine and lib.
 (
     // Steps a second, and the sub-steps each is solved in.
     tick_hz: 60.0,

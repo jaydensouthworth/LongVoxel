@@ -1,0 +1,41 @@
+// Alpine's generator uses these material IDs for its voxels. Albedo and scatter are linear RGB.
+// vary controls the per-voxel brightness variation and drift the variation over metres.
+// Solid matter gives density in kg/m³, friction and restitution. Clear materials default
+// to liquid, swaying materials to non-colliding, and all others to solid.
+(
+    format: 1, name: "alpine/materials", role: Defs,
+    defs: { "material": {
+        "grass":              (id: 1,  look: Foliage(albedo: (0.105, 0.175, 0.045), vary: 0.30, drift: 0.35), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "dirt":               (id: 2,  look: Solid(albedo: (0.160, 0.110, 0.070), vary: 0.22, drift: 0.20), matter: Solid(density: 1500.0, friction: 0.70, restitution: 0.02)),
+        "stone":              (id: 3,  look: Solid(albedo: (0.220, 0.220, 0.230), vary: 0.16, drift: 0.20), matter: Solid(density: 2650.0, friction: 0.75, restitution: 0.08)),
+        "snow":               (id: 4,  look: Solid(albedo: (0.860, 0.890, 0.940), vary: 0.03, drift: 0.05), matter: Solid(density: 400.0, friction: 0.25, restitution: 0.0)),
+        "sand":               (id: 5,  look: Solid(albedo: (0.450, 0.400, 0.280), vary: 0.12, drift: 0.15), matter: Solid(density: 1600.0, friction: 0.60, restitution: 0.01)),
+        "water":              (id: 6,  look: Clear(scatter: (0.026, 0.117, 0.124), absorb: (1.05, 0.21, 0.15), f0: 0.02), matter: Liquid(density: 1000.0)),
+        "rock":               (id: 7,  look: Solid(albedo: (0.265, 0.250, 0.235), vary: 0.22, drift: 0.30), matter: Solid(density: 2700.0, friction: 0.80, restitution: 0.08)),
+        "meadow":             (id: 8,  look: Foliage(albedo: (0.150, 0.200, 0.060), vary: 0.28, drift: 0.40), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "scree":              (id: 9,  look: Solid(albedo: (0.330, 0.310, 0.290), vary: 0.28, drift: 0.25), matter: Solid(density: 1900.0, friction: 0.85, restitution: 0.03)),
+        "bark":               (id: 10, look: Hard(albedo: (0.130, 0.090, 0.060), vary: 0.35, drift: 0.10), matter: Solid(density: 620.0, friction: 0.55, restitution: 0.12)),
+        "spruce":             (id: 11, look: Foliage(albedo: (0.034, 0.082, 0.034), vary: 0.40, drift: 0.25), matter: Nothing),
+        "spruce-inner":       (id: 12, look: Foliage(albedo: (0.020, 0.050, 0.024), vary: 0.40, drift: 0.25), matter: Nothing),
+        "spruce-tip":         (id: 13, look: Foliage(albedo: (0.066, 0.140, 0.044), vary: 0.35, drift: 0.25), matter: Nothing),
+        "larch":              (id: 14, look: Foliage(albedo: (0.095, 0.160, 0.038), vary: 0.35, drift: 0.25), matter: Nothing),
+        "larch-tip":          (id: 15, look: Foliage(albedo: (0.170, 0.240, 0.050), vary: 0.30, drift: 0.25), matter: Nothing),
+        "needle-litter":      (id: 16, look: Solid(albedo: (0.185, 0.120, 0.062), vary: 0.30, drift: 0.25), matter: Solid(density: 900.0, friction: 0.60, restitution: 0.01)),
+        "moss":               (id: 17, look: Foliage(albedo: (0.085, 0.150, 0.036), vary: 0.30, drift: 0.20), matter: Solid(density: 1200.0, friction: 0.60, restitution: 0.01)),
+        "flower-yellow":      (id: 18, look: Foliage(albedo: (0.780, 0.560, 0.050), vary: 0.10, drift: 0.0), sways: true),
+        "flower-white":       (id: 19, look: Foliage(albedo: (0.850, 0.850, 0.800), vary: 0.08, drift: 0.0), sways: true),
+        "flower-violet":      (id: 20, look: Foliage(albedo: (0.340, 0.150, 0.560), vary: 0.12, drift: 0.0), sways: true),
+        "grass-dry":          (id: 21, look: Foliage(albedo: (0.290, 0.260, 0.105), vary: 0.25, drift: 0.20), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "arolla":             (id: 22, look: Foliage(albedo: (0.028, 0.076, 0.048), vary: 0.40, drift: 0.25), matter: Nothing),
+        "arolla-tip":         (id: 23, look: Foliage(albedo: (0.055, 0.125, 0.070), vary: 0.35, drift: 0.25), matter: Nothing),
+        "lakebed":            (id: 24, look: Solid(albedo: (0.210, 0.200, 0.165), vary: 0.25, drift: 0.25), matter: Solid(density: 1700.0, friction: 0.55, restitution: 0.01)),
+        "grass-blade":        (id: 25, look: Foliage(albedo: (0.105, 0.175, 0.045), vary: 0.30, drift: 0.35), sways: true),
+        "straw-blade":        (id: 26, look: Foliage(albedo: (0.290, 0.260, 0.105), vary: 0.25, drift: 0.20), sways: true),
+        // turf with what grows on it as one colour: what a cell coarser than a voxel is given
+        "grass-sward":        (id: 27, look: Foliage(albedo: (0.1189, 0.1814, 0.0495), vary: 0.30, drift: 0.35), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "grass-sward-bloom":  (id: 28, look: Foliage(albedo: (0.1285, 0.1873, 0.0521), vary: 0.30, drift: 0.35), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "meadow-sward":       (id: 29, look: Foliage(albedo: (0.1301, 0.1876, 0.0533), vary: 0.28, drift: 0.40), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "meadow-sward-bloom": (id: 30, look: Foliage(albedo: (0.1397, 0.1936, 0.0556), vary: 0.28, drift: 0.40), matter: Solid(density: 1400.0, friction: 0.65, restitution: 0.02)),
+        "forest-floor-sward": (id: 31, look: Foliage(albedo: (0.1445, 0.1747, 0.0553), vary: 0.30, drift: 0.30), matter: Solid(density: 1300.0, friction: 0.65, restitution: 0.02)),
+    } },
+)
