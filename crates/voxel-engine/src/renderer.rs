@@ -1834,10 +1834,10 @@ impl TraceRenderer {
                 }
                 d.cmd_fill_buffer(cb, self.lc_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
-                d.cmd_fill_buffer(cb, self.holes[0].raw, 0, 16, 0);
-                d.cmd_fill_buffer(cb, self.holes[1].raw, 0, 16, 0);
+                // This frame clears its own hole queue below.
+                d.cmd_fill_buffer(cb, self.holes[1 - parity].raw, 0, 16, 0);
+                d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
-                d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
             }
             // this frame's hole queue starts empty
@@ -1861,9 +1861,8 @@ impl TraceRenderer {
             // (the request queue is emptied where it has been served: what
             // the mirrored rays ask for, after that, is next frame's)
             // the lists of mirrored rays: two dispatches of no groups
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 0, 32, 0);
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 4, 8, 1);
-            d.cmd_fill_buffer(cb, self.mirror_buf.raw, 20, 8, 1);
+            let empty_dispatches = [0u32, 1, 1, 0, 0, 1, 1, 0];
+            d.cmd_update_buffer(cb, self.mirror_buf.raw, 0, bytemuck::cast_slice(&empty_dispatches));
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -2067,6 +2066,14 @@ impl TraceRenderer {
                 );
                 let all = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (SEEN_SLOTS * 8) as u64 };
                 d.cmd_copy_buffer(cb, self.seen_buf.raw, self.seen_read[parity].raw, &[all]);
+                // The next frame needs a cleared table. Finish reading
+                // this frame's table into its host-visible copy first.
+                to(
+                    vk::PipelineStageFlags2::COPY,
+                    vk::PipelineStageFlags2::CLEAR,
+                    vk::AccessFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                );
                 d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 to(
                     vk::PipelineStageFlags2::ALL_TRANSFER,
