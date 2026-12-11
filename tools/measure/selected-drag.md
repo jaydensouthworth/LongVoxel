@@ -59,6 +59,8 @@ The two orders below repeat the same 469 pointer positions and full-rate setup d
 
 In the slowest interval 240 wall frames exceeded 4 ms. The GPU p99 was 3.129 ms in that interval. Frame delays started before the gesture. In the 0.8 s ending 0.2 s before it began, 67 of 226 frames exceeded 4 ms. In the final 0.5 s of continuous motion all 174 frames met the budget. For the 11 slowest intervals the average wait on the previous frame’s fence was 5.65 ms, and that frame’s GPU work averaged 2.89 ms. The captures do not resolve the remaining host time. CPU builds and other desktop processes were running. Two of four individual drag intervals met the 4 ms wall budget.
 
+A subsequent release (`23c4e5b`, 29/29 embedded modules verified) commits the already displayed transform directly. In a B/A/B/A run the two moving intervals recorded 3.587 and 3.610 ms wall p99. Pooled, they measured **3.607 ms wall / 3.187 ms GPU** across 2,166 frames (277 FPS). The stationary intervals measured 4.822 and 3.165 ms wall p99, pooling to 4.803 ms wall / 4.516 ms GPU across 2,247 frames (208 FPS). Both drag releases and undo saves retained the expected authored positions. Release occurs outside the timing windows.
+
 ## CPU time to rasterize a new model pose
 
 On the Ryzen 7 9800X3D, the release profile ran each new pose 12 times after warmup. It scales by 1.125, uses a 90° Y turn for the scaled turn and a 0.25 radian Y turn at unit scale for the free turn. Timings cover allocating and sampling a new dense material grid. Stream updates, GPU work and presentation have separate costs.
