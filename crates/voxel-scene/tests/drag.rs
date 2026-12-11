@@ -5,7 +5,7 @@ use voxel_engine::place::VoxelBox;
 use voxel_engine::stream::TreeDesc;
 use voxel_scene::kinds::Transform;
 use voxel_scene::{
-    Change, Fields, IdText, OpenOptions, Overrides, Project, Registry, Scene, Target,
+    Change, Cost, Fields, IdText, OpenOptions, Overrides, Project, Registry, Scene, Target,
 };
 
 fn material(tree: &TreeDesc, at: [f64; 3]) -> u8 {
@@ -45,6 +45,13 @@ fn ancestor_drag_updates_both_live_sources_and_rejects_bad_child_geometry() -> R
         id: child.clone(),
         parent: Some(parent.clone()),
     })?;
+    scene.apply(Change::Reparent {
+        id: IdText("lantern".into()),
+        parent: Some(parent.clone()),
+    })?;
+    let version = scene.effects_version();
+    let lantern = scene.effects().emitters[0].pos;
+    scene.drain();
     let dir = std::env::temp_dir().join(format!("longvoxel-drag-windows-{}", std::process::id()));
     let (built, _) = scene.build_streamed_voxels(&OpenOptions {
         cache_dir: dir.clone(),
@@ -81,6 +88,11 @@ fn ancestor_drag_updates_both_live_sources_and_rejects_bad_child_geometry() -> R
         fields: Some(Fields::of(&movement)?),
     })?;
     assert_eq!(scene.take_placement_boxes(), [old, shifted]);
+    let costs = scene.drain();
+    assert!(costs.contains(&Cost::Boxes) && costs.contains(&Cost::Effects));
+    assert_eq!(scene.effects_version(), version + 1);
+    let moved_lantern: [f64; 3] = std::array::from_fn(|a| lantern[a] + movement.at[a]);
+    assert_eq!(scene.effects().emitters[0].pos, moved_lantern);
     assert_eq!(bytes(start), [0, 0]);
     assert_eq!(bytes(end), [2, 2]);
     let new_cell = end.map(|v| (v * 16.).floor() as i64);
@@ -99,7 +111,9 @@ fn ancestor_drag_updates_both_live_sources_and_rejects_bad_child_geometry() -> R
         .is_err());
     assert!(scene.take_placement_boxes().is_empty());
     assert_eq!(bytes(end), [2, 2]);
+    assert_eq!(scene.effects_version(), version + 1);
     scene.apply(undo)?;
+    assert_eq!(scene.effects().emitters[0].pos, lantern);
     assert_eq!(scene.take_placement_boxes(), [shifted, old]);
     assert_eq!(bytes(start), [2, 2]);
     assert_eq!(bytes(end), [0, 0]);
@@ -110,6 +124,12 @@ fn ancestor_drag_updates_both_live_sources_and_rejects_bad_child_geometry() -> R
             .at,
         [0.; 3]
     );
+    scene.drain();
+    scene.set(parent.id()?, &movement)?;
+    assert_eq!(scene.effects().emitters[0].pos, moved_lantern);
+    let costs = scene.drain();
+    assert!(costs.contains(&Cost::Boxes) && costs.contains(&Cost::Effects));
+    assert_eq!(bytes(end), [2, 2]);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
