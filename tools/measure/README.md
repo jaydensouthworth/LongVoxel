@@ -96,6 +96,8 @@ was written for.)
   round trip as it stands - one block of text, to be the same as
   `scene_golden.txt` here; beside it the stills and the times.
   `scene_golden.sh --compare <label> <label>` sets two runs side by side.
+  The [reference audit](scene-regression.md) explains the changed
+  leaf packing and tool precision in the 2026-12-11 reference.
   The same binary run twice (2026-12-10): the blocks the same; the stills
   0.02-0.05/255 from themselves in the mean with 0.002-0.04% of pixels
   beyond 8/255; a mean colour of `lod_truth.sh` 1/255 off; the flights that

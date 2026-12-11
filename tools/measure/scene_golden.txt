@@ -3,17 +3,17 @@ loaded cached near world (63594649 nodes)
 loaded cached far world (43452725 nodes)
 == 2. the world, built afresh (LV_WORLD_HASH)
    --no-placed
-near world: nodes 42320138a4af4f48, materials 947a328586ef1271, normals eca508878159f8cc
-far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+near world: nodes fb2db6d7f7868708, materials 62ac87c747ba1569, normals eca508878159f8cc
+far world: nodes b9c62f308d3dd800, materials 87ffa97b13fecb61, normals 7b98c5d731985a55
    --scene-forest
-near world: nodes 890202f97eed1cc8, materials 1e93968978cbfee6, normals ac31209f95ab4b03
-far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+near world: nodes 28f5d64d7368a743, materials 1d91b542a5873d9a, normals ac31209f95ab4b03
+far world: nodes b9c62f308d3dd800, materials 87ffa97b13fecb61, normals 7b98c5d731985a55
    --no-forest
-near world: nodes 97fc366a703e0047, materials 1e6f703c48440043, normals 399eeb0fe30a59e3
-far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+near world: nodes 090fdf0c7e507819, materials 121cf5d7031c7ee2, normals 399eeb0fe30a59e3
+far world: nodes b9c62f308d3dd800, materials 87ffa97b13fecb61, normals 7b98c5d731985a55
    default
-near world: nodes 6a9d7e81d161a9dc, materials d6fba6f987511897, normals 3a272965dc30f9e9
-far world: nodes e1bd6ff8f991a7ae, materials f3b895fbd8cc44ed, normals 7b98c5d731985a55
+near world: nodes 95ae4329dd92b4d1, materials d4739c88de865b6d, normals 3a272965dc30f9e9
+far world: nodes b9c62f308d3dd800, materials 87ffa97b13fecb61, normals 7b98c5d731985a55
 == 3. stills at the spawn (still_plain.png, still_all.png beside the block)
 == 4. the streamer against a fresh build, with edits; the forest against its voxels
 near tree: streamed matches a fresh build
@@ -22,38 +22,52 @@ far tree: streamed matches a fresh build
 == 5. the simulation's tests
    blast-test: pieces moving 0, unheld 0; whole things moving 0, unheld 0, hanging 0
    blast-test: it kept up
-ok: a lump of the ground cut round (41370 solid voxels of it): a dig beside it brought it down in 127 pieces, and 0 voxels of it are left where it hung
+ok: a lump of the ground cut round (41538 solid voxels of it): a dig beside it brought it down in 127 pieces, and 0 voxels of it are left where it hung
 ok: a standing tree, the ground it stands on cut round and a dig made beside that: 1 came down whole; of 791 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
 ok: a standing tree, cut through at its foot: 1 came down whole; of 2327 voxels of its trunk from two to five metres up 0 still stand; 1 lay still and was written into the world
-ok: a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in 91 pieces, and 0 voxels of the post are left where it stood
-ok: written into the world: 507 pieces and 2 whole things; [0, 0] of them moving, [0, 0] with nothing under them, [0, 0] hang now; 0 bodies are left (0 awake)
+ok: a heap put on the ground with a post on it, all but an edge of the heap's bed dug away: they came down in 93 pieces, and 0 voxels of the post are left where it stood
+ok: written into the world: 509 pieces and 2 whole things; [0, 0] of them moving, [0, 0] with nothing under them, [0, 0] hang now; 0 bodies are left (0 awake)
    lake-test at 300 s: 237 tiles
    lake-test: it kept up
-   spring-test at 120 s: 89 tiles, 48108 m3 lying
+   spring-test at 120 s: 89 tiles, 48117 m3 lying
    spring-test: it kept up
 == 6. the benchmark flight (its last frame: flight.png; its times: the other file)
 == 7. cargo test --workspace
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 20 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 61 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 84 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
+test result: ok. 110 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 4 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out
+test result: ok. 79 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 5 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
-test result: ok. 149 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 157 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
@@ -64,7 +78,7 @@ near tree: streamed matches a fresh build
 far tree: streamed matches a fresh build
 the wall six kilometres off is a cell of the streamed tree
 == 9. a second scene, the yard: built afresh, and streamed (its still: yard.png)
-near world: nodes 0f3ed8b2624797ec, materials b17c5251babfa2e5, normals 79c38c79564c12e5
+near world: nodes 9ce09a0862de0c30, materials 365ebca5e0c293c5, normals 79c38c79564c12e5
 near tree: streamed matches a fresh build
    yard, one suspended crate and twenty dropped: 21 bodies, 0 awake
    bodies between 32.37 m and 33.65 m up; the five lowest: 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep, 32.37 asleep
