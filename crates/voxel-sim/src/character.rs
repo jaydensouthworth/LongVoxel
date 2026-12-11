@@ -209,7 +209,8 @@ pub fn move_box(
     Ok(result)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Character {
     pub centre_m: DVec3,
     pub half_m: DVec3,

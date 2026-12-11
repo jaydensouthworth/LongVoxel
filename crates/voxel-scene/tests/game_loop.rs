@@ -260,3 +260,32 @@ fn measure_game_frames() {
         );
     }
 }
+
+#[test]
+fn checkpoint_resumes_paused_fractional_clock_and_same_tick_order() -> Result<()> {
+    let mut scene = open(STATIC);
+    let mut game = GameLoop::start(&mut scene, TimePolicy::default())?;
+    game.command_at(2, 7)?;
+    game.command_at(2, 8)?;
+    let original = game.advance(Duration::from_millis(25), |_, _, _| Ok(()))?;
+    assert_eq!((original.tick, original.alpha), (1, 0.5));
+    game.set_paused(true)?;
+    let saved = ron::to_string(&game.clock()?)?;
+    game.stop()?;
+    let mut game = GameLoop::<i32>::start(&mut scene, TimePolicy::default())?;
+    game.restore_clock(ron::from_str(&saved)?)?;
+    assert_eq!(game.state(), State::Paused);
+    let frozen = game.advance(Duration::from_secs(2), |_, _, _| panic!("paused"))?;
+    assert_eq!((frozen.tick, frozen.alpha), (1, 0.5));
+    game.set_paused(false)?;
+    let mut received = Vec::new();
+    let resumed = game.advance(Duration::from_millis(9), |_, tick, inputs| {
+        assert_eq!(tick.number, 2);
+        received.extend_from_slice(inputs);
+        Ok(())
+    })?;
+    assert_eq!(received, [7, 8]);
+    assert_eq!((resumed.tick, resumed.alpha), (2, 0.04));
+    game.stop()?;
+    Ok(())
+}

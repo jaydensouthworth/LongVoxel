@@ -112,6 +112,8 @@ impl EditStore {
         Ok(bytes)
     }
 
+    pub fn index_hash(&self) -> Option<u64> { self.generation }
+
     pub fn exists(&self) -> bool {
         self.index.is_some()
     }

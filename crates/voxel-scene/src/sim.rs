@@ -344,6 +344,18 @@ impl Asked {
         matters
     }
 
+    // A content pack may supply body kinds and material properties outside
+    // the layer files. Include their effective values in walking checkpoints.
+    pub(crate) fn hash_walking_physics(&self, materials: &MaterialRegistry, key: &mut crate::key::KeyHasher) -> Result<()> {
+        key.value(&self.vertical_gravity()?);
+        key.value(&self.defs.bodies);
+        for matter in self.matters(materials).0.iter() {
+            key.u64(matter.phase as u64);
+            key.value(&(matter.density, matter.friction, matter.restitution));
+        }
+        Ok(())
+    }
+
     pub(crate) fn vertical_gravity(&self) -> Result<f64> {
         let row = self.parts.iter().find(|(name, _, _)| name == "physics");
         let gravity = match row {

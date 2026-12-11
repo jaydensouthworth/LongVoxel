@@ -143,7 +143,7 @@ impl Default for Cut {
 }
 
 /// Where a body's centre of mass is (metres, world) and how it is turned.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 pub struct Pose {
     pub pos: DVec3,
     pub rot: Quat,
@@ -153,13 +153,13 @@ pub struct Pose {
 #[derive(Clone, Copy, Debug)]
 pub struct PrevPose(pub Pose);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct Velocity {
     pub lin: Vec3,
     pub ang: Vec3,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct Sleep {
     /// Seconds it has been all but still.
     pub still_s: f32,
@@ -184,7 +184,7 @@ pub struct Sleep {
 /// second whether the liquid about it stands as it did (`part`) - a
 /// sheet has no voxels of the world's to change, and nobody else would
 /// tell it that a wave has come or its pond has run out.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct Soak {
     /// The share of it that is in liquid, 0..1.
     pub part: f32,
@@ -1886,3 +1886,6 @@ fn extract(world: &mut World) {
         snap.stats.awake = snap.bodies.iter().filter(|b| !b.asleep).count() as u32;
     }
 }
+
+mod checkpoint;
+pub use checkpoint::RigidCheckpoint;

@@ -55,6 +55,10 @@ struct Args {
     animation_time: Option<f64>,
     game: Option<std::path::PathBuf>,
     game_fps: u32,
+    game_save: Option<std::path::PathBuf>,
+    game_load: Option<std::path::PathBuf>,
+    game_for_ms: Option<u32>,
+    scene_said: bool,
     audio_seconds: f64,
     pos: Option<DVec3>,
     /// Camera position, when not the point the world was built around
@@ -226,6 +230,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         animation_time: None,
         game: None,
         game_fps: 250,
+        game_save: None,
+        game_load: None,
+        game_for_ms: None,
+        scene_said: false,
         audio_seconds: 1.0,
         walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
@@ -328,10 +336,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--audio-out" => a.audio_out = Some(val().into()),
             "--audio-seconds" => a.audio_seconds = val().parse().unwrap(),
             "--frames" => a.frames = val().parse().unwrap(),
-            "--scene" => a.scene = val(),
+            "--scene" => { a.scene = val(); a.scene_said = true; }
             "--import-model" | "--import-vox" => a.import_model = Some(val().into()),
             "--pos" => a.pos = Some(vec3(&val())),
             "--game" => a.game = Some(val().into()),
+            "--game-save" => a.game_save = Some(val().into()),
+            "--game-load" => a.game_load = Some(val().into()),
+            "--game-for-ms" => a.game_for_ms = Some(val().parse().expect("game duration in milliseconds")),
             "--game-fps" => a.game_fps = val().parse().expect("game presentation rate"),
             "--animation-time" => a.animation_time = Some(val().parse().expect("animation time in seconds")),
             "--nav-to" => a.nav_to = Some(vec3(&val())),
@@ -3190,7 +3201,13 @@ fn main() -> Result<()> {
         alpine::register(&mut reg);
         return alpine::write_setting(&root, &reg);
     }
-    let args = parse_args(std::env::args().skip(1));
+    let mut args = parse_args(std::env::args().skip(1));
+    anyhow::ensure!(args.game.is_some() || args.game_load.is_some() || (args.game_save.is_none() && args.game_for_ms.is_none()),
+        "--game-save and --game-for-ms require --game or --game-load");
+    let game_slot = args.game_load.as_deref().map(game::Slot::load).transpose()?;
+    if let Some(slot) = &game_slot {
+        if !args.scene_said { args.scene.clone_from(&slot.scene); }
+    }
     anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
         return sheet_bench();
@@ -3221,8 +3238,8 @@ fn main() -> Result<()> {
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
     }
-    if let Some(path) = &args.game {
-        return game::run(scene, path, args.game_fps);
+    if args.game.is_some() || game_slot.is_some() {
+        return game::run(scene, &args, game_slot);
     }
     if let Some(goal) = args.nav_to {
         use voxel_sim::navigation::{FollowStatus, GroundLimits, GroundStatus};

@@ -1100,6 +1100,48 @@ impl Scene {
         stores.iter().map(|s| Ok((s.store.load(materials, self.clean_edit_budget)?, s.ground, s.standing))).collect()
     }
 
+    /// Compatibility key for a runtime save against a freshly opened authored
+    /// scene. Includes composed overrides, external model bytes and versioned
+    /// edit-region index contents. Only requested when opening/writing a slot.
+    pub fn game_save_basis(&self) -> Result<u64> {
+        ensure!(!self.playing(), "compute the save basis before starting Play");
+        let mut key = KeyHasher::new();
+        key.str(self.name());
+        key.u64(self.stage.procedural_hash);
+        self.sim.hash_walking_physics(&self.materials, &mut key)?;
+        for (name, pack) in &self.reg.packs {
+            key.str(name);
+            key.u64(pack.fingerprint);
+        }
+        for (kind, defs) in self.stage.defs.iter() {
+            key.str(kind);
+            key.u64(defs.len() as u64);
+            for (name, fields) in defs.iter() {
+                key.str(name);
+                key.str(&fields.text());
+                if kind == "model" {
+                    if let crate::kinds::ModelRef::File(path) = self.stage.model_ref(name)? {
+                        key.u64(crate::place::hash_of(&std::fs::read(&path)
+                            .with_context(|| format!("reading model {} for the game save", path.display()))?));
+                    }
+                }
+            }
+        }
+        for (i, row) in self.stage.entities().iter().enumerate() {
+            key.str(&crate::write::record_text(row, None));
+            key.value(&self.stage.in_use(i));
+        }
+        for (_, place) in self.stack.places() {
+            key.str(&place.head.hash);
+            key.value(&place.resident);
+        }
+        for store in &self.stores {
+            key.str(&store.name);
+            key.value(&store.store.index_hash());
+        }
+        Ok(key.finish())
+    }
+
     /// The detailed tree's source, made when first asked for.
     fn near(&self) -> Result<&Near> {
         if self.near.get().is_none() {

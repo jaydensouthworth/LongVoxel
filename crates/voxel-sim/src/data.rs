@@ -119,7 +119,7 @@ impl Default for MatterDef {
     }
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(serde::Serialize, Deserialize, Clone, Copy, Debug)]
 pub enum ShapeDef {
     /// A full box, voxels.
     Box(u32, u32, u32),
@@ -127,7 +127,7 @@ pub enum ShapeDef {
     Ball(f32),
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct BodyDef {
     pub shape: ShapeDef,
