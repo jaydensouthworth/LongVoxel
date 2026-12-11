@@ -28,6 +28,16 @@ pub struct InstanceRef {
     pub block: [u32; 3],
 }
 
+/// Exact bounds of an authored model, before its last blocks are padded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefabGrid {
+    pub size: [u32; 3],
+    /// Edge of the instance blocks used by `Prefab::dims`, in voxels.
+    pub block: i64,
+    /// Grid coordinates relative to its low corner. A voxel centre is at i + 0.5.
+    pub pivot: [f64; 3],
+}
+
 /// A voxel model a source places many times: a tree, a boulder, a wall
 /// segment. The engine builds it once at full detail and every placement
 /// *points at* that one copy - a forest costs a pointer per block of each
@@ -40,6 +50,12 @@ pub struct InstanceRef {
 pub trait Prefab: Send + Sync {
     /// Size in instance blocks.
     fn dims(&self) -> [u32; 3];
+
+    /// Exact voxel dimensions and pivot, when known by the model. A procedural
+    /// prefab without metadata occupies its full box of instance blocks.
+    fn voxel_grid(&self) -> Option<PrefabGrid> {
+        None
+    }
 
     /// As [`VoxelSource::sample_block`], in the prefab's coordinates. Only
     /// true voxels are asked for (`cell_vox == 1`).

@@ -1,0 +1,19 @@
+(
+    materials: {
+        "soil": (density: 1500.0),
+        "wood": (density: 700.0),
+        "rock": (density: 2700.0),
+        "water": (phase: Liquid, density: 1000.0),
+        "decoration": (phase: Nothing),
+    },
+    bodies: {
+        "crate": (shape: Box(12, 12, 12), material: "wood"),
+        "plank": (shape: Box(24, 3, 8), material: "wood"),
+        "stone": (shape: Ball(3.0), material: "rock"),
+        "slab": (shape: Box(16, 4, 16), material: "rock"),
+    },
+    gases: {
+        "smoke": (rise: 4.5, settle: -0.4, spread: 0.35, press: 1.6, swirl: 0.9, drift: 1.0, fade: 0.07, gone: 0.002, cool: 0.35, colour: (0.17, 0.16, 0.15), thick: 1.2),
+        "dust":  (rise: 2.2, settle: 0.5,  spread: 0.5,  press: 1.2, swirl: 0.6, drift: 1.0, fade: 0.16, gone: 0.003, cool: 1.4,  colour: (0.46, 0.39, 0.30),   thick: 0.8),
+    },
+)

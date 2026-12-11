@@ -12,8 +12,17 @@
             "main": (voxel_m: 0.0625, depth: 10, block: 16, place_seed: 20902,
                      far: Some((voxel_m: 16.0, depth: 9))),
         },
+        "model": {
+            "alpine:boulder": (from: Made(by: "alpine:boulders", with: (count: 5))),
+            "alpine:tree": (from: Made(by: "alpine:trees", with: ())),
+        },
         "layer": {
-            "stack": (is: Generator(kind: "alpine:stack", with: (seed: 1337, water_level_m: 1152.0))),
+            "ground": (is: Generator(kind: "alpine:ground", with: (seed: 1337, water_level_m: 1152.0))),
+            "boulders": (is: Placed(models: ["alpine:boulder"], by: Rule(kind: "alpine:boulders", with: (
+                seed: 45085, plot: 6, sunk: 6, whole_blocks: false,
+                base: 0.03, high: 0.22, from_m: 1250.0, over_m: 700.0, dry_m: 0.5,
+            )))),
+            "forest": (is: Placed(models: ["alpine:tree"], by: Rule(kind: "alpine:forest", with: ()))),
         },
         "sim": {
             "physics": (tick_hz: 60.0, substeps: 4, gravity: (0.0, -9.81, 0.0)),

@@ -29,11 +29,8 @@ const PIECE: usize = 1 << 19;
 /// plausible on its own and only shows up as streamed and fresh trees
 /// disagreeing in places the streamer never touched.)
 pub fn content_fingerprint() -> u64 {
-    const SOURCES: [&str; 7] = [
-        include_str!("alpine.rs"),
-        include_str!("alpine_place.rs"),
+    const SOURCES: [&str; 4] = [
         include_str!("place.rs"),
-        include_str!("noise.rs"),
         include_str!("world.rs"),
         include_str!("material.rs"),
         include_str!("source.rs"),
@@ -44,12 +41,7 @@ pub fn content_fingerprint() -> u64 {
             h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    // File-backed Alpine defaults, stream comparisons and empty roots
-    // preserve previously cached voxels for this exact source version.
-    match h {
-        0xd4c30a3b5cb80ce0 => 0x0ee662cb18491dcd,
-        _ => h,
-    }
+    h
 }
 
 fn fnv(key: &str) -> u64 {

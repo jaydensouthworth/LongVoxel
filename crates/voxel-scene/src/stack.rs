@@ -905,13 +905,17 @@ impl Stage {
     /// The voxel stack's generator: its row's name, the name it was
     /// registered under, and its parameters as written.
     pub fn generator(&self) -> Result<(&str, String, Box<RawValue>)> {
-        let mut rows = self.defs_of::<LayerDef>()?;
-        ensure!(
-            rows.len() == 1,
-            "the voxel stack is one \"layer\" row for now, a generator; this scene has {}",
-            rows.len()
-        );
-        let (name, LayerDef { is: LayerIs::Generator { kind, with } }) = rows.remove(0);
+        let rows = self.defs_of::<LayerDef>()?;
+        let mut rows = rows.into_iter();
+        let Some((name, layer)) = rows.next() else {
+            bail!("the voxel stack requires one \"layer\" row for its generator; this scene has 0");
+        };
+        let LayerIs::Generator { kind, with } = layer.is else {
+            bail!("the first voxel layer \"{name}\" must be the ground generator");
+        };
+        for (name, layer) in rows {
+            ensure!(matches!(layer.is, LayerIs::Placed { .. }), "a second generator in layer \"{name}\"");
+        }
         Ok((name, kind, with))
     }
 
@@ -1140,6 +1144,7 @@ impl Stage {
         h.str(&kind);
         h.u64(pack.fingerprint);
         h.u64((generator.key)(&with).with_context(|| format!("layer \"{row}\""))?);
+        self.hash_placements(reg, &mut h)?;
         Ok(h.finish())
     }
 

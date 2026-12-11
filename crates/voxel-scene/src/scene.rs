@@ -93,9 +93,10 @@ struct Near {
 }
 
 impl Near {
-    fn make(generator: &Generator, with: &RawValue, voxel_m: f64, build: &Build, playing: bool) -> Result<Self> {
-        let tree = Tree { voxel_m, origin_m: [0.0; 3], far: false };
+    fn make(generator: &Generator, with: &RawValue, world: &WorldDef, build: &Build, stage: &Stage, reg: &Registry, playing: bool) -> Result<Self> {
+        let tree = Tree { voxel_m: world.voxel_m, origin_m: [0.0; 3], far: false };
         let ground = (generator.make)(with, &tree, build)?;
+        let ground = stage.place_ground(ground, reg, build, world.place_seed)?;
         let voxels = Arc::new(SessionVoxels::new(ground.source.clone()));
         if playing {
             voxels.begin();
@@ -506,7 +507,7 @@ impl Scene {
             let preview = if made.sim.any() {
                 let voxels = if reopen {
                     let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };
-                    let near = Near::make(&made.generator, &made.generator_with, made.world.voxel_m, &build, false)?;
+                    let near = Near::make(&made.generator, &made.generator_with, &made.world, &build, &stage, &self.reg, false)?;
                     let voxels = near.voxels.edits();
                     replacement_near = Some(near);
                     voxels
@@ -901,7 +902,7 @@ impl Scene {
     /// The detailed tree's source, made when first asked for.
     fn near(&self) -> Result<&Near> {
         if self.near.get().is_none() {
-            let near = Near::make(&self.generator, &self.generator_with, self.world.voxel_m, &self.build(), self.stack.playing())?;
+            let near = Near::make(&self.generator, &self.generator_with, &self.world, &self.build(), &self.stage, &self.reg, self.stack.playing())?;
             let _ = self.near.set(near);
         }
         Ok(self.near.get().expect("just set"))

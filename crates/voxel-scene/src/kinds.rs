@@ -61,8 +61,7 @@ pub struct FarDef {
     pub depth: u32,
 }
 
-/// One layer of the voxel world. Only a generator so far: placed things
-/// and stored edits are layers too, when there is something to read them.
+/// One layer of the voxel world, starting with the ground generator.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LayerDef {
@@ -77,10 +76,42 @@ pub enum LayerIs {
         #[serde(deserialize_with = "crate::file::trimmed")]
         with: Box<RawValue>,
     },
+    Placed { models: Vec<String>, by: PlacementBy },
+
 }
 
 impl Part for LayerDef {
     const NAME: &'static str = "layer";
+}
+
+/// A registered placement rule, with its typed parameters.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum PlacementBy {
+    Rule {
+        kind: String,
+        #[serde(deserialize_with = "crate::file::trimmed")]
+        with: Box<RawValue>,
+    },
+}
+
+/// A named set of models, in the order returned by its maker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDef {
+    pub from: ModelRef,
+}
+
+impl Part for ModelDef {
+    const NAME: &'static str = "model";
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum ModelRef {
+    Made {
+        by: String,
+        #[serde(deserialize_with = "crate::file::trimmed")]
+        with: Box<RawValue>,
+    },
 }
 
 /// A material: the byte a voxel of it is, and how it looks.
@@ -246,14 +277,14 @@ pub fn material_table(rows: &Table<Fields>) -> Result<MaterialRegistry> {
             bail!("materials \"{other}\" and \"{name}\" both pin the byte {}; free: {} ..", def.id, free.join(", "));
         }
         taken[def.id as usize] = Some(name);
-        table.set(def.id, name, def.material());
+        table.try_set(def.id, name, def.material())?;
     }
     Ok(table)
 }
 
 /// The byte of the material of this name.
 pub fn material_id(table: &MaterialRegistry, name: &str) -> Option<u8> {
-    (1..table.len()).map(|i| i as u8).find(|&i| table.name(i) == name)
+    table.id(name).filter(|&id| id != 0)
 }
 
 /// A kind of body there is to spawn: a shape of one material. (What a
@@ -618,7 +649,7 @@ pub(crate) fn register(reg: &mut Registry) {
     // albedo and its flags are baked into a built tree, and are in the
     // key a built world is kept under.) What a material is to a body is
     // the simulation's alone.
-    for name in [WorldDef::NAME, LayerDef::NAME, MaterialDef::NAME] {
+    for name in [WorldDef::NAME, LayerDef::NAME, ModelDef::NAME, MaterialDef::NAME] {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");
@@ -729,6 +760,11 @@ mod tests {
         assert_eq!(table.gpu_bytes(), direct.gpu_bytes());
         assert_eq!((material_id(&table, "water"), material_id(&table, "bloom"), material_id(&table, "oak")), (Some(4), Some(2), None));
 
+        assert_eq!(material_id(&table, ""), None);
+        assert_eq!(material_id(&table, "air"), None);
+        let reserved: Table<Fields> =
+            ron::from_str(r#"{ "air": (id: 3, look: Solid(albedo: (0.0, 0.0, 0.0))) }"#).unwrap();
+        assert!(material_table(&reserved).err().unwrap().to_string().contains("already belongs to id 0"));
         let twice: Table<Fields> =
             ron::from_str(r#"{ "a": (id: 3, look: Solid(albedo: (1.0, 1.0, 1.0))), "b": (id: 3, look: Solid(albedo: (0.0, 0.0, 0.0))) }"#).unwrap();
         let said = material_table(&twice).err().unwrap().to_string();

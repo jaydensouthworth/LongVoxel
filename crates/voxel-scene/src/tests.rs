@@ -250,7 +250,7 @@ fn every_registered_kinds_default_goes_round() {
         assert_eq!(crate::text::canon(&text), text, "{}", kind.name);
         assert_eq!((kind.full)(&fields(&text)).unwrap(), blank, "{}", kind.name);
     }
-    assert_eq!(none, ["Body", "GasSource", "Joint", "Soft", "Spring", "body", "layer", "material", "role"]);
+    assert_eq!(none, ["Body", "GasSource", "Joint", "Soft", "Spring", "body", "layer", "material", "model", "role"]);
     assert_eq!(seen, 17, "a kind was registered: is it one of these?");
     let parts: Vec<&str> = reg.part_order.clone();
     assert_eq!(parts, [
@@ -258,7 +258,7 @@ fn every_registered_kinds_default_goes_round() {
         "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
-    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "particle", "role", "soft", "world"]);
+    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "role", "soft", "world"]);
 
     // What a kind's row is as a file writes it: its fields less the
     // ones that are the default's.

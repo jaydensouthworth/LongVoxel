@@ -3,17 +3,16 @@
 //! remains registered for scenes written before the setting was a file.
 
 use anyhow::{anyhow, ensure, Result};
-use crate::alpine_author;
+use crate::author;
 use std::path::Path;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use voxel_engine::alpine::AlpineSource;
-use voxel_engine::source::VoxelSource;
+#[cfg(test)]
+use crate::terrain::AlpineSource;
 use voxel_engine::VOXEL_SIZE_M;
 use voxel_scene::file::raw_of;
-use voxel_scene::kinds::{FarDef, LayerDef, LayerIs, RoleDef, Transform, WorldDef, SHEET_LIQUID};
-use voxel_scene::{sim, Build, CodeInfo, Ground, Layer, LayerRef, MadeLayer, Prebuilt, RawValue, Registry, Scene, Stack, Stage, TagAsk, Terrain, Tree};
+use voxel_scene::kinds::{FarDef, LayerDef, LayerIs, ModelDef, ModelRef, PlacementBy, RoleDef, Transform, WorldDef, SHEET_LIQUID};
+use voxel_scene::{sim, Build, CodeInfo, Layer, LayerRef, MadeLayer, Prebuilt, RawValue, Registry, Scene, Stack, Stage, TagAsk};
 use voxel_sim::data::PhysicsDefs;
 
 const FAR_VOXEL_M: f64 = 16.0;
@@ -21,7 +20,9 @@ const FAR_DEPTH: u32 = 9;
 
 /// The maker of the scene's layer, and the generator of its voxels.
 pub const MAKER: &str = "alpine:scene";
-const STACK: &str = "alpine:stack";
+use crate::ground::{ground, GroundAsk, GROUND};
+#[cfg(test)]
+use crate::source;
 
 /// What "alpine:scene" is asked with.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -43,25 +44,6 @@ impl Default for SceneAsk {
     }
 }
 
-/// What "alpine:stack" is asked with: the scene's, less what is the
-/// world row's to say.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-struct StackAsk {
-    seed: i32,
-    water_level_m: f64,
-    no_placed: bool,
-    scene_forest: bool,
-    no_forest: bool,
-}
-
-impl Default for StackAsk {
-    fn default() -> Self {
-        let scene = SceneAsk::default();
-        Self { seed: scene.seed, water_level_m: voxel_engine::alpine::LAKE_LEVEL_M, no_placed: false, scene_forest: false, no_forest: false }
-    }
-}
-
 /// Where the scene's physical definitions are read from when the scene is
 /// made (`physics_from`): the project's own file, if whoever opens the
 /// scene has said where the project is.
@@ -75,24 +57,34 @@ pub fn physics_from(project_root: &std::path::Path) {
     let _ = PHYSICS.set(project_root.join("assets/physics.ron"));
 }
 
+/// Code the terrain and its placement rules depend on.
+pub fn fingerprint() -> u64 {
+    [include_str!("terrain.rs"), include_str!("ground.rs"), include_str!("placement.rs"), include_str!("noise.rs")]
+        .iter().flat_map(|source| source.bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
 pub fn register(reg: &mut Registry) {
     reg.pack(
         "alpine",
         CodeInfo {
             version: 1,
-            // (the scene's code is still the engine's, and in the engine's own fingerprint)
-            fingerprint: voxel_engine::cache::content_fingerprint(),
+            fingerprint: fingerprint(),
             legacy_cache_tag: Some(cache_tag),
         },
     );
-    reg.part::<alpine_author::Flight>();
+    reg.part::<author::Flight>();
     reg.maker(MAKER, scene);
     reg.maker("alpine:setting", |with, build| {
         let (seed, depth, water_level_m): (i32, u32, f64) = with.into_rust()?;
-        let layer = alpine_author::author_at_water(seed, depth, build.anchor, water_level_m)?;
+        let layer = author::author_at_water(seed, depth, build.anchor, water_level_m)?;
         Ok(MadeLayer { layer, built: Prebuilt::default() })
     });
-    reg.generator::<StackAsk>(STACK, stack);
+    reg.generator::<GroundAsk>(GROUND, ground);
+    reg.models("alpine:boulders", crate::placement::boulder_models);
+    reg.models("alpine:trees", crate::placement::tree_models);
+    reg.rule("alpine:boulders", crate::placement::boulders);
+    reg.rule("alpine:forest", crate::placement::forest);
 }
 
 /// The scene's layer as its maker is to make it for these flags: what the
@@ -120,13 +112,13 @@ pub fn open(file: &Path, reg: &Registry, mut over: voxel_scene::Overrides, varia
     let Variant { seed, depth, no_placed, scene_forest, no_forest } = variant;
     let base = Stack::open(file, reg, &over)?;
     let variant = seed.is_some() || depth.is_some() || no_placed || scene_forest || no_forest;
-    let diagnostics = alpine_author::Diagnostics::from_env();
+    let diagnostics = author::Diagnostics::from_env();
     if !(variant || diagnostics.active() || over.anchor.is_some()) {
         return Scene::of(base, reg, &over);
     }
     let stage = base.compose(reg)?;
     let (row, kind, with) = stage.generator()?;
-    if kind != STACK {
+    if kind != GROUND {
         return Scene::of(base, reg, &over);
     }
     // Old scene files obtained their complete setting from one maker.
@@ -137,14 +129,17 @@ pub fn open(file: &Path, reg: &Registry, mut over: voxel_scene::Overrides, varia
         }
         return Scene::of(base, reg, &over);
     }
-    let mut stack: StackAsk = with.into_rust()?;
-    stack.seed = seed.unwrap_or(stack.seed);
-    stack.no_placed |= no_placed;
-    stack.scene_forest |= scene_forest;
-    stack.no_forest |= no_forest;
+    let mut ground: GroundAsk = with.into_rust()?;
+    ground.seed = seed.unwrap_or(ground.seed);
     if variant {
-        let is = LayerIs::Generator { kind, with: raw_of(&stack)? };
+        ground.own_forest |= no_placed || scene_forest;
+        let is = LayerIs::Generator { kind, with: raw_of(&ground)? };
         over.overlay.defs.entry("layer").entry(row).set("is", raw_of(&is)?);
+        for (name, hide) in [("boulders", no_placed), ("forest", no_placed || scene_forest || no_forest)] {
+            if hide && stage.defs.get("layer").and_then(|rows| rows.get(name)).is_some() {
+                over.overlay.hide.entry("layer").push(name.into());
+            }
+        }
     }
     let frame = stage.world()?;
     if let Some(depth) = depth {
@@ -153,16 +148,16 @@ pub fn open(file: &Path, reg: &Registry, mut over: voxel_scene::Overrides, varia
         over.overlay.defs.entry("world").entry(&worlds.0[0].0).set("depth", raw_of(&depth)?);
     }
     if (seed.is_some() || depth.is_some() || over.anchor.is_some())
-        && base.layers().iter().any(|l| l.name == alpine_author::SETTING)
+        && base.layers().iter().any(|l| l.name == author::SETTING)
     {
-        over.replace.push((alpine_author::SETTING.into(), LayerRef::Made {
+        over.replace.push((author::SETTING.into(), LayerRef::Made {
             by: "alpine:setting".into(),
-            with: raw_of(&(stack.seed, depth.unwrap_or(frame.depth), stack.water_level_m))?,
+            with: raw_of(&(ground.seed, depth.unwrap_or(frame.depth), ground.water_level_m))?,
         }));
     }
     let scene = Scene::read(file, reg, &over)?;
     if diagnostics.active() {
-        diagnostics.apply(&mut over.overlay, stack.seed, stack.water_level_m, scene.start().at, &scene.stage().entities)?;
+        diagnostics.apply(&mut over.overlay, ground.seed, ground.water_level_m, scene.start().at, &scene.stage().entities)?;
         return Scene::read(file, reg, &over);
     }
     Ok(scene)
@@ -178,40 +173,29 @@ pub fn write_setting(file: &Path, reg: &Registry) -> Result<()> {
             .ok_or_else(|| anyhow!("{} does not reference {}", file.display(), dest.display()))?;
         // Use a temporary setting to resolve other layers that may reference
         // its entities. Only the second, configured setting is written.
-        *setting = LayerRef::Made { by: "alpine:setting".into(), with: raw_of(&(1337i32, 10u32, voxel_engine::alpine::LAKE_LEVEL_M))? };
+        *setting = LayerRef::Made { by: "alpine:setting".into(), with: raw_of(&(1337i32, 10u32, crate::terrain::LAKE_LEVEL_M))? };
     }
     let stack = Stack::open_layer(root, reg, &voxel_scene::Overrides::default())?;
     let stage = stack.compose(reg)?;
     let (_, kind, with) = stage.generator()?;
-    ensure!(kind == STACK, "{} uses generator {kind:?}, expected {STACK:?}", file.display());
-    let config: StackAsk = with.into_rust()?;
-    let layer = alpine_author::author_at_water(config.seed, stage.world()?.depth, None, config.water_level_m)?;
+    ensure!(kind == GROUND, "{} uses generator {kind:?}, expected {GROUND:?}", file.display());
+    let config: GroundAsk = with.into_rust()?;
+    let layer = author::author_at_water(config.seed, stage.world()?.depth, None, config.water_level_m)?;
     voxel_scene::write::write_file(&dest, &layer.text(Some(reg)))?;
     log::info!("wrote {}", dest.display());
     Ok(())
 }
 
-/// The scene's ground, asked for its height.
-struct Heights(Arc<AlpineSource>);
-
-impl Terrain for Heights {
-    fn height_m(&self, x: f64, z: f64, step_m: f64) -> f64 {
-        self.0.height_m(x, z, step_m).0
-    }
-}
-
 /// "alpine:scene": the whole scene but its voxels, which it names.
 fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
     let ask: SceneAsk = with.into_rust().map_err(|e| anyhow!("{MAKER}: {} in {}", e.code, with.get_ron()))?;
-    let near_src = Arc::new(AlpineSource::new(ask.seed as u64));
-    let mut layer = alpine_author::author(ask.seed, ask.depth, build.anchor)?;
+    let mut layer = author::author(ask.seed, ask.depth, build.anchor)?;
     layer.name = "alpine/made".into();
-    alpine_author::legacy_effects(&mut layer)?;
+    author::legacy_effects(&mut layer)?;
     let spawn = layer.entities.iter().find(|row| row.parts.get("Spawn").is_some())
         .and_then(|row| row.parts.get("Transform")).ok_or_else(|| anyhow!("missing alpine spawn"))?
         .to::<Transform>()?.at;
-    alpine_author::Diagnostics::from_env().apply(&mut layer.over, ask.seed, voxel_engine::alpine::LAKE_LEVEL_M, spawn, &layer.entities)?;
-    let tour = voxel_engine::alpine_effects::alpine_tour(&near_src, spawn);
+    author::Diagnostics::from_env().apply(&mut layer.over, ask.seed, crate::terrain::LAKE_LEVEL_M, spawn, &layer.entities)?;
     // The windows the engine looks through: the detailed tree, and the
     // same terrain at 16 m voxels over 4194 km, the detailed one centred
     // inside it.
@@ -221,34 +205,35 @@ fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
         &WorldDef {
             voxel_m: VOXEL_SIZE_M as f64,
             depth: ask.depth,
-            // (as alpine_place.rs has them: the stack below is built by
-            // that file's own calls and reads neither from here yet)
-            block: voxel_engine::alpine::INST_VOX,
+            block: crate::terrain::INST_VOX,
             place_seed: 0x51A6,
             far: Some(FarDef { voxel_m: FAR_VOXEL_M, depth: FAR_DEPTH }),
             bounds: None,
         },
     )?;
-    let stack = StackAsk { seed: ask.seed, water_level_m: voxel_engine::alpine::LAKE_LEVEL_M, no_placed: ask.no_placed, scene_forest: ask.scene_forest, no_forest: ask.no_forest };
-    layer.define("layer", "stack", &LayerDef { is: LayerIs::Generator { kind: STACK.into(), with: raw_of(&stack)? } })?;
+    let ground = GroundAsk { seed: ask.seed, own_forest: ask.no_placed || ask.scene_forest, ..Default::default() };
+    layer.define("layer", "ground", &LayerDef { is: LayerIs::Generator { kind: GROUND.into(), with: raw_of(&ground)? } })?;
+    if !ask.no_placed {
+        for (name, model, maker, model_with, rule, rule_with) in [
+            ("boulders", "alpine:boulder", "alpine:boulders", raw_of(&crate::placement::BoulderModels::default())?, "alpine:boulders", raw_of(&crate::placement::BoulderRule::default())?),
+            ("forest", "alpine:tree", "alpine:trees", raw_of(&())?, "alpine:forest", raw_of(&())?),
+        ] {
+            if name == "forest" && (ask.scene_forest || ask.no_forest) { continue; }
+            layer.define("model", model, &ModelDef { from: ModelRef::Made { by: maker.into(), with: model_with } })?;
+            layer.define("layer", name, &LayerDef { is: LayerIs::Placed {
+                models: vec![model.into()], by: PlacementBy::Rule { kind: rule.into(), with: rule_with },
+            } })?;
+        }
+    }
     // The scene's simulation: every part the engine has, run as the
     // scene's physical definitions say (assets/physics.ron), which are
     // handed over whole for what its materials are to a body and its
     // kinds of body, of soft thing and of gas. Rubble is ground again as
     // it has been here: a second after it comes to rest, eight pieces a
     // step.
-    //
-    // (The project's file, where the project has been said -
-    // `physics_from` - and the copy of it compiled into voxel-sim where
-    // it has not, or where the file is not to be found: as every run
-    // read it before scenes were files, from the directory it was started
-    // in. Until its tables are rows of the scene's own files.)
     let physics = match PHYSICS.get() {
-        Some(file) if file.is_file() => PhysicsDefs::parse(
-            &std::fs::read_to_string(file).map_err(|e| anyhow!("{}: {e}", file.display()))?,
-        )
-        .map_err(|e| anyhow!("{}: {e}", file.display()))?,
-        _ => PhysicsDefs::parse(voxel_sim::data::BUILTIN)?,
+        Some(file) => PhysicsDefs::load(file)?,
+        None => PhysicsDefs::parse(crate::SAMPLE_PHYSICS)?,
     };
     layer.define(sim::TABLE, "physics", &sim::Physics { tick_hz: physics.tick_hz, substeps: physics.substeps, gravity: physics.gravity })?;
     layer.define(sim::TABLE, "soft", &sim::Soft {})?;
@@ -265,51 +250,12 @@ fn scene(with: &RawValue, build: &Build) -> Result<MadeLayer> {
     Ok(MadeLayer {
         layer,
         built: Prebuilt {
-            materials: Some(voxel_engine::alpine::materials()),
+            materials: Some(crate::terrain::materials()),
             effects: None,
             physics: Some(physics),
-            // (the source itself: what the tests that are this scene's own
-            // ask their heights, their forest and their lake of)
-            content: vec![near_src, Arc::new(tour)],
+            content: Vec::new(),
         },
     })
-}
-
-/// "alpine:stack": the scene's voxels, for the detailed tree or the far.
-fn stack(ask: &StackAsk, tree: &Tree, build: &Build) -> Result<Ground> {
-    ensure!(ask.water_level_m.is_finite(), "{STACK}: water_level_m must be finite");
-    let original = voxel_engine::alpine::materials();
-    for id in 1..original.len() {
-        let name = original.name(id as u8);
-        ensure!(build.materials.name(id as u8) == name, "{STACK} requires material {id} to be {name:?}");
-    }
-    if tree.far {
-        let far = AlpineSource::with_voxel_size(ask.seed as u64, tree.voxel_m)
-            .with_water_level(ask.water_level_m)
-            .with_origin_offset(tree.origin_m[0], tree.origin_m[2]);
-        return Ok(Ground { source: Arc::new(far), terrain: None });
-    }
-    let mut source = AlpineSource::new(ask.seed as u64).with_water_level(ask.water_level_m);
-    if !ask.no_placed && !ask.scene_forest {
-        source = source.ground_only();
-    }
-    let near = Arc::new(source);
-    let source: Arc<dyn VoxelSource + Send + Sync> = if ask.no_placed {
-        near.clone()
-    } else if ask.scene_forest {
-        Arc::new(voxel_engine::alpine_place::compose(near.clone()))
-    } else {
-        Arc::new(voxel_engine::alpine_place::compose_ground(near.clone(), !ask.no_forest))
-    };
-    Ok(Ground { source, terrain: Some(Arc::new(Heights(near))) })
-}
-
-/// The alpine-specific probes ask the same source the voxel generator uses.
-pub fn source(scene: &Scene) -> Result<Option<Arc<AlpineSource>>> {
-    Ok(scene.terrain()?.and_then(|ground| {
-        let any: &dyn std::any::Any = ground.as_ref();
-        any.downcast_ref::<Heights>().map(|heights| heights.0.clone())
-    }))
 }
 
 /// What this scene's worlds were asked for under before scenes were
@@ -318,45 +264,34 @@ pub fn source(scene: &Scene) -> Result<Option<Arc<AlpineSource>>> {
 fn cache_tag(stage: &Stage, ask: &TagAsk) -> Option<String> {
     let world = stage.world().ok()?;
     let (_, kind, with) = stage.generator().ok()?;
-    if kind != STACK {
+    if kind != GROUND {
         return None;
     }
-    let stack: StackAsk = with.into_rust().ok()?;
+    let ground: GroundAsk = with.into_rust().ok()?;
+    let layers = stage.defs.get("layer")?;
+    let only_ground = layers.len() == 1;
     let (angle, pos) = (ask.gen_angle, Vec3::from(ask.anchor));
     let mut tag = if ask.far {
         format!(
             "alpine|far|seed={}|gen={:.6}|pos={:.1},{:.1},{:.1}|off={:.0}",
-            stack.seed, angle, pos.x, pos.y, pos.z, ask.far_offset
+            ground.seed, angle, pos.x, pos.y, pos.z, ask.far_offset
         )
     } else {
         format!(
             "alpine|near|seed={}|depth={}|gen={:.6}|pos={:.1},{:.1},{:.1}{}",
-            stack.seed, world.depth, angle, pos.x, pos.y, pos.z,
-            if stack.no_placed {
+            ground.seed, world.depth, angle, pos.x, pos.y, pos.z,
+            if only_ground {
                 "|scene alone"
-            } else if stack.scene_forest {
+            } else if ground.own_forest {
                 "|scene forest"
-            } else if stack.no_forest {
+            } else if layers.get("forest").is_none() {
                 "|placed, no forest"
             } else {
                 "|placed"
             }
         )
     };
-    // Keep existing cache files for the original palette and frame. A
-    // customized scene uses its resolved values, independent of RON spelling.
-    let palette = stage.defs.get("material").map(voxel_scene::kinds::material_table).transpose().ok()?;
-    let palette_changed = palette.as_ref().is_some_and(|m| m.gpu_bytes() != voxel_engine::alpine::materials().gpu_bytes());
-    if palette_changed || stack.water_level_m != voxel_engine::alpine::LAKE_LEVEL_M
-        || world.far.as_ref().is_some_and(|f| f.voxel_m != FAR_VOXEL_M || f.depth != FAR_DEPTH)
-    {
-        let mut h = voxel_scene::key::KeyHasher::new();
-        h.u64(stage.procedural_hash);
-        if let Some(table) = palette {
-            h.bytes(table.gpu_bytes());
-        }
-        tag.push_str(&format!("|scene={:016x}", h.finish()));
-    }
+    tag.push_str(&format!("|scene={:016x}", stage.procedural_hash));
     Some(tag)
 }
 
@@ -408,10 +343,10 @@ mod tests {
         assert_eq!(scene.name(), "alpine");
 
         let near_src = AlpineSource::new(1337);
-        let registry = voxel_engine::alpine::materials();
+        let registry = crate::terrain::materials();
         let pos = spawn_as_it_was(&near_src, 10);
-        let effects = voxel_engine::alpine_effects::alpine_effects(&near_src, [pos.x as f64, pos.y as f64, pos.z as f64]);
-        let tour = voxel_engine::alpine_effects::alpine_tour(&near_src, [pos.x as f64, pos.y as f64, pos.z as f64]);
+        let effects = crate::effects::alpine_effects(&near_src, [pos.x as f64, pos.y as f64, pos.z as f64]);
+        let tour = crate::effects::alpine_tour(&near_src, [pos.x as f64, pos.y as f64, pos.z as f64]);
 
         assert_eq!(scene.materials().gpu_bytes(), registry.gpu_bytes());
         assert_eq!(scene.materials().len(), registry.len());
@@ -439,106 +374,6 @@ mod tests {
             assert_eq!(ground.height_m(x, z, step).to_bits(), near_src.height_m(x, z, step).0.to_bits());
             assert_eq!(own.height_m(x, z, step).0.to_bits(), near_src.height_m(x, z, step).0.to_bits());
         }
-    }
-
-    /// The scene's simulation against the one main() and scene_sim.rs
-    /// built by hand at every place that simulated (their lines, as they
-    /// were): what each material is to a body, the kinds of body, of
-    /// soft thing and of gas, how each part runs - and a heap of bodies
-    /// let fall in each comes to lie in the same places, to the bit.
-    #[test]
-    fn its_simulation_is_the_one_that_was_built_by_hand() {
-        use voxel_engine::alpine::mat;
-        use voxel_sim::app::Time;
-        use voxel_sim::data::{BodyLibrary, LiquidDefs};
-        use voxel_sim::physics::{Matters, PhysicsConfig, Pose};
-        use voxel_sim::voxels::WorldVoxels;
-        let scene = open(&Overrides::default());
-        assert_eq!(scene.sim_parts(), ["physics", "soft", "gases", "rubble", "liquids", "sheets"]);
-        // the materials main() and the viewer named by their constants
-        assert_eq!(
-            [scene.material("rock"), scene.material("dirt"), scene.material("bark"), scene.role(SHEET_LIQUID)],
-            [Some(mat::ROCK), Some(mat::DIRT), Some(mat::BARK), Some(mat::WATER)]
-        );
-        let voxel_scene::Simulation { sim: mut now, library, settled, .. } = scene.simulation().unwrap();
-
-        // scene_sim::build, as it was (the file it read: assets/physics.ron,
-        // which is the copy compiled in) ...
-        let (registry, edits) = (voxel_engine::alpine::materials(), scene.voxels().unwrap());
-        let defs = PhysicsDefs::parse(voxel_sim::data::BUILTIN).unwrap();
-        let mut was = defs.into_sim(&registry, edits.clone());
-        let library_was = was.world.resource::<BodyLibrary>().clone();
-        // ... and scene_sim::settling
-        let changed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        was.world.resource_mut::<voxel_sim::voxels::WorldVoxels>().edits = Some(edits.clone());
-        was.add_plugin(voxel_sim::rubble::RubblePlugin(voxel_sim::rubble::Settling {
-            edits: edits.clone(),
-            after_s: 1.0,
-            most: 8,
-            changed: changed.clone(),
-            writing: Default::default(),
-            settled: Default::default(),
-            stranded: Default::default(),
-        }));
-        let liquids = *was.world.resource::<voxel_sim::data::LiquidDefs>();
-        let mut flow = liquids.flow(edits.clone());
-        flow.changed = changed.clone();
-        was.add_plugin(voxel_sim::fluid::FlowPlugin(flow));
-        was.add_plugin(voxel_sim::sheet::SheetPlugin(voxel_sim::sheet::SheetConfig::default()));
-
-        // What is in each, resource by resource.
-        let said = |sim: &voxel_sim::app::Sim| {
-            let w = &sim.world;
-            let flow = w.resource::<voxel_sim::fluid::Flow>();
-            let rubble = w.resource::<voxel_sim::rubble::Settling>();
-            let sheets = w.resource::<voxel_sim::sheet::Sheeted>();
-            [
-                format!("{:08x}", w.resource::<Time>().dt.to_bits()),
-                format!("{:?}", *w.resource::<PhysicsConfig>()),
-                format!("{:?}", w.resource::<Matters>().0),
-                format!("{:?} {}", w.resource::<WorldVoxels>().phases(), w.resource::<WorldVoxels>().edits.is_some()),
-                format!("{:?}", *w.resource::<voxel_sim::gas::GasKinds>()),
-                format!("{:?}", *w.resource::<LiquidDefs>()),
-                format!("{} {} {}", flow.hz, flow.most, flow.most_made),
-                format!("{} {}", rubble.after_s, rubble.most),
-                format!("{} {}", sheets.material, sheets.cell_vox),
-            ]
-        };
-        assert_eq!(said(&now), said(&was));
-        assert_eq!(now.world.resource::<voxel_sim::sheet::Sheeted>().material, mat::WATER);
-        // (the boxes of world each changes are left where its caller is handed)
-        assert!(Arc::ptr_eq(&now.world.resource::<voxel_sim::rubble::Settling>().changed, &settled));
-        assert!(Arc::ptr_eq(&now.world.resource::<voxel_sim::fluid::Flow>().changed, &settled));
-        let kinds = |lib: &BodyLibrary| {
-            let mut names: Vec<(&String, &u32)> = lib.by_name.iter().collect();
-            names.sort();
-            let models: Vec<String> = lib
-                .models
-                .iter()
-                .map(|m| format!("{} {:?} {:?} {:08x} {:?} {:?} {}", m.cell, m.dims, m.mats, m.mass.to_bits(), m.com, m.inv_inertia, m.rubble))
-                .collect();
-            let mut soft: Vec<String> = lib.soft.iter().map(|(name, (kind, model))| format!("{name} {kind:?} {model}")).collect();
-            soft.sort();
-            format!("{names:?} {models:?} {soft:?}")
-        };
-        assert_eq!(kinds(&library), kinds(&library_was));
-        assert_eq!(kinds(&now.world.resource::<BodyLibrary>()), kinds(&library_was));
-        assert_eq!(library.models.len(), 8);
-
-        // And stepped: three of every kind of body let fall onto the
-        // hillside where the scene starts, four seconds of both.
-        let start = scene.start().at;
-        let ground = scene.terrain().unwrap().unwrap().height_m(start[0] + 9.0, start[2] + 4.0, 0.1);
-        let at = glam::DVec3::new(start[0] + 9.0, ground + 3.0, start[2] + 4.0);
-        for sim in [&mut now, &mut was] {
-            crate::scene_sim::drop_heap(&mut sim.world, 24, at);
-            for _ in 0..240 {
-                sim.step();
-            }
-        }
-        let lie = |sim: &voxel_sim::app::Sim| -> Vec<[u64; 3]> { sim.world.read::<Pose>().iter().map(|(_, p)| p.pos.to_array().map(f64::to_bits)).collect() };
-        assert_eq!(lie(&now).len(), 24);
-        assert_eq!(lie(&now), lie(&was));
     }
 
     /// `--sun-az`, `--sun-el`, `--haze` and `--exposure`, as main() hands
@@ -646,9 +481,12 @@ mod tests {
                 )
             };
             for angle in [gen_angle, gen_angle * 4.0] {
-                let was = |what: &str, asked: String| (voxel_engine::cache::slot_path(what, &asked), voxel_engine::cache::content_key(&asked));
-                assert_eq!(scene.cache_file(&opt(None), "near", angle), was("near", at(0, near_asked(angle))), "{}", near_asked(angle));
-                assert_eq!(scene.cache_file(&opt(None), "far", angle), was("far", at(1, far_asked(angle))), "{}", far_asked(angle));
+                let was = |tree: usize, what: &str, asked: String| {
+                    let asked = at(tree, format!("{asked}|scene={:016x}", scene.stage().procedural_hash));
+                    (voxel_engine::cache::slot_path(what, &asked), voxel_engine::cache::content_key(&asked))
+                };
+                assert_eq!(scene.cache_file(&opt(None), "near", angle), was(0, "near", near_asked(angle)), "{}", near_asked(angle));
+                assert_eq!(scene.cache_file(&opt(None), "far", angle), was(1, "far", far_asked(angle)), "{}", far_asked(angle));
             }
         }
     }
@@ -665,7 +503,7 @@ mod tests {
         };
         for change in [
             edit("material", "rock", "look", "Solid(albedo: (0.9, 0.1, 0.1))"),
-            edit("layer", "stack", "is", "Generator(kind: \"alpine:stack\", with: (water_level_m: 1300.0))"),
+            edit("layer", "ground", "is", "Generator(kind: \"alpine:ground\", with: (water_level_m: 1300.0))"),
         ] {
             let undo = scene.apply(change).unwrap();
             assert!(original.iter().zip(slots(&scene)).all(|(old, new)| old.0 != new.0 && old.1 != new.1));

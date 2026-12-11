@@ -1,5 +1,7 @@
 use crate::app::Sim;
-use crate::data::{BodyLibrary, PhysicsDefs, BUILTIN};
+use crate::data::{BodyLibrary, PhysicsDefs};
+
+const TEST_PHYSICS: &str = include_str!("../tests/data/physics.ron");
 use crate::physics::*;
 use crate::runner::SimHandle;
 use crate::shape::VoxelShape;
@@ -433,20 +435,23 @@ fn a_blast_throws_what_lies_near_and_leaves_what_lies_far() {
 
 #[test]
 fn the_scene_file_is_read() {
-    let defs = PhysicsDefs::parse(BUILTIN).unwrap();
+    let files = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let missing = files.join("missing.ron");
+    let error = PhysicsDefs::load(&missing).unwrap_err().to_string();
+    assert!(error.contains(missing.to_str().unwrap()));
+    let defs = PhysicsDefs::load(&files.join("physics.ron")).unwrap();
     assert!(defs.bodies.len() >= 4);
-    let reg = voxel_engine::alpine::materials();
+    let mut reg = voxel_engine::material::MaterialRegistry::new();
+    for name in defs.materials.keys() {
+        reg.add(name, voxel_engine::material::Material::solid([0.5; 3], 0.0, 0.0));
+    }
     let matters = defs.matters(&reg);
     let named = |n: &str| matters.0[(1..reg.len()).find(|&i| reg.name(i as u8) == n).unwrap()];
     assert_eq!(named("water").phase, Phase::Liquid);
     assert_eq!(named("water").density, 1000.0);
-    assert_eq!(named("grass").phase, Phase::Solid);
-    assert_eq!(named("grass-blade").phase, Phase::Nothing);
-    assert_eq!(named("spruce").phase, Phase::Nothing);
+    assert_eq!(named("soil").phase, Phase::Solid);
+    assert_eq!(named("decoration").phase, Phase::Nothing);
     assert_eq!(named("rock").density, 2700.0);
-    for name in defs.materials.keys() {
-        assert!((1..reg.len()).any(|i| reg.name(i as u8) == name), "no material {name}");
-    }
     let lib = defs.library(&reg, &matters);
     assert_eq!(lib.models.len(), defs.bodies.len());
     assert!(lib.body("crate", DVec3::ZERO, Quat::IDENTITY).is_some());
@@ -1466,7 +1471,7 @@ fn a_grid_follows_its_gas() {
 
 #[test]
 fn gases_are_data_and_are_shown() {
-    let defs = PhysicsDefs::parse(BUILTIN).expect("the scene's physics file");
+    let defs = PhysicsDefs::parse(TEST_PHYSICS).expect("the scene's physics file");
     assert!(defs.gases.contains_key("smoke") && defs.gases.contains_key("dust"));
     let mut sim = defs.into_sim(&voxel_engine::material::MaterialRegistry::default(), Arc::new(Room { roof: 1 << 20 }));
     let smoke = sim.world.resource::<GasKinds>().named("smoke").expect("smoke");
@@ -1586,7 +1591,7 @@ fn shots(sim: &Sim) -> Vec<gas::GasShot> {
 
 #[test]
 fn kinds_in_one_place_are_shown_as_one_gas_whichever_there_is_more_of() {
-    let defs = PhysicsDefs::parse(BUILTIN).expect("the scene's physics file");
+    let defs = PhysicsDefs::parse(TEST_PHYSICS).expect("the scene's physics file");
     let (smoke_colour, dust_colour) = (defs.gases["smoke"].colour, defs.gases["dust"].colour);
     let mut sim = defs.into_sim(&voxel_engine::material::MaterialRegistry::default(), Arc::new(Room { roof: 1 << 20 }));
     let smoke = sim.world.resource::<GasKinds>().named("smoke").expect("smoke");

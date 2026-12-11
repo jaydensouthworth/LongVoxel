@@ -2,10 +2,10 @@
 //! geology). This is *content*, not engine core — it exists so the engine has
 //! a maximal stress scene, and doubles as the reference VoxelSource impl.
 
-use crate::material::MaterialRegistry;
+use voxel_engine::material::MaterialRegistry;
 use crate::noise::{fbm_at, grad2, grad2_at, make_octaves, ridged_at, Cell, Octave};
-use crate::source::{RegionClass, VoxelSource};
-use crate::VOXEL_SIZE_M;
+use voxel_engine::source::{RegionClass, VoxelSource};
+use voxel_engine::VOXEL_SIZE_M;
 
 pub mod mat {
     pub const GRASS: u8 = 1;
@@ -50,7 +50,7 @@ pub mod mat {
 
 /// The alpine scene's material table (linear albedo).
 pub fn materials() -> MaterialRegistry {
-    use crate::material::Material as M;
+    use voxel_engine::material::Material as M;
     let mut r = MaterialRegistry::new();
     r.set(mat::GRASS, "grass", M::foliage([0.105, 0.175, 0.045], 0.30, 0.35));
     r.set(mat::DIRT, "dirt", M::solid([0.160, 0.110, 0.070], 0.22, 0.20));
@@ -308,6 +308,7 @@ const H_CLASS_STEP: f64 = 1.5;
 const H_CLASSES: usize = 15;
 /// Shapes per species and height class.
 const VARIANTS: usize = 4;
+pub(crate) const TREE_MODEL_COUNT: usize = 3 * H_CLASSES * VARIANTS;
 
 /// One instance block of a tree model.
 struct ModelBlock {
@@ -697,7 +698,7 @@ impl TreeModel {
     }
 }
 
-impl crate::source::Prefab for TreeModel {
+impl voxel_engine::source::Prefab for TreeModel {
     fn dims(&self) -> [u32; 3] {
         self.dims
     }
@@ -756,9 +757,16 @@ fn model_index(kind: u8, hidx: usize, var: usize) -> usize {
     (kind as usize * H_CLASSES + hidx) * VARIANTS + var
 }
 
+pub(crate) fn tree_model_name(i: usize) -> String {
+    let species = ["spruce", "larch", "arolla"][i / (H_CLASSES * VARIANTS)];
+    let height = i / VARIANTS % H_CLASSES;
+    let variant = char::from(b'a' + (i % VARIANTS) as u8);
+    format!("{species}/{height:02}/{variant}")
+}
+
 /// The forest's tree models, as the engine takes models.
-pub fn tree_prefabs() -> Vec<std::sync::Arc<dyn crate::source::Prefab>> {
-    tree_models().iter().map(|m| m.clone() as std::sync::Arc<dyn crate::source::Prefab>).collect()
+pub fn tree_prefabs() -> Vec<std::sync::Arc<dyn voxel_engine::source::Prefab>> {
+    tree_models().iter().map(|m| m.clone() as std::sync::Arc<dyn voxel_engine::source::Prefab>).collect()
 }
 
 /// Every tree model, built on first use (in parallel; a few seconds).
@@ -767,7 +775,7 @@ fn tree_models() -> &'static [std::sync::Arc<TreeModel>] {
     MODELS.get_or_init(|| {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
-        let models: Vec<_> = (0..3 * H_CLASSES * VARIANTS)
+        let models: Vec<_> = (0..TREE_MODEL_COUNT)
             .into_par_iter()
             .map(|i| {
                 let (kind, rest) = (i / (H_CLASSES * VARIANTS), i % (H_CLASSES * VARIANTS));
@@ -3005,17 +3013,17 @@ impl VoxelSource for AlpineSource {
         }
     }
 
-    fn prefabs(&self) -> Vec<std::sync::Arc<dyn crate::source::Prefab>> {
+    fn prefabs(&self) -> Vec<std::sync::Arc<dyn voxel_engine::source::Prefab>> {
         if self.voxel_m >= 0.1 || !self.trees {
             return Vec::new();
         }
         tree_models()
             .iter()
-            .map(|m| m.clone() as std::sync::Arc<dyn crate::source::Prefab>)
+            .map(|m| m.clone() as std::sync::Arc<dyn voxel_engine::source::Prefab>)
             .collect()
     }
 
-    fn instance_at(&self, origin_vox: [i64; 3]) -> Option<crate::source::InstanceRef> {
+    fn instance_at(&self, origin_vox: [i64; 3]) -> Option<voxel_engine::source::InstanceRef> {
         if !self.trees {
             return None;
         }
@@ -3030,12 +3038,12 @@ impl VoxelSource for AlpineSource {
         let x0 = origin_vox[0] as f64 * v + self.off_m.0;
         let z0 = origin_vox[2] as f64 * v + self.off_m.1;
         let span = INST_VOX as f64 * v;
-        let mut found: Option<crate::source::InstanceRef> = None;
+        let mut found: Option<voxel_engine::source::InstanceRef> = None;
         let mut count = 0;
         self.for_trees_near(x0, z0, x0 + span, z0 + span, |t| {
             if t.reaches(origin_vox, INST_VOX) {
                 count += 1;
-                found = Some(crate::source::InstanceRef {
+                found = Some(voxel_engine::source::InstanceRef {
                     prefab: t.model,
                     block: [0, 1, 2].map(|a| ((origin_vox[a] - t.org[a]) >> 4) as u32),
                 });
