@@ -742,6 +742,38 @@ individual poses and controls. Use the Khronos synchronization settings
 documented above for the image test. Run the timing test separately with
 validation off.
 
+## Point-light shadows between moving bodies
+
+At both signed 204.8 km sites, the Vulkan test compares each visible
+receiver voxel with an independent CPU ray from its face to the lamp.
+A posed L-shaped caster shadowed 780 of 780 expected voxels. Moving the
+lamp and adding a second caster shadowed 1,351 of 1,351. Rotating the
+receiver shadowed 791 of 791. Light reached the receiver through the
+model holes and glass, and past a caster placed behind the lamp. Removing
+the casters restored all 2,160 samples on the following frame. Switching
+off the last lamp and switching it on again changed the receiver on each
+next frame. The control shader darkened zero of the expected 780 voxels.
+
+The shader uses a sunlight-only pipeline when the scene has no point
+lights. These are two 200-frame runs per build in the 2560×1440 headless
+body room on the RTX 2080 SUPER. Each cell gives the two median body-pass
+times in milliseconds. The crowd has 128 bodies including the receiver.
+
+| Lights and bodies | Before point-light shadows | With point-light shadows |
+| --- | ---: | ---: |
+| Sun, one caster and receiver | 0.190 / 0.191 | 0.179 / 0.178 |
+| Sun, crowd | 0.252 / 0.252 | 0.234 / 0.234 |
+| Point light, one caster and receiver | 0.201 / 0.201 | 0.250 / 0.250 |
+| Point light, crowd | 0.216 / 0.216 | 0.326 / 0.326 |
+
+With the point light and crowd, whole-frame GPU p99 went from
+1.706 / 1.712 ms to 1.868 / 2.382 ms. To reproduce the point-light timing
+inside `nix develop`, run the following with Vulkan validation disabled.
+
+```sh
+LV_BODY_POINT_BENCH=1 cargo test --release -p voxel-scene --test body_sun_shadows body_shadow_gpu_times -- --ignored --nocapture
+```
+
 ## Moving voxel bodies in water
 
 The terrain mirror cache contains world-tree hits. The water shader now

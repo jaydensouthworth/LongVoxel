@@ -214,7 +214,11 @@ that go with how threads fall.
    edit. Two floor patches reproduced their saved lighting on reopen.
    At 100,000 entities a field change, undo and inspector refresh took
    0.145 ms p99 on the CPU. [Light controls](docs/editor.md).
-   Cave and night scenes, body shadows from local lights and full-scene
+   Moving bodies now cast point-light shadows on other moving bodies.
+   An L-shaped caster shadowed all 780 predicted receiver voxels. Moving
+   the lamp and adding a second caster shadowed all 1,351 predicted voxels.
+   Both results repeated at signed 204.8 km sites. Projecting moving-body
+   shadows onto static terrain, cave and night scenes, and full-scene
    timings with many lights remain open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
    world transform, plus visible corner marks around the selected entity.
@@ -259,8 +263,11 @@ frames. In the crowded 1440p water room the highest GPU p99 was 4.867 ms.
 Opaque voxel bodies cast sun shadows on one another. At both signed
 204.8 km sites a rotating L-shaped caster shadowed 342 receiver voxels
 in its final pose and released them on the first frame after removal.
-Animated voxel and mesh characters and body shadows from local lights
-remain open.
+The walker scene animates a 16-part voxel worker from an authored rig and
+clip. Its 5,591 helmet and jacket pixels matched after translating the
+actor and camera to either signed 204.8 km site. The worker renders
+alongside physics bodies. Posing its parts took 1.69 µs p99 on the CPU.
+Skinned mesh characters remain open. [Voxel animation guide](docs/voxel-animation.md).
 
 **Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
 clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and
@@ -487,8 +494,9 @@ Open:
   voxel thin are left standing; what was written is remembered without
   limit; the blast test passes when the simulation falls behind.
 - **Bodies as drawn.** Water reflects opaque moving voxel bodies. They also
-  cast direct sun shadows on other bodies using their current poses. Body
-  shadows from local lights and anti-aliased edges remain open. Moving
+  cast direct sun and point-light shadows on other bodies using their
+  current poses. Moving-body shadows on terrain under point lights and
+  anti-aliased edges remain open. Moving
   bodies use 2×2-pixel fragment shading on supported hardware.
 - **Shimmer where rubble settles** (suspected, not confirmed): every settled
   piece marks a box of the picture as just changed for 96 frames, and a
