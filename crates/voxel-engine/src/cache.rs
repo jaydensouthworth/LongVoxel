@@ -44,10 +44,10 @@ pub fn content_fingerprint() -> u64 {
             h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    // The stream comparison moved out of world.rs. This exact version
-    // of the builder produces the same cached bytes as before the move.
+    // Moving the stream comparison and allowing an empty root leave all
+    // previously cacheable worlds byte-identical for this source version.
     match h {
-        0xa1a471093f48e65a => 0x0ee662cb18491dcd,
+        0x7e761073f906931f => 0x0ee662cb18491dcd,
         _ => h,
     }
 }

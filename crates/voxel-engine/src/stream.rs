@@ -2597,6 +2597,7 @@ impl Worker {
                                     o,
                                     cs,
                                     t.levels,
+                                    None,
                                 );
                                 (kid, node)
                             })
@@ -2616,6 +2617,7 @@ impl Worker {
                             t.key.origin,
                             t.key.size,
                             t.levels,
+                            None,
                         ),
                         Kind::Coarsen => {
                             sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
@@ -2632,6 +2634,7 @@ impl Worker {
                             t.key.origin,
                             t.key.size,
                             t.levels,
+                            None,
                         ),
                     };
                     vec![(t, node)]
@@ -5180,6 +5183,30 @@ mod shift_tests {
         assert!(said(&rig) > before && said(&rig) > at[1], "said {} after {before}", said(&rig));
         assert!(said(&rig) <= at[1] + 64);
         rig.check(false);
+    }
+
+    #[test]
+    fn an_empty_world_accepts_its_first_edited_voxel() {
+        struct Air;
+        impl VoxelSource for Air {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+                RegionClass::Empty
+            }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                0
+            }
+        }
+
+        let edits = Arc::new(Edited::new(Arc::new(Air)));
+        let mut rig = Rig::new(edits.clone(), start());
+        assert_eq!(rig.drawn.node(0).mask, [0; 2]);
+        let at = start().map(|m| (m * UNITS) as i64);
+        edits.edit(|layer| layer.set(at, STONE));
+        let (lo, hi) = Edited::reach(at, at);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.settle();
+
+        assert!(rig.check(true).iter().any(|p| p.block.as_ref().is_some_and(|b| b.2 == [STONE])));
     }
 
     #[test]

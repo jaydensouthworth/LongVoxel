@@ -17,6 +17,7 @@
 
 use crate::material::MaterialRegistry;
 use crate::source::{InstanceRef, Prefab, RegionClass, VoxelSource};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use crate::VOXEL_SIZE_M;
 use bytemuck::{Pod, Zeroable};
@@ -284,8 +285,9 @@ pub(crate) fn build_node(
     origin: [i64; 3],
     size: i64,
     budget: u32,
+    stop: Option<&AtomicBool>,
 ) -> Option<BNode> {
-    if BUILD_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+    if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return None;
     }
     if let Some(table) = p.prefabs.as_deref() {
@@ -321,7 +323,7 @@ pub(crate) fn build_node(
     if size == 4 || budget == 0 || lod_cut(&p.anchor_vox, p.gen_angle, origin, size) {
         return sample_cut(src, reg, origin, size);
     }
-    subdivide(src, p, reg, origin, size, budget)
+    subdivide(src, p, reg, origin, size, budget, stop)
 }
 
 /// The colour a block of 4x4x4 cells has when it is drawn as one: the
@@ -456,6 +458,7 @@ pub(crate) fn subdivide(
     origin: [i64; 3],
     size: i64,
     budget: u32,
+    stop: Option<&AtomicBool>,
 ) -> Option<BNode> {
     let cell = size / 4;
     let may_hold = src.child_mask(origin, size);
@@ -471,7 +474,7 @@ pub(crate) fn subdivide(
         ];
         // an unlimited budget stays unlimited
         let child_budget = if budget == u32::MAX { u32::MAX } else { budget - 1 };
-        build_node(src, p, reg, o, cell, child_budget)
+        build_node(src, p, reg, o, cell, child_budget, stop)
     };
     // Parallel fan-out wherever a child subtree is big enough to be worth a
     // task. LOD concentrates nearly all work in the few nodes around the
@@ -928,6 +931,7 @@ fn build_prefabs(
                     [b[0] as i64 * block, b[1] as i64 * block, b[2] as i64 * block],
                     block,
                     u32::MAX,
+                    None,
                 )
             })
             .collect();
@@ -973,10 +977,6 @@ const PAR_MIN_SIZE: i64 = 1024;
 
 pub static CLASSIFY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SAMPLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Set while a build is being given up: every `build_node` under way
-/// returns at once, with nothing.
-static BUILD_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A build that was given up before it could take the machine down.
 #[derive(Debug, Clone)]
@@ -1051,7 +1051,8 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
     };
     use std::sync::atomic::Ordering::Relaxed;
     let (c0, s0) = (CLASSIFY_CALLS.load(Relaxed), SAMPLE_CALLS.load(Relaxed));
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
     let too_large: std::sync::Mutex<Option<BuildTooLarge>> = std::sync::Mutex::new(None);
     let root = std::thread::scope(|sc| {
         // heartbeat so a long build is never silent - and the watch on
@@ -1061,7 +1062,7 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
             while !done.load(Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if let Some((available, total)) = memory_left() {
-                    if available < memory_floor(total) && !BUILD_STOP.swap(true, Relaxed) {
+                    if available < memory_floor(total) && !stop.swap(true, Relaxed) {
                         *too_large.lock().unwrap() =
                             Some(BuildTooLarge { blocks: SAMPLE_CALLS.load(Relaxed) - s0, available, total });
                     }
@@ -1077,30 +1078,30 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
                 }
             }
         });
-        let root = build_node(src, p, reg, [0, 0, 0], size, u32::MAX);
+        let root = build_node(src, p, reg, [0, 0, 0], size, u32::MAX, Some(&stop));
         done.store(true, Relaxed);
         root
     });
     if let Some(e) = too_large.lock().unwrap().take() {
-        // (what was built is dropped here, before the flag is cleared)
-        drop(root);
-        BUILD_STOP.store(false, Relaxed);
         return Err(e);
     }
-    let root = root.expect("world is entirely empty");
     log::info!(
         "classify calls: {}, sample calls: {}",
         CLASSIFY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
         SAMPLE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
     );
     let t_flatten = std::time::Instant::now();
-    let rec = if std::env::var_os("LV_EMIT_SERIAL").is_some() {
-        emit(root, &mut nodes, &mut mats, &mut normals) // (diagnostic: as it was)
-    } else {
-        emit_spread(root, &mut nodes, &mut mats, &mut normals)
-    };
-    nodes[0] = rec.node;
-    normals[0] = rec.normal;
+    // With no content, the reserved root remains an interior node with
+    // an empty mask. Edits can insert any of its children later.
+    if let Some(root) = root {
+        let rec = if std::env::var_os("LV_EMIT_SERIAL").is_some() {
+            emit(root, &mut nodes, &mut mats, &mut normals)
+        } else {
+            emit_spread(root, &mut nodes, &mut mats, &mut normals)
+        };
+        nodes[0] = rec.node;
+        normals[0] = rec.normal;
+    }
     normals.resize(nodes.len(), 0);
     let t_flatten = t_flatten.elapsed().as_secs_f32();
     // exact per-level histogram of the final tree
@@ -1392,7 +1393,7 @@ pub fn empty_when_refined(
         if cell < 1 {
             break;
         }
-        if subdivide(src, &p, reg, origin, size, levels).is_none() {
+        if subdivide(src, &p, reg, origin, size, levels, None).is_none() {
             return true;
         }
     }
