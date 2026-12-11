@@ -409,7 +409,15 @@ impl Editor {
             let x = (cursor[0] - f64::from(panel.x)) / picture.scale;
             let y = (cursor[1] - f64::from(panel.y)) / picture.scale;
             if self.palette.is_none() {
-                if (83.0..178.0).contains(&x) && y < 29. {
+                if (150.0..176.0).contains(&y) && x < 310. {
+                    self.set_tool(if x < 106. {
+                        super::handles::Tool::Move
+                    } else if x < 213. {
+                        super::handles::Tool::Rotate
+                    } else {
+                        super::handles::Tool::Scale
+                    });
+                } else if (83.0..178.0).contains(&x) && y < 29. {
                     self.toggle_assets(scene)?;
                 }
                 return Ok(Some(false));

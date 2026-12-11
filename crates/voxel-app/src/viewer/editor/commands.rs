@@ -1,8 +1,12 @@
 //! Authored keyboard edits. Scene::apply returns the inverse in the same layer.
-use super::Editor;
+use super::{handles::Tool, Editor};
 use anyhow::{ensure, Context, Result};
 use glam::DVec3;
-use voxel_scene::{file::raw_of, kinds::Transform, Change, Id, Scene, Target};
+use voxel_scene::{
+    file::raw_of,
+    kinds::{Rot, Transform},
+    Change, Id, Scene, Target,
+};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,12 +151,101 @@ impl Editor {
         self.command(scene, Command::Translate(delta))
     }
 
+    pub(super) fn commit_pose(
+        &mut self,
+        scene: &mut Scene,
+        id: Id,
+        tool: Tool,
+        world: voxel_scene::WorldTransform,
+    ) -> Result<()> {
+        let text = scene
+            .id_text(id)
+            .context("placed model has no authored ID")?
+            .clone();
+        let stage = scene.stage();
+        let record = stage.entity(&text.0).context("missing placed model")?;
+        let parent = record
+            .parent
+            .as_ref()
+            .and_then(|p| stage.row(&p.0))
+            .map(|i| stage.placed(i))
+            .unwrap_or_default();
+        let own = scene.typed::<Transform>(id).as_deref().cloned();
+        let has_transform = own.is_some();
+        let mut local = own.unwrap_or_default();
+        let (field, value) = match tool {
+            Tool::Move => unreachable!("translation uses its displacement"),
+            Tool::Rotate => {
+                let [x, y, z, w] = (parent.rot.normalize().conjugate() * world.rot)
+                    .normalize()
+                    .to_array();
+                local.rot = Rot::Quat(x, y, z, w);
+                ("rot", raw_of(&local.rot)?)
+            }
+            Tool::Scale => {
+                local.scale = world.scale / parent.scale;
+                ensure!(
+                    local.scale.is_finite() && local.scale > 0.,
+                    "scale must be finite and positive"
+                );
+                ("scale", raw_of(&local.scale)?)
+            }
+        };
+        let grid = scene
+            .placed_model_grid(id)?
+            .context("selection is no longer a placed model")?;
+        let phase = world
+            .at
+            .map(|at| (at / scene.frame().voxel_m).rem_euclid(1.) % 1.);
+        let grid = grid.transformed(world.rot, world.scale, phase)?;
+        let bytes = grid
+            .size
+            .into_iter()
+            .try_fold(1_u64, |n, size| n.checked_mul(u64::from(size)))
+            .context("model grid exceeds addressable memory")?;
+        if let Some((available, _)) = voxel_engine::world::memory_left() {
+            ensure!(
+                bytes <= available,
+                "transformed model requires {bytes} voxel bytes, {available} are available"
+            );
+        }
+        let target = Target::Entity(text);
+        let change = if has_transform {
+            Change::Set {
+                target,
+                kind: "Transform".into(),
+                field: field.into(),
+                value: Some(value),
+            }
+        } else {
+            Change::SetPart {
+                target,
+                kind: "Transform".into(),
+                fields: Some(voxel_scene::Fields::of(&local)?),
+            }
+        };
+        self.apply_edit(scene, change)?;
+        self.refresh(scene, None)
+    }
+
     pub fn key(&mut self, scene: &mut Scene, code: KeyCode, mods: ModifiersState) -> Result<bool> {
         if self.drag.is_some() {
             return Ok(false);
         }
         if let Some(changed) = self.asset_key(scene, code, mods)? {
             return Ok(changed);
+        }
+        if self.active && mods.is_empty() {
+            let tool = match code {
+                KeyCode::KeyW => Some(Tool::Move),
+                KeyCode::KeyE => Some(Tool::Rotate),
+                KeyCode::KeyR => Some(Tool::Scale),
+                _ => None,
+            };
+            if let Some(tool) = tool {
+                self.set_tool(tool);
+                return Ok(false);
+            }
         }
         match Command::key(code, mods, scene.frame().voxel_m) {
             Some(command) => self.command(scene, command),

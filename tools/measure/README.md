@@ -362,6 +362,33 @@ had a much longer presentation tail after the GPU fence had signalled.
 The cause of that variation remains open. Neither new flight achieved the
 4.00 ms wall-clock p99 target.
 
+### Fullscreen editor and play frame times
+
+Four native 2560×1440 Alpine flights used the same release (`9e8e0af`),
+fixed-quarter rays, streaming, effects and five MAILBOX swapchain images.
+The command above used `--view` for play and `--edit` for the inspector.
+The inspector was open with no selection. Edit mode pauses the simulation.
+Each run measured 12 seconds after the three-second warmup on the final
+swapchain. The first run built the procedural cache before opening the window.
+All 27 shader modules in the tested release matched the checkout.
+
+| Mode and order | Frames | Average fps | 1% low fps | Wall p99 ms | GPU passes p99 ms | Post-fence present call p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Play 1 | 3,504 | 292 | 233.96 | 4.2742 | 3.436 | 0.624 |
+| Inspector 1 | 3,497 | 291 | 231.84 | 4.3133 | 3.451 | 0.362 |
+| Inspector 2 | 3,479 | 290 | 200.95 | 4.9764 | 3.444 | 0.672 |
+| Play 2 | 3,498 | 291 | 234.82 | 4.2586 | 3.466 | 0.387 |
+
+Using submitted frame IDs, all but the first measured interval per run
+could be paired with its presentation and GPU timings. Of the 137 slowest
+paired intervals across the four runs, 84 spent at least 0.5 ms in the
+presentation call after the GPU fence signalled, 19 spent at least 0.5 ms
+submitting, and 11 had GPU passes totalling at least 4 ms. These counts
+can overlap. In the slower inspector run, 24 of the slowest 34 intervals
+included a presentation call of at least 0.5 ms. Its GPU passes stayed
+below 4 ms throughout the measured run. What the driver waited on inside
+those calls is unresolved.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
@@ -560,3 +587,14 @@ shader modules in their respective source trees. Repeating the original
 flight gave a mean RGB difference of 0.0385/255. Across builds it was
 0.0385–0.0387/255. Other paired views covered a hazy sunset in the yard,
 a clear noon and Alpine from 10,000 m altitude.
+
+### Half-precision history rounding trial
+
+A resolve variant rounded positive normal colours by adding ten dither bits
+to the float32 significand and clearing its low thirteen bits. It used the
+binary16 subnormal step below 2⁻¹⁴. On the fixed-world 1440p quarter-rate
+flight, mean resolve time was 0.4932/0.4961 ms with the release rule and
+0.4925/0.4926 ms with the trial. The four 4,200-frame runs used one diagnostic
+executable that reported loading each selected module. An earlier invocation
+without module overrides was excluded. The difference was within the spread
+between control runs, so the release keeps its existing rounding rule.
