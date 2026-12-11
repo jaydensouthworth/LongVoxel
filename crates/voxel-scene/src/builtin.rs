@@ -16,6 +16,7 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.pack("core", CodeInfo { version: 1, fingerprint: fingerprint(), legacy_cache_tag: None });
     reg.def::<WorldDef>();
     reg.def::<LayerDef>();
+    reg.def::<crate::kinds::ModelDef>();
     reg.def::<MaterialDef>();
     reg.part::<Transform>();
     reg.part::<Sun>();
@@ -164,7 +165,7 @@ impl Terrain for Flat {
 }
 
 /// `core:box`: a model that is a box of one material; `size` in voxels.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BoxAsk {
     pub size: [u32; 3],

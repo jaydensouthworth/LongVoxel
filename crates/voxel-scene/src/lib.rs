@@ -40,6 +40,7 @@ pub mod stack;
 #[cfg(test)]
 mod tests;
 pub mod text;
+mod voxel_layers;
 pub mod world;
 pub mod write;
 

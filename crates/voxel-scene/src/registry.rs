@@ -347,7 +347,17 @@ pub(crate) struct Generator {
     pub make: Box<dyn Fn(&RawValue, &Tree, &Build) -> Result<Ground> + Send + Sync>,
 }
 
-type ModelMaker = Arc<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>;
+type ParameterKey = Box<dyn Fn(&RawValue) -> Result<u64> + Send + Sync>;
+
+pub(crate) struct ModelMaker {
+    pub key: ParameterKey,
+    make: Box<dyn Fn(&RawValue, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> + Send + Sync>,
+}
+
+pub(crate) struct Rule {
+    pub key: ParameterKey,
+    pub make: Box<dyn Fn(&RawValue, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>> + Send + Sync>,
+}
 
 /// (It can be copied: an opened scene keeps the one it was read with,
 /// to compose its layers again when one of them is changed.)
@@ -362,7 +372,8 @@ pub struct Registry {
     /// Names kinds used to have, and what each is called now.
     pub(crate) aliases: BTreeMap<&'static str, &'static str>,
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
-    pub(crate) model_makers: BTreeMap<&'static str, ModelMaker>,
+    pub(crate) model_makers: BTreeMap<&'static str, Arc<ModelMaker>>,
+    pub(crate) rules: BTreeMap<&'static str, Arc<Rule>>,
     pub(crate) makers: BTreeMap<&'static str, fn(&RawValue, &Build) -> Result<MadeLayer>>,
     pub(crate) subsystems: BTreeMap<&'static str, Arc<Subsystem>>,
 }
@@ -495,8 +506,23 @@ impl Registry {
 
     /// A maker of models: one, or a set whose members it names in an
     /// order that does not change.
-    pub fn models<P: DeserializeOwned + 'static>(&mut self, by: &'static str, f: fn(&P, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>>) {
-        self.model_makers.insert(by, Arc::new(move |with, build| f(&read::<P>(by, with)?, build)));
+    pub fn models<P: Serialize + DeserializeOwned + 'static>(&mut self, by: &'static str, f: fn(&P, &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>>) {
+        self.model_makers.insert(by, Arc::new(ModelMaker {
+            key: Box::new(move |with| Ok(crate::key::of(&read::<P>(by, with)?))),
+            make: Box::new(move |with, build| f(&read::<P>(by, with)?, build)),
+        }));
+    }
+
+    /// Register a placement rule over a scene's ground and a set of models.
+    pub fn rule<P: Serialize + DeserializeOwned + 'static>(
+        &mut self,
+        kind: &'static str,
+        make: fn(&P, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>>,
+    ) {
+        self.rules.insert(kind, Arc::new(Rule {
+            key: Box::new(move |with| Ok(crate::key::of(&read::<P>(kind, with)?))),
+            make: Box::new(move |with, ground, models, build| make(&read::<P>(kind, with)?, ground, models, build)),
+        }));
     }
 
     /// A maker of layers: what `Made(by: .., with: ..)` in a scene's
@@ -525,6 +551,6 @@ impl Registry {
     /// The models `by` makes of `with`.
     pub fn make_models(&self, by: &str, with: &RawValue, build: &Build) -> Result<Vec<(String, Arc<dyn Prefab>)>> {
         let maker = self.model_makers.get(by).ok_or_else(|| anyhow!("no maker of models is registered as \"{by}\""))?;
-        maker(with, build)
+        (maker.make)(with, build)
     }
 }
