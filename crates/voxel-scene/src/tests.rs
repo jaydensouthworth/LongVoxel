@@ -261,7 +261,7 @@ fn every_registered_kinds_default_goes_round() {
         "Animated", "Body", "Motion", "Soft", "Joint", "Spring", "GasSource",
     ]);
     let defs: Vec<&str> = reg.defs.keys().copied().collect();
-    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "role", "soft", "sound", "world"]);
+    assert_eq!(defs, ["body", "effect", "gas", "layer", "material", "model", "particle", "rig", "role", "soft", "sound", "world"]);
 
     // What a kind's row is as a file writes it: its fields less the
     // ones that are the default's.
