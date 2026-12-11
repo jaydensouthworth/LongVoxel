@@ -53,9 +53,7 @@ pub enum Target {
     Def(String, String),
 }
 
-/// A change to a scene. (The engine's voxels and the instances a rule
-/// places are changed by two more, which come with the layers that hold
-/// them.)
+/// A row change or a brush applied to a named authored voxel layer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// A new entity: the last of the target layer's.
@@ -81,6 +79,10 @@ pub enum Change {
     Reparent { id: IdText, parent: Option<IdText> },
     /// A thing put out of use, or back into it.
     SetOff { target: Target, off: bool },
+    /// Fill a shape in absolute fine voxels. Material names include "air".
+    Voxels { layer: String, brush: voxel_engine::edit::Shape, material: String },
+    /// The sparse overrides and shape order displaced by a voxel change.
+    RestoreVoxels(crate::brush::VoxelRestore),
     /// Several changes as one: all of them, or none.
     Group(Vec<Change>),
     /// Rows of a layer put back as they were: what undoes a change.
@@ -218,6 +220,11 @@ impl Scene {
     /// layers do not hold with it, nothing is changed and the error says
     /// why. (Nothing is written to a file until [`Scene::save`].)
     pub fn apply(&mut self, change: Change) -> Result<Change> {
+        match change {
+            Change::Voxels { .. } | Change::RestoreVoxels(_) => return self.apply_brush(change),
+            Change::Group(items) if items.iter().any(Change::has_brush) => return self.apply_brush_group(items),
+            _ => {}
+        }
         // (what was put back goes back where it came from, whichever
         // layer is being written to now)
         let layer = match &change {
@@ -268,6 +275,7 @@ impl Scene {
                 }
             }
             Change::Restore(restore) => self.put_back(restore)?,
+            Change::Voxels { .. } | Change::RestoreVoxels(_) => unreachable!("brushes use the authored voxel layer"),
             Change::Add(record) => {
                 record.id.id()?;
                 ensure!(!self.has_entity(layer, &record.id.0), "there is an entity \"{}\" already", record.id);

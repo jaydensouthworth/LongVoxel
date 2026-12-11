@@ -89,22 +89,8 @@ impl EditLayer {
                 "invalid shape sequence {}",
                 record.seq
             );
-            match record.shape {
-                Shape::Ball { c, r } => ensure!(
-                    c.iter().all(|v| v.is_finite()) && r.is_finite() && r >= 0.0,
-                    "invalid edit sphere"
-                ),
-                Shape::Box { lo, hi } => {
-                    ensure!((0..3).all(|a| lo[a] <= hi[a]), "reversed edit box")
-                }
-            }
+            record.shape.validate()?;
             let (lo, hi) = record.shape.bounds();
-            // The spatial index works in signed fine voxels, including a
-            // one-cell halo and a signed difference between the two edges.
-            ensure!(
-                (0..3).all(|a| lo[a] > i64::MIN / 2 && hi[a] < i64::MAX / 2),
-                "edit shape outside coordinate range"
-            );
             ensure!(
                 record.top == i64::MAX || (lo[1] - 1..=hi[1]).contains(&record.top),
                 "invalid fill height"

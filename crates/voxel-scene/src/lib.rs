@@ -28,6 +28,8 @@
 pub mod builtin;
 pub mod change;
 mod edit_store;
+mod brush;
+pub use brush::VoxelRestore;
 pub mod effects;
 pub mod file;
 pub mod key;

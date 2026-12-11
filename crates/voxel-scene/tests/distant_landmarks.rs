@@ -314,3 +314,54 @@ fn authored_towers_are_visible_on_screen_from_204_km() {
     }
     std::fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn brush_group_undo_and_redo_restore_the_packed_trees_and_saved_files() {
+    use voxel_scene::{Change, IdText};
+    let anchor = [0., HEIGHT_M as f64, Z_M as f64];
+    let dir = std::env::temp_dir().join(format!("lv-brush-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("brush.scene.ron");
+    let template = authored_scene(anchor, false);
+    std::fs::write(&file, template.stack().layers()[0].text(Some(template.registry()))).unwrap();
+    let open = || Scene::read(&file, &Registry::core(), &Overrides { anchor: Some(anchor), ..Default::default() }).unwrap();
+    let options = OpenOptions { cache_dir: dir.join("cache"), gen_angle: 0.001, quick: None };
+    let packed = |scene: &Scene| {
+        let built = scene.build_voxels(&options).unwrap();
+        (bytemuck::cast_slice::<_, u8>(&built.world.nodes).to_vec(), built.world.materials_packed, built.world.normals_packed)
+    };
+    let brush = |bounds, material: &str| Change::Voxels { layer: "edits".into(), brush: bounds, material: material.into() };
+    let wall = |at| Shape::Box { lo: [at, HEIGHT_M * 16 - 100, Z_M * 16 - 100], hi: [at + 128, HEIGHT_M * 16 + 100, Z_M * 16 + 100] };
+    let mut scene = open();
+    let original = packed(&scene);
+    let stroke = Change::Group(vec![
+        Change::Rename { id: IdText("start".into()), name: "watchtower".into() },
+        brush(wall(0), "stone"),
+        brush(wall(-DISTANCE_M * 16), "stone"),
+    ]);
+    assert!(scene.apply(Change::Group(vec![stroke.clone(), brush(wall(50), "missing")])).is_err());
+    assert!(scene.save().unwrap().is_empty());
+    assert!(scene.take_placement_boxes().is_empty());
+    assert_eq!(packed(&scene), original);
+    let undo = scene.apply(stroke).unwrap();
+    assert_eq!(scene.take_placement_boxes().len(), 2);
+    let painted = packed(&scene);
+    assert_ne!(painted, original);
+    scene.save().unwrap();
+    assert_eq!(packed(&open()), painted);
+    let manifest = dir.join("brush.edits/shapes.ron");
+    let saved = std::fs::read(&manifest).unwrap();
+    let saved_scene = std::fs::read(&file).unwrap();
+    let redo = scene.apply(undo).unwrap();
+    assert_eq!(scene.take_placement_boxes().len(), 2);
+    assert_eq!(packed(&scene), original);
+    scene.save().unwrap();
+    assert_eq!(packed(&open()), original);
+    scene.apply(redo).unwrap();
+    scene.save().unwrap();
+    assert_eq!(std::fs::read(manifest).unwrap(), saved);
+    assert_eq!(std::fs::read(&file).unwrap(), saved_scene);
+    assert_eq!(packed(&open()), painted);
+    std::fs::remove_dir_all(dir).unwrap();
+}

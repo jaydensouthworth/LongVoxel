@@ -173,7 +173,7 @@ pub struct Scene {
     generator: Arc<Generator>,
     generator_with: Box<RawValue>,
     near: OnceCell<Near>,
-    placement_boxes: Vec<voxel_engine::place::VoxelBox>,
+    pub(crate) placement_boxes: Vec<voxel_engine::place::VoxelBox>,
 }
 
 /// Everything of a scene that is made from its stage, made: what an
@@ -984,6 +984,10 @@ impl Scene {
         Ok(self.near()?.voxels.edits())
     }
 
+    pub(crate) fn edit_store_path(&self, name: &str) -> Option<&Path> {
+        self.stores.iter().find(|slot| slot.name == name).map(|slot| slot.store.path())
+    }
+
     /// Change a named authored edit layer in edit mode. During play,
     /// gameplay and tools write to the session through `voxels()`.
     pub fn edit_layer(&self, name: &str) -> Result<Arc<Edited>> {
@@ -1018,7 +1022,7 @@ impl Scene {
         Ok(near.hand.pick(voxel))
     }
 
-    /// Boxes a streamer must regenerate after changing authored placements.
+    /// Inclusive boxes a streamer must regenerate after moving a placement or painting voxels.
     pub fn take_placement_boxes(&mut self) -> Vec<voxel_engine::place::VoxelBox> {
         std::mem::take(&mut self.placement_boxes)
     }
