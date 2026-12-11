@@ -26,3 +26,4 @@ winit = "0.30"
 ash-window = "0.13"
 raw-window-handle = "0.6"
 mimalloc = { version = "0.1", default-features = false }
+ab_glyph = "0.2"

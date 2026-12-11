@@ -1,0 +1,626 @@
+//! Click selection and the window-resolution inspector. GPU resources are lazy
+//! and the ordinary game path records no UI commands.
+use crate::live::Live;
+use ab_glyph::{point, Font, FontRef, ScaleFont};
+use anyhow::{Context, Result};
+use ash::vk;
+use glam::{DVec3, EulerRot};
+use std::sync::LazyLock;
+use voxel_engine::{
+    gpu::{Buffer, Gpu},
+    types::Camera,
+};
+use voxel_scene::{Bounds, Id, Scene, WorldTransform};
+
+const MAX_SCALE: f64 = 2.5;
+const WIDTH: u32 = 374;
+const HEIGHT: u32 = 167;
+const MARK_PIXELS: usize = 1024;
+const SELECT_M: f64 = 512.0;
+const ACCENT: [u8; 3] = [255, 199, 107];
+static FONT: LazyLock<FontRef> = LazyLock::new(|| {
+    FontRef::try_from_slice(include_bytes!(
+        "../../assets/fonts/AtkinsonHyperlegibleNext.ttf"
+    ))
+    .expect("editor font")
+});
+
+#[derive(Clone, PartialEq)]
+struct Selected {
+    id: Id,
+    name: String,
+    text: String,
+    transform: WorldTransform,
+    bounds: Bounds,
+    simulated: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    pub active: bool,
+    pub cursor: Option<[f64; 2]>,
+    pub was_locked: bool,
+    selected: Option<Selected>,
+    picture: Option<Panel>,
+    revision: u64,
+    slots: Vec<(Buffer, Option<(u64, vk::Format)>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn end(self) -> (i32, i32) {
+        (self.x + self.w as i32, self.y + self.h as i32)
+    }
+    fn holds(self, p: [f64; 2]) -> bool {
+        let (r, b) = self.end();
+        p[0] >= self.x as f64 && p[1] >= self.y as f64 && p[0] < r as f64 && p[1] < b as f64
+    }
+    fn overlaps(self, r: Rect) -> bool {
+        let (ax, ay) = self.end();
+        let (bx, by) = r.end();
+        self.x < bx && r.x < ax && self.y < by && r.y < ay
+    }
+}
+
+fn area(v: vk::Rect2D) -> Rect {
+    Rect {
+        x: v.offset.x,
+        y: v.offset.y,
+        w: v.extent.width,
+        h: v.extent.height,
+    }
+}
+
+fn ray(camera: &Camera, view: Rect, pixel: [f64; 2]) -> Option<DVec3> {
+    if !view.holds(pixel) {
+        return None;
+    }
+    let tan = f64::from(camera.fov_y * 0.5).tan();
+    let basis = camera.basis();
+    let x = (2.0 * (pixel[0] - f64::from(view.x)) - f64::from(view.w)) / f64::from(view.h) * tan;
+    let y = (1. - 2. * (pixel[1] - f64::from(view.y)) / f64::from(view.h)) * tan;
+    (basis.z_axis.as_dvec3() + x * basis.x_axis.as_dvec3() + y * basis.y_axis.as_dvec3())
+        .try_normalize()
+}
+
+fn screen_bounds(camera: &Camera, view: Rect, bounds: Bounds) -> Option<Rect> {
+    let basis = camera.basis();
+    let points: [DVec3; 8] = std::array::from_fn(|i| {
+        let p = DVec3::from_array(std::array::from_fn(|a| {
+            if i & (1 << a) == 0 {
+                bounds.lo[a]
+            } else {
+                bounds.hi[a]
+            }
+        })) - camera.pos;
+        DVec3::new(
+            p.dot(basis.x_axis.as_dvec3()),
+            p.dot(basis.y_axis.as_dvec3()),
+            p.dot(basis.z_axis.as_dvec3()),
+        )
+    });
+    let scale = f64::from(view.h) / (2. * (f64::from(camera.fov_y) / 2.).tan());
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut project = |p: DVec3| {
+        let xy = [
+            f64::from(view.x) + f64::from(view.w) / 2. + p.x / p.z * scale,
+            f64::from(view.y) + f64::from(view.h) / 2. - p.y / p.z * scale,
+        ];
+        for a in 0..2 {
+            lo[a] = lo[a].min(xy[a]);
+            hi[a] = hi[a].max(xy[a]);
+        }
+    };
+    const NEAR: f64 = 0.01;
+    for (i, p) in points.into_iter().enumerate() {
+        if p.z >= NEAR {
+            project(p);
+        }
+        for a in 0..3 {
+            if i & (1 << a) != 0 {
+                continue;
+            }
+            let q = points[i | (1 << a)];
+            if (p.z >= NEAR) != (q.z >= NEAR) {
+                project(p.lerp(q, (NEAR - p.z) / (q.z - p.z)));
+            }
+        }
+    }
+    let (right, bottom) = view.end();
+    let x = (lo[0].floor() - 2.).max(view.x as f64);
+    let y = (lo[1].floor() - 2.).max(view.y as f64);
+    let r = (hi[0].ceil() + 2.).min(right as f64);
+    let b = (hi[1].ceil() + 2.).min(bottom as f64);
+    (r > x && b > y).then(|| Rect {
+        x: x as i32,
+        y: y as i32,
+        w: (r - x) as u32,
+        h: (b - y) as u32,
+    })
+}
+
+struct Panel {
+    rgba: Vec<u8>,
+    size: [u32; 2],
+    scale: f64,
+}
+
+impl Panel {
+    fn draw(selected: Option<&Selected>, scale: f64) -> Self {
+        let height = if selected.is_some() { HEIGHT } else { 73 };
+        let size = [WIDTH, height].map(|x| (f64::from(x) * scale).ceil() as u32);
+        let mut img = Self {
+            rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
+            size,
+            scale,
+        };
+        img.text(15., 9., 14., "EDIT MODE", ACCENT);
+        img.text(231., 9., 14., "Tab   Return to game", [171, 186, 193]);
+        if let Some(s) = selected {
+            img.text(15., 32., 23., &s.name, [245, 246, 242]);
+            img.text(15., 61., 14., &s.text, [169, 182, 189]);
+            let t = s.transform;
+            let ang = t.rot.to_euler(EulerRot::XYZ);
+            let r = [ang.0, ang.1, ang.2].map(f32::to_degrees);
+            for (i, (label, value)) in [
+                (
+                    "Position (m)",
+                    format!("{:.3}   {:.3}   {:.3}", t.at[0], t.at[1], t.at[2]),
+                ),
+                (
+                    "Rotation (°)",
+                    format!("{:.1}   {:.1}   {:.1}", r[0], r[1], r[2]),
+                ),
+                ("Scale", format!("{:.3}", t.scale)),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 88. + 22. * i as f32;
+                img.text(15., y, 15., label, [169, 182, 189]);
+                img.text(112., y, 15., value, [245, 246, 242]);
+            }
+        } else {
+            img.text(
+                15.,
+                34.,
+                19.,
+                "Click an object to inspect it.",
+                [245, 246, 242],
+            );
+        }
+        img
+    }
+
+    fn text(&mut self, x: f32, y: f32, px: f32, txt: &str, color: [u8; 3]) {
+        let scale = self.scale as f32;
+        let font = FONT.as_scaled(px * scale);
+        let mut pen = point(x * scale, y * scale + font.ascent());
+        let mut prev = None;
+        let [w, h] = self.size;
+        for ch in txt.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let id = font.glyph_id(ch);
+            if let Some(p) = prev {
+                pen.x += font.kern(p, id);
+            }
+            if pen.x + font.h_advance(id) > w as f32 - 8. * scale {
+                break;
+            }
+            let mut glyph = font.scaled_glyph(ch);
+            glyph.position = pen;
+            if let Some(outline) = font.outline_glyph(glyph) {
+                let min = outline.px_bounds().min;
+                outline.draw(|dx, dy, coverage| {
+                    let (x, y) = (min.x as i32 + dx as i32, min.y as i32 + dy as i32);
+                    if !(0..w as i32).contains(&x) || !(0..h as i32).contains(&y) {
+                        return;
+                    }
+                    let at = (x as usize + w as usize * y as usize) * 4;
+                    for (i, c) in color.iter().enumerate() {
+                        self.rgba[at + i] = (self.rgba[at + i] as f32 * (1. - coverage)
+                            + *c as f32 * coverage)
+                            .round() as u8;
+                    }
+                });
+            }
+            pen.x += font.h_advance(id);
+            prev = Some(id);
+        }
+    }
+
+    fn rect(&self, view: Rect) -> Rect {
+        let pad = ((12. * self.scale).round() as u32)
+            .min(view.w / 8)
+            .min(view.h / 8);
+        Rect {
+            x: view.x + pad as i32,
+            y: view.y + pad as i32,
+            w: self.size[0].min(view.w - 2 * pad),
+            h: self.size[1].min(view.h - 2 * pad),
+        }
+    }
+}
+
+pub(super) fn supports_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A2R10G10B10_UNORM_PACK32
+            | vk::Format::A2B10G10R10_UNORM_PACK32
+    )
+}
+
+fn encode(format: vk::Format, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => [r, g, b, a],
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => [b, g, r, a],
+        _ => {
+            let (lo, hi) = if format == vk::Format::A2R10G10B10_UNORM_PACK32 {
+                (b, r)
+            } else {
+                (r, b)
+            };
+            let ten = |c: u8| (u32::from(c) * 1023 + 127) / 255;
+            let alpha = (u32::from(a) * 3 + 127) / 255;
+            (ten(lo) | ten(g) << 10 | ten(hi) << 20 | alpha << 30).to_ne_bytes()
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn selected_id(&self) -> Option<Id> {
+        self.selected.as_ref().map(|selected| selected.id)
+    }
+
+    pub fn toggle(&mut self, active: bool) {
+        self.active = active;
+        self.selected = None;
+        self.picture = None;
+    }
+
+    pub fn allocate(&mut self, gpu: &mut Gpu, count: usize) -> Result<()> {
+        let max = (f64::from(WIDTH) * MAX_SCALE).ceil() as u64
+            * (f64::from(HEIGHT) * MAX_SCALE).ceil() as u64;
+        while self.slots.len() < count {
+            let buf = gpu.create_buffer(
+                "editor inspector",
+                4 * (max + MARK_PIXELS as u64),
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                gpu_allocator::MemoryLocation::CpuToGpu,
+            )?;
+            self.slots.push((buf, None));
+        }
+        Ok(())
+    }
+
+    pub fn destroy(&mut self, gpu: &mut Gpu) {
+        for (b, _) in self.slots.drain(..) {
+            gpu.destroy_buffer(b);
+        }
+    }
+
+    pub fn refresh(&mut self, scene: &Scene) -> Result<()> {
+        let Some(id) = self.selected_id() else {
+            return Ok(());
+        };
+        let stage = scene.stage();
+        let row = scene
+            .id_text(id)
+            .and_then(|id| stage.row(&id.0))
+            .filter(|&r| stage.in_use(r));
+        let Some(row) = row else {
+            self.selected = None;
+            self.picture = None;
+            return Ok(());
+        };
+        let selected = self.selected.as_mut().unwrap();
+        let record = &stage.entities()[row];
+        if selected.name != record.name {
+            selected.name.clone_from(&record.name);
+            self.picture = None;
+        }
+        if !selected.simulated {
+            let Some(bounds) = scene.placed_bounds(selected.id)? else {
+                self.selected = None;
+                self.picture = None;
+                return Ok(());
+            };
+            let transform = stage.placed(row);
+            if transform != selected.transform || bounds != selected.bounds {
+                selected.transform = transform;
+                selected.bounds = bounds;
+                self.picture = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_scale(&mut self, scale: f64) {
+        let scale = scale.clamp(0.5, MAX_SCALE);
+        if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
+            self.picture = Some(Panel::draw(self.selected.as_ref(), scale));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn click(
+        &mut self,
+        scene: &Scene,
+        live: Option<&Live>,
+        camera: &Camera,
+        shown: vk::Rect2D,
+    ) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let Some(pos) = self.cursor else {
+            return Ok(());
+        };
+        let view = area(shown);
+        if self
+            .picture
+            .as_ref()
+            .is_some_and(|p| p.rect(view).holds(pos))
+        {
+            return Ok(());
+        }
+        let Some(dir) = ray(camera, view, pos) else {
+            return Ok(());
+        };
+        let body = live.and_then(|l| l.pick_editor_body(camera.pos, dir, SELECT_M));
+        let reach = body.as_ref().map_or(SELECT_M, |(h, _, _)| h.distance);
+        let world = scene.pick_world(camera.pos.to_array(), dir.to_array(), reach)?;
+        let found = match world {
+            Some((_, Some(p))) => scene.placed_bounds(p.id)?.map(|b| (p.id, b, None)),
+            Some((_, None)) => None,
+            None => body.and_then(|(h, b, t)| h.scene.map(|id| (id, b, Some(t)))),
+        };
+        let selected = found.and_then(|(id, bounds, pose)| {
+            let text = scene.id_text(id)?;
+            let stage = scene.stage();
+            let row = stage.row(&text.0)?;
+            if !stage.in_use(row) {
+                return None;
+            }
+            let record = stage.entity(&text.0)?;
+            Some(Selected {
+                id,
+                name: record.name.clone(),
+                text: text.0.clone(),
+                bounds,
+                simulated: pose.is_some(),
+                transform: pose.unwrap_or_else(|| stage.placed(row)),
+            })
+        });
+        if self.selected != selected {
+            self.selected = selected;
+            self.picture = None;
+        }
+        Ok(())
+    }
+
+    /// Record all marks as disjoint transfer rectangles. The text image stays
+    /// in the frame slot's mapped buffer until its selection or DPI changes.
+    pub fn record(
+        &mut self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        img: vk::Image,
+        slot: usize,
+        format: vk::Format,
+        camera: &Camera,
+        shown: vk::Rect2D,
+    ) -> Result<()> {
+        let panel = self.picture.as_ref().context("missing inspector layout")?;
+        let (buf, version) = &mut self.slots[slot];
+        let mark_offset = panel.rgba.len();
+        anyhow::ensure!(
+            supports_format(format),
+            "unsupported editor surface format {format:?}"
+        );
+        let key = Some((self.revision, format));
+        if *version != key {
+            let dest = buf
+                .mapped_slice_mut()
+                .context("unmapped inspector buffer")?;
+            for (to, from) in dest[..mark_offset]
+                .chunks_exact_mut(4)
+                .zip(panel.rgba.chunks_exact(4))
+            {
+                to.copy_from_slice(&encode(format, from.try_into().unwrap()));
+            }
+            let [r, g, b] = ACCENT;
+            let mark = encode(format, [r, g, b, 255]);
+            for pixel in dest[mark_offset..mark_offset + MARK_PIXELS * 4].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&mark);
+            }
+            *version = key;
+        }
+        let view = area(shown);
+        let panel_rect = panel.rect(view);
+        let copy = |r: Rect, source: usize, stride: u32| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(source as u64)
+                .buffer_row_length(stride)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D {
+                    x: r.x,
+                    y: r.y,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: r.w,
+                    height: r.h,
+                    depth: 1,
+                })
+        };
+        let mut copies = [vk::BufferImageCopy::default(); 9];
+        let mut count = 0;
+        if panel_rect.w > 0 && panel_rect.h > 0 {
+            copies[0] = copy(panel_rect, 0, panel.size[0]);
+            count = 1;
+        }
+        if let Some(rect) = self
+            .selected
+            .as_ref()
+            .and_then(|s| screen_bounds(camera, view, s.bounds))
+        {
+            let line = ((2. * panel.scale).round() as u32).max(1);
+            let len = ((18. * panel.scale).round() as u32)
+                .min(rect.w / 2)
+                .min(rect.h / 2);
+            if len > line {
+                let (r, b) = rect.end();
+                for (x, right) in [(rect.x, false), (r, true)] {
+                    for (y, bottom) in [(rect.y, false), (b, true)] {
+                        let horizontal = Rect {
+                            x: if right { x - len as i32 } else { x },
+                            y: if bottom { y - line as i32 } else { y },
+                            w: len,
+                            h: line,
+                        };
+                        let vertical = Rect {
+                            x: if right { x - line as i32 } else { x },
+                            y: if bottom {
+                                y - len as i32
+                            } else {
+                                y + line as i32
+                            },
+                            w: line,
+                            h: len - line,
+                        };
+                        for mark in [horizontal, vertical] {
+                            if !mark.overlaps(panel_rect) {
+                                copies[count] = copy(mark, mark_offset, 0);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            unsafe {
+                d.cmd_copy_buffer_to_image(
+                    cb,
+                    buf.raw,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copies[..count],
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use voxel_scene::{Change, IdText, Overrides, Project, Registry, Target};
+
+    #[test]
+    fn physical_clicks_in_a_letterboxed_yard_pick_the_visible_entity_and_follow_undo() -> Result<()>
+    {
+        let proj = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let mut scene = Scene::read(
+            &proj.scene("yard"),
+            &Registry::core(),
+            &Overrides::default(),
+        )?;
+        let shown = super::super::shown_area(
+            1600,
+            900,
+            vk::Extent2D {
+                width: 1600,
+                height: 1200,
+            },
+        );
+        assert_eq!(shown.offset.y, 150);
+        let cam = Camera {
+            pos: DVec3::new(510., 34., 505.),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 60f32.to_radians(),
+        };
+        let target = DVec3::new(515., 34., 507.);
+        let mid = DVec3::new(800., 600., 0.);
+        let px = 900. / (2. * (f64::from(cam.fov_y) * 0.5).tan());
+        let mouse = [
+            mid.x + px * (target.z - cam.pos.z) / (target.x - cam.pos.x),
+            mid.y,
+        ];
+        let mut editor = Editor::default();
+        editor.cursor = Some(mouse);
+        editor.click(&scene, None, &cam, shown)?;
+        assert!(editor.selected.is_none(), "game input must not select");
+        editor.toggle(true);
+        editor.update_scale(1.5);
+        editor.cursor = Some(mouse);
+        editor.click(&scene, None, &cam, shown)?;
+        assert_eq!(
+            editor.selected.as_ref().unwrap().id,
+            scene.id("post").unwrap()
+        );
+        assert_eq!(editor.selected.as_ref().unwrap().name, "lantern post");
+        let boxed =
+            screen_bounds(&cam, area(shown), editor.selected.as_ref().unwrap().bounds).unwrap();
+        assert!(boxed.holds(mouse));
+        editor.update_scale(1.5);
+        let panel = editor.picture.as_ref().unwrap();
+        assert!(panel
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[0] > 230 && p[1] > 230 && p[2] > 230));
+        for p in [[50., 20.], [50., 190.]] {
+            editor.cursor = Some(p);
+            editor.click(&scene, None, &cam, shown)?;
+            assert_eq!(
+                editor.selected.as_ref().unwrap().id,
+                scene.id("post").unwrap()
+            );
+        }
+        let restore = scene.apply(Change::Rename {
+            id: IdText("post".into()),
+            name: "marker".into(),
+        })?;
+        editor.refresh(&scene)?;
+        assert_eq!(editor.selected.as_ref().unwrap().name, "marker");
+        scene.apply(restore)?;
+        editor.refresh(&scene)?;
+        assert_eq!(editor.selected.as_ref().unwrap().name, "lantern post");
+        let restored = scene.apply(Change::SetOff {
+            target: Target::Entity(IdText("post".into())),
+            off: true,
+        })?;
+        editor.refresh(&scene)?;
+        assert!(editor.selected.is_none());
+        scene.apply(restored)?;
+        editor.cursor = Some(mouse);
+        editor.click(&scene, None, &cam, shown)?;
+        assert!(editor.selected.is_some());
+        editor.cursor = Some([800., 200.]);
+        editor.click(&scene, None, &cam, shown)?;
+        assert!(editor.selected.is_none(), "clicking sky clears selection");
+        Ok(())
+    }
+}

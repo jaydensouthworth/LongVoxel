@@ -763,6 +763,15 @@ impl Scene {
         Ok(stops.into_iter().map(|(_, stop)| stop).collect())
     }
 
+    /// Occupied placement grid bounds in absolute metres, including the rotated model's pivot.
+    pub fn placed_bounds(&self, id: Id) -> Result<Option<Bounds>> {
+        let voxel = self.world.voxel_m;
+        Ok(self.near()?.hand.selected_bounds(id).map(|b| Bounds {
+            lo: b.lo.map(|p| p as f64 * voxel),
+            hi: b.hi.map(|p| (p as f64 + 1.) * voxel),
+        }))
+    }
+
     /// The box an entity takes up in the world: every box its parts'
     /// kinds give it, as one. None: it has no part that has a size.
     pub fn bounds(&self, id: &str) -> Option<Bounds> {
