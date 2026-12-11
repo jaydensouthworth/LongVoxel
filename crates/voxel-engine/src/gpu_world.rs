@@ -27,7 +27,7 @@ impl GpuWorld {
     pub fn new(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let node_cap = node_cap.max(world.nodes.len() as u32);
-        let mat_cap = mat_cap.max(world.materials_packed.len() as u32 * 4).div_ceil(4) * 4;
+        let mat_cap = mat_cap.max(4).max(world.materials_packed.len() as u32 * 4).div_ceil(4) * 4;
         let nodes = gpu.create_buffer("nodes", node_cap as u64 * 16, usage, MemoryLocation::GpuOnly)?;
         let mats = gpu.create_buffer("materials", mat_cap as u64, usage, MemoryLocation::GpuOnly)?;
         let normals = gpu.create_buffer(

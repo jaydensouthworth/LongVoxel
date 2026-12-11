@@ -581,6 +581,10 @@ impl Gpu {
 
     /// Upload data into a GPU-only buffer via a staging buffer.
     pub fn upload_to_buffer(&mut self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
+        // Vulkan copies and staging allocations require a nonzero size.
+        if data.is_empty() {
+            return Ok(());
+        }
         let mut staging = self.create_buffer(
             "staging",
             data.len() as u64,
