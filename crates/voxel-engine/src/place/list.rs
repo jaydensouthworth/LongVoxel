@@ -1,0 +1,481 @@
+//! Mutable, entity-ordered placements over a procedural source.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+/// Inclusive world-voxel bounds accepted by the streamer's changed-box API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoxelBox {
+    pub lo: [i64; 3],
+    pub hi: [i64; 3],
+}
+
+const BIN: i64 = 1024; // 64 metres
+
+fn bin(p: Placement) -> [i64; 2] {
+    [p.origin[0].div_euclid(BIN), p.origin[2].div_euclid(BIN)]
+}
+
+#[derive(Default)]
+struct Index {
+    by_id: BTreeMap<u64, Placement>,
+    // Ordered axes support ranges spanning many empty kilometres.
+    columns: BTreeMap<i64, BTreeMap<i64, BTreeMap<u64, Placement>>>,
+}
+
+impl Index {
+    fn insert(&mut self, id: u64, p: Placement) {
+        let [x, z] = bin(p);
+        self.columns.entry(x).or_default().entry(z).or_default().insert(id, p);
+        self.by_id.insert(id, p);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Placement> {
+        let p = self.by_id.remove(&id)?;
+        let [x, z] = bin(p);
+        let column = self.columns.get_mut(&x).unwrap();
+        let entries = column.get_mut(&z).unwrap();
+        entries.remove(&id);
+        if entries.is_empty() {
+            column.remove(&z);
+        }
+        if column.is_empty() {
+            self.columns.remove(&x);
+        }
+        Some(p)
+    }
+}
+
+impl Placements for RwLock<Index> {
+    fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
+        if (0..3).any(|a| min[a] >= max[a]) {
+            return;
+        }
+        let index = self.read().unwrap();
+        let range = |a: usize| min[a].div_euclid(BIN)..=(max[a] - 1).div_euclid(BIN);
+        let mut found = Vec::new();
+        for (_, column) in index.columns.range(range(0)) {
+            for (_, entries) in column.range(range(2)) {
+                found.extend(entries.iter().filter(|(_, p)| (0..3).all(|a| (min[a]..max[a]).contains(&p.origin[a]))));
+            }
+        }
+        found.sort_unstable_by_key(|(&id, _)| id);
+        out.extend(found.into_iter().map(|(_, p)| *p));
+    }
+}
+
+/// The editable list owns its model slots. Only prefab links belonging to the
+/// underlying procedural source can enter a world built from this layer.
+pub struct ListLayer {
+    sampler: RwLock<Composed>,
+    index: Arc<RwLock<Index>>,
+}
+
+impl ListLayer {
+    pub fn new(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
+        let index = Arc::new(RwLock::new(Index::default()));
+        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index }
+    }
+
+    /// Add an asset or an axis-rotated copy. Slots remain valid for the life of the layer.
+    pub fn add_model(&self, model: Arc<VoxelModel>) -> Result<u32> {
+        let mut sampler = self.sampler.write().unwrap();
+        ensure!(model.block == sampler.block, "list model uses {}-voxel blocks, expected {}", model.block, sampler.block);
+        let slot = u32::try_from(sampler.models.len()).context("too many list models")?;
+        let reach = &mut sampler.layers[0].reach;
+        for (extent, size) in reach.iter_mut().zip(model.size) {
+            *extent = (*extent).max(size);
+        }
+        sampler.sizes.push(model.size);
+        sampler.lods.push(Arc::new(OnceLock::new()));
+        sampler.hand_models.push(Arc::new(DenseCoverage { id: fresh_id(), model: model.clone() }));
+        sampler.models.push(model);
+        Ok(slot)
+    }
+
+    fn bounds(sampler: &Composed, placement: Placement) -> Result<VoxelBox> {
+        let size = sampler.sizes.get(placement.model as usize).context("unknown list model slot")?;
+        let mut hi = placement.origin;
+        for (corner, &size) in hi.iter_mut().zip(size) {
+            *corner = corner.checked_add(size).context("list placement exceeds voxel coordinate range")? - 1;
+        }
+        Ok(VoxelBox { lo: placement.origin, hi })
+    }
+
+    /// Insert a new stable entity ID. A higher ID wins an overlapping voxel.
+    pub fn insert(&self, id: u64, placement: Placement) -> Result<VoxelBox> {
+        let sampler = self.sampler.write().unwrap();
+        let bounds = Self::bounds(&sampler, placement)?;
+        let mut index = self.index.write().unwrap();
+        ensure!(!index.by_id.contains_key(&id), "list entity {id} already exists");
+        index.insert(id, placement);
+        sampler.bump();
+        Ok(bounds)
+    }
+
+    /// Set an existing entity's corner and model, including a newly rotated slot.
+    pub fn move_to(&self, id: u64, placement: Placement) -> Result<(VoxelBox, VoxelBox)> {
+        let sampler = self.sampler.write().unwrap();
+        let bounds = Self::bounds(&sampler, placement)?;
+        let mut index = self.index.write().unwrap();
+        let old = *index.by_id.get(&id).with_context(|| format!("unknown list entity {id}"))?;
+        let before = Self::bounds(&sampler, old)?;
+        if old != placement {
+            index.remove(id);
+            index.insert(id, placement);
+            sampler.bump();
+        }
+        Ok((before, bounds))
+    }
+
+    pub fn remove(&self, id: u64) -> Result<VoxelBox> {
+        let sampler = self.sampler.write().unwrap();
+        let mut index = self.index.write().unwrap();
+        let old = index.remove(id).with_context(|| format!("unknown list entity {id}"))?;
+        sampler.bump();
+        Self::bounds(&sampler, old)
+    }
+}
+
+impl VoxelSource for ListLayer {
+    fn instance_block(&self) -> i64 {
+        self.sampler.read().unwrap().base.instance_block()
+    }
+    fn prefabs(&self) -> Vec<Arc<dyn Prefab>> {
+        self.sampler.read().unwrap().base.prefabs()
+    }
+
+    fn instance_at(&self, origin: [i64; 3]) -> Option<InstanceRef> {
+        let sampler = self.sampler.read().unwrap();
+        if sampler.over(origin, sampler.block, |list| list.iter().any(|p| sampler.reaches(p, origin, sampler.block))) {
+            return None;
+        }
+        sampler.base.instance_at(origin)
+    }
+
+    fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
+        self.sampler.read().unwrap().classify(o, size)
+    }
+    fn child_mask(&self, o: [i64; 3], size: i64) -> u64 {
+        self.sampler.read().unwrap().child_mask(o, size)
+    }
+    fn kept_empty(&self, o: [i64; 3], size: i64) -> bool {
+        self.sampler.read().unwrap().kept_empty(o, size)
+    }
+    fn keeps_from(&self) -> i64 {
+        self.sampler.read().unwrap().keeps_from()
+    }
+    fn keeps_to(&self) -> i64 {
+        self.sampler.read().unwrap().keeps_to()
+    }
+    fn kept_slots(&self, o: [i64; 3], size: i64) -> u64 {
+        self.sampler.read().unwrap().kept_slots(o, size)
+    }
+    fn buried(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64]) -> u64 {
+        self.sampler.read().unwrap().buried(o, cell, mats)
+    }
+    fn grounded(&self, o: [i64; 3]) -> u64 {
+        self.sampler.read().unwrap().grounded(o)
+    }
+    fn sample_block(&self, o: [i64; 3], cell: i64, mats: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+        self.sampler.read().unwrap().sample_block(o, cell, mats, n)
+    }
+}
+
+pub(super) struct DenseCoverage {
+    id: usize,
+    model: Arc<VoxelModel>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Projection {
+    // Sum of the counts of occupied lines along each of the three axes.
+    lines: usize,
+    palette: LodCell,
+}
+
+#[derive(Default)]
+struct Projections {
+    entries: Vec<(usize, [i64; 3], [i64; 3], Projection)>,
+    seen: Vec<bool>,
+}
+
+thread_local! {
+    static PROJECTIONS: RefCell<Projections> = RefCell::new(Projections::default());
+}
+
+impl DenseCoverage {
+    fn clipped(&self, at: [i64; 3], cell: i64) -> ([i64; 3], [i64; 3]) {
+        (at.map(|v| v.max(0)), [0, 1, 2].map(|a| (at[a] + cell).min(self.model.size[a])))
+    }
+
+    pub(super) fn reaches(&self, at: [i64; 3], cell: i64) -> bool {
+        let (lo, hi) = self.clipped(at, cell);
+        // Coarse masks may conservatively include the model's box. Near a
+        // potential prefab link, check the actual voxels touching its block.
+        if (0..3).any(|a| lo[a] >= hi[a]) {
+            return false;
+        }
+        if cell > self.model.block {
+            return true;
+        }
+        (lo[2]..hi[2]).any(|z| {
+            (lo[1]..hi[1]).any(|y| {
+                let start = (lo[0] + self.model.size[0] * (y + self.model.size[1] * z)) as usize;
+                self.model.vox[start..start + (hi[0] - lo[0]) as usize].iter().any(|&m| m != 0)
+            })
+        })
+    }
+
+    pub(super) fn coarse(&self, at: [i64; 3], cell: i64, lod: &ModelLod) -> (f32, LodCell) {
+        if cell <= self.model.block && at.iter().all(|v| v.rem_euclid(cell) == 0) {
+            let aligned = lod.cell(at, cell);
+            if aligned.mats[0] != 0 || aligned.cover == [0; 3] {
+                return ((aligned.chance() * lod.gain(cell)).min(1.), aligned);
+            }
+        }
+        // A translated cell can straddle several of the model's aligned cells.
+        // Measure only the part actually inside the model. Repeated copies and
+        // arbitrarily distant coarse cells reuse the same clipped projection.
+        let (lo, hi) = self.clipped(at, cell);
+        if (0..3).any(|a| lo[a] >= hi[a]) {
+            return (0., LodCell::default());
+        }
+        let projection = PROJECTIONS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.entries.is_empty() {
+                cache.entries.resize(256, Default::default());
+            }
+            let slot = hash3(lo, hash3(hi, self.id as u64)) as usize % cache.entries.len();
+            let (id, low, high, value) = cache.entries[slot];
+            if id == self.id && lo == low && hi == high {
+                return value;
+            }
+            let value = self.measure(lo, hi, &mut cache.seen);
+            cache.entries[slot] = (self.id, lo, hi, value);
+            value
+        });
+        let area = cell as f32 * cell as f32;
+        let chance = projection.lines as f32 / (3. * area);
+        ((chance * lod.gain(cell)).min(1.), projection.palette)
+    }
+
+    fn measure(&self, lo: [i64; 3], hi: [i64; 3], seen: &mut Vec<bool>) -> Projection {
+        let [dx, dy, dz] = [0, 1, 2].map(|a| (hi[a] - lo[a]) as usize);
+        let (xy, yz) = (dx * dy, dy * dz);
+        seen.clear();
+        seen.resize(xy + yz + dx * dz, false);
+        let mut hist = [0f32; 256];
+        let mut inside = [0f32; 256];
+        for z in 0..dz {
+            for y in 0..dy {
+                for x in 0..dx {
+                    let p = [lo[0] + x as i64, lo[1] + y as i64, lo[2] + z as i64];
+                    let m = self.model.at(p);
+                    if m == 0 {
+                        continue;
+                    }
+                    seen[x + dx * y] = true;
+                    seen[xy + y + dy * z] = true;
+                    seen[xy + yz + x + dx * z] = true;
+                    inside[m as usize] += 1.;
+                    if (0..3).any(|a| {
+                        [-1, 1].iter().any(|step| {
+                            let mut n = p;
+                            n[a] += step;
+                            self.model.at(n) == 0
+                        })
+                    }) {
+                        hist[m as usize] += 1.;
+                    }
+                }
+            }
+        }
+        let lines = seen.iter().filter(|&&v| v).count();
+        let (mats, share) = shares(if hist.iter().any(|&n| n > 0.) { &hist } else { &inside });
+        Projection { lines, palette: LodCell { cover: [0; 3], mats, share } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Air;
+    impl VoxelSource for Air {
+        fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+            RegionClass::Empty
+        }
+        fn child_mask(&self, _: [i64; 3], _: i64) -> u64 {
+            0
+        }
+        fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            0
+        }
+    }
+
+    fn solid(size: [u32; 3], mat: u8) -> Arc<VoxelModel> {
+        Arc::new(VoxelModel::from_fn(size, 16, |_, _, _| mat))
+    }
+
+    fn tile(source: &dyn VoxelSource, at: [i64; 3], cell: i64) -> (u64, [u8; 64]) {
+        let mut mats = [0; 64];
+        let mask = source.sample_block(at, cell, &mut mats, &mut [0.; 3]);
+        (mask, mats)
+    }
+
+    #[test]
+    fn live_edits_affect_exact_bounds_and_keep_procedural_links_and_slots() {
+        let base = Composed::new(
+            Arc::new(Air),
+            vec![solid([16; 3], 4)],
+            Arc::new(PlacementList::new([Placement { model: 0, origin: [0; 3] }])),
+            16,
+            13,
+        );
+        let layer = ListLayer::new(Arc::new(base), 16, 13);
+        let underlying = layer.prefabs().pop().unwrap();
+        let link = Some(InstanceRef { prefab: 0, block: [0; 3] });
+        let full = solid([5, 2, 3], 9);
+        let turned = full.rotated(AxisRotation::from_axes([3, 2, -1]).unwrap()).unwrap();
+        let first = layer.add_model(full).unwrap();
+        let second = layer.add_model(Arc::new(turned)).unwrap();
+        let pos = Placement { model: first, origin: [0; 3] };
+        let far = Placement { model: second, origin: [-800_001, 3, 800_000] };
+        let here = VoxelBox { lo: [0; 3], hi: [4, 1, 2] };
+        let there = VoxelBox { lo: far.origin, hi: [-799_999, 4, 800_004] };
+        assert_eq!(layer.instance_at([0; 3]), link);
+        assert_eq!(layer.insert(32, pos).unwrap(), here);
+        assert!(layer.insert(32, far).is_err());
+        assert!(layer.move_to(32, Placement { model: 777, ..far }).is_err());
+        assert!(layer.move_to(32, Placement { origin: [i64::MAX; 3], ..far }).is_err());
+        assert_eq!(layer.instance_at([0; 3]), None);
+        assert_eq!(tile(&layer, [0; 3], 1).1[0], 9);
+        assert_eq!(layer.move_to(32, far).unwrap(), (here, there));
+        assert_eq!(layer.instance_at([0; 3]), link);
+        assert_eq!(tile(&layer, [0; 3], 1).1[0], 4);
+        assert_eq!(tile(&layer, [-800_004, 0, 800_000], 1).1[15], 9);
+        assert_eq!(layer.remove(32).unwrap(), there);
+        assert_eq!(tile(&layer, [-800_004, 0, 800_000], 1).0, 0);
+        assert!(layer.remove(32).is_err());
+        let table = layer.prefabs();
+        assert_eq!(table.len(), 1);
+        assert!(Arc::ptr_eq(&underlying, &table[0]));
+        assert_eq!(layer.instance_block(), 16);
+    }
+
+    #[test]
+    fn stable_ids_decide_overlap_across_spatial_bins_even_after_reinsertion() {
+        let list = ListLayer::new(Arc::new(Air), 16, 7);
+        let early = Placement { model: list.add_model(solid([4; 3], 8)).unwrap(), origin: [0; 3] };
+        let late = Placement { model: list.add_model(solid([4; 3], 17)).unwrap(), origin: [-1, 0, 0] };
+        list.insert(30, late).unwrap();
+        list.insert(10, early).unwrap();
+        let original = tile(&list, [0; 3], 1);
+        assert_eq!(&original.1[..4], &[17, 17, 17, 8]);
+        list.remove(10).unwrap();
+        list.insert(10, early).unwrap();
+        assert_eq!(tile(&list, [0; 3], 1), original);
+        let mut found = Vec::new();
+        list.index.within([-1, 0, 0], [4, 1, 1], &mut found);
+        assert_eq!(found, vec![early, late]);
+    }
+
+    #[test]
+    fn off_grid_sparse_model_remains_visible_at_each_resolution_and_uses_only_its_material() {
+        // Its only occupied voxel is the final world voxel in every block. The
+        // beginning of every coarse cell lies before the model's corner.
+        let layer = ListLayer::new(Arc::new(Air), 16, 8);
+        let slot = layer.add_model(solid([1; 3], 211)).unwrap();
+        for cell in [1, 4, 16, 64, 256, 1024, 4096] {
+            let size = 4 * cell;
+            let corner = [size - 1; 3];
+            let p = Placement { model: slot, origin: corner };
+            layer.insert(12, p).unwrap();
+            let (mask, mats) = tile(&layer, [0; 3], cell);
+            assert_eq!(mask, 1u64 << 63, "cell {cell}");
+            assert_eq!(mats[63], 211);
+            assert_ne!(layer.child_mask([0; 3], size) & (1u64 << 63), 0);
+            assert_eq!(layer.classify([0; 3], size), RegionClass::Mixed);
+            layer.remove(12).unwrap();
+        }
+    }
+
+    #[test]
+    fn building_a_thousand_placements_in_reverse_and_undoing_a_move_restore_every_tree_byte() {
+        use crate::material::{Material, MaterialRegistry};
+        use crate::world::{build_world, BuildParams};
+        let mut materials = MaterialRegistry::new();
+        materials.set(1, "stone", Material::solid([0.5; 3], 0., 0.));
+        materials.set(2, "wood", Material::solid([0.1; 3], 0., 0.));
+        let build = |layer: &ListLayer| {
+            let p = BuildParams { depth: 3, anchor_vox: [0.; 3], gen_angle: 0.15, prefabs: None };
+            let world = build_world(layer, &p, &materials);
+            assert!(world.prefabs.is_none());
+            let nodes = bytemuck::cast_slice::<_, u8>(&world.nodes).to_vec();
+            (nodes, world.materials_packed, world.normals_packed)
+        };
+        let make = || {
+            let layer = ListLayer::new(Arc::new(Air), 16, 1);
+            layer.add_model(solid([3, 5, 2], 1)).unwrap();
+            layer.add_model(solid([4, 2, 5], 2)).unwrap();
+            layer
+        };
+        let placement = |id: u64| {
+            let h = mix(id);
+            Placement { model: (id % 2) as u32, origin: [h & 31, (h >> 12) & 31, (h >> 24) & 31].map(|v| v as i64) }
+        };
+        let (first, reverse) = (make(), make());
+        for id in 0..1000 {
+            first.insert(id, placement(id)).unwrap();
+            reverse.insert(999 - id, placement(999 - id)).unwrap();
+        }
+        let baseline = build(&first);
+        assert_eq!(baseline, build(&reverse));
+        let old = placement(999);
+        first.move_to(999, Placement { origin: [53; 3], ..old }).unwrap();
+        assert_ne!(baseline, build(&first));
+        first.move_to(999, old).unwrap();
+        assert_eq!(baseline, build(&first));
+    }
+
+    #[test]
+    #[ignore = "CPU timing for the authored placement index"]
+    fn time_scattered_insertion() {
+        for count in [1_000, 100_000] {
+            let layer = ListLayer::new(Arc::new(Air), 16, 4);
+            let model = layer.add_model(solid([2, 7, 4], 5)).unwrap();
+            let start = std::time::Instant::now();
+            for id in 0..count {
+                let h = mix(id);
+                let origin = [(h & 0xffff) as i64 - 32768, 0, ((h >> 16) & 0xffff) as i64 - 32768];
+                layer.insert(id, Placement { model, origin }).unwrap();
+            }
+            eprintln!("{count} indexed placements in {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+
+    #[test]
+    fn query_crossing_a_memo_square_includes_both_sides() {
+        let layer = ListLayer::new(Arc::new(Air), 16, 5);
+        let model = layer.add_model(solid([1; 3], 23)).unwrap();
+        for (id, x) in [63, 64, -1, 0].into_iter().enumerate() {
+            layer.insert(id as u64, Placement { model, origin: [x, 0, 1] }).unwrap();
+        }
+        for x in [62, -2] {
+            let (mask, _) = tile(&layer, [x, 0, 1], 1);
+            assert_eq!(mask, 0b110);
+        }
+    }
+
+    #[test]
+    fn clipped_projection_counts_each_occupied_ray_once_and_preserves_material_shares() {
+        let model = Arc::new(VoxelModel::from_fn([5, 4, 4], 16, |x, _, _| if x == 4 { 7 } else { 3 }));
+        let coverage = DenseCoverage { id: fresh_id(), model };
+        let projection = coverage.measure([3, 0, 0], [5, 4, 4], &mut Vec::new());
+        assert_eq!(projection.lines, 16 + 8 + 8);
+        assert_eq!(projection.palette.mats, [7, 3, 0]);
+        assert_ne!(projection.palette.share[1], 0);
+    }
+}

@@ -123,6 +123,9 @@ impl Placements for PlacementList {
     }
 }
 
+mod list;
+pub use list::{ListLayer, VoxelBox};
+
 #[cfg(test)]
 mod model_tests;
 
@@ -1086,6 +1089,8 @@ pub struct Composed {
     /// Each model's box, voxels.
     sizes: Vec<[i64; 3]>,
     lods: Vec<Arc<OnceLock<ModelLod>>>,
+    /// Present only for the private sampler of a mutable list layer.
+    hand_models: Vec<Arc<list::DenseCoverage>>,
     /// How many prefabs the base has of its own (theirs come first).
     base_prefabs: u32,
     block: i64,
@@ -1104,6 +1109,7 @@ impl Composed {
             generation: AtomicUsize::new(fresh_id()),
             base_prefabs: base.prefabs().len() as u32,
             lods: Vec::new(),
+            hand_models: Vec::new(),
             base,
             layers: Vec::new(),
             models: Vec::new(),
@@ -1151,6 +1157,7 @@ impl Composed {
             models: self.models.clone(),
             sizes: self.sizes.clone(),
             lods: self.lods.clone(),
+            hand_models: self.hand_models.clone(),
             base_prefabs: self.base_prefabs,
             block: self.block,
             seed: self.seed,
@@ -1209,7 +1216,13 @@ impl Composed {
         // world took to build.)
         const SQUARE: i64 = 64;
         let wide = size.max(SQUARE);
-        let at = [origin[0].div_euclid(wide) * wide, origin[2].div_euclid(wide) * wide];
+        // Builder blocks align to their own edge. Sampling tools may ask for
+        // an arbitrary cube crossing that grid; cache a square that contains it.
+        let square_origin = |v: i64, edge: i64, span: i64| {
+            let offset = v.rem_euclid(edge);
+            if offset <= edge - span { v.saturating_sub(offset) } else { v }
+        };
+        let at = [square_origin(origin[0], wide, size), square_origin(origin[2], wide, size)];
         NEAR.with(|cell| {
             // (nothing that is asked while the list is held asks for it
             // again: `f` is given the placements and looks at models)
@@ -1236,12 +1249,12 @@ impl Composed {
                     // the widest square this layer lists that this one
                     // is in (itself, if none is wider)
                     let most = layer.placed.list_most().max(wide);
-                    let big = [at[0].div_euclid(most) * most, at[1].div_euclid(most) * most];
+                    let big = at.map(|v| square_origin(v, most, wide));
                     let kept = &mut wides[(hash3([big[0], most, big[1]], me as u64 ^ (i as u64 + 1) << 48) as usize) % KEPT];
                     if !(kept.0 == me && kept.1 == i as u32 && kept.2 == big && kept.3 == most) {
                         kept.4.clear();
-                        let min = [big[0] - layer.reach[0] + 1, i64::MIN / 4, big[1] - layer.reach[2] + 1];
-                        layer.placed.within(min, [big[0] + most, i64::MAX / 4, big[1] + most], &mut kept.4);
+                        let min = [big[0].saturating_sub(layer.reach[0] - 1), i64::MIN, big[1].saturating_sub(layer.reach[2] - 1)];
+                        layer.placed.within(min, [big[0].saturating_add(most), i64::MAX, big[1].saturating_add(most)], &mut kept.4);
                         for p in &mut kept.4 {
                             p.model += layer.first;
                         }
@@ -1249,10 +1262,10 @@ impl Composed {
                     }
                     // those of them that can reach into this square
                     square.3.extend(kept.4.iter().filter(|p| {
-                        p.origin[0] + layer.reach[0] > at[0]
-                            && p.origin[0] < at[0] + wide
-                            && p.origin[2] + layer.reach[2] > at[1]
-                            && p.origin[2] < at[1] + wide
+                        p.origin[0].saturating_add(layer.reach[0]) > at[0]
+                            && p.origin[0] < at[0].saturating_add(wide)
+                            && p.origin[2].saturating_add(layer.reach[2]) > at[1]
+                            && p.origin[2] < at[1].saturating_add(wide)
                     }));
                 }
                 (square.0, square.1, square.2) = (me, at, wide);
@@ -1279,6 +1292,9 @@ impl Composed {
     /// cubes up to four blocks (by the model's own cells and blocks);
     /// for larger ones, whether its box is in it.
     fn reaches(&self, p: &Placement, origin: [i64; 3], size: i64) -> bool {
+        if let Some(model) = self.hand_models.get(p.model as usize) {
+            return model.reaches([0, 1, 2].map(|a| origin[a] - p.origin[a]), size);
+        }
         let lod = self.lod(p.model);
         let local = [origin[0] - p.origin[0], origin[1] - p.origin[1], origin[2] - p.origin[2]];
         // (cells of the model's own for cubes up to a block - of the
@@ -1460,6 +1476,11 @@ impl VoxelSource for Composed {
         // between and above the crowns is most of a forest).
         let base = self.base.classify(origin, size);
         if base != RegionClass::Empty {
+            // An authored wall embedded in solid ground can change its material.
+            if matches!(base, RegionClass::Solid(_)) && !self.hand_models.is_empty()
+                && self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
+                return RegionClass::Mixed;
+            }
             return base;
         }
         let mut reached = false;
@@ -1670,6 +1691,7 @@ impl VoxelSource for Composed {
                     }
                     continue;
                 }
+                let hand = self.hand_models.get(p.model as usize);
                 let lod = self.lod(p.model);
                 // the cells of the block the model's box is in
                 let size = self.sizes[p.model as usize];
@@ -1681,7 +1703,9 @@ impl VoxelSource for Composed {
                             let k = [kx, ky, kz];
                             let bit = (kx + 4 * ky + 16 * kz) as usize;
                             let at = [0, 1, 2].map(|a| local[a] + k[a] * cell);
-                            let (chance, c) = if cell <= self.block {
+                            let (chance, c) = if let Some(model) = hand {
+                                model.coarse(at, cell, lod)
+                            } else if cell <= self.block {
                                 let c = lod.cell(at, cell);
                                 ((c.chance() * lod.gain(cell)).min(1.0), c)
                             } else {
