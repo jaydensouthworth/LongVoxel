@@ -1725,6 +1725,15 @@ impl TraceRenderer {
         bodies: Option<&crate::bodies::BodyRenderer>,
         beside_trace: impl FnOnce(usize, vk::DescriptorSet),
     ) -> Result<usize> {
+        // Sparse resolve can only reuse samples from the same lens. Seed every
+        // pixel on an explicit cut, then resume the requested trace rate.
+        let full;
+        let setup = if self.initialized && self.last.is_none() {
+            full = FrameSetup { checkerboard: false, quarter: false, eighth: false, sixteenth: false, ..*setup };
+            &full
+        } else {
+            setup
+        };
         let parity = (self.frame_index & 1) as usize;
         // (the camera as the shaders have it, and the frame before's
         // from where the tree's window stands now: a shift between the

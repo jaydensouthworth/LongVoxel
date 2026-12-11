@@ -251,14 +251,11 @@ ivec2 gbufHole(uint i) {
     return ivec2(int(i) % res.x, (res.y + 1) / 2 + int(i) / res.x);
 }
 
-// What a pixel's shaded colour carries in alpha when it was traced this
-// frame (by the pattern or out of turn, as a hole).
-// (A whole number; a pixel is never left more than sixteen frames - and
-// at sixteen it is the pattern's turn for it again - so sixteen values
-// tell this frame's from any it could still hold. The fraction beside it
-// is `mirrorCode`.)
+// The integer stamp identifies a hole actually written to the full-size shaded
+// image in this trace phase. Pattern rays write to the packed rayColour grid.
+// The fraction carries mirrorCode for either kind of ray.
 float tracedStamp() {
-    return float(uint(pc.misc.x) & 15u) + 1.0;
+    return pc.misc2.z + 1.0;
 }
 
 // A pixel that shows mostly a mirror image says how far away that image

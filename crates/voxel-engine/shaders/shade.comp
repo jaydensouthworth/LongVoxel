@@ -186,9 +186,14 @@ void emit(vec3 col, float code) {
 #ifdef BODY_REFLECTIONS
     if (bodyReflectionSample) runs += 8.0;
 #endif
-    if (pp.list != 0u) imageStore(shaded, ip, vec4(col, sways + runs));
-    else imageStore(rayColor, gAt, vec4(col, sways + runs));
-    imageStore(stampImg, ip, vec4(tracedStamp() + code / 64.0));
+    float stamp = code / 64.0;
+    if (pp.list != 0u) {
+        imageStore(shaded, ip, vec4(col, sways + runs));
+        stamp += tracedStamp();
+    } else {
+        imageStore(rayColor, gAt, vec4(col, sways + runs));
+    }
+    imageStore(stampImg, ip, vec4(stamp));
 }
 
 void main() {
