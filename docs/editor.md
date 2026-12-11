@@ -57,3 +57,20 @@ The list includes models inherited from other scene files. For example, open `ya
 **Layer** chooses the manual placement layer when the scene defines several. **File** shows which scene file will receive the entity. Each placement receives a persistent ID and takes one undo step. Press **Ctrl+S** to write it. In a procedural-only scene, click **Create placement layer**, then choose a model from the list. Creating the layer and placing the model are separate undo steps. Existing painted voxels continue to override placed models.
 
 For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The inspector and outlined voxel bounds preview the result. Release to apply one edit, or press Escape to cancel.
+
+## Graphics settings
+
+Press **F2** in play or edit mode. Click the arrows beside a setting to change it immediately. On the keyboard, use Up and Down to select a row and Left and Right to change it. **Esc** or **F2** closes the panel. **Save for next launch** writes the displayed choices to your user configuration. Closing without saving keeps them for the current session. In play mode, a project binding on F2 takes precedence. The panel is also available from edit mode.
+
+**Pixels traced per frame** selects every pixel, a fixed fraction from 1/2 to 1/16, or adaptive tracing. Adaptive tracing adjusts between 1/4, 1/8 and 1/16 using measured frame times. Its fps target is adjustable in steps of ten. **Presentation** requests uncapped output, Mailbox or VSync. The panel shows the active Vulkan mode. Uncapped tries Immediate, then Mailbox, then FIFO. Mailbox falls back to FIFO when the display requires it. **Window** switches between windowed and borderless fullscreen.
+
+A project can supply its initial values in `project.ron`. For example, this project requests quarter-rate tracing with Mailbox.
+
+```ron
+(format: 1, name: "my-game", cache: ".cache", scenes: "scenes",
+ graphics: (trace_rate: Quarter, target_fps: 250.0, presentation: Mailbox, fullscreen: false))
+```
+
+Projects without a graphics section keep the existing defaults of adaptive tracing at a 280 fps target, uncapped presentation and a window. Saved preferences are stored under `$XDG_CONFIG_HOME/longvoxel/<project-key>/graphics.ron`, or `~/.config/longvoxel/<project-key>/graphics.ron`. The key identifies the project's canonical folder. The viewer logs the full path on save.
+
+A launch flag overrides its corresponding setting. Use `--no-cb` for every pixel, `--half`, `--quarter`, `--eighth` or `--sixteenth` for a fixed fraction, or `--floor 250` for adaptive tracing. `--fullscreen` and `--windowed` override the window mode. Timed `--bench` flights use the project defaults and explicit flags, so personal preferences do not affect benchmark comparisons.

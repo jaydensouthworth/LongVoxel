@@ -208,6 +208,12 @@ that go with how threads fall.
    its light on adjacent plaster. Closing a shutter removes the contribution.
    Diffuse bounce rays reach 16 m. A single-voxel opening showed the emitter
    directly but produced no measurable bounce on the tested plaster patch.
+   In the editor the Light component accepts intensity, radius and colour,
+   including overrides of inherited values. A fixed patch of floor changed
+   from black to red, back to black on undo, and to blue after a colour
+   edit. Two floor patches reproduced their saved lighting on reopen.
+   At 100,000 entities a field change, undo and inspector refresh took
+   0.145 ms p99 on the CPU. [Light controls](docs/editor.md).
    Cave and night scenes, body shadows from local lights and full-scene
    timings with many lights remain open.
 5. **UI and picking.** Tab opens a viewer inspector with scene ID, name and
@@ -277,7 +283,18 @@ unsupported crossings, signed ±204.8 km endpoints and replanning after
 an edit or undo. The 29-node release search took 0.566 ms p99 warm.
 Four-node slices took 0.104 ms p99. [Navigation guide](docs/navigation.md).
 
-A game loop outside the test viewer and graphics settings remain open.
+**Game loop.** A game host can advance the authored scene at its fixed
+simulation tick, queue inputs for particular ticks and present interpolated
+poses between updates. The headless walking game ran the same eight inputs
+and 120 simulation ticks at host rates of 30, 60, 144, 250 and 1,000 Hz.
+Both the falling crate and player ended in the same poses. At 250 Hz the
+CPU p99 for a fixed update with a moving crate was 0.059 ms across 16
+fresh sessions. [Game loop and sample command](docs/game-loop.md).
+
+**Graphics settings.** F2 opens project and player display settings in
+play and edit mode. Trace rate, adaptive fps target, presentation mode
+and fullscreen can be changed while the scene runs. Benchmarks use the
+project defaults and command-line overrides. [Graphics controls](docs/editor.md#graphics-settings).
 
 ## Standing goals of the engine not yet met
 
