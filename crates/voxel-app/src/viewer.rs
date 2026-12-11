@@ -1,6 +1,7 @@
 //! Interactive windowed viewer: flycam + uncapped present for honest
 //! frame-pacing numbers (1% lows) on a moving camera.
 
+mod camera;
 mod editor;
 mod graphics;
 use voxel_scene::graphics::TraceRate;
@@ -203,6 +204,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
     let env_version = scene.env_version();
     let mut app = App {
         cam: cfg.start_camera,
+        camera_preview: camera::CameraPreview::default(),
         cfg,
         scene,
         gpu: Some(gpu),
@@ -300,6 +302,7 @@ struct App {
     renderer: Option<TraceRenderer>,
     frame_idx: u64,
     cam: Camera,
+    camera_preview: camera::CameraPreview,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
     input: ActionInput<KeyCode>,
@@ -899,6 +902,7 @@ impl App {
             Err(error) => return Err(error.into()),
         };
         let t_acquire = Instant::now();
+        if self.editor.active { self.sync_editor_camera()?; }
         if self.scripted_acts() { self.exit_requested = true; }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
@@ -1018,8 +1022,11 @@ impl App {
         let effects_version = self.scene.effects_version();
         if self.env_version != env_version || (self.cfg.effects_enabled && self.effects_version != effects_version) {
             let renderer = self.renderer.as_mut().unwrap();
-            self.cfg.env = self.scene.env();
-            renderer.set_environment(self.cfg.env);
+            let env = self.camera_preview.environment(&self.scene);
+            let exposure_changed = env.exposure != self.cfg.env.exposure;
+            self.cfg.env = env;
+            renderer.set_environment(env);
+            if exposure_changed { renderer.discard_camera_history(); }
             if self.cfg.effects_enabled {
                 if self.effects_version != effects_version {
                     self.cfg.effects.clone_from(self.scene.effects());
@@ -1707,6 +1714,7 @@ impl App {
         self.input.clear();
         self.tour_on = false;
         self.editor.toggle(on);
+        self.sync_editor_camera()?;
         if let Some(live) = &mut self.live {
             live.edit_mode(on);
         }
@@ -1748,7 +1756,7 @@ impl App {
         let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
-        if let Some(changed) = self.editor.light_click(&mut self.scene, shown) { return Ok(changed); }
+        if let Some(changed) = self.editor.field_click(&mut self.scene, shown) { return Ok(changed); }
         if self.editor.browse_click(&self.scene, self.live.as_ref(), shown)? { return Ok(false); }
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
             return Ok(changed);
@@ -1923,7 +1931,7 @@ impl ApplicationHandler for App {
                                 return;
                             }
                             if self.editor.active {
-                                if let Some(changed) = self.editor.light_key(&mut self.scene, code, event.text.as_deref(), self.modifiers) {
+                                if let Some(changed) = self.editor.field_key(&mut self.scene, code, event.text.as_deref(), self.modifiers) {
                                     self.finish_editor_change(Ok(changed));
                                     return;
                                 }
@@ -2096,7 +2104,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
-                self.editor.cancel_light_field();
+                self.editor.cancel_field();
                 self.restored_keys.clear();
                 self.jump_pressed = false;
                 self.editor.cancel_drag();

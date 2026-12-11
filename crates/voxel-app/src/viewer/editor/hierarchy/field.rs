@@ -1,4 +1,4 @@
-//! Numeric light fields edit a draft. Commit one field into the current authoring
+//! Numeric component fields edit a draft. Commit one field into the current authoring
 //! target so stronger/weaker opinions and the normal undo stack still apply.
 use super::*;
 use voxel_scene::{file::raw_of, Change};
@@ -8,15 +8,25 @@ enum Field {
     Color,
     Intensity,
     Radius,
+    Fov,
+    Exposure,
 }
 
 impl Field {
-    fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "color" => Some(Self::Color),
-            "intensity" => Some(Self::Intensity),
-            "radius_m" => Some(Self::Radius),
+    fn from_key(kind: &str, key: &str) -> Option<Self> {
+        match (kind, key) {
+            ("Light", "color") => Some(Self::Color),
+            ("Light", "intensity") => Some(Self::Intensity),
+            ("Light", "radius_m") => Some(Self::Radius),
+            ("View", "fov_deg") => Some(Self::Fov),
+            ("View", "exposure") => Some(Self::Exposure),
             _ => None,
+        }
+    }
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Fov | Self::Exposure => "View",
+            _ => "Light",
         }
     }
     fn key(self) -> &'static str {
@@ -24,6 +34,8 @@ impl Field {
             Self::Color => "color",
             Self::Intensity => "intensity",
             Self::Radius => "radius_m",
+            Self::Fov => "fov_deg",
+            Self::Exposure => "exposure",
         }
     }
     fn title(self) -> &'static str {
@@ -31,6 +43,8 @@ impl Field {
             Self::Color => "Colour",
             Self::Intensity => "Intensity",
             Self::Radius => "Radius (m)",
+            Self::Fov => "Vertical field of view (°)",
+            Self::Exposure => "Exposure",
         }
     }
     fn help(self) -> &'static str {
@@ -38,6 +52,8 @@ impl Field {
             Self::Color => "Three linear RGB values or an sRGB #RRGGBB colour",
             Self::Intensity => "Linear intensity at one metre. Zero turns the light off.",
             Self::Radius => "Distance in metres at which the light fades out.",
+            Self::Fov => "Vertical angle in degrees, greater than 0 and below 180.",
+            Self::Exposure => "Linear brightness multiplier. 1 is neutral.",
         }
     }
     fn change(self, owner: voxel_scene::IdText, input: &str) -> Result<Change> {
@@ -87,7 +103,17 @@ impl Field {
                 };
                 raw_of(&color)?
             }
-            Self::Intensity => raw_of(&parse(text)?)?,
+            Self::Intensity | Self::Exposure => raw_of(&parse(text)?)?,
+            Self::Fov => {
+                let degrees = parse(text)?;
+                anyhow::ensure!(
+                    degrees > 0.
+                        && degrees < 180.
+                        && (degrees.to_radians() * 0.5).tan().recip().is_finite(),
+                    "Enter an angle greater than 0 and below 180°."
+                );
+                raw_of(&degrees)?
+            }
             Self::Radius => {
                 let r = parse(text)?;
                 anyhow::ensure!(r > 0., "Radius must be greater than zero metres.");
@@ -96,7 +122,7 @@ impl Field {
         };
         Ok(Change::Set {
             target: Target::Entity(owner),
-            kind: "Light".into(),
+            kind: self.kind().into(),
             field: self.key().into(),
             value: Some(value),
         })
@@ -116,9 +142,9 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub(super) fn open(scene: &Scene, owner: Id, field: &str) -> Option<Self> {
+    pub(super) fn open(scene: &Scene, owner: Id, kind: &str, field: &str) -> Option<Self> {
         let id = scene.id_text(owner)?;
-        let fields = scene.get(&Target::Entity(id.clone()), "Light")?;
+        let fields = scene.get(&Target::Entity(id.clone()), kind)?;
         let value = fields.get(field)?.get_ron();
         let layer = scene.stack().target();
         let file = scene
@@ -133,7 +159,7 @@ impl Draft {
             owner,
             layer,
             file,
-            field: Field::from_key(field)?,
+            field: Field::from_key(kind, field)?,
             original: value.to_owned(),
             input: value.to_owned(),
             caret: value.len(),
@@ -142,7 +168,17 @@ impl Draft {
         })
     }
     pub(super) fn draw(&self, p: &mut Panel, name: &str) {
-        p.text(15., 8., 17., "Edit light", ACCENT);
+        p.text(
+            15.,
+            8.,
+            17.,
+            if self.field.kind() == "View" {
+                "Edit camera"
+            } else {
+                "Edit light"
+            },
+            ACCENT,
+        );
         p.column(15., 359., 33., 17., name, LIGHT);
         p.column(
             15.,
@@ -253,8 +289,8 @@ impl Draft {
             .id_text(self.owner)
             .context("This entity was removed.")?;
         let fields = scene
-            .get(&Target::Entity(id.clone()), "Light")
-            .context("This light was removed.")?;
+            .get(&Target::Entity(id.clone()), self.field.kind())
+            .context("This component was removed.")?;
         let current = fields
             .get(self.field.key())
             .context("This field was removed.")?
@@ -277,29 +313,29 @@ impl Draft {
 }
 
 impl Editor {
-    pub fn cancel_light_field(&mut self) -> bool {
+    pub fn cancel_field(&mut self) -> bool {
         let Some(b) = &mut self.browser else {
             return false;
         };
-        if b.light.take().is_none() {
+        if b.draft.take().is_none() {
             return false;
         }
         self.picture = None;
         true
     }
-    fn apply_light_field(&mut self, scene: &mut Scene) -> bool {
+    fn apply_field(&mut self, scene: &mut Scene) -> bool {
         let result = self
             .browser
             .as_ref()
-            .and_then(|b| b.light.as_ref())
+            .and_then(|b| b.draft.as_ref())
             .unwrap()
             .change(scene)
             .and_then(|change| match change {
                 Some(change) => {
                     self.apply_edit(scene, change)?;
-                    let draft = self.browser.as_ref().unwrap().light.as_ref().unwrap();
+                    let draft = self.browser.as_ref().unwrap().draft.as_ref().unwrap();
                     if let Some(id) = scene.id_text(draft.owner) {
-                        let composed = scene.get(&Target::Entity(id.clone()), "Light");
+                        let composed = scene.get(&Target::Entity(id.clone()), draft.field.kind());
                         if composed
                             .as_ref()
                             .and_then(|f| f.get(draft.field.key()))
@@ -316,12 +352,12 @@ impl Editor {
             });
         match result {
             Ok(changed) => {
-                self.cancel_light_field();
+                self.cancel_field();
                 self.refresh_browser(scene);
                 changed
             }
             Err(error) => {
-                self.browser.as_mut().unwrap().light.as_mut().unwrap().error =
+                self.browser.as_mut().unwrap().draft.as_mut().unwrap().error =
                     Some(error.to_string());
                 self.picture = None;
                 false
@@ -329,20 +365,20 @@ impl Editor {
         }
     }
 
-    pub fn light_key(
+    pub fn field_key(
         &mut self,
         scene: &mut Scene,
         code: KeyCode,
         text: Option<&str>,
         mods: ModifiersState,
     ) -> Option<bool> {
-        let draft = self.browser.as_mut()?.light.as_mut()?;
+        let draft = self.browser.as_mut()?.draft.as_mut()?;
         match code {
             KeyCode::F11 => return None,
             KeyCode::Escape => {
-                self.cancel_light_field();
+                self.cancel_field();
             }
-            KeyCode::Enter | KeyCode::NumpadEnter => return Some(self.apply_light_field(scene)),
+            KeyCode::Enter | KeyCode::NumpadEnter => return Some(self.apply_field(scene)),
             _ => {
                 draft.type_text(code, text, mods);
                 self.picture = None;
@@ -351,22 +387,22 @@ impl Editor {
         Some(false)
     }
 
-    pub fn light_click(&mut self, scene: &mut Scene, shown: vk::Rect2D) -> Option<bool> {
-        self.browser.as_ref()?.light.as_ref()?;
+    pub fn field_click(&mut self, scene: &mut Scene, shown: vk::Rect2D) -> Option<bool> {
+        self.browser.as_ref()?.draft.as_ref()?;
         let p = self.picture.as_ref()?;
         let cursor = self.cursor?;
         let panel = p.rect(area(shown));
         if !panel.holds(cursor) {
-            self.cancel_light_field();
+            self.cancel_field();
             return Some(false);
         }
         let x = (cursor[0] - f64::from(panel.x)) / p.scale;
         let y = (cursor[1] - f64::from(panel.y)) / p.scale;
         if y >= 200. && x < 137. {
-            return Some(self.apply_light_field(scene));
+            return Some(self.apply_field(scene));
         }
         if y >= 200. && x >= 214. {
-            self.cancel_light_field();
+            self.cancel_field();
         }
         Some(false)
     }

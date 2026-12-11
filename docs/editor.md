@@ -63,6 +63,12 @@ The list includes models inherited from other scene files. For example, open `ya
 
 For a selected placed model, click **Move**, **Rotate** or **Scale** in the inspector, or press **W**, **E** or **R**. In Rotate mode the coloured X, Y and Z grips sit around the model’s authored pivot. The small arrow on each grip shows the drag direction for turning about that world axis. In Scale mode, drag the violet **S** grip diagonally outwards to enlarge the model or inwards to shrink it uniformly. Each 96 logical pixels along that diagonal doubles or halves its size. The inspector and outlined voxel bounds preview the result. Release to apply one edit, or press Escape to cancel.
 
+## Camera lenses and preview
+
+Select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.
+
+Click **Preview camera** or press **V** on the View component to look through that camera at its composed world transform. FOV and exposure edits, undo and redo update this view immediately. Click **Return to editor**, press **V** again or leave the component to restore the previous editor pose and the spawn camera’s exposure. Editing the spawn camera also updates the default lens used in free flight.
+
 ## Graphics settings
 
 Press **F2** in play or edit mode. Click the arrows beside a setting to change it immediately. On the keyboard, use Up and Down to select a row and Left and Right to change it. **Esc** or **F2** closes the panel. **Save for next launch** writes the displayed choices to your user configuration. Closing without saving keeps them for the current session. In play mode, a project binding on F2 takes precedence. The panel is also available from edit mode.
