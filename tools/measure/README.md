@@ -799,6 +799,62 @@ median trace time and 0.018 ms of total GPU time. The first control had
 a lower trace p99 than the second banded run. Both trial wall lows fell
 inside the control range. Production retains the original tile order.
 
+#### Empty child groups in the 64-way primary walk
+
+The shipping walk can cross an empty 2×2×2 octant of a node in one step.
+Two experiments started from `a5a6ba3` and used the two existing 32-bit
+occupancy words. The half-layer variant (`1482d1d`) joined four empty
+octants into a 4×2×4 box and stepped to its first ray exit. The directional
+variant (`5cfe522`) kept cubic exits. It skipped to the whole node's
+boundary if every occupied child was behind the ray on the vertical axis.
+Both changed the primary trace only and ran the extra mask test after the
+existing octant test had succeeded.
+
+The counts on the 100-frame Alpine diagnostic were 24.3 iterations per
+ray for the original walk, 23.6 for the half-layer, and 24.0 for the
+directional variant. All three traced 3,686,400 primary rays per frame,
+with 11.1 descents, 5.1 levels climbed and 48% active lanes.
+
+| Full-rate Alpine flight in order | Trace median ms | Trace p99 ms | GPU passes p99 ms | Headless wall 1% low fps |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 4.834 | 5.350 | 7.042 | 121.63 |
+| Half-layer | 4.916 | 5.611 | 7.343 | 121.07 |
+| Half-layer | 4.944 | 5.660 | 7.335 | 119.46 |
+| Original | 4.889 | 5.424 | 7.293 | 118.62 |
+| Directional | 4.926 | 5.638 | 7.348 | 116.02 |
+| Directional | 4.942 | 5.737 | 7.405 | 119.02 |
+| Original | 4.879 | 5.393 | 7.231 | 118.56 |
+
+The middle control closes the first ABBA series and opens the second.
+For each of the 3,880 measured frame numbers, the mean of the two
+candidate trace times was compared with the mean of the two controls.
+The half-layer added 0.067 ms at the median and was slower at 97.1% of
+frame numbers. The directional variant added 0.050 ms and was slower
+at 97.0%. The normal renderer retains the existing octant walk.
+
+At 1279×719 on the moving flight, the original material view repeated
+exactly. The half-layer changed eight of 919,601 output pixels and the
+directional variant changed one, each by 1/255. The separate depth
+diagnostic at `7b904ef` copied the renderer's R32F primary-ray image
+before tone mapping. With simulation and effects disabled, the stored
+depth words matched the corresponding original for every pixel of four
+views (1,549,092 comparisons per candidate). These were moving Alpine
+(1279×719, frame 319), a grazing lake strafe (769×433, frame 95), and
+the glass/rod/wall fixture at its usual origin and translated by
+(+204800, 0, −204800) m (513×289, frame 31). The latter two comparison
+pairs include 132,885 and 132,867 surface hits. Depth words reserve the
+lowest bit for the renderer's gas mask.
+
+The timing commands and percentile calculation are in the full-rate
+section above. Use `--no-cb` for every flight and save the executable
+after each build, then pass its matching checkout to
+`tools/measure/verify_shaders.py`. All three releases matched 29/29
+modules. The stripped SHA-256 prefixes for original, half-layer and
+directional binaries were `4fed8d9ac4ed`, `b9db7fd595db` and
+`fc2a137c3e82`. The counts used `--debug 2 --no-stream --frames 100`.
+The material captures used `--debug 8 --no-stream --frames 320 --width
+1279 --height 719` on the same path.
+
 ### Fullscreen present-stage control
 
 A second 2560×1440 five-image MAILBOX series on the same RTX 2080 SUPER used
