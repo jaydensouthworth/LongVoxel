@@ -4,6 +4,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
+mod far;
+pub use far::FarListLayer;
+
 /// Inclusive world-voxel bounds accepted by the streamer's changed-box API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoxelBox {
@@ -25,6 +28,20 @@ struct Index {
 }
 
 impl Index {
+    fn visit(&self, min: [i64; 3], max: [i64; 3], mut f: impl FnMut(u64, Placement)) {
+        if (0..3).any(|a| min[a] >= max[a]) { return; }
+        let range = |a: usize| min[a].div_euclid(BIN)..=(max[a] - 1).div_euclid(BIN);
+        for (_, column) in self.columns.range(range(0)) {
+            for (_, entries) in column.range(range(2)) {
+                for (&id, &p) in entries {
+                    if (0..3).all(|a| (min[a]..max[a]).contains(&p.origin[a])) {
+                        f(id, p);
+                    }
+                }
+            }
+        }
+    }
+
     fn insert(&mut self, id: u64, p: Placement) {
         let [x, z] = bin(p);
         self.columns.entry(x).or_default().entry(z).or_default().insert(id, p);
@@ -49,19 +66,11 @@ impl Index {
 
 impl Placements for RwLock<Index> {
     fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>) {
-        if (0..3).any(|a| min[a] >= max[a]) {
-            return;
-        }
         let index = self.read().unwrap();
-        let range = |a: usize| min[a].div_euclid(BIN)..=(max[a] - 1).div_euclid(BIN);
         let mut found = Vec::new();
-        for (_, column) in index.columns.range(range(0)) {
-            for (_, entries) in column.range(range(2)) {
-                found.extend(entries.iter().filter(|(_, p)| (0..3).all(|a| (min[a]..max[a]).contains(&p.origin[a]))));
-            }
-        }
-        found.sort_unstable_by_key(|(&id, _)| id);
-        out.extend(found.into_iter().map(|(_, p)| *p));
+        index.visit(min, max, |id, p| found.push((id, p)));
+        found.sort_unstable_by_key(|&(id, _)| id);
+        out.extend(found.into_iter().map(|(_, p)| p));
     }
 }
 
@@ -70,12 +79,26 @@ impl Placements for RwLock<Index> {
 pub struct ListLayer {
     sampler: RwLock<Composed>,
     index: Arc<RwLock<Index>>,
+    count: AtomicUsize,
 }
 
 impl ListLayer {
     pub fn new(base: Arc<dyn VoxelSource + Send + Sync>, block: i64, seed: u64) -> Self {
         let index = Arc::new(RwLock::new(Index::default()));
-        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index }
+        Self { sampler: RwLock::new(Composed::new(base, Vec::new(), index.clone(), block, seed)), index, count: AtomicUsize::new(0) }
+    }
+
+    /// The highest-ID entity contributing a true voxel at this position.
+    pub fn entity_at(&self, voxel: [i64; 3]) -> Option<(u64, u8)> {
+        let sampler = self.sampler.read().unwrap();
+        let reach = sampler.layers[0].reach;
+        let lo = [0, 1, 2].map(|a| voxel[a].saturating_sub(reach[a] - 1));
+        let mut found = None;
+        self.index.read().unwrap().visit(lo, voxel.map(|v| v.saturating_add(1)), |id, p| {
+            let mat = sampler.hand_models[p.model as usize].model.at([0, 1, 2].map(|a| voxel[a] - p.origin[a]));
+            if mat != 0 && found.is_none_or(|(other, _)| id > other) { found = Some((id, mat)); }
+        });
+        found
     }
 
     /// Add an asset or an axis-rotated copy. Slots remain valid for the life of the layer.
@@ -110,6 +133,7 @@ impl ListLayer {
         let mut index = self.index.write().unwrap();
         ensure!(!index.by_id.contains_key(&id), "list entity {id} already exists");
         index.insert(id, placement);
+        self.count.store(index.by_id.len(), Ordering::Release);
         sampler.bump();
         Ok(bounds)
     }
@@ -133,6 +157,7 @@ impl ListLayer {
         let sampler = self.sampler.write().unwrap();
         let mut index = self.index.write().unwrap();
         let old = index.remove(id).with_context(|| format!("unknown list entity {id}"))?;
+        self.count.store(index.by_id.len(), Ordering::Release);
         sampler.bump();
         Self::bounds(&sampler, old)
     }

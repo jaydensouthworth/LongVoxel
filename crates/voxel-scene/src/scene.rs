@@ -90,6 +90,7 @@ pub struct Built {
 /// changed since.
 struct Near {
     stamp: OnceCell<GroundStamp>,
+    hand: crate::hand::Hand,
     ground: Ground,
     voxels: Arc<SessionVoxels>,
 }
@@ -98,13 +99,19 @@ impl Near {
     fn make(generator: &Generator, with: &RawValue, world: &WorldDef, build: &Build, stage: &Stage, reg: &Registry, playing: bool, layers: Vec<(EditLayer, bool, bool)>) -> Result<Self> {
         let tree = Tree { voxel_m: world.voxel_m, origin_m: [0.0; 3], far: false };
         let ground = (generator.make)(with, &tree, build)?;
-        let ground = stage.place_ground(ground, reg, build, world.place_seed)?;
-        let voxels = Arc::new(SessionVoxels::from_layers(ground.source.clone(), layers));
+        let terrain = ground.source.clone();
+        let (ground, rules) = stage.place_ground(ground, reg, build, world.place_seed)?;
+        let (mut hand, live) = crate::hand::Hand::new(stage, terrain, ground.source.clone(), rules.as_deref(), build.block, world.place_seed)?;
+        let props = hand.prepare(stage, reg, build, world.voxel_m)?;
+        hand.publish(props);
+        let voxels = Arc::new(SessionVoxels::from_layers(live, layers));
         if playing {
             voxels.begin();
         }
-        Ok(Self { ground, voxels, stamp: OnceCell::new() })
+        Ok(Self { ground, voxels, hand, stamp: OnceCell::new() })
     }
+
+    fn has_placements(&self) -> bool { self.hand.populated() }
 
     fn stamp(&self, stage: &Stage, reg: &Registry) -> Result<&GroundStamp> {
         if self.stamp.get().is_none() {
@@ -128,6 +135,7 @@ pub struct Scene {
     /// can reattach them, and an explicit Save can write them to that layer.
     detached_edits: std::collections::BTreeMap<PathBuf, DetachedEdits>,
     pub(crate) session_state: crate::session::Session,
+    pub(crate) hand_targets: BTreeSet<Id>,
     /// What its files may name: kept, to compose its layers again when
     /// one of them is changed.
     pub(crate) reg: Registry,
@@ -165,11 +173,13 @@ pub struct Scene {
     generator: Arc<Generator>,
     generator_with: Box<RawValue>,
     near: OnceCell<Near>,
+    placement_boxes: Vec<voxel_engine::place::VoxelBox>,
 }
 
 /// Everything of a scene that is made from its stage, made: what an
 /// opened scene is given, and given again when its stage is another.
 pub(crate) struct Derived {
+    hand_targets: BTreeSet<Id>,
     entities: voxel_ecs::ecs::World,
     world: WorldDef,
     sim: Asked,
@@ -293,6 +303,7 @@ fn fields_between<'a>(was: &'a Fields, is: &'a Fields) -> Vec<&'a str> {
 /// order of rows is the order of the engine's tables).
 pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSet<Cost> {
     let mut costs = BTreeSet::new();
+    if old.procedural_hash != new.procedural_hash { costs.insert(Cost::World); }
     let kinds: BTreeSet<&str> = old.defs.iter().chain(new.defs.iter()).map(|(kind, _)| kind).collect();
     for kind in kinds {
         let (was, is) = (old.defs.get(kind), new.defs.get(kind));
@@ -370,6 +381,7 @@ impl Scene {
             stores,
             detached_edits: Default::default(),
             session_state: Default::default(),
+            hand_targets: made.hand_targets,
             reg: reg.clone(),
             entities: made.entities,
             world: made.world,
@@ -389,6 +401,7 @@ impl Scene {
             generator: made.generator,
             generator_with: made.generator_with,
             near: OnceCell::new(),
+            placement_boxes: Vec::new(),
             stack,
             stage,
         })
@@ -428,6 +441,7 @@ impl Scene {
         notes.extend(made.notes);
 
         Ok(Derived {
+            hand_targets: crate::hand::validate(stage, reg)?,
             entities,
             world,
             sim,
@@ -474,6 +488,10 @@ impl Scene {
         let made = Self::derive(&stage, &self.stack, &self.reg)?;
         let costs = costs_between(&self.stage, &stage, &self.reg);
         let reopen = costs.contains(&Cost::World);
+        let hand_update = if !reopen && costs.contains(&Cost::Boxes) {
+            let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };
+            self.near.get().map(|near| near.hand.prepare(&stage, &self.reg, &build, made.world.voxel_m)).transpose()?
+        } else { None };
         ensure!(!(self.playing() && reopen), "stop play to reopen the voxel world with these settings");
         let resimulate = reopen || (costs.contains(&Cost::Sim) && stage.defs != self.stage.defs);
         // An edit preview can be rebuilt before we commit anything. A
@@ -535,6 +553,12 @@ impl Scene {
         } else if costs.contains(&Cost::Sim) {
             self.session_state.sync(&stage)?;
         }
+        if let Some(plan) = hand_update {
+            let boxes = self.near.get_mut().unwrap().hand.publish(plan);
+            for b in &boxes { self.voxels_changed(b.lo, b.hi); }
+            self.placement_boxes.extend(boxes);
+        }
+        self.hand_targets = made.hand_targets;
         self.stage = stage;
         self.entities = made.entities;
         self.world = made.world;
@@ -987,6 +1011,18 @@ impl Scene {
         self.near.get().map_or_else(Vec::new, |near| near.voxels.end())
     }
 
+    /// Identify the authored object at a true voxel returned by a world ray cast.
+    pub fn pick_placed_at(&self, voxel: [i64; 3]) -> Result<Option<crate::PlacedHit>> {
+        let near = self.near()?;
+        if near.voxels.written_at(voxel) { return Ok(None); }
+        Ok(near.hand.pick(voxel))
+    }
+
+    /// Boxes a streamer must regenerate after changing authored placements.
+    pub fn take_placement_boxes(&mut self) -> Vec<voxel_engine::place::VoxelBox> {
+        std::mem::take(&mut self.placement_boxes)
+    }
+
     /// Where the detailed tree's corner stands in the far one, in the
     /// far tree's voxels, with both trees' corners at the world's origin.
     fn far_offset(&self) -> Option<f64> {
@@ -1121,7 +1157,7 @@ impl Scene {
         // edited scene needs a private build. Even a deferred build
         // started in a clean scene keeps only the immutable generator.
         let procedural = windowed(&near.ground.source, corners[0]);
-        let (mut world, near_quick) = if near.voxels.has_edits() {
+        let (mut world, near_quick) = if near.voxels.has_edits() || near.has_placements() {
             let world = voxel_engine::world::try_build_world(windowed(&world_src, corners[0]).as_ref(), &near_params(gen_angle), registry)
                 .map_err(|e| anyhow!("edited near world not built: {e}"))?;
             report_world_hash("near", &world);
@@ -1159,13 +1195,12 @@ impl Scene {
                 let far_m = far_def.voxel_m;
                 let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
                 let far_terrain = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
+                let grid = voxel_engine::edit::EditGrid { fine_per_cell: far_m / world_def.voxel_m, offset: [far_offset, 0.0, far_offset] };
+                let lists: Vec<_> = near.hand.layers.iter().map(|(_, layer)| layer.clone()).collect();
+                let displayed: Arc<dyn VoxelSource + Send + Sync> = if lists.is_empty() { far_terrain.clone() }
+                    else { Arc::new(voxel_engine::place::FarListLayer::new(far_terrain.clone(), lists, grid)) };
                 let far_src: Arc<dyn VoxelSource + Send + Sync> = Arc::new(voxel_engine::edit::FarEdits {
-                    terrain: far_terrain.clone(),
-                    edits: near.voxels.clone(),
-                    grid: voxel_engine::edit::EditGrid {
-                        fine_per_cell: far_m / world_def.voxel_m,
-                        offset: [far_offset, 0.0, far_offset],
-                    },
+                    terrain: displayed, edits: near.voxels.clone(), grid,
                 });
                 let far_terrain = windowed(&far_terrain, corners[1]);
                 let far_params = |angle: f64| BuildParams {
@@ -1178,7 +1213,7 @@ impl Scene {
                     gen_angle: angle,
                     prefabs: None,
                 };
-                let (far_world, far_quick) = if near.voxels.has_edits() {
+                let (far_world, far_quick) = if near.voxels.has_edits() || near.has_placements() {
                     let world = voxel_engine::world::try_build_world(windowed(&far_src, corners[1]).as_ref(), &far_params(gen_angle), registry)
                         .map_err(|e| anyhow!("edited far world not built: {e}"))?;
                     report_world_hash("far", &world);

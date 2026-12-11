@@ -124,7 +124,9 @@ impl Placements for PlacementList {
 }
 
 mod list;
-pub use list::{ListLayer, VoxelBox};
+mod lvm;
+mod transform;
+pub use list::{FarListLayer, ListLayer, VoxelBox};
 
 #[cfg(test)]
 mod model_tests;
@@ -147,7 +149,12 @@ impl VoxelModel {
     /// `block` voxels: `voxel(x, y, z)` says what each is made of (0:
     /// nothing).
     pub fn from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Self {
-        let mut vox = Vec::with_capacity(grid_len(size, block).expect("valid generated model dimensions"));
+        Self::try_from_fn(size, block, voxel).expect("valid generated model dimensions")
+    }
+
+    pub fn try_from_fn(size: [u32; 3], block: i64, voxel: impl Fn(u32, u32, u32) -> u8) -> Result<Self> {
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(grid_len(size, block)?).context("allocating model grid")?;
         for z in 0..size[2] {
             for y in 0..size[1] {
                 for x in 0..size[0] {
@@ -155,7 +162,7 @@ impl VoxelModel {
                 }
             }
         }
-        Self::from_voxels(size, block, vox).expect("complete generated model grid")
+        Self::from_voxels(size, block, vox)
     }
 
     /// Import x-fastest material bytes. Zero is empty; every other material ID
@@ -173,6 +180,18 @@ impl VoxelModel {
     /// The bytes of the exact grid, without instance-block padding.
     pub fn voxels(&self) -> &[u8] {
         &self.vox
+    }
+
+    /// Resample a uniform scale at voxel centres and scale the authored pivot.
+    pub fn scaled(&self, scale: f32) -> Result<Self> {
+        let factor = f64::from(scale);
+        ensure!(factor.is_finite() && factor > 0., "model scale must be finite and positive");
+        let size = self.size.map(|n| (n as f64 * factor).round().max(1.));
+        ensure!(size.iter().all(|&n| n <= f64::from(u32::MAX)), "scaled model dimensions exceed grid coordinates");
+        Self::try_from_fn(size.map(|n| n as u32), self.block, |x, y, z| {
+            let local = [x, y, z].map(|v| ((f64::from(v) + 0.5) / factor).floor() as i64);
+            self.at([0, 1, 2].map(|a| local[a].min(self.size[a] - 1)))
+        })?.with_pivot(self.pivot.map(|x| x * factor))
     }
 
     /// Set a pivot in grid coordinates; a hinge or socket may lie outside the box.
@@ -1162,6 +1181,20 @@ impl Composed {
             block: self.block,
             seed: self.seed,
         }
+    }
+
+    /// Put one of the procedural rule layers over another source. The live
+    /// stack uses this when a list layer is interleaved with its rules.
+    pub fn layer_on(&self, index: usize, base: Arc<dyn VoxelSource + Send + Sync>) -> Self {
+        let layer = &self.layers[index];
+        let first = layer.first as usize;
+        let end = self.layers.get(index + 1).map_or(self.models.len(), |l| l.first as usize);
+        let mut view = Self::over_base(base, self.block, self.seed);
+        view.models = self.models[first..end].to_vec();
+        view.sizes = self.sizes[first..end].to_vec();
+        view.lods = self.lods[first..end].to_vec();
+        view.layers.push(Layer { id: fresh_id(), placed: layer.placed.clone(), first: 0, reach: layer.reach });
+        view
     }
 
     /// A base with one kind of thing placed over it.

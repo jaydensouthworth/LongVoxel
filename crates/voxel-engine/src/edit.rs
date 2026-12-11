@@ -1423,6 +1423,13 @@ impl SessionVoxels {
         retired.regions()
     }
 
+    /// Whether an authored or active session write supplies this true voxel.
+    pub fn written_at(&self, voxel: [i64; 3]) -> bool {
+        if !self.has_edits() { return false; }
+        self.authored.read(|l| l.get(voxel).is_some()) || self.session.read().unwrap().as_ref()
+            .is_some_and(|edits| edits.read(|l| l.get(voxel).is_some()))
+    }
+
     /// A tree made through this source would contain authored or play edits.
     pub fn has_edits(&self) -> bool {
         self.authored.any.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) & 1 != 0 || self.lower.iter().any(|s| s.any.load(Ordering::Acquire))

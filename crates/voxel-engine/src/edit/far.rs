@@ -13,7 +13,7 @@ pub struct EditGrid {
 
 impl EditGrid {
     /// Fine voxels intersecting the half-open tree cube.
-    fn fine_box(self, o: [i64; 3], size: i64) -> Bounds {
+    pub(crate) fn fine_box(self, o: [i64; 3], size: i64) -> Bounds {
         let edge = |a: usize, p: i64| (p as f64 - self.offset[a]) * self.fine_per_cell;
         (
             [0, 1, 2].map(|a| edge(a, o[a]).floor() as i64),
