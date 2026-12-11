@@ -227,6 +227,10 @@ impl Browser {
         true
     }
 
+    pub(super) fn editing_text(&self) -> bool {
+        self.query.is_some() || self.draft.is_some() || self.creation.is_some()
+    }
+
     pub(super) fn shows_entity_actions(&self) -> bool {
         matches!(self.page, Page::Parts { .. }) && self.draft.is_none() && self.creation.is_none()
     }

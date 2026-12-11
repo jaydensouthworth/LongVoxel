@@ -141,3 +141,11 @@ When the full roots fit, the viewer opens them. When they exceed the remaining b
 `--full-start`, disabled streaming and timed benchmark flights keep their requested initial geometry. When the driver reports less memory than that geometry plus rendering would require, these paths attempt the full allocation without additional growth capacity. An allocation error gives the node and material counts and requested internal resolution. On a device without `VK_EXT_memory_budget`, startup follows the ordinary cache and capacity policy.
 
 An RTX 2080 SUPER with 1.24 GB reported free opened the default Alpine editor at 2560×1440 in a private window. The full cached roots required 3.39 GB. At 4× the roots still occupied 0.27 GB. At 8× they occupied 0.09 GB and the streamer received 0.11 GB total. Its first streaming report recorded 40,221 refinements and 33,135 pending under the cap. The detailed and far windows stayed 65.536 km and 4,194.304 km wide respectively. This is a startup and streaming-capacity measurement. Full-quality frame-rate gates use the strict startup path.
+
+## Sculpt authored voxels
+
+In Edit mode, click **Brush B** or press **B**. Choose **Add** or **Carve**, then use the layer, material and size arrows. A scene without explicit voxel stores starts with its own **edits** layer. In a layered scene the strongest store is selected initially. Choosing a weaker store preserves stronger opinions above it.
+
+Point at a world surface and click once per stamp. The mint outline shows the addition outside the clicked face. The coral outline shows the cut starting inside that face. Cubes are 1, 3, 7 or 15 voxels wide. The preview and stroke use the same signed voxel coordinates and the 512 m viewport picking reach. Opaque terrain and authored placed models provide surfaces. A nearer paused rigid body or animated limb blocks the brush.
+
+**Ctrl+Z** reverses one click, **Ctrl+Y** reapplies it, and **Ctrl+S** writes the edited voxel stores. **B** or **Esc** closes the brush. The editor keeps brush history alongside entity edits.

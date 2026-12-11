@@ -263,7 +263,7 @@ impl Editor {
     }
 
     pub(super) fn entity_actions_y(&self) -> Option<f64> {
-        if !self.active || self.graphics.is_some() || self.drag.is_some() || self.palette.is_some() {
+        if !self.active || self.graphics.is_some() || self.drag.is_some() || self.palette.is_some() || self.brush.is_some() {
             return None;
         }
         let selected = self.selected.as_ref()?;
@@ -293,6 +293,17 @@ impl Editor {
             return Ok(false);
         }
         let command = Command::key(code, mods, scene.frame().voxel_m);
+        if self.active && code == KeyCode::KeyB && mods.is_empty() {
+            self.toggle_brush(scene);
+            return Ok(false);
+        }
+        if self.brush.is_some() {
+            match (code, command) {
+                (_, Some(cmd @ (Command::Save | Command::Undo | Command::Redo))) => return self.command(scene, cmd),
+                (KeyCode::KeyA | KeyCode::KeyH, _) if mods.is_empty() => { self.close_brush(); }
+                _ => return Ok(false),
+            }
+        }
         if let Some(cmd @ (Command::Duplicate | Command::Delete)) = command {
             return if self.entity_actions_y().is_some() { self.command(scene, cmd) } else { Ok(false) };
         }
