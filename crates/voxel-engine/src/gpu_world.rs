@@ -22,37 +22,56 @@ pub struct GpuWorld {
     staging: Buffer,
 }
 
+// Ownership transfers to GpuWorld only after all allocations and uploads succeed.
+struct Pending<'a> {
+    gpu: &'a mut Gpu,
+    buffers: Vec<Buffer>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        for buffer in self.buffers.drain(..).rev() {
+            self.gpu.destroy_buffer(buffer);
+        }
+    }
+}
+
 impl GpuWorld {
     /// Create the buffers at the given capacities and upload `world`.
     pub fn new(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-        let node_cap = node_cap.max(world.nodes.len() as u32);
-        let mat_cap = mat_cap.max(4).max(world.materials_packed.len() as u32 * 4).div_ceil(4) * 4;
-        let nodes = gpu.create_buffer("nodes", node_cap as u64 * 16, usage, MemoryLocation::GpuOnly)?;
-        let mats = gpu.create_buffer("materials", mat_cap as u64, usage, MemoryLocation::GpuOnly)?;
-        let normals = gpu.create_buffer(
-            "normals",
-            (node_cap as u64 * 2).div_ceil(4) * 4,
-            usage,
-            MemoryLocation::GpuOnly,
-        )?;
-        gpu.upload_to_buffer(&nodes, 0, bytemuck::cast_slice(&world.nodes))?;
-        gpu.upload_to_buffer(&mats, 0, bytemuck::cast_slice(&world.materials_packed))?;
-        gpu.upload_to_buffer(&normals, 0, bytemuck::cast_slice(&world.normals_packed))?;
-        let staging = gpu.create_buffer(
-            "world-staging",
-            UPLOAD_SEGMENT * 2,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        Ok(Self {
-            nodes,
-            mats,
-            normals,
-            node_cap,
-            mat_cap,
-            staging,
-        })
+        let node_cap = node_cap.max(u32::try_from(world.nodes.len()).context("world exceeds the node index range")?).max(1);
+        let material_bytes = world.materials_packed.len() as u64 * 4;
+        let mat_cap = u32::try_from(u64::from(mat_cap.max(4)).max(material_bytes).div_ceil(4) * 4)
+            .context("world exceeds the material index range")?;
+        let nodes = u64::from(node_cap) * 16;
+        let materials = u64::from(mat_cap);
+        let normals = (u64::from(node_cap) * 2).div_ceil(4) * 4;
+        let staging = UPLOAD_SEGMENT * 2;
+        let buffers = (|| -> Result<_> {
+            let mut pending = Pending { gpu, buffers: Vec::with_capacity(4) };
+            for (name, bytes) in [("nodes", nodes), ("materials", materials), ("normals", normals)] {
+                let buffer = pending.gpu.create_buffer(name, bytes, usage, MemoryLocation::GpuOnly)?;
+                pending.buffers.push(buffer);
+            }
+            let payloads = [
+                ("nodes", bytemuck::cast_slice(&world.nodes)),
+                ("materials", bytemuck::cast_slice(&world.materials_packed)),
+                ("normals", bytemuck::cast_slice(&world.normals_packed)),
+            ];
+            for (buffer, (name, data)) in pending.buffers.iter().zip(payloads) {
+                pending.gpu.upload_to_buffer(buffer, 0, data)
+                    .with_context(|| format!("uploading {} bytes of world {name}", data.len()))?;
+            }
+            let buffer = pending.gpu.create_buffer("world-staging", staging,
+                vk::BufferUsageFlags::TRANSFER_SRC, MemoryLocation::CpuToGpu)?;
+            pending.buffers.push(buffer);
+            Ok(std::mem::take(&mut pending.buffers))
+        })().with_context(|| {
+            format!("creating GPU world (nodes {nodes}, materials {materials}, normals {normals}, staging {staging} bytes), available device-local memory after cleanup: {}", gpu.device_memory_left())
+        })?;
+        let [nodes, mats, normals, staging] = buffers.try_into().unwrap_or_else(|_| unreachable!());
+        Ok(Self { nodes, mats, normals, staging, node_cap, mat_cap })
     }
 
     pub fn bytes(&self) -> u64 {
