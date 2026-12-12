@@ -262,6 +262,22 @@ file under **World → composition**. Locked files are read-only.
   changed files and voxel stores. Choose the voxel brush destination
   separately with `:sculpt`.
 
+### Linked scene variants
+
+**File → New scene variant** or `:variant Dusk` opens a new scene that
+inherits the last saved version of this one. If there are unsaved edits,
+choose **s** to save them first, **d** to use the version on disk, or
+**Esc** to stay here. **Save As** copies local assets and brush data when
+you want a separate working copy.
+
+Variants use ordinary scene files. Inherited entities, generator settings,
+media, and painted terrain follow the base on reload until overridden.
+New strokes go into a local **sculpt** store and placements can use the
+**additions** list. A variant of a variant gets fresh names such as
+**sculpt-2**. The World and brush panels mark external brush stores in
+amber. Choosing one of those stores edits shared terrain directly.
+Packaging includes the referenced scene files and brush pages.
+
 ## Worlds and brushes
 
 **Ctrl+N** presents the recipes in the game's registry. Workshop starts

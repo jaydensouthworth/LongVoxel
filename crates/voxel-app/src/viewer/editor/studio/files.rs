@@ -11,6 +11,7 @@ pub(super) enum Control {
     Open,
     New,
     SaveAs,
+    Variant,
     Reload,
     Close,
     Submit,
@@ -81,6 +82,9 @@ impl Picker {
                     _ => 2,
                 });
             }
+            Control::Variant => {
+                view.input = Input::new(Prompt::Assets, format!("{}-variant", scene.name()), true);
+            }
             Control::SaveAs => {
                 view.input = Input::new(Prompt::Assets, format!("{}-copy", scene.name()), true);
             }
@@ -105,6 +109,7 @@ impl Picker {
             Control::New => {
                 "Type a name    ^J ^K  Template    Enter  Create    Tab  Next tab    Esc  Cancel"
             }
+            Control::Variant => "Type a new name    Enter  Create linked scene    Esc  Cancel",
             Control::SaveAs => "Type a new name    Enter  Save and open copy    Esc  Cancel",
             _ => "s  Save and continue    d  Discard and continue    Esc  Cancel",
         }
@@ -150,6 +155,7 @@ impl Picker {
                 name,
             },
             Control::SaveAs => Document::SaveAs(name),
+            Control::Variant => Document::Variant(name),
             _ => unreachable!(),
         })
     }
@@ -235,7 +241,7 @@ impl Editor {
             return Ok(Request::Handled);
         }
         match op {
-            Control::Open | Control::New | Control::SaveAs => {
+            Control::Open | Control::New | Control::SaveAs | Control::Variant => {
                 let view = Picker::show(scene, op)?;
                 self.show_files(view);
             }
@@ -283,9 +289,14 @@ impl Editor {
             KeyN if ctrl => Control::New,
             KeyS if ctrl && mods.shift_key() => Control::SaveAs,
             Tab => {
-                let modes = [Control::Open, Control::New, Control::SaveAs];
+                let modes = [
+                    Control::Open,
+                    Control::New,
+                    Control::SaveAs,
+                    Control::Variant,
+                ];
                 let i = modes.iter().position(|m| *m == f.mode).unwrap_or(0);
-                modes[(i + if mods.shift_key() { 2 } else { 1 }) % 3]
+                modes[(i + if mods.shift_key() { modes.len() - 1 } else { 1 }) % modes.len()]
             }
             Enter | NumpadEnter if !repeat => Control::Submit,
             _ => {
@@ -362,7 +373,9 @@ impl Picker {
                 Document::Open(name) => format!("open {name}"),
                 Document::Reload => "reload this scene".into(),
                 Document::Create { name, .. } => format!("create {name}"),
-                _ => "quit".into(),
+                Document::Variant(name) => format!("create variant {name}"),
+                Document::SaveAs(name) => format!("copy to {name}"),
+                Document::Quit => "quit".into(),
             };
             ui.label(14., 20., w - 28., Bold, 15., &format!("[+]  {file}"), GOLD);
             ui.label(
@@ -406,12 +419,13 @@ impl Picker {
             }
             return;
         }
-        let narrow = w < 545.;
-        let width = ((w - 54.) / 4.).min(145.);
+        let narrow = w < 820.;
+        let width = ((w - 54.) / 5.).min(165.);
         for (i, (long, short, op)) in [
             ("open   ^O", "open", Control::Open),
             ("new   ^N", "new", Control::New),
             ("save as ^Shift S", "save as", Control::SaveAs),
+            ("variant", "variant", Control::Variant),
             ("reload", "reload", Control::Reload),
         ]
         .into_iter()
@@ -437,7 +451,7 @@ impl Picker {
             if close { WHITE } else { MUTED },
         );
         let (prompt, verb) = match self.mode {
-            Control::New => ("name", "create"),
+            Control::New | Control::Variant => ("name", "create"),
             Control::SaveAs => ("name", "save as"),
             _ => ("/", "open"),
         };
@@ -477,8 +491,9 @@ impl Picker {
             ui.label(14., 91., w - 28., Mono, 14., message, RED);
             return;
         }
-        if self.mode == Control::SaveAs {
-            let path = format!("~/scenes/{0}/{0}.scene.ron", self.input.line.text);
+        if matches!(self.mode, Control::SaveAs | Control::Variant) {
+            let linked = self.mode == Control::Variant;
+            let path = format!("../{0}/{0}.scene.ron", self.input.line.text);
             ui.label(15., 98., w - 28., Mono, 15., &path, BLUE);
             ui.label(
                 15.,
@@ -486,7 +501,11 @@ impl Picker {
                 w - 28.,
                 Mono,
                 14.,
-                "Copy local assets and voxel edits. Keep shared layer references.",
+                if linked {
+                    "Inherit the saved scene, including future changes."
+                } else {
+                    "Copy local assets and voxel edits. Keep shared layer references."
+                },
                 MUTED,
             );
             ui.label(
@@ -495,7 +514,11 @@ impl Picker {
                 w - 28.,
                 Mono,
                 14.,
-                "The original scene stays unchanged.",
+                if linked {
+                    "New overrides and brush strokes stay local by default."
+                } else {
+                    "The original scene stays unchanged."
+                },
                 MUTED,
             );
             return;

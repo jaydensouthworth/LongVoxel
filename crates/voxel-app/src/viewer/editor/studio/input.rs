@@ -604,6 +604,10 @@ impl Editor {
                 return Ok(self.request_document(scene, Document::SaveAs(arg.into()), false))
             }
             "saveas" | "sav" => Action::Files(files::Control::SaveAs),
+            "variant" if !arg.is_empty() => {
+                return Ok(self.request_document(scene, Document::Variant(arg.into()), false))
+            }
+            "variant" => Action::Files(files::Control::Variant),
             "newscene" if arg.is_empty() => Action::Files(files::Control::New),
             "newscene" => {
                 let (recipe, name) = arg

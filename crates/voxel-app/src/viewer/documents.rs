@@ -129,6 +129,7 @@ pub(super) enum Action {
     Open(String),
     Create { recipe: String, name: String },
     SaveAs(String),
+    Variant(String),
     Reload,
     Quit,
 }
@@ -136,6 +137,7 @@ pub(super) enum Action {
 enum Source {
     File(PathBuf),
     Create(String, String),
+    Variant(PathBuf, String),
     Copy(voxel_scene::SceneCopy),
 }
 
@@ -152,6 +154,9 @@ impl Load {
             Source::File(file) => file,
             Source::Create(recipe, name) => {
                 self.project.create_scene(&self.registry, &recipe, &name)?
+            }
+            Source::Variant(base, name) => {
+                self.project.create_variant(&self.registry, &base, &name)?
             }
             Source::Copy(copy) => copy.run()?,
         };
@@ -188,6 +193,7 @@ impl App {
             ),
             Action::Reload => Source::File(self.scene.root_file().into()),
             Action::Create { recipe, name } => Source::Create(recipe, name),
+            Action::Variant(name) => Source::Variant(self.scene.root_file().to_owned(), name),
             Action::SaveAs(name) => {
                 self.editor.check_routes("Save As")?;
                 Source::Copy(self.scene.plan_save_as(&name)?)

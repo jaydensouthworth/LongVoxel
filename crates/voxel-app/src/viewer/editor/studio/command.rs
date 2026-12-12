@@ -84,6 +84,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("open", "Find and open another scene", "^O"),
     ("newscene", "Choose a starting world", "^N"),
     ("saveas", "Save an independent scene copy", "^Shift+S"),
+    ("variant", "Create a scene linked to this saved world", ""),
     ("reload", "Reopen the current scene from disk", ""),
     ("quit", "Close the editor", ":q"),
     ("write", "Write modified source files", "^S"),

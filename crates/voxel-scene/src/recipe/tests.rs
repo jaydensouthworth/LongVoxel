@@ -459,3 +459,98 @@ fn palette_edits_keep_painted_voxels_history_and_stable_slots() -> Result<()> {
     assert_eq!(scene.voxels()?.voxel(point), base.id);
     Ok(())
 }
+
+#[test]
+fn variants_inherit_world_brush_stores_and_entities_with_private_overlays() -> Result<()> {
+    use crate::package::PackageOptions;
+    for implicit in [false, true] {
+        let scratch = Scratch::new()?;
+        let p = &scratch.0;
+        let reg = Registry::core();
+        let file = p.create_scene(&reg, "core:flat", "Base")?;
+        if implicit {
+            let mut layer = starter()?;
+            layer.name = "Base".into();
+            layer
+                .defs
+                .entry("layer")
+                .0
+                .retain(|(key, _)| key != "edits");
+            fs::write(&file, layer.text(Some(&reg)))?;
+        }
+        let open = |file: &Path| Scene::read(file, &reg, &Default::default());
+        let at = [-22, 76, 0];
+        let fresh = [310, 59, 200];
+        let paint = |s: &mut Scene, point, mat: &str| -> Result<()> {
+            let layer = s.edit_layer_names().next_back().unwrap().to_string();
+            s.apply(Change::Voxels {
+                layer,
+                material: mat.into(),
+                brush: Shape::Box {
+                    lo: point,
+                    hi: point,
+                },
+            })?;
+            Ok(())
+        };
+        let check = |s: &Scene, p, mat: &str| {
+            assert_eq!(s.voxels().unwrap().voxel(p), s.material(mat).unwrap())
+        };
+        let mut base = open(&file)?;
+        paint(&mut base, at, "clay")?;
+        base.save()?;
+        let child = p.create_variant(&reg, &file, "Autumn")?;
+        assert!(p.create_variant(&reg, &file, "Autumn").is_err());
+        assert!(p.create_variant(&reg, &file, "../Lost").is_err());
+        let mut autumn = open(&child)?;
+        check(&autumn, at, "clay");
+        assert_eq!(
+            autumn.edit_layer_names().collect::<Vec<_>>(),
+            ["edits", "sculpt"]
+        );
+        assert!(autumn.shared_edit_store("edits"));
+        assert!(!autumn.shared_edit_store("sculpt"));
+        assert!(!base.shared_edit_store("edits"));
+        paint(&mut autumn, at, "jade")?;
+        autumn.apply(Change::Rename {
+            id: IdText("view".into()),
+            name: "Bridge".into(),
+        })?;
+        autumn.save()?;
+        check(&open(&file)?, at, "clay");
+        assert_eq!(
+            open(&file)?.stage().entity("view").unwrap().name,
+            "Main camera"
+        );
+        paint(&mut base, fresh, "carbon")?;
+        base.apply(Change::Rename {
+            id: IdText("sun".into()),
+            name: "Sunset".into(),
+        })?;
+        base.save()?;
+        let nested = p.create_variant(&reg, &child, "Dusk")?;
+        let mut dusk = open(&nested)?;
+        assert_eq!(dusk.edit_layer_names().next_back(), Some("sculpt-2"));
+        check(&dusk, at, "jade");
+        check(&dusk, fresh, "carbon");
+        paint(&mut dusk, at, "linen")?;
+        dusk.save()?;
+        check(&open(&child)?, at, "jade");
+        let bundle = p.root.join("runtime");
+        p.package(
+            &bundle,
+            &reg,
+            &PackageOptions {
+                scenes: ["Dusk".into()].into(),
+                ..Default::default()
+            },
+        )?;
+        fs::rename(&p.scenes_dir, p.root.join("source-moved"))?;
+        let relocated = open(&Project::find(&bundle)?.scene("Dusk"))?;
+        check(&relocated, at, "linen");
+        check(&relocated, fresh, "carbon");
+        assert_eq!(relocated.stage().entity("view").unwrap().name, "Bridge");
+        assert_eq!(relocated.stage().entity("sun").unwrap().name, "Sunset");
+    }
+    Ok(())
+}

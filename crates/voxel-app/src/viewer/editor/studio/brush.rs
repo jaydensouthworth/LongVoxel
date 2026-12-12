@@ -142,7 +142,21 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, brush: &Brush) {
         ),
         (421., "material", mat, Material),
     ] {
-        ui.label(14., y, w - 27., Bold, 15., name, BLUE);
+        let shared = name == "write layer" && scene.shared_edit_store(item);
+        let label = if shared {
+            "write layer  [shared]"
+        } else {
+            name
+        };
+        ui.label(
+            14.,
+            y,
+            w - 27.,
+            Bold,
+            15.,
+            label,
+            if shared { GOLD } else { BLUE },
+        );
         button(ui, 14., y + 17., 32., "<", change(-1), false, ACCENT);
         ui.center(48., y + 31., w - 96., Mono, 15., item, TEXT);
         button(ui, w - 46., y + 17., 32., ">", change(1), false, ACCENT);

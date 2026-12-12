@@ -78,6 +78,12 @@ impl World {
                 }
             }
         }
+        if !self.rows.iter().any(|r| matches!(r, Row::Brush(_))) {
+            for name in scene.edit_layer_names() {
+                self.rows.push(Row::Heading(name.into(), "voxels".into()));
+                self.rows.push(Row::Brush(name.into()));
+            }
+        }
         let source = scene.stack();
         let n = source.layers().len();
         self.rows.push(Row::Heading(
@@ -333,15 +339,21 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, world: &World) {
             }
             Row::Brush(name) => {
                 let hot = ui.target(10., top, w - 20., ROW, Action::WriteLayer(name.clone()));
-                ui.icon(Icon::Brush, 23., cy, 15., ACCENT);
+                let shared = scene.shared_edit_store(name);
+                let color = if shared { GOLD } else { ACCENT };
+                ui.icon(Icon::Brush, 23., cy, 15., color);
                 ui.label(
                     42.,
                     cy,
                     w - 54.,
                     Mono,
                     14.,
-                    "Sculpt in this layer",
-                    if hot { WHITE } else { ACCENT },
+                    if shared {
+                        "Sculpt shared layer"
+                    } else {
+                        "Sculpt in this layer"
+                    },
+                    if hot { WHITE } else { color },
                 );
             }
             Row::Parameter(i) => {

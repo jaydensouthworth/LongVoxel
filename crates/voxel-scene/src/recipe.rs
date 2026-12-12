@@ -72,14 +72,24 @@ impl Project {
     /// generator, materials and placeable models have opened successfully.
     pub fn create_scene(&self, reg: &Registry, recipe: &str, name: &str) -> Result<PathBuf> {
         let dest = self.destination(name)?;
-        let parent = dest.parent().context("missing scene folder")?;
         let recipe = reg
             .recipes
             .get(recipe)
             .with_context(|| format!("Unknown scene template {recipe:?}"))?;
+        let root = (recipe.author)(self, name)?;
+        self.publish_scene(reg, name, dest, root)
+    }
+
+    fn publish_scene(
+        &self,
+        reg: &Registry,
+        name: &str,
+        dest: PathBuf,
+        mut root: Layer,
+    ) -> Result<PathBuf> {
+        let parent = dest.parent().context("missing scene folder")?;
         let stage = Staging::new(parent)?;
         let file = stage.path.join(dest.file_name().unwrap());
-        let mut root = (recipe.author)(self, name)?;
         ensure!(
             root.role == Role::Scene,
             "Scene template must produce a scene root"
@@ -258,6 +268,8 @@ fn starter() -> Result<Layer> {
         include_str!("recipe/starter.scene.ron"),
     )
 }
+
+mod variant;
 
 #[cfg(test)]
 mod tests;

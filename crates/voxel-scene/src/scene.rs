@@ -1431,6 +1431,14 @@ impl Scene {
         Ok(self.near()?.voxels.edits())
     }
 
+    /// Whether a brush store lies outside the scene's own directory.
+    /// A lexical test for the Inspector. Never touches the filesystem.
+    pub fn shared_edit_store(&self, name: &str) -> bool {
+        self.root_file().parent().zip(self.edit_store_path(name))
+            .and_then(|(folder, file)| file.strip_prefix(folder).ok())
+            .is_none_or(|relative| relative.components().any(|part| part == std::path::Component::ParentDir))
+    }
+
     pub(crate) fn edit_store_path(&self, name: &str) -> Option<&Path> {
         self.stores.iter().find(|slot| slot.name == name).map(|slot| slot.store.path())
     }

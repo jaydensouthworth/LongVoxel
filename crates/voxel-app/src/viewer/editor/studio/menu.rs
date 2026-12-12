@@ -376,6 +376,7 @@ impl Editor {
                 m.command("Reload from disk", ":reload", "reload");
                 m.action("Save", "^S", A::Save).split = true;
                 m.action("Save as...", "^Sh-S", A::Files(File::SaveAs));
+                m.action("New scene variant...", ":variant", A::Files(File::Variant));
                 m.action("Scene layers...", ":layers", A::TargetLayer(None))
                     .split = true;
                 m.command("Save active file", ":wlayer", "wlayer");
