@@ -187,3 +187,26 @@ validation on) the same update published after 273 ms. A subsequent
 undo/redo burst reused every path and published after 80 ms. A run
 before map and path sharing took 8.27 s to publish the last worker's
 result. These are background latencies, separate from frame times.
+
+### Retest with region editing and shared patrol paths
+
+Release `0d5ed8c`, same private 1440p fullscreen setup and routes as the
+background mesh compilation retest. The round trip lasted 135 seconds.
+Each other measurement lasted 40 seconds. The first round-trip launch
+was interrupted before it reported frame statistics. All four completed
+viewer processes returned success. Gamescope returned 139 on teardown
+after each viewer closed.
+
+| View | Rate | Submitted | Peak detailed | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Round trip | Auto | 65,536 | 0 | 48,836 | 361.74 | 2.522 | 2.9217 | 342.27 | 3.3115 | 0.426% |
+| Slope | Auto | 5,510–46,678 | 2,037 | 16,560 | 413.98 | 2.391 | 2.7942 | 357.88 | 2.8564 | 0.260% |
+| Lighting | Auto | 41,611–65,536 | 0 | 14,391 | 359.76 | 2.616 | 3.1166 | 320.86 | 3.1713 | 0.473% |
+| Wide | Full | 65,453–65,536 | 0 | 8,345 | 208.61 | 4.566 | 4.9949 | 200.20 | 5.4493 | 99.988% |
+
+Adaptive quarter/eighth/sixteenth shares were 93/7/0 percent on the round
+trip, 31/48/21 on the slope and 0/7/93 with both lights moving.
+The number of tick exchanges waiting over 100 µs was 11, 6, 5 and 10 in
+table order, with zero seeks. All 65,536 units keep simulating on each
+route. The camera and terrain determine how many are submitted. Nearby
+actors use detailed geometry. The wide views exercise the posed atlas.

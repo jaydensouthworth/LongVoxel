@@ -654,3 +654,30 @@ exited with code 0, then Gamescope reported 139.
 The three adaptive flights traced an eighth for 9%, 7% and 7% of their
 frames respectively, a sixteenth for the rest. The combined moving-light
 case and fixed quarter rate missed the target.
+
+## Retest with region editing
+
+Release `0d5ed8c` on the RTX 2080 SUPER. Private 500 Hz Gamescope,
+native Wayland, fullscreen 2560×1440 Alpine, 40 m/s, streaming, effects
+and simulation. Six Rayon workers, warm world files, `--full-start`.
+Use the presentation command above with the rate and duration below.
+The adaptive run traced one quarter in 49% of frames and one eighth in
+51%. All four viewers exited successfully. The compositor returned 139
+during shutdown after each viewer had written its complete measurements.
+
+| Rate | Seconds | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Eighth | 40 | 18,806 | 470.12 | 2.183 | 2.4604 | 406.44 | 2.5977 | 0.122% |
+| Quarter | 12 | 4,172 | 347.57 | 2.656 | 3.1248 | 320.02 | 3.1410 | 0.431% |
+| Adaptive | 40 | 15,931 | 398.26 | 2.663 | 3.1307 | 319.42 | 3.3170 | 0.364% |
+| Full | 40 | 7,006 | 175.13 | 6.167 | 6.6636 | 150.07 | 7.8355 | 100.0% |
+
+Short isolated traversal experiments used the frozen 1440p Alpine world,
+full tracing, no effects, `--path bench:40@300`, 800 frames, last 640
+samples. A nearby lookup built 131,072 entries per frame and supplied
+the first four levels of the descent and ancestor stack. Median GPU
+time including lookup generation fell from 4.980–4.981 to 4.952 ms,
+p99 was within the control range. Five and six levels took 5.022 and
+5.045 ms median. Changing the order within a tile to full rows or
+columns increased trace median from 3.765–3.791 to 4.094 or 4.211 ms.
+The renderer retains its existing walk and Morton order.
