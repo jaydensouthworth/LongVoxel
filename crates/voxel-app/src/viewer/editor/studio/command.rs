@@ -6,6 +6,13 @@ use winit::keyboard::ModifiersState as Mods;
 
 // Trailing space means completion continues with a name or value.
 const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "world",
+        "Inspect terrain, placement rules and authored layers",
+        "o",
+    ),
+    ("generate ", "Edit the generator or a scatter rule", ""),
+    ("sculpt ", "Brush into a voxel layer", ""),
     ("find ", "Jump to an entity by name or ID", "/"),
     ("new ", "Create a scene root", "n"),
     ("child ", "Create under the selected entity", "N"),
@@ -137,6 +144,28 @@ impl Line {
             })
         };
         match head {
+            "generate" | "gen" => {
+                for (name, _) in scene.defs("layer") {
+                    let Ok(params) = scene.layer_parameters(name) else {
+                        continue;
+                    };
+                    for (key, value) in params.fields.0 {
+                        let path = format!("{name}.{key}");
+                        if matches(&path) {
+                            add(
+                                &format!("{path} "),
+                                &format!("{}    {}", value.get_ron(), params.kind),
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            "sculpt" => {
+                for name in scene.edit_layer_names().filter(|n| matches(n)) {
+                    add(name, "Voxel layer", true);
+                }
+            }
             "find" | "select" | "parent" => {
                 if head == "parent" && matches("/") {
                     add("/", "Scene root", true);

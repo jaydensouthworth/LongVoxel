@@ -630,6 +630,7 @@ impl Editor {
                 transform: pose.unwrap_or_else(|| stage.placed(row)),
             })
         });
+        self.close_world();
         if self.selected != selected {
             log::debug!("viewport selection: {:?}", selected.as_ref().map(|s| s.text.as_str()));
             self.selected = selected;

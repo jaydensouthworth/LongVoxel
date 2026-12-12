@@ -170,7 +170,17 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         state,
     );
 
-    let fold = ui.target(4., 84., w - 8., 28., Action::Collapse);
+    let fold = ui.target(4., 84., 24., 28., Action::Collapse);
+    let world = ui.target(28., 84., w - 32., 28., Action::World);
+    if world || state.world.is_some() {
+        ui.box_at(
+            2.,
+            84.,
+            w - 4.,
+            28.,
+            if state.world.is_some() { ACTIVE } else { HOVER },
+        );
+    }
     ui.icon(Icon::Down, 18., 98., 15., if fold { ACCENT } else { MUTED });
     ui.icon(Icon::Layers, 38., 98., 16., BLUE);
     ui.label(
@@ -201,7 +211,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         let y = TOP + index as f32 * STEP;
         let id = stage.id(row);
         let rec = &stage.entities()[row];
-        let current = Some(id) == selected;
+        let current = state.world.is_none() && Some(id) == selected;
         let enabled = stage.in_use(row);
         let hot = ui.target(2., y, w - 4., STEP, Action::Entity(id));
         let indent = (level.min(8) as f32 * 16.).min(w * 0.45);

@@ -14,6 +14,7 @@ mod thumbnail;
 mod tree;
 #[cfg(test)]
 mod workflow;
+mod world;
 
 use super::{
     brush::{Form, ToolAction},
@@ -45,12 +46,17 @@ enum Prompt {
     Assets,
     Command,
     Value(usize),
+    Parameter(usize),
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     Files(files::Control),
     Grid,
+    World,
+    CloseWorld,
+    PromptGenerate,
+    WriteLayer(String),
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),
@@ -92,6 +98,7 @@ struct Input {
     text: String,
     original: String,
     target: Option<(Id, u64, usize)>,
+    generation: Option<u64>,
     replace: bool,
     cursor: usize,
 }
@@ -104,6 +111,7 @@ struct State {
     hover: Option<Action>,
     tree: tree::Tree,
     inspector: inspector::Inspector,
+    world: Option<world::World>,
     gallery: gallery::Gallery,
     files: Option<files::Picker>,
     grid: bool,
@@ -140,8 +148,12 @@ impl State {
             self.gallery
                 .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
         }
-        self.inspector
-            .update(scene, selected, l.inspector.h as f32 / s);
+        if let Some(world) = &mut self.world {
+            world.update(scene, l.inspector.h as f32 / s);
+        } else {
+            self.inspector
+                .update(scene, selected, l.inspector.h as f32 / s);
+        }
         self.modified = scene.has_unsaved_changes();
     }
 }
@@ -367,6 +379,8 @@ impl Editor {
             docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
                 if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
                     brush::draw(ui, state, scene, b);
+                } else if let Some(panel) = &state.world {
+                    world::draw(ui, state, scene, panel)
                 } else {
                     inspector::draw(ui, state, scene, selected)
                 }

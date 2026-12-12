@@ -296,7 +296,7 @@ impl Editor {
                     live.check_model_replacement(name, grid.size)?;
                 }
                 if !scene.model_rule_layers(name)?.is_empty() {
-                    self.rebuild_import(scene.plan_world_import(prepared)?)?;
+                    self.rebuild_world(scene.plan_world_import(prepared)?)?;
                     return Ok(false);
                 }
             }

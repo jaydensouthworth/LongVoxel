@@ -433,6 +433,7 @@ impl Editor {
         self.cancel_drag();
         self.cancel_assets();
         self.close_browser();
+        self.close_world();
         self.brush = Some(Brush::open(scene));
         self.status(None);
     }

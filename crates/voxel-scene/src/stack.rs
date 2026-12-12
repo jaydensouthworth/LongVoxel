@@ -514,7 +514,9 @@ impl Stack {
         self.before_play.map(|_| self.session_number)
     }
 
-    pub(crate) fn file_layer_count(&self) -> usize {
+    /// Composed source layers, including registered layer makers but
+    /// excluding the two transient override layers used during Play.
+    pub fn file_layer_count(&self) -> usize {
         self.layers.len() - if self.playing() { 2 } else { 0 }
     }
 

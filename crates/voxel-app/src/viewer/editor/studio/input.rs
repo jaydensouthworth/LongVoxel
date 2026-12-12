@@ -37,6 +37,7 @@ impl Input {
             prompt,
             original: text.clone(),
             target: None,
+            generation: None,
             text,
             replace,
             cursor,
@@ -137,6 +138,15 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Parameter(i) => {
+                let panel = self
+                    .studio
+                    .state
+                    .world
+                    .as_mut()
+                    .context("Select the scene root")?;
+                (Focus::Inspector, panel.prompt(i)?)
+            }
             Prompt::Value(i) => {
                 let ins = &mut self.studio.state.inspector;
                 let v = ins.get(i).context("No field selected")?.text.clone();
@@ -224,6 +234,7 @@ impl Editor {
                         self.studio.state.line.remember(&input.text);
                         return Ok(request);
                     }
+                    Prompt::Parameter(i) => return self.parameter_edit(scene, i, &input),
                     Prompt::Value(i) => {
                         ensure!(
                             input.target.is_some()
@@ -275,6 +286,7 @@ impl Editor {
             .get()
             .cloned()
             .context("No asset selected")?;
+        self.close_world();
         match kind {
             Filter::Models | Filter::Prefabs => {
                 if kind == Filter::Prefabs {
@@ -338,6 +350,21 @@ impl Editor {
         }
         match action {
             Action::Grid => self.set_grid("")?,
+            Action::World => self.show_world(scene),
+            Action::CloseWorld => {
+                self.close_world();
+                self.focus_dock(Focus::Inspector);
+            }
+            Action::PromptGenerate => self.prompt(Prompt::Command, "generate ")?,
+            Action::WriteLayer(name) => {
+                if self.brush.is_none() {
+                    self.toggle_brush(scene);
+                }
+                if let Some(brush) = self.brush.as_mut() {
+                    brush.choose_layer(&name)?;
+                }
+                self.focus_dock(Focus::Viewport);
+            }
             Action::Files(op) => return self.file_control(scene, op),
             Action::Play => return Ok(Request::Play),
             Action::Pause => return Ok(Request::Pause),
@@ -655,6 +682,10 @@ impl Editor {
                 self.apply_and_select(scene, change, Some(id))?;
                 return Ok(Request::Changed);
             }
+            "world" => Action::World,
+            "generate" | "gen" if arg.is_empty() => Action::PromptGenerate,
+            "generate" | "gen" => return self.generate(scene, arg),
+            "sculpt" => Action::WriteLayer(arg.into()),
             "tree" => Action::Focus(Focus::Tree),
             "assets" => Action::Focus(Focus::Assets),
             "inspector" => Action::Focus(Focus::Inspector),
@@ -803,6 +834,10 @@ impl Editor {
             Digit3 if mods.control_key() => Action::Focus(Focus::Inspector),
             Digit4 if mods.control_key() => Action::Focus(Focus::Assets),
             KeyO if mods.control_key() => Action::Files(files::Control::Open),
+            KeyO if plain => Action::World,
+            Escape if self.studio.state.world.is_some() && focus == Focus::Inspector => {
+                Action::CloseWorld
+            }
             KeyN if mods.control_key() => Action::Files(files::Control::New),
             KeyS if mods.control_key() && mods.shift_key() => Action::Files(files::Control::SaveAs),
             KeyP if mods.control_key() => Action::Prompt(Prompt::Command),
@@ -948,6 +983,31 @@ impl Editor {
                             Enter | NumpadEnter => {
                                 self.open_dock_asset(scene)?;
                                 return Ok(handle);
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    Focus::Inspector if state.world.is_some() => {
+                        let world = state.world.as_mut().unwrap();
+                        if is_first || is_last {
+                            world.step(if is_first { isize::MIN } else { isize::MAX });
+                            return Ok(handle);
+                        }
+                        if let Some(delta) = delta {
+                            world.step(delta);
+                            return Ok(handle);
+                        }
+                        match key {
+                            KeyH | KeyL | ArrowRight | ArrowLeft => {
+                                world.step(if matches!(key, KeyH | ArrowLeft) {
+                                    -1
+                                } else {
+                                    1
+                                });
+                                return Ok(handle);
+                            }
+                            KeyI | Enter | NumpadEnter => {
+                                Action::Prompt(Prompt::Parameter(world.cursor))
                             }
                             _ => return Ok(None),
                         }
@@ -1099,7 +1159,11 @@ impl Editor {
         if l.tree.holds(p) {
             state.tree.scroll(lines);
         } else if l.inspector.holds(p) {
-            state.inspector.scroll(lines);
+            if let Some(world) = &mut state.world {
+                world.scroll(lines);
+            } else {
+                state.inspector.scroll(lines);
+            }
         } else if l.assets.holds(p) {
             if state.editing(Prompt::Command) {
                 state.line.scroll(lines);

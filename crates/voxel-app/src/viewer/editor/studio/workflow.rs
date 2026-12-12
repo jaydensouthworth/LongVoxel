@@ -538,3 +538,71 @@ fn build_in_empty_space_stack_on_solids_and_never_carve_the_guide() -> Result<()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn edit_registered_world_cancel_undo_redo_and_reopen_with_authored_voxels() -> Result<()> {
+    let (dir, mut s, mut e, view, cam) = starter("core:flat")?;
+    ex(&mut e, &mut s, "sculpt edits")?;
+    ex(&mut e, &mut s, "material jade")?;
+    ex(&mut e, &mut s, "brush 1")?;
+    e.update_scale(1.);
+    assert_eq!(e.brush_click(&mut s, None, &cam, view)?, Some(true));
+    let voxel = [-33, 0, 48];
+    let jade = s.material("jade").unwrap();
+    assert_eq!(s.voxels()?.voxel(voxel), jade);
+    keys(&mut e, &mut s, &[Escape, KeyO])?;
+    let top = |s: &Scene| -> Result<f64> {
+        Ok(s.generator_parameters()?
+            .fields
+            .get("top_m")
+            .unwrap()
+            .into_rust::<f64>()?)
+    };
+    keys(&mut e, &mut s, &[KeyI])?;
+    assert_eq!(
+        e.studio.state.input.as_ref().unwrap().prompt,
+        Prompt::Parameter(0)
+    );
+    assert!(enter(&mut e, &mut s, "(bad: 1)").is_err());
+    assert!(!e.rebuilding());
+    keys(&mut e, &mut s, &[Escape, Enter])?;
+    enter(&mut e, &mut s, "-1.25")?;
+    let abandoned = e.take_rebuild().unwrap().run()?;
+    assert_eq!(top(abandoned.scene())?, -1.25);
+    assert_eq!(top(&s)?, 0.);
+    drop(abandoned);
+    e.cancel_rebuild("cancelled".into());
+    ex(&mut e, &mut s, "generate base.top_m -2")?;
+    let apply = |e: &mut Editor, s: &mut Scene| -> Result<()> {
+        let (undo, model) = e
+            .take_rebuild()
+            .context("missing rebuild")?
+            .run()?
+            .install(s)?;
+        e.finish_rebuild(s, undo, model);
+        assert_eq!(s.voxels()?.voxel(voxel), jade);
+        Ok(())
+    };
+    apply(&mut e, &mut s)?;
+    assert_eq!(top(&s)?, -2.);
+    keys(&mut e, &mut s, &[KeyU])?;
+    apply(&mut e, &mut s)?;
+    assert_eq!(top(&s)?, 0.);
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    apply(&mut e, &mut s)?;
+    assert_eq!(top(&s)?, -2.);
+    ex(&mut e, &mut s, "gen surface lapis")?;
+    apply(&mut e, &mut s)?;
+    assert_eq!(
+        s.voxels()?.voxel([-33, -33, 48]),
+        s.material("lapis").unwrap()
+    );
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(e.studio.state.world.is_none());
+    ex(&mut e, &mut s, "w")?;
+    let stored = Scene::read(s.root_file(), s.registry(), &Default::default())?;
+    assert_eq!(top(&stored)?, -2.);
+    assert_eq!(stored.voxels()?.voxel(voxel), jade);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

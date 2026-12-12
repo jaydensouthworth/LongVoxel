@@ -578,6 +578,7 @@ impl Editor {
         let awaiting_pose = live.is_none() && matches!(
             selected.geometry, Some(super::Geometry::Animated | super::Geometry::Mesh | super::Geometry::Formation));
         let component_view = selected.bounds.is_none() && !awaiting_pose;
+        self.close_world();
         self.selected = Some(selected);
         self.close_browser();
         if component_view && !self.docked() {

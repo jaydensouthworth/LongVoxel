@@ -132,7 +132,15 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("{}.scene.ron", scene.name()));
-            let prefix = if available > 270. { "~/scenes/" } else { "~/" };
+            let folder = scene
+                .root_file()
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|p| format!(".../{}/", p.to_string_lossy()));
+            let prefix = folder
+                .as_deref()
+                .filter(|s| ui.width(Mono, 15., s) + ui.width(Mono, 15., &file) + 38. < available)
+                .unwrap_or(".../");
             let used = ui.width(Mono, 15., prefix);
             ui.label(166., y, used + 1., Mono, 15., prefix, DIM);
             ui.label(
@@ -439,20 +447,23 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
     };
     ui.center(96., y, 94., Mono, 15., name, c);
     ui.target(192., 0., w - 192., h, Action::Prompt(Prompt::Command));
-    let precision = if state.focus == Focus::Inspector && state.input.is_none() {
-        state
-            .inspector
-            .get(state.inspector.cursor)
-            .filter(|v| v.text.len() > 5)
-            .map(|v| {
-                format!(
-                    "{} = {}    i  Edit    j/k  Move    :  Command",
-                    v.label, v.text
-                )
-            })
-    } else {
-        None
-    };
+    let precision =
+        if state.world.is_some() && state.focus == Focus::Inspector && state.input.is_none() {
+            state.world.as_ref().and_then(|p| p.hint())
+        } else if state.focus == Focus::Inspector && state.input.is_none() {
+            state
+                .inspector
+                .get(state.inspector.cursor)
+                .filter(|v| v.text.len() > 5)
+                .map(|v| {
+                    format!(
+                        "{} = {}    i  Edit    j/k  Move    :  Command",
+                        v.label, v.text
+                    )
+                })
+        } else {
+            None
+        };
     let content = if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"
     } else if state.chord == Some(KeyCode::KeyG) {
@@ -467,7 +478,7 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         "Enter  Apply    Esc  Cancel"
     } else {
         match state.focus {
-            Focus::Tree => "j k  Move    h l  Fold    f  Frame    /  Search    :  Command",
+            Focus::Tree => "j k  Move    h l  Fold    o  World    /  Search    :  Command",
             Focus::Inspector => "j k  Field    i  Edit    Enter  Apply    :  Command",
             Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
             Focus::Viewport if w > 1370. => {

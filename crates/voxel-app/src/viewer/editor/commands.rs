@@ -156,7 +156,7 @@ pub(super) struct History {
 }
 
 impl Editor {
-    pub(super) fn rebuild_import(&mut self, plan: voxel_scene::RebuildPlan) -> Result<()> {
+    pub(super) fn rebuild_world(&mut self, plan: voxel_scene::RebuildPlan) -> Result<()> {
         self.rebuild(Operation::Edit, plan)
     }
 

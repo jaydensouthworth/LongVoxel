@@ -64,6 +64,12 @@ impl Brush {
     pub(in crate::viewer::editor) fn layer_name(&self) -> &str {
         self.layers.get(self.layer).map_or("", String::as_str)
     }
+    pub(in crate::viewer::editor) fn choose_layer(&mut self, name: &str) -> Result<()> {
+        self.layer = self.layers.iter().position(|n| n == name).context("Unknown voxel layer")?;
+        self.invalidate();
+        Ok(())
+    }
+
     pub(super) fn choose_material(&mut self, name: &str) -> Result<()> {
         self.material = self
             .materials
