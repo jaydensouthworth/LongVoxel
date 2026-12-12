@@ -73,6 +73,10 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Placement(f) => (
+                Focus::Inspector,
+                Input::new(p, self.placement_value(f)?, true),
+            ),
             Prompt::Material(f) => (
                 Focus::Inspector,
                 self.studio
@@ -179,6 +183,7 @@ impl Editor {
                         self.studio.state.line.remember(&input.line.text);
                         return Ok(request);
                     }
+                    Prompt::Placement(f) => self.placement_set(f, &input.line.text)?,
                     Prompt::Material(f) => {
                         self.studio
                             .state
@@ -340,6 +345,7 @@ impl Editor {
             Action::MenuRow(i) => return self.choose_menu(scene, live, i),
             Action::MenuDismiss => self.dismiss_menu(),
             Action::Caret(_) | Action::MenuInside => {}
+            Action::Placement(op) => return self.placement_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
             Action::Property(op) => return self.control(scene, op),
             Action::Grid => self.set_grid("")?,
@@ -810,7 +816,11 @@ impl Editor {
         if self.studio.state.material.is_some() {
             return self.material_key(scene, key, mods, repeat).map(Some);
         }
-        if self.drawing_slab() || self.marquee.is_some() || self.studio.state.row_drag.is_some() {
+        if self.drawing_slab()
+            || self.marquee.is_some()
+            || self.studio.state.row_drag.is_some()
+            || self.studio.state.asset_drag.is_some()
+        {
             if key == Escape {
                 self.cancel_drag();
             }
@@ -862,6 +872,12 @@ impl Editor {
         let shift = mods.shift_key();
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
+        if let Some(action) = self.placement_key(key, mods) {
+            if repeat && !matches!(key, PageUp | PageDown) {
+                return Ok(handle);
+            }
+            return self.perform(scene, live, action).map(Some);
+        }
         if let Some(tab) = menu::Tab::shortcut(key, mods) {
             if !repeat {
                 self.show_menu(tab, None);
@@ -1299,10 +1315,13 @@ impl Editor {
         if state
             .input
             .as_ref()
-            .is_some_and(|i| matches!(i.prompt, Prompt::Material(_)))
+            .is_some_and(|i| matches!(i.prompt, Prompt::Material(_) | Prompt::Placement(_)))
             && !matches!(
                 self.studio.action(p),
-                Some(Action::Material(material::Control::Close))
+                Some(
+                    Action::Material(material::Control::Close)
+                        | Action::Placement(place::Control::Cancel)
+                )
             )
         {
             self.edit_input(scene, live, KeyCode::Enter, None, Mods::empty())?;
@@ -1338,6 +1357,11 @@ impl Editor {
             return Ok(None);
         }
         if let Some(action) = self.studio.action(p).cloned() {
+            if let Action::Asset(_) = action {
+                let result = self.perform(scene, live, action)?;
+                self.begin_asset_drag(p);
+                return Ok(Some(result));
+            }
             if let Action::Entity(id) = action {
                 if mods.intersects(Mods::CONTROL | Mods::SHIFT) && scene.row_of(id).is_some() {
                     self.cancel_drag();
@@ -1405,6 +1429,14 @@ impl Editor {
             if d.motion(state.layout, p) {
                 state.repaint |= INSPECTOR;
                 return;
+            }
+        }
+        if let Some(drag) = &mut state.asset_drag {
+            if !drag.moving
+                && (p[0] - drag.start[0]).hypot(p[1] - drag.start[1]) > 5. * state.layout.scale
+            {
+                drag.moving = true;
+                state.dirty = true;
             }
         }
         if let Some(row) = &mut state.row_drag {

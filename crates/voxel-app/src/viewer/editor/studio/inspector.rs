@@ -4,7 +4,7 @@ use super::{
     Action, Focus, Prompt, State,
 };
 use anyhow::{ensure, Context, Result};
-use glam::{EulerRot, Quat};
+use glam::EulerRot;
 use std::collections::HashSet;
 use voxel_scene::{
     file::{raw, raw_of},
@@ -348,18 +348,7 @@ impl Inspector {
                 let mut a = angles(pose()?.rot);
                 a[*i] = parse()? as f32;
                 ensure!(a[*i].is_finite(), "Rotation out of range");
-                let [yaw, pitch, roll] = a;
-                let r = if roll == 0. {
-                    Rot::YawPitch(yaw, pitch)
-                } else {
-                    let q = Quat::from_euler(
-                        EulerRot::YZX,
-                        -yaw.to_radians(),
-                        pitch.to_radians(),
-                        roll.to_radians(),
-                    );
-                    Rot::Quat(q.x, q.y, q.z, q.w)
-                };
+                let r = super::super::assets::rotation(a);
                 set("Transform", "rot", raw_of(&r)?)
             }
             Property::Scale => {

@@ -546,7 +546,7 @@ impl Editor {
 
     pub fn cancel_drag(&mut self) -> bool {
         self.releasing_drag = false;
-        if self.marquee.take().is_some() || self.cancel_row_drag() { return true; }
+        if self.marquee.take().is_some() || self.cancel_row_drag() || self.cancel_asset_drag() { return true; }
         if self.brush.as_mut().is_some_and(|b| b.cancel_slab()) {
             self.status(None);
             return true;

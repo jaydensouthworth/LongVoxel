@@ -1,5 +1,7 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
+mod placement;
+pub(super) use placement::{rotation, Placement, Snap};
 pub(super) use import::Import;
 use super::{
     area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, ACCENT, WIDTH,
@@ -43,6 +45,7 @@ pub(super) struct Palette {
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
     template: bool,
+    pub(super) placement: Placement,
     revision: Option<std::path::PathBuf>,
     layers: Vec<String>,
     layer: usize,
@@ -88,6 +91,7 @@ impl Palette {
             members: vec![],
             chosen: None,
             template: false,
+            placement: Placement::default(),
             revision: None,
             layers,
             layer,
@@ -255,41 +259,13 @@ impl Palette {
         let Some(hit) = super::brush::visible_surface(scene, live, camera.pos, dir, plane)? else {
             return Ok(None);
         };
-        Ok(Preview::on_surface(
+        Ok(self.placement.on_surface(
             *grid,
             scene.frame().voxel_m,
             camera.pos + dir * hit.distance_m,
             dir,
             hit,
         ))
-    }
-}
-
-impl Preview {
-    fn on_surface(
-        grid: PrefabGrid,
-        voxel: f64,
-        position: DVec3,
-        dir: DVec3,
-        hit: voxel_engine::ray::VoxelHit<()>,
-    ) -> Option<Self> {
-        let a = super::brush::entry_face(hit.entry_normal, dir)?;
-        let point = position / voxel;
-        let size = DVec3::from_array(grid.size.map(f64::from));
-        let mut corner = (point - size * 0.5 + DVec3::splat(0.5)).floor();
-        corner[a] = hit.voxel[a] as f64
-            + if hit.entry_normal[a] > 0 {
-                1.
-            } else {
-                -size[a]
-            };
-        Some(Preview {
-            at: (corner + DVec3::from(grid.pivot)) * voxel,
-            bounds: Bounds {
-                lo: (corner * voxel).into(),
-                hi: ((corner + size) * voxel).into(),
-            },
-        })
     }
 }
 
@@ -371,6 +347,7 @@ impl Editor {
             return false;
         }
         self.status(None);
+        self.invalidate_asset_inspector();
         true
     }
     pub fn scroll_assets(&mut self, lines: isize) {
@@ -571,15 +548,26 @@ impl Editor {
             return Ok(Some(false));
         }
         if p.import.is_some() || (p.layers.is_empty() && !self.docked()) { return Ok(Some(false)); }
-        let Some((model, _)) = &p.chosen else {
-            return Ok(Some(false));
-        };
+        if !p.placing() { return Ok(Some(false)); }
         let Some(preview) = p.pose(scene, live, camera, view, cursor, plane)? else {
             return Ok(Some(false));
         };
-        let transform = Transform { at: preview.at.into(), ..Default::default() };
+        self.commit_placement(scene, preview.at, None)?;
+        Ok(Some(true))
+    }
+
+    pub(super) fn commit_placement(
+        &mut self,
+        scene: &mut Scene,
+        at: DVec3,
+        parent: Option<voxel_scene::Id>,
+    ) -> Result<()> {
+        let p = self.palette.as_ref().context("Choose a model")?;
+        let settings = p.placement;
+        let (model, _) = p.chosen.as_ref().context("Choose a model")?;
+        let transform = Transform { at: at.into(), rot: rotation(settings.angles), scale: settings.scale };
         let (change, id) = if p.template {
-            scene.instantiate(model, None, transform)?
+            scene.instantiate(model, parent, transform)?
         } else {
             let (layer, define) = match p.layers.get(p.layer) {
                 Some(layer) => (layer.clone(), None),
@@ -589,8 +577,9 @@ impl Editor {
                 }
             };
             let text = IdText::mint();
-            let record = Record::new(&text.0, model).with(&transform)?
+            let mut record = Record::new(&text.0, model).with(&transform)?
                 .with(&Placed { model: model.clone(), layer })?;
+            record.parent = parent.map(|id| scene.id_text(id).cloned().context("Missing parent")).transpose()?;
             let add = Change::Add(record);
             let change = match define {
                 Some(layer) => Change::Group(vec![layer, add]),
@@ -599,9 +588,18 @@ impl Editor {
             (change, text.id()?)
         };
         self.apply_and_select(scene, change, Some(id))?;
-        self.palette = None;
-        self.status(None);
-        Ok(Some(true))
+        if settings.repeat {
+            let layers = Palette::open(scene)?.layers;
+            if let Some(p) = &mut self.palette {
+                p.layers = layers;
+                p.clear_query();
+            }
+            self.status(Some("Click to place another   Esc  Finish".into()));
+        } else {
+            self.palette = None;
+            self.status(None);
+        }
+        Ok(())
     }
 
     pub(super) fn refresh_asset_layers(&mut self, scene: &Scene) -> Result<()> {
@@ -802,7 +800,7 @@ mod tests {
                     entry_normal: normal,
                     value: (),
                 };
-                let p = Preview::on_surface(grid, voxel, point * voxel, dir, hit).unwrap();
+                let p = Placement::default().on_surface(grid, voxel, point * voxel, dir, hit).unwrap();
                 let face = if sign > 0 {
                     p.bounds.lo[a]
                 } else {
@@ -816,14 +814,14 @@ mod tests {
                 let mut tied = hit;
                 tied.entry_normal[(a + 1) % 3] = 1;
                 assert_eq!(
-                    Preview::on_surface(grid, voxel, point * voxel, dir, tied)
+                    Placement::default().on_surface(grid, voxel, point * voxel, dir, tied)
                         .unwrap()
                         .bounds,
                     p.bounds
                 );
                 let mut inside = hit;
                 inside.entry_normal = [0; 3];
-                assert!(Preview::on_surface(grid, voxel, point * voxel, dir, inside).is_none());
+                assert!(Placement::default().on_surface(grid, voxel, point * voxel, dir, inside).is_none());
             }
         }
     }

@@ -632,6 +632,7 @@ impl Editor {
             || self.marquee.is_some()
             || self.drawing_slab()
             || self.studio.state.row_drag.is_some()
+            || self.studio.state.asset_drag.is_some()
             || self.studio.state.resize.is_some()
         {
             return Ok(None);

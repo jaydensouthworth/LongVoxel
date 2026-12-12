@@ -453,8 +453,9 @@ impl Editor {
             return;
         }
         if let Some(palette) = &self.palette {
-            if let Some(bounds) = palette.bounds() {
-                wire_box(list, &overlay, bounds, scale, [103, 245, 209, 255], true);
+            if let Some((b, t)) = palette.oriented_box(scene.frame().voxel_m) {
+                group_box(list, &overlay, b, t, scale * 2.5, [10,25,29,150]);
+                group_box(list, &overlay, b, t, scale * 1.25, [103,245,209,242]);
             }
             return;
         }

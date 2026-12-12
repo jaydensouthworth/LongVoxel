@@ -49,6 +49,23 @@ for a named sound, `Choices` for RON literals, `Number` for a unit,
 step and drag limits, and `Color` or `OptionalColor` for linear RGB.
 The component reader still validates saved values.
 
+## Placing assets
+
+Click a model or linked prefab to arm it, or drag a tile straight onto a
+surface. Releasing a drag over a hierarchy row creates a child at the
+parent's local origin. A release over a panel background cancels.
+Dragging a material into the viewport stamps the current brush. A slab
+still takes a second drag on the surface to define its extent.
+
+The placement inspector edits the next instance, including pitch and roll.
+The orientation, scale and pivot determine which face touches the ground.
+**R** turns by 90°, **Shift+R** reverses, **Y** enters a yaw in degrees.
+**[ ]** halve or double the scale. **Page Up/Down** change the offset
+along the hit normal in single voxels. **S** cycles between voxel snapping,
+metre snapping and free placement. **L** cycles manual layers for a model.
+**T** keeps the asset armed after a click. Every placement gets its own
+undo entry. **Esc** finishes without creating another instance.
+
 ## Selecting branches
 
 Counts apply to the visible list. **3j** moves down three rows, **4G** or

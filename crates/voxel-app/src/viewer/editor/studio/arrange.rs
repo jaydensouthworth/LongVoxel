@@ -116,6 +116,9 @@ impl Editor {
             return self.release_scrub(scene);
         }
         self.dock_release();
+        if let Some(drag) = self.studio.state.asset_drag.take() {
+            return self.end_asset_drag(scene, live, drag);
+        }
         if let Some(drag) = self.studio.state.row_drag.take() {
             self.studio.state.dirty = true;
             if !drag.moving {

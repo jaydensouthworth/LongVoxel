@@ -1223,3 +1223,104 @@ fn click_drag_and_replace_text_do_not_reopen_the_field_or_commit_until_enter() -
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn dragging_from_assets_is_one_transaction_with_custom_orientation_and_repeat() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    let cam = Camera {
+        pos: [15., 14., 20.].into(),
+        yaw: 0.,
+        pitch: -1.3,
+        fov_y: 60f32.to_radians(),
+    };
+    let e = &mut e;
+    let s = &mut s;
+    let before = s.stage().entities().len();
+    let down = |e: &mut Editor, s: &mut Scene| -> Result<()> {
+        e.paint_docks(s, &cam);
+        e.move_pointer([345., 870.]);
+        assert!(matches!(
+            e.studio.action(e.cursor.unwrap()),
+            Some(Action::Asset(0))
+        ));
+        assert_eq!(
+            e.dock_pointer(s, None, Mods::empty())?,
+            Some(Request::Handled)
+        );
+        Ok(())
+    };
+    let drag = |e: &mut Editor, p| {
+        e.dock_motion(p);
+        e.move_pointer(p);
+    };
+    down(e, s)?;
+    drag(e, [795., 597.]);
+    keys(e, s, &[Escape])?;
+    assert!(!e.pointer_up(s, None)?);
+    assert_eq!(e.history_depth(), (0, 0));
+    down(e, s)?;
+    drag(e, [795., 597.]);
+    // Test a press and release before the next presentation.
+    assert!(e.pointer_up(s, None)?);
+    assert_eq!(e.history_depth(), (1, 0));
+    assert_eq!(s.stage().entities().len(), before + 1);
+    keys(e, s, &[KeyU])?;
+    down(e, s)?;
+    assert!(!e.pointer_up(s, None)?);
+    keys(e, s, &[KeyY])?;
+    enter(e, s, "31.5")?;
+    keys(e, s, &[BracketRight, KeyT, KeyS, KeyS, PageUp])?;
+    for p in [[700., 693.], [921., 550.]] {
+        e.move_pointer(p);
+        e.update_scale(1.);
+        let view = e.studio.state.layout.displayed();
+        e.update_asset_preview(s, None, &cam, view)?;
+        let (_, pose) = e
+            .palette
+            .as_ref()
+            .unwrap()
+            .oriented_box(s.frame().voxel_m)
+            .unwrap();
+        assert_eq!(e.asset_click(s, None, &cam, view)?, Some(true));
+        let t = s.typed::<Transform>(e.selected_id().unwrap()).unwrap();
+        assert_eq!(t.at, pose.translation.to_array());
+        assert_eq!(t.rot.yaw_pitch().0, 31.5);
+        assert_eq!(t.scale, 2.);
+        assert!(e.palette.is_some());
+    }
+    assert_eq!(e.history_depth(), (2, 0));
+    keys(e, s, &[Escape, KeyU, KeyU])?;
+    assert_eq!(s.stage().entities().len(), before);
+    down(e, s)?;
+    let p = (125..550)
+        .map(|y| [70., y as f64])
+        .find(
+            |p| matches!(e.studio.action(*p),Some(Action::Entity(id)) if Some(*id)==s.id("first")),
+        )
+        .context("first row must be visible")?;
+    drag(e, p);
+    assert!(e.pointer_up(s, None)?);
+    let entity = &s.stage().entities()[s.row_of(e.selected_id().unwrap()).unwrap()];
+    assert_eq!(entity.parent.as_ref().unwrap().0, "first");
+    assert_eq!(
+        s.typed::<Transform>(e.selected_id().unwrap()).unwrap().at,
+        [0.; 3]
+    );
+    assert_eq!(e.history_depth(), (1, 0));
+    Ok(())
+}

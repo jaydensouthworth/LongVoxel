@@ -433,6 +433,8 @@ pub(super) fn status(
         }
     } else if state.input.is_some() {
         ("INSERT", GOLD)
+    } else if state.asset_drag.as_ref().is_some_and(|d| d.moving) {
+        ("DROP", ACCENT)
     } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
         ("PARENT", GOLD)
     } else if group.visual {
@@ -496,6 +498,12 @@ pub(super) fn status(
         "^W  h j k l  Choose panel"
     } else if state.chord == Some(KeyCode::KeyG) {
         "g  Top"
+    } else if let Some(d) = state.asset_drag.as_ref().filter(|d| d.moving) {
+        if d.paint {
+            "Release over the scene to paint   Esc  Cancel"
+        } else {
+            "Release over a surface or a parent row    Esc  Cancel"
+        }
     } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
         "Drop onto a parent or the scene root    Esc  Cancel"
     } else if let Some(n) = notice {

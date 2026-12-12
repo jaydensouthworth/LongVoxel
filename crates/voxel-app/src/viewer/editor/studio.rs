@@ -16,6 +16,7 @@ mod layout;
 mod material;
 mod menu;
 mod motions;
+mod place;
 mod thumbnail;
 mod tree;
 #[cfg(test)]
@@ -55,6 +56,7 @@ enum Prompt {
     Value(usize),
     Parameter(usize),
     Material(material::Field),
+    Placement(place::Field),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -75,6 +77,7 @@ enum Action {
     Clear(Prompt),
     Brush(ToolAction),
     Material(material::Control),
+    Placement(place::Control),
     Property(controls::Control),
     SizePrompt,
     Complete(usize),
@@ -132,6 +135,7 @@ struct State {
     hover: Option<Action>,
     tree: tree::Tree,
     row_drag: Option<arrange::RowDrag>,
+    asset_drag: Option<place::Drag>,
     inspector: inspector::Inspector,
     control: Option<controls::Panel>,
     scrub: Option<controls::Scrub>,
@@ -354,6 +358,7 @@ impl Editor {
             && !self.drawing_slab()
             && self.studio.state.resize.is_none()
             && self.studio.state.row_drag.is_none()
+            && self.studio.state.asset_drag.is_none()
             && !self.importing()
             && self.browser.is_none()
             && self.pointer_over_viewport()
@@ -461,6 +466,12 @@ impl Editor {
                     } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none())
                     {
                         brush::draw(ui, state, scene, b);
+                    } else if let Some(p) = self
+                        .palette
+                        .as_ref()
+                        .filter(|p| p.placing() && state.playing.is_none())
+                    {
+                        place::draw(ui, state, p, scene);
                     } else if let Some(panel) = &state.world {
                         world::draw(ui, state, scene, panel)
                     } else {
