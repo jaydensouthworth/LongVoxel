@@ -16,6 +16,9 @@ const uint LC_SLOTS_LOG2 = 24u;
 const uint LC_BUCKET_MASK = (1u << (LC_SLOTS_LOG2 - 2u)) - 1u;
 // value was copied from the coarser texel this surface used a moment ago
 const uint LC_SEEDED = 1u << 24;
+// Bits 26..31 hold one plus the new sun sample count while the
+// direction changes gradually. Keep sky and local lighting converged.
+const uint LC_RELIGHT = 1u << 26;
 // stamps advance every 8 frames; entries unused this long may be evicted
 const uint LC_STALE = 96u;
 
@@ -115,10 +118,16 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
 uvec2 lcTouch(uint slot) {
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
-    if (((v.y >> 8) & 0xFFFFu) != stamp) {
-        v.y = (v.y & 0xFF0000FFu) | (stamp << 8);
-        LC_Y(slot) = v.y;
+    uint y = (v.y & 0xFF0000FFu) | (stamp << 8);
+    // If the previous visit could predate this sun, include the texel
+    // in the refinement lottery. The comparison includes the whole
+    // eight-frame tick containing the last change. The flag persists
+    // even if this frame has no room in its queue for that texel.
+    if (pc.phase.w > 0. && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= uint(pc.phase.w)) {
+        y = (y & 0x01FFFFFFu) | LC_RELIGHT;
     }
+    if (y != v.y) LC_Y(slot) = y;
+    v.y = y;
     return v;
 }
 

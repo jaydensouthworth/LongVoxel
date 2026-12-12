@@ -42,6 +42,7 @@ pub struct FrameParams {
     /// x = relative Rayleigh density at the eye, y = haze scale height (m),
     /// z = haze extinction at the eye (1/m), w = experiment knob
     pub atmo: [f32; 4],
+    /// Sky irradiance. w = minimum fresh sample share after a sky edit.
     pub amb_up: [f32; 4],
     pub amb_side: [f32; 4],
     pub amb_down: [f32; 4],
@@ -118,7 +119,7 @@ pub struct FrameParams {
     /// x = the tremble of a blade held over by the wind, past what `wind`
     /// has (turns: svo.glsl `leanAt`); y, z = the two waves a front of
     /// swash is bent by, at the detailed tree's corner (radians:
-    /// particle.vert)
+    /// particle.vert). w = ticks since a gradual sun change, plus one.
     pub phase: [f32; 4],
     /// Local-light BVH node count, cache generation, emissive-material flag.
     pub local_lights: [u32; 4],

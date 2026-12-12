@@ -758,6 +758,7 @@ void main() {
                 }
             }
             float want = lcCoarseWant();
+            if (v.y >= LC_RELIGHT) want = 300.;
             if (((pix.x * 7u + pix.y * 13u + uint(pc.misc.x)) & 1023u) == 0u) want = 300.0;
             if (float(cnt) >= want) {
                 if (!usesLocalIrradiance()) {

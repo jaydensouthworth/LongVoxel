@@ -425,6 +425,20 @@ fn continuous_sun_changes_cannot_exhaust_the_shadow_cache() -> Result<()> {
             results.push(total * 4. / f64::from(HEIGHT * WIDTH));
         }
     }
+    // Sweep the shadow edge across the same pixels and back in small
+    // steps. The camera stays still. A cache that just keeps the initial
+    // samples would pass the occluded turn above.
+    let mut sweep = Vec::new();
+    renderer.inner.light_budget = 16_384;
+    for i in 0..=400i32 {
+        let x = 0.3 + (200 - i).unsigned_abs() as f32 * 0.0035;
+        env.sun_dir = glam::Vec3::new(x, 1., env.sun_dir.z / env.sun_dir.y).normalize();
+        renderer.inner.set_environment(env);
+        renderer.render(&mut gpu, &setup)?;
+        if matches!(i, 0 | 185 | 200 | 385 | 400) {
+            sweep.push(patch(&renderer.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2)[0]);
+        }
+    }
     // A large jump must also update the same faces after a camera cut.
     renderer.inner.discard_camera_history();
     env.sun_dir = glam::Vec3::new(-1., 1., 0.).normalize();
@@ -436,10 +450,16 @@ fn continuous_sun_changes_cannot_exhaust_the_shadow_cache() -> Result<()> {
     renderer.destroy(&mut gpu);
     world.destroy(&mut gpu);
     std::fs::remove_dir_all(cache)?;
-    eprintln!("sun visibility during turn {results:?}, opposite direction {exposed:?}");
+    eprintln!(
+        "sun visibility during turn {results:?}, sweep {sweep:?}, opposite direction {exposed:?}"
+    );
     assert!(
         results.iter().all(|&v| v < 8.),
         "lost a shadow during continuous sun motion: {results:?}"
+    );
+    assert!(
+        sweep[0] < 8. && sweep[1] > 240. && sweep[2] > 240. && sweep[3] < 15. && sweep[4] < 15.,
+        "shadow failed to follow the moving sun at a reduced light budget: {sweep:?}"
     );
     assert!(
         exposed[0] > 247.,

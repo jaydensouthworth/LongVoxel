@@ -144,6 +144,29 @@ void main() {
         }
     }
 
+    uvec2 v = lcValue(r.slot);
+    uint cnt = v.y & 0xFFu;
+    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
+    float sunAvg = float(v.x & 0xFFFFu);
+    bool relighting = v.y >= LC_RELIGHT;
+    if (relighting) {
+        // Follow a moving disc without restarting the sky or a lamp.
+        // Once it rests, accumulate an unbiased estimate at the final
+        // angle. A settled texel needs only the sun ray above.
+        uint sampleNumber = v.y >> 26;
+        float gain = pc.phase.w == 1. ? 0.5 : 1. / float(sampleNumber);
+        sunAvg += (sunVis * 65535. - sunAvg) * gain;
+        if (pc.phase.w != 1.) {
+            v.y = (v.y & (LC_RELIGHT - 1u)) |
+                (float(sampleNumber) >= want ? 0u : (sampleNumber + 1u) << 26);
+        }
+        if (float(cnt) >= want) {
+            LC_X(r.slot) = (v.x & 0xFFFF0000u) | uint(clamp(sunAvg, 0., 65535.) + 0.5);
+            LC_Y(r.slot) = v.y;
+            return;
+        }
+    }
+
     // sky: cosine-weighted direction, reach grows with the texel so far
     // terrain gets valley-scale occlusion from the same query
     float a = rand01(rng) * 6.2831853;
@@ -157,13 +180,9 @@ void main() {
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
     float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
 
-    uvec2 v = lcValue(r.slot);
-    uint cnt = v.y & 0xFFu;
-    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
     // an inherited value counts as two samples, then fades as real ones arrive
     float prior = (v.y & LC_SEEDED) != 0u ? 2.0 : 0.0;
     float w = 1.0 / (min(float(cnt), want - 1.0) + prior + 1.0);
-    float sunAvg = float(v.x & 0xFFFFu);
     float skyAvg = float(v.x >> 16);
     // A texel that had all its samples, and is asked about again
     // (trace.comp: one hit in 1024): if two such samples running say
@@ -204,7 +223,7 @@ void main() {
         }
         LC_LOCAL(r.slot) = localPack(incoming);
     }
-    sunAvg += (sunVis * 65535.0 - sunAvg) * w;
+    if (!relighting) sunAvg += (sunVis * 65535.0 - sunAvg) * w;
     skyAvg += (skyVis * 65535.0 - skyAvg) * w;
     v.x = uint(clamp(sunAvg, 0.0, 65535.0) + 0.5)
         | (uint(clamp(skyAvg, 0.0, 65535.0) + 0.5) << 16);

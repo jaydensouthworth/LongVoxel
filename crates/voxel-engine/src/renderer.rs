@@ -308,6 +308,11 @@ pub struct TraceRenderer {
     emission_cache: Option<Buffer>,
     local_tree: crate::local_light::LightTree,
     local_generation: u32,
+    /// Last frame that changed only the direction of the sun by a
+    /// fraction of the apparent disc. Converged sky samples stay useful.
+    sun_changed: Option<u64>,
+    /// Temporal resolve must also respond to changes under a still camera.
+    environment_changed: Option<u64>,
     emissive_materials: bool,
     transparent_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
@@ -932,6 +937,8 @@ impl TraceRenderer {
                 emission_cache: None,
                 local_tree: Default::default(),
                 local_generation: 0,
+                sun_changed: None,
+                environment_changed: None,
                 emissive_materials: false,
                 transparent_materials: false,
                 local_uploaded: [None; 2],
@@ -1151,8 +1158,14 @@ impl TraceRenderer {
 
     pub fn set_environment(&mut self, env: Environment) {
         if self.env != env && self.initialized {
-            if self.env.sun_dir != env.sun_dir || self.env.sun_radius != env.sun_radius {
+            self.environment_changed = Some(self.frame_index);
+            if self.env.sun_radius != env.sun_radius
+                || self.env.sun_dir.distance_squared(env.sun_dir) > (0.5 * env.sun_radius).powi(2)
+            {
                 self.local_generation = self.local_generation.wrapping_add(1).max(1);
+                self.sun_changed = None;
+            } else if self.env.sun_dir != env.sun_dir {
+                self.sun_changed = Some(self.frame_index);
             }
             self.note_world_changed();
         }
@@ -1192,6 +1205,7 @@ impl TraceRenderer {
     /// its own sun. Changes before that frame coalesce without a GPU wait.
     pub fn set_effects(&mut self, _gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
         if self.cloud_bake.set(&effects.clouds) {
+            if self.initialized { self.environment_changed = Some(self.frame_index); }
             self.note_world_changed();
         }
         self.clouds = effects.cloud_params();
@@ -1522,6 +1536,15 @@ impl TraceRenderer {
         self.seen_corners = [self.corners; 2];
     }
 
+    fn environment_response(&self, setup: &FrameSetup) -> f32 {
+        let Some(at) = self.environment_changed else { return 0.; };
+        let interval = 1 << self.trace_mode(setup);
+        // React for at least four visits to every pixel. Match the
+        // history weight of a moving view, capped to keep fine detail.
+        if self.frame_index - at >= (4 * interval).max(16) { return 0.; }
+        if interval == 1 { 0.2 } else { 0.36 }
+    }
+
     fn frame_params(&self, setup: &FrameSetup, ts: bool, cam: [[f32; 4]; 4], prev: [[f32; 4]; 4], near_vox: [i64; 3]) -> FrameParams {
         let near_m = DVec3::from(near_vox.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
         let far_scale = self.world.far[2].max(1.0) as f64;
@@ -1625,7 +1648,9 @@ impl TraceRenderer {
                 (wave[2] - 5.0 * wave[0]).rem_euclid(1.0) as f32,
                 swash[0] as f32,
                 swash[1] as f32,
-                0.0,
+                // One-based age in light-cache ticks. Zero until the first
+                // small change. Age beyond the eviction window is equivalent.
+                self.sun_changed.map_or(0., |at| (1 + (self.frame_index - at) / 8).min(97) as f32),
             ],
             atmo: [
                 sky.air_density,
@@ -1633,7 +1658,7 @@ impl TraceRenderer {
                 sky.haze_extinction,
                 experiment_knob(),
             ],
-            amb_up: sky.amb_up.extend(0.0).to_array(),
+            amb_up: sky.amb_up.extend(self.environment_response(setup)).to_array(),
             amb_side: sky.amb_side.extend(0.0).to_array(),
             amb_down: sky.amb_down.extend(0.0).to_array(),
             light: [

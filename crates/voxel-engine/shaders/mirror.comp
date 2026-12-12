@@ -244,6 +244,7 @@ void main() {
         }
         if (cnt > 0u || seeded) light = v.x;
         float want = volumetric ? pc.light.z : lcCoarseWant();
+        if (v.y >= LC_RELIGHT) want = 300.;
         if (float(cnt) < want) {
             float cover = max((s / F) * (s / F) * exp2(-float(traceMode())), 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x51EDu);

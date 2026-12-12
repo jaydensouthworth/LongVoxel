@@ -439,7 +439,9 @@ void main() {
             // 0.88, which kept more of a history that every resampling
             // had worn; lower still and single samples start to show)
             float moving = min(1.0 - pow(0.80, interval), FRESH_MOST);
-            float aMin = mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0));
+            // A rotating sun moves shadows across a still view. Blending
+            // 4% of each fresh sample can lag by 400 frames at 1/16.
+            float aMin = max(pc.ambUp.w, mix(0.04, moving, clamp(motion * 4.0 * interval, 0.0, 1.0)));
             // (Tried, while the gases were laid over the samples
             // themselves: what was seen through gas taking a third of
             // each sample at the least, however still the camera stood -

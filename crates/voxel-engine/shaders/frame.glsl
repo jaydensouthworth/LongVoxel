@@ -21,7 +21,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
     vec4 atmo;        // x = relative Rayleigh density at the eye, y = haze scale height (m), z = haze extinction at the eye (1/m), w = experiment knob
-    vec4 ambUp;       // sky irradiance on an up-facing surface
+    vec4 ambUp;       // sky irradiance on an up-facing surface, w = environment response
     vec4 ambSide;     // ... on a vertical surface
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
@@ -53,7 +53,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 driftK[2];  // ... and x, y = what to add to those lattices' hashes
     vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
     uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
-    vec4 phase;       // x = the tremble of a blade the wind holds over, past what `wind` has (turns: svo.glsl); y, z = the swash's two waves at the corner (radians: particle.vert)
+    vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
     uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
 } pc;

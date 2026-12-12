@@ -597,6 +597,7 @@ void main() {
             }
         }
         float want = nearTexel ? pc.light.z : lcCoarseWant();
+        if (v.y >= LC_RELIGHT) want = 300.;
         // (One hit in 1024 takes its texel as wanting a sample however
         // many it has: a texel is lit once and kept, and what has since
         // changed between it and the sun - a tree felled, a pit dug -

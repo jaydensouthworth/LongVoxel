@@ -1,7 +1,8 @@
 // One 64-byte std430 bucket. A single aligned read fetches all four
 // fingerprints. Values and local irradiance share their cache line.
 // x = sun and sky visibility, UNORM16 each. y = sample count (low 8),
-// last-used stamp (next 16) and a coarse-value seed flag (bit 24).
+// last-used stamp (next 16), seed and recheck flags (bits 24/25)
+// and a gradual sun change's refinement counter (bits 26..31).
 struct LightBucket {
     uvec4 key;
     uvec2 value[4];
