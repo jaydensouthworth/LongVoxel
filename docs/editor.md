@@ -17,7 +17,7 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 
 | Work | Keys and pointer |
 |---|---|
-| Switch panels | **Ctrl+1** hierarchy, **Ctrl+2** viewport, **Ctrl+3** inspector, **Ctrl+4** assets. **Ctrl+W** then **h k l j** goes left, up, right or down. **Shift+Space** maximizes the scene. Drag a divider to resize. `:layout` restores the default. |
+| Switch panels | **Tab** and **Shift+Tab** cycle panels outside text fields and tools. **Ctrl+1** hierarchy, **Ctrl+2** viewport, **Ctrl+3** inspector, **Ctrl+4** assets. **Ctrl+W** then **h k l j** goes left, up, right or down. **Shift+Space** maximizes the scene. Drag a divider to resize. `:layout` restores the default. |
 | Menus | **F10** opens the title menus. Move with **h j k l**, press **Enter** to run, **Esc** to close. **Alt+F/E/C/V/A** opens File, Edit, Create, View or Assets. Right-click a hierarchy item, field or asset for its actions. **Shift+F10** targets the focused panel. |
 | Browse | **j k** move, **h l** fold or unfold, **gg** first, **G** last. **/** filters entities or assets. **Enter** opens the result. **Esc** leaves the field. |
 | Run commands | **:** or **Ctrl+P**, then type a few letters. Cycle with **Tab**, **Shift+Tab** or **Ctrl+N/P**. Up and Down recall commands. **Enter** runs one. **Ctrl+U** clears back to the start, **Ctrl+W** deletes the preceding word. |
@@ -25,7 +25,7 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Viewport | Hold right mouse to fly with **WASD** and **E/Q**, **Shift** fast, **Ctrl** slow. Middle mouse pans, **Shift** + middle orbits, scroll zooms towards the pointer. **F** frames the selection. |
 | Place and edit | Select an asset and click a surface. **I** imports a file and **R** reimports the selected asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
 | Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. The inspector edits the active row. |
-| Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture input, **Esc** to release. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
+| Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture mouse and keyboard input, **Esc** to release. The status line shows who has control. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
 
 ## Inspector controls

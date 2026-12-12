@@ -1929,3 +1929,43 @@ fn source_picker_filters_and_selects_without_starting_an_import() -> Result<()> 
     assert!(!s.has_unsaved_changes());
     Ok(())
 }
+
+#[test]
+fn tab_cycles_panels_without_starting_play_and_preserves_prompt_completion() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &p.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.focus_dock(Focus::Tree);
+    for focus in [
+        Focus::Viewport,
+        Focus::Inspector,
+        Focus::Assets,
+        Focus::Tree,
+    ] {
+        assert_eq!(
+            e.dock_key(&mut s, None, Tab, None, Mods::empty(), false)?,
+            Some(Request::Handled)
+        );
+        assert_eq!(e.studio.state.focus, focus);
+    }
+    send(&mut e, &mut s, Tab, None, Mods::SHIFT)?;
+    assert_eq!(e.studio.state.focus, Focus::Assets);
+    assert_eq!(
+        e.dock_key(&mut s, None, F5, None, Mods::empty(), false)?,
+        Some(Request::Play)
+    );
+    e.set_playing(Some(false));
+    e.set_play_capture(true);
+    assert!(e.studio.state.play_captured);
+    e.set_playing(Some(true));
+    assert!(!e.studio.state.play_captured);
+    e.set_playing(None);
+    assert!(!e.playing());
+    Ok(())
+}

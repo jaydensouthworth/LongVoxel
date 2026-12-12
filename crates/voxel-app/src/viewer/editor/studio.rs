@@ -178,6 +178,7 @@ struct State {
     quality: Option<TraceRate>,
     // None in Edit, Some(paused) during an in-window playtest.
     playing: Option<bool>,
+    play_captured: bool,
     mesh: PreviewStatus,
     formation: PreviewStatus,
     resize: Option<Split>,
@@ -346,7 +347,15 @@ impl Editor {
         self.studio.state.playing.is_some()
     }
 
+    pub fn set_play_capture(&mut self, captured: bool) {
+        if self.playing() && self.studio.state.play_captured != captured {
+            self.studio.state.play_captured = captured;
+            self.studio.state.repaint |= STATUS;
+        }
+    }
+
     pub fn set_playing(&mut self, playing: Option<bool>) {
+        self.studio.state.play_captured = false;
         self.active = playing.is_none();
         if let Some(panel) = &mut self.studio.state.timeline {
             panel.pause();

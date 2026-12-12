@@ -1002,6 +1002,25 @@ impl Editor {
         if self.drag.is_some() || self.browser.as_ref().is_some_and(|b| b.editing_text()) {
             return Ok(None);
         }
+        // Tab completes active prompts first. In plain editing it never
+        // falls through to the standalone viewer's pause/resume binding.
+        if key == Tab {
+            if !repeat {
+                let order = [
+                    Focus::Tree,
+                    Focus::Viewport,
+                    Focus::Inspector,
+                    Focus::Assets,
+                ];
+                let index = order
+                    .iter()
+                    .position(|&f| f == self.studio.state.focus)
+                    .unwrap();
+                let delta = if mods.shift_key() { order.len() - 1 } else { 1 };
+                self.focus_dock(order[(index + delta) % order.len()]);
+            }
+            return Ok(Some(Request::Handled));
+        }
         // A modifier's own keydown must leave a count or chord alive for
         // the following key (3G, zM). Gameplay still sees the real events.
         if matches!(

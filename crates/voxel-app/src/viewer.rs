@@ -2087,6 +2087,7 @@ impl App {
             }
         }
         self.locked = lock;
+        self.editor.set_play_capture(lock);
     }
 
     fn cleanup(&mut self) {
@@ -2281,6 +2282,11 @@ impl App {
                                 if self.playtest.as_ref().is_some_and(|play| play.paused()) {
                                     return;
                                 }
+                                // The pointer and keyboard belong to the editor until the
+                                // game viewport is captured. Keep display controls available.
+                                if !self.locked && !matches!(code, KeyCode::F2 | KeyCode::F3 | KeyCode::F11) {
+                                    return;
+                                }
                             }
                             if self.editor.active && code == KeyCode::F3 && !self.editor.graphics_open() {
                                 if !event.repeat { self.hud_enabled = !self.hud_enabled; }
@@ -2293,10 +2299,8 @@ impl App {
                                 return;
                             }
                             if code == KeyCode::Tab {
-                                if !event.repeat {
-                                    if self.cfg.edit && self.editor.active {
-                                        self.dock_request(Ok(Some(editor::Request::Play)));
-                                    } else if let Err(e) = self.set_editor(!self.editor.active) {
+                                if !event.repeat && !self.cfg.edit {
+                                    if let Err(e) = self.set_editor(!self.editor.active) {
                                         log::error!("editor: {e:#}");
                                     }
                                 }
