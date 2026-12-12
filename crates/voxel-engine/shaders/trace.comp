@@ -605,7 +605,7 @@ void main() {
         // for good. light.comp begins a texel again if a sample says the
         // opposite of what it holds.)
         if (((pix.x * 7u + pix.y * 13u + uint(pc.misc.x)) & 1023u) == 0u) want = 300.0;
-        if (float(cnt) >= want && !usesLocalIrradiance()) {
+        if (float(cnt) >= want && lcInline(slot)) {
             // nothing more will be asked of the lighting pass for it this
             // frame: the value just read is the one to shade with, and the
             // shade pass is spared reading it again

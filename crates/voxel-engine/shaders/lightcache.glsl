@@ -70,6 +70,13 @@ void lcSeedLocal(uint slot, uint parent) {
     if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[slot] = lcEmission[parent];
 }
 
+// An empty local contribution needs no second trip to this bucket
+// during shading. Keep the full slot for a pending refresh, a nonzero
+// local term, or the view that displays exact sample counts.
+bool lcInline(uint slot) {
+    return pc.misc.w != 5.0 && (!usesLocalIrradiance() || LC_LOCAL(slot) == 0u);
+}
+
 uint lcMatch(uint base, uvec4 keys, uint fp) {
     if (keys.x == fp) return base;
     if (keys.y == fp) return base + 1u;

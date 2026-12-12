@@ -91,7 +91,16 @@ void main() {
         uint face = r.pad & 7u;
         geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
         shading = (r.pad & 8u) == 0u ? nrm : geometric;
-        incoming = sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric);
+        // Several pixels can request the same voxel face. Use the same
+        // receiver on every visit so jitter or workgroup order cannot
+        // move a lamp's contact shadow across the face. The sky, sun and
+        // indirect rays keep sampling the actual surface.
+        vec3 receiver = r.posS.xyz;
+        if (face != 0u && cs == s) {
+            vec3 p = receiver / cs;
+            receiver = mix(floor(p) + 0.5, roundEven(p), abs(geometric)) * cs;
+        }
+        incoming = sampleLocalLights(receiver, shading, geometric, cs, farTree, volumetric);
         if (lampMoved && float(cnt) >= want) {
             // Lamp radiance is deterministic. Replace it in one visit
             // and retain the separately accumulated indirect term.
