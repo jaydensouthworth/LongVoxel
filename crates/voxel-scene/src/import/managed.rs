@@ -30,6 +30,11 @@ pub struct PreparedImport {
 }
 
 impl PreparedImport {
+    /// A staged world owns its new files up to the instant it takes over.
+    pub(crate) fn publish(mut self) {
+        self.relative = None;
+    }
+
     /// For runtime consumers that need to check resource limits before committing.
     pub fn replacement(&self) -> Option<(&str, PrefabGrid)> {
         self.relative.as_ref()?;
@@ -267,7 +272,19 @@ impl Scene {
         self.plan_model_import(&source.source, &source.fallback, Some(name))
     }
 
-    pub fn commit_model_import(&mut self, mut job: PreparedImport) -> Result<ImportedModel> {
+    pub fn commit_model_import(&mut self, job: PreparedImport) -> Result<ImportedModel> {
+        let (mut model, change) = self.import_change(&job)?;
+        if let Some(change) = change {
+            model.undo = Some(self.apply(change)?);
+            job.publish();
+        }
+        Ok(model)
+    }
+
+    pub(crate) fn import_change(
+        &self,
+        job: &PreparedImport,
+    ) -> Result<(ImportedModel, Option<Change>)> {
         let plan = &job.plan;
         ensure!(
             self.import_layer()? == plan.layer,
@@ -286,12 +303,15 @@ impl Scene {
                 "model changed during import"
             );
             if job.relative.is_none() {
-                return Ok(ImportedModel {
-                    name,
-                    path: old.clone(),
-                    grid: job.grid,
-                    undo: None,
-                });
+                return Ok((
+                    ImportedModel {
+                        name,
+                        path: old.clone(),
+                        grid: job.grid,
+                        undo: None,
+                    },
+                    None,
+                ));
             }
         } else {
             ensure!(
@@ -324,13 +344,14 @@ impl Scene {
                 fields: Fields::of(&ModelDef { from })?,
             }
         };
-        let undo = self.apply(change)?;
-        job.relative = None;
-        Ok(ImportedModel {
-            name,
-            path,
-            grid: job.grid,
-            undo: Some(undo),
-        })
+        Ok((
+            ImportedModel {
+                name,
+                path,
+                grid: job.grid,
+                undo: None,
+            },
+            Some(change),
+        ))
     }
 }

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use voxel_ecs::id::Id;
-use voxel_engine::place::{AxisRotation, Composed, ListLayer, Placement, VoxelBox, VoxelModel};
+use voxel_engine::place::{AxisRotation, Composed, FarLayer, ListLayer, Placement, VoxelBox, VoxelModel};
 use voxel_engine::source::VoxelSource;
 
 mod pose;
@@ -104,6 +104,7 @@ enum PickLayer {
 pub(crate) struct Hand {
     pick_order: Vec<PickLayer>,
     pub layers: Vec<Arc<ListLayer>>,
+    pub far_order: Vec<FarLayer>,
     names: Vec<String>,
     assets: Assets,
     // Count live variants so deleting the last instance can release its
@@ -148,6 +149,7 @@ impl Hand {
         let mut hand = Self {
             pick_order: vec![],
             layers: vec![],
+            far_order: vec![],
             names: vec![],
             assets: Default::default(),
             variants: Default::default(),
@@ -164,9 +166,17 @@ impl Hand {
         if first.is_none() && !compatible { return Ok((hand, procedural)); }
         ensure!(compatible, "list placement block {block} must match the base and be a power of four of at least 16 voxels");
         let Some(first) = first else {
+            if let Some(rules) = rules {
+                let count = rows.iter().filter(|(_, l)| matches!(l.is,
+                    LayerIs::Placed { by: PlacementBy::Rule { .. }, .. })).count();
+                for i in 0..count {
+                    hand.far_order.extend(rules.far_layer(i)?);
+                }
+            }
             // Keep one live, initially unnamed list over the last procedural rule.
             // Streamers, physics readers and far projections can retain it before an editor opens.
             let list = Arc::new(ListLayer::new(procedural, block, seed));
+            hand.far_order.push(FarLayer::list(list.clone()));
             hand.layers.push(list.clone());
             hand.unused_slots.push(Vec::new());
             hand.pick_order.push(PickLayer::List(0));
@@ -177,15 +187,20 @@ impl Hand {
         let mut rule = 0;
         for (name, layer) in rows {
             match layer.is {
-                LayerIs::Placed { by: PlacementBy::Rule { .. }, .. } if interleaved => {
-                    let placed = Arc::new(rules.context("missing procedural composition")?.layer_on(rule, live));
-                    live = placed.clone();
-                    hand.pick_order.push(PickLayer::Rule(placed));
+                LayerIs::Placed { by: PlacementBy::Rule { .. }, .. } => {
+                    let rules = rules.context("missing procedural composition")?;
+                    hand.far_order.extend(rules.far_layer(rule)?);
+                    if interleaved {
+                        let placed = Arc::new(rules.layer_on(rule, live));
+                        live = placed.clone();
+                        hand.pick_order.push(PickLayer::Rule(placed));
+                    }
                     rule += 1;
                 }
                 LayerIs::Placed { by: PlacementBy::List, models } => {
                     ensure!(models.is_empty(), "list layer {name:?} gets its models from Placed entities");
                     let list = Arc::new(ListLayer::new(live, block, seed));
+                    hand.far_order.push(FarLayer::list(list.clone()));
                     live = list.clone();
                     hand.pick_order.push(PickLayer::List(hand.layers.len()));
                     hand.layers.push(list);

@@ -101,7 +101,7 @@ struct IndexFile {
 /// The index of a scene's places while the scene is being opened, and
 /// after: the headers it was read with, and which of them were found to
 /// be of other files than the ones there are.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PlaceIndex {
     /// The scene's folder (none: a scene that is no file's has no
     /// index).

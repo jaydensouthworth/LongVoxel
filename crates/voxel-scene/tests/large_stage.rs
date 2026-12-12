@@ -74,6 +74,26 @@ fn edit_and_undo_one_of_many_authored_entities() -> Result<()> {
     let mut scene = Scene::of(stack, &reg, &over)?;
     scene.voxels()?;
     eprintln!("rows={n} open-and-place {:?}", start.elapsed());
+    if let Ok(value) = std::env::var("LV_REBUILD_PLANS") {
+        let trials = value.parse::<usize>()?;
+        assert!(trials > 0);
+        let mut timings = Vec::with_capacity(trials);
+        for _ in 0..trials {
+            let change = Change::Set {
+                target: Target::Def("world".into(), "frame".into()),
+                kind: String::new(),
+                field: "place_seed".into(),
+                value: Some(raw("173")?),
+            };
+            let start = Instant::now();
+            let plan = scene.plan_world_change(change)?;
+            timings.push(start.elapsed());
+            drop(plan);
+        }
+        timings.sort_unstable();
+        eprintln!("rows={n} rebuild-plans={trials} median={:?} p99={:?} max={:?}",
+            timings[trials/2], timings[trials*99/100], timings[trials-1]);
+    }
     let id = format!("post.{:06}", n - 1);
     let start = Instant::now();
     let undo = scene.apply(Change::Set {

@@ -1,0 +1,42 @@
+// One imported arch, arranged in seven procedural rows and placed freely at the entrance.
+(
+    format: 1, name: "arcade", role: Scene,
+    defs: {
+        "world": {"main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1,
+            far: Some((voxel_m: 0.25, depth: 6)))},
+        "material": {
+            "tile": (id: 1, look: Hard(albedo: (0.32, 0.24, 0.18), vary: 0.12, drift: 0.1)),
+            "stone": (id: 2, look: Hard(albedo: (0.82, 0.69, 0.5), vary: 0.1)),
+            "oak": (id: 3, look: Hard(albedo: (0.24, 0.09, 0.04), vary: 0.3)),
+        },
+        "model": { "arch": (from: File("../yard-import/models/arch.lvm")) },
+        "layer": {
+            "ground": (is: Generator(kind: "core:flat", with: (top_m: 8.0, surface: "tile"))),
+            "gallery": (is: Placed(models: ["arch"], by: Rule(kind: "core:array",
+                with: (origin: (416, 128, 416), count: (11, 7), spacing: (16, 32))))),
+            "props": (is: Placed(by: List)),
+            "built": (is: Edits(store: "built.edits")),
+        },
+        "body": {"crate": (shape: Box(6, 6, 6), material: "oak")},
+        "sim": {"physics": ()},
+    },
+    entities: [
+        (id: "sun", parts: {"Sun": (azimuth_deg: 236.0, elevation_deg: 24.0)}),
+        (id: "start", parts: {
+            "Transform": (at: (28.4, 9.19, 22.5), rot: YawPitch(57.0, -5.0)),
+            "Spawn": (), "View": (fov_deg: 51.0),
+        }),
+        (id: "entrance", name: "Gate", parts: {
+            "Placed": (layer: "props", model: "arch"),
+            "Transform": (at: (31.55, 8.0, 23.9), rot: Yaw(22.), scale: 1.4),
+        }),
+        (id: "lantern", parts: {
+            "Transform": (at: (30.5, 8.75, 27.2)),
+            "Light": (color: (1.0, 0.52, 0.25), intensity: 14.0, radius_m: 4.0),
+        }),
+        (id: "crate", parts: {
+            "Transform": (at: (29.45, 8.25, 25.2)),
+            "Body": (kind: "crate"),
+        }),
+    ],
+)

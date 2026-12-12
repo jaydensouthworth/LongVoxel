@@ -251,7 +251,7 @@ pub struct MadeLayer {
 /// Engine values handed over whole, while a part of a scene is still
 /// code: nothing of them is in any row, nothing can be changed from a
 /// file. A scene whose every part is data hands none.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Prebuilt {
     /// The whole material table (and then the scene has no `material`
     /// rows).
@@ -391,6 +391,7 @@ impl Registry {
     pub fn core() -> Registry {
         let mut reg = Registry::default();
         crate::builtin::register(&mut reg);
+        crate::array::register(&mut reg);
         // (what a simulation is made of decides no voxel: it is registered
         // apart from the file whose text is the fingerprint of the worlds
         // made by the engine's own code - and so are the kinds that are
@@ -523,8 +524,25 @@ impl Registry {
         kind: &'static str,
         make: fn(&P, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>>,
     ) {
+        self.versioned_rule(kind, None, make);
+    }
+
+    /// Add a rule with a local revision so that changing it invalidates
+    /// only those worlds that use it, even inside a large shared pack.
+    pub fn versioned_rule<P: Serialize + DeserializeOwned + 'static>(
+        &mut self,
+        kind: &'static str,
+        revision: Option<u64>,
+        make: fn(&P, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>>,
+    ) {
         self.rules.insert(kind, Arc::new(Rule {
-            key: Box::new(move |with| Ok(crate::key::of(&read::<P>(kind, with)?))),
+            key: Box::new(move |with| {
+                let value = read::<P>(kind, with)?;
+                Ok(match revision {
+                    Some(version) => crate::key::of(&(version, value)),
+                    None => crate::key::of(&value),
+                })
+            }),
             make: Box::new(move |with, ground, models, build| make(&read::<P>(kind, with)?, ground, models, build)),
         }));
     }

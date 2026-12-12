@@ -279,6 +279,7 @@ impl EditStore {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StoredLayer {
     pub name: String,
     pub store: EditStore,

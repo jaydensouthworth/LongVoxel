@@ -48,6 +48,9 @@ use voxel_engine::stream::{follow_by, TreeDesc};
 use voxel_engine::window::Windowed;
 use voxel_engine::world::{BuildParams, World};
 
+mod rebuild;
+pub use rebuild::{RebuildPlan, StagedScene};
+
 /// How the voxels are to be built.
 pub struct OpenOptions {
     /// The project's folder for built worlds.
@@ -129,6 +132,20 @@ struct DetachedEdits {
     stamp: GroundStamp,
 }
 
+/// A rebuild worker may hold a snapshot of the authored rows. Editing
+/// before the worker has copied them detaches this copy on the first
+/// write. With no pending rebuild, all edits still mutate in place.
+pub(crate) struct SceneStack(Arc<Stack>);
+
+impl std::ops::Deref for SceneStack {
+    type Target = Stack;
+    fn deref(&self) -> &Stack { &self.0 }
+}
+
+impl std::ops::DerefMut for SceneStack {
+    fn deref_mut(&mut self) -> &mut Stack { Arc::make_mut(&mut self.0) }
+}
+
 pub struct Scene {
     stores: Vec<StoredLayer>,
     clean_edit_budget: usize,
@@ -141,7 +158,7 @@ pub struct Scene {
     /// one of them is changed.
     pub(crate) reg: Registry,
     /// Its layers: what is changed, and what is written.
-    pub(crate) stack: Stack,
+    pub(crate) stack: SceneStack,
     /// What they come to: the truth everything below is made from, and
     /// made again from when a layer changes.
     pub(crate) stage: Stage,
@@ -421,7 +438,7 @@ impl Scene {
             generator_with: made.generator_with,
             near: OnceCell::new(),
             placement_boxes: Vec::new(),
-            stack,
+            stack: SceneStack(Arc::new(stack)),
             stage,
         })
     }
@@ -1438,10 +1455,13 @@ impl Scene {
     /// none is moved as it begins. An anchor within reach of the first
     /// window keeps that window's original corner.
     pub fn corners(&self) -> [[i64; 3]; 2] {
+        self.corners_at(self.anchor())
+    }
+
+    fn corners_at(&self, pos: [f64; 3]) -> [[i64; 3]; 2] {
         if !self.follows() {
             return [[0; 3]; 2];
         }
-        let pos = self.anchor();
         let at = |units_per_m: f64, offset: f64, depth: u32| {
             let size = 4i64.pow(depth);
             let by = follow_by([pos[0] * units_per_m + offset, pos[1] * units_per_m, pos[2] * units_per_m + offset], size, units_per_m);
@@ -1530,14 +1550,23 @@ impl Scene {
     /// The scene's trees, loaded from the cache or built: the detailed
     /// one around [`Scene::anchor`], and the far one if the world has one.
     pub fn build_voxels(&self, opt: &OpenOptions) -> Result<Built> {
-        self.build_voxel_roots(opt, true)
+        self.build_voxel_roots(opt, true, None)
+    }
+
+    /// A private, complete preview around the current camera. Include all
+    /// authored data and bypass both reading and publishing world caches.
+    /// This leaves the scene's saved starting point and its keys alone.
+    pub fn build_voxels_at(&self, pos: [f64; 3], gen_angle: f64) -> Result<Built> {
+        ensure!(pos.iter().all(|n| n.is_finite()), "invalid world preview position");
+        let opt = OpenOptions { cache_dir: PathBuf::new(), gen_angle, quick: None };
+        self.build_voxel_roots(&opt, true, Some(pos))
     }
 
     /// Open procedural cache roots for a live streamer. Its tree descriptors
     /// retain the full authored sources. Queue the returned boxes before
     /// displaying the scene, nearest the current camera first.
     pub fn build_streamed_voxels(&self, opt: &OpenOptions) -> Result<(Built, Vec<voxel_engine::place::VoxelBox>)> {
-        let built = self.build_voxel_roots(opt, false)?;
+        let built = self.build_voxel_roots(opt, false, None)?;
         let near = self.near()?;
         let boxes = near.hand.boxes().chain(
             near.voxels.regions().into_iter().map(|(lo, hi)| voxel_engine::place::VoxelBox { lo, hi })
@@ -1545,11 +1574,11 @@ impl Scene {
         Ok((built, boxes))
     }
 
-    fn build_voxel_roots(&self, opt: &OpenOptions, include_authored: bool) -> Result<Built> {
+    fn build_voxel_roots(&self, opt: &OpenOptions, include_authored: bool, preview: Option<[f64; 3]>) -> Result<Built> {
         ensure!(opt.gen_angle.is_finite() && opt.gen_angle >= 0.0, "generation angle must be finite and nonnegative");
         let near = self.near()?;
         let (world_def, registry) = (&self.world, &self.materials);
-        let pos = self.anchor();
+        let pos = preview.unwrap_or_else(|| self.anchor());
         let gen_angle = opt.gen_angle;
         // (what a quick start has yet to build, and how much room each tree
         // will want once it is all there)
@@ -1563,7 +1592,8 @@ impl Scene {
         // corner here ([`Scene::corners`]). The builder works in the
         // tree's own coordinates and asks its content through the
         // window; at the world's origin the window is the content.
-        let corners = self.corners();
+        let corners = self.corners_at(pos);
+        let private = preview.is_some() || (include_authored && (near.voxels.has_edits() || near.has_placements()));
         let windowed = |content: &Arc<dyn VoxelSource + Send + Sync>, corner: [i64; 3]| -> Arc<dyn VoxelSource + Send + Sync> {
             if corner == [0; 3] { content.clone() } else { Arc::new(Windowed::new(content.clone(), corner)) }
         };
@@ -1584,7 +1614,7 @@ impl Scene {
         // edited scene needs a private build. Even a deferred build
         // started in a clean scene keeps only the immutable generator.
         let procedural = windowed(&near.ground.source, corners[0]);
-        let (mut world, near_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
+        let (mut world, near_quick) = if private {
             let world = voxel_engine::world::try_build_world(windowed(&world_src, corners[0]).as_ref(), &near_params(gen_angle), registry)
                 .map_err(|e| anyhow!("edited near world not built: {e}"))?;
             report_world_hash("near", &world);
@@ -1623,13 +1653,19 @@ impl Scene {
                 let tree = Tree { voxel_m: far_m, origin_m: [-far_offset * far_m, 0.0, -far_offset * far_m], far: true };
                 let far_terrain = (self.generator.make)(&self.generator_with, &tree, &self.build())?.source;
                 let grid = voxel_engine::edit::EditGrid { fine_per_cell: far_m / world_def.voxel_m, offset: [far_offset, 0.0, far_offset] };
-                let lists = near.hand.layers.clone();
-                let displayed: Arc<dyn VoxelSource + Send + Sync> = if lists.is_empty() { far_terrain.clone() }
-                    else { Arc::new(voxel_engine::place::FarListLayer::new(far_terrain.clone(), lists, grid)) };
+                let project = |layers: Vec<voxel_engine::place::FarLayer>| -> Arc<dyn VoxelSource + Send + Sync> {
+                    if layers.is_empty() { far_terrain.clone() }
+                    else { Arc::new(voxel_engine::place::FarListLayer::with_layers(far_terrain.clone(), layers, grid)) }
+                };
+                // The streamed source follows the authored order. Cache
+                // roots contain only immutable rules, including repeated
+                // models outside the detailed window.
+                let displayed = project(near.hand.far_order.clone());
                 let far_src: Arc<dyn VoxelSource + Send + Sync> = Arc::new(voxel_engine::edit::FarEdits {
                     terrain: displayed, edits: near.voxels.clone(), grid,
                 });
-                let far_terrain = windowed(&far_terrain, corners[1]);
+                let procedural_far = project(near.hand.far_order.iter().filter(|layer| layer.procedural()).cloned().collect());
+                let far_terrain = windowed(&procedural_far, corners[1]);
                 let far_params = |angle: f64| BuildParams {
                     depth: far_def.depth,
                     anchor_vox: [
@@ -1640,7 +1676,7 @@ impl Scene {
                     gen_angle: angle,
                     prefabs: None,
                 };
-                let (far_world, far_quick) = if include_authored && (near.voxels.has_edits() || near.has_placements()) {
+                let (far_world, far_quick) = if private {
                     let world = voxel_engine::world::try_build_world(windowed(&far_src, corners[1]).as_ref(), &far_params(gen_angle), registry)
                         .map_err(|e| anyhow!("edited far world not built: {e}"))?;
                     report_world_hash("far", &world);

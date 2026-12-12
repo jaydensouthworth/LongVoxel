@@ -95,6 +95,7 @@ struct Slot {
 
 /// The layers of an opened scene, weakest first, with what their makers
 /// handed over whole.
+#[derive(Clone)]
 pub struct Stack {
     layers: Vec<Layer>,
     slots: Vec<Slot>,

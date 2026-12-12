@@ -127,3 +127,78 @@ fn ron_placed_models_on_both_horizons_reopen_and_pick_the_same_entity_up_close(
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn repeating_landmarks_survive_cached_roots_and_ordered_live_overlays() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("longvoxel-rows-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("rows.scene.ron");
+    let options = OpenOptions {
+        cache_dir: dir.join("cache"),
+        gen_angle: 0.0000005,
+        quick: None,
+    };
+    let mut last_key = None;
+    for (outer, material_id) in [("below", 2), ("above", 17)] {
+        let mut fixture = SCENE[..SCENE.find(r#"        "layer":"#).unwrap()].to_string();
+        fixture.push_str(
+            r#"
+          "layer": {
+            "empty": (is: Generator(kind: "core:flat", with: (top_m: -1000000.0, surface: "rock"))),
+            "below": (is: Placed(by: List)),
+            "row": (is: Placed(models: ["post", "cap"], by: Rule(kind: "core:array",
+                with: (origin: (-3276800, 16384, -640), count: (5, 2), spacing: (1638400, 64))))),
+            "above": (is: Placed(by: List)),
+          },
+          "model": {
+            "post": (from: Made(by: "core:box", with: (size: (16, 16, 16), material: "rock"))),
+            "cap": (from: Made(by: "core:box", with: (size: (16, 16, 16), material: "copper"))),
+          },
+        },
+        entities: [
+          (id: "entry", parts: {"Spawn": (), "View": (), "Transform": (at: (0., 1025., -40.))}),
+          (id: "overlay", parts: {"Placed": (layer: "target", model: "cap"),
+            "Transform": (at: (0.5, 1024., -39.5))}),
+        ],
+        )"#,
+        );
+        std::fs::write(&file, fixture.replace("target", outer))?;
+        let scene = open(&file, [0., 1025., -40.])?;
+        let key = scene.cache_key("far", options.gen_angle);
+        assert_eq!(
+            *last_key.get_or_insert(key),
+            key,
+            "an entity polluted the cache key"
+        );
+        let (cache, boxes) = scene.build_streamed_voxels(&options)?;
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(material(&cache, 1, [0.5, 1024.5, -39.5]), Some(2));
+        let live = scene.build_voxels(&options)?;
+        let staged = scene.build_voxels_at([0., 1025., -40.], options.gen_angle)?;
+        for built in [&cache, &live, &staged] {
+            for i in [-2, -1, 1, 2] {
+                for z in [-39.5, -35.5] {
+                    let p = [102400. * f64::from(i) + 0.5, 1024.5, z];
+                    assert_eq!(material(built, 0, p), None);
+                    assert_eq!(
+                        material(built, 1, p),
+                        Some(if i % 2 == 0 { 2 } else { 17 }),
+                        "{p:?}"
+                    );
+                    assert_eq!(material(built, 1, [p[0] + 2., p[1], z]), None);
+                }
+            }
+        }
+        for built in [&live, &staged] {
+            for tree in 0..2 {
+                assert_eq!(
+                    material(built, tree, [0.5, 1024.5, -39.5]),
+                    Some(material_id),
+                    "{outer}, root {tree}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

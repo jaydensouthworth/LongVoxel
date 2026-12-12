@@ -64,6 +64,12 @@ impl Stack {
 #[derive(Default)]
 pub(super) struct Sources(Mutex<HashMap<PathBuf, Arc<Layer>>>);
 
+impl Clone for Sources {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.0.lock().expect("template cache").clone()))
+    }
+}
+
 impl Sources {
     fn read(&self, file: &Path, reg: &Registry) -> Result<Arc<Layer>> {
         let mut files = self.0.lock().expect("template cache");

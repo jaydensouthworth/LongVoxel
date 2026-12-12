@@ -282,3 +282,122 @@ fn reimport_legacy_recipe_in_an_overlay_updates_actors_and_dependencies() -> Res
     assert_eq!(loaded.model_file("trim")?, Some(imported.path));
     Ok(())
 }
+
+fn rows(path: &Path) -> Result<Scene> {
+    use crate::kinds::{LayerDef, LayerIs, PlacementBy};
+    let mut scene = read(path)?;
+    let plan = scene.plan_model_import(Path::new("../art/trim.obj"), "rock", None)?;
+    scene.commit_model_import(plan.run()?)?;
+    scene.apply(Change::Define {
+        name: "arches".into(),
+        kind: "layer".into(),
+        fields: Fields::of(&LayerDef {
+            is: LayerIs::Placed {
+                models: vec!["trim".into()],
+                by: PlacementBy::Rule {
+                    kind: "core:array".into(),
+                    with: crate::file::raw_of(&crate::array::Array {
+                        origin: [64, 256, 128],
+                        count: [8, 3],
+                        spacing: [32, 64],
+                    })?,
+                },
+            },
+        })?,
+    })?;
+    assert_eq!(scene.model_rule_layers("trim")?, vec!["arches"]);
+    scene.save()?;
+    scene.drain();
+    Ok(scene)
+}
+
+#[test]
+fn staged_rules_preserve_dirty_rows_and_edits_on_a_worker_and_through_undo() -> Result<()> {
+    let dir = Scratch::new("stage-rules");
+    let path = project(&dir);
+    let mut scene = rows(&path)?;
+    scene.apply(prop("hand", false)?)?;
+    let id = scene.id("hand");
+    let original = scene.voxels()?;
+    let edit = [32_000_000, 120, -32_000_000];
+    original.edit(|e| e.set(edit, 1));
+    let key = scene.cache_key("near", 0.01);
+    let count = |scene: &Scene| -> Result<usize> {
+        let voxels = scene.voxels()?;
+        Ok((0..16)
+            .filter(|dx| voxels.voxel([64 + 7 * 32 + dx, 256, 128 + 2 * 64]) != 0)
+            .count())
+    };
+    let before = count(&scene)?;
+    assert!(before > 0);
+    shape(&dir, "0.75");
+    let plan = scene.plan_world_import(scene.plan_model_reimport("trim")?.run()?)?;
+    let staged = std::thread::spawn(move || plan.run()).join().unwrap()?;
+    let after = count(staged.scene())?;
+    assert!(after > before, "{after} <= {before}");
+    assert_eq!(count(&scene)?, before);
+    assert_ne!(staged.scene().cache_key("near", 0.01), key);
+    let (undo, model) = staged.install(&mut scene)?;
+    let model = model.unwrap();
+    assert!(model.path.is_file());
+    assert_eq!(scene.id("hand"), id);
+    assert_eq!(scene.voxels()?.voxel(edit), 1);
+    assert!(scene.drain().contains(&Cost::World));
+    assert!(!Arc::ptr_eq(&original, &scene.voxels()?));
+    let redo = scene.plan_world_change(undo)?.run()?.install(&mut scene)?.0;
+    assert_eq!(count(&scene)?, before);
+    assert_eq!(scene.cache_key("near", 0.01), key);
+    scene.plan_world_change(redo)?.run()?.install(&mut scene)?;
+    assert_eq!(count(&scene)?, after);
+    scene.save()?;
+    let again = read(&path)?;
+    assert_eq!(again.id("hand"), id);
+    assert_eq!(again.voxels()?.voxel(edit), 1);
+    assert_eq!(count(&again)?, after);
+    Ok(())
+}
+
+#[test]
+fn staged_world_never_overwrites_a_new_brush_stroke_or_new_row() -> Result<()> {
+    let dir = Scratch::new("reject-stale");
+    let mut scene = rows(&project(&dir))?;
+    let old = scene.voxels()?;
+    shape(&dir, "0.5");
+    let plan = || scene.plan_world_import(scene.plan_model_reimport("trim")?.run()?);
+    let staged = plan()?.run()?;
+    let path = staged.scene().model_file("trim")?.unwrap();
+    assert!(path.is_file());
+    old.edit(|e| e.set([92, 303, 11], 2));
+    assert!(staged.install(&mut scene).is_err());
+    assert!(!path.exists());
+    assert_eq!(scene.voxels()?.voxel([92, 303, 11]), 2);
+    let staged = scene
+        .plan_world_import(scene.plan_model_reimport("trim")?.run()?)?
+        .run()?;
+    scene.apply(prop("later", true)?)?;
+    assert!(staged.install(&mut scene).is_err());
+    assert!(scene.id("later").is_some());
+    assert!(Arc::ptr_eq(&old, &scene.voxels()?));
+    Ok(())
+}
+
+#[test]
+fn equivalent_voxels_change_the_link_and_allow_an_inverse() -> Result<()> {
+    let dir = Scratch::new("same-model-source");
+    let mut scene = rows(&project(&dir))?;
+    let key = scene.cache_key("near", 0.01);
+    let recipe = dir.0.join("art/trim finish.mtl");
+    fs::write(recipe, "newmtl clay\n# metadata only\n")?;
+    let first = scene.model_file("trim")?.unwrap();
+    let job = scene.plan_model_reimport("trim")?.run()?;
+    let staged = scene.plan_world_import(job)?.run()?;
+    let (inverse, _) = staged.install(&mut scene)?;
+    assert_ne!(scene.model_file("trim")?.unwrap(), first);
+    assert_eq!(scene.cache_key("near", 0.01), key);
+    scene
+        .plan_world_change(inverse)?
+        .run()?
+        .install(&mut scene)?;
+    assert_eq!(scene.model_file("trim")?.unwrap(), first);
+    Ok(())
+}
