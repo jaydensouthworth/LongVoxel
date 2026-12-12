@@ -49,6 +49,7 @@ mod recipe;
 mod palette;
 pub use recipe::{GeneratorParameters, SceneRecipe};
 pub mod graphics;
+pub mod routes;
 pub mod game;
 pub mod input;
 mod inspection;
