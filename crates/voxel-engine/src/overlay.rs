@@ -1,5 +1,7 @@
 //! Immediate-mode HUD and world debug drawing. Coordinates are physical pixels
 //! from the top left of the rendered viewport. Colours are display RGB and alpha.
+mod canvas;
+pub use canvas::{Canvas, Clip};
 mod font;
 mod renderer;
 

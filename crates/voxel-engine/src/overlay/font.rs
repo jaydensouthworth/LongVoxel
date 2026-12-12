@@ -40,6 +40,40 @@ impl OverlayFont {
         if px == 0 || color[3] == 0 {
             return;
         }
+        self.tiles(origin, px, text, f32::INFINITY, |p, mask| {
+            out.quad(p, Vec2::X * 4., Vec2::Y * 4., color, mask);
+        });
+    }
+
+    /// Width in physical pixels of the first line. Matches the pen used by
+    /// both the GPU overlay and cached canvases.
+    pub fn width(&self, px: u16, text: &str) -> f32 {
+        let font = self.font.as_scaled(f32::from(px));
+        let mut len = 0.;
+        let mut last = None;
+        for c in text
+            .chars()
+            .take_while(|c| *c != '\n')
+            .filter(|c| !c.is_control())
+        {
+            let id = font.glyph_id(c);
+            if let Some(k) = last {
+                len += font.kern(k, id);
+            }
+            last = Some(id);
+            len += font.h_advance(id);
+        }
+        len
+    }
+
+    pub(super) fn tiles(
+        &mut self,
+        origin: Vec2,
+        px: u16,
+        text: &str,
+        end: f32,
+        mut tile: impl FnMut(Vec2, [u32; 4]),
+    ) {
         let font = self.font.as_scaled(f32::from(px));
         let mut pen = origin + Vec2::Y * font.ascent();
         let mut previous = None;
@@ -52,6 +86,9 @@ impl OverlayFont {
             }
             if ch.is_control() {
                 continue;
+            }
+            if pen.x >= end {
+                break;
             }
             let id = font.glyph_id(ch);
             let shape = self.cache.entry((id, px)).or_insert_with(|| {
@@ -88,13 +125,7 @@ impl OverlayFont {
                 pen.x += font.kern(prev, id);
             }
             for &(offset, mask) in &shape.tiles {
-                out.quad(
-                    pen.round() + offset,
-                    Vec2::X * 4.,
-                    Vec2::Y * 4.,
-                    color,
-                    mask,
-                );
+                tile(pen.round() + offset, mask);
             }
             pen.x += shape.advance;
             previous = Some(id);

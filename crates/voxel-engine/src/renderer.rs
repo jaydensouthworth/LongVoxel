@@ -272,6 +272,7 @@ impl PassTimes {
 pub struct TraceRenderer {
     pub width: u32,
     pub height: u32,
+    projection_aspect: f32,
     rays: RayLayout,
     /// Workgroups needed for the optional per-frame empty-radius query.
     pub beam_grid: (u32, u32),
@@ -978,6 +979,7 @@ impl TraceRenderer {
                 hud_timed: Default::default(),
                 initialized: false,
                 frame_index: 0,
+                projection_aspect: width as f32 / height as f32,
                 last_parity: 0,
                 last: None,
                 corners: [[0; 3]; 2],
@@ -1313,6 +1315,17 @@ impl TraceRenderer {
         self.world_dirty = true;
     }
 
+    /// Draw into a viewport whose shape can change independently of the
+    /// backing images. All screen-space passes use this projection. This
+    /// keeps world picking and overlays aligned while a dock is resized.
+    pub fn set_viewport_aspect(&mut self, width: u32, height: u32) {
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        if self.projection_aspect != aspect {
+            self.projection_aspect = aspect;
+            self.discard_camera_history();
+        }
+    }
+
     /// A camera cut or lens change makes the previous screen projection unusable.
     /// Image layouts, frame-slot parity and world lighting stay on the normal frame sequence.
     pub fn discard_camera_history(&mut self) {
@@ -1621,7 +1634,7 @@ impl TraceRenderer {
             prev_forward: prev[3],
             params: [
                 tan_half_fov,
-                self.width as f32 / self.height as f32,
+                self.projection_aspect,
                 self.width as f32,
                 self.height as f32,
             ],
