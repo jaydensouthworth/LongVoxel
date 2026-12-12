@@ -146,8 +146,7 @@ pub(in crate::bodies) struct Rays {
     hardware: Option<hardware::Hardware>,
     pub(super) top: Buffer,
     pub(super) scratch: Buffer,
-    refit: vk::Pipeline,
-    pub(in crate::bodies) shade: LightingPipelines,
+    pub(in crate::bodies) programs: std::sync::Arc<programs::Compiled>,
     capacity: usize,
     tree: Bounds,
     boxes: Vec<(Vec3, Vec3, u32)>,
@@ -158,7 +157,7 @@ pub(in crate::bodies) struct Rays {
 impl Rays {
     pub(super) fn new(
         gpu: &mut Gpu,
-        layout: vk::PipelineLayout,
+        programs: std::sync::Arc<programs::Compiled>,
         ranges: &[Range],
         capacity: usize,
         indices: u64,
@@ -200,32 +199,6 @@ impl Rays {
                 return Err(e);
             }
         };
-        let stages = (|| {
-            let d = &gpu.device;
-            let refit = BodyRenderer::compute(gpu, layout, crate::shaders::MESH_REFIT, None)?;
-            let code = if gpu.triangle_queries.is_some() {
-                crate::shaders::SHADE_QUERY
-            } else {
-                crate::shaders::SHADE_MESHES
-            };
-            match LightingPipelines::new(d, |spec, _| {
-                BodyRenderer::compute(gpu, layout, code, Some(spec))
-            }) {
-                Ok(shade) => Ok((refit, shade)),
-                Err(e) => {
-                    unsafe { d.destroy_pipeline(refit, None) };
-                    Err(e)
-                }
-            }
-        })();
-        let (refit, shade) = match stages {
-            Ok(pair) => pair,
-            Err(e) => {
-                gpu.destroy_buffer(scratch);
-                gpu.destroy_buffer(top);
-                return Err(e);
-            }
-        };
         let hardware = if gpu.triangle_queries.is_some() {
             hardware::Hardware::new(gpu, ranges, capacity, scratch.device_address, indices)
                 .map_err(|e| log::warn!("using software mesh queries: {e:#}"))
@@ -237,8 +210,7 @@ impl Rays {
             hardware,
             top,
             scratch,
-            refit,
-            shade,
+            programs,
             capacity,
             tree: Bounds::default(),
             boxes: vec![],
@@ -251,8 +223,6 @@ impl Rays {
         if let Some(hw) = self.hardware {
             hw.destroy(gpu);
         }
-        unsafe { gpu.device.destroy_pipeline(self.refit, None) };
-        self.shade.destroy(&gpu.device);
         gpu.destroy_buffer(self.scratch);
         gpu.destroy_buffer(self.top);
     }
@@ -422,7 +392,7 @@ impl Rays {
                 vk::PipelineStageFlags2::empty()
             };
             sync(readers | build, read | write, compute, write);
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.refit);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.programs.refit);
             let last = jobs.iter().map(|j| j.push[8] / 8).max().unwrap();
             for pass in std::iter::once(0).chain((0..=last).map(|i| 1 + i * 8)) {
                 if pass > 0 {

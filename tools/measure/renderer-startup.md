@@ -44,6 +44,34 @@ done
 cargo test -p voxel-engine --test wide_rays -- --ignored --test-threads=1
 ```
 
+## First mesh in a voxel scene
+
+`BodyRenderer::prepare_meshes` starts the eleven independent color,
+shadow, refit and reflection pipelines on up to three low-priority
+threads. In the editor, importing the first GLB starts the work. An
+immediate drop displays its transform handles, bounds and inspector.
+Framing, moving, deleting, undoing and saving the entity are available
+during compilation. The editor uploads the current geometry when the
+pipelines are ready, including changes to actors made during the build.
+Play requires the actor preview to be ready. An engine that loads the
+geometry synchronously can keep calling `set_meshes` directly.
+
+On a 2080 SUPER, dropping the courier GLB into Yard used to stall the
+editor for 7,165 ms cold or 128 ms with an engine cache. The new cold
+build took 4,666 ms in the background. A UI replay placed, undid,
+restored and framed the actor. The largest logged frame was 57.6 ms
+cold and 55.2 ms warm. The warm compilation took 79 ms and finished
+before placement. Those numbers use the optimized development binary
+in a private 1,760 × 1,050 desktop session with validation off. They
+measure the editor's response to an import. Use the native fullscreen
+flights for gameplay frame times.
+
+Pipeline handles are cached by layout and attachment formats for the
+renderer lifetime. Removing all actors frees their geometry. Bringing
+one back reuses the programs. Releasing the renderer joins any pending
+task before destroying its layout. The device joins remaining jobs
+before serializing the cache and destroying the device.
+
 ## Disk cache
 
 The default directory is `longvoxel/pipelines` beneath the user's
@@ -55,6 +83,9 @@ corruption.
 
 The loader checks the Vulkan header, device and vendor IDs, pipeline cache
 UUID, driver version, process word size, length and CRC32. A rejected file
-starts an empty cache. Data above 64 MiB is skipped. The device writes
+starts an empty cache. Data above 64 MiB is skipped. If loading old
+data and adding new shaders would exceed that cap, the cache retires
+the loaded generation with an empty marker. The next run can persist
+the current set without retaining years of shader changes. The device writes
 changed data via a temporary file at shutdown. A read-only cache or a
 driver without cache support still permits rendering.

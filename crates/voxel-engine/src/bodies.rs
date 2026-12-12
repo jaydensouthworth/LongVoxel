@@ -16,9 +16,10 @@
 mod bounds;
 mod formations;
 mod mesh;
+pub(crate) use mesh::MeshPrograms;
 mod order;
 
-use crate::gpu::{Buffer, Gpu, Image};
+use crate::gpu::{Buffer, Compiler, Gpu, Image};
 use anyhow::{Context, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -171,6 +172,7 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 /// Separate pipelines keep the local-light BVH walk out of the instructions
 /// and register allocation of sunlight-only scenes.
+#[derive(Default)]
 struct LightingPipelines([vk::Pipeline; 2]);
 
 impl LightingPipelines {
@@ -208,7 +210,7 @@ impl LightingPipelines {
 enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, Distant, Footprint }
 
 impl BodyRenderer {
-    fn compute(gpu: &Gpu, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
+    fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
         let d = &gpu.device;
         let module = gpu.create_shader_module(code)?;
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
@@ -216,17 +218,17 @@ impl BodyRenderer {
         if let Some(spec) = spec { stage = stage.specialization_info(spec); }
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         unsafe {
-            let pipelines = d.create_compute_pipelines(gpu.pipeline_cache(), &info, None);
+            let pipelines = d.create_compute_pipelines(gpu.cache, &info, None);
             d.destroy_shader_module(module, None);
             Ok(pipelines.map_err(|(_, error)| error)?[0])
         }
     }
 
-    fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format, program: Program) -> Result<LightingPipelines> {
+    fn draw_pipeline(gpu: &Compiler, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format, program: Program) -> Result<LightingPipelines> {
         LightingPipelines::new(&gpu.device, |spec, lamps| Self::surface(gpu, layout, format, depth_format, program, Some((spec, lamps))))
     }
 
-    fn surface(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format,
+    fn surface(gpu: &Compiler, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format,
         program: Program, spec: Option<(&vk::SpecializationInfo, bool)>) -> Result<vk::Pipeline> {
         use crate::shaders;
         let d = &gpu.device;
@@ -236,7 +238,7 @@ impl BodyRenderer {
         let voxel_vert = if coarse { shaders::BODY_VERT_COARSE } else { shaders::BODY_VERT };
         // A ray-query module costs fragment time even when specialization
         // removes its lamp loop. Sunlight uses the ordinary depth map.
-        let queries = gpu.triangle_queries.is_some() && spec.is_some_and(|(_, lamps)| lamps);
+        let queries = gpu.triangle_queries && spec.is_some_and(|(_, lamps)| lamps);
         let (vertex, fragment) = match program {
             Program::Mesh if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_FRAG),
             Program::MeshEarly if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_EARLY_FRAG),
@@ -315,13 +317,13 @@ impl BodyRenderer {
             if coarse {
                 info = info.push_next(&mut rate);
             }
-            d.create_graphics_pipelines(gpu.pipeline_cache(), &[info], None)
+            d.create_graphics_pipelines(gpu.cache, &[info], None)
         })
     }
 
     /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.
     pub fn set_surface_format(&mut self, gpu: &Gpu, format: vk::Format) -> Result<()> {
-        let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format, Program::Voxels)?;
+        let next = Self::draw_pipeline(&gpu.compiler(), self.layout, format, self.depth.format, Program::Voxels)?;
         if let Some(mesh) = &mut self.meshes {
             if let Err(error) = mesh.set_format(gpu, self.layout, format, self.depth.format) {
                 next.destroy(&gpu.device);
@@ -438,9 +440,9 @@ impl BodyRenderer {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
                 None,
             )?;
-            let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format, Program::Voxels)?;
-            let light_pipeline = Self::compute(gpu, layout, crate::shaders::BODY_LIGHT, None)?;
-            let reflected_shade = LightingPipelines::new(d, |spec, _| Self::compute(gpu, layout, crate::shaders::SHADE_BODIES, Some(spec)))?;
+            let pipeline = Self::draw_pipeline(&gpu.compiler(), layout, format, depth.format, Program::Voxels)?;
+            let light_pipeline = Self::compute(&gpu.compiler(), layout, crate::shaders::BODY_LIGHT, None)?;
+            let reflected_shade = LightingPipelines::new(d, |spec, _| Self::compute(&gpu.compiler(), layout, crate::shaders::SHADE_BODIES, Some(spec)))?;
             Ok(Self {
                 format,
                 meshes: None,
@@ -710,7 +712,7 @@ impl BodyRenderer {
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[frame, self.set], &[]);
             let pipeline = if let Some(rays) = rays {
                 rays.record(d, cb, self.layout, parity);
-                &rays.shade
+                &rays.programs.shade
             } else { &self.reflected_shade };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline.get(self.point_lights[parity]));
             d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(0, 0)));
@@ -964,6 +966,7 @@ impl BodyRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         if let Some(meshes) = self.meshes { meshes.destroy(gpu); }
+        gpu.mesh_programs.release(&gpu.device, self.layout);
         if let Some(crowd) = self.crowd { crowd.destroy(gpu); }
         unsafe {
             self.pipeline.destroy(&gpu.device);

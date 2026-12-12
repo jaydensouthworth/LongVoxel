@@ -491,7 +491,14 @@ pub(super) fn status(
             format!("{n}   j k  Move   G  Jump to item {n}   Esc  Cancel")
         }
     });
-    let content = if let Some(msg) = counted.as_deref() {
+    let preview = match state.mesh {
+        super::MeshStatus::Ready => None,
+        super::MeshStatus::Building => Some("compiling mesh"),
+        super::MeshStatus::Failed => Some("mesh error"),
+    };
+    let content = if w <= 1060. && preview.is_some() && notice.is_none() && state.input.is_none() {
+        preview.unwrap()
+    } else if let Some(msg) = counted.as_deref() {
         msg
     } else if state.chord == Some(KeyCode::KeyZ) {
         "z  a  Toggle   o c  Open or close   R M  All   t z b  Top, middle or bottom"
@@ -557,15 +564,19 @@ pub(super) fn status(
         if notice.is_some() { GOLD } else { MUTED },
     );
     if w > 1060. {
-        ui.label(
-            w - 253.,
-            y,
-            142.,
-            Mono,
-            14.,
-            &format!("{:.2} cm voxels", scene.frame().voxel_m * 100.),
-            MUTED,
-        );
+        if let Some(text) = preview {
+            ui.label(w - 253., y, 142., Mono, 14., text, GOLD);
+        } else {
+            ui.label(
+                w - 253.,
+                y,
+                142.,
+                Mono,
+                14.,
+                &format!("{:.2} cm voxels", scene.frame().voxel_m * 100.),
+                MUTED,
+            );
+        }
         ui.box_at(w - 112., 6., 1., h - 12., EDGE);
         ui.label(
             w - 96.,

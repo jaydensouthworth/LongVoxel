@@ -29,6 +29,7 @@ pub struct Gpu {
     pub props: vk::PhysicalDeviceProperties,
     pub cmd_pool: vk::CommandPool,
     pipelines: pipeline_cache::Cache,
+    pub(crate) mesh_programs: crate::bodies::MeshPrograms,
     allocator: ManuallyDrop<Allocator>,
 }
 
@@ -229,6 +230,7 @@ impl Gpu {
 
             Ok(Self {
                 pipelines: pipeline_cache::Cache::new(&device, &props),
+                mesh_programs: Default::default(),
                 has_budget,
                 triangle_queries: query_supported.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 coarse_shading,
@@ -539,7 +541,39 @@ impl Gpu {
         }
     }
 
+    pub(crate) fn compiler(&self) -> Compiler {
+        Compiler {
+            device: self.device.clone(),
+            cache: self.pipeline_cache(),
+            coarse_shading: self.coarse_shading,
+            triangle_queries: self.triangle_queries.is_some(),
+        }
+    }
+
     pub fn create_shader_module(&self, spv: &[u8]) -> Result<vk::ShaderModule> {
+        self.compiler().create_shader_module(spv)
+    }
+
+    pub(crate) fn surface_pipeline(
+        &self, vert: &[u8], frag: &[u8],
+        create: impl FnOnce(&[vk::PipelineShaderStageCreateInfo<'_>]) -> std::result::Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+    ) -> Result<vk::Pipeline> {
+        self.compiler().surface_pipeline(vert, frag, create)
+    }
+}
+
+/// Pipeline construction needs no mutable allocator, command pool or queue.
+/// A task borrowing these handles must be joined before layout and device
+/// teardown. MeshPrograms owns the outstanding handles on this Gpu.
+pub(crate) struct Compiler {
+    pub device: ash::Device,
+    pub cache: vk::PipelineCache,
+    pub coarse_shading: bool,
+    pub triangle_queries: bool,
+}
+
+impl Compiler {
+    pub(crate) fn create_shader_module(&self, spv: &[u8]) -> Result<vk::ShaderModule> {
         anyhow::ensure!(spv.len() % 4 == 0, "SPIR-V not 4-byte aligned");
         let words: Vec<u32> = spv
             .chunks_exact(4)
@@ -577,6 +611,9 @@ impl Gpu {
         }
     }
 
+}
+
+impl Gpu {
     /// Record + submit a one-shot command buffer and wait for completion.
     pub fn one_shot<F: FnOnce(&ash::Device, vk::CommandBuffer)>(&self, f: F) -> Result<()> {
         unsafe {
@@ -683,6 +720,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.mesh_programs.destroy(&self.device);
             self.pipelines.destroy(&self.device, &self.props);
             self.device.destroy_command_pool(self.cmd_pool, None);
             ManuallyDrop::drop(&mut self.allocator);

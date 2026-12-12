@@ -119,6 +119,27 @@ fn store(
     result
 }
 
+// Driver blobs are opaque. Once an old shader generation plus new
+// pipelines outgrow our cap, retaining that old file forces *every*
+// subsequent run to recompile the same missing pipelines. Retire only
+// our own loaded generation. The next process builds a fresh small file.
+// Keep using the atomic writer, including for the empty marker.
+fn retire_full(
+    path: &Path,
+    props: &vk::PhysicalDeviceProperties,
+    original: Option<(usize, u32)>,
+) -> io::Result<()> {
+    let Some((len, crc)) = original else {
+        return Ok(());
+    };
+    let mut prior = [0; HEADER];
+    File::open(path)?.read_exact(&mut prior)?;
+    if prior == header(props, len, crc) {
+        store(path, props, &[], 0)?;
+    }
+    Ok(())
+}
+
 impl Cache {
     pub(super) fn new(device: &Device, props: &vk::PhysicalDeviceProperties) -> Self {
         let path = directory().map(|dir| cache_path(&dir, props));
@@ -162,7 +183,11 @@ impl Cache {
                 )
             };
             log::debug!("Vulkan pipeline cache has {len} bytes");
-            if result == vk::Result::SUCCESS && (VK_HEADER + 1..=LIMIT).contains(&len) {
+            if result == vk::Result::SUCCESS && len > LIMIT {
+                if let Err(e) = retire_full(path, props, self.original) {
+                    log::debug!("leaving overfull pipeline cache at {}: {e}", path.display());
+                }
+            } else if result == vk::Result::SUCCESS && len > VK_HEADER {
                 if let Ok(data) = unsafe { device.get_pipeline_cache_data(self.raw) } {
                     let crc = checksum(&data);
                     if self.original != Some((data.len(), crc)) && compatible(&data, props) {
@@ -228,6 +253,16 @@ mod tests {
         }
         store(&path, &props, &data, checksum(&data))?;
         assert_eq!(read(&path, &props).unwrap().0, data);
+        // A later writer can replace the generation between startup
+        // and shutdown. Don't invalidate an unrelated generation.
+        let crc = checksum(&data);
+        retire_full(&path, &props, Some((data.len(), crc ^ 1)))?;
+        assert!(read(&path, &props).is_some());
+        retire_full(&path, &props, Some((data.len(), crc)))?;
+        assert_eq!(fs::metadata(&path)?.len(), HEADER as u64);
+        assert!(read(&path, &props).is_none());
+        store(&path, &props, &data, crc)?;
+        assert!(read(&path, &props).is_some());
         fs::remove_file(path)?;
         fs::remove_dir(dir)
     }

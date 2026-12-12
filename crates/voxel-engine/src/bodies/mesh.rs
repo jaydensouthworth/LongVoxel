@@ -1,6 +1,8 @@
 //! Meshes share the frame descriptors, viewport and depth attachment of
 //! the moving voxel pass. Only scenes using triangles allocate these resources.
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
+mod programs;
+pub(crate) use programs::MeshPrograms;
 mod rays;
 mod sun;
 use crate::{
@@ -39,6 +41,7 @@ struct Range {
 }
 // All colour pipelines are built together. An unsuccessful swapchain
 // change leaves the previous set intact. Only the sun map is format-free.
+#[derive(Default)]
 struct Surfaces {
     character: LightingPipelines,
     early: LightingPipelines,
@@ -46,63 +49,8 @@ struct Surfaces {
     ground: vk::Pipeline,
 }
 
-impl Surfaces {
-    fn new(
-        gpu: &Gpu,
-        layout: vk::PipelineLayout,
-        format: vk::Format,
-        depth: vk::Format,
-    ) -> Result<Self> {
-        let lit = |program| BodyRenderer::draw_pipeline(gpu, layout, format, depth, program);
-        let character = lit(Program::Mesh)?;
-        let voxels = match lit(Program::MeshReceiver) {
-            Ok(p) => p,
-            Err(e) => {
-                character.destroy(&gpu.device);
-                return Err(e);
-            }
-        };
-        let ground = match BodyRenderer::surface(gpu, layout, format, depth, Program::Ground, None)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                character.destroy(&gpu.device);
-                voxels.destroy(&gpu.device);
-                return Err(e);
-            }
-        };
-        let early = match lit(Program::MeshEarly) {
-            Ok(p) => p,
-            Err(e) => {
-                character.destroy(&gpu.device);
-                voxels.destroy(&gpu.device);
-                unsafe {
-                    gpu.device.destroy_pipeline(ground, None);
-                }
-                return Err(e);
-            }
-        };
-        Ok(Self {
-            character,
-            early,
-            voxels,
-            ground,
-        })
-    }
-
-    fn destroy(self, d: &ash::Device) {
-        self.character.destroy(d);
-        self.early.destroy(d);
-        self.voxels.destroy(d);
-        unsafe {
-            d.destroy_pipeline(self.ground, None);
-        }
-    }
-}
-
 pub(super) struct MeshDraw {
     pub(super) rays: rays::Rays,
-    pipeline: Surfaces,
     sun: SunMap,
     volumes: [[f32; 4]; 2],
     geometry: Buffer,
@@ -129,6 +77,9 @@ impl MeshDraw {
         meshes: &[&Geometry],
         joints: usize,
     ) -> Result<Self> {
+        let programs =
+            gpu.mesh_programs
+                .get(gpu, bodies.layout, bodies.format, bodies.depth.format)?;
         let capacity = joints
             .max(64)
             .checked_next_power_of_two()
@@ -209,34 +160,19 @@ impl MeshDraw {
                 return Err(e);
             }
         };
-        let pipeline = match Surfaces::new(gpu, bodies.layout, bodies.format, bodies.depth.format) {
-            Ok(p) => p,
-            Err(e) => {
-                gpu.destroy_buffer(palette);
-                gpu.destroy_buffer(geometry);
-                return Err(e);
-            }
-        };
-        let sun = match SunMap::new(gpu, bodies) {
+        let sun = match SunMap::new(gpu) {
             Ok(map) => map,
             Err(e) => {
-                pipeline.destroy(&gpu.device);
                 gpu.destroy_buffer(palette);
                 gpu.destroy_buffer(geometry);
                 return Err(e);
             }
         };
-        let rays = match rays::Rays::new(
-            gpu,
-            bodies.layout,
-            &ranges,
-            capacity,
-            geometry.device_address,
-        ) {
+        let rays = match rays::Rays::new(gpu, programs, &ranges, capacity, geometry.device_address)
+        {
             Ok(rays) => rays,
             Err(e) => {
                 sun.destroy(gpu);
-                pipeline.destroy(&gpu.device);
                 gpu.destroy_buffer(palette);
                 gpu.destroy_buffer(geometry);
                 return Err(e);
@@ -246,7 +182,6 @@ impl MeshDraw {
             rays,
             sun,
             volumes: Default::default(),
-            pipeline,
             geometry,
             palette,
             capacity,
@@ -294,8 +229,7 @@ impl MeshDraw {
         format: vk::Format,
         depth: vk::Format,
     ) -> Result<()> {
-        let surfaces = Surfaces::new(gpu, layout, format, depth)?;
-        std::mem::replace(&mut self.pipeline, surfaces).destroy(&gpu.device);
+        self.rays.programs = gpu.mesh_programs.get(gpu, layout, format, depth)?;
         Ok(())
     }
 
@@ -308,7 +242,7 @@ impl MeshDraw {
         let volume = self.volumes[parity];
         (lights || (sun_up && volume[3] > 0.)).then(|| {
             (
-                self.pipeline.voxels.get(lights),
+                self.rays.programs.surface.voxels.get(lights),
                 if sun_up { volume } else { [0.; 4] },
             )
         })
@@ -333,7 +267,7 @@ impl MeshDraw {
         if sun_up && self.volumes[parity][3] > 0. {
             let mut push = self.push(parity, [0.; 4]);
             push[6] = 1;
-            self.draw(d, cb, layout, parity, self.sun.depth, push);
+            self.draw(d, cb, layout, parity, self.rays.programs.depth, push);
         }
         self.sun.finish(d, cb);
     }
@@ -352,7 +286,11 @@ impl MeshDraw {
         }
         let push = self.push(parity, pass);
         unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline.ground);
+            d.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.rays.programs.surface.ground,
+            );
             d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&push));
             d.cmd_draw(cb, 36, 1, 0, 0);
         }
@@ -378,9 +316,9 @@ impl MeshDraw {
             bodies.layout,
             parity,
             if keep_depth {
-                &self.pipeline.character
+                &self.rays.programs.surface.character
             } else {
-                &self.pipeline.early
+                &self.rays.programs.surface.early
             }
             .get(bodies.point_lights[parity]),
             push,
@@ -418,7 +356,6 @@ impl MeshDraw {
     pub(super) fn destroy(self, gpu: &mut Gpu) {
         self.rays.destroy(gpu);
         self.sun.destroy(gpu);
-        self.pipeline.destroy(&gpu.device);
         gpu.destroy_buffer(self.palette);
         gpu.destroy_buffer(self.geometry);
     }

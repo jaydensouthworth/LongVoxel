@@ -24,7 +24,7 @@ impl Pipelines {
         format: vk::Format,
         depth: vk::Format,
     ) -> Result<Self> {
-        let lit = |program| BodyRenderer::draw_pipeline(gpu, layout, format, depth, program);
+        let lit = |program| BodyRenderer::draw_pipeline(&gpu.compiler(), layout, format, depth, program);
         let detail = lit(Program::Crowd)?;
         let distant = match lit(Program::Distant) {
             Ok(p) => p,
@@ -34,7 +34,7 @@ impl Pipelines {
             }
         };
         let ground =
-            match BodyRenderer::surface(gpu, layout, format, depth, Program::Footprint, None) {
+            match BodyRenderer::surface(&gpu.compiler(), layout, format, depth, Program::Footprint, None) {
                 Ok(p) => p,
                 Err(error) => {
                     detail.destroy(&gpu.device);
@@ -42,7 +42,7 @@ impl Pipelines {
                     return Err(error);
                 }
             };
-        let light = match BodyRenderer::compute(gpu, layout, crate::shaders::CROWD_LIGHT, None) {
+        let light = match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_LIGHT, None) {
             Ok(p) => p,
             Err(error) => {
                 detail.destroy(&gpu.device);

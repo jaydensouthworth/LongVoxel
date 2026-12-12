@@ -128,6 +128,14 @@ const STATUS: u8 = 1 << 5;
 const POPUP: u8 = 1 << 6;
 const INSPECTOR: u8 = 1 << 3;
 
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub(in crate::viewer) enum MeshStatus {
+    #[default]
+    Ready,
+    Building,
+    Failed,
+}
+
 #[derive(Default)]
 struct State {
     // Subset of the six persistent docks invalidated by pointer motion.
@@ -163,6 +171,7 @@ struct State {
     quality: Option<TraceRate>,
     // None in Edit, Some(paused) during an in-window playtest.
     playing: Option<bool>,
+    mesh: MeshStatus,
     resize: Option<Split>,
     dirty: bool,
     modified: bool,
@@ -352,7 +361,21 @@ impl Editor {
                 .is_some_and(timeline::Panel::dragging)
     }
 
+    pub fn mesh_status(&self) -> MeshStatus {
+        self.studio.state.mesh
+    }
+
+    pub fn set_mesh_status(&mut self, status: MeshStatus) {
+        self.studio.state.mesh = status;
+        self.studio.state.repaint |= STATUS;
+    }
+
     pub fn can_start_play(&self) -> Result<()> {
+        match self.mesh_status() {
+            MeshStatus::Ready => {}
+            MeshStatus::Building => anyhow::bail!("Preparing the mesh preview for Play"),
+            MeshStatus::Failed => anyhow::bail!("Check the mesh preview before Play"),
+        }
         anyhow::ensure!(
             self.active
                 && self.docked()

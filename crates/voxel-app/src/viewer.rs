@@ -12,6 +12,7 @@ mod latency;
 mod playtest;
 mod navigation;
 mod rebuild;
+mod mesh_preview;
 use latency::LatencySample;
 mod tour;
 use input::{control_labels, restored_press, Control, GameplayInput};
@@ -917,6 +918,7 @@ impl App {
                 self.bench_skip = None;
             }
         }
+        self.poll_mesh_preview();
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
         let t_begin = Instant::now();
         let frame = &self.frames[slot];
@@ -1280,7 +1282,9 @@ impl App {
                 }
             }
         }
-        self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
+        if self.editor.mesh_status() == editor::MeshStatus::Ready {
+            self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
+        }
         if live.animation.formations.any() {
             live.animation.collect_units(self.cam, view_size)?;
             self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &live.animation.formations.frame)?;
@@ -1908,13 +1912,25 @@ impl App {
             self.editor.invalidate_handles();
             let costs = self.scene.drain();
             if let Some(live) = &mut self.live {
-                let capacity = self.swap.as_ref().map_or(usize::MAX, |s| s.bodies.joint_capacity());
+                let preparing = self.editor.mesh_status() == editor::MeshStatus::Building;
+                let capacity = if preparing { usize::MAX } else { self.swap.as_ref().map_or(usize::MAX, |s| s.bodies.joint_capacity()) };
                 if costs.contains(&voxel_scene::Cost::Mesh)
                     || (costs.contains(&voxel_scene::Cost::Reupload)
                         && !live.animation.meshes.try_sync_with_capacity(&self.scene, capacity)?) {
                     let meshes = self.scene.meshes()?;
                     if let Some((gpu, swap)) = self.gpu.as_mut().zip(self.swap.as_mut()) {
-                        swap.bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
+                        let empty = meshes.joint_count() == 0;
+                        let first = self.editor.docked() && swap.bodies.joint_capacity() == 0;
+                        // Start compiling when the first GLB enters the library,
+                        // often before there is any actor to upload.
+                        let waiting = first && (!empty || self.scene.defs("mesh").next().is_some())
+                            && !swap.bodies.prepare_meshes(gpu)?;
+                        if waiting && !empty {
+                            self.editor.set_mesh_status(editor::MeshStatus::Building);
+                        } else {
+                            swap.bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
+                            self.editor.set_mesh_status(editor::MeshStatus::Ready);
+                        }
                     }
                     live.animation.poses.clear();
                     live.animation.meshes = meshes;

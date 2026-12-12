@@ -1,5 +1,4 @@
 //! A depth-only pass with a local orthographic sun projection.
-use super::super::{BodyRenderer, Program};
 use crate::gpu::{Gpu, Image};
 use anyhow::Result;
 use ash::vk;
@@ -8,11 +7,10 @@ const SIDE: u32 = 1024;
 pub(super) struct SunMap {
     pub image: Image,
     pub sampler: vk::Sampler,
-    pub depth: vk::Pipeline,
 }
 
 impl SunMap {
-    pub fn new(gpu: &mut Gpu, bodies: &BodyRenderer) -> Result<Self> {
+    pub fn new(gpu: &mut Gpu) -> Result<Self> {
         let image = gpu.create_depth_image("mesh-sun", SIDE, SIDE)?;
         let d = &gpu.device;
         let info = vk::SamplerCreateInfo::default()
@@ -28,28 +26,7 @@ impl SunMap {
                 return Err(e.into());
             }
         };
-        let depth = match BodyRenderer::surface(
-            gpu,
-            bodies.layout,
-            bodies.format,
-            image.format,
-            Program::MeshSun,
-            None,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                unsafe {
-                    d.destroy_sampler(sampler, None);
-                }
-                gpu.destroy_image(image);
-                return Err(e);
-            }
-        };
-        Ok(Self {
-            image,
-            sampler,
-            depth,
-        })
+        Ok(Self { image, sampler })
     }
 
     fn barrier(&self, d: &ash::Device, cb: vk::CommandBuffer, start: bool) {
@@ -140,7 +117,6 @@ impl SunMap {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         unsafe {
-            gpu.device.destroy_pipeline(self.depth, None);
             gpu.device.destroy_sampler(self.sampler, None);
         }
         gpu.destroy_image(self.image);
