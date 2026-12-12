@@ -1,0 +1,307 @@
+//! The window editor. Authored edits go through the same scene and undo
+//! history as the viewport. Docks occupy window pixels outside the view.
+mod chrome;
+mod draw;
+mod gallery;
+mod icons;
+mod input;
+mod inspector;
+mod layout;
+mod thumbnail;
+mod tree;
+
+use super::{handles::Tool, Editor, Live, Rect};
+use anyhow::Result;
+use ash::vk;
+use draw::{Dock, Fonts};
+use gallery::Filter;
+pub(in crate::viewer) use input::Request;
+use layout::{Layout, Sizes, Split};
+use voxel_engine::gpu::Gpu;
+use voxel_scene::{graphics::TraceRate, Id, Scene};
+use winit::keyboard::KeyCode;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Focus {
+    Tree,
+    #[default]
+    Viewport,
+    Inspector,
+    Assets,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prompt {
+    Tree,
+    Assets,
+    Command,
+    Value(usize),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Action {
+    Focus(Focus),
+    Prompt(Prompt),
+    Clear(Prompt),
+    Entity(Id),
+    Expand(Id),
+    Collapse,
+    Asset(usize),
+    Filter(Filter),
+    Toggle(usize),
+    Enabled,
+    Preview,
+    AddPart,
+    Create,
+    Import,
+    Key(KeyCode),
+    Save,
+    Undo,
+    Redo,
+    Settings,
+    Quality,
+    Solo,
+    Play,
+    Pause,
+    Step,
+    Frame,
+    Duplicate,
+    Delete,
+}
+
+struct Input {
+    prompt: Prompt,
+    text: String,
+    original: String,
+    target: Option<(Id, u64, usize)>,
+    replace: bool,
+    cursor: usize,
+}
+
+#[derive(Default)]
+struct State {
+    layout: Layout,
+    sizes: Sizes,
+    focus: Focus,
+    hover: Option<Action>,
+    tree: tree::Tree,
+    inspector: inspector::Inspector,
+    gallery: gallery::Gallery,
+    input: Option<Input>,
+    chord: Option<KeyCode>,
+    preview: Option<Id>,
+    quality: Option<TraceRate>,
+    // None in Edit, Some(paused) during an in-window playtest.
+    playing: Option<bool>,
+    resize: Option<Split>,
+    dirty: bool,
+    modified: bool,
+    first: bool,
+    camera: Option<voxel_engine::types::Camera>,
+}
+
+impl State {
+    fn rate(&self) -> TraceRate {
+        self.quality.unwrap_or(TraceRate::Quarter)
+    }
+    fn editing(&self, p: Prompt) -> bool {
+        self.input.as_ref().is_some_and(|i| i.prompt == p)
+    }
+    fn update(&mut self, scene: &Scene, selected: Option<Id>) {
+        let l = self.layout;
+        let s = l.scale as f32;
+        self.tree.update(scene, selected, l.tree.h as f32 / s);
+        self.gallery
+            .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
+        self.inspector
+            .update(scene, selected, l.inspector.h as f32 / s);
+        self.modified = !scene.stack().dirty().is_empty();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Studio {
+    pub mounted: bool,
+    state: State,
+    docks: [Dock; 6],
+    stamp: Option<(u64, u64, Option<Id>)>,
+    fonts: Option<Fonts>,
+}
+
+impl Studio {
+    fn action(&self, p: [f64; 2]) -> Option<&Action> {
+        self.docks.iter().find_map(|d| d.action(p))
+    }
+
+    pub fn destroy(&mut self, gpu: &mut Gpu) {
+        for dock in &mut self.docks {
+            dock.destroy(gpu);
+        }
+    }
+}
+
+impl Editor {
+    pub fn mount(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
+        let state = &mut self.studio.state;
+        state.dirty = true;
+        if !self.studio.mounted {
+            state.first = true;
+            self.studio.mounted = true;
+        }
+        if self.selected.is_none() && state.first {
+            let stage = scene.stage();
+            let row = stage
+                .entities()
+                .iter()
+                .position(|r| r.from.is_some())
+                .or_else(|| {
+                    stage.entities().iter().position(|r| {
+                        ["Placed", "MeshActor", "Animated", "Formation", "View"]
+                            .iter()
+                            .any(|kind| r.parts.get(kind).is_some())
+                    })
+                });
+            state.first = false;
+            if let Some(row) = row {
+                self.select_row(scene, live, row)?;
+                self.browser = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn docked(&self) -> bool {
+        self.studio.mounted && (self.active || self.playing())
+    }
+
+    pub fn playing(&self) -> bool {
+        self.studio.state.playing.is_some()
+    }
+
+    pub fn set_playing(&mut self, playing: Option<bool>) {
+        self.active = playing.is_none();
+        self.studio.state.playing = playing;
+        self.studio.state.dirty = true;
+        self.studio.state.hover = None;
+        self.studio.state.resize = None;
+        self.studio.state.chord = None;
+        self.invalidate_handles();
+        self.status(None);
+    }
+
+    pub fn can_start_play(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.active
+                && self.docked()
+                && !self.rebuilding()
+                && !self.graphics_open()
+                && !self.importing()
+                && self.studio.state.input.is_none()
+                && self.drag.is_none()
+                && !self.releasing_drag,
+            "Finish the current edit before Play"
+        );
+        Ok(())
+    }
+
+    pub fn pointer_over_viewport(&self) -> bool {
+        self.cursor
+            .is_some_and(|p| self.studio.state.layout.viewport.holds(p))
+    }
+
+    pub fn layout_docks(&mut self, window: vk::Extent2D, dpi: f64) {
+        if !self.docked() {
+            return;
+        }
+        let state = &mut self.studio.state;
+        let next = Layout::new([window.width, window.height], dpi, state.sizes, state.focus);
+        if state.layout != next {
+            state.layout = next;
+            state.dirty = true;
+            state.hover = None;
+            self.invalidate_handles();
+        }
+    }
+
+    pub fn viewport(&self, w: u32, h: u32, extent: vk::Extent2D) -> vk::Rect2D {
+        if self.docked() && self.studio.state.layout.size == [extent.width, extent.height] {
+            self.studio.state.layout.displayed()
+        } else {
+            super::super::shown_area(w, h, extent)
+        }
+    }
+
+    pub fn preview_rate(&self) -> Option<TraceRate> {
+        (self.docked() && self.active).then(|| self.studio.state.rate())
+    }
+
+    pub fn prepare_docks(
+        &mut self,
+        gpu: &mut Gpu,
+        slot: usize,
+        format: vk::Format,
+        scene: &Scene,
+        camera: &voxel_engine::types::Camera,
+    ) -> Result<()> {
+        if !self.docked() {
+            return Ok(());
+        }
+        let selected = self.selected_id();
+        let tool = self.tool();
+        let brush = self.brush.is_some();
+        let stamp = (self.revision, scene.inspection_revision(), selected);
+        let state = &mut self.studio.state;
+        let layout = state.layout;
+        let fonts = self.studio.fonts.get_or_insert_with(Fonts::default);
+        let docks = &mut self.studio.docks;
+        state.camera = Some(*camera);
+        if state.dirty || self.studio.stamp != Some(stamp) {
+            state.update(scene, selected);
+            let layout = layout;
+            let hover = state.hover.as_ref();
+            let s = layout.scale;
+            docks[0].paint(layout.title, s, fonts, hover, |ui| {
+                chrome::title(ui, state, scene)
+            });
+            docks[1].paint(layout.tools, s, fonts, hover, |ui| {
+                chrome::tools(ui, state, tool, brush)
+            });
+            docks[2].paint(layout.tree, s, fonts, hover, |ui| {
+                tree::draw(ui, state, scene, selected)
+            });
+            docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
+                inspector::draw(ui, state, scene, selected)
+            });
+            docks[4].paint(layout.assets, s, fonts, hover, |ui| {
+                gallery::draw(ui, state, scene)
+            });
+            docks[5].paint(layout.status, s, fonts, hover, |ui| {
+                chrome::status(ui, state, scene, self.notice.as_deref())
+            });
+            self.studio.stamp = Some(stamp);
+            state.dirty = false;
+        }
+        for dock in docks {
+            dock.upload(gpu, slot, format)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_docks(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        img: vk::Image,
+        slot: usize,
+    ) {
+        if self.docked() {
+            for dock in &self.studio.docks {
+                dock.record(d, cb, img, slot);
+            }
+        }
+    }
+
+    pub(super) fn studio_preview(&self) -> Option<Id> {
+        self.docked().then_some(self.studio.state.preview).flatten()
+    }
+}

@@ -70,7 +70,7 @@ impl CameraPreview {
 impl App {
     pub(super) fn frame_editor_selection(&mut self) -> Result<()> {
         let (Some(renderer), Some(swap)) = (&self.renderer, &self.swap) else { return Ok(()) };
-        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+        let shown = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
         self.editor.update_scale(scale);

@@ -1,0 +1,774 @@
+//! Route input to exactly one focused region. Text entry always wins over
+//! Vim navigation, editor tools and flight keys.
+use super::*;
+use anyhow::{bail, ensure, Context};
+
+use voxel_scene::{Change, Fields, Target};
+use winit::keyboard::ModifiersState as Mods;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::viewer) enum Request {
+    Handled,
+    Changed,
+    Frame,
+    Settings,
+    Play,
+    Pause,
+    Step,
+}
+
+impl From<bool> for Request {
+    fn from(b: bool) -> Self {
+        if b {
+            Self::Changed
+        } else {
+            Self::Handled
+        }
+    }
+}
+
+impl Input {
+    fn new(prompt: Prompt, text: String, replace: bool) -> Self {
+        let cursor = text.len();
+        Self {
+            prompt,
+            original: text.clone(),
+            target: None,
+            text,
+            replace,
+            cursor,
+        }
+    }
+    fn edit(&mut self, key: KeyCode, text: Option<&str>, mods: Mods) {
+        use KeyCode::*;
+        let previous = self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let next = self.text[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
+        let replace = std::mem::take(&mut self.replace);
+        match key {
+            KeyA if mods.control_key() => {
+                self.cursor = self.text.len();
+                self.replace = true;
+            }
+            ArrowLeft => self.cursor = if replace { 0 } else { previous },
+            ArrowRight => self.cursor = if replace { self.text.len() } else { next },
+            Home => self.cursor = 0,
+            End => self.cursor = self.text.len(),
+            Backspace | Delete if replace => {
+                self.text.clear();
+                self.cursor = 0;
+            }
+            Backspace => {
+                self.text.drain(previous..self.cursor);
+                self.cursor = previous;
+            }
+            Delete => {
+                self.text.drain(self.cursor..next);
+            }
+            KeyU if mods.control_key() => {
+                self.text.drain(..self.cursor);
+                self.cursor = 0;
+            }
+            KeyW if mods.control_key() => {
+                let before = &self.text[..self.cursor];
+                let i = before
+                    .trim_end()
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
+                self.text.drain(i..self.cursor);
+                self.cursor = i;
+            }
+            _ => {
+                if let Some(t) = text.filter(|s| {
+                    !s.is_empty()
+                        && !s.chars().any(char::is_control)
+                        && !mods.intersects(Mods::CONTROL | Mods::SUPER | Mods::ALT)
+                }) {
+                    if replace {
+                        self.text.clear();
+                        self.cursor = 0;
+                    }
+                    self.text.insert_str(self.cursor, t);
+                    self.cursor += t.len();
+                } else {
+                    self.replace = replace;
+                }
+            }
+        }
+    }
+}
+
+impl Editor {
+    pub(in crate::viewer::editor) fn stop_piloting(&mut self) {
+        if self.studio.state.preview.take().is_some() {
+            self.studio.state.dirty = true;
+        }
+    }
+
+    fn focus_dock(&mut self, focus: Focus) {
+        let state = &mut self.studio.state;
+        if focus != Focus::Viewport {
+            state.sizes.solo = false;
+        }
+        state.focus = focus;
+        state.chord = None;
+        state.dirty = true;
+    }
+
+    fn prompt(&mut self, p: Prompt, prefill: &str) -> Result<()> {
+        let (focus, input) = match p {
+            Prompt::Command => (
+                self.studio.state.focus,
+                Input::new(p, prefill.to_owned(), false),
+            ),
+            Prompt::Tree => (
+                Focus::Tree,
+                Input::new(p, self.studio.state.tree.query.clone(), true),
+            ),
+            Prompt::Assets => (
+                Focus::Assets,
+                Input::new(p, self.studio.state.gallery.query.clone(), true),
+            ),
+            Prompt::Value(i) => {
+                let ins = &mut self.studio.state.inspector;
+                let v = ins.get(i).context("No field selected")?.text.clone();
+                ins.cursor = i;
+                ins.step(0);
+                let mut input = Input::new(p, v, true);
+                input.target = ins.edit_target();
+                (Focus::Inspector, input)
+            }
+        };
+        self.focus_dock(focus);
+        self.studio.state.input = Some(input);
+        self.status(None);
+        Ok(())
+    }
+
+    fn filter_dock(&mut self, p: Prompt, value: String) {
+        let state = &mut self.studio.state;
+        match p {
+            Prompt::Tree => {
+                state.tree.query = value;
+                state.tree.offset = 0;
+                state.tree.rebuild();
+            }
+            Prompt::Assets => {
+                state.gallery.query = value;
+                state.gallery.filter(state.gallery.filter);
+            }
+            _ => return,
+        }
+        state.dirty = true;
+    }
+
+    fn edit_input(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+        key: KeyCode,
+        text: Option<&str>,
+        mods: Mods,
+    ) -> Result<Request> {
+        let mut input = self.studio.state.input.take().unwrap();
+        self.studio.state.dirty = true;
+        if key == KeyCode::Escape {
+            self.filter_dock(input.prompt, input.original);
+            self.status(None);
+            return Ok(Request::Handled);
+        }
+        if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
+            let result = (|| -> Result<Request> {
+                let selected = self.selected_id();
+                self.studio.state.update(scene, selected);
+                match input.prompt {
+                    Prompt::Tree => {
+                        let tree = &self.studio.state.tree;
+                        let first = scene
+                            .stage()
+                            .row(&tree.query)
+                            .or_else(|| tree.edge(false))
+                            .context("No matching entities")?;
+                        self.select_dock_row(scene, live, first)?;
+                    }
+                    Prompt::Assets => {
+                        self.studio.state.gallery.choose(0);
+                    }
+                    Prompt::Command => return self.ex(scene, live, &input.text),
+                    Prompt::Value(i) => {
+                        ensure!(
+                            input.target.is_some()
+                                && input.target == self.studio.state.inspector.edit_target(),
+                            "Scene or selection changed during edit. Esc to discard"
+                        );
+                        if let Some(change) =
+                            self.studio.state.inspector.change(scene, i, &input.text)?
+                        {
+                            self.apply_edit(scene, change)?;
+                            return Ok(Request::Changed);
+                        }
+                    }
+                }
+                self.status(None);
+                Ok(Request::Handled)
+            })();
+            if result.is_err() {
+                self.studio.state.input = Some(input);
+            }
+            return result;
+        }
+        input.edit(key, text, mods);
+        self.filter_dock(input.prompt, input.text.clone());
+        self.studio.state.input = Some(input);
+        self.notice = None;
+        Ok(Request::Handled)
+    }
+
+    fn select_dock_row(&mut self, scene: &Scene, live: Option<&Live>, row: usize) -> Result<()> {
+        self.cancel_drag();
+        self.cancel_assets();
+        self.close_brush();
+        self.stop_piloting();
+        self.select_row(scene, live, row)?;
+        self.status(None);
+        self.invalidate_handles();
+        Ok(())
+    }
+
+    fn open_dock_asset(&mut self, scene: &Scene) -> Result<()> {
+        let (kind, name) = self
+            .studio
+            .state
+            .gallery
+            .get()
+            .cloned()
+            .context("No asset selected")?;
+        match kind {
+            Filter::Models => {
+                self.dock_asset(scene, &name)?;
+                self.focus_dock(Focus::Viewport);
+                self.status(Some(format!(
+                    "Place {name}    Click a surface    Esc  Cancel"
+                )));
+            }
+            _ => self.status(Some(format!("Selected {name}"))),
+        }
+        Ok(())
+    }
+
+    fn perform(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+        action: Action,
+    ) -> Result<Request> {
+        use KeyCode::*;
+        self.studio.state.dirty = true;
+        let key = match action {
+            Action::Key(c) => Some((c, Mods::empty())),
+            Action::Undo => Some((KeyZ, Mods::CONTROL)),
+            Action::Redo => Some((KeyY, Mods::CONTROL)),
+            Action::Duplicate => Some((KeyD, Mods::CONTROL)),
+            Action::Delete => Some((Delete, Mods::empty())),
+            Action::Save => Some((KeyS, Mods::CONTROL)),
+            _ => None,
+        };
+        if let Some((c, m)) = key {
+            if m.is_empty() && matches!(c, KeyW | KeyE | KeyR | KeyB) {
+                self.cancel_assets();
+                self.close_browser();
+                if c != KeyB {
+                    self.close_brush();
+                }
+                self.focus_dock(Focus::Viewport);
+            }
+            let changed = self.key(scene, c, m)?;
+            if changed {
+                self.studio.state.gallery.invalidate();
+            }
+            return Ok(changed.into());
+        }
+        match action {
+            Action::Play => return Ok(Request::Play),
+            Action::Pause => return Ok(Request::Pause),
+            Action::Step => return Ok(Request::Step),
+            Action::Frame => return Ok(Request::Frame),
+            Action::Settings => return Ok(Request::Settings),
+            Action::Focus(f) => self.focus_dock(f),
+            Action::Prompt(p) => self.prompt(p, "")?,
+            Action::Clear(p) => self.filter_dock(p, String::new()),
+            Action::Solo => {
+                self.focus_dock(Focus::Viewport);
+                self.studio.state.sizes.solo ^= true;
+            }
+            Action::Quality => {
+                self.studio.state.quality = Some(match self.studio.state.rate() {
+                    TraceRate::Quarter => TraceRate::Eighth,
+                    TraceRate::Eighth => TraceRate::Sixteenth,
+                    TraceRate::Sixteenth => TraceRate::Full,
+                    TraceRate::Full => TraceRate::Half,
+                    _ => TraceRate::Quarter,
+                });
+            }
+            Action::Create => {
+                self.cancel_assets();
+                self.close_brush();
+                let eye = self.studio.state.camera.context("Viewport not ready")?;
+                if let Some(r) = self.creation_key(
+                    scene,
+                    eye,
+                    scene.env().exposure,
+                    KeyN,
+                    None,
+                    Mods::empty(),
+                    false,
+                ) {
+                    return r.map(Into::into);
+                }
+            }
+            Action::Import => {
+                self.cancel_assets();
+                self.toggle_assets(scene)?;
+                self.asset_key(scene, KeyI, Mods::empty())?;
+                self.focus_dock(Focus::Assets);
+            }
+            Action::Entity(id) => {
+                self.focus_dock(Focus::Tree);
+                if let Some(row) = scene.row_of(id) {
+                    self.select_dock_row(scene, live, row)?;
+                }
+            }
+            Action::Expand(id) => {
+                self.focus_dock(Focus::Tree);
+                self.studio.state.tree.toggle(id);
+            }
+            Action::Collapse => self.studio.state.tree.collapse_all(),
+            Action::Filter(filter) => {
+                self.focus_dock(Focus::Assets);
+                self.studio.state.gallery.filter(filter);
+            }
+            Action::Asset(i) => {
+                self.focus_dock(Focus::Assets);
+                self.studio.state.gallery.choose(i);
+                self.open_dock_asset(scene)?;
+            }
+            Action::Toggle(i) => {
+                self.focus_dock(Focus::Inspector);
+                self.studio.state.inspector.toggle(i);
+            }
+            Action::Enabled => {
+                let id = self.selected_id().context("Select an entity")?;
+                let rec = &scene.stage().entities()[scene.row_of(id).context("Entity removed")?];
+                let change = Change::SetOff {
+                    target: Target::Entity(rec.id.clone()),
+                    off: !rec.off,
+                };
+                self.apply_and_select(scene, change, Some(id))?;
+                return Ok(Request::Changed);
+            }
+            Action::AddPart => self.prompt(Prompt::Command, "add ")?,
+            Action::Preview => {
+                let selected = self.selected_id();
+                let state = &mut self.studio.state;
+                state.preview = if state.preview == selected {
+                    None
+                } else {
+                    selected
+                };
+            }
+            _ => unreachable!(),
+        }
+        Ok(Request::Handled)
+    }
+}
+
+impl Editor {
+    fn ex(&mut self, scene: &mut Scene, live: Option<&Live>, cmd: &str) -> Result<Request> {
+        let (head, arg) = cmd
+            .trim()
+            .split_once(char::is_whitespace)
+            .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
+        let action = match head {
+            "w" | "write" | "save" => Action::Save,
+            "u" | "undo" => Action::Undo,
+            "redo" => Action::Redo,
+            "play" => Action::Play,
+            "f" | "frame" => Action::Frame,
+            "new" => Action::Create,
+            "duplicate" => Action::Duplicate,
+            "import" if arg.is_empty() => Action::Import,
+            "import" => {
+                self.import_dropped(scene, std::path::Path::new(arg))?;
+                return Ok(Request::Handled);
+            }
+            "find" | "select" => Action::Entity(scene.id(arg).context("Unknown entity ID")?),
+            "place" => {
+                let g = &mut self.studio.state.gallery;
+                g.query.clear();
+                g.filter(Filter::Models);
+                g.update(scene, 0., 0.);
+                ensure!(g.find(arg), "No model named {arg}");
+                self.open_dock_asset(scene)?;
+                return Ok(Request::Handled);
+            }
+            "parent" | "rename" | "add" | "remove" => {
+                let id = self.selected_id().context("Select an entity")?;
+                let row = scene.row_of(id).context("No such entity")?;
+                let rec = &scene.stage().entities()[row];
+                let change = match head {
+                    "parent" => scene.reparent_branch(
+                        id,
+                        if matches!(arg, "" | "/") {
+                            None
+                        } else {
+                            Some(scene.id(arg).context("Unknown parent ID")?)
+                        },
+                        voxel_scene::ReparentMode::KeepWorld,
+                    )?,
+                    "rename" => Change::Rename {
+                        id: rec.id.clone(),
+                        name: arg.to_owned(),
+                    },
+                    _ => {
+                        let (kind, data) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                        ensure!(
+                            !kind.is_empty(),
+                            "Enter a component name, e.g. Light or View"
+                        );
+                        let kind = match kind {
+                            "light" => "Light",
+                            "camera" | "view" => "View",
+                            "transform" => "Transform",
+                            _ => kind,
+                        };
+                        let adding = head == "add";
+                        ensure!(
+                            rec.parts.get(kind).is_some() != adding,
+                            "Component {kind} is {}",
+                            if adding { "already present" } else { "absent" }
+                        );
+                        let fields = if !adding {
+                            None
+                        } else if data.is_empty() {
+                            Some(Fields::default())
+                        } else {
+                            Some(ron::from_str::<Fields>(data)?)
+                        };
+                        Change::SetPart {
+                            target: Target::Entity(rec.id.clone()),
+                            kind: kind.into(),
+                            fields,
+                        }
+                    }
+                };
+                self.apply_and_select(scene, change, Some(id))?;
+                return Ok(Request::Changed);
+            }
+            "tree" => Action::Focus(Focus::Tree),
+            "assets" => Action::Focus(Focus::Assets),
+            "inspector" => Action::Focus(Focus::Inspector),
+            "scene" => Action::Focus(Focus::Viewport),
+            "settings" => Action::Settings,
+            "layout" => {
+                self.studio.state.sizes = Sizes::default();
+                Action::Focus(Focus::Viewport)
+            }
+            _ => bail!("Unknown command {head:?}"),
+        };
+        self.perform(scene, live, action)
+    }
+
+    pub fn dock_key(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+        key: KeyCode,
+        text: Option<&str>,
+        mods: Mods,
+        repeat: bool,
+    ) -> Result<Option<Request>> {
+        use KeyCode::*;
+        if !self.docked() || self.graphics_open() || self.rebuilding() {
+            return Ok(None);
+        }
+        if self.playing() {
+            return Ok(match key {
+                F5 | Tab | F6 | F7 if repeat => Some(Request::Handled),
+                F5 | Tab => Some(Request::Play),
+                F6 => Some(Request::Pause),
+                F7 => Some(Request::Step),
+                _ => None,
+            });
+        }
+        if self.studio.state.input.is_some() {
+            return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
+        }
+        if self.drag.is_some() || self.browser.as_ref().is_some_and(|b| b.editing_text()) {
+            return Ok(None);
+        }
+        // Several keyboard events can arrive between presentations.
+        // Update row and field indices before acting on another motion.
+        let selected = self.selected_id();
+        self.studio.state.update(scene, selected);
+        let focus = self.studio.state.focus;
+        let chord = self.studio.state.chord.take();
+        let shift = mods.shift_key();
+        let plain = mods.is_empty();
+        let handle = Some(Request::Handled);
+        let action = match key {
+            KeyW if mods.control_key() && !repeat => {
+                self.studio.state.chord = Some(KeyW);
+                self.studio.state.dirty = true;
+                return Ok(handle);
+            }
+            KeyH if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Tree),
+            KeyL if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Inspector),
+            KeyJ if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Assets),
+            KeyK if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Viewport),
+            Semicolon if shift || text == Some(":") => Action::Prompt(Prompt::Command),
+            KeyF if mods.control_key() => Action::Prompt(if focus == Focus::Assets {
+                Prompt::Assets
+            } else {
+                Prompt::Tree
+            }),
+            Slash if plain => Action::Prompt(if focus == Focus::Assets {
+                Prompt::Assets
+            } else {
+                Prompt::Tree
+            }),
+            KeyU if plain => Action::Undo,
+            KeyR if mods.control_key() => Action::Redo,
+            F5 if repeat => return Ok(handle),
+            F5 => Action::Play,
+            Space if shift => Action::Solo,
+            Escape if self.palette.is_some() || self.brush.is_some() || self.browser.is_some() => {
+                return Ok(None)
+            }
+            Escape => {
+                self.stop_piloting();
+                self.studio.state.sizes.solo = false;
+                if focus == Focus::Tree && !self.studio.state.tree.query.is_empty() {
+                    Action::Clear(Prompt::Tree)
+                } else if focus == Focus::Assets && !self.studio.state.gallery.query.is_empty() {
+                    Action::Clear(Prompt::Assets)
+                } else {
+                    Action::Focus(Focus::Viewport)
+                }
+            }
+            KeyA if plain && focus != Focus::Assets => Action::Focus(Focus::Assets),
+            KeyC if plain => Action::Focus(Focus::Inspector),
+            KeyI if (plain || shift) && focus != Focus::Inspector => Action::Import,
+            KeyH if plain && focus == Focus::Viewport => Action::Focus(Focus::Tree),
+            _ if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) => return Ok(None),
+            _ if self.palette.is_some() || self.brush.is_some() || self.browser.is_some() => {
+                return Ok(None)
+            }
+            KeyF if plain => Action::Frame,
+            KeyG if plain && chord != Some(KeyG) => {
+                self.studio.state.chord = Some(KeyG);
+                self.studio.state.dirty = true;
+                return Ok(handle);
+            }
+            _ => {
+                let state = &mut self.studio.state;
+                state.dirty = true;
+                let is_first = key == Home || key == KeyG && chord == Some(KeyG);
+                let is_last = key == End || key == KeyG && shift;
+                let delta = match key {
+                    KeyJ | ArrowDown => Some(1),
+                    KeyK | ArrowUp => Some(-1),
+                    _ => None,
+                };
+                match focus {
+                    Focus::Tree => {
+                        let tree = &mut state.tree;
+                        let row = if is_first || is_last {
+                            tree.edge(is_last)
+                        } else if let Some(n) = delta {
+                            tree.relative(scene, n)
+                        } else if matches!(key, PageUp | PageDown) {
+                            tree.relative(
+                                scene,
+                                tree.page as isize * if key == PageDown { 1 } else { -1 },
+                            )
+                        } else if matches!(key, KeyH | KeyL | ArrowLeft | ArrowRight) {
+                            let Some(id) = self.selected_id() else {
+                                return Ok(handle);
+                            };
+                            let Some(row) = scene.row_of(id) else {
+                                return Ok(handle);
+                            };
+                            let children = scene.stage().child_rows(Some(row));
+                            let left = matches!(key, KeyH | ArrowLeft);
+                            if !children.is_empty() && self.studio.state.tree.expanded(id) == left {
+                                self.studio.state.tree.toggle(id);
+                                return Ok(handle);
+                            } else if left {
+                                scene.stage().entities()[row]
+                                    .parent
+                                    .as_ref()
+                                    .and_then(|p| scene.stage().row(&p.0))
+                            } else {
+                                children.first().copied()
+                            }
+                        } else if key == Enter {
+                            self.focus_dock(Focus::Inspector);
+                            return Ok(handle);
+                        } else {
+                            return Ok(None);
+                        };
+                        if let Some(row) = row {
+                            self.select_dock_row(scene, live, row)?;
+                        }
+                        return Ok(handle);
+                    }
+                    Focus::Assets => {
+                        let g = &mut state.gallery;
+                        if is_first || is_last {
+                            g.choose(if is_first { 0 } else { usize::MAX });
+                            return Ok(handle);
+                        }
+                        if let Some(n) = delta {
+                            g.step(n * g.columns as isize);
+                            return Ok(handle);
+                        }
+                        match key {
+                            KeyH | ArrowLeft => {
+                                g.step(-1);
+                                return Ok(handle);
+                            }
+                            KeyL | ArrowRight => {
+                                g.step(1);
+                                return Ok(handle);
+                            }
+                            Enter | NumpadEnter => {
+                                self.open_dock_asset(scene)?;
+                                return Ok(handle);
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    Focus::Inspector => {
+                        let ins = &mut state.inspector;
+                        if is_first || is_last {
+                            ins.step(if is_first { isize::MIN } else { isize::MAX });
+                            return Ok(handle);
+                        }
+                        if let Some(n) = delta {
+                            ins.step(n);
+                            return Ok(handle);
+                        }
+                        match key {
+                            KeyH => {
+                                ins.step(-1);
+                                return Ok(handle);
+                            }
+                            KeyL => {
+                                ins.step(1);
+                                return Ok(handle);
+                            }
+                            KeyI | Enter | NumpadEnter => Action::Prompt(Prompt::Value(ins.cursor)),
+                            KeyV => Action::Preview,
+                            _ => return Ok(None),
+                        }
+                    }
+                    Focus::Viewport => return Ok(None),
+                }
+            }
+        };
+        if repeat && !matches!(action, Action::Focus(_)) {
+            return Ok(handle);
+        }
+        if matches!(action, Action::Focus(_)) && focus == Focus::Viewport && self.palette.is_some()
+        {
+            self.cancel_assets();
+        }
+        Ok(Some(self.perform(scene, live, action)?))
+    }
+}
+
+impl Editor {
+    pub fn dock_pointer(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+    ) -> Result<Option<Request>> {
+        if !self.docked() {
+            return Ok(None);
+        }
+        let Some(p) = self.cursor else {
+            return Ok(None);
+        };
+        if self.playing() {
+            return Ok(match self.studio.action(p) {
+                Some(Action::Play) => Some(Request::Play),
+                Some(Action::Pause) => Some(Request::Pause),
+                Some(Action::Step) => Some(Request::Step),
+                _ if self.pointer_over_viewport() => None,
+                _ => Some(Request::Handled),
+            });
+        }
+        let state = &mut self.studio.state;
+        if let Some(split) = state.layout.divider(p) {
+            state.resize = Some(split);
+            return Ok(Some(Request::Handled));
+        }
+        if let Some(input) = state.input.take() {
+            self.filter_dock(input.prompt, input.original);
+        }
+        self.studio.state.dirty = true;
+        if self.studio.state.layout.viewport.holds(p) {
+            self.focus_dock(Focus::Viewport);
+            return Ok(None);
+        }
+        if let Some(action) = self.studio.action(p).cloned() {
+            return Ok(Some(self.perform(scene, live, action)?));
+        }
+        Ok(Some(Request::Handled))
+    }
+
+    pub fn dock_motion(&mut self, p: [f64; 2]) {
+        if !self.docked() || self.graphics_open() {
+            return;
+        }
+        let action = self.studio.action(p).cloned();
+        let state = &mut self.studio.state;
+        if let Some(split) = state.resize {
+            state.layout.resize(&mut state.sizes, split, p);
+            state.dirty = true;
+        } else if state.hover != action {
+            state.hover = action;
+            state.dirty = true;
+        }
+    }
+    pub fn dock_release(&mut self) {
+        self.studio.state.resize = None;
+    }
+
+    pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if !self.docked() {
+            return false;
+        }
+        let Some(p) = self.cursor else {
+            return false;
+        };
+        let state = &mut self.studio.state;
+        let l = state.layout;
+        if l.tree.holds(p) {
+            state.tree.scroll(lines);
+        } else if l.inspector.holds(p) {
+            state.inspector.scroll(lines);
+        } else if l.assets.holds(p) {
+            state.gallery.scroll(lines.signum());
+        } else {
+            return false;
+        }
+        state.dirty = true;
+        true
+    }
+}

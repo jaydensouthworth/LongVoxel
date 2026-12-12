@@ -290,6 +290,28 @@ impl Preview {
 }
 
 impl Editor {
+    pub(super) fn dock_asset(&mut self, scene: &Scene, name: &str) -> Result<()> {
+        let mut p = Palette::open(scene)?;
+        let index = p.names.iter().position(|n| n == name).context("Missing model")?;
+        p.offset = index;
+        p.choose(scene, index)?;
+        self.cancel_drag();
+        self.close_brush();
+        self.browser = None;
+        self.palette = Some(p);
+        self.picture = None;
+        Ok(())
+    }
+
+    pub(super) fn importing(&self) -> bool {
+        self.palette.as_ref().is_some_and(|p| p.import.is_some())
+    }
+
+    pub(super) fn dock_placing(&self) -> bool {
+        self.palette.as_ref().is_some_and(|p| p.chosen.is_some() && p.import.is_none()
+            && !p.layers.is_empty() && !self.rebuilding())
+    }
+
     pub(super) fn toggle_assets(&mut self, scene: &Scene) -> Result<()> {
         if self.palette.is_some() {
             self.palette = None;

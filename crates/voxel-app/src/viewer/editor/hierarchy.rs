@@ -1,5 +1,6 @@
 //! Paged access to the composed stage. Only the visible rows are copied into the panel.
 mod field;
+pub(super) use field::field_change;
 mod create;
 use super::*;
 use voxel_scene::{Stage, Target};
@@ -359,6 +360,7 @@ impl Browser {
 
 impl Editor {
     pub fn end_camera_preview(&mut self) {
+        self.stop_piloting();
         if let Some(preview) = self.browser.as_mut().and_then(|b| b.preview.as_mut()) {
             *preview = false;
             self.picture = None;
@@ -366,6 +368,7 @@ impl Editor {
     }
 
     pub fn preview_view(&self) -> Option<Id> {
+        if let Some(id) = self.studio_preview() { return Some(id); }
         let b = self.browser.as_ref()?;
         match &b.page {
             Page::Parts { owner, kind } if b.preview == Some(true) && kind == "View" => Some(*owner),
@@ -577,7 +580,7 @@ impl Editor {
         let component_view = selected.bounds.is_none() && !awaiting_pose;
         self.selected = Some(selected);
         self.close_browser();
-        if component_view {
+        if component_view && !self.docked() {
             self.show_browser(scene, Browser::parts(scene, row));
         }
         Ok(())

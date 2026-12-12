@@ -829,7 +829,7 @@ impl Scene {
     }
 
     /// Which row of the stage the entity of this number is.
-    pub(crate) fn row_of(&self, id: Id) -> Option<usize> {
+    pub fn row_of(&self, id: Id) -> Option<usize> {
         self.stage.number_rows.get(&id).copied()
     }
 
@@ -1210,6 +1210,13 @@ impl Scene {
     /// generated model sets. Read through the same source and pivot as placement.
     pub fn placement_models(&self, name: &str) -> Result<Vec<(String, voxel_engine::source::PrefabGrid)>> {
         self.stage.model_ref(name)?.placement_grids(name, &self.reg, &self.build())
+    }
+
+    /// Bake a model for off-screen inspection or a game-specific CPU
+    /// query. Use a member name returned by `placement_models` for sets.
+    pub fn bake_model(&self, name: &str) -> Result<voxel_engine::place::VoxelModel> {
+        let (source, member) = crate::hand::model_member(&self.stage, name)?;
+        source.dense_member(name, member, &self.reg, &self.build())
     }
 
     /// Report an I/O or integrity failure recorded by the streaming voxel source.

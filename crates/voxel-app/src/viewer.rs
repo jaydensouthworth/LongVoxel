@@ -8,6 +8,7 @@ mod graphics;
 use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
+mod playtest;
 mod rebuild;
 use latency::LatencySample;
 mod tour;
@@ -217,6 +218,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         low_fps: None,
         cam: cfg.start_camera,
         camera_preview: camera::CameraPreview::default(),
+        playtest: None,
         cfg,
         scene,
         gpu: Some(gpu),
@@ -328,6 +330,7 @@ struct App {
     frame_idx: u64,
     cam: Camera,
     camera_preview: camera::CameraPreview,
+    playtest: Option<Box<playtest::Playtest>>,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
     input: GameplayInput,
@@ -945,7 +948,19 @@ impl App {
             Err(error) => return Err(error.into()),
         };
         let t_acquire = Instant::now();
+        let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
+        let extent = self.swap.as_ref().unwrap().surface.extent;
+        self.editor.layout_docks(extent, scale);
         if self.editor.active { self.sync_editor_camera()?; }
+        let renderer = self.renderer.as_mut().unwrap();
+        let view_size = if self.editor.docked() {
+            let shown = self.editor.viewport(renderer.width, renderer.height, extent);
+            [shown.extent.width, shown.extent.height]
+        } else {
+            [renderer.width, renderer.height]
+        };
+        renderer.set_viewport_aspect(view_size[0], view_size[1]);
+        let view_aspect = view_size[0] as f32 / view_size[1] as f32;
         if self.scripted_acts() { self.exit_requested = true; }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
@@ -995,7 +1010,9 @@ impl App {
                 self.exit_requested = true;
             }
         } else {
-            self.integrate_input(dt.min(0.1))?;
+            if !self.playtest.as_ref().is_some_and(|play| play.paused()) {
+                self.integrate_input(dt.min(0.1))?;
+            }
             // (--exit-after: a window that closes itself, for checks run
             // from a script)
             if self.cfg.exit_after_s > 0.0 && self.time0.elapsed().as_secs_f32() > self.cfg.exit_after_s {
@@ -1004,7 +1021,7 @@ impl App {
         }
         let mut rate = self.cfg.display.settings.trace_rate;
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-            if let Some(g) = self.governor.as_mut() {
+            if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active && !self.playtest.as_ref().is_some_and(|play| play.paused())) {
                 rate = [TraceRate::Quarter, TraceRate::Eighth, TraceRate::Sixteenth][g.frame(dt)];
             }
             self.dts.push(dt);
@@ -1018,11 +1035,14 @@ impl App {
             }
         }
 
+        if let Some(preview) = self.editor.preview_rate() {
+            rate = preview;
+        }
         if !self.scene.audio().is_empty() || self.audio.started() {
             self.marker_sounds.sync(self.scene.audio());
             self.audio.update(self.scene.audio(), voxel_audio::Listener {
                 at: self.cam.pos, right: self.cam.basis().x_axis.as_dvec3(),
-            }, self.editor.active);
+            }, self.editor.active || self.playtest.as_ref().is_some_and(|play| play.paused()));
         }
 
         let setup = FrameSetup {
@@ -1043,7 +1063,7 @@ impl App {
                 let p = self.cam.pos / voxel_engine::VOXEL_SIZE_M as f64;
                 self.live.as_ref().unwrap().streamer().clearance_vox(p.to_array())
             },
-            time_s: self.time0.elapsed().as_secs_f64(),
+            time_s: self.playtest.as_ref().map_or_else(|| self.time0.elapsed().as_secs_f64(), |play| play.seconds()),
         };
         if self.cfg.debug == 2.0 {
             if let Some(r) = self.renderer.as_mut() {
@@ -1110,7 +1130,7 @@ impl App {
         if self.hud_enabled {
             let surface = &self.swap.as_ref().unwrap().surface;
             let renderer = self.renderer.as_ref().unwrap();
-            let area = shown_area(renderer.width, renderer.height, surface.extent);
+            let area = self.editor.viewport(renderer.width, renderer.height, surface.extent);
             let size = [area.extent.width, area.extent.height];
             let scale = self.window.as_ref().unwrap().scale_factor() as f32;
             let gpu = self.gpu.as_mut().unwrap();
@@ -1121,6 +1141,12 @@ impl App {
             let (hud, draw) = self.hud.as_mut().unwrap();
             draw.set_format(gpu, surface.format)?;
             draw.prepare(gpu, slot, hud.frame(&setup.camera, size, scale, lamps, self.low_fps))?;
+        }
+        if self.editor.docked() {
+            if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
+            self.editor.update_scale(scale);
+            let format = self.swap.as_ref().unwrap().surface.format;
+            self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
         }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
@@ -1143,7 +1169,7 @@ impl App {
             &self.cfg.effects,
             &setup.camera,
             renderer.eye(&self.cam, &[]).to_array(),
-            renderer.width as f32 / renderer.height as f32,
+            view_aspect,
             setup.time_s,
             renderer.wind_speed(),
             setup.clearance_vox * voxel_engine::VOXEL_SIZE_M,
@@ -1237,10 +1263,10 @@ impl App {
         }
         self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
         if live.animation.formations.any() {
-            live.animation.collect_units(self.cam, [renderer.width, renderer.height])?;
+            live.animation.collect_units(self.cam, view_size)?;
             self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &live.animation.formations.frame)?;
         }
-        let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
+        let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, view_aspect);
         let gas_parity = renderer.next_parity();
         // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
         let gases = self.swap.as_mut().unwrap().gas.prepare(gas_parity, &gas_view, &live.gases);
@@ -1364,7 +1390,7 @@ impl App {
             // compositor that tiles gives a window what room it has: a
             // tall column, say) shows it as large as it fits, in the
             // middle, with black beside it - not stretched to the window.
-            let shown_at = shown_area(renderer.width, renderer.height, swap.surface.extent);
+            let shown_at = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
             if shown_at.extent != swap.surface.extent {
                 d.cmd_clear_color_image(
                     cb,
@@ -1470,7 +1496,7 @@ impl App {
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
                 }
             });
-            if self.editor.active || self.editor.graphics_open() {
+            if self.editor.docked() || self.editor.graphics_open() {
                 let to_ui = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(shown.1)
                     .src_access_mask(shown.2)
@@ -1489,7 +1515,7 @@ impl App {
                 if self.editor.graphics_open() {
                     self.editor.graphics_mode(graphics::actual_mode(swap.surface.present_mode));
                     self.editor.update_scale(scale);
-                } else {
+                } else if self.editor.active {
                     self.editor.refresh(&self.scene, self.live.as_ref())?;
                     self.editor.update_scale(scale);
                     self.editor.update_brush_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
@@ -1822,6 +1848,7 @@ impl App {
         self.gamepads.invalidate();
         self.tour_on = false;
         self.editor.toggle(on);
+        if on { self.editor.mount(&self.scene, self.live.as_ref())?; }
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         self.sync_editor_camera()?;
         if let Some(live) = &mut self.live {
@@ -1882,6 +1909,29 @@ impl App {
         }
     }
 
+    fn dock_request(&mut self, result: Result<Option<editor::Request>>) -> bool {
+        use editor::Request;
+        let action = match result {
+            Ok(None) => return false,
+            Err(err) => Err(err),
+            Ok(Some(Request::Handled)) => return true,
+            Ok(Some(Request::Changed)) => {
+                self.finish_editor_change(Ok(true));
+                return true;
+            }
+            Ok(Some(Request::Frame)) => self.frame_editor_selection(),
+            Ok(Some(Request::Settings)) => self.open_graphics(),
+            Ok(Some(Request::Play)) => self.toggle_playtest(),
+            Ok(Some(Request::Pause)) => self.pause_playtest(false),
+            Ok(Some(Request::Step)) => self.pause_playtest(true),
+        };
+        if let Err(err) = action {
+            self.editor.status(Some(err.to_string()));
+            log::error!("editor: {err:#}");
+        }
+        true
+    }
+
     fn select_pointer(&mut self) -> Result<bool> {
         let Some(swap) = self.swap.as_ref() else {
             return Ok(false);
@@ -1889,7 +1939,7 @@ impl App {
         let Some(renderer) = self.renderer.as_ref() else {
             return Ok(false);
         };
-        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+        let shown = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
         self.editor.refresh(&self.scene, self.live.as_ref())?;
         self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
         if let Some(changed) = self.editor.brush_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? { return Ok(changed); }
@@ -1911,7 +1961,7 @@ impl App {
             Mode::Inactive
         } else if self.editor.graphics_open() {
             Mode::Settings
-        } else if self.editor.active {
+        } else if self.editor.active || self.playtest.as_ref().is_some_and(|play| play.paused()) {
             Mode::Inactive
         } else {
             Mode::Play
@@ -2097,7 +2147,7 @@ impl App {
                 }
                 WindowEvent::MouseInput { button: winit::event::MouseButton::Left, state: ElementState::Pressed, .. } => {
                     if let (Some(renderer), Some(swap)) = (&self.renderer, &self.swap) {
-                        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+                        let shown = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
                         if self.editor.rebuild_cancel_hit(shown) {
                             self.cancel_rebuild("World rebuild cancelled".into());
                         }
@@ -2135,6 +2185,20 @@ impl App {
                                 }
                                 return;
                             }
+                            if self.editor.docked() {
+                                let result = self.editor.dock_key(&mut self.scene, self.live.as_ref(), code,
+                                    event.text.as_deref(), self.modifiers, event.repeat);
+                                if self.dock_request(result) { return; }
+                            }
+                            if self.playtest.is_some() {
+                                if code == KeyCode::Escape {
+                                    self.reset_play_input();
+                                    return;
+                                }
+                                if self.playtest.as_ref().is_some_and(|play| play.paused()) {
+                                    return;
+                                }
+                            }
                             if self.editor.active && code == KeyCode::F3 && !self.editor.graphics_open() {
                                 if !event.repeat { self.hud_enabled = !self.hud_enabled; }
                                 return;
@@ -2147,7 +2211,9 @@ impl App {
                             }
                             if code == KeyCode::Tab {
                                 if !event.repeat {
-                                    if let Err(e) = self.set_editor(!self.editor.active) {
+                                    if self.cfg.edit && self.editor.active {
+                                        self.dock_request(Ok(Some(editor::Request::Play)));
+                                    } else if let Err(e) = self.set_editor(!self.editor.active) {
                                         log::error!("editor: {e:#}");
                                     }
                                 }
@@ -2212,6 +2278,9 @@ impl App {
                                         settings.fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_none());
                                         self.apply_graphics(settings);
                                     }
+                                }
+                                KeyCode::KeyQ if self.editor.playing() => {
+                                    if !event.repeat { self.dock_request(Ok(Some(editor::Request::Play))); }
                                 }
                                 KeyCode::KeyQ => el.exit(),
                                 KeyCode::KeyB => {
@@ -2345,15 +2414,18 @@ impl App {
                 self.modifiers = ModifiersState::default();
                 self.input.state.clear();
                 self.set_locked(false);
+                self.editor.dock_release();
                 self.editor.cursor = None;
                 self.editor.was_locked = false;
                 self.editor.graphics_lost_focus();
             }
             WindowEvent::CursorMoved { position, .. } if !self.locked => {
+                self.editor.dock_motion([position.x, position.y]);
                 self.editor.move_pointer([position.x, position.y]);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.editor.cancel_drag();
+                self.editor.dock_release();
                 self.editor.cursor = None;
             }
             WindowEvent::MouseInput {
@@ -2368,15 +2440,25 @@ impl App {
                     }
                     if button == winit::event::MouseButton::Left {
                         if let (Some(swap), Some(renderer)) = (&self.swap, &self.renderer) {
-                            let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+                            let shown = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
                             self.editor.update_scale(self.window.as_ref().map_or(1., |w| w.scale_factor()));
                             if let Some(action) = self.editor.graphics_click(shown) { self.graphics_action(action); }
                         }
                     }
                 } else if self.editor.active {
                     if button == winit::event::MouseButton::Left {
+                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref());
+                        if self.dock_request(result) { return; }
                         let result = self.select_pointer();
                         self.finish_editor_change(result);
+                    }
+                } else if self.editor.playing() && !self.locked {
+                    if button == winit::event::MouseButton::Left {
+                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref());
+                        if self.dock_request(result) { return; }
+                    }
+                    if self.editor.pointer_over_viewport() && !self.playtest.as_ref().is_some_and(|play| play.paused()) {
+                        self.set_locked(true);
                     }
                 } else if !self.locked {
                     self.set_locked(true);
@@ -2387,6 +2469,7 @@ impl App {
             WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
                 self.input.state.release(Control::Mouse(button));
                 if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
+                    self.editor.dock_release();
                     let result = self.editor.release_drag(&mut self.scene);
                     self.finish_editor_change(result);
                 }
@@ -2399,7 +2482,7 @@ impl App {
                 };
                 if y != 0. {
                     let lines = if y > 0. { -1 } else { 1 };
-                    if !self.editor.scroll_browser(&self.scene, lines) { self.editor.scroll_assets(lines); }
+                    if !self.editor.scroll_docks(lines) && !self.editor.scroll_browser(&self.scene, lines) { self.editor.scroll_assets(lines); }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {

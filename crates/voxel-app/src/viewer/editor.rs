@@ -9,6 +9,8 @@ mod handles;
 mod graphics;
 pub(super) use graphics::GraphicsAction;
 mod hierarchy;
+mod studio;
+pub(super) use studio::Request;
 
 use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};
@@ -65,6 +67,7 @@ impl Selected {
 #[derive(Default)]
 pub(super) struct Editor {
     pub active: bool,
+    studio: studio::Studio,
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
@@ -88,7 +91,7 @@ pub(super) struct Editor {
     slots: Vec<(Buffer, Option<(u64, vk::Format)>)>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct Rect {
     x: i32,
     y: i32,
@@ -454,6 +457,7 @@ impl Editor {
     }
 
     pub fn destroy(&mut self, gpu: &mut Gpu) {
+        self.studio.destroy(gpu);
         for (b, _) in self.slots.drain(..) {
             gpu.destroy_buffer(b);
         }
@@ -532,6 +536,8 @@ impl Editor {
                 brush.panel(scale, self.notice.as_deref())
             } else if let Some(browser) = &self.browser {
                 browser.panel(scale, self.notice.as_deref())
+            } else if self.docked() && (self.palette.is_none() || self.dock_placing()) {
+                Panel { rgba: Vec::new(), size: [0; 2], scale }
             } else if let Some(palette) = &self.palette {
                 palette.panel(scale, self.notice.as_deref(), self.rebuilding())
             } else {
@@ -637,6 +643,8 @@ impl Editor {
         camera: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
+        self.record_docks(d, cb, img, slot);
+        if self.playing() && !self.graphics_open() { return Ok(()); }
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);

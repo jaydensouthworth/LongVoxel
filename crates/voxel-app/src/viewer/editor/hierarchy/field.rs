@@ -13,6 +13,15 @@ enum Field {
     Exposure,
 }
 
+pub(in crate::viewer::editor) fn field_change(
+    kind: &str,
+    key: &str,
+    id: voxel_scene::IdText,
+    value: &str,
+) -> Result<Option<Change>> {
+    Field::from_key(kind, key).map(|f| f.change(id, value)).transpose()
+}
+
 impl Field {
     fn from_key(kind: &str, key: &str) -> Option<Self> {
         match (kind, key) {
