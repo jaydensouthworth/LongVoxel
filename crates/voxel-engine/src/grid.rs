@@ -111,25 +111,28 @@ impl GridRenderer {
         gas_layout: vk::DescriptorSetLayout,
         format: vk::Format,
     ) -> Result<Self> {
-        let layouts = [frame_layout, gas_layout];
+        Self::with_shader::<Push>(gpu, &[frame_layout, gas_layout], format, shaders::GRID_FRAG)
+    }
+
+    /// Common depth-aware, premultiplied full-screen guide pipeline.
+    pub(crate) fn with_shader<T: bytemuck::Pod>(
+        gpu: &Gpu,
+        layouts: &[vk::DescriptorSetLayout],
+        format: vk::Format,
+        fragment: &[u8],
+    ) -> Result<Self> {
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .size(std::mem::size_of::<Push>() as u32)];
+            .size(std::mem::size_of::<T>() as u32)];
         let layout = unsafe {
             gpu.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&layouts)
+                    .set_layouts(layouts)
                     .push_constant_ranges(&push),
                 None,
             )?
         };
-        match GasRenderer::composite_pipeline(
-            gpu,
-            layout,
-            format,
-            shaders::GRID_VERT,
-            shaders::GRID_FRAG,
-        ) {
+        match GasRenderer::composite_pipeline(gpu, layout, format, shaders::GRID_VERT, fragment) {
             Ok(pipeline) => Ok(Self { layout, pipeline }),
             Err(err) => {
                 unsafe {
@@ -171,6 +174,22 @@ impl GridRenderer {
             axis: projection.axis as u32,
             bodies: bodies as u32,
         };
+        self.draw(d, cb, &sets, target, area, &push);
+    }
+
+    pub(crate) fn draw<T: bytemuck::Pod>(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        sets: &[vk::DescriptorSet],
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        push: &T,
+    ) {
+        let width = area.extent.width as f32;
+        let height = area.extent.height as f32;
+        let x = area.offset.x as f32;
+        let y = area.offset.y as f32;
         unsafe {
             let color = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
             let mem = [vk::MemoryBarrier2::default()
@@ -216,7 +235,7 @@ impl GridRenderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.layout,
                 0,
-                &sets,
+                sets,
                 &[],
             );
             d.cmd_push_constants(
@@ -224,7 +243,7 @@ impl GridRenderer {
                 self.layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                bytemuck::bytes_of(&push),
+                bytemuck::bytes_of(push),
             );
             d.cmd_draw(cb, 3, 1, 0, 0);
             d.cmd_end_rendering(cb);

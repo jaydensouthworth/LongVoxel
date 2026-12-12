@@ -158,6 +158,7 @@ struct State {
     resize: Option<Split>,
     dirty: bool,
     modified: bool,
+    placing: bool,
     first: bool,
     camera: Option<voxel_engine::types::Camera>,
 }
@@ -436,6 +437,8 @@ impl Editor {
         let fonts = self.studio.fonts.get_or_insert_with(Fonts::default);
         let docks = &mut self.studio.docks;
         state.camera = Some(*camera);
+        state.placing =
+            self.palette.as_ref().is_some_and(|p| p.placing()) && state.playing.is_none();
         let mut regions = std::mem::take(&mut state.repaint);
         if state.dirty || self.studio.stamp != Some(stamp) {
             state.update(scene, selected);

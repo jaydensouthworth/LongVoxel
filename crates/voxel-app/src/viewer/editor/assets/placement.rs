@@ -213,3 +213,39 @@ mod tests {
         }
     }
 }
+
+impl super::Editor {
+    /// Bake only after the first surface hit. Very large or logic-only
+    /// prefabs retain their oriented outline without reserving a volume.
+    pub(in crate::viewer) fn placement_ghost(
+        &mut self,
+        scene: &super::Scene,
+        eye: DVec3,
+    ) -> Option<voxel_engine::ghost::Instance<'_>> {
+        use voxel_engine::ghost::{Volume, PREVIEW_LIMIT};
+        let p = self.palette.as_mut().filter(|p| p.placing())?;
+        let at = p.preview?.at;
+        let rev = scene.inspection_revision();
+        if p.ghost.as_ref().is_none_or(|(r, _)| *r != rev) {
+            let (name, grid) = p.model()?;
+            let len = grid
+                .size
+                .into_iter()
+                .try_fold(1usize, |a, n| a.checked_mul(n as usize))?;
+            let volume = if len <= PREVIEW_LIMIT && grid.size.into_iter().all(|n| n <= 2048) {
+                let model = if p.linked() {
+                    scene.bake_template(name, PREVIEW_LIMIT).ok().flatten()
+                } else {
+                    scene.bake_model(name).ok()
+                };
+                model.and_then(|model| Volume::new(&model, |id| scene.materials().albedo(id)))
+            } else {
+                None
+            };
+            p.ghost = Some((rev, volume));
+        }
+        let q = rotation(p.placement.angles).quat().as_dquat();
+        let unit = scene.frame().voxel_m * f64::from(p.placement.scale);
+        p.ghost.as_ref()?.1.as_ref()?.at(eye, at, q, unit)
+    }
+}

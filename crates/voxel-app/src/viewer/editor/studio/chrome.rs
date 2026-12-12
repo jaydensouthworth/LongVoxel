@@ -437,6 +437,8 @@ pub(super) fn status(
         ("DROP", ACCENT)
     } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
         ("PARENT", GOLD)
+    } else if state.placing {
+        ("PLACE", ACCENT)
     } else if group.visual {
         ("VISUAL", GOLD)
     } else {
@@ -510,6 +512,8 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if state.placing {
+        "Click  Place    r  Turn   y  Yaw   s  Snap   t  Repeat    Esc  Finish"
     } else if group.visual {
         "j k  Extend    v  Finish    F  Frame    ^D  Duplicate    Del  Delete"
     } else if count > 1

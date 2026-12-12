@@ -101,6 +101,7 @@ impl Layers {
         SwapCtx {
             surface,
             grid: None,
+            ghost: None,
             particles,
             bodies,
             gas,

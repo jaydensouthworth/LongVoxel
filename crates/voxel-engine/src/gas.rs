@@ -885,7 +885,24 @@ impl OverFrame<'_> {
         mark: &dyn Fn(u32),
         grid: Option<(&crate::grid::GridRenderer, crate::grid::Projection)>,
     ) {
-        let keep_depth = self.gas.any(parity) || grid.is_some();
+        self.record_with_guides(d,cb,frame_set,parity,target,area,mark,grid,None);
+    }
+
+    /// Editor-only guides sample the depths after simulation rendering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_guides(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        mark: &dyn Fn(u32),
+        grid: Option<(&crate::grid::GridRenderer, crate::grid::Projection)>,
+        ghost: Option<(&crate::ghost::Renderer, crate::ghost::Draw)>,
+    ) {
+        let keep_depth = self.gas.any(parity) || grid.is_some() || ghost.is_some();
         let drawn = self.bodies.record_lit(d, cb, frame_set, parity, target, area, self.body_count, keep_depth);
         mark(1);
         if keep_depth {
@@ -896,6 +913,9 @@ impl OverFrame<'_> {
         self.particles.record(d, cb, frame_set, self.gas.set(), parity, target, area, self.draws);
         if let Some((grid, projection)) = grid {
             grid.record(d, cb, [frame_set, self.gas.set()], target, area, drawn, projection);
+        }
+        if let Some((renderer, preview)) = ghost {
+            renderer.record(d, cb, [frame_set, self.gas.set()], target, area, drawn, preview);
         }
     }
 }

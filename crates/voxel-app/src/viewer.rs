@@ -135,12 +135,14 @@ struct SwapCtx {
     bodies: voxel_engine::bodies::BodyRenderer,
     gas: voxel_engine::gas::GasRenderer,
     grid: Option<voxel_engine::grid::GridRenderer>,
+    ghost: Option<voxel_engine::ghost::Renderer>,
     sheet: voxel_engine::sheet::SheetRenderer,
 }
 
 impl SwapCtx {
     fn destroy(self, gpu: &mut Gpu) {
         if let Some(grid) = self.grid { grid.destroy(gpu); }
+        if let Some(ghost) = self.ghost { ghost.destroy(gpu); }
         self.particles.destroy(gpu);
         self.gas.destroy(gpu);
         self.bodies.destroy(gpu);
@@ -668,6 +670,7 @@ impl App {
             if let Some(old) = &mut self.swap {
                 if old.surface.format != format.format {
                     if let Some(grid) = old.grid.take() { grid.destroy(gpu); }
+                    if let Some(ghost) = old.ghost.take() { ghost.destroy(gpu); }
                     old.bodies.set_surface_format(gpu, format.format)?;
                     old.gas.set_surface_format(gpu, format.format)?;
                     old.particles.set_surface_format(gpu, format.format)?;
@@ -1145,6 +1148,23 @@ impl App {
             }
             draw.prepare(gpu, slot, list)?;
         }
+        let mut ghost = None;
+        if let Some(pass) = &mut self.swap.as_mut().unwrap().ghost {
+            pass.reclaim(self.gpu.as_mut().unwrap(), slot);
+        }
+        if guides {
+            if let Some(instance) = self.editor.placement_ghost(&self.scene, setup.camera.pos) {
+                let gpu = self.gpu.as_mut().unwrap();
+                let swap = self.swap.as_mut().unwrap();
+                if swap.ghost.is_none() {
+                    swap.ghost = Some(voxel_engine::ghost::Renderer::new(
+                        gpu, self.renderer.as_ref().unwrap().set_layout(), swap.gas.set_layout(),
+                        swap.surface.format, FRAMES_IN_FLIGHT,
+                    )?);
+                }
+                ghost = Some(swap.ghost.as_mut().unwrap().prepare(gpu, slot, instance)?);
+            }
+        }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
         let renderer = self.renderer.as_mut().unwrap();
@@ -1467,7 +1487,7 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, |mark| {
-                if over.any(parity) || grid.is_some() {
+                if over.any(parity) || grid.is_some() || ghost.is_some() {
                     over.record_layer(d, cb, renderer.frame_set(parity), parity);
                     mark(0);
                     let to_draw = vk::ImageMemoryBarrier2::default()
@@ -1487,9 +1507,9 @@ impl App {
                         &vk::DependencyInfo::default()
                             .image_memory_barriers(std::slice::from_ref(&to_draw)),
                     );
-                    over.record_with_grid(
+                    over.record_with_guides(
                         d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize],
-                        shown_at, mark, swap.grid.as_ref().zip(grid),
+                        shown_at, mark, swap.grid.as_ref().zip(grid), swap.ghost.as_ref().zip(ghost),
                     );
                     shown = (
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,

@@ -58,6 +58,11 @@ Dragging a material into the viewport stamps the current brush. A slab
 still takes a second drag on the surface to define its extent.
 
 The placement inspector edits the next instance, including pitch and roll.
+A translucent preview shows the source voxels against scene depth. The
+game resamples them onto the world grid on placement, so individual steps
+can change on a rotated face. Geometry over 8 Mi voxels, a dimension over
+2048, templates that exceed the combined bake budget and logic-only
+instances use an oriented outline.
 The orientation, scale and pivot determine which face touches the ground.
 **R** turns by 90°, **Shift+R** reverses, **Y** enters a yaw in degrees.
 **[ ]** halve or double the scale. **Page Up/Down** change the offset

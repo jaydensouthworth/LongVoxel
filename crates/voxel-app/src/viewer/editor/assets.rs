@@ -46,6 +46,7 @@ pub(super) struct Palette {
     chosen: Option<(String, PrefabGrid)>,
     template: bool,
     pub(super) placement: Placement,
+    ghost: Option<(u64, Option<voxel_engine::ghost::Volume>)>,
     revision: Option<std::path::PathBuf>,
     layers: Vec<String>,
     layer: usize,
@@ -92,6 +93,7 @@ impl Palette {
             chosen: None,
             template: false,
             placement: Placement::default(),
+            ghost: None,
             revision: None,
             layers,
             layer,
@@ -130,6 +132,7 @@ impl Palette {
         }
         self.preview = None;
         self.queried = None;
+        self.ghost = None;
         Ok(())
     }
     pub(super) fn clear_query(&mut self) {
@@ -592,6 +595,9 @@ impl Editor {
             let layers = Palette::open(scene)?.layers;
             if let Some(p) = &mut self.palette {
                 p.layers = layers;
+                // A placement changed the scene revision, but not its
+                // source model or palette. Keep the prepared preview.
+                if let Some((version, _)) = &mut p.ghost { *version = scene.inspection_revision(); }
                 p.clear_query();
             }
             self.status(Some("Click to place another   Esc  Finish".into()));

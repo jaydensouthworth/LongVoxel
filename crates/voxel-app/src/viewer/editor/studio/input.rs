@@ -142,6 +142,9 @@ impl Editor {
         let mut input = self.studio.state.input.take().unwrap();
         self.studio.state.dirty = true;
         if key == KeyCode::Escape {
+            if matches!(input.prompt, Prompt::Placement(_)) {
+                self.focus_dock(Focus::Viewport);
+            }
             self.filter_dock(input.prompt, &input.original);
             self.status(None);
             return Ok(Request::Handled);
