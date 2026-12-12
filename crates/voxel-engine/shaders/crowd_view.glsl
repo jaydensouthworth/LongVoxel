@@ -1,15 +1,15 @@
 #include "frame.glsl"
 #include "body_depth.glsl"
 #include "crowd.glsl"
+#include "crowd_sun.glsl"
 
 layout(location=0) out vec3 relative;
 layout(location=1) out vec2 uv;
 layout(location=2) flat out uint imageOffset;
+layout(location=6) out float visibility;
 #ifdef CROWD_SHADOW
 layout(location=3) flat out vec4 floorPlane;
 #else
-#include "crowd_sun.glsl"
-layout(location=6) out float visibility;
 layout(location=3) flat out uint style;
 layout(location=4) flat out vec2 heading;
 layout(location=5) flat out vec3 eye;
@@ -45,9 +45,11 @@ void main() {
         gl_Position = vec4(-2.,-2.,-2.,1.);
         return;
     }
+    // Shadow and character must agree on whether sunlight reaches
+    // the caster. Sampling along its height softens a partial obstruction.
+    // Test on the caster, not on the floor behind it.
     relative -= toward * (dot(normal,relative-u.position) / incidence);
-#else
-    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
 #endif
+    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
     gl_Position = projectPoint(relative);
 }
