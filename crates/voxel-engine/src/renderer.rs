@@ -1410,6 +1410,13 @@ impl TraceRenderer {
             } as f32
     }
 
+    /// Sampling mode recorded for the most recent frame. Lens resets and
+    /// tiny viewports can override the requested rate. Mode n traces 1/2^n
+    /// of the image plus any disocclusions.
+    pub fn last_trace_mode(&self) -> Option<u32> {
+        (self.prev_mode.0 <= 4).then_some(self.prev_mode.0)
+    }
+
     /// 0: every pixel traced each frame; 1: a checkerboard; 2: one pixel
     /// of every 2x2 block; 3: one pixel of every other 2x2 block; 4: one
     /// pixel of one 2x2 block in four.

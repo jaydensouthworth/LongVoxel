@@ -108,6 +108,7 @@ struct SurfaceImages {
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
     present_mode: vk::PresentModeKHR,
+    fifo_ms: Option<f32>,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
@@ -657,9 +658,13 @@ impl App {
             )?;
             let mut surface = SurfaceImages {
                 device: gpu.device.clone(), loader, swapchain, format: format.format,
-                present_mode, extent, images: Vec::new(), views: Vec::new(),
+                present_mode, fifo_ms: graphics::fifo_period(present_mode, window),
+                extent, images: Vec::new(), views: Vec::new(),
                 render_done: Vec::new(), two_held: false,
             };
+            if let Some(ms) = surface.fifo_ms {
+                log::info!("FIFO display interval {ms:.3} ms (0 = measure from idle frames)");
+            }
             surface.images = surface.loader.get_swapchain_images(swapchain)?;
             surface.two_held = surface.images.len() > caps.min_image_count as usize;
             for &image in &surface.images {
@@ -932,6 +937,7 @@ impl App {
         unsafe { device.wait_for_fences(&[fence], true, u64::MAX)?; }
         let t_fence = Instant::now();
         let surface = &self.swap.as_ref().unwrap().surface;
+        let fifo_ms = surface.fifo_ms;
         let (img_idx, suboptimal) = match unsafe {
             surface.loader.acquire_next_image(surface.swapchain, u64::MAX, acquire, vk::Fence::null())
         } {
@@ -981,6 +987,9 @@ impl App {
             let step = if self.bench_present.is_some() { dt.min(0.05) } else { 0.0 };
             if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
                 self.bench_skip = Some(self.dts.len());
+                if let Some(g) = &mut self.governor {
+                    g.start_measurement();
+                }
             }
             self.cam.yaw = self.cfg.start_camera.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
@@ -1020,7 +1029,16 @@ impl App {
         let mut rate = self.cfg.display.settings.trace_rate;
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active && !self.playtest.as_ref().is_some_and(|play| play.paused())) {
-                rate = [TraceRate::Quarter, TraceRate::Eighth, TraceRate::Sixteenth][g.frame(dt)];
+                let times = self.gpu_times.last();
+                if let Some(t) = times {
+                    g.observe_work((t.schedule + t.trace + t.shade) as f32);
+                }
+                let mode = match (fifo_ms, times) {
+                    (Some(period), Some(t)) => g.fifo_frame(dt, period, (t.setup + t.total() + t.copy) as f32),
+                    _ => g.frame(dt),
+                };
+                rate = [TraceRate::Full, TraceRate::Half, TraceRate::Quarter,
+                    TraceRate::Eighth, TraceRate::Sixteenth][mode];
             }
             self.dts.push(dt);
             if timed {
@@ -1404,6 +1422,11 @@ impl App {
                 over.record_beside(d, cb, set, parity);
             })?;
 
+            if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active) {
+                if let Some(mode) = renderer.last_trace_mode() {
+                    g.submitted(mode as usize);
+                }
+            }
             let out_img = renderer.output().raw;
 
             let swap_img = swap.surface.images[img_idx as usize];
@@ -2243,6 +2266,11 @@ impl App {
                 if self.exit_requested { el.exit(); }
             }
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Moved(_) => {
+                if let (Some(s), Some(w)) = (&mut self.swap, &self.window) {
+                    s.surface.fifo_ms = graphics::fifo_period(s.surface.present_mode, w);
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.end_navigation(None);
                 self.editor.cancel_drag();
@@ -2678,11 +2706,13 @@ impl ApplicationHandler for App {
                 );
                 match self.governor.as_ref().map(|g| g.record()) {
                     Some((share, switches)) => log::info!(
-                        "BENCH rate: holding {:.0} fps - of the image, a quarter traced in {:.0}% of frames, an eighth in {:.0}%, a sixteenth in {:.0}%; changed {} time(s)",
+                        "BENCH rate: target {:.0} fps - full {:.1}%, half {:.1}%, quarter {:.1}%, eighth {:.1}%, sixteenth {:.1}%; changed {} time(s)",
                         self.cfg.display.settings.target_fps,
                         share[0] * 100.0,
                         share[1] * 100.0,
                         share[2] * 100.0,
+                        share[3] * 100.0,
+                        share[4] * 100.0,
                         switches
                     ),
                     None => log::info!(

@@ -10,6 +10,18 @@ pub(super) fn governor(settings: Graphics) -> Option<Governor> {
     (settings.trace_rate == TraceRate::Adaptive).then(|| Governor::new(settings.target_fps))
 }
 
+/// FIFO waits on the display even when the GPU has finished. A missing
+/// refresh lets the governor measure the interval between presents.
+pub(super) fn fifo_period(mode: vk::PresentModeKHR, window: &winit::window::Window) -> Option<f32> {
+    (mode == vk::PresentModeKHR::FIFO).then(|| {
+        window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|hz| *hz > 0)
+            .map_or(0., |hz| 1e6 / hz as f32)
+    })
+}
+
 pub(super) fn present_mode(
     setting: Presentation,
     diagnostic: Option<&str>,
@@ -122,7 +134,9 @@ impl App {
 
     pub(super) fn apply_graphics(&mut self, settings: Graphics) {
         let previous = self.cfg.display.settings;
-        if previous.trace_rate != settings.trace_rate || previous.target_fps != settings.target_fps
+        if previous.trace_rate != settings.trace_rate
+            || previous.target_fps != settings.target_fps
+            || previous.presentation != settings.presentation
         {
             self.governor = governor(settings);
         }
