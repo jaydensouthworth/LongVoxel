@@ -14,6 +14,7 @@ struct Pipelines {
     detail: LightingPipelines,
     distant: LightingPipelines,
     ground: vk::Pipeline,
+    light: vk::Pipeline,
 }
 
 impl Pipelines {
@@ -41,10 +42,22 @@ impl Pipelines {
                     return Err(error);
                 }
             };
+        let light = match BodyRenderer::compute(gpu, layout, crate::shaders::CROWD_LIGHT, None) {
+            Ok(p) => p,
+            Err(error) => {
+                detail.destroy(&gpu.device);
+                distant.destroy(&gpu.device);
+                unsafe {
+                    gpu.device.destroy_pipeline(ground, None);
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             detail,
             distant,
             ground,
+            light,
         })
     }
 
@@ -53,6 +66,7 @@ impl Pipelines {
         self.distant.destroy(d);
         unsafe {
             d.destroy_pipeline(self.ground, None);
+            d.destroy_pipeline(self.light, None);
         }
     }
 }
@@ -73,13 +87,26 @@ struct Resident {
     center_y: f32,
     radius: f32,
     parts: u32,
+    extent: [f32; 2],
     ranges: [Range; 2],
 }
 
 impl Resident {
+    fn params(&self, first: u32) -> [u32; 6] {
+        [
+            self.center_y.to_bits(),
+            self.radius.to_bits(),
+            self.parts,
+            first,
+            self.extent[0].to_bits(),
+            self.extent[1].to_bits(),
+        ]
+    }
+
     fn new(
         gpu: &mut Gpu,
         instances: &Buffer,
+        sun: &Buffer,
         set: vk::DescriptorSet,
         source: &Model,
     ) -> Result<Self> {
@@ -117,8 +144,11 @@ impl Resident {
                 .buffer(buffer.raw)
                 .offset(pose.len() as u64)
                 .range(images.len() as u64)],
+            [vk::DescriptorBufferInfo::default()
+                .buffer(sun.raw)
+                .range(sun.size)],
         ];
-        let writes = std::array::from_fn::<_, 3, _>(|i| {
+        let writes = std::array::from_fn::<_, 4, _>(|i| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(i as u32)
@@ -137,6 +167,7 @@ impl Resident {
             center_y: source.center_y(),
             radius: source.radius(),
             parts: source.part_count() as u32,
+            extent: [source.half_size().x, source.half_size().y],
             ranges: Default::default(),
         })
     }
@@ -145,6 +176,7 @@ impl Resident {
 pub(super) struct CrowdDraw {
     capacity: usize,
     instances: Buffer,
+    sun: Buffer,
     pool: vk::DescriptorPool,
     models: Vec<Resident>,
     pipelines: Pipelines,
@@ -170,8 +202,20 @@ impl CrowdDraw {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
+        let sun = match gpu.create_buffer(
+            "crowd-sun",
+            (2 * capacity * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        ) {
+            Ok(b) => b,
+            Err(error) => {
+                gpu.destroy_buffer(instances);
+                return Err(error);
+            }
+        };
         // The same pipeline layout as other body passes. Only the first
-        // three storage bindings are accessed by these shaders.
+        // four storage bindings are accessed by these shaders.
         let n = sources.len() as u32;
         let sizes = [
             vk::DescriptorPoolSize {
@@ -193,6 +237,7 @@ impl CrowdDraw {
         } {
             Ok(pool) => pool,
             Err(error) => {
+                gpu.destroy_buffer(sun);
                 gpu.destroy_buffer(instances);
                 return Err(error.into());
             }
@@ -208,7 +253,7 @@ impl CrowdDraw {
                 )?
             };
             for (source, set) in sources.iter().zip(sets) {
-                models.push(Resident::new(gpu, &instances, set, source)?);
+                models.push(Resident::new(gpu, &instances, &sun, set, source)?);
             }
             Pipelines::new(gpu, bodies.layout, bodies.format, bodies.depth.format)
         })();
@@ -216,6 +261,7 @@ impl CrowdDraw {
             Ok(pipelines) => Ok(Self {
                 capacity,
                 instances,
+                sun,
                 pool,
                 models,
                 pipelines,
@@ -228,6 +274,7 @@ impl CrowdDraw {
                 for resident in models {
                     gpu.destroy_buffer(resident.buffer);
                 }
+                gpu.destroy_buffer(sun);
                 gpu.destroy_buffer(instances);
                 Err(error)
             }
@@ -308,7 +355,7 @@ impl CrowdDraw {
                 if detail + distant == 0 {
                     continue;
                 }
-                let shape = [m.center_y.to_bits(), m.radius.to_bits(), m.parts];
+                let shape = m.params(first);
                 d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
                 d.cmd_bind_descriptor_sets(
                     cb,
@@ -355,6 +402,7 @@ impl CrowdDraw {
             gpu.device.destroy_descriptor_pool(self.pool, None);
         }
         gpu.destroy_buffer(self.instances);
+        gpu.destroy_buffer(self.sun);
         for resident in self.models {
             gpu.destroy_buffer(resident.buffer);
         }
@@ -419,6 +467,64 @@ impl BodyRenderer {
         } else {
             ensure!(frame.counts().submitted() == 0, "no crowd assets installed");
             Ok(())
+        }
+    }
+
+    // Runs alongside the main ray pass. No dependencies on its images.
+    pub(crate) fn record_formation_light(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+    ) {
+        let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity)) else {
+            return;
+        };
+        let mut any = false;
+        unsafe {
+            for m in &draw.models {
+                let range = m.ranges[parity];
+                if range.detail == 0 {
+                    continue;
+                }
+                if !any {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, draw.pipelines.light);
+                    any = true;
+                }
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.layout,
+                    0,
+                    &[frame_set, m.set],
+                    &[],
+                );
+                let mut start = 0;
+                while start < range.detail {
+                    let count = (range.detail - start).min(65535);
+                    let params = m.params(range.first + start);
+                    d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
+                    d.cmd_dispatch(cb, count, 1, 1);
+                    start += count;
+                }
+            }
+            if any {
+                let barrier = [vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(draw.sun.raw)
+                    .offset((parity * draw.capacity * 4) as u64)
+                    .size((draw.capacity * 4) as u64)];
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().buffer_memory_barriers(&barrier),
+                );
+            }
         }
     }
 

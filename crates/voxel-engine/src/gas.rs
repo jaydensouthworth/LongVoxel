@@ -828,6 +828,7 @@ impl OverFrame<'_> {
     /// work that runs beside the frame's rays
     /// (`TraceRenderer::record_beside`; [`layer_beside`]).
     pub fn record_beside(&self, d: &ash::Device, cb: vk::CommandBuffer, frame_set: vk::DescriptorSet, parity: usize) {
+        self.bodies.record_formation_light(d, cb, frame_set, parity);
         if self.body_count != 0 {
             self.bodies.record_lighting(d, cb, frame_set, parity);
         }

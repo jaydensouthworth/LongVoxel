@@ -9,6 +9,7 @@ layout(location=2) flat out uint imageOffset;
 layout(location=3) flat out vec4 floorPlane;
 #else
 #include "crowd_sun.glsl"
+layout(location=6) out float visibility;
 layout(location=3) flat out uint style;
 layout(location=4) flat out vec2 heading;
 layout(location=5) flat out vec3 eye;

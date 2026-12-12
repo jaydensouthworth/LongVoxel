@@ -1,7 +1,15 @@
-// Evaluate shadow rays at shared vertices. The far quad interpolates
-// from foot to shoulder height, independent of the camera's elevation.
 #include "svo.glsl"
-layout(location=6) out float visibility;
+
+// Near the eye keep exact vertex rays. For smaller projected characters
+// share a 2 x 8 x 2 lattice of sunlight samples among all moving parts.
+bool vertexSun(vec3 center) {
+    float z = dot(center,pc.forward.xyz);
+    return cp.extent.y * pc.params.w > z * pc.params.x * 144.;
+}
+
+vec3 sunExtent() {
+    return vec3(cp.extent.x*0.58,cp.extent.y*0.87,cp.extent.x*0.58);
+}
 
 float sunVisibility(vec3 relative) {
     vec3 p = (pc.pos.xyz + relative) / VOXEL_M;

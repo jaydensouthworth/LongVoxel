@@ -62,6 +62,7 @@ pub mod shaders {
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
+    pub const CROWD_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_light.comp.spv"));
     pub const CROWD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.vert.spv"));
     pub const CROWD_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.frag.spv"));
     pub const CROWD_FAR_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.vert.spv"));

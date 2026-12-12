@@ -804,6 +804,7 @@ impl BodyRenderer {
         if count == 0 && !self.has_meshes(parity) && !self.has_crowd(parity) {
             return false;
         }
+        self.record_formation_light(d, cb, frame_set, parity);
         if count != 0 {
             self.record_lighting(d, cb, frame_set, parity);
         }

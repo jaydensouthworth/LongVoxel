@@ -6,6 +6,8 @@ layout(push_constant) uniform CrowdPass {
     float centerY;
     float radius;
     uint parts;
+    uint first;
+    vec2 extent; // horizontal radius and vertical half extent
 } cp;
 
 struct Unit {
