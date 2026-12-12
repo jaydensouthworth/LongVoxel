@@ -3,7 +3,6 @@
 use super::super::{Action, Editor};
 use super::{Control, Entry, Item, Library, Scope};
 use anyhow::{ensure, Context, Result};
-use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, TryRecvError},
@@ -66,14 +65,9 @@ impl Job {
     }
 }
 
-pub(super) struct Source {
-    pub path: PathBuf,
-    pub label: String,
-    pub kind: String,
-}
-
 pub(super) struct Review {
-    pub inputs: Vec<Source>,
+    pub entries: Arc<super::index::Entries>,
+    pub inputs: Vec<usize>,
     pub skipped: usize,
     pub kinds: std::collections::BTreeMap<String, usize>,
     pub target: String,
@@ -127,16 +121,14 @@ impl Library {
                     self.marks
                         .extend(&self.result[start.min(row)..=start.max(row)]);
                 } else {
-                    if !self.marks.remove(&i) {
-                        self.marks.insert(i);
-                    }
+                    self.marks.toggle(i);
                     self.anchor = Some(row);
                 }
                 self.view.left = false;
                 self.view.selected = row;
             }
             Control::MarkAll => {
-                self.marks.extend(self.result.iter().copied());
+                self.marks.extend(&self.result);
                 self.view.left = false;
             }
             Control::ClearMarks => {
@@ -166,22 +158,18 @@ impl Library {
         let stack = scene.stack();
         stack.writable(stack.target())?;
         let target = &stack.layers()[stack.target()].path;
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::with_capacity(self.marks.len());
         let mut skipped = 0;
         let cursor = self
             .result
             .get(self.view.selected)
             .filter(|_| self.marks.is_empty());
-        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
-        for &i in self.marks.iter().chain(cursor) {
+        let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+        for i in self.marks.iter().chain(cursor.copied()) {
             let row = &self.index.rows[i];
             if row.item == Item::Source && !row.linked && !row.missing {
-                *kinds.entry(row.kind.clone()).or_default() += 1;
-                inputs.push(Source {
-                    path: row.file.clone(),
-                    label: row.path.clone(),
-                    kind: row.kind.clone(),
-                });
+                *kinds.entry(row.kind.as_str()).or_default() += 1;
+                inputs.push(i);
             } else {
                 skipped += 1;
             }
@@ -197,9 +185,13 @@ impl Library {
             .collect();
         let fallback = materials.iter().position(|s| s == "stone").unwrap_or(0);
         self.review = Some(Review {
+            entries: self.index.rows.clone(),
             inputs,
             skipped,
-            kinds,
+            kinds: kinds
+                .into_iter()
+                .map(|(kind, n)| (kind.to_owned(), n))
+                .collect(),
             target: target
                 .file_name()
                 .unwrap_or_default()
@@ -233,7 +225,7 @@ impl Library {
                 let paths = review
                     .inputs
                     .iter()
-                    .map(|input| input.path.clone())
+                    .map(|&i| review.entries[i].file.clone())
                     .collect();
                 review.error = None;
                 review.job = Some(Job::start(
@@ -247,7 +239,7 @@ impl Library {
             }
             BatchOp::Remove(i) if i < review.inputs.len() => {
                 let excluded = review.inputs.remove(i);
-                if let Some(count) = review.kinds.get_mut(&excluded.kind) {
+                if let Some(count) = review.kinds.get_mut(&review.entries[excluded].kind) {
                     *count -= 1;
                 }
                 review.error = None;

@@ -302,7 +302,7 @@ impl Library {
         } else {
             self.marks
                 .iter()
-                .map(|&i| self.index.rows[i].id())
+                .map(|i| self.index.rows[i].id())
                 .collect()
         }
     }
@@ -445,7 +445,7 @@ impl Library {
                             ids.extend(self.set_members());
                         } else {
                             ids.retain(|id| {
-                                !self.index.find(id).is_some_and(|i| self.marks.contains(&i))
+                                !self.index.find(id).is_some_and(|i| self.marks.contains(i))
                             });
                         }
                         self.index.replace_set(

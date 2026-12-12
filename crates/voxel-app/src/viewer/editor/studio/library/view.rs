@@ -391,7 +391,7 @@ impl Library {
             let hover = ui.target(left, y, go - left, h, Action::Project(Control::Select(i)));
             let selected = i == self.view.selected;
             let pinned = self.pins.contains(&index);
-            let marked = self.marks.contains(&index);
+            let marked = self.marks.contains(index);
             let background = if selected && focused {
                 ACTIVE
             } else if marked {
@@ -580,7 +580,7 @@ impl Library {
         }
         line += 28.;
         if line + 52. < ui.h {
-            let marked = self.marks.contains(&self.result[self.view.selected]);
+            let marked = self.marks.contains(self.result[self.view.selected]);
             button(
                 ui,
                 start,
@@ -733,13 +733,14 @@ impl super::batch::Review {
         );
         let bottom = ui.h - 34.;
         let h = ((bottom - TOP) / self.page as f32).min(30.);
-        for (n, item) in self
+        for (n, &index) in self
             .inputs
             .iter()
             .enumerate()
             .skip(self.offset)
             .take(self.page)
         {
+            let item = &self.entries[index];
             let y = TOP + (n - self.offset) as f32 * h;
             let cy = y + h * 0.5;
             let selected = n == self.selected;
@@ -771,7 +772,7 @@ impl super::batch::Review {
                 if selected { ACCENT } else { DIM },
             );
             ui.label(78., cy, 72., Mono, 15., &item.kind, GOLD);
-            let path = ui.compact(&item.label, w - 213., 15., true);
+            let path = ui.compact(&item.path, w - 213., 15., true);
             ui.label(
                 154.,
                 cy,

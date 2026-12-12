@@ -3,6 +3,7 @@
 mod batch;
 mod index;
 mod input;
+mod marks;
 mod sets;
 #[cfg(test)]
 mod tests;
@@ -119,7 +120,7 @@ pub(super) struct Library {
     result: Vec<usize>,
     ranks: Results,
     pins: HashSet<usize>,
-    marks: BTreeSet<usize>,
+    marks: marks::Marks,
     anchor: Option<usize>,
     imported: Vec<voxel_scene::assets::Asset>,
     review: Option<batch::Review>,
@@ -162,7 +163,7 @@ impl Library {
             self.source = Some(file.into());
         }
         if force || self.revision != Some(version) {
-            self.worker = Some(Worker::start(scene)?);
+            self.worker = Some(Worker::start(scene, self.index.rows.clone())?);
             self.revision = Some(version);
             self.error = None;
         }
@@ -198,11 +199,8 @@ impl Library {
                 if self.index.preferences.is_some() && self.index.preferences == index.preferences {
                     index.bookmarks = std::mem::take(&mut self.index.bookmarks);
                 }
-                self.marks = self
-                    .marks
-                    .iter()
-                    .filter_map(|&i| index.find(&self.index.rows[i].id()))
-                    .collect();
+                self.marks.remap(&index.remap);
+                index.remap = Vec::new();
                 self.index = index;
                 if matches!(&self.view.scope, Scope::Collection(name) if !self.index.saved.contains_key(name))
                 {
@@ -357,10 +355,8 @@ impl Library {
                 self.recent.iter().copied().filter_map(match_one),
             );
         } else if self.view.scope == Scope::Marked {
-            self.ranks.collect(
-                &mut self.result,
-                self.marks.iter().copied().filter_map(match_one),
-            );
+            self.ranks
+                .collect(&mut self.result, self.marks.iter().filter_map(match_one));
         } else {
             self.ranks.collect(
                 &mut self.result,

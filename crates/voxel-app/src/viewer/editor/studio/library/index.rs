@@ -29,7 +29,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn start(scene: &Scene) -> Result<Self> {
+    pub fn start(scene: &Scene, previous: Arc<Entries>) -> Result<Self> {
         let scan = project::Scan::new(scene);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = cancelled.clone();
@@ -41,7 +41,18 @@ impl Worker {
                     let Some(snapshot) = scan.read(&cancel)? else {
                         return Ok(None);
                     };
-                    Ok(Some(Index::scan(snapshot, &cancel)))
+                    let mut next = Index::scan(snapshot, &cancel);
+                    // Users can keep marking items while the scan runs. Resolve
+                    // all *possible* marks here, then apply the latest bits on the UI.
+                    next.remap.reserve_exact(previous.len());
+                    for row in previous.iter() {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        next.remap
+                            .push(next.lookup(&row.name, row.identity()).unwrap_or(usize::MAX));
+                    }
+                    Ok(Some(next))
                 };
                 if let Some(result) = load().transpose() {
                     if !cancel.load(Ordering::Relaxed) {
@@ -93,7 +104,17 @@ fn filter(kind: &str) -> Option<Filter> {
     })
 }
 
+type Identity<'a> = (&'a str, Option<(&'a str, &'a str)>);
+
 impl Entry {
+    fn identity(&self) -> Identity<'_> {
+        let asset = match &self.item {
+            Item::Definition { kind, .. } => Some((kind.as_str(), self.name.as_str())),
+            _ => None,
+        };
+        (&self.path, asset)
+    }
+
     pub fn id(&self) -> Id {
         let asset = match &self.item {
             Item::Definition { kind, .. } => Some((kind.clone(), self.name.clone())),
@@ -168,9 +189,32 @@ pub(super) struct Folder {
     pub count: usize,
 }
 
+// Review lists and collection writes hold the same immutable rows even
+// when the visible project has already refreshed.
+#[derive(Default)]
+pub(super) struct Entries(Vec<Entry>);
+impl std::ops::Deref for Entries {
+    type Target = [Entry];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Entries {
+    fn drop(&mut self) {
+        if self.len() > 4096 {
+            let rows = std::mem::take(&mut self.0);
+            let _ = std::thread::Builder::new()
+                .name("lv-retire-rows".into())
+                .spawn(move || drop(rows));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Index {
-    pub rows: Vec<Entry>,
+    pub rows: Arc<Entries>,
+    pub remap: Vec<usize>,
     pub catalog: Catalog,
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
@@ -252,6 +296,7 @@ impl Index {
             file.scene = Some(id);
         }
         let mut definitions = HashMap::new();
+        let mut rows = Vec::new();
         for (owner, scan) in sources.scenes {
             let current = owner == active;
             for (path, links) in scan.files {
@@ -276,7 +321,7 @@ impl Index {
                 let key = (source.clone(), asset.kind.clone(), asset.name.clone());
                 let uses = definition.entities.len();
                 if let Some(&row) = definitions.get(&key) {
-                    let existing: &mut Entry = &mut index.rows[row];
+                    let existing: &mut Entry = &mut rows[row];
                     if current {
                         if let Item::Definition { owner: first, .. } = &mut existing.item {
                             first.clone_from(&owner);
@@ -286,7 +331,7 @@ impl Index {
                     existing.uses += uses;
                     continue;
                 }
-                definitions.insert(key, index.rows.len());
+                definitions.insert(key, rows.len());
                 let path = short(&root, &source);
                 let filter = filter(&asset.kind);
                 let kind = if asset.kind == "template" {
@@ -294,7 +339,7 @@ impl Index {
                 } else {
                     asset.kind.clone()
                 };
-                index.rows.push(Entry {
+                rows.push(Entry {
                     name: asset.name,
                     path,
                     file: source,
@@ -404,7 +449,7 @@ impl Index {
                 .into_owned();
             let path = short(&root, &file);
             let size = file.metadata().ok().map(|m| m.len());
-            index.rows.push(Entry {
+            rows.push(Entry {
                 name,
                 path,
                 file,
@@ -418,7 +463,7 @@ impl Index {
                 folder: 0,
             });
         }
-        index.organize();
+        index.organize(rows);
         if let Err(err) = index.load_sets() {
             let warning = format!("Cannot read saved collections / {err:#}");
             index.saved_error = Some(warning.clone());
@@ -429,9 +474,9 @@ impl Index {
 }
 
 impl Index {
-    fn organize(&mut self) {
+    fn organize(&mut self, mut rows: Vec<Entry>) {
         let mut by_path = BTreeSet::new();
-        for row in &self.rows {
+        for row in &rows {
             let mut path = row.path.as_str();
             while let Some((parent, _)) = path.rsplit_once('/') {
                 if parent.is_empty() || !by_path.insert(parent) {
@@ -453,8 +498,7 @@ impl Index {
             });
             lookup.insert(path, at);
         }
-        let locations = self
-            .rows
+        let locations = rows
             .iter()
             .map(|row| {
                 row.path
@@ -463,7 +507,7 @@ impl Index {
             })
             .collect::<Vec<_>>();
         drop(lookup);
-        for (row, folder) in self.rows.iter_mut().zip(locations) {
+        for (row, folder) in rows.iter_mut().zip(locations) {
             row.folder = folder;
             self.folders[folder].count += 1;
         }
@@ -471,11 +515,15 @@ impl Index {
             let parent = self.folders[at].parent.unwrap();
             self.folders[parent].count += self.folders[at].count;
         }
-        self.rows.sort_by_cached_key(|row| row.name.to_lowercase());
-        for row in &self.rows {
+        // Common names like "idle.wav" may occur in thousands of folders.
+        // Use identity as the tie-breaker for equal folded names.
+        rows.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
+        rows.sort_by_cached_key(|row| row.name.to_lowercase());
+        for row in &rows {
             self.catalog
                 .push(Key::new(&row.name, &row.path), row.aliases(), row.states());
         }
+        self.rows = Arc::new(Entries(rows));
     }
 
     pub fn folder(&self, path: &str) -> usize {
@@ -485,25 +533,24 @@ impl Index {
     }
 
     pub fn find(&self, id: &Id) -> Option<usize> {
-        let name = id
+        let asset = id
             .asset
             .as_ref()
-            .map_or_else(
-                || id.path.rsplit('/').next().unwrap_or_default(),
-                |(_, name)| name.as_str(),
-            )
-            .to_lowercase();
-        self.catalog.equal_names(&name).find(|&i| {
-            let e = &self.rows[i];
-            e.path == id.path
-                && match (&e.item, &id.asset) {
-                    (Item::Definition { kind, .. }, Some((table, name))) => {
-                        kind == table && &e.name == name
-                    }
-                    (Item::Definition { .. }, None) => false,
-                    (_, asset) => asset.is_none(),
-                }
-        })
+            .map(|(kind, name)| (kind.as_str(), name.as_str()));
+        let name = asset.map_or_else(
+            || id.path.rsplit('/').next().unwrap_or_default(),
+            |(_, name)| name,
+        );
+        self.lookup(name, (&id.path, asset))
+    }
+
+    fn lookup(&self, name: &str, key: Identity<'_>) -> Option<usize> {
+        let range = self.catalog.equal_names(&name.to_lowercase());
+        let start = range.start;
+        self.rows[range]
+            .binary_search_by(|row| row.identity().cmp(&key))
+            .ok()
+            .map(|at| start + at)
     }
 }
 
@@ -513,7 +560,6 @@ impl Drop for Index {
     fn drop(&mut self) {
         if self.rows.len() > 4096 {
             let buffers = (
-                std::mem::take(&mut self.rows),
                 std::mem::take(&mut self.catalog),
                 std::mem::take(&mut self.folders),
                 std::mem::take(&mut self.saved),

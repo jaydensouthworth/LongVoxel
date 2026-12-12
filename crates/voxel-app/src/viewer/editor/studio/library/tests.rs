@@ -201,6 +201,35 @@ fn large_project_search() -> Result<()> {
     times.sort();
     eprintln!("{} entries / dispatch {dispatch:?}, scan {scan:?}, populate {install:?}, {} queries median {:?}, p99 {:?}, max {:?}",
         count, times.len(), times[times.len()/2], times[times.len()*99/100], times.last().unwrap());
+    let start = Instant::now();
+    panel.mark_selection(Control::MarkAll);
+    let mark = start.elapsed();
+    assert_eq!(panel.marks.len(), count);
+    let start = Instant::now();
+    panel.review_import(&scene)?;
+    let review = start.elapsed();
+    assert!(panel.review.take().unwrap().inputs.len() >= FOLDERS * 200);
+    let start = Instant::now();
+    panel.set_control(SetOp::Show)?;
+    panel.save_name(NameOp::New, "All items")?;
+    let save = start.elapsed();
+    let start = Instant::now();
+    panel.start(&scene, true)?;
+    let mut foreground = Duration::ZERO;
+    while panel.worker.is_some() {
+        let before = Instant::now();
+        panel.poll(&scene, true);
+        foreground = foreground.max(before.elapsed());
+        ensure!(start.elapsed() < Duration::from_secs(30), "Refresh timeout");
+        std::thread::yield_now();
+    }
+    assert_eq!(panel.marks.len(), count);
+    let updated = start.elapsed();
+    let start = Instant::now();
+    panel.set_control(SetOp::Open)?;
+    let reopen = start.elapsed();
+    assert_eq!(panel.result.len(), count);
+    eprintln!("mass select {mark:?}, review {review:?}, save {save:?}, reload total {updated:?} foreground {foreground:?}, reopen {reopen:?}");
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -254,7 +283,7 @@ fn batch_marks_survive_search_and_refresh_then_cancel_group_undo_and_save() -> R
     assert!(panel
         .marks
         .iter()
-        .all(|&i| panel.index.rows[i].name != "a_first.vox"));
+        .all(|i| panel.index.rows[i].name != "a_first.vox"));
     keys(e, s, &[KeyI])?;
     e.paint_docks(s, &camera);
     keys(e, s, &[End, KeyX, KeyL, KeyH])?;
