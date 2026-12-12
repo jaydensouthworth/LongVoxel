@@ -143,9 +143,7 @@ impl Unit {
         }
         let distance = delta.length();
         let pace = if self.on_patrol() {
-            g.ground
-                .as_ref()
-                .map_or(1., |gr| gr.slots[self.slot as usize].pace)
+            g.ground.as_ref().map_or(1., |gr| gr.pace(self.slot))
         } else {
             1.
         };
@@ -493,7 +491,7 @@ impl Crowd {
                     route,
                     tick.saturating_sub(1),
                     seconds,
-                    ground.slots[u.slot as usize].pace,
+                    ground.pace(u.slot),
                 )?;
                 &terrain_sample
             } else {
@@ -536,6 +534,14 @@ impl Crowd {
     /// Changes to source voxel data require rebuilding the models.
     pub fn try_sync_instances(&mut self, scene: &crate::Scene) -> Result<bool> {
         use super::Formation;
+        // Collision phases can change without moving a formation or
+        // editing a voxel. Never update units against an obsolete map.
+        if self.follows_terrain() {
+            let current = super::walk::Input::capture(scene, None)?.stamp;
+            if !matches!((&self.walk_stamp,current),(Some(old),Some(now)) if old.matches(&now)) {
+                return Ok(false);
+            }
+        }
         let world = scene.world();
         let Some(formations) = world.try_read::<Formation>() else {
             return Ok(self.groups.is_empty());

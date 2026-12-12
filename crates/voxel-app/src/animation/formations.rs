@@ -32,6 +32,9 @@ impl Formations {
             if walks.grounded > 0 {
                 log::info!("crowd: {} grounded, {} detours, {} relocated, {} segments, {} blocked of {} cells in {} areas",
                     walks.grounded,walks.diverted,walks.relocated,walks.segments,walks.blocked,walks.cells,walks.maps);
+                if walks.reused_maps > 0 {
+                    log::info!("crowd: reused {} maps and {} paths", walks.reused_maps, walks.reused_paths);
+                }
             }
             log::info!(
                 "crowd: {} ECS units, {} shared rigs, {} bytes, {HZ} Hz",

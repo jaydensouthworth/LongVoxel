@@ -167,6 +167,7 @@ pub struct Scene {
     pub(crate) spatial: OnceCell<crate::spatial::SpatialIndex>,
     pub(crate) mesh_catalog: crate::mesh::Catalog,
     pub(crate) rig_generation: Arc<()>,
+    pub(crate) placement_generation: Arc<()>,
     pub(crate) inspection_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
@@ -425,6 +426,7 @@ impl Scene {
             spatial: OnceCell::new(),
             mesh_catalog: Default::default(),
             rig_generation: Arc::new(()),
+            placement_generation: Arc::new(()),
             entities: made.entities,
             world: made.world,
             sim: made.sim,
@@ -585,6 +587,11 @@ impl Scene {
 
     pub(crate) fn publish_placements(&mut self, plan: crate::hand::Plan) {
         let boxes = self.near.get_mut().expect("a prepared placement source").hand.publish(plan);
+        if !boxes.is_empty() {
+            // Keep a stable identity across unchanged placements. Readers
+            // from the same composed voxel source can outlive an edit.
+            Arc::make_mut(&mut self.placement_generation);
+        }
         for b in &boxes { self.voxels_changed(b.lo, b.hi); }
         self.placement_boxes.extend(boxes);
     }

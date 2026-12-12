@@ -143,6 +143,7 @@ pub struct Crowd {
     models: std::sync::Arc<[Model]>,
     generation: std::sync::Arc<()>,
     walk_stats: WalkStats,
+    walk_stamp: Option<walk::Stamp>,
     spacing: Vec<spacing::Neighbors>,
     // Reused only for game-supplied collision resolution after separation.
     prior: Vec<movement::Prior>,
@@ -158,6 +159,7 @@ impl Default for Crowd {
             models: Default::default(),
             generation: Default::default(),
             walk_stats: WalkStats::default(),
+            walk_stamp: None,
             spacing: vec![],
             prior: vec![],
         }
@@ -187,7 +189,7 @@ impl Scene {
         let SpawnPlan { groups, sources } = SpawnPlan::from_stage(self.stage(), self.materials())?;
         let input = if groups.iter().any(|(group, _)| group.source.grounded) {
             ground::validate(&groups)?;
-            Some(walk::Input::capture(self)?)
+            Some(walk::Input::capture(self, previous)?)
         } else {
             None
         };
@@ -245,9 +247,9 @@ impl CrowdPlan {
             input,
             generation,
         } = self;
-        let walk_stats = match input {
-            Some(input) => ground::prepare(&input, &mut groups)?,
-            None => WalkStats::default(),
+        let (walk_stats, walk_stamp) = match input {
+            Some(input) => (ground::prepare(&input, &mut groups)?, input.stamp),
+            None => (WalkStats::default(), None),
         };
         let models = match models {
             Models::Shared(models) => models,
@@ -261,6 +263,7 @@ impl CrowdPlan {
             models,
             generation,
             walk_stats,
+            walk_stamp,
             ..Default::default()
         };
         for (group, count) in groups {

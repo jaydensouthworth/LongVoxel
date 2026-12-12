@@ -527,3 +527,70 @@ fn march_matches_grounded_patrol_durations_across_maps_but_leaves_orders_alone()
     }
     Ok(())
 }
+
+#[test]
+fn preview_reuses_exact_paths_repaces_pairs_and_forgets_edited_ground() -> Result<()> {
+    use voxel_engine::edit::Shape;
+    use voxel_scene::crowd::Formation;
+    let source = SOURCE
+        .replace("(32, 64)", "(2, 2)")
+        .replacen(
+            "rig: \"worker\"",
+            "grounded: true, march: Some(\"pair\"), rig: \"worker\"",
+            2,
+        )
+        .replacen("(396, 8, 466)", "(396, 8, 385)", 1)
+        .replacen("speed_mps: 1.40", "speed_mps: 0.8", 1);
+    let mut s = scene(&source)?;
+    let prev = s.crowd()?;
+    assert_eq!(prev.walk_stats().maps, 1);
+    let id = s.id("lake.1").unwrap();
+    let mut f = s.typed::<Formation>(id).unwrap().clone();
+    f.patrol = vec![[8., 0., 0.]];
+    s.set(id, &f)?;
+    let mut shared = s.plan_crowd(Some(&prev))?.run()?;
+    assert_eq!(shared.walk_stats().reused_maps, 1);
+    assert_eq!(shared.walk_stats().reused_paths, 4);
+    assert!(shared.try_sync_instances(&s)?);
+    let mut fresh = s.crowd()?;
+    for _ in 0..1100 {
+        shared.step(DT)?;
+        fresh.step(DT)?;
+        for ((_, a), (_, b)) in shared
+            .world()
+            .read::<Unit>()
+            .iter()
+            .zip(fresh.world().read::<Unit>().iter())
+        {
+            assert_eq!(a.position(), b.position());
+        }
+    }
+    // The same dimensions and matching revision numbers from another
+    // composed world must never make that world a source of cached paths.
+    assert_eq!(
+        scene(&source)?
+            .plan_crowd(Some(&shared))?
+            .run()?
+            .walk_stats()
+            .reused_maps,
+        0
+    );
+    let replay = s.plan_crowd(Some(&shared))?.run()?;
+    assert_eq!(replay.walk_stats().reused_paths, 8);
+    s.voxels()?.edit(|layer| {
+        layer.fill(
+            Shape::Box {
+                lo: [402 * 16, 128, 372 * 16],
+                hi: [403 * 16 - 1, 172, 378 * 16 - 1],
+            },
+            1,
+        )
+    });
+    assert!(!shared.try_sync_instances(&s)?);
+    let changed = s.plan_crowd(Some(&shared))?.run()?;
+    assert_eq!(changed.walk_stats().reused_maps, 0);
+    assert_eq!(changed.walk_stats().reused_paths, 0);
+    assert!(changed.walk_stats().blocked > shared.walk_stats().blocked);
+    assert!(changed.walk_stats().diverted > shared.walk_stats().diverted);
+    Ok(())
+}

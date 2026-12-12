@@ -5,6 +5,11 @@ use crate::Scene;
 use anyhow::{ensure, Context, Result};
 use glam::{DVec2, DVec3, Vec2};
 use rayon::prelude::*;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+use voxel_engine::source::VoxelSource;
 use voxel_sim::voxels::Phase;
 
 const CELLS_PER_M: f64 = 2.;
@@ -48,22 +53,69 @@ pub struct Surface {
     pub gradient: Vec2,
 }
 
+/// The backing world can change without a new voxel source. Compare
+/// every authored layer, the placed shapes and the material phases. A
+/// weak identity distinguishes generator rebuilds without retaining an
+/// obsolete world. A play session may write between ticks, so never
+/// cache across it.
+#[derive(Clone)]
+pub(super) struct Stamp {
+    world: Weak<dyn VoxelSource + Send + Sync>,
+    placements: Arc<()>,
+    layers: Vec<u64>,
+    phases: [Phase; 256],
+}
+impl Stamp {
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.world, &other.world)
+            && Arc::ptr_eq(&self.placements, &other.placements)
+            && self.layers == other.layers
+            && self.phases == other.phases
+    }
+}
+
 /// Long-running terrain sampling needs only these thread-safe readers.
 /// The owner checks the scene/voxel revision before publishing a result.
 pub(super) struct Input {
-    terrain: std::sync::Arc<dyn crate::Terrain>,
-    voxels: std::sync::Arc<dyn voxel_engine::source::VoxelSource + Send + Sync>,
+    terrain: Arc<dyn crate::Terrain>,
+    voxels: Arc<dyn VoxelSource + Send + Sync>,
     phases: [Phase; 256],
+    pub(super) stamp: Option<Stamp>,
+    pub(super) previous: HashMap<crate::Id, Arc<super::ground::Ground>>,
 }
 
 impl Input {
-    pub(super) fn capture(scene: &Scene) -> Result<Self> {
+    pub(super) fn capture(scene: &Scene, previous: Option<&super::Crowd>) -> Result<Self> {
+        let voxels = scene.streaming_voxels()?;
+        let phases = *scene.character_world()?.0.phases();
+        let stamp = if scene.playing() {
+            None
+        } else {
+            Some(Stamp {
+                world: Arc::downgrade(&voxels),
+                placements: scene.placement_generation.clone(),
+                layers: scene.edit_revisions()?.collect(),
+                phases,
+            })
+        };
+        let mut old = HashMap::new();
+        if let (Some(s), Some(p)) = (&stamp, previous) {
+            if p.walk_stamp.as_ref().is_some_and(|v| s.matches(v)) {
+                old.extend(
+                    p.groups
+                        .iter()
+                        .filter_map(|g| Some((g.id, g.ground.clone()?))),
+                );
+            }
+        }
         Ok(Self {
             terrain: scene
                 .terrain()?
                 .context("grounded formations require a terrain height source")?,
-            voxels: scene.streaming_voxels()?,
-            phases: *scene.character_world()?.0.phases(),
+            voxels,
+            phases,
+            stamp,
+            previous: old,
         })
     }
 }
@@ -74,13 +126,17 @@ impl WalkMap {
     /// support and clearance, including trunks, rock, edits and placements.
     /// Materials use the same solid, liquid and permeable phases as physics.
     pub fn from_scene(scene: &Scene, min: DVec2, max: DVec2) -> Result<Self> {
-        Self::from_input(&Input::capture(scene)?, min, max)
+        Self::from_input(&Input::capture(scene, None)?, min, max)
+    }
+    pub(super) fn has_extent(&self, size: (DVec2, usize, usize)) -> bool {
+        (self.origin, self.width, self.rows) == size
     }
     pub(super) fn from_input(input: &Input, min: DVec2, max: DVec2) -> Result<Self> {
         let Input {
             terrain,
             voxels,
             phases,
+            ..
         } = input;
         let (origin, w, h) = dimensions(min, max)?;
         let mut samples = vec![Sample::default(); w * h];

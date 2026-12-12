@@ -48,6 +48,14 @@ when it applies. A patrol edit can keep the old immutable rig atlas.
 `shares_models` plus `BodyRenderer::crowd_capacity` determine whether
 the previous GPU allocation can serve the replacement.
 
+If the composed world, authored voxel revisions, placement generation
+and collision phases are unchanged, the worker may keep the previous
+map for an identical grid extent. It still reserves all starts and turns.
+It reuses a company's immutable paths only if that exact map, file
+schedule, stride and every reserved cell match. Coordinated speeds are
+calculated again. Play sessions skip this cache. `walk_stats()` reports
+`reused_maps` and `reused_paths`.
+
 The editor keeps rendering the last complete preview during planning.
 One worker handles each batch of edits, with a single request pending
 for the latest document. Save and Play become available after the

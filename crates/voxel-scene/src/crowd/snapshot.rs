@@ -101,6 +101,7 @@ impl Crowd {
             models: self.models.clone(),
             generation: self.generation.clone(),
             walk_stats: self.walk_stats,
+            walk_stamp: self.walk_stamp.clone(),
             ..Default::default()
         };
         for (_, unit) in self.world.read::<Unit>().iter() {

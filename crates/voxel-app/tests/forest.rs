@@ -237,3 +237,44 @@ fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
     assert!(max_bias.sqrt() < 10.);
     Ok(())
 }
+
+#[test]
+#[ignore = "compares a 65,536-unit incremental planning pass against a fresh forest solve"]
+fn forest_change_one_route() -> Result<()> {
+    use voxel_scene::crowd::Formation;
+    let mut scene = scene("ridgeline64")?;
+    let initial = scene.crowd()?;
+    let id = scene.id("lake.1").unwrap();
+    let mut orders = scene.typed::<Formation>(id).unwrap().clone();
+    orders.patrol = vec![[43., 0., 5.]];
+    scene.set(id, &orders)?;
+    let start = Instant::now();
+    let mut shared = scene.plan_crowd(Some(&initial))?.run()?;
+    let planned = start.elapsed();
+    let start = Instant::now();
+    let mut full = scene.crowd()?;
+    let fresh = start.elapsed();
+    let stats = shared.walk_stats();
+    eprintln!("one route changed: shared {planned:?}, fresh {fresh:?}, {stats:?}");
+    assert!(shared.shares_models(&initial));
+    assert_eq!(stats.reused_maps, 1);
+    assert_eq!(stats.reused_paths, 65536 - 4096);
+    assert_eq!(stats.segments, full.walk_stats().segments);
+    assert_eq!(stats.relocated, full.walk_stats().relocated);
+    assert_eq!(stats.diverted, full.walk_stats().diverted);
+    assert_eq!(full.len(), 65536);
+    assert_eq!(shared.len(), full.len());
+    for tick in [0, 809, 3277, 4725, 8100] {
+        shared.seek_patrol(tick, 1. / 60.)?;
+        full.seek_patrol(tick, 1. / 60.)?;
+        for ((_, a), (_, b)) in shared
+            .world()
+            .read::<Unit>()
+            .iter()
+            .zip(full.world().read::<Unit>().iter())
+        {
+            assert_eq!(a.position(), b.position(), "tick {tick}");
+        }
+    }
+    Ok(())
+}

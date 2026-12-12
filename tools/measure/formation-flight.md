@@ -167,3 +167,23 @@ ahead in the simulation. The viewers exited 0 and Gamescope exited 139
 during teardown. Periodic logs in this build display the manual camera
 speed of 40 m/s. The flight path uses the configured benchmark speed.
 The speed report now follows that setting as well.
+
+## Authoring a patrol in the full forest
+
+The ignored `forest_change_one_route` regression changes the first
+company's order to local X Z of 43 and 5 m. With 10 Rayon workers
+and the optimized test profile it took 215 ms to replan the 65,536
+units versus 4.211 s to rebuild from scratch. The shared plan reused
+the 813,440-cell grid, the atlas and 61,440 paths. It produced the
+same 670,414 segments, 60,256 detours and 8,790 relocations. Every
+unit's position agreed exactly at ticks 0, 809, 3277, 4725 and 8100.
+
+```sh
+RAYON_NUM_THREADS=10 cargo test -p voxel-app --test forest forest_change_one_route -- --ignored --nocapture
+```
+
+In the live editor (1920×1080, quarter, six workers, synchronization
+validation on) the same update published after 273 ms. A subsequent
+undo/redo burst reused every path and published after 80 ms. A run
+before map and path sharing took 8.27 s to publish the last worker's
+result. These are background latencies, separate from frame times.

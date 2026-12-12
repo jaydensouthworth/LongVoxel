@@ -8,18 +8,33 @@ use std::sync::Arc;
 pub(super) struct Ground {
     pub map: Arc<WalkMap>,
     pub area: usize,
-    pub slots: Vec<Slot>,
+    pub slots: Arc<[Slot]>,
+    // A* uses the grid, rank/file schedule and exact reserved cells.
+    // Recompute reservations before reusing these paths. An unrelated
+    // company can displace a start or turn without editing this group.
+    orders: Box<[u32]>,
+    files: u32,
+    stride: usize,
+    paces: Box<[f64]>,
+}
+
+impl Ground {
+    pub(super) fn pace(&self, slot: u32) -> f64 {
+        self.paces.get(slot as usize).copied().unwrap_or(1.)
+    }
 }
 
 pub(super) struct Slot {
     pub at: DVec3,
-    pub pace: f64,
     pub offsets: Box<[DVec3]>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkStats {
     pub maps: usize,
+    pub reused_maps: usize,
+    /// Individual patrols shared with the last build after reserving cells.
+    pub reused_paths: usize,
     pub cells: usize,
     pub blocked: usize,
     pub grounded: usize,
@@ -100,7 +115,18 @@ pub(super) fn validate(groups: &[(Group, u32)]) -> Result<()> {
 pub(super) fn prepare(input: &Input, groups: &mut [(Group, u32)]) -> Result<WalkStats> {
     let mut stats = WalkStats::default();
     for mut area in areas(groups) {
-        let map = Arc::new(WalkMap::from_input(input, area.min, area.max)?);
+        let size = dimensions(area.min, area.max)?;
+        let reuse = area
+            .members
+            .iter()
+            .filter_map(|&i| input.previous.get(&groups[i].0.id))
+            .find(|prior| prior.map.has_extent(size));
+        let map = if let Some(prior) = reuse {
+            stats.reused_maps += 1;
+            prior.map.clone()
+        } else {
+            Arc::new(WalkMap::from_input(input, area.min, area.max)?)
+        };
         stats.maps += 1;
         stats.cells += map.cells();
         stats.blocked += map.blocked();
@@ -167,9 +193,25 @@ pub(super) fn prepare(input: &Input, groups: &mut [(Group, u32)]) -> Result<Walk
                 }
             }
             stats.grounded += *count as usize;
-            let slots = Planner::routes(&map, g, &orders, stride)
-                .with_context(|| format!("formation {:?} patrol", g.id))?;
-            for slot in &slots {
+            let reuse = input.previous.get(&g.id).filter(|prior| {
+                Arc::ptr_eq(&prior.map, &map)
+                    && prior.files == g.files
+                    && prior.stride == stride
+                    && prior
+                        .orders
+                        .iter()
+                        .map(|&x| x as usize)
+                        .eq(orders.iter().copied())
+            });
+            let slots = if let Some(prior) = reuse {
+                stats.reused_paths += prior.slots.len();
+                prior.slots.clone()
+            } else {
+                Planner::routes(&map, g, &orders, stride)
+                    .with_context(|| format!("formation {:?} patrol", g.id))?
+                    .into()
+            };
+            for slot in slots.iter() {
                 stats.diverted += usize::from(slot.offsets.len() > g.route.len());
                 stats.segments += slot.offsets.len();
             }
@@ -177,6 +219,11 @@ pub(super) fn prepare(input: &Input, groups: &mut [(Group, u32)]) -> Result<Walk
                 map: map.clone(),
                 area: stats.maps - 1,
                 slots,
+                files: g.files,
+                stride,
+                paces: Box::default(),
+                // dimensions() caps maps at 4,194,304 cells.
+                orders: orders.into_iter().map(|n| n as u32).collect(),
             }));
         }
     }
@@ -202,9 +249,13 @@ fn match_pace(groups: &mut [(Group, u32)]) {
             let full_distance = times[name] * f64::from(g.speed_mps);
             if full_distance > 0. {
                 let ground = Arc::get_mut(ground).expect("ground has not been shared yet");
-                for slot in &mut ground.slots {
-                    slot.pace = (slot.length() / full_distance).min(1.);
-                }
+                // Pacing depends on other companies in this march, even on
+                // other maps. Keep it separate from immutable path geometry.
+                ground.paces = ground
+                    .slots
+                    .iter()
+                    .map(|slot| (slot.length() / full_distance).min(1.))
+                    .collect();
             }
         }
     }
@@ -332,7 +383,6 @@ impl Planner {
         }
         Ok(Slot {
             at,
-            pace: 1.,
             offsets: offsets.into_boxed_slice(),
         })
     }
