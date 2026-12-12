@@ -1064,10 +1064,13 @@ impl App {
             let benchmark = (self.cfg.bench_secs > 0.).then(|| {
                 self.bench_present.map_or(0., |start| now.duration_since(start).as_secs_f64()) - f64::from(BENCH_WARMUP_S)
             });
-            let (lock, quit) = client.update(
+            let (lock, quit, cut) = client.update(
                 f64::from(dt), now.duration_since(self.time0).as_secs_f64(), benchmark,
                 self.low_fps, [shown.width,shown.height], scale as f32, &mut self.cam, &mut self.scene, &mut self.audio,
             )?;
+            if cut {
+                self.renderer.as_mut().unwrap().discard_camera_history();
+            }
             for (lo, hi) in client.dirty.drain(..) {
                 self.live.as_mut().unwrap().changed(lo, hi, Who::Hand, self.renderer.as_mut());
             }

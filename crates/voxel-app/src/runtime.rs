@@ -167,6 +167,9 @@ pub struct Frame<'a> {
     pub audio: &'a mut voxel_audio::Player,
     pub capture_mouse: bool,
     pub quit: bool,
+    /// Declare a discontinuous view change. The renderer must not reuse
+    /// any samples from the previous projection on this frame.
+    pub camera_cut: bool,
     dirty: &'a mut Vec<([i64; 3], [i64; 3])>,
 }
 
@@ -276,7 +279,7 @@ impl Client {
         camera: &mut Camera,
         scene: &mut Scene,
         audio: &mut voxel_audio::Player,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<(bool, bool, bool)> {
         let mut frame = Frame {
             dt,
             elapsed,
@@ -290,10 +293,15 @@ impl Client {
             audio,
             capture_mouse: false,
             quit: false,
+            camera_cut: false,
             dirty: &mut self.dirty,
         };
         self.game.update(&mut frame)?;
-        let result = (frame.capture_mouse && frame.input.focused, frame.quit);
+        let result = (
+            frame.capture_mouse && frame.input.focused,
+            frame.quit,
+            frame.camera_cut,
+        );
         self.input.finish();
         if result.0 {
             self.input.pointer = None;
