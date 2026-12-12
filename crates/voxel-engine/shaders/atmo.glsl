@@ -39,8 +39,63 @@ vec3 atmoSource(vec3 d) {
     return s * 1.15 + vec3(ms) * 0.35;
 }
 
+// Fixed world directions, with no pole, face seam or camera translation.
+// Each star is supported strictly inside its cell on a sphere in a 3D
+// lattice. The jittered primary and reflection rays see the same catalogue.
+vec3 starLayer(vec3 p, uint seed, float radius) {
+    uvec3 i = uvec3(ivec3(floor(p)));
+    uint h = (i.x * 0x9e3779b9u + i.y * 0x1f123bb5u + i.z * 0x846ca68bu) ^ seed;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h ^= h >> 16u;
+    vec3 c = vec3((uvec3(h) >> uvec3(0u, 8u, 16u)) & 255u) / 255.0;
+    vec3 delta = fract(p) - (radius + (1.0 - 2.0 * radius) * c);
+    float r2 = dot(delta, delta) / (radius * radius);
+    float power = max(1.0 - r2, 0.0);
+    float light = float(h >> 24u) / 255.0;
+    vec3 tint = mix(vec3(0.45, 0.69, 1.0), vec3(1.0, 0.76, 0.46), c.x);
+    return tint * (power * power * (0.08 + 2.6 * pow(light, 9.0)));
+}
+
+float starCloud(vec3 p) {
+    ivec3 i = ivec3(floor(p));
+    vec3 t = smoothstep(0.0, 1.0, fract(p));
+    uint h = uint(i.x)*0x8da6b343u + uint(i.y)*0xd8163841u + uint(i.z)*0xcb1ab31fu;
+    uvec4 row = h + uvec4(0u,0x8da6b343u,0xd8163841u,0x65bceb84u);
+    uvec4 next = row + 0xcb1ab31fu;
+    row = (row ^ (row>>16u)) * 0x7feb352du;
+    next = (next ^ (next>>16u)) * 0x7feb352du;
+    vec4 z = mix(vec4(row>>16u), vec4(next>>16u), t.z);
+    vec2 y = mix(z.xy, z.zw, t.y);
+    return mix(y.x,y.y,t.x) * (1.0 / 65536.0);
+}
+
+vec3 spaceSky(vec3 d) {
+    if (pc.backdrop.w == 0.0) return pc.backdrop.rgb;
+    uint seed = floatBitsToUint(pc.ambSide.w);
+    // Rotate the two catalogues independently so their lattices do
+    // not line up with the world axes or with one another.
+    vec3 p = d;
+    p.xy = mat2(0.6,0.8,-0.8,0.6) * p.xy;
+    p.yz = mat2(0.8,0.6,-0.6,0.8) * p.yz;
+    vec3 stars = starLayer(p * 141.0, seed, 0.114)
+        + starLayer(p.zxy * 63.0 + p * 13.0, seed ^ 0xc75f4bafu, 0.105) * 1.55;
+    vec3 at = d + vec3(float(seed & 255u) / 255.0);
+    float clouds = 0.51 * starCloud(at * 8.0) + 0.28 * starCloud(at * 19.0)
+        + 0.14 * starCloud(at * 51.0) + 0.07 * starCloud(at * 129.0);
+    float band = abs(dot(d, vec3(0.34, 0.909, -0.242)) + (clouds-0.5)*0.19);
+    float lobe = exp(-abs(band - 0.04)*13.0) * clouds*clouds;
+    vec3 gas = mix(vec3(0.091,0.018,0.056), vec3(0.013,0.061,0.136), smoothstep(0.0,1.0,clouds));
+    stars += lobe * gas;
+    float mu = max(0.0, dot(d, pc.sun.xyz));
+    float disc = smoothstep(cos(pc.sun.w * 1.6), cos(pc.sun.w), mu);
+    return pc.backdrop.rgb + stars * pc.backdrop.w
+        + pc.sunColor.rgb * (disc * 60.0 + pow(mu, 1500.0) * 0.32);
+}
+
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
+    if (pc.backdrop.w >= 0.0) return spaceSky(d);
     vec3 src = atmoSource(d);
     float m = airMass(d.y);
     vec3 tau = BETA_R * pc.atmo.x * H_R * m + vec3(pc.atmo.z * pc.atmo.y * m);
@@ -58,6 +113,7 @@ vec3 skyRadiance(vec3 d) {
 // Fade a surface colour (radiance * pi) seen at distance `len` meters
 // along direction d: extinction plus in-scattering over the actual path.
 vec3 aerialPerspective(vec3 col, vec3 d, float len) {
+    if (pc.backdrop.w >= 0.0) return col;
     vec3 src = atmoSource(d);
     vec3 tau = BETA_R * pathDensity(pc.atmo.x, d.y, H_R, len)
         + vec3(pathDensity(pc.atmo.z, d.y, pc.atmo.y, len));

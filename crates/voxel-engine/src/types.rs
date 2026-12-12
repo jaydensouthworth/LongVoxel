@@ -128,6 +128,8 @@ pub struct FrameParams {
     /// Bounds in metres of recently changed lights, relative to the
     /// drawing origin. w components are lighting-cache tick counts.
     pub lamp_motion: [[f32; 4]; 2],
+    /// Linear clear colour and star brightness. Negative w uses atmosphere.
+    pub backdrop: [f32; 4],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

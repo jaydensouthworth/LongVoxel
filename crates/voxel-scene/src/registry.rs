@@ -334,7 +334,7 @@ pub(crate) struct Subsystem {
     pub add: Box<dyn Fn(&Fields, &mut Sim, &SimBuild) -> Result<()> + Send + Sync>,
 }
 
-/// A registered generator: its parameters' key, and itself.
+/// Typed defaults and validation for an editable procedural row.
 pub(crate) type ParameterFields = Box<dyn Fn(&RawValue) -> Result<Fields> + Send + Sync>;
 
 pub(crate) struct Generator {
@@ -363,6 +363,7 @@ type LayerMaker = dyn Fn(&RawValue, &Build, &std::path::Path) -> Result<MadeLaye
 #[derive(Default, Clone)]
 pub struct Registry {
     pub(crate) packs: BTreeMap<&'static str, CodeInfo>,
+    pub(crate) generator_packs: std::collections::BTreeSet<&'static str>,
     pub(crate) parts: BTreeMap<&'static str, Kind>,
     pub(crate) sim_parts: BTreeMap<&'static str, Arc<crate::mirror::Adapter>>,
     pub(crate) defs: BTreeMap<&'static str, Kind>,
@@ -417,6 +418,16 @@ impl Registry {
     /// A pack: what a scene's `needs` asks for.
     pub fn pack(&mut self, name: &'static str, info: CodeInfo) {
         self.packs.insert(name, info);
+        self.generator_packs.remove(name);
+    }
+
+    /// Register a pack that only adds voxel generators and starter data.
+    /// A generator's implementation fingerprint is part of its world's
+    /// key. Unused libraries must not invalidate another game's save.
+    /// Packs with shared components or simulation code should use pack().
+    pub fn generator_pack(&mut self, name: &'static str, info: CodeInfo) {
+        self.packs.insert(name, info);
+        self.generator_packs.insert(name);
     }
 
     fn kind<T: Part>(home: Home) -> Kind {

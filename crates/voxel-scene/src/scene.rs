@@ -698,7 +698,7 @@ impl Scene {
     /// The environment as it now comes out: counted as another if it is.
     pub(crate) fn new_env(&mut self, env: Environment) {
         let bits = |e: &Environment| [e.sun_dir.x, e.sun_dir.y, e.sun_dir.z, e.sun_radius, e.sun_intensity, e.haze, e.haze_height, e.exposure].map(f32::to_bits);
-        if bits(&env) != bits(&self.env) {
+        if bits(&env) != bits(&self.env) || env.backdrop != self.env.backdrop {
             self.env_version += 1;
         }
         self.env = env;
@@ -1322,6 +1322,11 @@ impl Scene {
             let mut add_pack_rows = |alpine_stamp: Option<u64>| {
                 let mut candidate = key.clone();
                 for (&name, pack) in &self.reg.packs {
+                    // The generator itself is already hashed by what_decides_voxels.
+                    // A project can also depend on a library explicitly.
+                    if self.reg.generator_packs.contains(name) && !self.stage.needs.iter().any(|needed| needed == name) {
+                        continue;
+                    }
                     candidate.str(name);
                     candidate.u64(if name == "alpine" { alpine_stamp.unwrap_or(pack.fingerprint) } else { pack.fingerprint });
                 }

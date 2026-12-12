@@ -6,6 +6,7 @@ mod alpine_test;
 mod emitter_test;
 mod animation;
 mod assets;
+mod content;
 mod package;
 mod game;
 mod governor;
@@ -3226,6 +3227,9 @@ fn main() -> Result<()> {
     if matches!(std::env::args().nth(1).as_deref(), Some("--package" | "--verify-package")) {
         return package::run(std::env::args().skip(1));
     }
+    if std::env::args().nth(1).as_deref() == Some("--new-scene") {
+        return content::new_scene(std::env::args().skip(2));
+    }
     if std::env::args().nth(1).as_deref() == Some("--author") {
         let argv: Vec<_> = std::env::args().skip(2).collect();
         anyhow::ensure!(argv.as_slice() == ["alpine"], "usage: voxel --author alpine");
@@ -3254,11 +3258,7 @@ fn main() -> Result<()> {
         return sheet_bench();
     }
 
-    // The scene, opened from its file. What its layers may name is what
-    // is registered here: the engine's own, and the alpine test scene's
-    // generator and authoring code.
-    let mut code = Registry::core();
-    alpine::register(&mut code);
+    let code = content::registry();
     let (project, scene_file) = find_scene(&args.scene)?;
     let display = args.view.then(|| display::Display::resolve(&project, &args)).transpose()?;
     let gameplay_input = display.as_ref().map(|display| {

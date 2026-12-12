@@ -12,6 +12,20 @@ const BETA_R: Vec3 = Vec3::new(5.8e-6, 13.5e-6, 33.1e-6);
 const H_R: f32 = 8000.0;
 const HAZE_REF_ALT: f32 = 800.0;
 
+/// A background independent of altitude. Useful in vacuum, indoor
+/// stages and games with an art-directed solid clear colour. Lighting is
+/// independent of the camera's exposure and the visible star field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// Linear colour before tone mapping.
+    pub color: Vec3,
+    /// Diffuse light incident from all directions.
+    pub ambient: Vec3,
+    /// Zero for a uniform background. Otherwise linear star brightness.
+    pub stars: f32,
+    pub seed: u32,
+}
+
 /// Sun and air. Content sets this; nothing about it is baked into shaders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Environment {
@@ -26,6 +40,7 @@ pub struct Environment {
     /// Haze scale height, m.
     pub haze_height: f32,
     pub exposure: f32,
+    pub backdrop: Option<Backdrop>,
 }
 
 impl Environment {
@@ -38,6 +53,7 @@ impl Environment {
             haze: 1.1e-5,
             haze_height: 1400.0,
             exposure: 1.0,
+            backdrop: None,
         }
     }
 }
@@ -104,6 +120,16 @@ fn sky_radiance(
 
 /// Integrate the model for a camera at `alt` meters.
 pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
+    if let Some(background) = env.backdrop {
+        return SkyTerms {
+            air_density: 0.,
+            haze_extinction: 0.,
+            sun_color: Vec3::splat(env.sun_intensity),
+            amb_up: background.ambient,
+            amb_side: background.ambient,
+            amb_down: background.ambient,
+        };
+    }
     let air_density = (-alt / H_R).exp();
     let haze_density = (-(alt - HAZE_REF_ALT) / env.haze_height).exp();
     let beta_r = BETA_R * air_density;

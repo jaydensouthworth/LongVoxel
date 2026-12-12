@@ -22,7 +22,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
     vec4 atmo;        // x = relative Rayleigh density at the eye, y = haze scale height (m), z = haze extinction at the eye (1/m), w = experiment knob
     vec4 ambUp;       // sky irradiance on an up-facing surface, w = environment response
-    vec4 ambSide;     // ... on a vertical surface
+    vec4 ambSide;     // vertical surface, w = star catalogue seed (bits)
     vec4 ambDown;     // ... on a down-facing surface (ground bounce)
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
     vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest, z = ... for this many jitter cycles, w = the eye is in transparent matter (under water)
@@ -57,6 +57,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
+    vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }

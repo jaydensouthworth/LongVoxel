@@ -1,0 +1,37 @@
+(
+    format: 1, name: "Belt", role: Scene, needs: ["orbital"],
+    defs: {
+        "world": {"main": (voxel_m: 0.0625, depth: 7, block: 16, place_seed: 1,
+                          far: Some((voxel_m: 1.0, depth: 8)))},
+        "material": {
+            "basalt": (id: 1, look: Hard(albedo: (0.14,0.14,0.19), vary: 0.21, drift: 0.15)),
+            "shale": (id: 2, look: Hard(albedo: (0.26,0.25,0.29), vary: 0.19, drift: 0.2)),
+            "oxide": (id: 3, look: Hard(albedo: (0.51,0.18,0.09), vary: 0.16, drift: 0.18)),
+            "nickel": (id: 4, look: Hard(albedo: (0.41,0.38,0.33), vary: 0.18)),
+            "ice": (id: 5, look: Hard(albedo: (0.45,0.70,0.75), vary: 0.09)),
+            "ceramic": (id: 6, look: Hard(albedo: (0.82,0.80,0.72), vary: 0.035)),
+            "brass": (id: 7, look: Hard(albedo: (0.9,0.42,0.05), vary: 0.05)),
+            "panel": (id: 8, look: Hard(albedo: (0.032,0.082,0.25), vary: 0.07)),
+            "beacon": (id: 9, look: Hard(albedo: (0.18,0.83,1.0)), emission: 2.5),
+        },
+        "model": {
+            "module": (from: Made(by: "core:box", with: (size: (32,20,32), material: "ceramic"))),
+            "truss": (from: Made(by: "core:box", with: (size: (6,6,96), material: "brass"))),
+            "array": (from: Made(by: "core:box", with: (size: (28,2,52), material: "panel"))),
+            "signal": (from: Made(by: "core:box", with: (size: (6,9,6), material: "beacon"))),
+        },
+        "layer": {
+            "belt": (is: Generator(kind: "orbital:debris", with: (seed: 42))),
+            "stations": (is: Placed(by: List)),
+            "excavation": (is: Edits(store: "excavation.edits")),
+        },
+    },
+    entities: [
+        (id: "sun", name: "Primary", parts: {"Sun": (azimuth_deg: 164.0, elevation_deg: 26.0, radius: 0.011, intensity: 1.38)}),
+        (id: "sky", name: "Star field", parts: {"Air": (backdrop: Some((0.0012,0.0025,0.007)), stars: 1.26, star_seed: 513, ambient: (0.027,0.044,0.076))}),
+        (id: "view", name: "Survey", parts: {
+            "Spawn": (), "View": (fov_deg: 44.0),
+            "Transform": (at: (-18.0, 6.0, -20.0), rot: YawPitch(40.0, -10.0)),
+        }),
+    ],
+)

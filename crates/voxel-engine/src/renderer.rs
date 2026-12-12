@@ -1655,6 +1655,7 @@ impl TraceRenderer {
             local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
+            backdrop: self.env.backdrop.map_or([0., 0., 0., -1.], |b| b.color.extend(b.stars.max(0.)).into()),
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {
@@ -1692,7 +1693,7 @@ impl TraceRenderer {
                 experiment_knob(),
             ],
             amb_up: sky.amb_up.extend(self.environment_response(setup)).to_array(),
-            amb_side: sky.amb_side.extend(0.0).to_array(),
+            amb_side: sky.amb_side.extend(f32::from_bits(self.env.backdrop.map_or(0, |b| b.seed))).to_array(),
             amb_down: sky.amb_down.extend(0.0).to_array(),
             light: [
                 (self.frame_index & 0x7FFFF) as f32,

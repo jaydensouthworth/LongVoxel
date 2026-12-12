@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use voxel_scene::assets::{AssetIndex, Impact, ProjectAssets};
-use voxel_scene::{Project, Registry};
+use voxel_scene::Project;
 
 const USAGE: &str =
     "voxel --assets [--project DIR] [--scene NAME] [--file PATH | --uses KIND NAME]";
@@ -50,8 +50,7 @@ fn report(mut args: impl Iterator<Item = String>, mut out: impl Write) -> Result
         Project::find(&std::env::current_dir()?)
             .or_else(|_| Project::find(&std::env::current_exe()?))?
     };
-    let mut reg = Registry::core();
-    alpine::register(&mut reg);
+    let reg = crate::content::registry();
     let index = if let Some(scene) = scene {
         let path = project
             .scene_files()?

@@ -1,0 +1,14 @@
+(
+    format: 1, name: "Range", role: Scene, needs: ["alpine"],
+    layers: [File("../alpine/alpine.scene.ron")],
+    defs: {
+        "model": {
+            "stone block": (from: Made(by: "core:box", with: (size: (16,16,16), material: "stone"))),
+            "timber": (from: Made(by: "core:box", with: (size: (6,48,6), material: "bark"))),
+        },
+        "layer": {
+            "props": (is: Placed(by: List)),
+            "terrain": (is: Edits(store: "terrain.edits")),
+        },
+    },
+)

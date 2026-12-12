@@ -2,7 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::path::PathBuf;
 use voxel_scene::package::{Manifest, PackageOptions, MANIFEST};
-use voxel_scene::{Project, Registry};
+use voxel_scene::Project;
 
 const USAGE: &str = "voxel --package OUT [--project DIR] [--scene NAME]... [--entry NAME] \
     [--sources] [--include FILE]... [--with-player]\nvoxel --verify-package DIR";
@@ -33,8 +33,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     ensure!(!path.starts_with("--") && !path.is_empty(), "{USAGE}");
     let dir = PathBuf::from(path);
-    let mut reg = Registry::core();
-    alpine::register(&mut reg);
+    let reg = crate::content::registry();
     let manifest = if verify {
         ensure!(args.next().is_none(), "{USAGE}");
         Manifest::verify(&dir, &reg)?
