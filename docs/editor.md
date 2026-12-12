@@ -27,7 +27,66 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. The inspector edits the active row. |
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture mouse and keyboard input, **Esc** to release. The status line shows who has control. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
 | [Live unit orders](formations.md#ordering-units-during-play) | During Play, click **orders** or use **F4**. Drag to select, Shift to add, right-click to rally, **H** to hold and **P** to return to patrol. The dock shows companies and selected counts. **Esc** leaves the pointer free. |
+| [Console and profiler](#console-and-profiler) | **Ctrl+5** console, **Ctrl+6** profiler. Use **Space** to hold or resume and **Esc** to close. In Play release the pointer first. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
+
+## Console and profiler
+
+Both panels live in the lower dock. Use the View menu or the title
+buttons when there is room. During Play press **Esc** to release captured
+game input before using editor shortcuts. Click the viewport to resume
+playing. With the group controls active, closing the diagnostics dock
+reveals the company roster again.
+
+### Console
+
+Use **Ctrl+5**, `:console`, or `:messages word`. The viewer continues
+to write to stderr. The editor also keeps the last 1,024 message rows
+that pass the normal `RUST_LOG` filter, starting at launch with `--edit`.
+Attaching later starts collection at attachment. Each entry records
+elapsed seconds, severity, module and text. Consecutive duplicates share
+a row. Very long messages are truncated within 4,096 bytes.
+
+* **/** filters on any combination of words in the source, severity and
+  message. **Enter** accepts the filter. **Esc** restores the previous one.
+  **w** cycles all, warnings and errors, or errors only.
+* **j k**, Page Up/Down or the wheel select rows and hold the list.
+  **h l** scroll a long message horizontally. **y** copies the selected
+  line with its timestamp and source.
+* **Space** resumes following the tail or holds a snapshot. Messages
+  continue arriving in the background. `:console clear` empties the
+  in-memory list.
+
+### Profiler
+
+Use **Ctrl+6** or `:profiler` and enlarge the bottom dock for the pass
+breakdown. Each graph column retains its slowest frame. The blue line
+shows GPU time on those frames. Gold bars exceed the 4 ms budget. Red
+tips mark peaks outside the chart range. Select one to read its actual
+duration. **f** jumps to the slowest frame, **j k** and **h l** step
+through individual frames, **Space** resumes live updates and **d**
+switches CPU and GPU detail. **y** copies the displayed sample as CSV.
+Use `:profiler clear` for a fresh window.
+
+The last 2,048 draw records include resolution, trace fraction, terrain
+memory and backlog, walker detail counts, simulation tick lag and
+outstanding paths. **F6** holds the Play data during pause. If the
+profiler is open, **F5** Stop retains the Play snapshot. **Space**
+returns to Scene timing.
+
+Wall time spans successive acquisitions. A 1% low is 1,000 divided by
+the wall time in milliseconds at sorted index `floor(0.99 * n)`.
+Switching between Edit and Play starts a new series. Paused intervals
+and intervals crossing a clock reset are excluded. The CPU view includes
+fence and acquire waits, preparation, recording, pacing, queue submission
+and presentation. A presentation call can display the preceding frame.
+GPU queries return asynchronously and match their submitted draw number.
+An absent query leaves blank CSV cells. GPU total includes setup and copy.
+CPU and GPU work overlaps, so adding these measurements double-counts time.
+
+Editor timing includes its window and docks. Use the [fullscreen
+flights](../tools/measure/formation-flight.md#live-orders-on-the-ridge)
+for comparable game numbers.
 
 ## Inspector controls
 

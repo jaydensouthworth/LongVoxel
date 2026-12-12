@@ -74,6 +74,20 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Log => (
+                Focus::Assets,
+                Input::new(
+                    p,
+                    self.studio
+                        .state
+                        .monitor()
+                        .context("Open console first")?
+                        .log
+                        .query
+                        .clone(),
+                    true,
+                ),
+            ),
             Prompt::Output => (
                 Focus::Assets,
                 Input::new(p, self.studio.state.package_mut()?.output.clone(), true),
@@ -155,6 +169,12 @@ impl Editor {
     fn filter_dock(&mut self, p: Prompt, value: &str) {
         let state = &mut self.studio.state;
         match p {
+            Prompt::Log => {
+                if let Some(Detail::Diagnostic(panel)) = &mut state.detail {
+                    panel.log.query = value.into();
+                    panel.log.filter();
+                }
+            }
             Prompt::References => {
                 if let Some(panel) = state.references_mut() {
                     panel.filter(value);
@@ -221,7 +241,7 @@ impl Editor {
                             .context("No matching entities")?;
                         self.select_dock_row(scene, live, first)?;
                     }
-                    Prompt::References => {}
+                    Prompt::Log | Prompt::References => {}
                     Prompt::Output => self
                         .studio
                         .state
@@ -437,6 +457,7 @@ impl Editor {
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
             Action::Package(op) => return self.package_control(scene, op),
+            Action::Diagnostic(op) => return self.diagnostic(op),
             Action::Sources(op) => return self.sources_control(scene, op),
             Action::References(op) => return self.references_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
@@ -621,6 +642,26 @@ impl Editor {
         let action = match head {
             "definitions" | "uses" | "inputs" | "audit" => {
                 return self.find_references(scene, head, arg)
+            }
+            "console" | "messages" | "profile" | "profiler" => {
+                let profile = matches!(head, "profile" | "profiler");
+                let mode = if profile {
+                    diagnostics::Mode::Profile
+                } else {
+                    diagnostics::Mode::Console
+                };
+                ensure!(
+                    !profile || matches!(arg, "" | "clear"),
+                    "Use :profiler or :profiler clear"
+                );
+                let req = self.diagnostic(diagnostics::Control::Open(mode))?;
+                if arg == "clear" {
+                    return self.diagnostic(diagnostics::Control::Clear);
+                }
+                if !arg.is_empty() {
+                    self.filter_dock(Prompt::Log, arg);
+                }
+                return Ok(req);
             }
             "watch" | "changes" | "checktime" => return self.watch_command(head, arg),
             "package" | "verify" => return self.open_package(scene, arg, head == "verify"),
@@ -1014,6 +1055,14 @@ impl Editor {
             return Ok(None);
         }
         if self.playing() {
+            if !self.studio.state.play_captured {
+                if self.studio.state.editing(Prompt::Log) && !matches!(key, F5 | F6 | F7) {
+                    return self.edit_input(scene, live, key, text, mods).map(Some);
+                }
+                if let Some(op) = self.diagnostic_key(key, mods, false, None, repeat) {
+                    return self.diagnostic(op).map(Some);
+                }
+            }
             return Ok(match key {
                 F5 | Tab | F6 | F7 if repeat => Some(Request::Handled),
                 F5 | Tab => Some(Request::Play),
@@ -1147,6 +1196,9 @@ impl Editor {
             }
         }
         if chord != Some(KeyW) {
+            if let Some(op) = self.diagnostic_key(key, mods, chord == Some(KeyG), count, repeat) {
+                return self.diagnostic(op).map(Some);
+            }
             if let Some(op) = self.sources_key(key, mods, chord == Some(KeyG), count, repeat) {
                 return self.perform(scene, live, op).map(Some);
             }
@@ -1573,6 +1625,17 @@ impl Editor {
         };
         self.studio.state.cancel_motion();
         if self.playing() {
+            if self.studio.state.editing(Prompt::Log) {
+                if let Some(Action::Caret(pos)) = self.studio.action(p).cloned() {
+                    self.point_text(pos, mods.shift_key());
+                    return Ok(Some(Request::Handled));
+                }
+                self.studio.state.input = None;
+                self.studio.state.repaint |= 1 << 4;
+            }
+            if let Some(Action::Diagnostic(op)) = self.studio.action(p).cloned() {
+                return self.diagnostic(op).map(Some);
+            }
             return Ok(match self.studio.action(p) {
                 Some(Action::Play) => Some(Request::Play),
                 Some(Action::Pause) => Some(Request::Pause),
@@ -1871,6 +1934,9 @@ impl Editor {
         };
         let state = &mut self.studio.state;
         let l = state.layout;
+        if state.playing.is_some() && !(l.assets.holds(p) && state.monitor().is_some()) {
+            return !l.viewport.holds(p);
+        }
         if let Some(route) = &mut state.route {
             if l.viewport.holds(p) {
                 return false;

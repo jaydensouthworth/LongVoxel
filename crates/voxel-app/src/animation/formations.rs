@@ -31,6 +31,7 @@ pub struct Formations {
     pub(crate) status: Status,
     deferred: u64,
     peak_lag: u64,
+    lag: u64,
 }
 
 impl Formations {
@@ -67,6 +68,10 @@ impl Formations {
 
     pub fn any(&self) -> bool {
         !self.units.models().is_empty()
+    }
+
+    pub(crate) fn progress(&self) -> (u64, u64) {
+        (self.tick, self.lag)
     }
 
     pub(crate) fn command(&mut self, command: Command) {
@@ -213,6 +218,7 @@ impl Formations {
         if !self.directed {
             self.tick = tick;
         }
+        self.lag = tick.saturating_sub(self.tick);
         self.alpha = if self.tick < tick {
             1.
         } else {

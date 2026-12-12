@@ -20,6 +20,10 @@ fn clipboard<T>(use_it: impl FnOnce(&mut Clipboard) -> Result<T>) -> Result<T> {
     })
 }
 
+pub(super) fn copy_text(value:String)->Result<()>{
+    clipboard(|cb|cb.set_text(value).context("Cannot copy to clipboard"))
+}
+
 #[derive(Default)]
 pub(super) struct Line {
     pub text: String,

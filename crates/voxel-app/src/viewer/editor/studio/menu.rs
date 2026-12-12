@@ -112,7 +112,8 @@ pub(super) fn path(ui: &mut Ui, state: &State, scene: &Scene) {
     let (x, end) = if state.playing.is_some() {
         (166., w * 0.5 - 158.)
     } else if expanded(w) {
-        (w * 0.5 + 89., w - 317.)
+        let end = super::diagnostics::title_tabs(w, state).map_or(w - 317., |(x, _)| x - 12.);
+        (w * 0.5 + 89., end)
     } else {
         (166., w * 0.5 - 78.)
     };
@@ -433,6 +434,8 @@ impl Editor {
                 m.action("Scene", "^2", A::Focus(Focus::Viewport));
                 m.action("Inspector", "^3", A::Focus(Focus::Inspector));
                 m.action("Assets", "^4", A::Focus(Focus::Assets));
+                m.command("Console", "^5", "console");
+                m.command("Frame profiler", "^6", "profiler");
                 m.action("World parameters", "o", A::World);
                 m.action(
                     if s.sizes.solo {

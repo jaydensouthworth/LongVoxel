@@ -18,6 +18,7 @@ mod scene_sim;
 mod session_test;
 mod viewer;
 mod hud;
+mod journal;
 mod viewer_tools;
 mod world_budget;
 
@@ -3210,7 +3211,7 @@ fn sheet_truth(
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    journal::init();
     {
         let raw: Vec<String> = std::env::args().collect();
         if raw.len() >= 4 && raw[1] == "--diff" {

@@ -7,6 +7,7 @@ mod chrome;
 mod color;
 mod command;
 mod controls;
+mod diagnostics;
 mod draw;
 mod files;
 mod gallery;
@@ -66,6 +67,7 @@ enum Prompt {
     Assets,
     References,
     Output,
+    Log,
     Command,
     Value(usize),
     Parameter(usize),
@@ -101,6 +103,7 @@ enum Action {
     References(references::Control),
     Package(package::Control),
     Sources(watch::Control),
+    Diagnostic(diagnostics::Control),
     Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
@@ -180,6 +183,7 @@ struct State {
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
     watch: watch::Watch,
+    history: diagnostics::History,
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
@@ -218,6 +222,7 @@ enum Detail {
     Prefab(Box<prefab::Panel>),
     References(Box<references::Panel>),
     Sources(watch::Panel),
+    Diagnostic(Box<diagnostics::Panel>),
     Package,
 }
 impl Detail {
@@ -226,6 +231,7 @@ impl Detail {
             Self::Prefab(p) => p.scroll(lines),
             Self::References(p) => p.scroll(lines),
             Self::Sources(p) => p.scroll(lines),
+            Self::Diagnostic(p) => p.scroll(lines),
             Self::Package => {
                 if let Some(p) = package {
                     p.scroll(lines);
@@ -239,6 +245,7 @@ impl Detail {
             Self::Prefab(p) => p.draw(ui, state, scene),
             Self::References(p) => p.draw(ui, state, scene),
             Self::Sources(p) => p.draw(ui, state, scene),
+            Self::Diagnostic(p) => p.draw(ui, state),
             Self::Package => {
                 if let Some(p) = &state.package {
                     p.draw(ui, state, scene)
@@ -291,6 +298,7 @@ impl State {
                 }
                 Some(Detail::References(panel)) => panel.layout(l.assets.h as f32 / s),
                 Some(Detail::Sources(panel)) => panel.layout(l.assets.h as f32 / s),
+                Some(Detail::Diagnostic(_)) => {}
                 Some(Detail::Package) => {
                     if let Some(panel) = &mut self.package {
                         panel.layout(l.assets.h as f32 / s);
@@ -401,6 +409,7 @@ impl Editor {
     }
 
     pub fn mount(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
+        crate::journal::attach();
         let state = &mut self.studio.state;
         state.dirty = true;
         if !self.studio.mounted {
@@ -463,6 +472,12 @@ impl Editor {
         }
         self.studio.state.audition.stop();
         self.studio.state.listening = None;
+        if playing.is_none() && self.playing() {
+            self.studio.state.snapshot_game();
+        }
+        if self.studio.state.editing(Prompt::Log) {
+            self.studio.state.input = None;
+        }
         self.studio.state.playing = playing;
         self.studio.state.menu = None;
         self.studio.state.dirty = true;
@@ -664,6 +679,9 @@ impl Editor {
         state.placing =
             self.palette.as_ref().is_some_and(|p| p.placing()) && state.playing.is_none();
         let mut regions = std::mem::take(&mut state.repaint);
+        if state.update_monitor() {
+            regions |= 1 << 4;
+        }
         if state.listening.is_some() {
             if let Some(result) = state.audition.poll() {
                 state.listening = None;
@@ -732,6 +750,8 @@ impl Editor {
                 docks[4].paint(layout.assets, s, fonts, hover, |ui| {
                     if let Some(files) = &state.files {
                         files.draw(ui, scene, self.notice.as_deref());
+                    } else if state.playing.is_some() && state.monitor().is_some() {
+                        state.monitor().unwrap().draw(ui, state);
                     } else if state.roster.active && state.playing.is_some() {
                         state.roster.draw(ui, state, scene);
                     } else if let Some(import) = importing {

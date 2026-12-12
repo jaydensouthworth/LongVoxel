@@ -1387,6 +1387,7 @@ impl App {
                             t.pyramid, t.schedule, t.trace, t.light, t.shade, t.resolve
                         );
                     }
+                    if self.editor.docked() { self.editor.profile_gpu(submitted,&t); }
                     self.gpu_times.push(t);
                 }
             }
@@ -1684,7 +1685,7 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
-                let t_call = timed.then(Instant::now);
+                let t_call = (timed || self.editor.docked()).then(Instant::now);
                 if self.awake_wait {
                     wait_ms = t_call.map(|t| (t - t_recorded).as_secs_f32() * 1e3);
                 }
@@ -1787,7 +1788,7 @@ impl App {
                 self.pending_present = Some((img_idx, suboptimal, frame_no));
             } else {
                 presented_frame = Some(frame_no);
-                let start = timed.then(Instant::now);
+                let start = (timed || self.editor.docked()).then(Instant::now);
                 if present_image(swap, gpu.queue, img_idx)? || suboptimal {
                     self.needs_recreate = true;
                 }
@@ -1796,6 +1797,20 @@ impl App {
             if std::env::var_os("LV_SYNC").is_some() {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
+            }
+            if self.editor.docked() {
+                if let Some(live)=&self.live {
+                    let ms=|a:Instant,b:Instant| (b-a).as_secs_f32()*1e3;
+                    // With two images held we present the preceding image
+                    // before submitting this one. Charge that call just once.
+                    let present=present_call_ms.unwrap_or(0.);
+                    let pacing=ms(t_recorded,t_presented)
+                        - if swap.surface.two_held {present} else {0.};
+                    self.editor.profile_frame(frame_no,dt,[
+                        ms(t_begin,t_acquire),ms(t_acquire,t_prepared),ms(t_prepared,t_recorded),
+                        pacing.max(0.),ms(t_presented,self.last_submit),present,
+                    ],[renderer.width,renderer.height],rate,live);
+                }
             }
             if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;

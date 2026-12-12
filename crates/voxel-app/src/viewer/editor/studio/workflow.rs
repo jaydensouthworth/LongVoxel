@@ -2431,3 +2431,47 @@ fn package_dock_checks_the_selected_scenes_and_preserves_existing_output() -> Re
     std::fs::remove_dir_all(temp)?;
     Ok(())
 }
+
+#[test]
+fn console_filter_profiler_and_play_shortcuts_share_the_dock_without_editing() -> Result<()> {
+    let (dir, mut s, mut e, _, cam) = starter("core:flat")?;
+    let id = e.selected_id();
+    send(&mut e, &mut s, Digit5, None, Mods::CONTROL)?;
+    assert!(e.studio.state.monitor().unwrap().mode == diagnostics::Mode::Console);
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "world")?;
+    assert_eq!(e.studio.state.monitor().unwrap().log.query, "world");
+    keys(&mut e, &mut s, &[Slash])?;
+    send(&mut e, &mut s, KeyX, Some("other"), Mods::empty())?;
+    keys(&mut e, &mut s, &[Escape])?;
+    assert_eq!(e.studio.state.monitor().unwrap().log.query, "world");
+    send(&mut e, &mut s, Digit6, None, Mods::CONTROL)?;
+    assert!(e.studio.state.monitor().unwrap().mode == diagnostics::Mode::Profile);
+    e.set_playing(Some(false));
+    e.paint_docks(&s, &cam);
+    e.set_play_capture(true);
+    assert!(e
+        .dock_key(&mut s, None, Digit5, None, Mods::CONTROL, false)?
+        .is_none());
+    e.set_play_capture(false);
+    send(&mut e, &mut s, Digit5, None, Mods::CONTROL)?;
+    e.paint_docks(&s, &cam);
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "tick")?;
+    assert_eq!(e.studio.state.monitor().unwrap().log.query, "tick");
+    assert_eq!(
+        e.dock_key(&mut s, None, F6, None, Mods::empty(), false)?,
+        Some(Request::Pause)
+    );
+    e.set_playing(None);
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(e.studio.state.detail.is_none());
+    ex(&mut e, &mut s, "messages map")?;
+    assert_eq!(e.studio.state.monitor().unwrap().log.query, "map");
+    send(&mut e, &mut s, Digit4, None, Mods::CONTROL)?;
+    assert!(e.studio.state.detail.is_none());
+    assert_eq!(id, e.selected_id());
+    assert!(s.stack().dirty().is_empty());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

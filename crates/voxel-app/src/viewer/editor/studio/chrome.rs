@@ -188,8 +188,8 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
             ui.label(x + 27., y, 59., Mono, 16., label, WHITE);
             ui.label(x + 85., y, 21., Mono, 13., hint, MUTED);
         }
-        if w > 940. {
-            ui.label(w - 181., y, 158., Mono, 14., "Read-only preview", MUTED);
+        if let Some((x, wide)) = super::diagnostics::title_tabs(w, state) {
+            super::diagnostics::tabs(ui, x, state, wide);
         }
         return;
     }
@@ -216,6 +216,9 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
             "play",
             if hot { BASE } else { ACCENT },
         );
+    }
+    if let Some((x, wide)) = super::diagnostics::title_tabs(w, state) {
+        super::diagnostics::tabs(ui, x, state, wide);
     }
     if w > 725. {
         ui.small_button(w - 288., y, Icon::Undo, Action::Undo);
@@ -431,6 +434,18 @@ pub(super) fn status(
             if paused { "PAUSED" } else { "PLAY" },
             BASE,
         );
+        if let Some(panel) = state.monitor().filter(|_| !state.play_captured) {
+            ui.label(
+                99.,
+                y,
+                w - 112.,
+                Mono,
+                14.,
+                notice.unwrap_or(panel.hint()),
+                TEXT,
+            );
+            return;
+        }
         ui.label(99.,y,w-112.,Mono,14.,notice.unwrap_or(if paused {
             "F7  Step    F6  Resume    F5  Stop and restore scene"
         } else if state.roster.active{
@@ -487,6 +502,13 @@ pub(super) fn status(
     let name = match state.focus {
         Focus::Tree => "hierarchy",
         Focus::Assets if state.files.is_some() => "project",
+        Focus::Assets if state.monitor().is_some() => {
+            if state.monitor().unwrap().mode == super::diagnostics::Mode::Profile {
+                "profiler"
+            } else {
+                "console"
+            }
+        }
         Focus::Assets if matches!(state.detail, Some(super::Detail::Sources(_))) => "sources",
         Focus::Assets if state.package_open() => "build",
         Focus::Assets if state.references().is_some() => "refs",
@@ -583,6 +605,8 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if let Some(panel) = state.monitor().filter(|_| state.focus == Focus::Assets) {
+        panel.hint()
     } else if matches!(state.detail, Some(super::Detail::Sources(_)))
         && state.focus == Focus::Assets
     {

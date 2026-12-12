@@ -20,6 +20,10 @@ impl Editor {
         let r = &mut s.roster;
         let active = source.is_some_and(|(_, active)| active);
         if r.enabled != source.is_some() || r.active != active {
+            if active && !r.active && matches!(s.detail, Some(super::Detail::Diagnostic(_))) {
+                s.detail = None;
+                s.repaint |= 1;
+            }
             r.enabled = source.is_some();
             r.active = active;
             r.page = 0;
