@@ -202,6 +202,7 @@ struct Args {
     bench_lamp: bool,
     /// Keep the benchmark camera at the exact start, with the usual looking motion.
     bench_tripod: bool,
+    bench_orders: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
     bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
@@ -327,6 +328,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         bench_sun: false,
         bench_lamp: false,
         bench_tripod: false,
+        bench_orders: false,
         bench_agl: None,
         vista: false,
         stream_test: None,
@@ -462,6 +464,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--bench-sun" => a.bench_sun = true,
             "--bench-lamp" => a.bench_lamp = true,
             "--bench-tripod" => a.bench_tripod = true,
+            "--bench-orders" => a.bench_orders = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
@@ -3461,6 +3464,10 @@ fn main() -> Result<()> {
     let tour = scene.tour()?;
     let vista = if args.vista { scene.view("vista")? } else { None };
     let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
+    if args.bench_orders {
+        anyhow::ensure!(args.view && !args.edit && args.bench_secs > 0., "--bench-orders requires --view --bench SECONDS");
+        anyhow::ensure!(args.animation_time.is_none(), "--bench-orders needs a moving simulation, remove --animation-time");
+    }
     if args.bench_tripod {
         anyhow::ensure!(args.view && args.bench_secs > 0., "--bench-tripod requires --view --bench SECONDS");
         anyhow::ensure!(args.bench_speed.is_none() && args.bench_agl.is_none(), "--bench-tripod holds position and cannot set a flight speed or altitude");
@@ -3774,6 +3781,7 @@ fn main() -> Result<()> {
                 bench_sun,
                 bench_lamp,
                 bench_tripod: args.bench_tripod,
+                bench_orders: args.bench_orders,
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,

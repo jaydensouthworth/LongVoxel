@@ -37,6 +37,7 @@ impl App {
     }
 
     fn refresh_play_view(&mut self) {
+        self.orders=None;
         self.reset_play_input();
         self.governor = graphics::governor(self.cfg.display.settings);
         self.cfg.env = self.camera_preview.environment(&self.scene);

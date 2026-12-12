@@ -82,6 +82,74 @@ current routes succeed. An invalid route can be corrected or undone.
 * An authored formation is a spawn description. Games that need persistent
   orders or individual progress should save those in their game state.
 
+## Ordering units during play
+
+Run `voxel --view --scene ridgeline64` or open the scene in the editor
+and press **F5**. Use **F4** for pointer orders, or click **orders** in
+the Game toolbar. The keyboard shortcut yields to an existing game binding.
+The editor replaces the Assets dock with live company counts. The selection
+lives only in the current game.
+
+| Control | Effect |
+| --- | --- |
+| Click a walker | Select its animated envelope up to the first terrain, actor or body hit |
+| Ctrl-click | Select the walker's company |
+| Drag across Game | Select intersecting envelopes including those behind cover |
+| Shift with either gesture or a company in the dock | Add walkers |
+| Ctrl+A or **all** | Select every walker |
+| Right click | Rally on the voxel surface under the pointer |
+| **H** or **hold** | Stop the selection where it stands |
+| **P** or **patrol** | Walk back to each spawn and resume its route |
+| Click empty ground or **clear** | Clear the selection |
+| **Esc** | Leave pointer orders with the pointer free |
+| **F4** | Return to the previous pointer mode |
+
+The pointer reaches 4,096 metres. The diamond marks the requested centre.
+Grounded ranks need a connected route within their sampled area. Units
+unable to reach the area keep their preceding orders. A rally restores
+the spacing and orientation of the selected authored slots, including the
+gaps between companies. A blocked slot can shift to nearby walkable
+ground. The terrain test considers solids including tree trunks. Selection
+and orders are disabled during pause. **F7** steps the existing simulation.
+**F5** Stop restores the original authored scene.
+
+### Using the game API
+
+1. On the simulation thread use `mark_units` or `mark_formation`. Pass
+   `true` to add to the current selection. `companies()` returns counts
+   by authored ID. `Snapshot::pick` and `Snapshot::select` can query
+   a displayed frame off-thread with the frame's interpolation fraction.
+2. Call `plan_selected` with `Destination::Rally(point)`,
+   `Translate(offset)` or `Rejoin`. Translation shifts current positions
+   including deviations around obstacles. The returned plan owns its
+   inputs and shares read-only maps. Keep calling `step` during the search.
+3. Move the plan to a worker and call `planner()`. Repeatedly call
+   `next_batch(128)` until it returns `None`. Send each result back once.
+   Smaller batches reduce latency. Stable unit IDs break ties. The
+   requested slots are independent of batch size.
+4. At tick boundaries call `apply_orders` with each batch and a reusable
+   `PathSearch`. It connects the route to the walker's new position,
+   checks its intent and reports accepted, unreachable and superseded
+   counts. Diverted and relocated are subsets of accepted. `halt_selected`
+   supersedes all outstanding routes for the selected IDs.
+
+A single grounded plan reserves distinct goals on a half-metre grid.
+It prefers a metre of separation, allowing a diagonal step of about
+71 cm in crowded ranks. It accounts for stationary goals from earlier
+orders. Separate concurrent plans can compete for the same open spots.
+Patrol returns target the original spawns. Ground maps only extend a
+short way past the authored tracks. Long expeditions require broader
+navigation coverage. Units without grounding travel straight in 3D.
+
+The viewer allows four concurrent plans, alternates searches on one
+worker and takes up to eight batches per tick. A replacement or halt
+can drop remaining work for a fully covered selection. For partial
+overlap each walker's latest order wins. A slow simulation can hold the
+last pose and catch up in groups of up to three ticks, preserving every
+game step. The viewer logs the first result, completion, pending work
+and peak lag. These are separate from wall frame times in the
+[forest measurements](../tools/measure/formation-flight.md).
+
 ## Drawing
 
 Each rig/clip pair shares a surface meshed from exposed rectangles, sampled

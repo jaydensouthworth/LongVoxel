@@ -1,41 +1,61 @@
-//! One fixed tick of lookahead for an authored, input-free preview.
+//! One fixed tick of lookahead for authored previews and live orders.
 //! There is only one in-flight job. The camera consumes the requested
 //! tick, never the most recent one that happened to be ready.
-use super::HZ;
+use super::{
+    orders::{Command, Director, Status},
+    HZ,
+};
 use anyhow::{Context, Result};
 use std::{
-    sync::mpsc::{sync_channel, Receiver, SyncSender},
+    sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
     thread::JoinHandle,
 };
 use voxel_scene::crowd::{Crowd, Snapshot};
 
+struct Job {
+    to: u64,
+    frame: Snapshot,
+    commands: Vec<Command>,
+}
 pub(super) struct Worker {
-    jobs: Option<SyncSender<(u64, Snapshot)>>,
-    complete: Receiver<Result<Snapshot>>,
+    jobs: Option<SyncSender<Job>>,
+    complete: Receiver<Result<(Snapshot, Status)>>,
     thread: Option<JoinHandle<()>>,
     pub pending: u64,
 }
 
 impl Worker {
     pub fn new(units: &Crowd, mut tick: u64) -> Result<Self> {
-        let (tx, rx) = sync_channel::<(u64, Snapshot)>(1);
+        let (tx, rx) = sync_channel::<Job>(1);
         let (done, complete) = sync_channel(1);
         let mut sim = units.fork_preview();
         let thread = std::thread::Builder::new()
             .name("formation-preview".into())
             .spawn(move || {
-                while let Ok((to, mut frame)) = rx.recv() {
-                    let result = (|| -> Result<Snapshot> {
-                        if to < tick || to - tick > 60 {
+                let mut director = Director::default();
+                let mut interactive = false;
+                while let Ok(Job {
+                    to,
+                    mut frame,
+                    commands,
+                }) = rx.recv()
+                {
+                    let result = (|| -> Result<(Snapshot, Status)> {
+                        interactive |= !commands.is_empty();
+                        let mut input = commands.into_iter();
+                        if !interactive && (to < tick || to - tick > 60) {
                             sim.seek_patrol(to, 1. / HZ)?;
                         } else {
                             for _ in tick..to {
+                                if interactive {
+                                    director.tick(&mut sim, input.by_ref())?;
+                                }
                                 sim.step(1. / HZ)?;
                             }
                         }
                         tick = to;
                         frame.capture(&sim);
-                        Ok(frame)
+                        Ok((frame, director.status.clone()))
                     })();
                     if done.send(result).is_err() {
                         break;
@@ -49,16 +69,27 @@ impl Worker {
             pending: tick,
         })
     }
-    pub fn send(&mut self, to: u64, recycle: Snapshot) -> Result<()> {
+    pub fn send(&mut self, to: u64, recycle: Snapshot, commands: Vec<Command>) -> Result<()> {
         self.jobs
             .as_ref()
             .unwrap()
-            .send((to, recycle))
+            .send(Job {
+                to,
+                frame: recycle,
+                commands,
+            })
             .map_err(|_| anyhow::anyhow!("crowd worker stopped"))?;
         self.pending = to;
         Ok(())
     }
-    pub fn take(&self) -> Result<Snapshot> {
+    pub fn try_take(&self) -> Result<Option<(Snapshot, Status)>> {
+        match self.complete.try_recv() {
+            Ok(result) => result.map(Some),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => anyhow::bail!("crowd worker disconnected"),
+        }
+    }
+    pub fn take(&self) -> Result<(Snapshot, Status)> {
         self.complete.recv().context("crowd worker disconnected")?
     }
 }

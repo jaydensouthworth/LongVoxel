@@ -10,6 +10,7 @@ use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
 mod playtest;
+mod orders;
 mod navigation;
 mod rebuild;
 mod mesh_preview;
@@ -66,6 +67,7 @@ pub struct ViewerConfig {
     pub bench_sun: Option<(voxel_scene::Id, voxel_scene::kinds::Sun)>,
     pub bench_lamp: Option<voxel_scene::Id>,
     pub bench_tripod: bool,
+    pub bench_orders: bool,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
     /// > 0: the viewer closes after this many seconds.
@@ -256,6 +258,8 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         locked: false,
         editor: editor::Editor::default(),
         formation_preview: Default::default(),
+        orders:None,
+        bench_order:0,
         deferred_input: Default::default(),
         speed: 40.0,
         last_frame: Instant::now(),
@@ -357,6 +361,8 @@ struct App {
     locked: bool,
     editor: editor::Editor,
     formation_preview: formation_preview::Queue,
+    orders: Option<orders::Orders>,
+    bench_order:usize,
     deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
     last_frame: Instant,
@@ -928,6 +934,7 @@ impl App {
                 self.bench_skip = None;
             }
         }
+        if let (Some(orders),Some(live))=(&mut self.orders,&mut self.live) { orders.poll(live); }
         self.poll_mesh_preview();
         self.poll_formation_preview();
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
@@ -988,6 +995,9 @@ impl App {
             let step = if self.bench_present.is_some() { dt.min(0.05) } else { 0.0 };
             if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
                 self.bench_skip = Some(self.dts.len());
+                if let Some(live)=self.live.as_mut() {
+                    live.animation.formations.start_measurement();
+                }
                 if let Some(g) = &mut self.governor {
                     g.start_measurement();
                 }
@@ -1012,6 +1022,7 @@ impl App {
                 let at = self.cam.pos + 6. * heading.as_dvec3();
                 self.scene.set(id, &voxel_scene::kinds::Transform { at: at.to_array(), ..Default::default() })?;
             }
+            if self.cfg.bench_orders { self.exercise_orders(t-BENCH_WARMUP_S,view_size)?; }
             if t > BENCH_WARMUP_S + self.cfg.bench_secs {
                 self.exit_requested = true;
             }
@@ -1145,11 +1156,15 @@ impl App {
             self.lamp_version = version;
         }
         let guides = self.editor.guides_enabled();
-        let overlay = self.hud_enabled || guides;
+        let overlay = self.hud_enabled || guides || self.orders.is_some();
         if self.editor.docked() {
             if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
             self.editor.update_scale(scale);
             let format = self.swap.as_ref().unwrap().surface.format;
+            if self.editor.playing(){
+                let f=self.live.as_ref().filter(|l|l.animation.time_override.is_none()).map(|l|&l.animation.formations).filter(|f|f.any());
+                self.editor.set_roster(f.map(|f|(&f.status,self.orders.is_some())));
+            }
             self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
         }
         if overlay {
@@ -1172,6 +1187,9 @@ impl App {
                 self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, area)?;
                 self.editor.patrol_motion(&self.scene, self.live.as_ref(), &setup.camera)?;
                 self.editor.draw_guides(&self.scene, &setup.camera, area, list, font);
+            }
+            if let (Some(orders),Some(live))=(&self.orders,&self.live) {
+                orders.draw(list,font,&setup.camera,area,scale,self.editor.cursor,&live.animation.formations.status);
             }
             draw.prepare(gpu, slot, list)?;
         }
@@ -1912,6 +1930,8 @@ impl App {
             self.editor
                 .allocate(self.gpu.as_mut().unwrap(), FRAMES_IN_FLIGHT)?;
             self.leave_walk();
+            if let Some(live)=&mut self.live {live.animation.formations.discard_orders()?;}
+            self.orders=None;
             self.editor.was_locked = self.locked;
             self.set_locked(false);
         } else {
@@ -2021,6 +2041,7 @@ impl App {
             Ok(Some(Request::Play)) => self.toggle_playtest(),
             Ok(Some(Request::Pause)) => self.pause_playtest(false),
             Ok(Some(Request::Step)) => self.pause_playtest(true),
+            Ok(Some(Request::Orders(op)))=>self.order_tool(op),
         };
         if let Err(err) = action {
             self.editor.status(Some(err.to_string()));
@@ -2304,6 +2325,11 @@ impl App {
                                     event.text.as_deref(), self.modifiers, event.repeat);
                                 if self.dock_request(result) { return; }
                             }
+                            match self.orders_key(code,event.repeat) {
+                                Ok(true)=>return,
+                                Err(e)=>{log::warn!("orders: {e:#}");return;}
+                                _=>{}
+                            }
                             if self.playtest.is_some() {
                                 if code == KeyCode::Escape {
                                     self.reset_play_input();
@@ -2524,6 +2550,7 @@ impl App {
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
                 self.focused = false;
+                if let Some(o)=self.orders.as_mut(){o.drag=None;}
                 self.end_navigation(None);
                 self.gamepads.invalidate();
                 self.editor.cancel_field();
@@ -2548,6 +2575,7 @@ impl App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                if let Some(o)=self.orders.as_mut(){o.drag=None;}
                 self.editor.cancel_drag();
                 self.editor.dock_release();
                 self.editor.cursor = None;
@@ -2581,6 +2609,8 @@ impl App {
                         let result = self.select_pointer();
                         self.finish_editor_change(result);
                     }
+                } else if self.orders_mouse(button,true).unwrap_or_else(|e|{log::warn!("orders: {e:#}");true}) {
+                    return;
                 } else if self.editor.playing() && !self.locked {
                     if button == winit::event::MouseButton::Left {
                         let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref(), self.modifiers);
@@ -2598,6 +2628,7 @@ impl App {
             WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
                 self.input.state.release(Control::Mouse(button));
                 if self.end_navigation(Some(button)) { return; }
+                if !self.editor.graphics_open() && self.orders_mouse(button,false).unwrap_or_else(|e|{log::warn!("orders: {e:#}");true}) {return;}
                 if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
                     let result = self.editor.pointer_up(&mut self.scene, self.live.as_ref());
                     self.finish_editor_change(result);

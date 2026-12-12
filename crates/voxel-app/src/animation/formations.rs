@@ -1,7 +1,10 @@
 //! Preview the game's unit ECS at a fixed tick rate, independently from
 //! both the body simulation worker and the variable-rate camera.
+pub(crate) mod orders;
 mod worker;
 use anyhow::{ensure, Result};
+use orders::{Command, Status};
+use std::sync::Arc;
 use voxel_engine::{crowd::Frame, types::Camera};
 use voxel_scene::crowd::{Crowd, Snapshot};
 use worker::Worker;
@@ -19,10 +22,15 @@ pub struct Formations {
     max_submitted: usize,
     peak_geometry: usize,
     worker: Option<Worker>,
-    current: Snapshot,
+    current: Arc<Snapshot>,
     waited: u64,
     requests: u64,
     seeks: u64,
+    directed: bool,
+    commands: Vec<Command>,
+    pub(crate) status: Status,
+    deferred: u64,
+    peak_lag: u64,
 }
 
 impl Formations {
@@ -33,7 +41,11 @@ impl Formations {
                 log::info!("crowd: {} grounded, {} detours, {} relocated, {} segments, {} blocked of {} cells in {} areas",
                     walks.grounded,walks.diverted,walks.relocated,walks.segments,walks.blocked,walks.cells,walks.maps);
                 if walks.reused_maps > 0 {
-                    log::info!("crowd: reused {} maps and {} paths", walks.reused_maps, walks.reused_paths);
+                    log::info!(
+                        "crowd: reused {} maps and {} paths",
+                        walks.reused_maps,
+                        walks.reused_paths
+                    );
                 }
             }
             log::info!(
@@ -57,11 +69,50 @@ impl Formations {
         !self.units.models().is_empty()
     }
 
+    pub(crate) fn command(&mut self, command: Command) {
+        self.directed = true;
+        self.commands.push(command);
+    }
+
+    /// Return to the authored timeline when leaving a standalone game
+    /// for Edit. A pause within an F5 playtest keeps the full worker.
+    pub(crate) fn discard_orders(&mut self) -> Result<()> {
+        if self.directed {
+            self.worker = None;
+            self.current = Arc::default();
+            self.status = Status::default();
+            self.commands.clear();
+            self.directed = false;
+            self.units.seek_patrol(self.tick, 1. / HZ)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the exact interpolation pair alive for a click query. The
+    /// worker normally recycles the old allocation two ticks later.
+    pub(crate) fn displayed(&self) -> (Arc<Snapshot>, f32) {
+        let frame = if self.current.is_empty() {
+            let mut frame = Snapshot::default();
+            frame.capture(&self.units);
+            Arc::new(frame)
+        } else {
+            self.current.clone()
+        };
+        (frame, self.alpha)
+    }
+
+    fn publish(dst: &mut Arc<Snapshot>, next: Snapshot) -> Snapshot {
+        Arc::try_unwrap(std::mem::replace(dst, Arc::new(next))).unwrap_or_default()
+    }
+
     pub fn pause(&mut self) -> Result<()> {
+        if self.directed {
+            return Ok(());
+        }
         if self.worker.take().is_some() && !self.current.is_empty() {
             self.units.seek_patrol(self.tick, 1. / HZ)?;
             self.units.match_preview(&self.current)?;
-            self.current = Snapshot::default();
+            self.current = Arc::default();
         }
         Ok(())
     }
@@ -69,7 +120,7 @@ impl Formations {
     fn receive(&mut self, to: u64) -> Result<()> {
         if self.worker.is_none() {
             let mut worker = Worker::new(&self.units, self.tick)?;
-            worker.send(to, Snapshot::default())?;
+            worker.send(to, Snapshot::default(), Vec::new())?;
             self.worker = Some(worker);
         }
         if to == self.tick && !self.current.is_empty() {
@@ -77,20 +128,55 @@ impl Formations {
         }
         let worker = self.worker.as_mut().unwrap();
         let start = std::time::Instant::now();
-        let mut next = worker.take()?;
+        let (mut next, _) = worker.take()?;
         if worker.pending != to {
             if to < worker.pending || to - worker.pending > 60 {
                 self.seeks += 1;
             }
-            worker.send(to, next)?;
-            next = worker.take()?;
+            worker.send(to, next, Vec::new())?;
+            next = worker.take()?.0;
         }
         if start.elapsed().as_micros() >= 100 {
             self.waited += 1;
         }
         self.requests += 1;
-        let old = std::mem::replace(&mut self.current, next);
-        worker.send(to.saturating_add(1), old)?;
+        let old = Self::publish(&mut self.current, next);
+        worker.send(to.saturating_add(1), old, Vec::new())?;
+        Ok(())
+    }
+
+    /// A late route or overloaded tick can only hold the last completed
+    /// pose. Never block presentation, seek away an order or omit simulation
+    /// steps. Catch up at most three ticks per request and measure any lag.
+    fn drive(&mut self, to: u64) -> Result<()> {
+        if self.worker.is_none() {
+            let mut worker = Worker::new(&self.units, self.tick)?;
+            let mut snapshot = Snapshot::default();
+            snapshot.capture(&self.units);
+            self.current = Arc::new(snapshot);
+            worker.send(
+                self.tick.saturating_add(1),
+                Snapshot::default(),
+                std::mem::take(&mut self.commands),
+            )?;
+            self.worker = Some(worker);
+        }
+        let worker = self.worker.as_mut().unwrap();
+        if to < worker.pending {
+            return Ok(());
+        }
+        if let Some((next, status)) = worker.try_take()? {
+            let old = Self::publish(&mut self.current, next);
+            self.tick = worker.pending;
+            self.status = status;
+            self.requests += 1;
+            let target = to.clamp(self.tick.saturating_add(1), self.tick.saturating_add(3));
+            worker.send(target, old, std::mem::take(&mut self.commands))?;
+        }
+        if self.tick < to {
+            self.deferred += 1;
+            self.peak_lag = self.peak_lag.max(to - self.tick);
+        }
         Ok(())
     }
 
@@ -108,7 +194,9 @@ impl Formations {
         let time = seconds.max(0.) * HZ;
         let tick = (time.floor() as u64).saturating_add(1);
         let parallel = running && self.units.len() >= 4096;
-        if parallel {
+        if self.directed {
+            self.drive(tick)?;
+        } else if parallel {
             self.receive(tick)?;
         } else {
             self.pause()?;
@@ -122,9 +210,15 @@ impl Formations {
                 }
             }
         }
-        self.tick = tick;
-        self.alpha = time.fract() as f32;
-        if parallel {
+        if !self.directed {
+            self.tick = tick;
+        }
+        self.alpha = if self.tick < tick {
+            1.
+        } else {
+            time.fract() as f32
+        };
+        if parallel || self.directed {
             self.current
                 .frame(camera, viewport, self.alpha, &mut self.frame)?;
         } else {
@@ -148,7 +242,23 @@ impl Formations {
         Ok(())
     }
 
+    pub(crate) fn start_measurement(&mut self) {
+        if self.directed {
+            log::info!(
+                "orders: warmup {} frames waiting, peak {} ticks behind",
+                self.deferred,
+                self.peak_lag
+            );
+            self.deferred = 0;
+            self.peak_lag = 0;
+        }
+    }
+
     pub fn report(&self) {
+        if self.directed {
+            log::info!("orders: {} selected, {} pending, {} frames waiting for poses, peak {} ticks behind",
+                self.status.selected,self.status.pending,self.deferred,self.peak_lag);
+        }
         if self.requests > 0 {
             log::info!(
                 "crowd: {} tick exchanges, {} waited over 100 us, {} seeks",
@@ -177,6 +287,71 @@ mod tests {
     use glam::DVec3;
     use std::path::Path;
     use voxel_scene::{crowd::Unit, Overrides, Registry, Scene};
+
+    #[test]
+    fn directed_preview_survives_a_pause_and_catches_up_without_seeking() -> Result<()> {
+        let scene = Scene::read(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/scenes/muster/muster.scene.ron"),
+            &Registry::core(),
+            &Overrides::default(),
+        )?;
+        let mut preview = Formations::new(scene.crowd()?);
+        let camera = Camera {
+            pos: DVec3::new(366., 274., 512.),
+            yaw: 0.,
+            pitch: -1.2,
+            fov_y: 1.,
+        };
+        let draw = |p: &mut Formations, tick: u64, running: bool| -> Result<()> {
+            let start = std::time::Instant::now();
+            loop {
+                p.sample(camera, [1440, 900], (tick as f64 - 0.5) / HZ, running)?;
+                assert!(p.tick <= tick);
+                if p.tick == tick {
+                    return Ok(());
+                }
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+        };
+        draw(&mut preview, 1, true)?;
+        preview.command(Command::Company(None, false));
+        preview.command(Command::Halt);
+        draw(&mut preview, 3, true)?;
+        assert_eq!(preview.status.halted, 32768);
+        let held = preview.displayed().0;
+        preview.pause()?;
+        draw(&mut preview, 3, false)?;
+        assert!(Arc::ptr_eq(&held, &preview.displayed().0));
+        draw(&mut preview, 4, false)?;
+        assert!(!Arc::ptr_eq(&held, &preview.displayed().0));
+        draw(&mut preview, 84, true)?;
+        assert_eq!(preview.seeks, 0);
+        assert!(preview.peak_lag > 60);
+        let mut before = preview.units.fork_preview();
+        let mut after = preview.units.fork_preview();
+        before.match_preview(&held)?;
+        after.match_preview(&preview.displayed().0)?;
+        for ((_, a), (_, b)) in before
+            .world()
+            .read::<Unit>()
+            .iter()
+            .zip(after.world().read::<Unit>().iter())
+        {
+            assert_eq!(a.position(), b.position());
+        }
+        preview.discard_orders()?;
+        assert!(preview.worker.is_none() && !preview.directed && preview.status.selected == 0);
+        draw(&mut preview, 85, false)?;
+        assert!(preview
+            .units
+            .world()
+            .read::<Unit>()
+            .iter()
+            .any(|(_, u)| u.on_patrol()));
+        Ok(())
+    }
 
     #[test]
     fn one_tick_lookahead_never_publishes_a_later_pose() -> Result<()> {

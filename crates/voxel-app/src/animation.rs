@@ -1,6 +1,7 @@
 //! Put animated voxel parts in the same draw list as simulated bodies.
 mod formations;
 pub use formations::Formations;
+pub(crate) use formations::orders::{Command as MarchCommand, Status as MarchStatus};
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::bodies::{BodyInstance, MAX_BODIES, PREFAB_BASE};
