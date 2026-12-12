@@ -1,4 +1,5 @@
 use super::{Actor, Asset, Meshes};
+use crate::animation::playback::{self, Fade, Playback, Source};
 use crate::{Bounds, Id};
 use anyhow::{ensure, Context, Result};
 use glam::{Affine3A, DVec3, Quat, Vec3, Vec4};
@@ -15,6 +16,36 @@ pub(super) enum Local {
     },
 }
 impl Local {
+    fn mix(self, to: Local, amount: f32) -> Local {
+        if amount <= 0. {
+            return self;
+        }
+        if amount >= 1. {
+            return to;
+        }
+        match (self, to) {
+            (
+                Local::Trs {
+                    translation,
+                    rotation,
+                    scale,
+                },
+                Local::Trs {
+                    translation: t,
+                    rotation: r,
+                    scale: s,
+                },
+            ) => Local::Trs {
+                translation: translation.lerp(t, amount),
+                rotation: rotation.slerp(r, amount),
+                scale: scale.lerp(s, amount),
+            },
+            // A matrix node cannot have animation channels and both
+            // clips start from the very same rest matrix.
+            _ => self,
+        }
+    }
+
     fn affine(self) -> Affine3A {
         match self {
             Local::Matrix(a) => a,
@@ -121,6 +152,7 @@ pub struct Poses {
     pub(super) frame: Frame,
     pub(super) instances: Vec<Instance>,
     locals: Vec<Local>,
+    outgoing: Vec<Local>,
     world: Vec<Affine3A>,
 }
 
@@ -140,6 +172,50 @@ impl Poses {
 }
 
 impl Asset {
+    fn sample(&self, name: &str, t: f64, looping: bool, locals: &mut Vec<Local>) -> Result<()> {
+        locals.clone_from(&self.rest);
+        if !name.is_empty() {
+            let clip = self
+                .clips
+                .get(name)
+                .with_context(|| format!("unknown mesh clip {name:?}"))?;
+            let t = if looping && clip.seconds > 0. {
+                t.rem_euclid(clip.seconds)
+            } else {
+                t.clamp(0., clip.seconds)
+            };
+            for channel in &clip.channels {
+                channel.apply(t as f32, locals)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn locals(
+        &self,
+        actor: &Actor,
+        seconds: f64,
+        locals: &mut Vec<Local>,
+        outgoing: &mut Vec<Local>,
+    ) -> Result<()> {
+        let t = playback::time(actor.phase_s, actor.speed, seconds)?;
+        self.sample(&actor.clip, t, actor.looping, locals)?;
+        if let Some((from, weight)) = actor.fade.as_ref().and_then(|f| f.active(seconds)) {
+            let source = match from {
+                Source::Clip(p) => {
+                    let time = playback::time(p.phase_s, p.speed, seconds)?;
+                    self.sample(&p.clip, time, p.looping.unwrap_or(true), outgoing)?;
+                    outgoing.as_slice()
+                }
+                Source::Frozen(pose) => pose.as_ref(),
+            };
+            for (target, prev) in locals.iter_mut().zip(source) {
+                *target = prev.mix(*target, weight as f32);
+            }
+        }
+        Ok(())
+    }
+
     fn pose(&self, actor: &Actor, seconds: f64, poses: &mut Poses) -> Result<Bounds> {
         let transform = actor.root;
         let delta = (DVec3::from(transform.at) - poses.eye).as_vec3();
@@ -152,23 +228,7 @@ impl Asset {
             transform.rot,
             delta,
         );
-        poses.locals.clone_from(&self.rest);
-        if !actor.clip.is_empty() {
-            let clip = self
-                .clips
-                .get(&actor.clip)
-                .with_context(|| format!("unknown mesh clip {:?}", actor.clip))?;
-            let t = actor.phase_s + seconds * actor.speed;
-            ensure!(t.is_finite(), "invalid mesh animation time");
-            let t = if actor.looping && clip.seconds > 0. {
-                t.rem_euclid(clip.seconds)
-            } else {
-                t.clamp(0., clip.seconds)
-            };
-            for channel in &clip.channels {
-                channel.apply(t as f32, &mut poses.locals)?;
-            }
-        }
+        self.locals(actor, seconds, &mut poses.locals, &mut poses.outgoing)?;
         poses.world.resize(self.rest.len(), Affine3A::IDENTITY);
         for &(node, parent) in &self.order {
             let base = parent.map_or(root, |i| poses.world[i]);
@@ -201,6 +261,64 @@ impl Asset {
 }
 
 impl Meshes {
+    /// Blend the actor's node transforms before composing parent
+    /// transforms and producing the shared skinning and picking palette.
+    /// A zero duration switches immediately. An empty clip means rest.
+    pub fn crossfade(
+        &mut self,
+        id: Id,
+        next: Playback,
+        start_s: f64,
+        duration_s: f64,
+    ) -> Result<()> {
+        let next = next.aligned(start_s, duration_s)?;
+        let a = self
+            .actors
+            .iter_mut()
+            .find(|a| a.id == id)
+            .context("unknown mesh actor")?;
+        let asset = &self.assets[a.mesh];
+        ensure!(
+            next.clip.is_empty() || asset.clips.contains_key(&next.clip),
+            "unknown mesh clip {:?}",
+            next.clip
+        );
+        let fade = if duration_s > 0. {
+            let source = if a.fade.as_ref().is_some_and(|f| f.active(start_s).is_some()) {
+                let mut frozen = Vec::new();
+                asset.locals(a, start_s, &mut frozen, &mut Vec::new())?;
+                Source::Frozen(frozen.into_boxed_slice())
+            } else {
+                ensure!(
+                    a.clip.is_empty() || asset.clips.contains_key(&a.clip),
+                    "unknown mesh clip {:?}",
+                    a.clip
+                );
+                playback::time(a.phase_s, a.speed, start_s)?;
+                playback::time(a.phase_s, a.speed, start_s + duration_s)?;
+                Source::Clip(Playback {
+                    clip: a.clip.clone(),
+                    phase_s: a.phase_s,
+                    speed: a.speed,
+                    looping: Some(a.looping),
+                })
+            };
+            Some(Box::new(Fade {
+                start_s,
+                duration_s,
+                source,
+            }))
+        } else {
+            None
+        };
+        a.clip = next.clip;
+        a.phase_s = next.phase_s;
+        a.speed = next.speed;
+        a.looping = next.looping.unwrap_or(true);
+        a.fade = fade;
+        Ok(())
+    }
+
     /// Evaluate all enabled actors. The eye must be the same world-space
     /// position as the camera used to render this frame.
     pub fn pose(&self, seconds: f64, eye: DVec3, poses: &mut Poses) -> Result<()> {

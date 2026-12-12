@@ -121,8 +121,9 @@ portable renderer handles frames that exceed either limit. Set
 `LV_NO_MESH_RT=1` to use the portable path for comparison.
 
 The mesh is a visual and picking component. Use gameplay collision
-shapes separately. Textured materials and clip blending remain open. For voxel
-parts that use the engine's material grids see [voxel animation](voxel-animation.md).
+shapes separately. Textured materials remain open.
+See [changing an actor's motion](voxel-animation.md#changing-an-actors-motion)
+for interruptible blending between named clips and the rest pose.
 
 ## Checks
 

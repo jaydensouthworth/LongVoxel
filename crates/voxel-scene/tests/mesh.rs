@@ -200,3 +200,124 @@ fn accepts_unskinned_geometry_and_rejects_malformed_streams() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn interrupted_clip_blends_follow_the_actor_and_feed_picking_at_long_range() -> Result<()> {
+    use voxel_scene::animation::Playback;
+    let scene = scene()?;
+    let mut actors = scene.meshes()?;
+    let mut reference = scene.meshes()?;
+    let id = scene.id("courier").unwrap();
+    let at = DVec3::new(-2_000_000., 128., 2_000_000.);
+    let eye = at + DVec3::new(3., 1.125, 0.);
+    actors.actors_mut().next().unwrap().root.at = at.to_array();
+    reference.actors_mut().next().unwrap().root.at = at.to_array();
+    let (mut pose, mut expected) = (Poses::default(), Poses::default());
+    let next = Playback {
+        phase_s: 1.,
+        speed: -0.5,
+        looping: Some(false),
+        ..Playback::new("look")
+    };
+    actors.crossfade(id, next, 24., 1.)?;
+    for t in [23.75, 24.] {
+        actors.pose(t, eye, &mut pose)?;
+        reference.pose(t, eye, &mut expected)?;
+        assert_eq!(pose.frame().joints, expected.frame().joints);
+    }
+    actors.pose(24.5, eye, &mut pose)?;
+    reference.pose(24.5, eye, &mut expected)?;
+    let midway = pose.frame().joints.clone();
+    assert_ne!(midway, expected.frame().joints);
+    let pick = actors.pick(&pose, eye, -DVec3::X, 5.)?.unwrap();
+    assert_eq!(pick.entity, id);
+    let bounds = pose.bounds(id).unwrap();
+    for v in &actors.asset("fox").unwrap().geometry().vertices {
+        let point = eye + v.skinned(&midway).as_dvec3();
+        assert!(point.cmpge(bounds.lo.into()).all() && point.cmple(bounds.hi.into()).all());
+    }
+    let a = reference.actors_mut().next().unwrap();
+    a.clip = "look".into();
+    a.looping = false;
+    reference.pose(0.75, eye, &mut expected)?;
+    assert_ne!(midway, expected.frame().joints);
+    for (t, local) in [(25., 0.5), (31., 0.)] {
+        actors.pose(t, eye, &mut pose)?;
+        reference.pose(local, eye, &mut expected)?;
+        assert_eq!(pose.frame().joints, expected.frame().joints);
+    }
+    // A failed command must not destroy either the current clock or
+    // its source while scrubbing back into the transition.
+    assert!(actors
+        .crossfade(id, Playback::new("bad"), 24.5, 0.)
+        .is_err());
+    assert!(actors
+        .crossfade(id, Playback::new("stride"), 24.5, f64::INFINITY)
+        .is_err());
+    actors.pose(24.5, eye, &mut pose)?;
+    assert_eq!(pose.frame().joints, midway);
+    // Retarget to rest. A frozen local pose must still follow a root
+    // translation, even across a world-origin change.
+    actors.crossfade(id, Playback::new(""), 24.5, 0.5)?;
+    actors.actors_mut().next().unwrap().root.at = (-at).to_array();
+    let moved = eye - 2. * at;
+    actors.pose(24.5, moved, &mut pose)?;
+    assert_eq!(pose.frame().joints, midway);
+    let after = actors.pick(&pose, moved, -DVec3::X, 5.)?.unwrap();
+    assert_eq!(after.triangle, pick.triangle);
+    assert_eq!(after.distance_m, pick.distance_m);
+    reference.actors_mut().next().unwrap().clip.clear();
+    reference.pose(0., eye, &mut expected)?;
+    actors.pose(25., moved, &mut pose)?;
+    assert_eq!(pose.frame().joints, expected.frame().joints);
+    assert_ne!(pose.frame().joints, midway);
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU timing, use release mode"]
+fn measure_crowd_blending() -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+    use voxel_scene::animation::Playback;
+    let mut scene = scene()?;
+    let actor = scene.id("courier").unwrap();
+    for _ in 1..256 {
+        let (copy, _) = scene.duplicate_branch(actor)?;
+        scene.apply(copy)?;
+    }
+    let mut meshes = scene.meshes()?;
+    let ids: Vec<_> = meshes.actors().iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 256);
+    let eye = DVec3::new(34., 9., 32.);
+    let mut poses = Poses::default();
+    for (label, start, target) in [
+        ("stride", 0., None),
+        ("stride to look", 10., Some("look")),
+        ("interrupted", 20., Some("stride")),
+        ("settled", 50., None),
+    ] {
+        if let Some(clip) = target {
+            for &id in &ids {
+                meshes.crossfade(id, Playback::new(clip), start, 20.)?;
+            }
+        }
+        let mut timings = Vec::with_capacity(1500);
+        for i in 0..1600 {
+            let t = start + i as f64 / 250.;
+            let before = Instant::now();
+            meshes.pose(t, eye, &mut poses)?;
+            black_box(poses.frame());
+            if i >= 100 {
+                timings.push(before.elapsed().as_nanos());
+            }
+        }
+        assert_eq!(poses.frame().joints.len(), 256 * 15);
+        timings.sort_unstable();
+        eprintln!(
+            "256 actors {label} p50 {:.3} ms p99 {:.3} ms",
+            timings[timings.len() / 2] as f64 / 1e6,
+            timings[timings.len() * 99 / 100] as f64 / 1e6
+        );
+    }
+    Ok(())
+}

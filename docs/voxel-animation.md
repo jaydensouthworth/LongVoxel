@@ -2,6 +2,56 @@
 
 For direct rendering of skinned GLB files see [mesh actors](mesh-actors.md).
 
+## Changing an actor's motion
+
+Voxel rigs and skinned meshes share `animation::Playback`. Pass an
+entity ID, a destination clip, the current game time and the fade length
+to `crossfade`. The two calls below are independent examples.
+
+```rust
+use voxel_scene::animation::Playback;
+
+walkers.crossfade(worker, Playback::new("march"), now_s, 0.20)?;
+let glance = Playback {
+    looping: Some(false),
+    ..Playback::new("look")
+};
+couriers.crossfade(fox, glance, now_s, 0.35)?;
+```
+
+Call `pose` with the same clock. The destination starts at its requested
+`phase_s` when the fade begins. The lower-level actor field of the same
+name is an offset from game time zero. A negative speed plays backwards.
+Zero speed holds a pose. By default voxel clips use their authored loop
+setting and GLB clips repeat. An empty GLB clip name selects the rest
+pose. A duration of zero cuts immediately.
+
+Both clips advance during the fade. Local translations and scales blend
+linearly. Rotations follow the shortest arc. Parent transforms, grounding,
+bounds and picking all use the resulting pose. Requesting a third clip
+mid-fade freezes the current local pose as the outgoing side. The actor
+can keep walking through the world while that pose fades out.
+
+The last transition can be sampled backwards. Once replaced, the old
+transition is gone. Gameplay transitions live in the actor table.
+Reloading instances from the scene restores authored playback. A game
+can save the serializable `Playback` requests and the times it issued them.
+
+On the Ryzen 7 9800X3D, two release runs of 256 couriers measured the
+following CPU costs for producing the joint palettes and bounds. Each
+row used 1,500 measured poses after 100 warmups. GPU drawing is separate.
+
+| Motion | Median ms | p99 ms |
+| --- | ---: | ---: |
+| Stride | 0.131–0.132 | 0.161–0.174 |
+| Stride to look | 0.243–0.244 | 0.255–0.276 |
+| Interrupted fade | 0.187–0.188 | 0.199–0.221 |
+| Stride after the fade | 0.132 | 0.139–0.164 |
+
+Run `cargo test --release -p voxel-scene --test mesh measure_crowd_blending -- --ignored --nocapture`
+to repeat. The Vulkan check also interrupts a blend at both signed
+2,000 km sites. The palette and visible pose stay unchanged at that instant.
+
 ## Moving object frame cost
 
 The renderer sorts compact distance keys and keeps the nearest 4,096

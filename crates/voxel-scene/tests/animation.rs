@@ -199,3 +199,84 @@ fn measure_rigid_pose() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn crossfading_advances_both_clocks_before_composing_and_grounding() -> Result<()> {
+    use voxel_scene::animation::Playback;
+    let file = FILE.replace(
+        r#"clips: {"march""#,
+        r#"clips: {"still": (seconds: 1.0, looping: false, tracks: {
+            "torso": [(t: 0.0, offset: (0.8, 0, 0))]
+        }), "march""#,
+    );
+    let mut a = load(&file)?;
+    let plain = load(&file)?;
+    let id = a.actors[0].id;
+    let (mut pose, mut outgoing, mut target) = (Vec::new(), Vec::new(), Vec::new());
+    let same = |a: &[voxel_scene::animation::Piece], b: &[voxel_scene::animation::Piece]| {
+        assert_eq!(a.len(), b.len());
+        for (p, q) in a.iter().zip(b) {
+            assert_eq!(p.rotation, q.rotation);
+            assert_eq!(p.joint, q.joint);
+            assert_eq!(p.bounds.lo, q.bounds.lo);
+            assert_eq!(p.bounds.hi, q.bounds.hi);
+        }
+    };
+
+    a.crossfade(id, Playback::new("still"), 10., 1.)?;
+    for t in [9.5, 10.] {
+        a.pose(t, &mut pose)?;
+        plain.pose(t, &mut outgoing)?;
+        same(&pose, &outgoing);
+    }
+    a.pose(11., &mut target)?;
+    plain.pose(10.5, &mut outgoing)?;
+    a.pose(10.5, &mut pose)?;
+    // Horizontal motion follows the two *current* torso poses. Ground
+    // contact is recomputed after the limbs have been rotated.
+    let middle = outgoing[0].joint.lerp(target[0].joint, 0.5);
+    assert!((pose[0].joint.x - middle.x).abs() < 1e-10);
+    assert!((pose[0].joint.z - middle.z).abs() < 1e-10);
+    let leg = outgoing[8].rotation.slerp(target[8].rotation, 0.5);
+    assert!(pose[8].rotation.abs_diff_eq(leg, 1e-8));
+    assert!((pose[8].joint + leg * (DVec3::NEG_Y * 0.3125)).abs_diff_eq(pose[9].joint, 1e-9));
+    assert_eq!(Animations::bounds(&pose, id).unwrap().lo[1], 0.);
+
+    for (p, at, span) in [
+        (Playback::new("nope"), 10.5, 0.),
+        (Playback::new("march"), 10.5, -0.5),
+        (Playback::new("march"), f64::NAN, 1.),
+        (Playback::new("march"), f64::MAX, 1.),
+        (
+            Playback {
+                speed: f64::INFINITY,
+                ..Playback::new("march")
+            },
+            10.5,
+            0.5,
+        ),
+    ] {
+        assert!(a.crossfade(id, p, at, span).is_err());
+        a.pose(10.5, &mut target)?;
+        same(&pose, &target);
+    }
+    let backwards = Playback {
+        phase_s: 0.5,
+        speed: -1.,
+        looping: Some(false),
+        ..Playback::new("march")
+    };
+    a.crossfade(id, backwards, 10.5, 0.5)?;
+    a.pose(10.5, &mut target)?;
+    same(&pose, &target);
+    plain.pose(0., &mut outgoing)?;
+    for t in [11., 12.375] {
+        a.pose(t, &mut target)?;
+        same(&outgoing, &target);
+    }
+    a.crossfade(id, Playback::new("march"), 12.375, 0.)?;
+    a.pose(12.625, &mut target)?;
+    plain.pose(0.25, &mut outgoing)?;
+    same(&outgoing, &target);
+    Ok(())
+}

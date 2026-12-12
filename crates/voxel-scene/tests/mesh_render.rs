@@ -153,6 +153,31 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
         eprintln!("shadowed ground {ground}, changes with motion {ground_motion}, self {on_mesh}");
         masks.push(mask);
 
+        // A fade is evaluated in local space, then the usual skinning,
+        // shadowing and selection all share the resulting palette.
+        let id = actors.actors()[0].id;
+        use voxel_scene::animation::Playback;
+        actors.crossfade(id, Playback::new("look"), 0., 0.6)?;
+        actors.pose(0.30, eye, &mut poses)?;
+        let midway = poses.frame().joints.clone();
+        let blended = snap(&mut r, &gpu, &setup, Some(poses.frame()), "blend")?;
+        actors.crossfade(id, Playback::new("stride"), 0.30, 0.3)?;
+        actors.pose(0.30, eye, &mut poses)?;
+        assert_eq!(poses.frame().joints, midway);
+        // Take both pictures at the same point in the 32-frame jitter
+        // cycle. The six frames in snap finish the cycle.
+        for _ in 0..26 {
+            r.set_mesh_frame(poses.frame())?;
+            r.render(&gpu, &setup)?;
+        }
+        let retarget = snap(&mut r, &gpu, &setup, Some(poses.frame()), "retarget")?;
+        let change = difference(&blended, &stride);
+        let jump = difference(&retarget, &blended);
+        eprintln!("clip blend changed {change} pixels, interruption changed {jump}");
+        assert!(change > 1000 && jump < 40);
+        actors.crossfade(id, Playback::new("stride"), 0., 0.)?;
+        actors.pose(0.30, eye, &mut poses)?;
+
         // A full-height mobile voxel box should cover the whole actor.
         let dims = [2, 24, 24];
         r.set_body_models(&[(dims, &vec![1; 2 * 24 * 24])])?;

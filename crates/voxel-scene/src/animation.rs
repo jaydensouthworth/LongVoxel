@@ -1,7 +1,10 @@
 //! Rigid voxel parts animated about authored attachment points.
+pub(crate) mod playback;
 use crate::{kinds::Rot, Id, Part, Registry, Scene, WorldTransform};
 use anyhow::{ensure, Context, Result};
 use glam::{DQuat, DVec3};
+pub use playback::Playback;
+use playback::{Fade, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use voxel_engine::place::VoxelModel;
@@ -106,9 +109,12 @@ pub struct Actor {
     pub clip: String,
     pub phase_s: f64,
     pub speed: f64,
+    /// None follows the rig clip's loop setting.
+    pub looping: Option<bool>,
     pub grounded: bool,
     pub enabled: bool,
     rig: usize,
+    fade: Option<Box<Fade<Local>>>,
 }
 struct Model {
     name: String,
@@ -352,7 +358,7 @@ impl Scene {
 }
 
 impl CompiledClip {
-    fn sample(&self, part: usize, t: f64) -> (DVec3, DQuat) {
+    fn sample(&self, part: usize, t: f64, looping: bool) -> Local {
         let keys = &self.tracks[part];
         if keys.is_empty() {
             return (DVec3::ZERO, DQuat::IDENTITY);
@@ -360,14 +366,9 @@ impl CompiledClip {
         if keys.len() == 1 {
             return (keys[0].1, keys[0].2);
         }
-        let t = if self.looping {
-            t.rem_euclid(self.duration)
-        } else {
-            t.clamp(0., self.duration)
-        };
         let i = keys.partition_point(|(s, _, _)| *s <= t);
         let (a, b, time) = if i == 0 || i == keys.len() {
-            if !self.looping {
+            if !looping {
                 let k = if i == 0 {
                     keys[0]
                 } else {
@@ -389,12 +390,156 @@ impl CompiledClip {
     }
 }
 
+type Local = (DVec3, DQuat);
+
+enum Sample<'a> {
+    Clip(&'a CompiledClip, f64, bool),
+    Frozen(&'a [Local]),
+}
+
+impl Sample<'_> {
+    fn part(&self, idx: usize) -> Local {
+        match self {
+            Sample::Clip(clip, t, looping) => clip.sample(idx, *t, *looping),
+            Sample::Frozen(parts) => parts[idx],
+        }
+    }
+}
+
+struct Locals<'a> {
+    target: Sample<'a>,
+    from: Option<(Sample<'a>, f64)>,
+}
+
+impl Locals<'_> {
+    fn part(&self, idx: usize) -> Local {
+        let Some((source, weight)) = &self.from else {
+            return self.target.part(idx);
+        };
+        let (offset, rotation) = source.part(idx);
+        if *weight == 0. {
+            return (offset, rotation);
+        }
+        let (to, turn) = self.target.part(idx);
+        (offset.lerp(to, *weight), rotation.slerp(turn, *weight))
+    }
+}
+
+impl Compiled {
+    fn locals<'a>(&'a self, actor: &'a Actor, seconds: f64) -> Result<Locals<'a>> {
+        let sample = |name: &str, phase, speed, looping: Option<bool>| -> Result<Sample<'a>> {
+            let clip = self
+                .clips
+                .get(name)
+                .context("unknown active animation clip")?;
+            let looping = looping.unwrap_or(clip.looping);
+            let time = playback::time(phase, speed, seconds)?;
+            let t = if looping {
+                time.rem_euclid(clip.duration)
+            } else {
+                time.clamp(0., clip.duration)
+            };
+            Ok(Sample::Clip(clip, t, looping))
+        };
+        let target = sample(&actor.clip, actor.phase_s, actor.speed, actor.looping)?;
+        let from = match actor.fade.as_ref().and_then(|f| f.active(seconds)) {
+            Some((source, weight)) => {
+                let prev = match source {
+                    Source::Clip(p) => sample(&p.clip, p.phase_s, p.speed, p.looping)?,
+                    Source::Frozen(parts) => {
+                        ensure!(
+                            parts.len() == self.bones.len(),
+                            "pose belongs to another rig"
+                        );
+                        Sample::Frozen(parts)
+                    }
+                };
+                Some((prev, weight))
+            }
+            None => None,
+        };
+        Ok(Locals { target, from })
+    }
+}
+
 impl Animations {
     fn actor(&self, id: Id, root: WorldTransform, a: Animated, rig: usize) -> Result<Actor> {
-        ensure!(a.speed.is_finite() && a.phase_s.is_finite(), "invalid animation playback for {id:?}");
-        ensure!(self.rigs[rig].clips.contains_key(&a.clip), "unknown clip {:?} in {:?}", a.clip, a.rig);
-        Ok(Actor { id, root, clip: a.clip, phase_s: a.phase_s, speed: a.speed, grounded: a.grounded,
-            enabled: (root.scale - 1.).abs() < 1e-6, rig })
+        ensure!(
+            a.speed.is_finite() && a.phase_s.is_finite(),
+            "invalid animation playback for {id:?}"
+        );
+        ensure!(
+            self.rigs[rig].clips.contains_key(&a.clip),
+            "unknown clip {:?} in {:?}",
+            a.clip,
+            a.rig
+        );
+        Ok(Actor {
+            id,
+            root,
+            clip: a.clip,
+            phase_s: a.phase_s,
+            speed: a.speed,
+            grounded: a.grounded,
+            enabled: (root.scale - 1.).abs() < 1e-6,
+            rig,
+            looping: None,
+            fade: None,
+        })
+    }
+
+    /// Fade in the requested clip over game-clock seconds. A zero
+    /// duration switches immediately. A new fade can interrupt an old
+    /// one without popping. The root transform and grounding stay live.
+    pub fn crossfade(
+        &mut self,
+        id: Id,
+        next: Playback,
+        start_s: f64,
+        duration_s: f64,
+    ) -> Result<()> {
+        let next = next.aligned(start_s, duration_s)?;
+        let a = self
+            .actors
+            .iter_mut()
+            .find(|a| a.id == id)
+            .context("unknown voxel actor")?;
+        let rig = self
+            .rigs
+            .get(a.rig)
+            .context("actor belongs to another rig table")?;
+        ensure!(
+            rig.clips.contains_key(&next.clip),
+            "unknown animation clip {:?}",
+            next.clip
+        );
+        let fade = if duration_s > 0. {
+            let current = rig.locals(a, start_s)?;
+            let source = if current.from.is_some() {
+                Source::Frozen((0..rig.bones.len()).map(|i| current.part(i)).collect())
+            } else {
+                playback::time(a.phase_s, a.speed, start_s + duration_s)?;
+                Source::Clip(Playback {
+                    clip: a.clip.clone(),
+                    phase_s: a.phase_s,
+                    speed: a.speed,
+                    looping: a.looping,
+                })
+            };
+            Some(Box::new(Fade {
+                start_s,
+                duration_s,
+                source,
+            }))
+        } else {
+            None
+        };
+        a.clip = next.clip;
+        a.phase_s = next.phase_s;
+        a.speed = next.speed;
+        a.looping = next.looping;
+        a.fade = fade;
+        Ok(())
     }
 
     /// Update instances of the loaded rigs after an authored row change.
@@ -441,14 +586,9 @@ impl Animations {
         pieces.clear();
         for a in self.actors.iter().filter(|a| a.enabled) {
             let rig = self.rigs.get(a.rig).context("actor belongs to another rig table")?;
-            let clip = rig
-                .clips
-                .get(&a.clip)
-                .context("unknown active animation clip")?;
-            let t = seconds * a.speed + a.phase_s;
+            let locals = rig.locals(a, seconds)?;
             ensure!(
-                t.is_finite()
-                    && a.root.rot.is_finite()
+                a.root.rot.is_finite()
                     && a.root.rot.length_squared() > 1e-12
                     && DVec3::from(a.root.at).is_finite()
                     && (a.root.scale - 1.).abs() < 1e-6,
@@ -464,7 +604,7 @@ impl Animations {
                             let p = &pieces[base + p];
                             (p.joint, p.rotation)
                         });
-                let (offset, rot) = clip.sample(idx, t);
+                let (offset, rot) = locals.part(idx);
                 let joint = joint + turn * (b.at + offset);
                 let rotation = (turn * b.rot * rot).normalize();
                 let model = &self.models[b.model];

@@ -143,6 +143,7 @@ pub struct Actor {
     pub looping: bool,
     pub enabled: bool,
     mesh: usize,
+    fade: Option<Box<crate::animation::playback::Fade<Local>>>,
 }
 
 #[derive(Default)]
@@ -232,6 +233,7 @@ impl Meshes {
             phase_s: a.phase_s,
             looping: a.looping,
             enabled: true,
+            fade: None,
         })
     }
 

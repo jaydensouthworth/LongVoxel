@@ -56,7 +56,7 @@ without changing the renderer or the viewer.
 Track the [template workflow](../entity-templates.md), asset dependencies and hot
 reload, project builds and exports, scripting and plugins, profiling
 views, replay and network replication, game UI layout, localization,
-accessibility, animation blending, spatial audio mixing, path updates,
+accessibility, animation events, spatial audio mixing, path updates,
 multiple controllers and platform support. A feature can move forward
 when a concrete game or editor operation needs it. The current pause on
 physics, water, smoke and debris remains in place.
