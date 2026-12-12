@@ -561,3 +561,40 @@ fn sorting_preserves_cursor_search_metadata_and_folder_boundaries() -> Result<()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn wide_panel_and_its_cursor_return_after_play() -> Result<()> {
+    let (root, mut scene, mut editor, _, cam) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    ex(e, s, "project is:definition")?;
+    finish(e, s)?;
+    keys(e, s, &[End])?;
+    let selected = e.studio.state.library.selected().unwrap().id();
+    let extent = ash::vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    let compact = e.studio.state.layout.assets;
+    send(e, s, KeyW, None, Mods::CONTROL)?;
+    keys(e, s, &[KeyO])?;
+    e.layout_docks(extent, 1.);
+    e.paint_docks(s, &cam);
+    let wide = e.studio.state.layout.assets;
+    assert_eq!(wide.w, 1760);
+    assert!(wide.h > compact.h);
+    e.set_playing(Some(false));
+    e.layout_docks(extent, 1.);
+    e.paint_docks(s, &cam);
+    assert_eq!(e.studio.state.layout.assets, compact);
+    e.set_playing(None);
+    e.layout_docks(extent, 1.);
+    e.paint_docks(s, &cam);
+    assert_eq!(e.studio.state.layout.assets, wide);
+    assert!(e.studio.state.library_open());
+    assert_eq!(e.studio.state.library.selected().unwrap().id(), selected);
+    ex(e, s, "wide")?;
+    e.layout_docks(extent, 1.);
+    assert_eq!(e.studio.state.layout.assets, compact);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
