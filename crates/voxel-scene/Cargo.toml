@@ -13,6 +13,7 @@ voxel-sim = { path = "../voxel-sim" }
 # world.rs)
 voxel-ecs = { path = "../voxel-ecs" }
 anyhow.workspace = true
+rayon.workspace = true
 log.workspace = true
 bytemuck.workspace = true
 # (turns, and where a thing is once what it stands on is reckoned in)

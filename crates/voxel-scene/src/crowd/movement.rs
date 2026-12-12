@@ -1,7 +1,7 @@
 use super::{Crowd, Group};
 use crate::Id;
 use anyhow::{ensure, Context, Result};
-use glam::{DVec3, Vec2};
+use glam::{DVec3, Vec2, Vec3Swizzles};
 use voxel_engine::crowd::Instance;
 
 /// A runtime component. An entity that receives an individual destination
@@ -18,6 +18,8 @@ pub struct Unit {
     phase: f32,
     travel: f32,
     waypoint: Option<u32>,
+    pending: Option<Box<std::vec::IntoIter<DVec3>>>,
+    pub(super) gradient: Vec2,
     selected: bool,
 }
 
@@ -37,8 +39,14 @@ impl Unit {
             phase,
             travel: 0.,
             selected: false,
-            target: at + group.route.first().copied().unwrap_or_default(),
-            waypoint: (!group.route.is_empty()).then_some(0),
+            target: at + group.patrol(slot).first().copied().unwrap_or_default(),
+            waypoint: (!group.patrol(slot).is_empty()).then_some(0),
+            pending: None,
+            gradient: group
+                .ground
+                .as_ref()
+                .and_then(|g| g.map.surface(at.xz()))
+                .map_or(Vec2::ZERO, |s| s.gradient),
             facing: group.facing,
         }
     }
@@ -73,7 +81,8 @@ impl Unit {
         self.previous + (self.at - self.previous) * f64::from(alpha)
     }
 
-    /// Override the authored patrol. The unit stops at the destination.
+    /// Override the authored patrol with a straight line. Grounded units
+    /// stop at blockers. Use Crowd::navigate_to to request a detour.
     pub fn move_to(&mut self, at: DVec3) -> Result<()> {
         ensure!(
             at.is_finite() && (at - self.at).length_squared().is_finite(),
@@ -81,12 +90,14 @@ impl Unit {
         );
         self.target = at;
         self.waypoint = None;
+        self.pending = None;
         Ok(())
     }
 
     pub fn halt(&mut self) {
         self.target = self.at;
         self.waypoint = None;
+        self.pending = None;
     }
 
     #[inline]
@@ -110,22 +121,50 @@ impl Unit {
         self.previous = self.at;
         self.phase = (self.phase + self.travel).fract();
         self.travel = 0.;
-        let delta = self.target - self.at;
+        let mut delta = self.target - self.at;
+        if g.ground.is_some() {
+            delta.y = 0.;
+        }
         let distance = delta.length();
         let step = g.speed_mps as f64 * seconds;
         if distance > 1e-9 && step > 0. {
-            let proposed = if step + 1e-9 >= distance {
+            let mut proposed = if step + 1e-9 >= distance {
                 self.target
             } else {
                 self.at + delta * (step / distance)
             };
-            if let Some(next) = resolve(self.id, self.at, proposed) {
-                let movement = next - self.at;
+            let mut slope = self.gradient;
+            if let Some(ground) = &g.ground {
+                if self.waypoint.is_none() && !ground.map.straight(self.at.xz(), proposed.xz()) {
+                    return;
+                }
+                let Some(sample) = ground.map.surface(proposed.xz()) else {
+                    return;
+                };
+                proposed.y = sample.height;
+                slope = sample.gradient;
+            }
+            if let Some(mut next) = resolve(self.id, self.at, proposed) {
+                let mut movement = next - self.at;
+                if let Some(ground) = &g.ground {
+                    if next != proposed {
+                        if !ground.map.straight(self.at.xz(), next.xz()) {
+                            return;
+                        }
+                        let Some(sample) = ground.map.surface(next.xz()) else {
+                            return;
+                        };
+                        next.y = sample.height;
+                        slope = sample.gradient;
+                    }
+                    movement.y = 0.;
+                }
                 let moved = movement.length() as f32 * g.cycles_per_m;
                 if !moved.is_finite() {
                     return;
                 }
                 self.at = next;
+                self.gradient = slope;
                 self.travel = moved;
                 let axis = Vec2::new(movement.x as f32, movement.z as f32);
                 if let Some(forward) = axis.try_normalize() {
@@ -133,11 +172,22 @@ impl Unit {
                 }
             }
         }
-        if let Some(waypoint) = self.waypoint {
-            if self.target.distance_squared(self.at) <= 1e-18 {
-                let index = (waypoint as usize + 1) % g.route.len();
+        let mut remaining = self.target - self.at;
+        if g.ground.is_some() {
+            remaining.y = 0.;
+        }
+        if remaining.length_squared() <= 1e-18 {
+            if let Some(waypoint) = self.waypoint {
+                let route = g.patrol(self.slot);
+                let index = (waypoint as usize + 1) % route.len();
                 self.waypoint = Some(index as u32);
-                self.target = g.spawn_at(self.slot) + g.route[index];
+                self.target = g.spawn_at(self.slot) + route[index];
+            } else if let Some(path) = &mut self.pending {
+                if let Some(next) = path.next() {
+                    self.target = next;
+                } else {
+                    self.pending = None;
+                }
             }
         }
     }
@@ -158,6 +208,34 @@ impl Crowd {
 
     pub fn formation(&self, id: Id) -> Option<Id> {
         Some(self.groups[self.unit(id)?.group as usize].id)
+    }
+
+    /// Route a unit to a walkable destination through the same terrain
+    /// map as its patrol. A failed request preserves its current orders.
+    pub fn navigate_to(
+        &mut self,
+        id: Id,
+        goal: DVec3,
+        search: &mut super::PathSearch,
+    ) -> Result<()> {
+        let entity = self.world.by_id(id).context("unknown unit ID")?;
+        let mut u = self.world.get_mut::<Unit>(entity).context("not a unit")?;
+        ensure!(goal.is_finite(), "invalid goal");
+        if let Some(ground) = &self.groups[u.group as usize].ground {
+            let mut path = Vec::new();
+            ensure!(
+                search.route(&ground.map, u.at.xz(), goal.xz(), &mut path),
+                "unreachable destination"
+            );
+            let mut route = path.into_iter();
+            u.move_to(route.next().context("empty route")?)?;
+            if route.len() > 0 {
+                u.pending = Some(Box::new(route));
+            }
+        } else {
+            u.move_to(goal)?;
+        }
+        Ok(())
     }
 
     /// Give a selection a relative order. Resolve all IDs and validate
@@ -214,22 +292,22 @@ struct PatrolSample {
 }
 
 impl Group {
-    fn sample_patrol(&self, ticks: u64, seconds: f64) -> Result<PatrolSample> {
+    fn sample_patrol(&self, route: &[DVec3], ticks: u64, seconds: f64) -> Result<PatrolSample> {
         let mut sample = PatrolSample {
             offset: DVec3::ZERO,
             phase: 0.,
             facing: self.facing,
-            target: (!self.route.is_empty()).then_some(0),
+            target: (!route.is_empty()).then_some(0),
         };
         let stride = seconds * self.speed_mps as f64;
-        if ticks == 0 || stride == 0. || self.route.is_empty() {
+        if ticks == 0 || stride == 0. || route.is_empty() {
             return Ok(sample);
         }
         let duration = |distance: f64| (((distance - 1e-9) / stride).ceil() as u64).max(1);
         let mut total = 0u64;
         let mut length = 0.;
         let mut at = DVec3::ZERO;
-        for &waypoint in &self.route {
+        for &waypoint in route {
             let distance = at.distance(waypoint);
             total = total
                 .checked_add(duration(distance))
@@ -242,7 +320,7 @@ impl Group {
         let cycles = (ticks - 1) / total;
         let mut remaining = (ticks - 1) % total + 1;
         let mut traveled = cycles as f64 * length;
-        for (i, &waypoint) in self.route.iter().enumerate() {
+        for (i, &waypoint) in route.iter().enumerate() {
             let delta = waypoint - at;
             let distance = delta.length();
             let steps = duration(distance);
@@ -262,7 +340,7 @@ impl Group {
                 };
                 sample.target = Some(
                     (if remaining == steps {
-                        (i + 1) % self.route.len()
+                        (i + 1) % route.len()
                     } else {
                         i
                     }) as u32,
@@ -292,20 +370,32 @@ impl Crowd {
         let samples = self
             .groups
             .iter()
-            .map(|g| g.sample_patrol(tick.saturating_sub(1), seconds))
+            .map(|g| g.sample_patrol(&g.route, tick.saturating_sub(1), seconds))
             .collect::<Result<Vec<_>>>()?;
         for (_, u) in self.world.write::<Unit>().iter_mut() {
             let group = &self.groups[u.group as usize];
-            let sample = &samples[u.group as usize];
+            let route = group.patrol(u.slot);
+            let terrain_sample;
+            let sample = if group.ground.is_some() {
+                terrain_sample = group.sample_patrol(route, tick.saturating_sub(1), seconds)?;
+                &terrain_sample
+            } else {
+                &samples[u.group as usize]
+            };
             let selected = u.selected;
             *u = Unit::new(u.id, u.group, group, u.slot);
             u.selected = selected;
-            u.target = u.at
-                + sample
-                    .target
-                    .map_or(DVec3::ZERO, |i| group.route[i as usize]);
+            u.target = u.at + sample.target.map_or(DVec3::ZERO, |i| route[i as usize]);
             u.waypoint = sample.target;
             u.at += sample.offset;
+            if let Some(ground) = &group.ground {
+                let field = ground
+                    .map
+                    .surface(u.at.xz())
+                    .context("patrol crosses blocked ground")?;
+                u.at.y = field.height;
+                u.gradient = field.gradient;
+            }
             u.phase = (u.phase + sample.phase).fract();
             u.facing = sample.facing;
             if tick > 0 {
@@ -351,6 +441,9 @@ impl Crowd {
             }
             let root = scene.stage().placed(row);
             if g.root != root {
+                if g.ground.is_some() {
+                    return Ok(false);
+                }
                 if changes.is_empty() {
                     changes.resize_with(active, || None);
                 }

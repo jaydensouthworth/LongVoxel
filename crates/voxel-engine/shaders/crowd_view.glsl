@@ -6,7 +6,7 @@ layout(location=0) out vec3 relative;
 layout(location=1) out vec2 uv;
 layout(location=2) flat out uint imageOffset;
 #ifdef CROWD_SHADOW
-layout(location=3) flat out float floorY;
+layout(location=3) flat out vec4 floorPlane;
 #else
 #include "crowd_sun.glsl"
 layout(location=3) flat out uint style;
@@ -19,7 +19,9 @@ void main() {
     vec3 center = u.position + vec3(0,cp.centerY,0);
 #ifdef CROWD_SHADOW
     vec3 toward = pc.sun.xyz;
-    floorY = u.position.y;
+    vec2 slope = unpackSnorm2x16(u.gradient);
+    vec3 normal = vec3(-slope.x, 1., -slope.y);
+    floorPlane = vec4(normal, -dot(normal,u.position));
 #else
     vec3 toward = normalize(-center);
     style = u.style;
@@ -37,7 +39,12 @@ void main() {
 #ifdef CROWD_SHADOW
     // Project the posed silhouette down the sun direction. Test the
     // actual terrain receiver in the fragment shader.
-    relative -= toward * ((relative.y - floorY) / max(0.05,toward.y));
+    float incidence = dot(normal,toward);
+    if (incidence <= 0.05) {
+        gl_Position = vec4(-2.,-2.,-2.,1.);
+        return;
+    }
+    relative -= toward * (dot(normal,relative-u.position) / incidence);
 #else
     visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
 #endif

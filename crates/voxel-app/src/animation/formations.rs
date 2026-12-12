@@ -21,6 +21,11 @@ pub struct Formations {
 impl Formations {
     pub fn new(units: Crowd) -> Self {
         if !units.is_empty() {
+            let walks = units.walk_stats();
+            if walks.grounded > 0 {
+                log::info!("crowd: {} grounded, {} detours, {} relocated, {} segments, {} blocked of {} cells in {} areas",
+                    walks.grounded,walks.diverted,walks.relocated,walks.segments,walks.blocked,walks.cells,walks.maps);
+            }
             log::info!(
                 "crowd: {} ECS units, {} shared rigs, {} bytes, {HZ} Hz",
                 units.len(),

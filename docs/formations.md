@@ -58,3 +58,32 @@ unit's simulation. Sun visibility is sampled from the voxel tree and
 interpolated over the character. Ground shadows are projected silhouettes.
 These units do not populate the world tree, reflection queries, rigid-body
 simulation, or per-character audio marker stream.
+
+## Ground and cover
+
+`voxel --view --scene switchback` uses the same rigs in the Alpine
+scene with its near and far trees, clouds, water, boulders and forest.
+`grounded: true` places each unit on the ground. Supply patrol offsets
+in horizontal metres. Ground height replaces local Y. The loader reserves
+clear spawns and connects each route through the walkable component
+containing the unit. A unit will search up to 12 metres along each axis
+for a legal slot. Unreachable orders fail explicitly.
+
+`WalkMap::from_scene` samples the generator's ground height and the live
+composed voxel source, including edits, for support and clearance. A
+half-metre grid covers the local patrol area. Overlapping areas share a
+map. Each map is limited to 4,194,304 cells. This mode assumes upright
+roughly human-sized agents on outdoor ground. Use the existing voxel
+navigator for stacked floors. Games with custom ground can construct
+a `WalkMap::from_sampler` from a height and clearance query.
+
+`Crowd::navigate_to` takes an ID, an absolute goal and a reusable
+`PathSearch`. It preserves the current orders when no route exists.
+`Unit::move_to` requests direct movement and can stop at an obstruction.
+`WalkMap::straight` tests the entire segment. Ground maps are snapshots.
+Rebuild after changing terrain or obstacles.
+
+`cargo test -p voxel-app --test forest -- --ignored --nocapture` checks
+motion across the generated terrain, submitted counts, placement and
+preview seeking. It also prints CPU timings. The native viewer benchmark
+measures the actual frame including the world and unit renderer.

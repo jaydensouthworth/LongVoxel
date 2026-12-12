@@ -167,7 +167,7 @@ pub(crate) struct DrawUnit {
     phase: f32,
     facing: [f32; 2],
     style: u32,
-    padding: u32,
+    gradient: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,6 +278,13 @@ pub struct Collector<'a> {
 impl Collector<'_> {
     #[inline]
     pub fn push(&mut self, model: usize, unit: Instance) {
+        self.push_on_slope(model, unit, Vec2::ZERO)
+    }
+
+    /// Project the silhouette onto the local ground tangent. The contact
+    /// check in the shader still uses the actual world depth.
+    #[inline]
+    pub fn push_on_slope(&mut self, model: usize, unit: Instance, gradient: Vec2) {
         let m = &self.models[model];
         let delta = (unit.at - self.eye).as_vec3a();
         let center = delta + Vec3A::Y * m.center_y;
@@ -300,7 +307,13 @@ impl Collector<'_> {
             phase: unit.phase,
             facing: unit.facing.to_array(),
             style: u32::from(src) | u32::from(dst) << 8 | u32::from(unit.selected) << 16,
-            padding: 0,
+            gradient: pack_gradient(gradient),
         });
     }
+}
+
+#[inline]
+fn pack_gradient(v: Vec2) -> u32 {
+    let packed = (v.clamp(Vec2::splat(-1.), Vec2::ONE) * 32767.).as_ivec2();
+    (packed.x as u32 & 0xffff) | ((packed.y as u32) << 16)
 }

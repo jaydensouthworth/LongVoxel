@@ -1,7 +1,13 @@
 //! Large groups of individually addressable, moving voxel characters.
 //! A Formation is an authored spawn description. A Crowd is the running
 //! ECS world. Game orders and selection use stable IDs, never draw indices.
+mod ground;
+pub use ground::WalkStats;
 mod movement;
+mod path;
+mod walk;
+pub use path::PathSearch;
+pub use walk::{Surface, WalkMap};
 mod queries;
 use crate::{animation::Rig, Entities, Id, Part, RefTo, Registry, Scene, WorldTransform};
 use anyhow::{ensure, Context, Result};
@@ -40,6 +46,10 @@ pub struct Formation {
     /// after the last. An empty route waits for orders.
     #[serde(default)]
     pub patrol: Vec<[f64; 3]>,
+    /// Project slots to the terrain and route individual walkers around
+    /// voxel obstacles. Heights of patrol offsets then come from the map.
+    #[serde(default)]
+    pub grounded: bool,
 }
 
 fn default_spacing() -> [f32; 2] {
@@ -92,10 +102,25 @@ struct Group {
     files: u32,
     facing: Vec2,
     route: Vec<DVec3>,
+    ground: Option<ground::Ground>,
 }
 
 impl Group {
     fn spawn_at(&self, slot: u32) -> DVec3 {
+        if let Some(g) = &self.ground {
+            g.slots[slot as usize].at
+        } else {
+            self.ideal(slot)
+        }
+    }
+    fn patrol(&self, slot: u32) -> &[DVec3] {
+        if let Some(g) = &self.ground {
+            &g.slots[slot as usize].offsets
+        } else {
+            &self.route
+        }
+    }
+    fn ideal(&self, slot: u32) -> DVec3 {
         self.origin
             + self.rank_step * (slot / self.files) as f64
             + self.file_step * (slot % self.files) as f64
@@ -108,6 +133,7 @@ pub struct Crowd {
     world: Entities,
     groups: Vec<Group>,
     models: Vec<Model>,
+    walk_stats: WalkStats,
 }
 
 impl Default for Crowd {
@@ -118,6 +144,7 @@ impl Default for Crowd {
             world,
             groups: vec![],
             models: vec![],
+            walk_stats: WalkStats::default(),
         }
     }
 }
@@ -176,6 +203,7 @@ impl Scene {
                     .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
             );
         }
+        out.walk_stats = ground::prepare(self, &mut groups)?;
         for (group, count) in groups {
             let index = out.groups.len() as u32;
             for slot in 0..count {
@@ -233,7 +261,10 @@ impl Scene {
         ensure!(start.is_finite(), "invalid formation origin");
         let mut route = Vec::new();
         for &offset in &f.patrol {
-            let delta = turn * DVec3::from(offset);
+            let mut delta = turn * DVec3::from(offset);
+            if f.grounded && delta.y.is_finite() {
+                delta.y = 0.;
+            }
             ensure!(
                 delta.length_squared().is_finite() && (start + delta).is_finite(),
                 "invalid formation waypoint"
@@ -260,6 +291,7 @@ impl Scene {
             files: f.size[1],
             facing: Vec2::new(facing.x as f32, facing.z as f32),
             route,
+            ground: None,
         })
     }
 }
@@ -300,7 +332,7 @@ impl Crowd {
         let mut view = out.begin(&self.models, camera, viewport)?;
         for (_, unit) in self.world.read::<Unit>().iter() {
             let group = &self.groups[unit.group as usize];
-            view.push(group.model, unit.instance(group, alpha));
+            view.push_on_slope(group.model, unit.instance(group, alpha), unit.gradient);
         }
         Ok(())
     }

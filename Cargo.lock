@@ -1905,6 +1905,7 @@ dependencies = [
  "glam",
  "gltf",
  "log",
+ "rayon",
  "ron",
  "serde",
  "voxel-audio",

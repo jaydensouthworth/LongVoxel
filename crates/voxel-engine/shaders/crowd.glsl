@@ -13,7 +13,7 @@ struct Unit {
     float phase;
     vec2 heading;
     uint style;
-    uint padding;
+    uint gradient;
 };
 struct PartPose { vec4 rotation; vec4 translation; };
 layout(std430, set = 1, binding = 0) readonly buffer Instances { Unit units[]; };

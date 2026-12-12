@@ -244,3 +244,119 @@ fn patrol_seek_matches_replay_across_turns_and_signed_world_positions() -> Resul
         .all(|(_, u)| u.position().is_finite()));
     Ok(())
 }
+
+#[test]
+fn grounded_orders_route_around_a_voxel_wall_and_reject_a_crater() -> Result<()> {
+    use glam::{DVec2, Vec3Swizzles};
+    use voxel_engine::edit::Shape;
+    use voxel_scene::crowd::PathSearch;
+    let source = SOURCE.replace("(32, 64)", "(1, 1)").replacen(
+        "rig: \"worker\"",
+        "grounded: true, rig: \"worker\"",
+        1,
+    );
+    let s = scene(&source)?;
+    let voxels = s.voxels()?;
+    voxels.edit(|layer| {
+        layer.fill(
+            Shape::Box {
+                lo: [402 * 16, 128, 372 * 16],
+                hi: [403 * 16 - 1, 172, 376 * 16 - 1],
+            },
+            1,
+        );
+        layer.fill(
+            Shape::Box {
+                lo: [394 * 16, 0, 377 * 16],
+                hi: [398 * 16 - 1, 145, 380 * 16 - 1],
+            },
+            0,
+        );
+    });
+    let mut play = s.crowd()?;
+    let stats = play.walk_stats();
+    assert_eq!(stats.grounded, 1);
+    assert_eq!(stats.diverted, 1);
+    let id = play.world().read::<Unit>().iter().next().unwrap().1.id();
+    let map = play.walk_map(id).unwrap();
+    let at = play.unit(id).unwrap().position();
+    let goal = at + DVec3::X * 14.;
+    assert!(!map.walkable(DVec2::new(402.5, 374.)));
+    assert!(!map.walkable(DVec2::new(396., 378.)));
+    assert!(!map.straight(at.xz(), goal.xz()));
+    let mut search = PathSearch::default();
+    assert!(play
+        .navigate_to(id, DVec3::new(396., 8., 378.), &mut search)
+        .is_err());
+    assert!(play.unit(id).unwrap().on_patrol());
+    let mut worst = 0f64;
+    for tick in 1..=1500 {
+        play.step(DT)?;
+        let u = play.unit(id).unwrap();
+        let p = u.position();
+        assert!(play.walk_map(id).unwrap().walkable(p.xz()));
+        worst = worst.max((p.z - at.z).abs());
+        if tick % 91 == 0 {
+            drop(u);
+            play.seek_patrol(tick, DT)?;
+            assert!(play.unit(id).unwrap().position().distance(p) < 1e-7);
+        }
+    }
+    assert!(worst > 2.);
+    play.seek_patrol(0, DT)?;
+    play.navigate_to(id, goal, &mut search)?;
+    for _ in 0..1000 {
+        play.step(DT)?;
+    }
+    assert!(play.unit(id).unwrap().position().distance(goal) < 1e-7);
+    assert!(!play.unit(id).unwrap().on_patrol());
+    Ok(())
+}
+
+#[test]
+fn distant_disjoint_maps_and_diagonal_corners_are_safe() -> Result<()> {
+    use glam::{DVec2, Vec3Swizzles};
+    use voxel_scene::crowd::{PathSearch, WalkMap};
+    let mut search = PathSearch::default();
+    let mut out = Vec::new();
+    for sign in [-1., 1.] {
+        let origin = DVec2::new(2e6 * sign, -2e6 * sign);
+        let p = |x: f64, z: f64| origin + DVec2::new(x, z);
+        let map = WalkMap::from_sampler(origin, p(12., 12.), |at| {
+            let v = at - origin;
+            (
+                2e6 + v.x * 0.1 - v.y * 0.15,
+                !(v.x >= 6. && v.x < 6.5 && v.y >= 3. && v.y < 3.5),
+            )
+        })?;
+        let sample = map.surface(p(2.125, 3.6)).unwrap();
+        assert!((sample.height - (2e6 + 2.125 * 0.1 - 3.6 * 0.15)).abs() < 1e-6);
+        assert!((sample.gradient.x - 0.1).abs() < 1e-6 && (sample.gradient.y + 0.15).abs() < 1e-6);
+        let a = p(5.25, 3.75);
+        let b = p(5.75, 4.25);
+        assert!(map.walkable(a) && map.walkable(b));
+        assert!(!map.straight(a, b));
+        assert!(!map.straight(b, a));
+        for i in 0..30 {
+            let mut previous = p(1.1, 1.25 + i as f64 * 0.31);
+            let goal = p(10.65, 6.14 - i as f64 * 0.11);
+            assert!(search.route(&map, previous, goal, &mut out));
+            for target in &out {
+                assert!(
+                    map.straight(previous, target.xz()),
+                    "{previous} => {target}"
+                );
+                previous = target.xz();
+            }
+            assert_eq!(previous, goal);
+        }
+        let split = WalkMap::from_sampler(origin, p(20., 20.), |at| {
+            (0., (at.x - origin.x - 8.).abs() > 1.)
+        })?;
+        assert!(!search.route(&split, p(2., 2.), p(14., 4.), &mut out));
+        assert!(out.is_empty());
+        assert!(map.surface(DVec2::NAN).is_none());
+    }
+    assert!(WalkMap::from_sampler(DVec2::ZERO, DVec2::splat(1e9), |_| (0., true)).is_err());
+    Ok(())
+}

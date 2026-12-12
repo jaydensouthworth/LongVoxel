@@ -1,0 +1,126 @@
+// 32,768 walkers in the live Alpine forest. Keep its terrain, placements,
+// simulation, water, atmosphere, near tree and distant tree intact.
+(
+    format: 1, name: "switchback", role: Scene, needs: ["alpine"],
+    layers: [File("../alpine/alpine.scene.ron"), File("../walker/worker.defs.ron")],
+    defs: {
+        "material": {
+            "shell": (id: 32, look: Hard(albedo: (0.9, 0.31, 0.045))),
+            "trim": (id: 33, look: Hard(albedo: (0.12, 0.17, 0.23))),
+            "visor": (id: 34, look: Hard(albedo: (0.03, 0.73, 0.93))),
+            "boot": (id: 35, look: Hard(albedo: (0.07, 0.09, 0.13))),
+            "stripe": (id: 36, look: Hard(albedo: (0.98, 0.82, 0.32))),
+            "indigo": (id: 37, look: Hard(albedo: (0.059, 0.32, 0.94))),
+            "lake":   (id: 38, look: Hard(albedo: (0.027, 0.54, 0.55))),
+            "ochre":  (id: 39, look: Hard(albedo: (0.98, 0.49, 0.029))),
+            "red":    (id: 40, look: Hard(albedo: (0.87, 0.092, 0.049))),
+        },
+    },
+    over: (
+        entities: {
+            "spawn": (parts: {
+                "Transform": (at: (28860, 1560, 30800), rot: YawPitch(0.0, -66.5)),
+                "View": (fov_deg: 60.0),
+                "viewer:flight": (speed_m_s: 0.0, over_ground_m: 390.0, weave_rad: 0.06),
+            }),
+        },
+    ),
+    entities: [
+        (id: "lake.1", parts: {
+            "Transform": (at: (28862, 1180, 30660), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "lake")), speed_mps: 1.60, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "lake.2", parts: {
+            "Transform": (at: (28862, 1180, 30752), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "lake")), speed_mps: 1.76, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "lake.3", parts: {
+            "Transform": (at: (28862, 1180, 30844), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "lake")), speed_mps: 1.92, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "lake.4", parts: {
+            "Transform": (at: (28862, 1180, 30936), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "lake")), speed_mps: 2.08, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "indigo.1", parts: {
+            "Transform": (at: (28938, 1180, 30660), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "indigo")), speed_mps: 1.76, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "indigo.2", parts: {
+            "Transform": (at: (28938, 1180, 30752), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "indigo")), speed_mps: 1.92, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "indigo.3", parts: {
+            "Transform": (at: (28938, 1180, 30844), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "indigo")), speed_mps: 2.08, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "indigo.4", parts: {
+            "Transform": (at: (28938, 1180, 30936), rot: Yaw(0.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 1, uniform: Some(("shell", "indigo")), speed_mps: 2.24, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "ochre.1", parts: {
+            "Transform": (at: (29094, 1180, 30660), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "ochre")), speed_mps: 1.60, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "ochre.2", parts: {
+            "Transform": (at: (29094, 1180, 30752), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "ochre")), speed_mps: 1.76, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "ochre.3", parts: {
+            "Transform": (at: (29094, 1180, 30844), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "ochre")), speed_mps: 1.92, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "ochre.4", parts: {
+            "Transform": (at: (29094, 1180, 30936), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "ochre")), speed_mps: 2.08, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "red.1", parts: {
+            "Transform": (at: (29170, 1180, 30660), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "red")), speed_mps: 1.76, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "red.2", parts: {
+            "Transform": (at: (29170, 1180, 30752), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "red")), speed_mps: 1.92, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "red.3", parts: {
+            "Transform": (at: (29170, 1180, 30844), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "red")), speed_mps: 2.08, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+        (id: "red.4", parts: {
+            "Transform": (at: (29170, 1180, 30936), rot: Yaw(180.0)),
+            "Formation": (rig: "worker", clip: "march", grounded: true, size: (32, 64), spacing_m: (1.65, 1.29),
+                team: 2, uniform: Some(("shell", "red")), speed_mps: 2.24, stride_m: 3.0,
+                patrol: [(48.0, 0, 0)]),
+        }),
+    ],
+)
