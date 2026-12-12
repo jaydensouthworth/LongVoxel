@@ -142,6 +142,15 @@ pub struct Journey {
     pub cost: f64,
 }
 
+/// First step and total cost toward the nearest reachable destination.
+/// A destination always points to itself and has no next edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Access {
+    pub goal: Node,
+    pub cost: f64,
+    pub next: Option<Edge>,
+}
+
 pub struct Network<T> {
     junctions: Vec<(DVec2, Vec<Edge>)>,
     links: Vec<Link<T>>,
@@ -218,6 +227,58 @@ impl<T> Network<T> {
         self.junctions[from.0].1.push(e);
         self.junctions[to.0].1.push(e);
         Ok(e)
+    }
+
+    /// Price every node's trip to the cheapest reachable goal in one pass.
+    /// Direction flags still describe travel toward the goal even though
+    /// the search fans outward from the destinations. Useful for service
+    /// areas or many travellers with the same objectives.
+    pub fn nearest_goals(
+        &self,
+        goals: impl IntoIterator<Item = Node>,
+        mut weigh: impl FnMut(&Link<T>, bool) -> Option<f64>,
+    ) -> Result<Vec<Option<Access>>> {
+        let mut reach = vec![None; self.junctions.len()];
+        let mut queue = BinaryHeap::new();
+        for goal in goals {
+            ensure!(goal.0 < reach.len(), "unknown route goal");
+            if reach[goal.0].is_none() {
+                reach[goal.0] = Some(Access {
+                    goal,
+                    cost: 0.,
+                    next: None,
+                });
+                queue.push(Candidate(0., goal));
+            }
+        }
+        while let Some(Candidate(cost, node)) = queue.pop() {
+            let latest = reach[node.0].unwrap();
+            if cost > latest.cost {
+                continue;
+            }
+            for &edge in self.incident(node) {
+                let link = &self.links[edge.0];
+                let toward = link.to == node;
+                let from = if toward { link.from } else { link.to };
+                let Some(price) = weigh(link, toward) else {
+                    continue;
+                };
+                let total = cost + price;
+                ensure!(
+                    price >= 0. && total.is_finite(),
+                    "invalid route cost at {edge:?}"
+                );
+                if reach[from.0].is_none_or(|prev| total < prev.cost) {
+                    reach[from.0] = Some(Access {
+                        goal: latest.goal,
+                        cost: total,
+                        next: Some(edge),
+                    });
+                    queue.push(Candidate(total, from));
+                }
+            }
+        }
+        Ok(reach)
     }
 
     /// Return the cheapest permissible path. The callback receives each link
@@ -309,6 +370,43 @@ mod tests {
         assert_eq!(line.section(-2., 10.), [corner - DVec2::X * 10., corner]);
         assert_eq!(line.section(10., 10.), [corner]);
         assert!(Path::new([DVec2::NAN]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn goal_fields_respect_one_way_travel_and_disconnected_nodes() -> Result<()> {
+        let mut g = Network::default();
+        let [a, b, c, d, e] = std::array::from_fn(|i| g.node(dvec2(i as f64, 0.)));
+        g.connect(a, b, [], 2.)?;
+        let shortcut = g.connect(b, c, [], 1.)?;
+        g.connect(c, d, [], 0.)?;
+        g.connect(e, b, [], 1.)?;
+        let weight = |link: &Link<f64>, forward: bool| {
+            if link.from == e && forward {
+                None
+            } else {
+                Some(link.data)
+            }
+        };
+        let field = g.nearest_goals([d, a, d], weight)?;
+        assert_eq!(
+            field[b.0],
+            Some(Access {
+                goal: d,
+                cost: 1.,
+                next: Some(shortcut)
+            })
+        );
+        assert_eq!(field[e.0], None);
+        for (node, _) in g.nodes() {
+            let best = [a, d]
+                .into_iter()
+                .filter_map(|goal| g.route(node, goal, weight).unwrap().map(|j| j.cost))
+                .min_by(f64::total_cmp);
+            assert_eq!(field[node.0].map(|r| r.cost), best);
+        }
+        assert!(g.nearest_goals([Node(90)], weight).is_err());
+        assert!(g.nearest_goals([a], |_, _| Some(-1.)).is_err());
         Ok(())
     }
 
