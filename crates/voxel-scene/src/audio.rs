@@ -85,9 +85,7 @@ pub(crate) fn actor_above(stage: &Stage, mut row: usize) -> Result<usize> {
 
 pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
     let sound = stage
-        .defs
-        .get(Sound::NAME)
-        .and_then(|defs| defs.get(name))
+        .definition(Sound::NAME, name)
         .with_context(|| format!("unknown sound {name:?}"))?
         .to::<Sound>()?;
     ensure!(

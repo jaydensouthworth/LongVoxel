@@ -77,7 +77,7 @@ impl ModelRef {
 
 impl Stage {
     pub(crate) fn model_ref(&self, name: &str) -> Result<ModelRef> {
-        let row = self.defs.get("model").and_then(|t| t.get(name)).with_context(|| format!("missing model {name:?}"))?;
+        let row = self.definition("model", name).with_context(|| format!("missing model {name:?}"))?;
         let mut from = row.to::<ModelDef>()?.from;
         if let ModelRef::File(path) = &mut from {
             let file = self.def_field_written_in("model", name, "from").context("missing model's defining file")?;

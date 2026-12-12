@@ -188,7 +188,7 @@ impl Watch {
                 Ok(rows) => rows,
             };
             self.waiting = false;
-            let current = (scene.inspection_revision(), scene.stack().target());
+            let current = (scene.definitions_revision(), scene.stack().target());
             if self.definition != Some(current) && *self.catalog != scene.import_catalog()? {
                 self.due = None;
                 return Ok(false);
@@ -198,7 +198,7 @@ impl Watch {
         if self.due.is_some_and(|t| t > now) {
             return Ok(false);
         }
-        let current = (scene.inspection_revision(), scene.stack().target());
+        let current = (scene.definitions_revision(), scene.stack().target());
         if self.definition != Some(current) || self.force {
             self.definition = Some(current);
             self.catalog = Arc::new(scene.import_catalog()?);

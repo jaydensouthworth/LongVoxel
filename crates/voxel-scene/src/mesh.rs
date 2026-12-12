@@ -79,9 +79,7 @@ pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
 
 fn source(stage: &Stage, name: &str) -> Result<(PathBuf, Mesh)> {
     let mesh = stage
-        .defs
-        .get(Mesh::NAME)
-        .and_then(|defs| defs.get(name))
+        .definition(Mesh::NAME, name)
         .with_context(|| format!("unknown mesh {name:?}"))?
         .to::<Mesh>()?;
     ensure!(

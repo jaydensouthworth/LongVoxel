@@ -439,12 +439,12 @@ fn hidden_layer(stage: &Stage, name: &str) -> bool {
 }
 
 pub(crate) fn model_key<'a>(stage: &Stage, name: &'a str) -> Result<(&'a str, Option<&'a str>)> {
-    let table = stage.defs.get("model").context("scene has no models")?;
-    if table.get(name).is_some() {
+    stage.defs.get("model").context("scene has no models")?;
+    if stage.definition("model", name).is_some() {
         return Ok((name, None));
     }
     for (split, _) in name.rmatch_indices('/') {
-        if table.get(&name[..split]).is_some() {
+        if stage.definition("model", &name[..split]).is_some() {
             return Ok((&name[..split], Some(&name[split + 1..])));
         }
     }

@@ -148,6 +148,12 @@ impl std::ops::DerefMut for SceneStack {
     fn deref_mut(&mut self) -> &mut Stack { Arc::make_mut(&mut self.0) }
 }
 
+fn next_definitions_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Scene {
     pub(crate) stores: Vec<StoredLayer>,
     clean_edit_budget: usize,
@@ -169,6 +175,7 @@ pub struct Scene {
     pub(crate) rig_generation: Arc<()>,
     pub(crate) placement_generation: Arc<()>,
     pub(crate) inspection_revision: u64,
+    definitions_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
     world: WorldDef,
@@ -332,27 +339,34 @@ fn fields_between<'a>(was: &'a Fields, is: &'a Fields) -> Vec<&'a str> {
 /// where it was not, costs what each of its parts does; so does a row
 /// that has come, gone, or changed its place among the others (the
 /// order of rows is the order of the engine's tables).
+#[cfg(test)]
 pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSet<Cost> {
-    let mut costs = BTreeSet::new();
-    if old.procedural_hash != new.procedural_hash { costs.insert(Cost::World); }
+    changes_between(old, new, reg).0
+}
+
+fn definition_costs(old: &Stage, new: &Stage, reg: &Registry, costs: &mut BTreeSet<Cost>) {
     if crate::animation::models_changed(old, new) { costs.insert(Cost::Rig); }
     let kinds: BTreeSet<&str> = old.defs.iter().chain(new.defs.iter()).map(|(kind, _)| kind).collect();
     for kind in kinds {
         let (was, is) = (old.defs.get(kind), new.defs.get(kind));
+        if was == is { continue; }
         let known = reg.defs.get(kind);
         // (a part of a simulation switched on, off or run otherwise)
         let whole = if kind == crate::sim::TABLE { Cost::Sim } else { known.map_or(Cost::Nothing, |known| known.cost) };
-        fn names(rows: Option<&crate::file::Table<Fields>>) -> Vec<&str> {
-            rows.map(|rows| rows.iter().map(|(name, _)| name).collect()).unwrap_or_default()
-        }
-        if names(was) != names(is) {
+        let aligned = was.into_iter().flat_map(|t| t.iter()).map(|(key, _)| key)
+            .eq(is.into_iter().flat_map(|t| t.iter()).map(|(key, _)| key));
+        if !aligned {
             let cost = if kind == crate::kinds::LayerDef::NAME && crate::hand::toggles_first_list(old, new) {
                 Cost::Boxes
             } else { whole };
             costs.insert(cost);
         }
-        for (name, fields) in is.iter().flat_map(|rows| rows.iter()) {
-            match was.and_then(|rows| rows.get(name)) {
+        let (Some(was), Some(is)) = (was, is) else { continue };
+        for (i, (name, fields)) in is.iter().enumerate() {
+            // Even when rows moved, each lookup goes through the definition
+            // index. A linear search here made large libraries quadratic.
+            let before = if aligned { Some(i) } else { old.definition_row(kind, name) };
+            match before.map(|row| &was.0[row].1) {
                 Some(before) if kind == crate::animation::Rig::NAME && before != fields
                     && crate::animation::markers_only(before, fields) => { costs.insert(Cost::Markers); }
                 Some(before) if before != fields => match known {
@@ -363,7 +377,13 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
             }
         }
     }
+}
 
+fn changes_between(old: &Stage, new: &Stage, reg: &Registry) -> (BTreeSet<Cost>, bool) {
+    let mut costs = BTreeSet::new();
+    if old.procedural_hash != new.procedural_hash { costs.insert(Cost::World); }
+    let definitions_changed = !old.same_definitions(new);
+    if definitions_changed { definition_costs(old, new, reg, &mut costs); }
     let all_of = |record: &Record, costs: &mut BTreeSet<Cost>| {
         costs.extend(record.parts.iter().filter_map(|(kind, _)| reg.parts.get(kind)).map(|known| known.cost));
     };
@@ -400,7 +420,7 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
             all_of(record, &mut costs);
         }
     }
-    costs
+    (costs, definitions_changed)
 }
 
 impl Scene {
@@ -423,6 +443,7 @@ impl Scene {
             hand_targets: made.hand_targets,
             reg: reg.clone(),
             inspection_revision: 1,
+            definitions_revision: next_definitions_revision(),
             spatial: OnceCell::new(),
             mesh_catalog: Default::default(),
             rig_generation: Arc::new(()),
@@ -603,7 +624,7 @@ impl Scene {
     pub(crate) fn restage(&mut self) -> Result<()> {
         let stage = self.stack.compose(&self.reg)?;
         let made = Self::derive(&stage, &self.stack, &self.reg)?;
-        let costs = costs_between(&self.stage, &stage, &self.reg);
+        let (costs, definitions_changed) = changes_between(&self.stage, &stage, &self.reg);
         // A renderer or game may hold a live copy of each actor. Validate
         // bindings while we can still roll the layer back as one edit.
         let actors = costs.contains(&Cost::Reupload);
@@ -691,6 +712,7 @@ impl Scene {
         }
         self.hand_targets = made.hand_targets;
         self.stage = stage;
+        if definitions_changed { self.definitions_revision = next_definitions_revision(); }
         self.spatial.take();
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         self.entities = made.entities;
@@ -906,6 +928,11 @@ impl Scene {
 
     /// Advances when composed entity rows or their component fields change.
     pub fn inspection_revision(&self) -> u64 { self.inspection_revision }
+
+    /// Identity of the current definition tables and their source layers.
+    /// Editing an entity leaves this alone. Reopening a scene always gives
+    /// a fresh identity, even if its inspection counter starts over.
+    pub fn definitions_revision(&self) -> u64 { self.definitions_revision }
 
     /// The definitions of a kind that are in use, in their order.
     pub fn defs(&self, kind: &str) -> impl Iterator<Item = (&str, &Fields)> {

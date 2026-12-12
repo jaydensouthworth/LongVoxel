@@ -704,7 +704,7 @@ impl Stack {
             from: Vec::new(),
             file_rows: Vec::new(),
             members: HashMap::new(),
-            def_from: BTreeMap::new(),
+            def_from: HashMap::new(),
             rows: HashMap::new(),
             number_rows: HashMap::new(),
             def_overrides: BTreeMap::new(),
@@ -734,8 +734,8 @@ impl Stack {
                 // (not here: what it defines is known, and is its own)
                 for (kind, name) in &place.head.defs {
                     let key = (kind.clone(), name.clone());
-                    if let Some(first) = stage.def_from.get(&key).or(away_defs.get(&key)) {
-                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(*first), file(li));
+                    if let Some(first) = stage.definition_layer(kind, name).or_else(|| away_defs.get(&key).copied()) {
+                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(first), file(li));
                     }
                     away_defs.insert(key, li);
                 }
@@ -744,16 +744,19 @@ impl Stack {
             for (kind, rows) in layer.defs.iter() {
                 for (name, fields) in rows.iter() {
                     let key = (kind.to_string(), name.to_string());
-                    if let Some(first) = stage.def_from.get(&key).or(away_defs.get(&key)) {
-                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(*first), file(li));
+                    if let Some(first) = stage.definition_layer(kind, name).or_else(|| away_defs.get(&key).copied()) {
+                        bail!("{kind} \"{name}\" is defined twice: in {} and in {}", file(first), file(li));
                     }
-                    stage.def_from.insert(key, li);
-                    stage.defs.entry(kind).0.push((name.to_string(), fields.clone()));
+                    let table = stage.defs.entry(kind);
+                    let site = DefinitionSite { layer: li, row: Some(table.len()) };
+                    stage.def_from.entry(key.0).or_default().insert(key.1, site);
+                    table.0.push((name.to_owned(), fields.clone()));
                 }
             }
             for (kind, rows) in layer.over.defs.iter() {
                 for (name, fields) in rows.iter() {
-                    match stage.defs.get_mut(kind).and_then(|t| t.get_mut(name)) {
+                    let row = stage.definition_row(kind, name);
+                    match row.map(|row| &mut stage.defs.get_mut(kind).unwrap().0[row].1) {
                         Some(under) => {
                             under.overlay(fields);
                             for (field, _) in &fields.0 {
@@ -872,6 +875,14 @@ pub struct Waiting {
     pub place: String,
 }
 
+/// A definition keeps its layer even if a stronger layer hides it. Only
+/// visible definitions have a row in the ordered table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DefinitionSite {
+    layer: usize,
+    row: Option<usize>,
+}
+
 /// What the layers come to: flat, checked, nothing left to resolve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
@@ -900,7 +911,7 @@ pub struct Stage {
     from: Vec<usize>,
     file_rows: Vec<usize>,
     members: HashMap<IdText, templates::TemplateMember>,
-    def_from: BTreeMap<(String, String), usize>,
+    def_from: HashMap<String, HashMap<String, DefinitionSite>>,
     /// Strongest override of each individual field. Untouched fields use def_from.
     def_overrides: BTreeMap<(String, String, String), usize>,
     /// Of each entity, in the order of `entities`: the number its id is;
@@ -961,11 +972,18 @@ impl Stage {
     }
 
     fn hide(&mut self, kind: &str, name: &str, who: &str) {
-        if self.defs.get_mut(kind).and_then(|t| t.remove(name)).is_none() {
+        let Some(row) = self.definition_row(kind, name) else {
             self.notes.push(Note(format!("{who}: hides {kind} \"{name}\", which nothing defines: dropped")));
-        } else {
-            self.hidden.push((kind.to_string(), name.to_string()));
+            return;
+        };
+        let table = &mut self.defs.get_mut(kind).unwrap().0;
+        table.remove(row);
+        let sites = self.def_from.get_mut(kind).unwrap();
+        sites.get_mut(name).unwrap().row = None;
+        for (i, (key, _)) in table.iter().enumerate().skip(row) {
+            sites.get_mut(key).unwrap().row = Some(i);
         }
+        self.hidden.push((kind.to_owned(), name.to_owned()));
     }
 
     /// The rows of a kind of definition, read as it.
@@ -1042,7 +1060,27 @@ impl Stage {
     }
 
     pub(crate) fn definition_layer(&self, kind: &str, name: &str) -> Option<usize> {
-        self.def_from.get(&(kind.to_owned(), name.to_owned())).copied()
+        Some(self.def_from.get(kind)?.get(name)?.layer)
+    }
+
+    pub(crate) fn definition_row(&self, kind: &str, name: &str) -> Option<usize> {
+        self.def_from.get(kind)?.get(name)?.row
+    }
+
+    /// Resolve by name while retaining the authored order of the tables.
+    pub fn definition(&self, kind: &str, name: &str) -> Option<&Fields> {
+        let table = self.defs.get(kind)?;
+        match self.definition_row(kind, name).and_then(|row| table.0.get(row)) {
+            Some((key, fields)) if key == name => Some(fields),
+            // The ordered tables are also public on standalone stages.
+            // A caller may have edited them since composition.
+            _ => table.get(name),
+        }
+    }
+
+    pub(crate) fn same_definitions(&self, other: &Self) -> bool {
+        self.defs == other.defs && self.def_from == other.def_from
+            && self.def_overrides == other.def_overrides && self.files == other.files
     }
 
     /// The file of the layer that defines a definition.
@@ -1245,7 +1283,7 @@ impl Stage {
         let mut dangling = Vec::new();
         let mut referenced_entities = BTreeSet::new();
         {
-            let defined = |kind: &str, name: &str| self.defs.get(kind).is_some_and(|rows| rows.get(name).is_some()) || handed_over(built, kind, name);
+            let defined = |kind: &str, name: &str| self.definition_row(kind, name).is_some() || handed_over(built, kind, name);
             let names = |kind: &str| -> Vec<String> {
                 let mut names: Vec<String> = self.defs.get(kind).map(|rows| rows.iter().map(|(name, _)| name.to_string()).collect()).unwrap_or_default();
                 names.extend(handed_over_names(built, kind));

@@ -10,6 +10,7 @@ use voxel_ecs::id::Parent;
 
 mod batch;
 mod motion;
+mod name;
 mod poses;
 mod reparent;
 use batch::{Batch, Insert};
@@ -72,6 +73,9 @@ impl Scene {
             || !self.stack.live.over.entities.0.is_empty()
         {
             return Ok(None);
+        }
+        if let Some(result) = self.apply_name(change, layer)? {
+            return Ok(Some(result));
         }
         if let Some(result) = self.inherited_off(change, layer)? {
             return Ok(Some(result));

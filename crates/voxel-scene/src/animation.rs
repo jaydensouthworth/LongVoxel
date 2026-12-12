@@ -227,13 +227,11 @@ pub(crate) fn models_changed(old: &crate::Stage, new: &crate::Stage) -> bool {
     if new.defs.get(Rig::NAME).is_none() {
         return false;
     }
-    let before = old.defs.get(ModelDef::NAME);
-    let after = new.defs.get(ModelDef::NAME);
     let changed = |part: &Bone| {
         let key = |stage: &crate::Stage| crate::hand::model_key(stage, &part.model).ok();
         if key(old) != key(new) { return true; }
         let Some((name, _)) = key(new) else { return false; };
-        before.and_then(|t| t.get(name)) != after.and_then(|t| t.get(name))
+        old.definition(ModelDef::NAME, name) != new.definition(ModelDef::NAME, name)
             || old.def_field_written_in(ModelDef::NAME, name, "from")
                 != new.def_field_written_in(ModelDef::NAME, name, "from")
     };

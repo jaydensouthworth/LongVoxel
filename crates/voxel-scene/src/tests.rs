@@ -2061,3 +2061,113 @@ fn structural_light_commands_match_composition_and_preserve_layer_ownership() ->
     assert_eq!(limited.local_lights().1, values);
     Ok(())
 }
+
+/// Exercise the ordered definition diff separately from parsing, validating
+/// and composing a real layer. Timings are diagnostic, never pass criteria.
+#[test]
+#[ignore = "large asset library timing"]
+fn large_asset_table() -> Result<()> {
+    use std::time::Instant;
+
+    let scratch = Scratch::new("large_asset_table");
+    let reg = Registry::core();
+    scratch.file(
+        "built.edits/shapes.ron",
+        include_str!("../../../assets/scenes/yard/built.edits/shapes.ron"),
+    );
+    for n in [1_000, 5_000, 10_000, 20_000] {
+        let mut extra = String::from("\"model\": {\n");
+        for i in 0..n {
+            use std::fmt::Write;
+            writeln!(
+                extra,
+                r#""yard:post{i}": (from: Made(by: "core:box", with: (size: (4, 48, 4), material: "oak"))),"#
+            )?;
+        }
+        let file = scratch.file(
+            "yard.scene.ron",
+            &yard_text().replacen("\"model\": {", &extra, 1),
+        );
+        let start = Instant::now();
+        let mut scene = Scene::read(&file, &reg, &Overrides::default())?;
+        let read = start.elapsed();
+        assert!(scene.stage.defs.get("model").unwrap().len() >= n);
+        let before = scene.stage.clone();
+        let start = Instant::now();
+        let undo = scene.apply(Change::Rename {
+            id: IdText("lantern".into()),
+            name: "the lantern".into(),
+        })?;
+        let rename = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(crate::scene::costs_between(&before, &scene.stage, &reg).is_empty());
+        }
+        let diff = start.elapsed() / 3;
+        let start = Instant::now();
+        scene.apply(undo)?;
+        let undo = start.elapsed();
+        eprintln!("{n} models, read {read:?}, rename {rename:?}, undo {undo:?}, unchanged definition diff {diff:?}");
+        assert_eq!(before, scene.stage);
+    }
+    Ok(())
+}
+
+#[test]
+fn definition_revision_survives_entity_edits_and_tracks_hidden_rows() -> Result<()> {
+    let scratch = Scratch::new("asset_version");
+    let mut scene = yard_in(&scratch);
+    let other = yard_in(&scratch);
+    let initial = scene.definitions_revision();
+    assert_ne!(initial, other.definitions_revision());
+    let id = scene.id("lantern").unwrap();
+    let handle = scene.world().by_id(id).unwrap();
+    let undo = scene.apply(Change::Rename {
+        id: IdText("lantern".into()),
+        name: "reading lamp".into(),
+    })?;
+    assert_eq!(scene.definitions_revision(), initial);
+    assert_eq!(scene.world().get::<Name>(handle).unwrap().0, "reading lamp");
+    scene.apply(undo)?;
+    assert_eq!(scene.stage, other.stage);
+    assert_eq!(scene.world().by_id(id), Some(handle));
+    assert_eq!(scene.definitions_revision(), initial);
+    let undo = scene.apply(Change::Group(vec![
+        Change::Define {
+            kind: "effect".into(),
+            name: "first".into(),
+            fields: fields("(rate: 1.0)"),
+        },
+        Change::Define {
+            kind: "effect".into(),
+            name: "last".into(),
+            fields: fields("(rate: 2.0)"),
+        },
+    ]))?;
+    let defined = scene.definitions_revision();
+    assert_ne!(defined, initial);
+    let hide = scene.apply(Change::SetOff {
+        target: Target::Def("effect".into(), "first".into()),
+        off: true,
+    })?;
+    assert_ne!(defined, scene.definitions_revision());
+    assert!(scene.stage.definition("effect", "first").is_none());
+    assert!(scene.stage.def_defined_in("effect", "first").is_some());
+    assert_eq!(
+        scene.stage.definition("effect", "last"),
+        Some(&fields("(rate: 2.0)"))
+    );
+    assert_eq!(
+        scene.stage.definition_row("effect", "last"),
+        Some(scene.defs("effect").count() - 1)
+    );
+    scene.apply(hide)?;
+    assert_ne!(defined, scene.definitions_revision());
+    assert_eq!(
+        scene.stage.definition("effect", "first"),
+        Some(&fields("(rate: 1.0)"))
+    );
+    scene.apply(undo)?;
+    assert_eq!(scene.stage, other.stage);
+    Ok(())
+}
