@@ -160,6 +160,29 @@ impl Tree {
             .collect()
     }
 
+    pub fn line(&self, n: usize) -> Option<usize> {
+        let index = n
+            .saturating_sub(1)
+            .min(self.visible.len().saturating_sub(1));
+        self.visible.get(index).map(|r| r.row)
+    }
+
+    pub fn expand_all(&mut self, stage: &Stage) {
+        self.expanded.extend(
+            (0..stage.entities().len())
+                .filter(|&row| !stage.child_rows(Some(row)).is_empty())
+                .map(|row| stage.id(row)),
+        );
+        self.rebuild();
+    }
+
+    pub fn align(&mut self, scene: &Scene, lines: usize) {
+        if let Some(i) = self.index(scene) {
+            self.offset = i.saturating_sub(lines);
+            self.scroll(0);
+        }
+    }
+
     pub fn relative(&self, scene: &Scene, n: isize) -> Option<usize> {
         let at = self
             .index(scene)

@@ -120,7 +120,7 @@ impl Editor {
             state.sizes.solo = false;
         }
         state.focus = focus;
-        state.chord = None;
+        state.cancel_motion();
         state.dirty = true;
     }
 
@@ -303,7 +303,12 @@ impl Editor {
         Ok(())
     }
 
-    fn range_to(&mut self, scene: &Scene, live: Option<&Live>, target: Id) -> Result<()> {
+    pub(super) fn range_to(
+        &mut self,
+        scene: &Scene,
+        live: Option<&Live>,
+        target: Id,
+    ) -> Result<()> {
         let anchor = self
             .group
             .anchor
@@ -550,6 +555,10 @@ impl Editor {
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
             "menu" => Action::Menu(menu::Tab::File),
+            n if !n.is_empty() && arg.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                self.jump_line(scene, live, n.parse()?)?;
+                return Ok(Request::Handled);
+            }
             "open" | "e" | "edit" if arg.is_empty() => Action::Files(files::Control::Open),
             "open" | "e" | "edit" | "e!" if !arg.is_empty() => {
                 return Ok(self.request_document(scene, Document::Open(arg.into()), head == "e!"))
@@ -868,12 +877,46 @@ impl Editor {
         if self.drag.is_some() || self.browser.as_ref().is_some_and(|b| b.editing_text()) {
             return Ok(None);
         }
+        // A modifier's own keydown must leave a count or chord alive for
+        // the following key (3G, zM). Gameplay still sees the real events.
+        if matches!(
+            key,
+            ShiftLeft
+                | ShiftRight
+                | ControlLeft
+                | ControlRight
+                | AltLeft
+                | AltRight
+                | SuperLeft
+                | SuperRight
+        ) {
+            return Ok(Some(Request::Handled));
+        }
         // Several keyboard events can arrive between presentations.
         // Update row and field indices before acting on another motion.
         let selected = self.selected_id();
         self.studio.state.update(scene, selected);
         let focus = self.studio.state.focus;
-        let chord = self.studio.state.chord.take();
+        if self.palette.is_none()
+            && self.browser.is_none()
+            && self.studio.state.count_digit(key, mods)
+        {
+            return Ok(Some(Request::Handled));
+        }
+        let state = &mut self.studio.state;
+        let chord = state.chord.take();
+        let count = state.count.take();
+        if chord.is_some() || count.is_some() {
+            state.repaint |= STATUS;
+            if key == Escape {
+                return Ok(Some(Request::Handled));
+            }
+        }
+        if chord == Some(KeyZ) && focus == Focus::Tree {
+            self.fold_motion(scene, live, key, mods)?;
+            return Ok(Some(Request::Handled));
+        }
+        let by = count.unwrap_or(1).max(1) as isize;
         let shift = mods.shift_key();
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
@@ -1025,9 +1068,15 @@ impl Editor {
                 return Ok(None)
             }
             KeyF if plain => Action::Frame,
+            KeyZ if plain && focus == Focus::Tree => {
+                self.studio.state.chord = Some(KeyZ);
+                self.studio.state.repaint |= STATUS;
+                return Ok(handle);
+            }
             KeyG if plain && chord != Some(KeyG) => {
                 self.studio.state.chord = Some(KeyG);
-                self.studio.state.dirty = true;
+                self.studio.state.count = count;
+                self.studio.state.repaint |= STATUS;
                 return Ok(handle);
             }
             _ => {
@@ -1036,21 +1085,25 @@ impl Editor {
                 let is_first = key == Home || key == KeyG && chord == Some(KeyG);
                 let is_last = key == End || key == KeyG && shift;
                 let delta = match key {
-                    KeyJ | ArrowDown => Some(1),
-                    KeyK | ArrowUp => Some(-1),
+                    KeyJ | ArrowDown => Some(by),
+                    KeyK | ArrowUp => Some(-by),
                     _ => None,
                 };
                 match focus {
                     Focus::Tree => {
                         let tree = &mut state.tree;
                         let row = if is_first || is_last {
-                            tree.edge(is_last)
+                            count.map_or_else(|| tree.edge(is_last), |n| tree.line(n))
                         } else if let Some(n) = delta {
                             tree.relative(scene, n)
                         } else if matches!(key, PageUp | PageDown) {
                             tree.relative(
                                 scene,
-                                tree.page as isize * if key == PageDown { 1 } else { -1 },
+                                (tree.page as isize).saturating_mul(if key == PageDown {
+                                    by
+                                } else {
+                                    -by
+                                }),
                             )
                         } else if matches!(key, KeyH | KeyL | ArrowLeft | ArrowRight) {
                             let Some(id) = self.selected_id() else {
@@ -1090,20 +1143,22 @@ impl Editor {
                     Focus::Assets => {
                         let g = &mut state.gallery;
                         if is_first || is_last {
-                            g.choose(if is_first { 0 } else { usize::MAX });
+                            g.choose(count.map_or(if is_first { 0 } else { usize::MAX }, |n| {
+                                n.saturating_sub(1)
+                            }));
                             return Ok(handle);
                         }
                         if let Some(n) = delta {
-                            g.step(n * g.columns as isize);
+                            g.step(n.saturating_mul(g.columns as isize));
                             return Ok(handle);
                         }
                         match key {
                             KeyH | ArrowLeft => {
-                                g.step(-1);
+                                g.step(-by);
                                 return Ok(handle);
                             }
                             KeyL | ArrowRight => {
-                                g.step(1);
+                                g.step(by);
                                 return Ok(handle);
                             }
                             Enter | NumpadEnter => {
@@ -1116,7 +1171,11 @@ impl Editor {
                     Focus::Inspector if state.world.is_some() => {
                         let world = state.world.as_mut().unwrap();
                         if is_first || is_last {
-                            world.step(if is_first { isize::MIN } else { isize::MAX });
+                            world.step(
+                                count.map_or(if is_first { isize::MIN } else { isize::MAX }, |n| {
+                                    n.saturating_sub(1) as isize - world.cursor as isize
+                                }),
+                            );
                             return Ok(handle);
                         }
                         if let Some(delta) = delta {
@@ -1126,9 +1185,9 @@ impl Editor {
                         match key {
                             KeyH | KeyL | ArrowRight | ArrowLeft => {
                                 world.step(if matches!(key, KeyH | ArrowLeft) {
-                                    -1
+                                    -by
                                 } else {
-                                    1
+                                    by
                                 });
                                 return Ok(handle);
                             }
@@ -1141,7 +1200,11 @@ impl Editor {
                     Focus::Inspector => {
                         let ins = &mut state.inspector;
                         if is_first || is_last {
-                            ins.step(if is_first { isize::MIN } else { isize::MAX });
+                            ins.step(
+                                count.map_or(if is_first { isize::MIN } else { isize::MAX }, |n| {
+                                    n.saturating_sub(1) as isize - ins.cursor as isize
+                                }),
+                            );
                             return Ok(handle);
                         }
                         if let Some(n) = delta {
@@ -1150,11 +1213,11 @@ impl Editor {
                         }
                         match key {
                             KeyH => {
-                                ins.step(-1);
+                                ins.step(-by);
                                 return Ok(handle);
                             }
                             KeyL => {
-                                ins.step(1);
+                                ins.step(by);
                                 return Ok(handle);
                             }
                             KeyI => Action::Prompt(Prompt::Value(ins.cursor)),
@@ -1209,6 +1272,7 @@ impl Editor {
         let Some(p) = self.cursor else {
             return Ok(None);
         };
+        self.studio.state.cancel_motion();
         if self.playing() {
             return Ok(match self.studio.action(p) {
                 Some(Action::Play) => Some(Request::Play),

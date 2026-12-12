@@ -15,6 +15,7 @@ mod inspector;
 mod layout;
 mod material;
 mod menu;
+mod motions;
 mod thumbnail;
 mod tree;
 #[cfg(test)]
@@ -115,6 +116,7 @@ struct Input {
     cursor: usize,
 }
 
+const STATUS: u8 = 1 << 5;
 const POPUP: u8 = 1 << 6;
 const INSPECTOR: u8 = 1 << 3;
 
@@ -143,6 +145,7 @@ struct State {
     input: Option<Input>,
     line: command::Line,
     chord: Option<KeyCode>,
+    count: Option<usize>,
     preview: Option<Id>,
     quality: Option<TraceRate>,
     // None in Edit, Some(paused) during an in-window playtest.
@@ -307,7 +310,7 @@ impl Editor {
         self.studio.state.dirty = true;
         self.studio.state.hover = None;
         self.studio.state.resize = None;
-        self.studio.state.chord = None;
+        self.studio.state.cancel_motion();
         self.invalidate_handles();
         self.status(None);
     }
@@ -358,7 +361,7 @@ impl Editor {
     pub fn focus_viewport(&mut self) {
         self.studio.state.focus = Focus::Viewport;
         self.studio.state.dirty = true;
-        self.studio.state.chord = None;
+        self.studio.state.cancel_motion();
         self.end_camera_preview();
         self.status(None);
     }
@@ -480,7 +483,7 @@ impl Editor {
                     }
                 });
             }
-            if regions & (1 << 5) != 0 {
+            if regions & STATUS != 0 {
                 docks[5].paint(layout.status, s, fonts, hover, |ui| {
                     chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
                 });

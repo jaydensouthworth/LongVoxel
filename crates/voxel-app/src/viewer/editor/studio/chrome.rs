@@ -450,7 +450,18 @@ pub(super) fn status(
         None
     };
     let count = group.len();
-    let content = if state.menu.is_some() {
+    let counted = state.count.map(|n| {
+        if state.chord == Some(KeyCode::KeyG) {
+            format!("{n}g   g  Jump to item {n}")
+        } else {
+            format!("{n}   j k  Move   G  Jump to item {n}   Esc  Cancel")
+        }
+    });
+    let content = if let Some(msg) = counted.as_deref() {
+        msg
+    } else if state.chord == Some(KeyCode::KeyZ) {
+        "z  a  Toggle   o c  Open or close   R M  All   t z b  Top, middle or bottom"
+    } else if state.menu.is_some() {
         "h l  Menu    j k  Move    Enter  Run    Esc  Close"
     } else if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"

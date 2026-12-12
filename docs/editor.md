@@ -43,6 +43,12 @@ The component reader still validates saved values.
 
 ## Selecting branches
 
+Counts apply to the visible list. **3j** moves down three rows, **4G** or
+**4gg** jumps to the fourth item. In the hierarchy **:23** selects row 23,
+**za** toggles a branch, **zo** opens it and **zc** closes it. **zR** and
+**zM** open or close all branches. **zt**, **zz** and **zb** scroll the
+active item to the top, middle or bottom wherever possible.
+
 In the hierarchy press **v** to start a range, move with **j k** and
 press **v** again to finish. **Shift** + click extends a range, **Ctrl** +
 click toggles membership, **Ctrl+A** selects every row in the current

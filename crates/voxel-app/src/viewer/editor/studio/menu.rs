@@ -471,7 +471,7 @@ impl Editor {
     pub(super) fn show_menu(&mut self, tab: Tab, point: Option<[f64; 2]>) {
         self.studio.state.menu = Some(self.build_menu(tab, point));
         self.studio.state.hover = None;
-        self.studio.state.chord = None;
+        self.studio.state.cancel_motion();
         self.studio.state.dirty = true;
         self.status(None);
     }

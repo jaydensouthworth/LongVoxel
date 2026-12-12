@@ -1115,3 +1115,55 @@ fn menus_share_commands_hit_before_docks_and_leave_outside_clicks_unused() -> Re
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn counts_target_visible_rows_survive_shift_and_do_one_selection() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut scene = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut editor = Editor::default();
+    let e = &mut editor;
+    let s = &mut scene;
+    e.toggle(true);
+    e.mount(s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1750,
+            height: 850,
+        },
+        1.,
+    );
+    let [a, b, c] = ["first", "second", "third"].map(|n| s.id(n).unwrap());
+    keys(e, s, &[KeyH, Digit3, ShiftLeft])?;
+    send(e, s, KeyG, None, Mods::SHIFT)?;
+    assert_eq!(e.selected_id(), Some(a));
+    keys(e, s, &[KeyV, Digit2, KeyJ, KeyV])?;
+    assert_eq!(e.selection_ids(), [a, b, c]);
+    keys(e, s, &[Escape, Digit3, KeyG, KeyG])?;
+    assert_eq!(e.selected_id(), Some(a));
+    keys(e, s, &[KeyZ, ShiftLeft])?;
+    send(e, s, KeyR, None, Mods::SHIFT)?;
+    keys(e, s, &[KeyJ])?;
+    assert_ne!(e.selected_id(), Some(b), "expected a prefab member");
+    keys(e, s, &[KeyZ])?;
+    send(e, s, KeyM, None, Mods::SHIFT)?;
+    assert_eq!(e.selected_id(), Some(a));
+    keys(e, s, &[Numpad2, KeyJ, Digit9, Escape])?;
+    assert_eq!(e.selected_id(), Some(c));
+    assert_eq!(e.studio.state.focus, Focus::Tree);
+    ex(e, s, "4")?;
+    assert_eq!(e.selected_id(), Some(b));
+    keys(e, s, &[KeyC, Home, Digit2, KeyL])?;
+    assert_eq!(e.studio.state.inspector.cursor, 2);
+    keys(e, s, &[KeyA, Home, Digit2, KeyL])?;
+    assert_eq!(e.studio.state.gallery.selected, 2);
+    keys(e, s, &[Digit2, KeyG, KeyG])?;
+    assert_eq!(e.studio.state.gallery.selected, 1);
+    keys(e, s, &[Slash])?;
+    send(e, s, Digit3, Some("3"), Mods::empty())?;
+    assert_eq!(e.studio.state.gallery.query, "3");
+    Ok(())
+}
