@@ -15,6 +15,7 @@ pub(super) const PHASES: usize = 16;
 // See shaders/crowd.glsl for matching addressing and orientation.
 const WORDS: usize = 4 + SIDE * SIDE;
 const VIEWS: usize = AZIMUTHS * ELEVATIONS * PHASES;
+pub(super) const PALETTE_OFFSET: usize = VIEWS * WORDS;
 
 #[derive(Clone, Copy)]
 struct Basis {
@@ -176,7 +177,20 @@ mod tests {
             rotation: Quat::IDENTITY,
             translation: Vec3::new(-0.0625, 0., -0.0625),
         }; SAMPLES];
-        let m = Model::bake(&[([2; 3], &grid)], &poses)?;
+        let mut m = Model::bake(&[([2; 3], &grid)], &poses)?;
+        let palette = m.add_palette(&[[1, 139], [5, 239], [255, 49]])?;
+        assert_eq!(palette, 1);
+        assert!(m.add_palette(&[[1, 0]]).is_err());
+        assert_eq!(m.add_palette(&[[1, 7]])?, 2);
+        for (data, expected) in m.atlas[PALETTE_OFFSET..]
+            .chunks_exact(64)
+            .zip([[0, 139, 239, 49], [0, 7, 5, 255]])
+        {
+            assert_eq!(
+                [0, 1, 5, 255].map(|j| (data[j / 4] >> ((j % 4) * 8)) as u8),
+                expected
+            );
+        }
         for (a, b, axis, positive) in [
             (0, 4, 0, true),
             (8, 4, 0, false),
@@ -204,18 +218,27 @@ mod tests {
         let models = [m];
         let mut view = frame.begin(&models, cam, [2560, 1440])?;
         for x in [-1., 1., 250.] {
-            view.push(
+            view.push_with_palette(
                 0,
                 Instance {
                     at: cam.pos + DVec3::new(x, 0., 0.01),
                     facing: Vec2::X,
                     phase: 0.,
                     uniform: [0, 0],
-                    selected: false,
+                    selected: true,
                 },
+                Vec2::ZERO,
+                palette,
             );
         }
         let count = frame.counts();
+        for item in frame.batches[0]
+            .geometry
+            .iter()
+            .chain(&frame.batches[0].distant)
+        {
+            assert_eq!(item.style, 1 << 17 | 1 << 16);
+        }
         assert_eq!((count.geometry, count.distant, count.culled), (1, 1, 1));
         assert!((frame.batches[0].geometry[0].position[2] - 0.01).abs() < 1e-7);
         Ok(())

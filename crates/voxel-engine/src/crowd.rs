@@ -109,6 +109,30 @@ impl Model {
         Ok(model)
     }
 
+    /// Install a material variant before calling set_crowd. Each variant
+    /// occupies 256 bytes once on the model, shared by both detail levels.
+    /// Index 0 is the authored appearance. Remaps are simultaneous and
+    /// apply before the instance's optional uniform colour.
+    pub fn add_palette(&mut self, changes: &[[u8; 2]]) -> Result<u16> {
+        let index = self.palettes() + 1;
+        ensure!(index < 1 << 15, "too many crowd palettes");
+        let mut table = std::array::from_fn::<_, 256, _>(|i| i as u8);
+        for &[from, to] in changes {
+            ensure!(from != 0 && to != 0, "crowd palette changes occupancy");
+            table[from as usize] = to;
+        }
+        self.atlas.extend(
+            table
+                .chunks_exact(4)
+                .map(|q| u32::from_le_bytes(q.try_into().unwrap())),
+        );
+        Ok(index)
+    }
+
+    fn palettes(&self) -> u16 {
+        ((self.atlas.len() - atlas::PALETTE_OFFSET) / 64) as u16
+    }
+
     pub(crate) fn buffers(&self) -> [&[u8]; 4] {
         [
             bytemuck::cast_slice(&self.joints),
@@ -285,7 +309,24 @@ impl Collector<'_> {
     /// check in the shader still uses the actual world depth.
     #[inline]
     pub fn push_on_slope(&mut self, model: usize, unit: Instance, gradient: Vec2) {
+        self.push_with_palette(model, unit, gradient, 0)
+    }
+
+    /// Like push_on_slope with a material variant from Model::add_palette.
+    /// A palette must belong to the selected model.
+    #[inline]
+    pub fn push_with_palette(
+        &mut self,
+        model: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+    ) {
         let m = &self.models[model];
+        assert!(
+            palette == 0 || palette <= m.palettes(),
+            "unknown crowd palette"
+        );
         let delta = (unit.at - self.eye).as_vec3a();
         let center = delta + Vec3A::Y * m.center_y;
         let z = self.forward.dot(center);
@@ -306,7 +347,10 @@ impl Collector<'_> {
             position: delta.into(),
             phase: unit.phase,
             facing: unit.facing.to_array(),
-            style: u32::from(src) | u32::from(dst) << 8 | u32::from(unit.selected) << 16,
+            style: u32::from(src)
+                | u32::from(dst) << 8
+                | (u32::from(unit.selected) << 16)
+                | (u32::from(palette) << 17),
             gradient: pack_gradient(gradient),
         });
     }
