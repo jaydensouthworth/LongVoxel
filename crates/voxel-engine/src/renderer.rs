@@ -315,6 +315,7 @@ pub struct TraceRenderer {
     sun_changed: Option<u64>,
     /// Temporal resolve must also respond to changes under a still camera.
     environment_changed: Option<u64>,
+    palette_changed: Option<u64>,
     emissive_materials: bool,
     transparent_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
@@ -943,6 +944,7 @@ impl TraceRenderer {
                 lamp_motion: Default::default(),
                 sun_changed: None,
                 environment_changed: None,
+                palette_changed: None,
                 emissive_materials: false,
                 transparent_materials: false,
                 local_uploaded: [None; 2],
@@ -1078,6 +1080,10 @@ impl TraceRenderer {
                     &[],
                 );
             }
+        }
+        if self.initialized {
+            self.palette_changed = Some(self.frame_index);
+            self.environment_changed = Some(self.frame_index);
         }
         if self.emissive_materials || emissive {
             self.note_world_changed();
@@ -1571,6 +1577,13 @@ impl TraceRenderer {
     fn environment_response(&self, setup: &FrameSetup) -> f32 {
         let Some(at) = self.environment_changed else { return 0.; };
         let interval = 1 << self.trace_mode(setup);
+        // A replaced material table can change radiance discontinuously.
+        // Accept the next visit to each pixel in full, retaining depth
+        // history and the usual ray count. After that the ordinary lighting
+        // response follows residual changes in indirect illumination.
+        if self.palette_changed.is_some_and(|t| self.frame_index - t < interval) {
+            return 1.;
+        }
         // React for at least four visits to every pixel. Match the
         // history weight of a moving view, capped to keep fine detail.
         if self.frame_index - at >= (4 * interval).max(16) { return 0.; }

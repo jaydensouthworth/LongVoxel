@@ -143,8 +143,8 @@ fn mean(bytes: &[u8], x: u32, y: u32, r: u32) -> [f64; 3] {
     sums.map(|s| f64::from(s) / f64::from((2 * r + 1).pow(2)))
 }
 
-fn capture(gpu: &Gpu, r: &mut HeadlessRenderer, tag: &str, lod_bias: f32) -> Result<[[f64; 3]; 3]> {
-    let setup = FrameSetup {
+fn setup(lod_bias: f32) -> FrameSetup {
+    FrameSetup {
         camera: Camera {
             pos: DVec3::new(32., 3., 32.),
             yaw: 0.,
@@ -162,7 +162,11 @@ fn capture(gpu: &Gpu, r: &mut HeadlessRenderer, tag: &str, lod_bias: f32) -> Res
         eye_submerged: false,
         clearance_vox: 0.,
         time_s: 0.,
-    };
+    }
+}
+
+fn capture(gpu: &Gpu, r: &mut HeadlessRenderer, tag: &str, lod_bias: f32) -> Result<[[f64; 3]; 3]> {
+    let setup = setup(lod_bias);
     let mut gpu_ms = Vec::new();
     for frame in 0..192 {
         let passes = r.render(gpu, &setup)?;
@@ -268,5 +272,50 @@ fn visible_reflected_and_incident_emission_respect_an_opaque_shutter() -> Result
         tiny[2][0] < bright[2][0] * 0.15,
         "pinhole receiver {tiny:?}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn stationary_palette_changes_reach_every_pixel_in_one_quarter_rate_cycle() -> Result<()> {
+    let mut scene = room()?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    let mut view = setup(1.);
+    view.checkerboard = true;
+    view.quarter = true;
+    let mut panels = Vec::new();
+    for value in ["0.0", "5.0", "0.0"] {
+        scene.apply(emission(value)?)?;
+        r.inner.set_materials(&mut gpu, scene.materials())?;
+        for frame in 1..=192 {
+            r.render(&gpu, &view)?;
+            if matches!(frame, 4 | 8 | 16 | 32 | 64 | 192) {
+                let rgba = r.read_pixels(&gpu)?;
+                let panel = mean(&rgba, 192, 68, 5)[0];
+                let wall = mean(&rgba, 279, 85, 10)[0];
+                panels.push(panel);
+                eprintln!("emission {value} frame {frame}: direct {panel:.1} reflected {wall:.1}");
+            }
+        }
+    }
+    r.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    let dark = panels[5];
+    let bright = panels[11];
+    assert!(bright - dark > 50.);
+    // Indirect light accumulates over many samples, but direct emission
+    // must update at each pixel's first visit with the new palette.
+    for (i, target) in [(6, bright), (12, dark)] {
+        assert!(
+            (panels[i] - target).abs() < 0.02 * (bright - dark),
+            "{panels:?}"
+        );
+    }
     Ok(())
 }
