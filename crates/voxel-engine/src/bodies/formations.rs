@@ -410,6 +410,12 @@ impl CrowdDraw {
 }
 
 impl BodyRenderer {
+    /// Current instance capacity per frame. When the caller retains the same
+    /// immutable model table, route edits need only the existing frame upload.
+    pub fn crowd_capacity(&self) -> usize {
+        self.crowd.as_ref().map_or(0, |draw| draw.capacity)
+    }
+
     /// Install a shared animation table, reserving two frames of instance
     /// data. Replacement waits for earlier commands before retiring buffers.
     pub fn set_crowd(&mut self, gpu: &mut Gpu, models: &[Model], units: usize) -> Result<()> {

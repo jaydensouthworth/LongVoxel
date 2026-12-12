@@ -1,5 +1,5 @@
+use super::walk::{dimensions, Input};
 use super::{walk::add, Crowd, Group, PathSearch, WalkMap};
-use crate::Scene;
 use anyhow::{ensure, Context, Result};
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use rayon::prelude::*;
@@ -70,7 +70,7 @@ impl Area {
     }
 }
 
-pub(super) fn prepare(scene: &Scene, groups: &mut [(Group, u32)]) -> Result<WalkStats> {
+fn areas(groups: &[(Group, u32)]) -> Vec<Area> {
     let mut areas = Vec::<Area>::new();
     for (i, (group, _)) in groups.iter().enumerate() {
         if !group.source.grounded {
@@ -87,9 +87,20 @@ pub(super) fn prepare(scene: &Scene, groups: &mut [(Group, u32)]) -> Result<Walk
         }
         areas.push(area);
     }
+    areas
+}
+
+pub(super) fn validate(groups: &[(Group, u32)]) -> Result<()> {
+    for area in areas(groups) {
+        dimensions(area.min, area.max)?;
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(input: &Input, groups: &mut [(Group, u32)]) -> Result<WalkStats> {
     let mut stats = WalkStats::default();
-    for mut area in areas {
-        let map = Arc::new(WalkMap::from_scene(scene, area.min, area.max)?);
+    for mut area in areas(groups) {
+        let map = Arc::new(WalkMap::from_input(input, area.min, area.max)?);
         stats.maps += 1;
         stats.cells += map.cells();
         stats.blocked += map.blocked();

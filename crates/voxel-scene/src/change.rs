@@ -677,7 +677,7 @@ impl Scene {
         }
         let effects = costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake);
         let changes = (|| -> Result<_> {
-            if check_pose && costs.contains(&Cost::Rig) {
+            if check_pose && costs.contains(&Cost::Formation) {
                 for &at in &moved {
                     let record = &self.stage.entities[at];
                     if self.stage.in_use[at] && record.parts.get(crate::crowd::Formation::NAME).is_some() {

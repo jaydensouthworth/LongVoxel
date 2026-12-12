@@ -75,7 +75,7 @@ impl Part for Formation {
 
 pub(crate) fn register(reg: &mut Registry) {
     let part = reg.part::<Formation>();
-    part.cost = crate::Cost::Rig;
+    part.cost = crate::Cost::Formation;
     part.refs = Some(|fields, say| {
         if let Ok(f) = fields.to::<Formation>() {
             say(RefTo::Def {
@@ -141,6 +141,7 @@ pub struct Crowd {
     world: Entities,
     groups: Vec<Group>,
     models: std::sync::Arc<[Model]>,
+    generation: std::sync::Arc<()>,
     walk_stats: WalkStats,
     spacing: Vec<spacing::Neighbors>,
     // Reused only for game-supplied collision resolution after separation.
@@ -155,6 +156,7 @@ impl Default for Crowd {
             world,
             groups: vec![],
             models: Default::default(),
+            generation: Default::default(),
             walk_stats: WalkStats::default(),
             spacing: vec![],
             prior: vec![],
@@ -174,20 +176,93 @@ impl Scene {
     }
 
     pub fn crowd_with(&self, mint: &IdMint) -> Result<Crowd> {
-        let SpawnPlan {
+        self.plan_crowd(None)?.run_with(mint)
+    }
+
+    /// Capture the formation descriptions, shared rig inputs, and the
+    /// streaming terrain readers. Pass a previous preview to reuse a loaded
+    /// atlas when only placement or orders have changed. The caller owns
+    /// synchronization with subsequent edits while a plan is in flight.
+    pub fn plan_crowd(&self, previous: Option<&Crowd>) -> Result<CrowdPlan> {
+        let SpawnPlan { groups, sources } = SpawnPlan::from_stage(self.stage(), self.materials())?;
+        let input = if groups.iter().any(|(group, _)| group.source.grounded) {
+            ground::validate(&groups)?;
+            Some(walk::Input::capture(self)?)
+        } else {
+            None
+        };
+        let generation = self.rig_generation.clone();
+        let reusable = previous.filter(|p| {
+            std::sync::Arc::ptr_eq(&p.generation, &generation)
+                && p.models.len() == sources.len()
+                && p.groups.iter().all(|group| {
+                    let (_, (rig, clip)) = &sources[group.model];
+                    &group.source.rig == rig && &group.source.clip == clip
+                })
+        });
+        let models = if let Some(p) = reusable {
+            Models::Shared(p.models.clone())
+        } else {
+            let mut load = Vec::with_capacity(sources.len());
+            for (id, (rig, clip)) in sources {
+                load.push(
+                    self.crowd_source(id, &rig, &clip)
+                        .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
+                );
+            }
+            Models::Build(load)
+        };
+        Ok(CrowdPlan {
+            generation,
+            models,
+            input,
+            groups,
+        })
+    }
+}
+
+enum Models {
+    Shared(std::sync::Arc<[Model]>),
+    Build(Vec<crate::animation::CrowdSource>),
+}
+
+/// Send this to a worker to sample navigable ground, solve all paths and
+/// construct the instance ECS without borrowing the editor or renderer.
+pub struct CrowdPlan {
+    groups: Vec<(Group, u32)>,
+    models: Models,
+    input: Option<walk::Input>,
+    generation: std::sync::Arc<()>,
+}
+impl CrowdPlan {
+    pub fn run(self) -> Result<Crowd> {
+        self.run_with(&IdMint::new())
+    }
+    pub fn run_with(self, mint: &IdMint) -> Result<Crowd> {
+        let Self {
             mut groups,
-            sources,
-        } = SpawnPlan::from_stage(self.stage(), self.materials())?;
-        let mut out = Crowd::default();
-        let mut models = Vec::with_capacity(sources.len());
-        for (id, (rig, clip)) in sources {
-            models.push(
-                self.crowd_model(id, &rig, &clip)
-                    .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
-            );
-        }
-        out.models = models.into();
-        out.walk_stats = ground::prepare(self, &mut groups)?;
+            models,
+            input,
+            generation,
+        } = self;
+        let walk_stats = match input {
+            Some(input) => ground::prepare(&input, &mut groups)?,
+            None => WalkStats::default(),
+        };
+        let models = match models {
+            Models::Shared(models) => models,
+            Models::Build(source) => source
+                .into_iter()
+                .map(|s| s.bake())
+                .collect::<Result<Vec<_>>>()?
+                .into(),
+        };
+        let mut out = Crowd {
+            models,
+            generation,
+            walk_stats,
+            ..Default::default()
+        };
         for (group, count) in groups {
             let index = out.groups.len() as u32;
             for slot in 0..count {
@@ -256,6 +331,7 @@ pub(crate) fn validate_edits(
     materials: &voxel_engine::material::MaterialRegistry,
 ) -> Result<()> {
     let plan = SpawnPlan::from_stage(stage, materials)?;
+    ground::validate(&plan.groups)?;
     let mut rigs = BTreeMap::new();
     for (_, (name, clip)) in plan.sources {
         if !rigs.contains_key(&name) {
@@ -380,6 +456,15 @@ impl Crowd {
     pub fn world_mut(&mut self) -> &mut Entities {
         &mut self.world
     }
+    /// True when a renderer can keep its existing immutable model buffers.
+    pub fn shares_models(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.models, &other.models)
+    }
+
+    pub fn follows_terrain(&self) -> bool {
+        self.walk_stats.maps > 0
+    }
+
     pub fn models(&self) -> &[Model] {
         &self.models
     }

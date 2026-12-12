@@ -323,6 +323,7 @@ impl Editor {
                 self.status(None);
             }
             Command::Save => {
+                self.check_routes("Save")?;
                 let paths = scene.save()?;
                 self.status(Some(if paths.is_empty() {
                     "All changes saved".into()

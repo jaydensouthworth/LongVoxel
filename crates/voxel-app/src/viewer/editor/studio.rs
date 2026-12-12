@@ -132,7 +132,7 @@ const POPUP: u8 = 1 << 6;
 const INSPECTOR: u8 = 1 << 3;
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-pub(in crate::viewer) enum MeshStatus {
+pub(in crate::viewer) enum PreviewStatus {
     #[default]
     Ready,
     Building,
@@ -175,7 +175,8 @@ struct State {
     quality: Option<TraceRate>,
     // None in Edit, Some(paused) during an in-window playtest.
     playing: Option<bool>,
-    mesh: MeshStatus,
+    mesh: PreviewStatus,
+    formation: PreviewStatus,
     resize: Option<Split>,
     dirty: bool,
     modified: bool,
@@ -365,20 +366,42 @@ impl Editor {
                 .is_some_and(timeline::Panel::dragging)
     }
 
-    pub fn mesh_status(&self) -> MeshStatus {
+    pub fn mesh_status(&self) -> PreviewStatus {
         self.studio.state.mesh
     }
 
-    pub fn set_mesh_status(&mut self, status: MeshStatus) {
+    pub fn set_mesh_status(&mut self, status: PreviewStatus) {
         self.studio.state.mesh = status;
         self.studio.state.repaint |= STATUS;
     }
 
+    pub fn formation_status(&self) -> PreviewStatus {
+        self.studio.state.formation
+    }
+
+    pub fn set_formation_status(&mut self, status: PreviewStatus) {
+        self.studio.state.formation = status;
+        self.studio.state.repaint |= STATUS;
+    }
+
+    pub fn check_routes(&self, action: &str) -> Result<()> {
+        match self.formation_status() {
+            PreviewStatus::Ready => Ok(()),
+            PreviewStatus::Building => {
+                anyhow::bail!("Planning routes. Try {action} again when ready")
+            }
+            PreviewStatus::Failed => {
+                anyhow::bail!("Fix the formation or undo the change before {action}")
+            }
+        }
+    }
+
     pub fn can_start_play(&self) -> Result<()> {
+        self.check_routes("Play")?;
         match self.mesh_status() {
-            MeshStatus::Ready => {}
-            MeshStatus::Building => anyhow::bail!("Preparing the mesh preview for Play"),
-            MeshStatus::Failed => anyhow::bail!("Check the mesh preview before Play"),
+            PreviewStatus::Ready => {}
+            PreviewStatus::Building => anyhow::bail!("Preparing the mesh preview for Play"),
+            PreviewStatus::Failed => anyhow::bail!("Check the mesh preview before Play"),
         }
         anyhow::ensure!(
             self.active

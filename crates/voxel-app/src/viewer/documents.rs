@@ -188,7 +188,10 @@ impl App {
             ),
             Action::Reload => Source::File(self.scene.root_file().into()),
             Action::Create { recipe, name } => Source::Create(recipe, name),
-            Action::SaveAs(name) => Source::Copy(self.scene.plan_save_as(&name)?),
+            Action::SaveAs(name) => {
+                self.editor.check_routes("Save As")?;
+                Source::Copy(self.scene.plan_save_as(&name)?)
+            }
             Action::Quit => unreachable!(),
         };
         let work = Load {
@@ -307,6 +310,7 @@ impl App {
         self.last_frame = Instant::now();
         self.speed = 40.;
         editor.status(Some(format!("Opened {}", scene.name())));
+        self.formation_preview.cancel();
         self.editor.adopt_document(gpu, editor);
         scene.drain();
         let previous = std::mem::replace(&mut self.scene, scene);

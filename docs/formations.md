@@ -36,6 +36,23 @@ separate names for groups that should move independently. Omitting the
 name preserves full patrol speed. Individual gameplay orders always use
 the unit's own speed.
 
+## Editing and background previews
+
+Use `scene.plan_crowd(Some(&previous))?` on the editing thread and
+`plan.run()` on a worker. Pass the game's mint to `run_with` if sharing
+an ID namespace. The plan holds the formation orders, rig inputs and
+thread-safe world readers. These readers see live voxel edits. Discard
+results superseded by changes to any of those inputs. A new preview
+owns a new unit ECS. Use `try_sync_instances` for an in-place transform
+when it applies. A patrol edit can keep the old immutable rig atlas.
+`shares_models` plus `BodyRenderer::crowd_capacity` determine whether
+the previous GPU allocation can serve the replacement.
+
+The editor keeps rendering the last complete preview during planning.
+One worker handles each batch of edits, with a single request pending
+for the latest document. Save and Play become available after the
+current routes succeed. An invalid route can be corrected or undone.
+
 ## Gameplay
 
 * Call `scene.crowd_with(&mint)` with the game's ID mint. `scene.crowd()`

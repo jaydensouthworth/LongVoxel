@@ -499,10 +499,15 @@ pub(super) fn status(
         }
     });
     let preview = match state.mesh {
-        super::MeshStatus::Ready => None,
-        super::MeshStatus::Building => Some("compiling mesh"),
-        super::MeshStatus::Failed => Some("mesh error"),
-    };
+        super::PreviewStatus::Ready => None,
+        super::PreviewStatus::Building => Some("compiling mesh"),
+        super::PreviewStatus::Failed => Some("mesh error"),
+    }
+    .or(match state.formation {
+        super::PreviewStatus::Ready => None,
+        super::PreviewStatus::Building => Some("planning routes"),
+        super::PreviewStatus::Failed => Some("route error"),
+    });
     let content = if w <= 1060. && preview.is_some() && notice.is_none() && state.input.is_none() {
         preview.unwrap()
     } else if let Some(msg) = counted.as_deref() {

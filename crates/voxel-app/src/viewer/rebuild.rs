@@ -409,6 +409,8 @@ impl App {
         );
         self.rebuild.take().unwrap().destroy(gpu);
         self.scene.drain();
+        self.formation_preview.cancel();
+        self.editor.set_formation_status(super::editor::PreviewStatus::Ready);
         self.editor.finish_rebuild(&self.scene, inverse, model);
         // Stopping large workers and releasing their CPU worlds can take
         // multiple frame intervals. They no longer own any GPU resources.

@@ -593,6 +593,7 @@ impl Editor {
                 return Ok(self.request_document(scene, Document::Quit, head == "q!"))
             }
             "wq" | "x" => {
+                self.check_routes("Save")?;
                 scene.save()?;
                 return Ok(Request::Document(Document::Quit));
             }

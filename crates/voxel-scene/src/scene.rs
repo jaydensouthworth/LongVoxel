@@ -166,6 +166,7 @@ pub struct Scene {
     pub(crate) stage: Stage,
     pub(crate) spatial: OnceCell<crate::spatial::SpatialIndex>,
     pub(crate) mesh_catalog: crate::mesh::Catalog,
+    pub(crate) rig_generation: Arc<()>,
     pub(crate) inspection_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
@@ -423,6 +424,7 @@ impl Scene {
             inspection_revision: 1,
             spatial: OnceCell::new(),
             mesh_catalog: Default::default(),
+            rig_generation: Arc::new(()),
             entities: made.entities,
             world: made.world,
             sim: made.sim,
@@ -599,7 +601,7 @@ impl Scene {
         // bindings while we can still roll the layer back as one edit.
         let actors = costs.contains(&Cost::Reupload);
         let rigs = costs.contains(&Cost::Rig);
-        if rigs || actors || costs.contains(&Cost::Markers) {
+        if rigs || actors || costs.contains(&Cost::Markers) || costs.contains(&Cost::Formation) {
             if made.entities.try_read::<crate::crowd::Formation>().is_some() {
                 crate::crowd::validate_edits(&stage, &made.materials)?;
             }
@@ -688,6 +690,7 @@ impl Scene {
         self.world = made.world;
         self.sim = made.sim;
         self.roles = made.roles;
+        if rigs || reopen { self.rig_generation = Arc::new(()); }
         if self.materials.gpu_bytes() != made.materials.gpu_bytes() {
             self.materials_version = self.materials_version.wrapping_add(1);
         }

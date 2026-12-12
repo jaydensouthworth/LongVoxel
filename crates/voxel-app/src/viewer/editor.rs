@@ -12,7 +12,7 @@ mod hierarchy;
 mod selection;
 mod studio;
 mod text;
-pub(super) use studio::{MeshStatus, Request};
+pub(super) use studio::{PreviewStatus, Request};
 
 use crate::live::Live;
 use ab_glyph::{point, Font, FontRef, ScaleFont};

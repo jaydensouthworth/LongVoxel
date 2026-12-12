@@ -145,3 +145,74 @@ fn grounded_rig_preview_uses_the_real_animation_and_a_bounded_volume() -> Result
     assert!(s.stack().dirty().is_empty());
     Ok(())
 }
+
+#[test]
+fn route_worker_reuses_unchanged_rigs_and_drops_them_on_a_rig_edit() -> Result<()> {
+    use voxel_scene::{animation::Rig, Cost};
+    let mut s = read("muster")?;
+    let id = s.id("lake.1").unwrap();
+    let initial = s.crowd()?;
+    let mut f = s.typed::<Formation>(id).unwrap().clone();
+    f.patrol = vec![[12., 0., 9.], [12., 0., -6.]];
+    s.apply(edit("lake.1", &f)?)?;
+    let costs = s.drain();
+    assert!(costs.contains(&Cost::Formation));
+    assert!(!costs.contains(&Cost::Rig));
+    let plan = s.plan_crowd(Some(&initial))?;
+    let moved = std::thread::spawn(move || plan.run()).join().unwrap()?;
+    assert_eq!(moved.len(), initial.len());
+    assert!(moved.shares_models(&initial));
+    let mut rig = s.rig("worker")?;
+    rig.parts[0].at[1] += 0.125;
+    s.apply(Change::SetPart {
+        target: Target::Def(Rig::NAME.into(), "worker".into()),
+        kind: Rig::NAME.into(),
+        fields: Some(Fields::of(&rig)?),
+    })?;
+    assert!(s.drain().contains(&Cost::Rig));
+    let fresh = s.plan_crowd(Some(&moved))?.run()?;
+    assert!(!fresh.shares_models(&moved));
+    f.grounded = true;
+    f.patrol = vec![[10_000., 0., 10_000.]];
+    reject(&mut s, edit("lake.1", &f)?, "walk map");
+    assert!(!s.typed::<Formation>(id).unwrap().grounded);
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU timing of worker dispatch and full versus reused rig rebuilds"]
+fn measure_formation_edits() -> Result<()> {
+    use std::time::Instant;
+    let mut s = read("muster64")?;
+    let initial = s.crowd()?;
+    assert_eq!(initial.len(), 65536);
+    let id = s.id("lake.1").unwrap();
+    let mut f = s.typed::<Formation>(id).unwrap().clone();
+    let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..40 {
+        f.patrol = vec![[12., 0., i as f64 * 0.5 + 0.5]];
+        let change = edit("lake.1", &f)?;
+        let a = Instant::now();
+        s.apply(change)?;
+        let b = Instant::now();
+        let plan = s.plan_crowd(Some(&initial))?;
+        let c = Instant::now();
+        let fast = plan.run()?;
+        let d = Instant::now();
+        let full = s.crowd()?;
+        let e = Instant::now();
+        assert_eq!(fast.len(), full.len());
+        assert!(fast.shares_models(&initial));
+        for (slot, t) in samples.iter_mut().zip([b - a, c - b, d - c, e - d]) {
+            slot.push(t);
+        }
+    }
+    for (name, mut ts) in ["apply", "capture", "reuse", "rebake"]
+        .into_iter()
+        .zip(samples)
+    {
+        ts.sort_unstable();
+        eprintln!("{name} p50={:?} p95={:?} max={:?}", ts[20], ts[38], ts[39]);
+    }
+    Ok(())
+}

@@ -93,6 +93,9 @@ pub enum Cost {
     Reupload,
     /// An animation rig or the geometry of one of its bones changed.
     Rig,
+    /// A formation's slots, transform, playback or route changed.
+    /// The referenced rig and materials can still be shared.
+    Formation,
     /// A triangle mesh definition changed.
     Mesh,
     /// The clouds are worked out again, between two frames: for a cloud

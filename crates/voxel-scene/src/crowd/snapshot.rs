@@ -99,6 +99,7 @@ impl Crowd {
         let mut other = Self {
             groups: self.groups.clone(),
             models: self.models.clone(),
+            generation: self.generation.clone(),
             walk_stats: self.walk_stats,
             ..Default::default()
         };

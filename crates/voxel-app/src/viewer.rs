@@ -13,6 +13,7 @@ mod playtest;
 mod navigation;
 mod rebuild;
 mod mesh_preview;
+mod formation_preview;
 use latency::LatencySample;
 mod tour;
 use input::{control_labels, restored_press, Control, GameplayInput};
@@ -253,6 +254,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         modifiers: ModifiersState::default(),
         locked: false,
         editor: editor::Editor::default(),
+        formation_preview: Default::default(),
         deferred_input: Default::default(),
         speed: 40.0,
         last_frame: Instant::now(),
@@ -353,6 +355,7 @@ struct App {
     modifiers: ModifiersState,
     locked: bool,
     editor: editor::Editor,
+    formation_preview: formation_preview::Queue,
     deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
     last_frame: Instant,
@@ -919,6 +922,7 @@ impl App {
             }
         }
         self.poll_mesh_preview();
+        self.poll_formation_preview();
         let slot = (self.frame_idx % FRAMES_IN_FLIGHT as u64) as usize;
         let t_begin = Instant::now();
         let frame = &self.frames[slot];
@@ -1283,7 +1287,7 @@ impl App {
                 }
             }
         }
-        if self.editor.mesh_status() == editor::MeshStatus::Ready {
+        if self.editor.mesh_status() == editor::PreviewStatus::Ready {
             self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
         }
         if live.animation.formations.any() {
@@ -1915,7 +1919,7 @@ impl App {
             self.editor.invalidate_handles();
             let costs = self.scene.drain();
             if let Some(live) = &mut self.live {
-                let preparing = self.editor.mesh_status() == editor::MeshStatus::Building;
+                let preparing = self.editor.mesh_status() == editor::PreviewStatus::Building;
                 let capacity = if preparing { usize::MAX } else { self.swap.as_ref().map_or(usize::MAX, |s| s.bodies.joint_capacity()) };
                 if costs.contains(&voxel_scene::Cost::Mesh)
                     || (costs.contains(&voxel_scene::Cost::Reupload)
@@ -1929,10 +1933,10 @@ impl App {
                         let waiting = first && (!empty || self.scene.defs("mesh").next().is_some())
                             && !swap.bodies.prepare_meshes(gpu)?;
                         if waiting && !empty {
-                            self.editor.set_mesh_status(editor::MeshStatus::Building);
+                            self.editor.set_mesh_status(editor::PreviewStatus::Building);
                         } else {
                             swap.bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
-                            self.editor.set_mesh_status(editor::MeshStatus::Ready);
+                            self.editor.set_mesh_status(editor::PreviewStatus::Ready);
                         }
                     }
                     live.animation.poses.clear();
@@ -1944,14 +1948,21 @@ impl App {
                     let renderer = self.gpu.as_ref().zip(self.swap.as_mut().map(|s| &mut s.bodies));
                     live.refresh_actors(&self.scene, renderer)?;
                 }
-                if costs.contains(&voxel_scene::Cost::Rig)
-                    || ((costs.contains(&voxel_scene::Cost::Sim) || costs.contains(&voxel_scene::Cost::Reupload))
-                        && !live.animation.formations.units.try_sync_instances(&self.scene)?) {
-                    let units = self.scene.crowd()?;
-                    if let Some((gpu, swap)) = self.gpu.as_mut().zip(self.swap.as_mut()) {
-                        swap.bodies.set_crowd(gpu, units.models(), units.len())?;
+                let units = &mut live.animation.formations.units;
+                let pending = self.editor.formation_status() != editor::PreviewStatus::Ready;
+                if formation_preview::needs_plan(&self.scene, units, &costs, pending)? {
+                    if self.editor.docked() {
+                        self.formation_preview.request();
+                        self.editor.set_formation_status(editor::PreviewStatus::Building);
+                    } else {
+                        let next = self.scene.plan_crowd(Some(units))?.run()?;
+                        if let Some((gpu, swap)) = self.gpu.as_mut().zip(self.swap.as_mut()) {
+                            if !next.shares_models(units) || next.len() > swap.bodies.crowd_capacity() {
+                                swap.bodies.set_crowd(gpu, next.models(), next.len())?;
+                            }
+                        }
+                        live.animation.formations = crate::animation::Formations::new(next);
                     }
-                    live.animation.formations = crate::animation::Formations::new(units);
                 }
                 if costs.contains(&voxel_scene::Cost::Markers) {
                     live.animation.actors.sync_markers(&self.scene)?;

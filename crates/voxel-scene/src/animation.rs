@@ -430,8 +430,8 @@ impl Scene {
 
     /// Sample a formation's shared rig through the regular animator. This
     /// keeps pivots, grounding, key interpolation and imported grids identical.
-    pub(crate) fn crowd_model(&self, id: Id, rig: &str, clip: &str) -> Result<voxel_engine::crowd::Model> {
-        use voxel_engine::crowd::{Model, Pose, MAX_PARTS, SAMPLES};
+    pub(crate) fn crowd_source(&self, id: Id, rig: &str, clip: &str) -> Result<CrowdSource> {
+        use voxel_engine::crowd::MAX_PARTS;
         let actor = Animated {
             rig: rig.into(),
             clip: clip.into(),
@@ -444,7 +444,20 @@ impl Scene {
         ensure!(data.bones.len() <= MAX_PARTS, "too many parts in formation rig {rig:?}");
         let duration = data.clips[clip].duration;
         source.actors[0].looping = Some(true);
-        let mut poses = Vec::with_capacity(SAMPLES * data.bones.len());
+        Ok(CrowdSource { source, duration })
+    }
+}
+
+/// The expensive pose atlas can be built after releasing the scene borrow.
+pub(crate) struct CrowdSource {
+    source: Animations,
+    duration: f64,
+}
+impl CrowdSource {
+    pub(crate) fn bake(self) -> Result<voxel_engine::crowd::Model> {
+        use voxel_engine::crowd::{Model, Pose, SAMPLES};
+        let CrowdSource { source, duration } = self;
+        let mut poses = Vec::with_capacity(SAMPLES * source.rigs[0].bones.len());
         let mut pieces = Vec::new();
         for sample in 0..SAMPLES {
             source.pose(duration * sample as f64 / SAMPLES as f64, &mut pieces)?;

@@ -48,17 +48,40 @@ pub struct Surface {
     pub gradient: Vec2,
 }
 
+/// Long-running terrain sampling needs only these thread-safe readers.
+/// The owner checks the scene/voxel revision before publishing a result.
+pub(super) struct Input {
+    terrain: std::sync::Arc<dyn crate::Terrain>,
+    voxels: std::sync::Arc<dyn voxel_engine::source::VoxelSource + Send + Sync>,
+    phases: [Phase; 256],
+}
+
+impl Input {
+    pub(super) fn capture(scene: &Scene) -> Result<Self> {
+        Ok(Self {
+            terrain: scene
+                .terrain()?
+                .context("grounded formations require a terrain height source")?,
+            voxels: scene.streaming_voxels()?,
+            phases: *scene.character_world()?.0.phases(),
+        })
+    }
+}
+
 impl WalkMap {
     /// Build a bounded local map in absolute XZ metres. A terrain source
     /// supplies candidate floor heights. The live composed layer supplies
     /// support and clearance, including trunks, rock, edits and placements.
     /// Materials use the same solid, liquid and permeable phases as physics.
     pub fn from_scene(scene: &Scene, min: DVec2, max: DVec2) -> Result<Self> {
-        let terrain = scene
-            .terrain()?
-            .context("grounded formations require a terrain height source")?;
-        let voxels = scene.streaming_voxels()?;
-        let phases = *scene.character_world()?.0.phases();
+        Self::from_input(&Input::capture(scene)?, min, max)
+    }
+    pub(super) fn from_input(input: &Input, min: DVec2, max: DVec2) -> Result<Self> {
+        let Input {
+            terrain,
+            voxels,
+            phases,
+        } = input;
         let (origin, w, h) = dimensions(min, max)?;
         let mut samples = vec![Sample::default(); w * h];
         // One metre of XZ per batch. The four half-metre cells share
@@ -307,7 +330,7 @@ impl WalkMap {
     }
 }
 
-fn dimensions(min: DVec2, max: DVec2) -> Result<(DVec2, usize, usize)> {
+pub(super) fn dimensions(min: DVec2, max: DVec2) -> Result<(DVec2, usize, usize)> {
     ensure!(
         min.is_finite()
             && max.is_finite()

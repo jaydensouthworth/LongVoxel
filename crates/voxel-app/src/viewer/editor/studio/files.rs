@@ -224,6 +224,7 @@ impl Editor {
                 Control::Close => self.close_files(),
                 Control::Save | Control::Discard => {
                     if op == Control::Save {
+                        self.check_routes("Save")?;
                         scene.save()?;
                     }
                     self.close_files();

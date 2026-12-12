@@ -99,6 +99,12 @@ the whole patrol as a single scene change. **Esc** cancels the active
 drag or numeric field, then the route. **F5** runs the scene from
 the game's spawn camera after applying.
 
+Large formations stay visible while the status line shows **planning routes**.
+Keep editing or undo during that time. The last complete preview gives
+way to the new one when it is ready. Save and Play wait for a valid
+route. If the ground cannot fit the formation, move it, change its
+size or waypoints, or undo.
+
 ## Animation timeline
 
 Open `voxel --edit --scene walker`, type `:select worker`, then press **F8**
