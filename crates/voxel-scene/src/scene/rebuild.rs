@@ -180,9 +180,9 @@ impl RebuildPlan {
             );
             slot.inherit(&original, revision);
             slot.store = original.store;
-            if old.gpu_bytes() != scene.materials.gpu_bytes() {
-                slot.needs_write();
-            }
+            // Stored material references are names. Remapping the in-memory
+            // bytes or changing the palette leaves that content unchanged,
+            // including its saved identity and brush undo history.
             layers.push((edits, slot.ground, slot.standing));
         }
         let near = Near::make(

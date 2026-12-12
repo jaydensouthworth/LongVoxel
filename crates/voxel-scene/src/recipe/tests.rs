@@ -387,3 +387,75 @@ fn undo_and_redo_recognize_the_written_rows_and_voxels_across_rebuilds() -> Resu
     assert_eq!(open()?.voxels()?.voxel(other), clay);
     Ok(())
 }
+
+#[test]
+fn palette_edits_keep_painted_voxels_history_and_stable_slots() -> Result<()> {
+    use crate::{kinds::Look, Cost};
+    let root = Scratch::new()?;
+    let reg = Registry::core();
+    let file = root.0.create_scene(&reg, "core:flat", "Palette")?;
+    let open = || Scene::read(&file, &reg, &Default::default());
+    let mut scene = open()?;
+    let install = |s: &mut Scene, c| s.plan_world_change(c)?.run()?.install(s).map(|r| r.0);
+    let name = "signal red";
+    let base = scene.new_material(Some("clay"))?;
+    assert_ne!(base.id, scene.material("clay").unwrap());
+    for bad in ["", "  ", " air", "clay", "air", "x\ny"] {
+        assert!(scene.define_material(bad, &base).is_err());
+    }
+    let change = scene.define_material(name, &base)?;
+    let undo_add = install(&mut scene, change)?;
+    assert_eq!(scene.material_definition(name)?, base);
+    assert!(scene.define_material("stale copy", &base).is_err());
+    assert!(scene.material_change(name, &base).is_err());
+    let mut def = base.clone();
+    def.emission = f32::NAN;
+    assert!(scene.material_change(name, &def).is_err());
+    def.emission = 2.25;
+    let (change, cost) = scene.material_change(name, &def)?;
+    assert_eq!(cost, Cost::Reupload);
+    scene.drain();
+    let undo_glow = scene.apply(change)?;
+    assert_eq!(scene.drain(), vec![Cost::Reupload]);
+    let point = [482, 32, -57];
+    let undo_paint = scene.apply(Change::Voxels {
+        layer: "edits".into(),
+        material: name.into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+    })?;
+    def.look = Look::Hard {
+        albedo: [1., 0.01, 0.02],
+        vary: 0.16,
+        drift: 0.08,
+    };
+    let (change, cost) = scene.material_change(name, &def)?;
+    assert_eq!(cost, Cost::World);
+    let undo_color = install(&mut scene, change)?;
+    scene.save()?;
+    for s in [&scene, &open()?] {
+        assert_eq!(s.material_definition(name)?, def);
+        assert_eq!(s.voxels()?.voxel(point), base.id);
+        assert!(!s.has_unsaved_changes());
+    }
+    let redo_color = install(&mut scene, undo_color)?;
+    assert!(scene.has_unsaved_changes());
+    // Removing a referenced material must fail without changing the scene.
+    assert!(scene.plan_world_change(undo_add.clone())?.run().is_err());
+    let redo_paint = scene.apply(undo_paint)?;
+    let redo_glow = scene.apply(undo_glow)?;
+    let redo_add = install(&mut scene, undo_add)?;
+    assert_eq!(scene.material(name), None);
+    assert_eq!(scene.voxels()?.voxel(point), 0);
+    assert!(scene.has_unsaved_changes());
+    install(&mut scene, redo_add)?;
+    scene.apply(redo_glow)?;
+    scene.apply(redo_paint)?;
+    install(&mut scene, redo_color)?;
+    assert!(!scene.has_unsaved_changes());
+    assert_eq!(scene.material_definition(name)?, def);
+    assert_eq!(scene.voxels()?.voxel(point), base.id);
+    Ok(())
+}

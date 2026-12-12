@@ -44,6 +44,7 @@ pub mod place;
 pub mod package;
 pub mod project;
 mod recipe;
+mod palette;
 pub use recipe::{GeneratorParameters, SceneRecipe};
 pub mod graphics;
 pub mod game;
