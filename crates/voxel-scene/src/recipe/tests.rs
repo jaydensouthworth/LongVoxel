@@ -92,6 +92,11 @@ fn generated_surface_and_authored_voxels_rebuild_undo_and_reopen_independently()
     assert!(scene.generator_change("depth_m", "0.5").is_err());
     assert!(scene.generator_change("height", "4.5").is_err());
     assert!(scene.generator_change("top_m", "true").is_err());
+    for (field, value) in [("top_m", "NaN"), ("depth_m", "inf"), ("top_m", "1.0e30")] {
+        let invalid = scene.generator_change(field, value)?;
+        assert!(scene.apply(invalid).is_err());
+        assert!(!scene.has_unsaved_changes());
+    }
     scene.apply(Change::Voxels {
         layer: "edits".into(),
         material: "clay".into(),
@@ -298,5 +303,87 @@ fn array_rules_keep_models_and_restore_implicit_parameters_on_undo() -> Result<(
     s.plan_world_change(undo)?.run()?.install(&mut s)?;
     assert_eq!(rule(&s)?.fields, original.fields);
     assert_eq!(s.stage().defs_of::<LayerDef>()?[1].1, before);
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_recognize_the_written_rows_and_voxels_across_rebuilds() -> Result<()> {
+    let root = Scratch::new()?;
+    let reg = Registry::core();
+    let file = root.0.create_scene(&reg, "core:flat", "Work")?;
+    let open = || Scene::read(&file, &reg, &Default::default());
+    let mut s = open()?;
+    let point = [0, 4, 0];
+    let rename = |name: &str| Change::Rename {
+        id: IdText("sun".into()),
+        name: name.into(),
+    };
+    let stroke = Change::Voxels {
+        layer: "edits".into(),
+        material: "clay".into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+    };
+    let both = Change::Group(vec![rename("Star"), stroke.clone()]);
+    let original = fs::read(&file)?;
+    let undo = s.apply(both.clone())?;
+    assert!(s.has_unsaved_changes());
+    let redo = s.apply(undo)?;
+    assert!(!s.has_unsaved_changes());
+    assert!(s.save()?.is_empty());
+    assert_eq!(fs::read(&file)?, original);
+    let undo = s.apply(redo)?;
+    assert!(s.has_unsaved_changes());
+    s.save()?;
+    let redo = s.apply(undo)?;
+    assert!(s.has_unsaved_changes());
+    let undo = s.apply(redo)?;
+    assert!(!s.has_unsaved_changes());
+    assert!(s.save()?.is_empty());
+    let generator = s.generator_change("top_m", "-10.0")?;
+    let (back, _) = s.plan_world_change(generator)?.run()?.install(&mut s)?;
+    assert!(s.has_unsaved_changes());
+    s.plan_world_change(back)?.run()?.install(&mut s)?;
+    assert!(!s.has_unsaved_changes());
+    let redo = s.apply(undo)?;
+    assert!(s.has_unsaved_changes());
+    s.apply(redo)?;
+    assert!(!s.has_unsaved_changes());
+
+    let stale = s.apply(rename("Renamed"))?;
+    let remove = s.apply(Change::Rename {
+        id: IdText("view".into()),
+        name: "A second edit".into(),
+    })?;
+    s.apply(stale)?;
+    assert!(s.has_unsaved_changes());
+    assert!(!s.save()?.is_empty());
+    assert_eq!(
+        open()?.stage().entity("view").unwrap().name,
+        "A second edit"
+    );
+    s.apply(remove)?;
+    s.save()?;
+
+    // An external writer between brush and undo cannot be hidden by
+    // taking the same number of steps back through the history.
+    let other = [100, 30, -17];
+    let clay = s.material("clay").unwrap();
+    let brush = s.apply(stroke)?;
+    s.edit_layer("edits")?.edit(|layer| {
+        layer.fill(
+            Shape::Box {
+                lo: other,
+                hi: other,
+            },
+            clay,
+        )
+    });
+    s.apply(brush)?;
+    assert!(s.has_unsaved_changes());
+    s.save()?;
+    assert_eq!(open()?.voxels()?.voxel(other), clay);
     Ok(())
 }

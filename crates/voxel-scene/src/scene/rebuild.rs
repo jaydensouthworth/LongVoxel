@@ -167,7 +167,7 @@ impl RebuildPlan {
             .zip(self.origin.source.authored_layers())
             .enumerate()
         {
-            let (revision, saved, _) = self.origin.edits[i];
+            let (revision, _, _) = self.origin.edits[i];
             ensure!(
                 source.revision() == revision,
                 "terrain changed before the rebuild"
@@ -178,13 +178,11 @@ impl RebuildPlan {
                 source.revision() == revision,
                 "terrain changed during the rebuild"
             );
+            slot.inherit(&original, revision);
             slot.store = original.store;
-            slot.saved_revision =
-                if saved == Some(revision) && old.gpu_bytes() == scene.materials.gpu_bytes() {
-                    Some(0)
-                } else {
-                    None
-                };
+            if old.gpu_bytes() != scene.materials.gpu_bytes() {
+                slot.needs_write();
+            }
             layers.push((edits, slot.ground, slot.standing));
         }
         let near = Near::make(

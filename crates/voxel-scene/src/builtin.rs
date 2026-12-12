@@ -80,10 +80,7 @@ struct Flat {
 
 fn flat(ask: &FlatAsk, tree: &Tree, build: &Build) -> Result<Ground> {
     ensure!(!ask.surface.is_empty(), "core:flat: no surface material is named");
-    ensure!(ask.top_m.is_finite() && ask.depth_m.is_finite() && ask.depth_m >= 0.,
-        "core:flat: use a finite height and a non-negative finite depth");
-    ensure!(ask.top_m.abs() + ask.depth_m < i64::MAX as f64 * tree.voxel_m * 0.5,
-        "core:flat: height or depth exceeds the signed voxel range");
+    ensure!(ask.depth_m >= 0.0, "core:flat: a surface {} m deep", ask.depth_m);
     let surface = build.material(&ask.surface)?;
     let under = if ask.under.is_empty() { surface } else { build.material(&ask.under)? };
     // (to whole voxels of this tree, so that the two trees of one world

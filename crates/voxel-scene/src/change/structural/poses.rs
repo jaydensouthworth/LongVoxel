@@ -145,6 +145,7 @@ impl Scene {
         self.publish_motion(motion, None);
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         Ok(Some(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows: saved,

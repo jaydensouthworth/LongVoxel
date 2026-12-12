@@ -45,6 +45,7 @@ use std::collections::{BTreeSet, HashMap};
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;
+pub(crate) mod revision;
 pub use entities::{ReparentMode, SelectionTransform};
 mod structural;
 use voxel_ecs::id::Id;
@@ -123,6 +124,7 @@ enum Was {
 /// stood among the rows about it, or - none - that it was not there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Restore {
+    edge: revision::Edge,
     session: Option<u64>,
     layer: usize,
     rows: Vec<(Slot, Option<(usize, Was)>)>,
@@ -190,7 +192,7 @@ impl Restore {
                 rows_between(was.get(kind).unwrap_or(&none), is.get(kind).unwrap_or(&none), slot, Was::Fields, &mut rows);
             }
         }
-        Restore { session, layer, rows, component: None }
+        Restore { session, layer, rows, component: None, edge: Default::default() }
     }
 }
 
@@ -261,6 +263,19 @@ impl Scene {
             }
             _ => self.stack.target(),
         };
+        let edge = match &change {
+            Change::Restore(r) => r.edge,
+            _ => Default::default(),
+        };
+        let mut inverse = self.apply_rows(change, layer)?;
+        if let Change::Restore(r) = &mut inverse {
+            let written = r.rows.iter().any(|(s, _)| !matches!(s, Slot::Live(_)));
+            r.edge = self.stack.finish_edit(layer, edge, written);
+        }
+        Ok(inverse)
+    }
+
+    fn apply_rows(&mut self, change: Change, layer: usize) -> Result<Change> {
         if let Some(done) = self.apply_component(&change, layer)? { return Ok(done); }
         if let Some(done) = self.apply_structure(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);

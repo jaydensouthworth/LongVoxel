@@ -88,6 +88,7 @@ struct Slot {
     made: bool,
     /// Changed since it was read or written.
     dirty: bool,
+    versions: crate::change::revision::Versions,
     /// A layer that says where it is. While it is not resident, the layer
     /// kept for it is its header and no rows.
     place: Option<Place>,
@@ -353,7 +354,7 @@ impl Stack {
             }
         };
         self.layers.push(shell(path, &head));
-        self.slots.push(Slot { made: false, dirty: false, place: Some(Place { head, file: path.to_path_buf(), resident: false, key }) });
+        self.slots.push(Slot { made: false, dirty: false, versions: Default::default(), place: Some(Place { head, file: path.to_path_buf(), resident: false, key }) });
         Ok(None)
     }
 
@@ -445,7 +446,7 @@ impl Stack {
             open.pop();
         }
         self.layers.push(layer);
-        self.slots.push(Slot { made, dirty: false, place: None });
+        self.slots.push(Slot { made, dirty: false, versions: Default::default(), place: None });
         Ok(())
     }
 
@@ -491,6 +492,7 @@ impl Stack {
         ensure!(layer.layers.is_empty(), "{}: a place has no layers under it", place.file.display());
         let head = PlaceHead::of(&layer, hash_of(text.as_bytes()))?;
         if head != place.head {
+            slot.versions = Default::default();
             // (its file is not the one its header was read from when the
             // scene was opened: the header is read again with the rows,
             // and whether its ids are still its own is for the stage)
@@ -582,6 +584,14 @@ impl Stack {
         Ok(&mut self.layers[i])
     }
 
+    /// Called once per committed row transaction, never during rollback.
+    pub(crate) fn finish_edit(&mut self, layer: usize, edge: crate::change::revision::Edge, changed: bool) -> crate::change::revision::Edge {
+        let slot = &mut self.slots[layer];
+        let inverse = if changed { slot.versions.apply(edge) } else { Default::default() };
+        slot.dirty = slot.versions.changed();
+        inverse
+    }
+
     pub(crate) fn has_unsaved_changes(&self) -> bool {
         self.slots.iter().any(|slot| slot.dirty)
     }
@@ -608,6 +618,7 @@ impl Stack {
         let text = layer.text(Some(reg));
         crate::write::write_file(&layer.path, &text)?;
         slot.dirty = false;
+        slot.versions.write();
         if let Some(place) = &mut slot.place {
             // (its header is the index's to keep as the file now is)
             place.head = PlaceHead::of(layer, hash_of(text.as_bytes()))?;

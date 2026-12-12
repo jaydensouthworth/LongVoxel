@@ -125,6 +125,7 @@ impl Scene {
         }
         ensure!(!rows.is_empty(), "no template overrides in this layer");
         Ok(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows,
@@ -168,6 +169,7 @@ impl Scene {
             ));
         }
         Ok(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows,

@@ -356,6 +356,8 @@ pub(crate) struct Rule {
     pub make: Box<dyn Fn(&RawValue, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>> + Send + Sync>,
 }
 
+type GeneratorCheck = dyn Fn(&RawValue, &crate::kinds::WorldDef) -> Result<()> + Send + Sync;
+
 type LayerMaker = dyn Fn(&RawValue, &Build, &std::path::Path) -> Result<MadeLayer> + Send + Sync;
 
 /// (It can be copied: an opened scene keeps the one it was read with,
@@ -374,6 +376,7 @@ pub struct Registry {
     pub(crate) aliases: BTreeMap<&'static str, &'static str>,
     pub(crate) recipes: BTreeMap<&'static str, crate::SceneRecipe>,
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
+    pub(crate) generator_checks: BTreeMap<&'static str, Arc<GeneratorCheck>>,
     pub(crate) model_makers: BTreeMap<&'static str, Arc<ModelMaker>>,
     pub(crate) rules: BTreeMap<&'static str, Arc<Rule>>,
     pub(crate) makers: BTreeMap<&'static str, Arc<LayerMaker>>,
@@ -524,6 +527,7 @@ impl Registry {
     /// what a `layer` row's `with` is read as, and what the cached
     /// world's key is taken of, defaults filled in (`key.rs`).
     pub fn generator<P: Serialize + DeserializeOwned + 'static>(&mut self, kind: &'static str, f: fn(&P, &Tree, &Build) -> Result<Ground>) {
+        self.generator_checks.remove(kind);
         self.generators.insert(
             kind,
             Arc::new(Generator {
@@ -532,6 +536,19 @@ impl Registry {
                 make: Box::new(move |with, tree, build| f(&read::<P>(kind, with)?, tree, build)),
             }),
         );
+    }
+
+    /// Optional inexpensive validation when composing a scene, before
+    /// loading trees or dispatching a rebuild. Register after generator().
+    /// Input validation need not change the sampling code's fingerprint.
+    pub fn validate_generator<P: DeserializeOwned + 'static>(
+        &mut self,
+        kind: &'static str,
+        check: fn(&P, &crate::kinds::WorldDef) -> Result<()>,
+    ) {
+        self.generator_checks.insert(kind, Arc::new(move |with, world| {
+            check(&read::<P>(kind, with)?, world)
+        }));
     }
 
     /// A maker of models: one, or a set whose members it names in an

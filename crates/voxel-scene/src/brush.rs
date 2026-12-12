@@ -9,6 +9,7 @@ use voxel_engine::place::VoxelBox;
 /// and the store identity prevents applying the inverse to a different layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoxelRestore {
+    edge: crate::change::revision::Edge,
     layer: String,
     store: PathBuf,
     patch: EditPatch,
@@ -38,7 +39,13 @@ impl Scene {
             .edit_store_path(&name)
             .expect("layer was resolved")
             .to_owned();
-        let mut patch = match change {
+        let edge = match &change {
+            Change::RestoreVoxels(saved) => saved.edge,
+            _ => Default::default(),
+        };
+        // Read the starting revision under the source write lock, before
+        // Edited::edit publishes the next one. Never swallow a racing edit.
+        let (mut patch, previous) = match change {
             Change::Voxels { material, .. } => {
                 let mat = self
                     .materials()
@@ -47,7 +54,7 @@ impl Scene {
                 source.edit(|l| {
                     let was = l.capture(shape)?;
                     l.fill(shape, mat);
-                    Ok::<_, anyhow::Error>(was)
+                    Ok::<_, anyhow::Error>((was, source.revision()))
                 })?
             }
             Change::RestoreVoxels(mut saved) => {
@@ -64,10 +71,12 @@ impl Scene {
                 for mat in saved.patch.materials_mut() {
                     *mat = mapping[usize::from(*mat)];
                 }
-                source.edit(|l| l.try_restore(&saved.patch))?
+                source.edit(|l| l.try_restore(&saved.patch).map(|p| (p, source.revision())))?
             }
             _ => unreachable!(),
         };
+        let edge = self.stores.iter_mut().find(|slot| slot.name == name)
+            .expect("layer was resolved").brushed(previous, edge);
         let mut used = [false; 256];
         for mat in patch.materials_mut() {
             used[usize::from(*mat)] = true;
@@ -84,6 +93,7 @@ impl Scene {
         self.placement_boxes.push(VoxelBox { lo, hi });
         self.touched.insert(Cost::Boxes);
         Ok(Change::RestoreVoxels(VoxelRestore {
+            edge,
             layer: name,
             store: path,
             patch,

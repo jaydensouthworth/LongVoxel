@@ -95,6 +95,7 @@ impl Scene {
         let Some(rows) = rows else { return Ok(None) };
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         Ok(Some(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows,
@@ -507,6 +508,7 @@ impl Scene {
         };
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         Ok(Some(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows,

@@ -149,7 +149,7 @@ impl std::ops::DerefMut for SceneStack {
 }
 
 pub struct Scene {
-    stores: Vec<StoredLayer>,
+    pub(crate) stores: Vec<StoredLayer>,
     clean_edit_budget: usize,
     /// Unsaved edits belonging to a layer removed from the stack. An undo
     /// can reattach them, and an explicit Save can write them to that layer.
@@ -467,6 +467,9 @@ impl Scene {
         }
         let materials = stage.materials(stack.built.materials.as_ref())?;
         let (_, kind, generator_with) = stage.generator()?;
+        if let Some(check) = reg.generator_checks.get(kind.as_str()) {
+            check(&generator_with, &world)?;
+        }
         // (both are there: the stage was hashed with them)
         let generator = reg.generators.get(kind.as_str()).context("an unregistered generator")?.clone();
 
@@ -619,13 +622,13 @@ impl Scene {
                         slot.store = self.stores[i].store.clone();
                         let source = old.voxels.authored_layers().nth(i).unwrap();
                         source.read(|layer| {
-                            if self.stores[i].saved_revision != Some(source.revision()) { slot.saved_revision = None; }
+                            slot.inherit(&self.stores[i], source.revision());
                             crate::edit_store::remap(layer, &self.materials, &made.materials)
                         })?
                     }
                     None => if let Some(saved) = self.detached_edits.get(slot.store.path()) {
                         slot.store = saved.store.clone();
-                        slot.saved_revision = None;
+                        slot.needs_write();
                         crate::edit_store::remap(&saved.edits, &saved.materials, &made.materials)?
                     } else { slot.store.load(&made.materials, self.clean_edit_budget)? },
                 };
@@ -1021,7 +1024,7 @@ impl Scene {
                 // Compression and I/O run after releasing the streaming source.
                 written.extend(slot.store.save(shapes, regions, stamp, &self.materials, changed_only)?);
                 if let Some(g) = slot.store.generation(stamp) { source.mark_archive_saved(revision, g); }
-                slot.saved_revision = Some(revision);
+                slot.wrote(revision);
             }
         }
         while let Some(mut entry) = self.detached_edits.first_entry() {

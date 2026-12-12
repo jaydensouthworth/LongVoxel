@@ -286,9 +286,51 @@ pub(crate) struct StoredLayer {
     pub ground: bool,
     pub standing: bool,
     pub saved_revision: Option<u64>,
+    observed: u64,
+    versions: crate::change::revision::Versions,
 }
 
 impl StoredLayer {
+    // Direct users of the shared Edited source need not go through Scene.
+    // A skipped revision breaks the history chain, even if the next change
+    // is an otherwise valid inverse of an earlier brush.
+    fn observe(&mut self, revision: u64) {
+        if revision != self.observed {
+            self.versions.invalidate();
+            self.observed = revision;
+        }
+    }
+
+    pub fn wrote(&mut self, revision: u64) {
+        self.observe(revision);
+        self.versions.write();
+        self.saved_revision = Some(revision);
+    }
+
+    pub fn brushed(&mut self, previous: u64, edge: crate::change::revision::Edge) -> crate::change::revision::Edge {
+        self.observe(previous);
+        let inverse = self.versions.apply(edge);
+        self.observed = previous.wrapping_add(1);
+        self.saved_revision = if self.versions.changed() { None } else { Some(self.observed) };
+        inverse
+    }
+
+    // After a rebuild an equivalent new source starts its cache revision
+    // at zero. Carry across the content identities, including unsaved work.
+    pub fn inherit(&mut self, old: &Self, revision: u64) {
+        self.versions = old.versions;
+        self.observed = old.observed;
+        self.observe(revision);
+        self.observed = 0;
+        self.saved_revision = (old.saved_revision == Some(revision)).then_some(0);
+    }
+
+    pub fn needs_write(&mut self) {
+        self.saved_revision = None;
+        self.versions = Default::default();
+        self.versions.invalidate();
+    }
+
     pub fn open(stack: &crate::Stack, stage: &crate::Stage) -> Result<Vec<Self>> {
         use crate::kinds::{LayerDef, LayerIs};
         let mut result = Vec::new();
@@ -317,6 +359,8 @@ impl StoredLayer {
                     ground,
                     standing,
                     saved_revision: Some(0),
+                    observed: 0,
+                    versions: Default::default(),
                 });
             }
         }
@@ -336,6 +380,8 @@ impl StoredLayer {
                 ground: false,
                 standing: false,
                 saved_revision: Some(0),
+                observed: 0,
+                versions: Default::default(),
             });
         }
         Ok(result)

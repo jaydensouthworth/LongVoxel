@@ -211,6 +211,17 @@ impl VoxelSource for Empty {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
+    reg.validate_generator::<crate::builtin::FlatAsk>("core:flat", |ask, world| {
+        ensure!(
+            ask.top_m.is_finite() && ask.depth_m.is_finite() && ask.depth_m >= 0.,
+            "core:flat requires a finite height and a non-negative finite depth"
+        );
+        ensure!(
+            ask.top_m.abs() + ask.depth_m < i64::MAX as f64 * world.voxel_m * 0.5,
+            "core:flat height or depth exceeds the signed voxel range"
+        );
+        Ok(())
+    });
     reg.generator::<()>("core:empty", |_, _, _| {
         Ok(Ground {
             source: Arc::new(Empty),

@@ -315,6 +315,7 @@ impl Scene {
             .filter_map(|(old, new)| (old != new).then_some(old))
             .collect();
         Ok(Some(Change::Restore(Restore {
+            edge: Default::default(),
             session: self.stack.session_id(),
             layer,
             rows,
