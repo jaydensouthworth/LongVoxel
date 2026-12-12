@@ -65,6 +65,79 @@ pub fn limit_grade(dims: [usize; 2], samples: &mut [f32], rise: f32) -> Result<(
     Ok(())
 }
 
+/// Lower over-steep slopes with a spatially varying grade. Each entry
+/// of `rise` gives the permitted vertical change per horizontal cell.
+/// Useful for rock types of different hardness and recently incised
+/// river banks. Unlike a path constrained to eight directions, an
+/// upwind discretisation of |grad h| = rise lets a cut spread at any
+/// angle. Heights are a ceiling throughout, so a channel never fills.
+///
+/// One cycle sweeps all four quadrants. A few cycles suffice for local
+/// cuts. Cost is O(cycles * w * h), with early exit at a fixed point.
+/// With strongly varying grades distant cuts can take longer to settle.
+pub fn relax_grade(
+    dims: [usize; 2],
+    samples: &mut [f32],
+    rise: &[f32],
+    cycles: usize,
+) -> Result<()> {
+    check(dims, samples)?;
+    ensure!(
+        rise.len() == samples.len() && rise.iter().all(|v| v.is_finite() && *v > 0.),
+        "invalid grade field"
+    );
+    let [w, h] = dims;
+    for _ in 0..cycles {
+        let mut changed = false;
+        for (rev_x, rev_z) in [(false, false), (true, false), (true, true), (false, true)] {
+            for j in 0..h {
+                let z = if rev_z { h - 1 - j } else { j };
+                for k in 0..w {
+                    let x = if rev_x { w - 1 - k } else { k };
+                    let i = z * w + x;
+                    let mut a = samples[i];
+                    let mut b = a;
+                    if x > 0 {
+                        a = a.min(samples[i - 1]);
+                    }
+                    if x + 1 < w {
+                        a = a.min(samples[i + 1]);
+                    }
+                    if z > 0 {
+                        b = b.min(samples[i - w]);
+                    }
+                    if z + 1 < h {
+                        b = b.min(samples[i + w]);
+                    }
+                    let low = a.min(b);
+                    let c = rise[i];
+                    if samples[i] - low <= c * std::f32::consts::FRAC_1_SQRT_2 {
+                        continue;
+                    }
+                    // Squared one-sided differences sum to c². A neighbour
+                    // above the candidate surface contributes nothing.
+                    let d = (a - b).abs();
+                    let gain = if d >= c {
+                        c
+                    } else {
+                        let t = d / c;
+                        0.5 * c * (t + (2. - t * t).sqrt())
+                    };
+                    let v = low + gain;
+                    if v < samples[i] {
+                        samples[i] = v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Separable mean over a cropped rectangular window. O(w*h), including
 /// for bounded radii. Accumulate in f64 to avoid drift on long scan lines.
 pub fn smooth(dims: [usize; 2], samples: &mut [f32], radius: [usize; 2]) -> Result<()> {
@@ -138,6 +211,31 @@ mod tests {
                 assert!((grid[z * w + x] - expected).abs() < 1e-4);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grade_field_spreads_a_round_cut_and_respects_softer_material() -> Result<()> {
+        let n = 73;
+        let mut h = vec![1000.; n * n];
+        h[n * n / 2] = -10.;
+        relax_grade([n, n], &mut h, &vec![1.; n * n], 2)?;
+        for z in 0..n {
+            for x in 0..n {
+                let d = (x.abs_diff(n / 2) as f32).hypot(z.abs_diff(n / 2) as f32);
+                let actual = h[z * n + x] + 10.;
+                assert!(
+                    actual >= d - 1e-4 && actual <= d + 1.5,
+                    "at {x} {z} {d} vs {actual}"
+                );
+                assert_eq!(actual, h[(n - 1 - z) * n + n - 1 - x] + 10.);
+            }
+        }
+        let mut river = [40., 10., 2., -3., 900.];
+        relax_grade([1, 5], &mut river, &[2., 1., 4., 1., 14.], 1)?;
+        assert_eq!(river, [4., 2., 1., -3., 11.]);
+        assert!(relax_grade([1, 5], &mut river, &[1.; 4], 1).is_err());
+        assert!(relax_grade([1, 5], &mut river, &[0.; 5], 1).is_err());
         Ok(())
     }
 
