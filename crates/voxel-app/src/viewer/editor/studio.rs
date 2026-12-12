@@ -146,6 +146,7 @@ enum Action {
     Settings,
     Quality,
     Solo,
+    Wide,
     Play,
     Pause,
     Step,

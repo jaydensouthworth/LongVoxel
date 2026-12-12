@@ -47,6 +47,7 @@ pub(super) struct Session {
     timeline: Option<timeline::Panel>,
     world: Option<world::World>,
     solo: bool,
+    wide: bool,
 }
 
 impl State {
@@ -69,6 +70,7 @@ impl State {
             timeline: self.timeline.take(),
             detail,
             solo: self.sizes.solo,
+            wide: std::mem::take(&mut self.sizes.wide),
         }));
         self.focus = if self.monitor().is_some() {
             Focus::Assets
@@ -95,6 +97,7 @@ impl State {
                 old.focus
             };
             self.sizes.solo = old.solo;
+            self.sizes.wide = old.wide;
         }
     }
 }

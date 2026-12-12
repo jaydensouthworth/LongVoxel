@@ -159,6 +159,19 @@ impl Library {
         let w = ui.w;
         ui.pane(focused, "^4", Icon::Folder, "project", 127.);
         let mut x = 126.;
+        if w > 490. {
+            ui.small_button(
+                x + 14.,
+                20.,
+                if state.sizes.wide {
+                    Icon::Restore
+                } else {
+                    Icon::Expand
+                },
+                Action::Wide,
+            );
+            x += 34.;
+        }
         if w > 384. {
             button(ui, x, 20., 83., "assets P", Control::Local, MUTED, false);
             x += 89.;

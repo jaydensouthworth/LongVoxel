@@ -550,6 +550,10 @@ impl Editor {
             }
             Action::Prompt(p) => self.prompt(p, "")?,
             Action::Clear(p) => self.filter_dock(p, ""),
+            Action::Wide => {
+                self.focus_dock(Focus::Assets);
+                self.studio.state.sizes.wide ^= true;
+            }
             Action::Solo => {
                 self.focus_dock(Focus::Viewport);
                 self.studio.state.sizes.solo ^= true;
@@ -1063,6 +1067,7 @@ impl Editor {
                 return Ok(Request::Handled);
             }
             "settings" => Action::Settings,
+            "wide" => Action::Wide,
             "layout" => {
                 self.studio.state.sizes = Sizes::default();
                 Action::Focus(Focus::Viewport)
@@ -1376,6 +1381,7 @@ impl Editor {
             Digit3 if mods.control_key() => Action::Focus(Focus::Inspector),
             Digit4 if mods.control_key() => Action::Focus(Focus::Assets),
             KeyO if mods.control_key() => Action::Files(files::Control::Open),
+            KeyO if plain && chord == Some(KeyW) => Action::Wide,
             KeyO if plain => Action::World,
             Escape if self.studio.state.world.is_some() && focus == Focus::Inspector => {
                 Action::CloseWorld

@@ -148,6 +148,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "Project order   match name type folder size latest uses",
         "S",
     ),
+    ("wide", "Toggle the full-width bottom dock", "^W o"),
     ("layout", "Restore the default pane sizes", ""),
 ];
 

@@ -374,6 +374,11 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         118.,
     );
     let mut x = 123.;
+    if w > 472. {
+        let icon = if state.sizes.wide { Icon::Restore } else { Icon::Expand };
+        ui.small_button(x + 14., 20., icon, Action::Wide);
+        x += 34.;
+    }
     if w > 389. {
         let hot = ui.target(
             x,

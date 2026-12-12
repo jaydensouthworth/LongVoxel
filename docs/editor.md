@@ -312,6 +312,11 @@ starts a project-wide search. The command `:project t:scene` shows all
 scenes. **Ctrl+Shift+F** still aligns a selected camera. The scene view
 remains live and the inspector stays available.
 
+Use **Ctrl+W** then **o**, the expand icon beside the pane name or
+`:wide` for a full-width lower dock. Drag its top edge anywhere across
+the window. Toggling back restores the original height. Play uses the
+regular dock and Stop restores the previous layout, selection and filter.
+
 The library scans the project's `assets/` and configured scene folders on a
 worker. It merges referenced files outside those folders, skips links
 during directory traversal, and includes unsaved definitions and unloaded

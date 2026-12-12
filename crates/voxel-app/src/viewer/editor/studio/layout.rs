@@ -9,6 +9,8 @@ pub(super) struct Sizes {
     pub inspector: Option<f64>,
     pub assets: Option<f64>,
     pub solo: bool,
+    pub wide: bool,
+    pub wide_height: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +68,14 @@ impl Layout {
                 .clamp(270., (width * 0.42).max(270.)))
             .min((w - left).saturating_sub(1) / 2)
         };
+        let wide = sizes.wide && !sizes.solo;
         let bottom = if sizes.solo || (height < 525. && focus != Focus::Assets) {
             0
+        } else if wide {
+            // Widen the lower workspace without covering the scene or the
+            // side panes. Preserve its saved height independently.
+            let wanted = sizes.wide_height.unwrap_or(height * 0.52);
+            px(wanted.clamp(172., (height * 0.62).max(172.))).min(room.saturating_sub(1) * 2 / 3)
         } else {
             let default = (height * 0.235).clamp(172., 335.);
             px(sizes
@@ -78,6 +86,7 @@ impl Layout {
         };
 
         let center = w - left - right;
+        let sides = h - title - status - if wide { bottom } else { 0 };
         let rect = |x, y, w, h| Rect {
             x: x as i32,
             y: y as i32,
@@ -88,11 +97,16 @@ impl Layout {
             scale,
             size,
             title: rect(0, 0, w, title),
-            tree: rect(0, title, left, h - title - status),
-            inspector: rect(w - right, title, right, h - title - status),
+            tree: rect(0, title, left, sides),
+            inspector: rect(w - right, title, right, sides),
             tools: rect(left, title, center, tools),
             viewport: rect(left, title + tools, center, room - bottom),
-            assets: rect(left, h - bottom - status, center, bottom),
+            assets: rect(
+                if wide { 0 } else { left },
+                h - bottom - status,
+                if wide { w } else { center },
+                bottom,
+            ),
             status: rect(0, h - status, w, status),
         }
     }
@@ -114,16 +128,19 @@ impl Layout {
         if y < self.title.end().1 as f64 || y >= self.status.y as f64 {
             return None;
         }
-        if self.tree.w > 0 && at(x, self.viewport.x) {
-            Some(Split::Tree)
-        } else if self.inspector.w > 0 && at(x, self.inspector.x) {
-            Some(Split::Inspector)
-        } else if self.assets.h > 0
-            && x >= self.viewport.x as f64
-            && x < self.inspector.x as f64
+        if self.assets.h > 0
+            && x >= self.assets.x as f64
+            && x < self.assets.end().0 as f64
             && at(y, self.assets.y)
         {
             Some(Split::Assets)
+        } else if self.tree.w > 0 && y < self.tree.end().1 as f64 && at(x, self.viewport.x) {
+            Some(Split::Tree)
+        } else if self.inspector.w > 0
+            && y < self.inspector.end().1 as f64
+            && at(x, self.inspector.x)
+        {
+            Some(Split::Inspector)
         } else {
             None
         }
@@ -133,6 +150,9 @@ impl Layout {
         match side {
             Split::Tree => sizes.tree = Some(x / self.scale),
             Split::Inspector => sizes.inspector = Some((self.size[0] as f64 - x) / self.scale),
+            Split::Assets if sizes.wide => {
+                sizes.wide_height = Some((self.status.y as f64 - y) / self.scale)
+            }
             Split::Assets => sizes.assets = Some((self.status.y as f64 - y) / self.scale),
         }
     }
@@ -141,6 +161,36 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_dock_spans_the_window_and_owns_its_whole_divider() {
+        let mut sizes = Sizes {
+            wide: true,
+            assets: Some(180.),
+            ..Default::default()
+        };
+        let layout = Layout::new([1920, 1080], 1., sizes, Focus::Assets);
+        assert_eq!(layout.assets.w, 1920);
+        assert_eq!(layout.assets.x, 0);
+        assert_eq!(layout.tree.end().1, layout.assets.y);
+        for x in [10., layout.viewport.x as f64, 1919.] {
+            assert_eq!(
+                layout.divider([x, layout.assets.y as f64]),
+                Some(Split::Assets)
+            );
+        }
+        assert_eq!(
+            layout.divider([layout.viewport.x as f64, layout.assets.y as f64 + 60.]),
+            None
+        );
+        layout.resize(&mut sizes, Split::Assets, [20., 600.]);
+        assert_eq!(sizes.wide_height, Some(453.));
+        sizes.wide = false;
+        assert_eq!(
+            Layout::new([1920, 1080], 1., sizes, Focus::Assets).assets.h,
+            180
+        );
+    }
+
     #[test]
     fn partitions_the_surface_with_nonempty_viewport_at_any_size() {
         for size in [
@@ -166,7 +216,11 @@ mod tests {
                             tree: Some(1e6),
                             inspector: Some(1e6),
                             assets: Some(1e6),
-                            solo: false,
+                            ..Sizes::default()
+                        },
+                        Sizes {
+                            wide: true,
+                            ..Sizes::default()
                         },
                         Sizes {
                             solo: true,

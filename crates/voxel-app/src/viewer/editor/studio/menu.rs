@@ -447,6 +447,11 @@ impl Editor {
                     A::Solo,
                 )
                 .split = true;
+                m.action(
+                    if s.sizes.wide { "Restore bottom dock" } else { "Widen bottom dock" },
+                    "^W o",
+                    A::Wide,
+                );
                 m.command("Reset layout", ":layout", "layout");
                 m.action("Frame selection", "f", A::Frame).enabled = selected;
                 m.prompt("Look through camera...", ":pilot", "pilot ");

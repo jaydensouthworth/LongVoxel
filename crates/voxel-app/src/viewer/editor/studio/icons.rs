@@ -32,6 +32,7 @@ pub enum Icon {
     Brush,
     Frame,
     Expand,
+    Restore,
     Folder,
     Import,
     Duplicate,
@@ -213,6 +214,12 @@ impl Ui<'_> {
                 p!(1 11,1 14,5 14);
                 p!(11 14,15 14,15 11);
                 ring!(8., 8., 2.3);
+            }
+            Restore => {
+                p!(2 6,6 6,6 2);
+                p!(10 2,10 6,14 6);
+                p!(14 10,10 10,10 14);
+                p!(6 14,6 10,2 10);
             }
             Expand => {
                 p!(2 6,2 2,6 2);
