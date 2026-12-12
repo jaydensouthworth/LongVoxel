@@ -210,3 +210,34 @@ The number of tick exchanges waiting over 100 µs was 11, 6, 5 and 10 in
 table order, with zero seeks. All 65,536 units keep simulating on each
 route. The camera and terrain determine how many are submitted. Nearby
 actors use detailed geometry. The wide views exercise the posed atlas.
+
+### Adaptive detail and fixed half tracing
+
+The governor from `53541cc` can use full and half tracing when affordable.
+Same release settings and 65,536-unit routes as above, 135 seconds for
+the round trip, 40 for each shorter flight. Automatic mode targets 280
+FPS. The renderer counts the actual submitted rates after warmup.
+All four viewers exited 0. The private compositor returned 139 during
+shutdown after the viewers had written the measurements.
+
+| View | Rate | Submitted | Peak detailed | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Round trip | Auto | 65,536 | 0 | 49,146 | 364.04 | 2.525 | 2.9260 | 341.76 | 3.0143 | 0.433% |
+| Slope | Auto | 5,511–46,677 | 2,038 | 16,751 | 418.75 | 2.614 | 3.0188 | 331.26 | 3.1014 | 0.269% |
+| Lighting | Auto | 41,656–65,536 | 0 | 14,214 | 355.31 | 2.761 | 3.2640 | 306.37 | 3.4424 | 0.443% |
+| Wide | Full | 65,453–65,536 | 0 | 8,347 | 208.66 | 4.572 | 4.9955 | 200.18 | 5.0827 | 99.988% |
+
+Tick exchanges waiting over 100 µs numbered 11, 6, 5 and 7 respectively.
+There were no seeks. Quarter/eighth/sixteenth shares were 92.2/7.8/0,
+8.9/91.1/0 and 0/12.0/88.0 percent. The controller is sensitive to
+bursts. A separate run before the FIFO fallback change spent 86.9% of
+the slope at quarter and 54.5% of lighting at eighth, with 315.03 and
+290.88 FPS respectively at the 1% low. The wide auto flight in that run
+reached 333.97 with 99% at quarter.
+
+Fixed rates provide a comparison independent of the governor. With the
+renderer from `684d34a` over 40 seconds, wide at half reached 255.23
+FPS at the 1% low (3.9181 ms, worst four seconds 4.2773 ms), slope at
+half reached 216.84 (4.6117 ms), and lighting at eighth reached 287.26
+(3.4812 ms). More stable detail under load and faster full-rate traversal
+remain open goals.

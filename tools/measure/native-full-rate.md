@@ -681,3 +681,40 @@ p99 was within the control range. Five and six levels took 5.022 and
 5.045 ms median. Changing the order within a tile to full rows or
 columns increased trace median from 3.765–3.791 to 4.094 or 4.211 ms.
 The renderer retains its existing walk and Morton order.
+
+## Detail selection from completed GPU passes
+
+The governor in `53541cc` can increase detail all the way to full. For
+an uncapped flight, the rolling wall p99 still decides whether a rate
+holds. A moving average of schedule, trace and shade time estimates what
+the next step would add. A first trial can happen during startup. Repeated
+failures increase the wait. Reports count actual submitted rates from the
+same warmup boundary as the frame samples. Earlier reports included
+warmup in rate shares.
+
+Alpine results below used the same private 500 Hz compositor, native
+Wayland 2560×1440, six workers, warm world files, 40 m/s, streaming,
+effects and simulation. Each viewer exited successfully. Gamescope
+returned 139 on shutdown after each completed viewer.
+
+| Rate | Seconds | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Eighth | 40 | 18,587 | 464.64 | 2.210 | 2.4864 | 402.19 | 2.5770 | 0.167% |
+| Quarter | 12 | 4,156 | 346.33 | 2.665 | 3.1486 | 317.60 | 3.1761 | 0.505% |
+| Auto | 40 | 15,478 | 386.92 | 2.787 | 3.2534 | 307.37 | 3.3793 | 0.381% |
+| Full | 40 | 6,971 | 174.23 | 6.205 | 6.6993 | 149.27 | 6.7441 | 100.0% |
+
+The automatic flight ran 63.3% at quarter and 36.7% at eighth. A run
+before adding the FIFO fallback ran at quarter throughout and reached
+307.48. With both `--bench-lamp --bench-sun` it reached 296.10 at
+86.8% eighth and 13.2% sixteenth. A 15 s Waystation `--bench-tripod`
+run used full for every measured frame at 490.89. Fixed half on Alpine
+(`684d34a`, 40 s) reached 218.19 at the 1% low.
+
+A separate 60 Hz FIFO check in Waystation exposed a missing output
+refresh during swapchain creation. The viewer now learns that interval
+from stable, GPU-idle frames if needed. Over 26 s after warmup it
+reached full and stayed there for the last 81.0% of frames, with
+9.4% quarter and 9.6% half. Wall p99 remained 16.7685 ms (59.64 FPS)
+under VSync. The pre-fix fallback spent 87.6% of a 22 s run at
+sixteenth with the same display limit.
