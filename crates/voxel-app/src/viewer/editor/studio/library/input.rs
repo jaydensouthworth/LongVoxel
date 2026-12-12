@@ -37,6 +37,9 @@ impl Editor {
             return None;
         }
         let panel = &state.library;
+        if let Some(chooser) = &panel.chooser {
+            return chooser.key(key, mods, first, count, repeat);
+        }
         let n = count.unwrap_or(1).max(1) as isize;
         let page = if panel.view.left {
             panel.side_page
@@ -71,6 +74,7 @@ impl Editor {
             KeyA if mods == Mods::CONTROL => Control::MarkAll,
             KeyV if plain && !panel.view.left => Control::Toggle(panel.view.selected),
             KeyV if mods == Mods::SHIFT && !panel.view.left => Control::Range(panel.view.selected),
+            KeyB if plain => Control::Sets(super::SetOp::Show),
             KeyI if plain => Control::Review,
             Enter | NumpadEnter if mods == Mods::CONTROL => Control::Review,
             Escape if !panel.marks.is_empty() => Control::ClearMarks,
@@ -118,6 +122,7 @@ impl Editor {
             state.library.start(scene, false)?;
             state.timeline = None;
             state.detail = Some(Detail::Library);
+            state.library.chooser = None;
             if op == Search {
                 state.library.navigate(Scope::All, true);
                 self.prompt(Prompt::Project, "")?;
@@ -184,6 +189,8 @@ impl Editor {
                 panel.anchor = Some(panel.view.selected);
             }
             Toggle(_) | Range(_) | MarkAll | ClearMarks => panel.mark_selection(op),
+            Sets(op) => panel.set_control(op)?,
+            FinishName(_) => {}
             Review => panel.review_import(scene)?,
             Batch(op) => panel.batch_control(scene, op)?,
             Pin => panel.mark(true),

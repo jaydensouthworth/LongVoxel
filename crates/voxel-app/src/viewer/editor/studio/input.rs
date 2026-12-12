@@ -99,6 +99,10 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.package_mut()?.output.clone(), true),
             ),
+            Prompt::Collection(op) => (
+                Focus::Assets,
+                Input::new(p, self.studio.state.library.initial_name(op)?, true),
+            ),
             Prompt::Project => {
                 let panel = &self.studio.state.library;
                 let mut input = Input::new(p, panel.query().to_owned(), true);
@@ -189,6 +193,7 @@ impl Editor {
                 }
             }
             Prompt::Project => state.library.search(value),
+            Prompt::Collection(library::NameOp::Filter) => state.library.filter_sets(value),
             Prompt::References => {
                 if let Some(panel) = state.references_mut() {
                     panel.filter(value);
@@ -268,6 +273,9 @@ impl Editor {
                         }
                     }
                     Prompt::Log | Prompt::References | Prompt::Project | Prompt::Fields => {}
+                    Prompt::Collection(op) => {
+                        self.studio.state.library.save_name(op, &input.line.text)?
+                    }
                     Prompt::Output => self
                         .studio
                         .state
@@ -692,6 +700,13 @@ impl Editor {
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "collections" => {
+                self.library_control(scene, library::Control::Open)?;
+                let response =
+                    self.library_control(scene, library::Control::Sets(library::SetOp::Show))?;
+                self.studio.state.library.filter_sets(arg);
+                return Ok(response);
+            }
             "project" => {
                 let result = self.library_control(scene, library::Control::Open)?;
                 if !arg.is_empty() {
@@ -1817,6 +1832,32 @@ impl Editor {
             state.resize = Some(split);
             return Ok(Some(Request::Handled));
         }
+        if let Some(Action::Project(library::Control::FinishName(save))) =
+            self.studio.action(p).cloned()
+        {
+            if self
+                .studio
+                .state
+                .input
+                .as_ref()
+                .is_some_and(|i| matches!(i.prompt, Prompt::Collection(_)))
+            {
+                return self
+                    .edit_input(
+                        scene,
+                        live,
+                        if save {
+                            KeyCode::Enter
+                        } else {
+                            KeyCode::Escape
+                        },
+                        None,
+                        Mods::empty(),
+                    )
+                    .map(Some);
+            }
+        }
+        let state = &mut self.studio.state;
         // A click on Apply or another field accepts the typed value first.
         // Invalid input keeps the draft and the caret in place.
         if state.input.as_ref().is_some_and(|i| {
@@ -1876,7 +1917,10 @@ impl Editor {
             // Commit that search on click. Esc still restores the old one.
             if !matches!(
                 input.prompt,
-                Prompt::Fields | Prompt::Assets | Prompt::Project
+                Prompt::Fields
+                    | Prompt::Assets
+                    | Prompt::Project
+                    | Prompt::Collection(library::NameOp::Filter)
             ) {
                 self.filter_dock(input.prompt, &input.original);
             }

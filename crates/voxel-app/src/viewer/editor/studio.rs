@@ -71,6 +71,7 @@ enum Prompt {
     Fields,
     Assets,
     Project,
+    Collection(library::NameOp),
     References,
     Output,
     Log,

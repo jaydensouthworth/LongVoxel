@@ -3,6 +3,7 @@
 mod batch;
 mod index;
 mod input;
+mod sets;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -14,6 +15,7 @@ use anyhow::{Context, Result};
 pub(super) use batch::BatchOp;
 use index::{Entry, Index, Item, Worker};
 use serde::{Deserialize, Serialize};
+pub(super) use sets::{NameOp, SetOp};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
@@ -35,19 +37,19 @@ impl Bookmarks {
     fn read(path: &Path) -> Result<Self> {
         Ok(ron::from_str(&std::fs::read_to_string(path)?)?)
     }
+}
 
-    fn save(&self, path: &Path) -> Result<()> {
-        let parent = path.parent().context("Missing cache directory")?;
-        std::fs::create_dir_all(parent)?;
-        let buf = ron::to_string(self)?;
-        let tmp = path.with_extension(format!("ron.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, buf)?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(tmp);
-            return Err(err.into());
-        }
-        Ok(())
+fn save_cache(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("Missing cache directory")?;
+    std::fs::create_dir_all(parent)?;
+    let buf = ron::to_string(value)?;
+    let tmp = path.with_extension(format!("ron.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, buf)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err.into());
     }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -57,6 +59,7 @@ pub(super) enum Scope {
     Pinned,
     Recent,
     Marked,
+    Collection(String),
     Imported,
     Folder(String),
 }
@@ -89,6 +92,8 @@ pub(super) enum Control {
     MarkAll,
     ClearMarks,
     Review,
+    Sets(SetOp),
+    FinishName(bool),
     Batch(BatchOp),
     Choose(usize),
     Enter,
@@ -118,6 +123,7 @@ pub(super) struct Library {
     anchor: Option<usize>,
     imported: Vec<voxel_scene::assets::Asset>,
     review: Option<batch::Review>,
+    chooser: Option<sets::Chooser>,
     recent: Vec<usize>,
     page: usize,
     side_page: usize,
@@ -198,6 +204,11 @@ impl Library {
                     .filter_map(|&i| index.find(&self.index.rows[i].id()))
                     .collect();
                 self.index = index;
+                if matches!(&self.view.scope, Scope::Collection(name) if !self.index.saved.contains_key(name))
+                {
+                    self.view.scope = Scope::All;
+                }
+                self.rebuild_chooser(None);
                 self.sync_marks();
                 if matches!(&self.view.scope, Scope::Folder(path) if self.index.folder(path) == 0) {
                     self.view.scope = Scope::All;
@@ -228,7 +239,7 @@ impl Library {
     fn persist(&mut self) {
         self.sync_marks();
         if let Some(path) = self.index.preferences.as_ref() {
-            if let Err(e) = self.index.bookmarks.save(path) {
+            if let Err(e) = save_cache(path, &self.index.bookmarks) {
                 self.error = Some(format!("Cannot save project bookmarks / {e}"));
             }
         }
@@ -285,6 +296,9 @@ impl Library {
         if !self.imported.is_empty() {
             self.side.push(Scope::Imported);
         }
+        if matches!(self.view.scope, Scope::Collection(_)) {
+            self.side.push(self.view.scope.clone());
+        }
         if let Some(folder) = self.index.folders.get(self.folder()) {
             if let Some(parent) = folder.parent {
                 self.side.push(self.scope(parent));
@@ -329,7 +343,15 @@ impl Library {
             }
             rank(i).map(|rank| (i, rank))
         };
-        if self.view.scope == Scope::Recent {
+        if let Scope::Collection(name) = &self.view.scope {
+            let rows = self
+                .index
+                .saved
+                .get(name)
+                .map_or(&[][..], sets::Saved::rows);
+            self.ranks
+                .collect(&mut self.result, rows.iter().copied().filter_map(match_one));
+        } else if self.view.scope == Scope::Recent {
             self.ranks.collect(
                 &mut self.result,
                 self.recent.iter().copied().filter_map(match_one),
@@ -359,6 +381,7 @@ impl Library {
     }
 
     pub(super) fn search_project(&mut self, text: &str) {
+        self.chooser = None;
         self.navigate(Scope::All, false);
         self.search(text);
     }
@@ -371,6 +394,9 @@ impl Library {
         if keep_query {
             next.query.clone_from(&self.view.query);
         }
+        self.go(next);
+    }
+    fn go(&mut self, next: Location) {
         if self.view.scope != next.scope || self.view.query != next.query {
             if self.before.len() >= 80 {
                 self.before.remove(0);
@@ -388,7 +414,11 @@ impl Library {
         } else {
             (&mut self.after, &mut self.before)
         };
-        if let Some(view) = from.pop() {
+        if let Some(mut view) = from.pop() {
+            if matches!(&view.scope,Scope::Collection(name) if !self.index.saved.contains_key(name))
+            {
+                view.scope = Scope::All;
+            }
             to.push(std::mem::replace(&mut self.view, view));
             self.populate(None);
         }
@@ -426,7 +456,9 @@ impl Library {
     }
 
     pub(super) fn wheel(&mut self, x: f32, n: isize) {
-        if let Some(review) = &mut self.review {
+        if let Some(chooser) = &mut self.chooser {
+            chooser.step(n);
+        } else if let Some(review) = &mut self.review {
             review.step(n);
         } else {
             self.scroll(x < self.side_width, n)

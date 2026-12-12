@@ -138,6 +138,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "Search the whole project   t:model  path:  is:source",
         "^Shift+P",
     ),
+    ("collections", "Open saved asset sets and live searches", "b"),
     ("layout", "Restore the default pane sizes", ""),
 ];
 

@@ -175,6 +175,8 @@ pub(super) struct Index {
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
     pub bookmarks: Bookmarks,
+    pub saved: BTreeMap<String, super::sets::Saved>,
+    pub saved_error: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -417,6 +419,11 @@ impl Index {
             });
         }
         index.organize();
+        if let Err(err) = index.load_sets() {
+            let warning = format!("Cannot read saved collections / {err:#}");
+            index.saved_error = Some(warning.clone());
+            index.warnings.push(warning);
+        }
         index
     }
 }
@@ -509,6 +516,7 @@ impl Drop for Index {
                 std::mem::take(&mut self.rows),
                 std::mem::take(&mut self.catalog),
                 std::mem::take(&mut self.folders),
+                std::mem::take(&mut self.saved),
             );
             let _ = std::thread::Builder::new()
                 .name("lv-retire-library".into())

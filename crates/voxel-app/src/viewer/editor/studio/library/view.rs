@@ -3,7 +3,7 @@ use super::{BatchOp, Control, Entry, Item, Library, Scope};
 
 const TOP: f32 = 46.;
 
-fn button(
+pub(super) fn button(
     ui: &mut Ui,
     x: f32,
     y: f32,
@@ -63,6 +63,10 @@ impl Library {
         let avail = (h - TOP - 6.).max(18.);
         let page = ((avail / 25.).floor() as usize).max(1);
         self.row_height = (avail / page as f32).min(29.);
+        if let Some(page) = &mut self.chooser {
+            page.page = (((h - TOP - 43.) / 29.).floor() as usize).max(1);
+            page.step(0);
+        }
         if let Some(panel) = &mut self.review {
             panel.page = (((h - TOP - 37.) / 25.).floor() as usize).max(1);
             panel.step(0);
@@ -78,6 +82,9 @@ impl Library {
     }
 
     pub(in crate::viewer::editor::studio) fn draw(&self, ui: &mut Ui, state: &State) {
+        if let Some(page) = &self.chooser {
+            return self.draw_sets(ui, state, page);
+        }
         if let Some(review) = &self.review {
             return review.draw(ui);
         }
@@ -90,6 +97,19 @@ impl Library {
         if w > 384. {
             button(ui, x, 20., 83., "assets P", Control::Local, MUTED, false);
             x += 89.;
+        }
+        if w > 420. {
+            button(
+                ui,
+                x,
+                20.,
+                80.,
+                "saved b",
+                Control::Sets(super::SetOp::Show),
+                BLUE,
+                false,
+            );
+            x += 83.;
         }
         for (enabled, name, op) in [
             (!self.before.is_empty(), "<", Control::Back),
@@ -165,6 +185,7 @@ impl Library {
                 Scope::Pinned => "pinned",
                 Scope::Recent => "recent",
                 Scope::Marked => "marked",
+                Scope::Collection(name) => name.as_str(),
                 Scope::Imported => "last import",
                 Scope::Folder(path) => path.as_str(),
             };
@@ -228,6 +249,10 @@ impl Library {
                 (1, _) => ("pinned", Some(self.pins.len())),
                 (2, _) => ("recent", Some(self.recent.len())),
                 (_, Scope::Marked) => ("marked", Some(self.marks.len())),
+                (_, Scope::Collection(name)) => (
+                    name.as_str(),
+                    self.index.saved.get(name).map(|c| c.rows().len()),
+                ),
                 (_, Scope::Imported) => ("last import", None),
                 (_, _)
                     if self.folder() != 0
@@ -274,9 +299,9 @@ impl Library {
             } else {
                 TEXT
             };
-            if i < 3 || matches!(item, Scope::Marked | Scope::Imported) {
+            if i < 3 || matches!(item, Scope::Marked | Scope::Imported | Scope::Collection(_)) {
                 let icon = match item {
-                    Scope::Marked => Icon::Frame,
+                    Scope::Marked | Scope::Collection(_) => Icon::Frame,
                     Scope::Imported => Icon::Import,
                     _ => [Icon::Layers, Icon::Frame, Icon::Undo][i],
                 };

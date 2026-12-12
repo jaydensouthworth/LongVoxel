@@ -333,6 +333,29 @@ after external changes. Use `:audit` for the dependency report.
 Marks survive folder navigation, new searches and refresh. The **marked**
 collection shows the whole selection. **Esc** clears the marks.
 
+### Collections and saved searches
+
+Press **b** in Project or enter `:collections` to see the saved list. Type
+`:collections winter` to filter by name. **/** filters while the list is
+open. Use **j/k**, **gg**, **G** and **Enter** to open a result. **Esc**
+cancels a pending removal, clears the filter or returns to Project.
+
+- To collect an exact selection, mark items across folders and press **b**
+  then **n**. Give the set a name and press **Enter**. Without marks,
+  **n** collects the current item. To change a set, mark items in Project,
+  open the saved list and use **a** to add or **x** to subtract the marks.
+  The list reports missing members and remembers their paths in case
+  they return.
+- For a list that updates as the project changes, select a folder or
+  search all items, then press **b** followed by **s**. Opening this
+  search runs its query on the current index. For example, save
+  `is:unlinked ext:glb` to see which meshes still need importing.
+- Use **r** to rename a saved entry or **Delete** then **Enter** to
+  remove it. The editor keeps these lists in the project's local cache.
+  Changing a list leaves source files and scene data alone.
+
+### Importing several files
+
 Press **i** or click **review** to inspect new sources. Linked files,
 definitions and missing files are skipped. Move with **j/k**, change the
 voxel fallback material with **h/l**, and drop unwanted entries from the

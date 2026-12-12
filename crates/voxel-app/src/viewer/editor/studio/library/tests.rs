@@ -310,3 +310,72 @@ fn batch_marks_survive_search_and_refresh_then_cancel_group_undo_and_save() -> R
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn saved_sets_are_stable_queries_are_live_and_neither_modifies_the_scene() -> Result<()> {
+    let (root, mut scene, mut editor, _, cam) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    let dir = root.join("assets/Library/Props");
+    std::fs::create_dir_all(&dir)?;
+    for name in ["North.vox", "South.vox", "East.vox"] {
+        std::fs::write(dir.join(name), [0; 8])?;
+    }
+    let project = "project path:Library ext:vox";
+    ex(e, s, project)?;
+    finish(e, s)?;
+    e.paint_docks(s, &cam);
+    keys(e, s, &[KeyV, KeyJ, KeyV, KeyB, KeyN])?;
+    enter(e, s, "Winter kit")?;
+    keys(e, s, &[KeyS])?;
+    enter(e, s, "All props")?;
+    keys(e, s, &[Escape, Escape])?;
+    assert_eq!(e.studio.state.library.index.saved.len(), 2);
+    assert!(e.studio.state.library.marks.is_empty());
+    assert!(!s.has_unsaved_changes());
+    // One member has gone missing. A structurally distinct new prop should
+    // show up only in the saved search when we restart.
+    std::fs::rename(dir.join("East.vox"), dir.join("West.vox"))?;
+    e.studio.state.library = Library::default();
+    ex(e, s, "collections winter")?;
+    finish(e, s)?;
+    e.paint_docks(s, &cam);
+    keys(e, s, &[Enter])?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.view.scope, Scope::Collection("Winter kit".into()));
+    assert_eq!(p.result.len(), 1);
+    assert_eq!(p.selected().unwrap().name, "North.vox");
+    ex(e, s, "collections props")?;
+    keys(e, s, &[Enter])?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.result.len(), 3);
+    assert_eq!(p.query(), "path:Library ext:vox");
+    keys(e, s, &[End, KeyV, KeyB, End, KeyA, KeyR])?;
+    send(e, s, KeyA, None, Mods::CONTROL)?;
+    enter(e, s, "Winter set")?;
+    e.paint_docks(s, &cam);
+    keys(e, s, &[Enter])?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.view.scope, Scope::Collection("Winter set".into()));
+    assert_eq!(p.result.len(), 2);
+    keys(e, s, &[KeyB, KeyX, Enter])?;
+    assert_eq!(e.studio.state.library.result.len(), 1);
+    keys(e, s, &[KeyB, Delete, Escape])?;
+    assert_eq!(e.studio.state.library.index.saved.len(), 2);
+    keys(e, s, &[KeyG, KeyG, KeyI, Space])?;
+    assert_eq!(e.studio.state.library.chooser.as_ref().unwrap().selected, 0);
+    send(e, s, KeyG, None, Mods::SHIFT)?;
+    assert_eq!(e.studio.state.library.chooser.as_ref().unwrap().selected, 1);
+    keys(e, s, &[Delete, Enter])?;
+    assert_eq!(e.studio.state.library.index.saved.len(), 1);
+    ex(e, s, "project")?;
+    assert!(!e.studio.state.library.choosing());
+    // Deleting the collection leaves the source files alone.
+    assert!(dir.join("North.vox").is_file());
+    e.studio.state.library = Library::default();
+    ex(e, s, "collections")?;
+    finish(e, s)?;
+    assert_eq!(e.studio.state.library.index.saved.len(), 1);
+    assert!(!s.has_unsaved_changes());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
