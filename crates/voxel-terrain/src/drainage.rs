@@ -27,6 +27,7 @@ impl Ord for Rim {
 /// Indices are row-major, increasing east then south. Edges drain only
 /// where the caller specifies outlets. Elevations need not be positive.
 pub struct Drainage {
+    width: usize,
     /// Each sample's next downstream index. An outlet points to itself.
     next: Vec<u32>,
     /// Water level at overflow. Equal to the terrain outside a basin.
@@ -70,16 +71,29 @@ impl Drainage {
         );
         let mut next = vec![u32::MAX; n];
         let mut filled = terrain.to_vec();
-        let mut rim = BinaryHeap::new();
+        let mut sources = Vec::new();
         for i in outlets {
             ensure!((i as usize) < n, "outlet outside the height grid");
             if next[i as usize] == i {
                 continue;
             }
             next[i as usize] = i;
-            rim.push(Rim(terrain[i as usize], i));
+            sources.push(i);
         }
-        ensure!(!rim.is_empty(), "a catchment needs at least one outlet");
+        ensure!(!sources.is_empty(), "a catchment needs at least one outlet");
+        // An outlet surrounded by other outlets cannot expand the flood.
+        // On island maps this excludes millions of open-ocean cells from
+        // the heap without changing any coastline's height or tie order.
+        let mut rim: BinaryHeap<_> = sources
+            .into_iter()
+            .filter_map(|i| {
+                let mut active = false;
+                neighbours(i, width, height, |j, _| {
+                    active |= next[j as usize] == u32::MAX
+                });
+                active.then(|| Rim(terrain[i as usize], i))
+            })
+            .collect();
         let mut pit = VecDeque::new();
         while let Some(Rim(level, i)) = pit.pop_front().or_else(|| rim.pop()) {
             neighbours(i, width, height, |j, _| {
@@ -134,6 +148,7 @@ impl Drainage {
         }
         ensure!(order.len() == n, "cyclic drainage");
         Ok(Self {
+            width: width as usize,
             next,
             filled,
             area,
@@ -153,6 +168,33 @@ impl Drainage {
     }
     pub fn order(&self) -> &[u32] {
         &self.order
+    }
+
+    /// Incise a filled height field with one implicit, slope-linear
+    /// stream power step. The local coefficient is erosion rate times
+    /// elapsed time divided by grid spacing. Scale it with catchment area
+    /// to widen the height difference between rivers and minor tributaries.
+    /// Outlets stay fixed. No receiver ends up above its source.
+    pub fn incise(&self, mut strength: impl FnMut(usize, u32) -> f32) -> Result<Vec<f32>> {
+        let mut result = self.filled.clone();
+        for &i in self.order.iter().rev() {
+            let k = i as usize;
+            let Some(j) = self.next(k) else {
+                continue;
+            };
+            let mut f = strength(k, self.area[k]);
+            ensure!(f >= 0. && f.is_finite(), "invalid erosion strength");
+            let width = self.width;
+            if k / width != j / width && k % width != j % width {
+                f *= std::f32::consts::FRAC_1_SQRT_2;
+            }
+            if f > 0. {
+                let down = result[j];
+                let h = result[k];
+                result[k] = (down + (h - down) / (1. + f)).clamp(down, h);
+            }
+        }
+        Ok(result)
     }
 
     /// Trace a watercourse until an outlet or the first join to a more
@@ -227,6 +269,23 @@ mod tests {
         for i in 1..n {
             assert_eq!(edges.contains(&(i as u32)), d.area(i) >= 7);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn submerged_outlets_and_implicit_erosion() -> Result<()> {
+        let flat = Drainage::solve([16, 16], &[0.; 256], 0..256)?;
+        assert!(flat
+            .order()
+            .iter()
+            .all(|&i| flat.next(i as usize).is_none()));
+        let slope = Drainage::solve([5, 1], &[-1., 0., 0., 4., 10.], [0, 1, 2])?;
+        assert_eq!(slope.incise(|_, _| 1.)?, [-1., 0., 0., 2., 6.]);
+        assert_eq!(slope.area(2), 3);
+        assert!(slope.incise(|_, _| f32::NAN).is_err());
+        let d = Drainage::solve([2, 2], &[0., 10., 10., 4.], [0])?;
+        let h = d.incise(|_, _| std::f32::consts::SQRT_2)?;
+        assert!((h[3] - 2.).abs() < 1e-6);
         Ok(())
     }
 
