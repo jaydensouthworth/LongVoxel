@@ -124,3 +124,35 @@ fn active_sources_follow_stable_saves_and_leave_edit_history_in_charge() -> Resu
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn a_check_which_races_an_unsaved_batch_or_undo_cannot_replace_the_current_list() -> Result<()> {
+    let (root, mut s, mut e, _, _) = super::super::workflow::starter("core:flat")?;
+    let src = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?
+        .scene("audio")
+        .parent()
+        .unwrap()
+        .join("chime.wav");
+    let input = root.join("chime.wav");
+    fs::copy(src, &input)?;
+    let pending = s.plan_import_batch(vec![input], "stone")?.run()?;
+    let w = &mut e.studio.state.watch;
+    w.scan(&s, true)?;
+    assert!(w.waiting);
+    let added = s.commit_import_batch(pending)?;
+    assert_eq!(round(&mut e, &mut s)?, None);
+    let w = &mut e.studio.state.watch;
+    assert!(w
+        .rows
+        .iter()
+        .any(|r| r.check.file.name == "chime" && r.check.tracked()));
+    w.check_now();
+    w.scan(&s, true)?;
+    assert!(w.waiting);
+    s.apply(added.undo)?;
+    assert_eq!(round(&mut e, &mut s)?, None);
+    let w = &mut e.studio.state.watch;
+    assert!(!w.rows.iter().any(|r| r.check.file.name == "chime"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

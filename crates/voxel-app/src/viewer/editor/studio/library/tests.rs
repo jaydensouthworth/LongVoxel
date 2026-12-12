@@ -152,6 +152,18 @@ fn large_project_search() -> Result<()> {
             }
         }
     }
+    let start = Instant::now();
+    let catalog = scene.import_catalog()?;
+    let direct = start.elapsed();
+    let start = Instant::now();
+    let snapshot = scene.plan_asset_index();
+    let setup = start.elapsed();
+    let via_snapshot = snapshot.import_catalog()?;
+    let complete = start.elapsed();
+    eprintln!(
+        "import catalog foreground {direct:?}, worker dispatch {setup:?}, total {complete:?}"
+    );
+    assert_eq!(catalog, via_snapshot);
     let mut panel = Library::default();
     let start = Instant::now();
     panel.start(&scene, true)?;

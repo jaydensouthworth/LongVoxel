@@ -2,7 +2,7 @@
 //! change, then keep one scanner on a worker. Runtime scene loads have no
 //! dependency on these files or their original authoring paths.
 use super::{dependencies::fingerprint, ImportSource, MediaKind};
-use crate::Scene;
+use crate::{assets::AssetScan, kinds::ModelRef, Scene, Stack, Stage};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
@@ -33,19 +33,37 @@ impl Scene {
     /// The composed files, including definitions without any instantiated
     /// users. Generated model sets are omitted. No file reads on this thread.
     pub fn import_catalog(&self) -> Result<ImportCatalog> {
+        ImportCatalog::collect(self.stack(), self.stage())
+    }
+}
+
+impl AssetScan {
+    /// Resolve source paths on a worker from the same unsaved layer snapshot
+    /// as the project index. Only resident layers participate in hot reload.
+    pub fn import_catalog(self) -> Result<ImportCatalog> {
+        let stage = self.stack.compose(&self.registry)?;
+        ImportCatalog::collect(&self.stack, &stage)
+    }
+}
+
+impl ImportCatalog {
+    fn collect(stack: &Stack, stage: &Stage) -> Result<Self> {
         let mut entries = Vec::new();
-        let stack = self.stack();
         let target = &stack.layers()[stack.target()].path;
         let writable = stack.writable(stack.target()).is_ok() && !stack.playing();
         for media in [None, Some(MediaKind::Mesh), Some(MediaKind::Sound)] {
             let kind = media.map_or("model", MediaKind::definition);
             let field = if media.is_none() { "from" } else { "file" };
-            for (name, _) in self.defs(kind) {
+            let Some(table) = stage.defs.get(kind) else {
+                continue;
+            };
+            for (name, _) in table.iter() {
                 let path = match media {
-                    Some(k) => self.media_file(k, name)?,
-                    None => match self.model_file(name)? {
-                        Some(p) => p,
-                        None => continue,
+                    Some(MediaKind::Mesh) => crate::mesh::source_path(stage, name)?,
+                    Some(MediaKind::Sound) => crate::audio::source_path(stage, name)?,
+                    None => match stage.model_ref(name)? {
+                        ModelRef::File(p) => p,
+                        ModelRef::Made { .. } => continue,
                     },
                 };
                 entries.push(ImportFile {
@@ -53,7 +71,7 @@ impl Scene {
                     media,
                     path,
                     authored_here: writable
-                        && self.stage().def_field_written_in(kind, name, field) == Some(target),
+                        && stage.def_field_written_in(kind, name, field) == Some(target),
                 });
             }
         }

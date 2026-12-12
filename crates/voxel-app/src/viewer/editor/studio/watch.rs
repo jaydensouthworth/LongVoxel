@@ -26,22 +26,71 @@ enum Mode {
     Auto,
 }
 
+type Changes = HashMap<&'static str, std::collections::HashSet<String>>;
+
+enum Work {
+    Check {
+        catalog: Option<voxel_scene::assets::AssetScan>,
+        previous: Arc<Vec<Row>>,
+        force: bool,
+        auto: bool,
+    },
+    Retire(Arc<Vec<Row>>, Changes),
+}
+
+struct Report {
+    rows: Vec<Row>,
+    changes: Changes,
+    ready: bool,
+}
+
+struct Checked {
+    previous: Arc<Vec<Row>>,
+    report: Result<Option<Report>>,
+    auto: bool,
+}
+
 struct Scanner {
-    request: Sender<(Arc<ImportCatalog>, bool)>,
-    results: Receiver<Vec<ImportCheck>>,
+    request: Sender<Work>,
+    results: Receiver<Checked>,
 }
 impl Scanner {
     fn spawn() -> Result<Self> {
-        let (request, work) = mpsc::channel::<(Arc<ImportCatalog>, bool)>();
+        let (request, work) = mpsc::channel::<Work>();
         let (result, results) = mpsc::channel();
         std::thread::Builder::new()
             .name("source-check".into())
             .spawn(move || {
                 voxel_engine::stream::background_priority();
                 let mut scanner = ImportScanner::default();
-                while let Ok((catalog, force)) = work.recv() {
-                    if result.send(scanner.check(&catalog, force)).is_err() {
-                        break;
+                let mut active = ImportCatalog::default();
+                while let Ok(job) = work.recv() {
+                    match job {
+                        Work::Retire(rows, changes) => drop((rows, changes)),
+                        Work::Check {
+                            catalog,
+                            previous,
+                            force,
+                            auto,
+                        } => {
+                            let report = (|| {
+                                if let Some(snapshot) = catalog {
+                                    active = snapshot.import_catalog()?;
+                                }
+                                let checks = scanner.check(&active, force);
+                                Ok(Report::build(&previous, checks, auto))
+                            })();
+                            if result
+                                .send(Checked {
+                                    previous,
+                                    report,
+                                    auto,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             })?;
@@ -57,7 +106,7 @@ enum Follow {
     Ready,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Row {
     check: ImportCheck,
     follow: Follow,
@@ -109,14 +158,13 @@ pub(super) struct Watch {
     mode: Mode,
     worker: Option<Scanner>,
     definition: Option<(u64, usize)>,
-    catalog: Arc<ImportCatalog>,
     waiting: bool,
     checked: bool,
     ready: bool,
     force: bool,
     due: Option<Instant>,
-    rows: Vec<Row>,
-    changes: HashMap<&'static str, std::collections::HashSet<String>>,
+    rows: Arc<Vec<Row>>,
+    changes: Changes,
     refresh: Option<Refresh>,
 }
 impl Watch {
@@ -144,88 +192,84 @@ impl Watch {
         self.changes.get(kind).is_some_and(|set| set.contains(name))
     }
 
-    fn report(&mut self, checks: Vec<ImportCheck>, can_follow: bool) -> bool {
-        // Steady state allocates nothing on the UI thread.
-        let first = !std::mem::replace(&mut self.checked, true);
-        if self.rows.len() == checks.len()
-            && self.rows.iter().zip(&checks).all(|(r, c)| {
-                r.check == *c
-                    && (r.follow == Follow::Idle || (r.follow == Follow::Ready && can_follow))
-            })
-        {
-            return first;
-        }
-        self.changes.clear();
-        for c in checks.iter().filter(|c| c.changed()) {
-            self.changes
-                .entry(c.file.kind())
-                .or_default()
-                .insert(c.file.name.clone());
-        }
-        let prior: HashMap<&ImportFile, &Row> =
-            self.rows.iter().map(|r| (&r.check.file, r)).collect();
-        let auto = self.mode == Mode::Auto && can_follow;
-        self.rows = checks
-            .into_iter()
-            .map(|c| {
-                let old = prior.get(&c.file).copied();
-                Row::observe(c, old, auto)
-            })
-            .collect();
-        self.ready = self.rows.iter().any(|r| r.follow == Follow::Ready);
-        true
-    }
-
     fn scan(&mut self, scene: &Scene, can_follow: bool) -> Result<bool> {
         if self.mode == Mode::Off {
             return Ok(false);
         }
         let now = Instant::now();
+        let current = (scene.definitions_revision(), scene.stack().target());
+        let auto = self.mode == Mode::Auto && can_follow;
         if self.waiting {
-            let checks = match self.worker.as_ref().unwrap().results.try_recv() {
+            let worker = self.worker.as_ref().unwrap();
+            let checked = match worker.results.try_recv() {
                 Err(TryRecvError::Empty) => return Ok(false),
                 Err(TryRecvError::Disconnected) => anyhow::bail!("source checker stopped"),
-                Ok(rows) => rows,
+                Ok(checked) => checked,
             };
             self.waiting = false;
-            let current = (scene.definitions_revision(), scene.stack().target());
-            if self.definition != Some(current) && *self.catalog != scene.import_catalog()? {
-                self.due = None;
-                return Ok(false);
+            // A user action can switch write layers, edit the stack, create
+            // a redo branch or start a manual refresh during a background pass.
+            if self.definition == Some(current)
+                && auto == checked.auto
+                && Arc::ptr_eq(&checked.previous, &self.rows)
+            {
+                drop(checked.previous);
+                // Even if a very large project takes longer than a normal
+                // interval to scan, leave I/O headroom between passes.
+                if !self.force {
+                    self.due = Some(now + INTERVAL);
+                }
+                let first = !std::mem::replace(&mut self.checked, true);
+                let Some(report) = checked.report? else {
+                    return Ok(first);
+                };
+                let old = std::mem::replace(&mut self.rows, Arc::new(report.rows));
+                let changes = std::mem::replace(&mut self.changes, report.changes);
+                self.ready = report.ready;
+                let _ = worker.request.send(Work::Retire(old, changes));
+                return Ok(true);
             }
-            return Ok(self.report(checks, can_follow));
+            if checked.report.is_err() {
+                self.definition = None;
+            }
+            if let Ok(Some(old)) = checked.report {
+                let _ = worker
+                    .request
+                    .send(Work::Retire(Arc::new(old.rows), old.changes));
+            }
+            self.due = None;
         }
-        if self.due.is_some_and(|t| t > now) {
+        let changed = self.definition != Some(current);
+        if !changed && self.due.is_some_and(|t| t > now) {
             return Ok(false);
-        }
-        let current = (scene.definitions_revision(), scene.stack().target());
-        if self.definition != Some(current) || self.force {
-            self.definition = Some(current);
-            self.catalog = Arc::new(scene.import_catalog()?);
         }
         if self.worker.is_none() {
             self.worker = Some(Scanner::spawn()?);
         }
-        let force = std::mem::take(&mut self.force);
         self.worker
             .as_ref()
             .unwrap()
             .request
-            .send((self.catalog.clone(), force))
+            .send(Work::Check {
+                catalog: changed.then(|| scene.plan_asset_index()),
+                previous: self.rows.clone(),
+                auto,
+                force: std::mem::take(&mut self.force),
+            })
             .context("source checker stopped")?;
+        self.definition = Some(current);
         self.waiting = true;
-        self.due = Some(now + INTERVAL);
         Ok(false)
     }
 
     fn start(&mut self, scene: &Scene, index: usize, auto: bool) -> Result<()> {
         ensure!(self.refresh.is_none(), "An asset is already converting");
-        self.rows
+        Arc::make_mut(&mut self.rows)
             .get_mut(index)
             .context("Choose a linked asset")?
             .follow = Follow::Idle;
         self.ready = self.rows.iter().any(|r| r.follow == Follow::Ready);
-        let row = &mut self.rows[index];
+        let row = &mut Arc::make_mut(&mut self.rows)[index];
         let c = &row.check;
         let source = c.link.as_ref().context("Use R to choose a source file")?;
         if auto {
@@ -254,7 +298,10 @@ impl Watch {
     }
 
     fn remember_failure(&mut self, check: &ImportCheck, msg: String) {
-        if let Some(r) = self.rows.iter_mut().find(|r| r.check == *check) {
+        if let Some(r) = Arc::make_mut(&mut self.rows)
+            .iter_mut()
+            .find(|r| r.check == *check)
+        {
             r.failure = Some(msg);
         }
     }
@@ -320,11 +367,15 @@ impl Editor {
         let state = &mut self.studio.state;
         let watch = &mut state.watch;
         let Some(job) = watch.refresh.as_ref() else {
-            if watch.mode == Mode::Auto && can_follow {
+            if watch.mode == Mode::Auto
+                && can_follow
+                && watch.definition == Some((scene.definitions_revision(), scene.stack().target()))
+                && !watch.waiting
+            {
                 if let Some(index) = watch.rows.iter().position(|r| r.follow == Follow::Ready) {
                     state.repaint |= (1 << 4) | STATUS;
                     if let Err(error) = watch.start(scene, index, true) {
-                        watch.rows[index].failure = Some(error.to_string());
+                        Arc::make_mut(&mut watch.rows)[index].failure = Some(error.to_string());
                         return Some(Err(error));
                     }
                 }
@@ -359,5 +410,43 @@ impl Editor {
             _ => {}
         }
         Some(outcome.map_err(|e| anyhow::anyhow!("{}   {}", job.check.file.name, e.root_cause())))
+    }
+}
+
+impl Report {
+    /// The common unchanged case also stays on the worker. Play and the
+    /// docked viewport never have to compare or free a table of source paths.
+    fn build(previous: &[Row], checks: Vec<ImportCheck>, auto: bool) -> Option<Self> {
+        if previous.len() == checks.len()
+            && previous.iter().zip(&checks).all(|(r, c)| {
+                r.check == *c && (r.follow == Follow::Idle || (r.follow == Follow::Ready && auto))
+            })
+        {
+            return None;
+        }
+        let prior: HashMap<&ImportFile, &Row> =
+            previous.iter().map(|r| (&r.check.file, r)).collect();
+        let mut changes = Changes::new();
+        let mut ready = false;
+        let rows = checks
+            .into_iter()
+            .map(|c| {
+                if c.changed() {
+                    changes
+                        .entry(c.file.kind())
+                        .or_default()
+                        .insert(c.file.name.clone());
+                }
+                let old = prior.get(&c.file).copied();
+                let row = Row::observe(c, old, auto);
+                ready |= row.follow == Follow::Ready;
+                row
+            })
+            .collect();
+        Some(Report {
+            rows,
+            changes,
+            ready,
+        })
     }
 }
