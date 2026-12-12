@@ -291,7 +291,12 @@ impl Editor {
                     "Place {name}    Click a surface    Esc  Cancel"
                 )));
             }
-            _ => self.status(Some(format!("Selected {name}"))),
+            Filter::Materials => {
+                self.cancel_assets();
+                self.arm_material(scene, &name)?;
+                self.focus_dock(Focus::Viewport);
+            }
+            Filter::All => unreachable!(),
         }
         Ok(())
     }
@@ -334,7 +339,21 @@ impl Editor {
             Action::Step => return Ok(Request::Step),
             Action::Frame => return Ok(Request::Frame),
             Action::Settings => return Ok(Request::Settings),
-            Action::Focus(f) => self.focus_dock(f),
+            Action::Focus(f) => {
+                if f == Focus::Inspector {
+                    self.close_brush();
+                }
+                self.focus_dock(f)
+            }
+            Action::SizePrompt => self.prompt(Prompt::Command, "brush ")?,
+            Action::Brush(action) => {
+                if self.brush.is_none() {
+                    self.toggle_brush(scene);
+                }
+                self.brush.as_mut().unwrap().configure(action)?;
+                self.focus_dock(Focus::Viewport);
+                self.status(None);
+            }
             Action::Prompt(p) => self.prompt(p, "")?,
             Action::Clear(p) => self.filter_dock(p, String::new()),
             Action::Solo => {
@@ -498,6 +517,19 @@ impl Editor {
                 return Ok(Request::Changed);
             }
             "duplicate" => Action::Duplicate,
+            "brush" if arg.is_empty() => Action::Key(KeyCode::KeyB),
+            "brush" => Action::Brush(ToolAction::Size(
+                arg.parse().context("Enter a brush size in voxels")?,
+            )),
+            "material" => {
+                ensure!(
+                    scene.material(arg).is_some_and(|id| id != 0),
+                    "Unknown solid material"
+                );
+                self.arm_material(scene, arg)?;
+                self.focus_dock(Focus::Viewport);
+                return Ok(Request::Handled);
+            }
             "import" if arg.is_empty() => Action::Import,
             "import" => {
                 self.import_dropped(scene, std::path::Path::new(arg))?;
@@ -625,6 +657,12 @@ impl Editor {
         if self.studio.state.input.is_some() {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
         }
+        if self.drawing_slab() {
+            if key == Escape {
+                self.cancel_drag();
+            }
+            return Ok(Some(Request::Handled));
+        }
         if self.drag.is_some() || self.browser.as_ref().is_some_and(|b| b.editing_text()) {
             return Ok(None);
         }
@@ -637,7 +675,35 @@ impl Editor {
         let shift = mods.shift_key();
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
+        if let Some(brush) = self
+            .brush
+            .as_ref()
+            .filter(|_| plain && focus == Focus::Viewport && chord.is_none())
+        {
+            let (form, _, carve, _) = brush.settings();
+            let action = match key {
+                KeyX => Some(ToolAction::Carve(!carve)),
+                KeyS => Some(ToolAction::Pick),
+                KeyV => Some(ToolAction::Shape(match form {
+                    Form::Block => Form::Ball,
+                    Form::Ball => Form::Slab,
+                    Form::Slab => Form::Block,
+                })),
+                BracketLeft => Some(ToolAction::Grow(-1)),
+                BracketRight => Some(ToolAction::Grow(1)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                if repeat && !matches!(action, ToolAction::Grow(_)) {
+                    return Ok(handle);
+                }
+                return Ok(Some(self.perform(scene, live, Action::Brush(action))?));
+            }
+        }
         let action = match key {
+            KeyW | KeyE | KeyR if self.brush.is_some() && focus == Focus::Viewport && plain => {
+                Action::Key(key)
+            }
             Digit1 if mods.control_key() => Action::Focus(Focus::Tree),
             Digit2 if mods.control_key() => Action::Focus(Focus::Viewport),
             Digit3 if mods.control_key() => Action::Focus(Focus::Inspector),
@@ -697,7 +763,10 @@ impl Editor {
             KeyI if (plain || shift) && focus != Focus::Inspector => Action::Import,
             KeyH if plain && focus == Focus::Viewport => Action::Focus(Focus::Tree),
             _ if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) => return Ok(None),
-            _ if self.palette.is_some() || self.brush.is_some() || self.browser.is_some() => {
+            _ if self.palette.is_some()
+                || (self.brush.is_some() && focus == Focus::Viewport)
+                || self.browser.is_some() =>
+            {
                 return Ok(None)
             }
             KeyF if plain => Action::Frame,

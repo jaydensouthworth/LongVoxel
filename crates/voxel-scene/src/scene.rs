@@ -991,6 +991,14 @@ impl Scene {
         std::mem::take(&mut self.touched).into_iter().filter(|cost| *cost != Cost::Nothing).collect()
     }
 
+    /// Includes voxel-only edits and retained writes from unloaded layers.
+    /// Reading this never constructs the streaming world or opens any pages.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.stack.has_unsaved_changes() || !self.detached_edits.is_empty()
+            || self.near.get().is_some_and(|n| n.voxels.authored_layers().zip(&self.stores)
+                .any(|(source, slot)| slot.saved_revision != Some(source.revision())))
+    }
+
     /// Write every layer that has been changed to its file, in the
     /// writer's one spelling (`write.rs`); the files written. A layer
     /// nothing has changed is not touched.

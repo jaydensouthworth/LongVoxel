@@ -28,6 +28,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "",
     ),
     ("import", "Import a model file", "i"),
+    ("brush ", "Set brush size in voxels", "b"),
+    ("material ", "Brush with the chosen material", ""),
     ("write", "Write modified source files", "^S"),
     ("undo", "Undo one edit", "u"),
     ("redo", "Redo one edit", "^R"),
@@ -176,6 +178,13 @@ impl Line {
                         if matches(key) {
                             add(key, "Remove component", false);
                         }
+                    }
+                }
+            }
+            "material" => {
+                for (key, _) in scene.defs("material") {
+                    if matches(key) {
+                        add(key, "Voxel brush", true);
                     }
                 }
             }

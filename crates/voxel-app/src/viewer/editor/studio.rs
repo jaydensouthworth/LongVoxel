@@ -1,5 +1,6 @@
 //! The window editor. Authored edits go through the same scene and undo
 //! history as the viewport. Docks occupy window pixels outside the view.
+mod brush;
 mod chrome;
 mod command;
 mod draw;
@@ -13,7 +14,11 @@ mod tree;
 #[cfg(test)]
 mod workflow;
 
-use super::{handles::Tool, Editor, Live, Rect};
+use super::{
+    brush::{Form, ToolAction},
+    handles::Tool,
+    Editor, Live, Rect,
+};
 use anyhow::Result;
 use ash::vk;
 use draw::{Dock, Fonts};
@@ -46,6 +51,8 @@ enum Action {
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),
+    Brush(ToolAction),
+    SizePrompt,
     Complete(usize),
     Child,
     RemovePart(String),
@@ -129,7 +136,7 @@ impl State {
         }
         self.inspector
             .update(scene, selected, l.inspector.h as f32 / s);
-        self.modified = !scene.stack().dirty().is_empty();
+        self.modified = scene.has_unsaved_changes();
     }
 }
 
@@ -219,6 +226,7 @@ impl Editor {
                 && !self.importing()
                 && self.studio.state.input.is_none()
                 && self.drag.is_none()
+                && !self.drawing_slab()
                 && !self.releasing_drag,
             "Finish the current edit before Play"
         );
@@ -233,6 +241,7 @@ impl Editor {
             && self.drag.is_none()
             && !self.releasing_drag
             && !self.rebuilding()
+            && !self.drawing_slab()
             && self.studio.state.resize.is_none()
             && !self.importing()
             && self.browser.is_none()
@@ -315,7 +324,11 @@ impl Editor {
                 tree::draw(ui, state, scene, selected)
             });
             docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
-                inspector::draw(ui, state, scene, selected)
+                if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
+                    brush::draw(ui, state, scene, b);
+                } else {
+                    inspector::draw(ui, state, scene, selected)
+                }
             });
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {
                 if let Some(import) = importing {

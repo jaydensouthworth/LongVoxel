@@ -475,6 +475,7 @@ impl Editor {
     pub fn move_pointer(&mut self, pos: [f64; 2]) {
         if self.releasing_drag { return; }
         self.cursor = Some(pos);
+        if let Some(b) = &mut self.brush { b.move_slab(pos); }
         let Some(drag) = &mut self.drag else {
             return;
         };
@@ -517,6 +518,10 @@ impl Editor {
 
     pub fn cancel_drag(&mut self) -> bool {
         self.releasing_drag = false;
+        if self.brush.as_mut().is_some_and(|b| b.cancel_slab()) {
+            self.status(None);
+            return true;
+        }
         if self.drag.take().is_none() {
             return false;
         }
@@ -639,6 +644,7 @@ impl Editor {
     }
 
     pub fn release_drag(&mut self, scene: &mut Scene) -> Result<bool> {
+        if self.drawing_slab() { return self.finish_slab(scene); }
         if self.drag.is_none() { return self.restore_drag_preview(scene); }
         self.releasing_drag = true;
         let result = self.sync_drag_preview(scene);

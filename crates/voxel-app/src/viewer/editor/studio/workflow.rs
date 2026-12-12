@@ -274,3 +274,91 @@ fn command_history_contextual_completion_and_nested_creation() -> Result<()> {
     assert!(s.stage().in_use(s.row_of(cam).unwrap()));
     Ok(())
 }
+
+#[test]
+fn sculpt_generated_ground_uses_one_undo_per_drag_and_persists_voxel_only_writes() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-slab-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    p.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("waystation");
+    let before = std::fs::read(&file)?;
+    let open = || Scene::read(&file, &reg, &Overrides::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let size = vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    e.layout_docks(size, 1.);
+    let view = e.viewport(1760, 1050, size);
+    let cam = Camera {
+        pos: [12.03125, 12., 14.03125].into(),
+        yaw: 0.,
+        pitch: -std::f32::consts::FRAC_PI_2,
+        fov_y: 60f32.to_radians(),
+    };
+    let middle = [
+        view.offset.x as f64 + view.extent.width as f64 * 0.5,
+        view.offset.y as f64 + view.extent.height as f64 * 0.5,
+    ];
+    let top = [192, 128, 224];
+    let id = s.material("gold").unwrap();
+    assert!(!s.has_unsaved_changes());
+    assert_eq!(s.voxels()?.voxel(top), 0);
+    keys(&mut e, &mut s, &[KeyA, Slash])?;
+    enter(&mut e, &mut s, "gold")?;
+    keys(&mut e, &mut s, &[Enter, KeyV, KeyV])?;
+    let drag = |e: &mut Editor, s: &mut Scene| -> Result<()> {
+        e.move_pointer(middle);
+        e.update_scale(1.);
+        assert_eq!(e.brush_click(s, None, &cam, view)?, Some(false));
+        assert!(e.drawing_slab());
+        e.move_pointer([middle[0] + 130., middle[1] - 90.]);
+        assert_eq!(s.voxels()?.voxel(top), 0, "preview dirtied the ground");
+        Ok(())
+    };
+    drag(&mut e, &mut s)?;
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(!s.has_unsaved_changes());
+    drag(&mut e, &mut s)?;
+    let bounds = e.brush.as_ref().unwrap().bounds().unwrap();
+    assert_eq!(bounds.lo[1], 8.);
+    assert_eq!(bounds.hi[1], 8.0625);
+    assert!(bounds.hi[0] - bounds.lo[0] > 0.4 && bounds.hi[2] - bounds.lo[2] > 0.4);
+    assert!(e.release_drag(&mut s)?);
+    assert!(s.has_unsaved_changes());
+    assert_eq!(s.voxels()?.voxel(top), id);
+    assert_eq!(s.voxels()?.voxel([192, 129, 224]), 0);
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(s.voxels()?.voxel(top), 0);
+    send(&mut e, &mut s, KeyY, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL)?;
+    assert!(!s.has_unsaved_changes());
+    assert_eq!(std::fs::read(&file)?, before);
+    assert_eq!(open()?.voxels()?.voxel(top), id);
+    ex(&mut e, &mut s, "material pavers")?;
+    keys(&mut e, &mut s, &[KeyS])?;
+    e.move_pointer(middle);
+    e.update_scale(1.);
+    assert_eq!(e.brush_click(&mut s, None, &cam, view)?, Some(false));
+    assert_eq!(e.brush.as_ref().unwrap().material_name(), "gold");
+    assert!(!s.has_unsaved_changes());
+    keys(&mut e, &mut s, &[KeyV, KeyV])?;
+    ex(&mut e, &mut s, "brush 7")?;
+    e.update_scale(1.);
+    assert_eq!(e.brush_click(&mut s, None, &cam, view)?, Some(true));
+    assert_eq!(s.voxels()?.voxel([192, 132, 224]), id);
+    assert_eq!(s.voxels()?.voxel([195, 135, 227]), 0);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

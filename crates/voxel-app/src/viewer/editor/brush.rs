@@ -13,6 +13,8 @@ use voxel_scene::Change;
 use voxel_sim::runner::Snapshot;
 
 const SIZES: [i64; 4] = [1, 3, 7, 15];
+mod sculpt;
+pub(super) use sculpt::{Form, ToolAction};
 const ADD: [u8; 3] = [106, 232, 205];
 const CARVE: [u8; 3] = [252, 148, 124];
 const TEXT: [u8; 3] = [233, 240, 240];
@@ -107,8 +109,12 @@ pub(super) struct Brush {
     layer: usize,
     materials: Vec<String>,
     material: usize,
-    size: usize,
+    size: i64,
     carve: bool,
+    form: Form,
+    sample: bool,
+    hit: Option<VoxelHit<()>>,
+    drag: Option<sculpt::Slab>,
     unit: f64,
     versions: (u64, u64),
     query: Option<Query>,
@@ -136,8 +142,12 @@ impl Brush {
             layers,
             material: 0,
             materials,
-            size: 0,
+            size: 1,
             carve: false,
+            form: Form::Block,
+            sample: false,
+            hit: None,
+            drag: None,
             unit: scene.frame().voxel_m,
             versions: (scene.inspection_revision(), scene.materials_version()),
             query: None,
@@ -173,12 +183,16 @@ impl Brush {
         }
         current.carve = self.carve;
         current.size = self.size;
+        current.form = self.form;
+        current.sample = self.sample;
         *self = current;
         true
     }
 
     pub(super) fn invalidate(&mut self) {
         self.query = None;
+        self.hit = None;
+        self.drag = None;
         self.stamp = None;
         self.complete = false;
         self.ticket = None;
@@ -205,6 +219,7 @@ impl Brush {
         cursor: [f64; 2],
         press: bool,
     ) -> Result<Option<Stamp>> {
+        if self.drag.is_some() { return Ok(self.stamp); }
         if panel.holds(cursor)
             || self.layers.is_empty()
             || (!self.carve && self.materials.is_empty())
@@ -283,9 +298,9 @@ impl Brush {
             } else {
                 return Ok(None);
             };
-            self.stamp = hit
-                .filter(|h| front.is_none_or(|d| h.distance_m < d))
-                .and_then(|hit| Stamp::at(hit, dir, SIZES[self.size], self.carve));
+            self.hit = hit.filter(|h| front.is_none_or(|d| h.distance_m < d));
+            self.stamp = self.hit.and_then(|hit| Stamp::at(
+                hit, dir, if self.sample {1} else {self.size}, self.sample || self.carve));
             self.complete = true;
             self.ticket = None;
         }
@@ -309,7 +324,8 @@ impl Brush {
         } else if (97. ..125.).contains(&y) && !self.carve {
             self.material = cycle(self.material, self.materials.len());
         } else if (130. ..162.).contains(&y) {
-            self.size = cycle(self.size, SIZES.len());
+            let i=SIZES.iter().position(|s| *s==self.size).unwrap_or(0);
+            self.size = SIZES[cycle(i,SIZES.len())];
         }
         self.invalidate();
     }
@@ -344,7 +360,7 @@ impl Brush {
         };
         let size = format!(
             "{} × {} × {} voxels",
-            SIZES[self.size], SIZES[self.size], SIZES[self.size]
+            self.size, self.size, self.size
         );
         for (label, value, y, enabled) in [
             ("Layer", layer, 70., true),
@@ -499,24 +515,21 @@ impl Editor {
         else {
             return Ok(Some(false));
         };
-        let material = if brush.carve {
-            "air".to_owned()
-        } else {
-            brush.materials[brush.material].clone()
-        };
-        let layer = brush.layers[brush.layer].clone();
-        brush.invalidate();
-        self.apply_edit(
-            scene,
-            Change::Voxels {
-                layer,
-                brush: Shape::Box {
-                    lo: stamp.lo,
-                    hi: stamp.hi,
-                },
-                material,
-            },
-        )?;
+        if brush.sample {
+            let hit = brush.hit.unwrap();
+            let id = scene.voxels()?.voxel(hit.voxel);
+            let name = scene.materials().name(id);
+            brush.choose_material(name)?;
+            self.status(Some(format!("Sampled {name}")));
+            return Ok(Some(false));
+        }
+        if brush.form == Form::Slab {
+            brush.begin_slab(camera, view, cursor, stamp)?;
+            self.status(Some("Drag across the face   Release to apply   Esc to cancel".into()));
+            return Ok(Some(false));
+        }
+        let change = brush.stroke(stamp);
+        self.apply_edit(scene, change)?;
         Ok(Some(true))
     }
 
@@ -641,7 +654,7 @@ mod tests {
                 let dir = ray(&cam, view, at).unwrap();
                 let expected = reference
                     .surface_hit(eye.into(), dir.into(), SELECT_M)?
-                    .and_then(|hit| Stamp::at(hit, dir, SIZES[brush.size], brush.carve));
+                    .and_then(|hit| Stamp::at(hit, dir, brush.size, brush.carve));
                 samples[4].push(since.elapsed());
                 assert_eq!(stamp, expected);
             }

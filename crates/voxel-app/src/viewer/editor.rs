@@ -536,6 +536,8 @@ impl Editor {
         if self.picture.as_ref().is_none_or(|p| p.scale != scale) {
             self.picture = Some(if let Some(menu) = &self.graphics {
                 menu.panel(scale)
+            } else if self.docked() && self.brush.is_some() {
+                Panel { rgba: Vec::new(), size: [0,0], scale }
             } else if let Some(brush) = &self.brush {
                 brush.panel(scale, self.notice.as_deref())
             } else if let Some(browser) = &self.browser {

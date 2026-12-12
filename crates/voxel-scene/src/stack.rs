@@ -580,6 +580,10 @@ impl Stack {
         Ok(&mut self.layers[i])
     }
 
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.slots.iter().any(|slot| slot.dirty)
+    }
+
     /// The layers that have been changed and not written.
     pub fn dirty(&self) -> Vec<usize> {
         (0..self.layers.len()).filter(|&i| self.slots[i].dirty).collect()
