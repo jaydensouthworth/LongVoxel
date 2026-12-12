@@ -48,6 +48,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("import", "Import a model file", "i"),
     ("brush ", "Set brush size in voxels", "b"),
     ("material ", "Brush with the chosen material", ""),
+    ("editmat ", "Edit a palette entry", "m"),
+    ("newmat ", "Add a palette entry", "M"),
     ("open", "Find and open another scene", "^O"),
     ("newscene", "Choose a starting world", "^N"),
     ("saveas", "Save an independent scene copy", "^Shift+S"),
@@ -226,10 +228,18 @@ impl Line {
                     }
                 }
             }
-            "material" => {
+            "material" | "editmat" => {
                 for (key, _) in scene.defs("material") {
                     if matches(key) {
-                        add(key, "Voxel brush", true);
+                        add(
+                            key,
+                            if head == "material" {
+                                "Voxel brush"
+                            } else {
+                                "Edit material"
+                            },
+                            true,
+                        );
                     }
                 }
             }

@@ -124,7 +124,7 @@ impl Editor {
         state.dirty = true;
     }
 
-    fn prompt(&mut self, p: Prompt, prefill: &str) -> Result<()> {
+    pub(super) fn prompt(&mut self, p: Prompt, prefill: &str) -> Result<()> {
         let (focus, input) = match p {
             Prompt::Command => (
                 self.studio.state.focus,
@@ -137,6 +137,15 @@ impl Editor {
             Prompt::Assets => (
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
+            ),
+            Prompt::Material(f) => (
+                Focus::Inspector,
+                self.studio
+                    .state
+                    .material
+                    .as_mut()
+                    .context("Open a material")?
+                    .prompt(f)?,
             ),
             Prompt::Parameter(i) => {
                 let panel = self
@@ -233,6 +242,17 @@ impl Editor {
                         let request = self.ex(scene, live, &input.text)?;
                         self.studio.state.line.remember(&input.text);
                         return Ok(request);
+                    }
+                    Prompt::Material(f) => {
+                        self.studio
+                            .state
+                            .material
+                            .as_mut()
+                            .context("Material was closed")?
+                            .enter(f, &input.text)?;
+                        if mods.control_key() {
+                            return self.material_control(scene, material::Control::Apply(false));
+                        }
                     }
                     Prompt::Parameter(i) => return self.parameter_edit(scene, i, &input),
                     Prompt::Value(i) => {
@@ -369,6 +389,8 @@ impl Editor {
             return Ok(changed.into());
         }
         match action {
+            Action::Material(op) => return self.material_control(scene, op),
+            Action::Property(op) => return self.control(scene, op),
             Action::Grid => self.set_grid("")?,
             Action::World => self.show_world(scene),
             Action::CloseWorld => {
@@ -605,6 +627,7 @@ impl Editor {
             "brush" => Action::Brush(ToolAction::Size(
                 arg.parse().context("Enter a brush size in voxels")?,
             )),
+            "editmat" | "newmat" => return self.start_material(scene, head == "newmat", arg),
             "material" => {
                 ensure!(
                     scene.material(arg).is_some_and(|id| id != 0),
@@ -817,6 +840,12 @@ impl Editor {
         if self.studio.state.input.is_some() {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
         }
+        if self.studio.state.control.is_some() || self.studio.state.scrub.is_some() {
+            return self.control_key(scene, key, mods).map(Some);
+        }
+        if self.studio.state.material.is_some() {
+            return self.material_key(scene, key, mods, repeat).map(Some);
+        }
         if self.drawing_slab() || self.marquee.is_some() || self.studio.state.row_drag.is_some() {
             if key == Escape {
                 self.cancel_drag();
@@ -901,6 +930,8 @@ impl Editor {
             KeyN if mods.control_key() => Action::Files(files::Control::New),
             KeyS if mods.control_key() && mods.shift_key() => Action::Files(files::Control::SaveAs),
             KeyP if mods.control_key() => Action::Prompt(Prompt::Command),
+            KeyM if mods == Mods::SHIFT && !repeat => Action::Material(material::Control::New),
+            KeyM if plain && !repeat => return self.start_material(scene, false, "").map(Some),
             Backslash if plain && !repeat => Action::Grid,
             KeyN if plain => Action::Create,
             KeyN if shift => Action::Child,
@@ -1101,7 +1132,23 @@ impl Editor {
                                 ins.step(1);
                                 return Ok(handle);
                             }
-                            KeyI | Enter | NumpadEnter => Action::Prompt(Prompt::Value(ins.cursor)),
+                            KeyI => Action::Prompt(Prompt::Value(ins.cursor)),
+                            Space | Enter | NumpadEnter => ins
+                                .get(ins.cursor)
+                                .context("Select a field")?
+                                .action(ins.cursor, false),
+                            ArrowLeft | ArrowRight
+                                if ins.get(ins.cursor).is_some_and(|v| {
+                                    matches!(v.hint, Some(voxel_scene::FieldHint::Number { .. }))
+                                }) =>
+                            {
+                                let d = if shift { 10 } else { 1 };
+                                Action::Property(controls::Control::Adjust(
+                                    ins.cursor,
+                                    if key == ArrowLeft { -d } else { d },
+                                ))
+                            }
+                            Backspace => Action::Property(controls::Control::Reset(ins.cursor)),
                             KeyV => Action::Preview,
                             _ => return Ok(None),
                         }
@@ -1161,10 +1208,46 @@ impl Editor {
             }
             self.close_files();
         }
+        if self.studio.state.control.is_some() {
+            if let Some(Action::Property(op)) = self.studio.action(p).cloned() {
+                if matches!(
+                    op,
+                    controls::Control::Hue(_)
+                        | controls::Control::Select(_)
+                        | controls::Control::Clear
+                        | controls::Control::Accept
+                        | controls::Control::Type(_)
+                        | controls::Control::Cancel
+                ) {
+                    return self.control(scene, op).map(Some);
+                }
+            }
+            return self.control(scene, controls::Control::Cancel).map(Some);
+        }
         let state = &mut self.studio.state;
         if let Some(split) = state.layout.divider(p) {
             state.resize = Some(split);
             return Ok(Some(Request::Handled));
+        }
+        // A click on Apply or another field accepts the typed value first.
+        // Invalid input keeps the draft and the caret in place.
+        if state
+            .input
+            .as_ref()
+            .is_some_and(|i| matches!(i.prompt, Prompt::Material(_)))
+            && !matches!(
+                self.studio.action(p),
+                Some(Action::Material(material::Control::Close))
+            )
+        {
+            self.edit_input(scene, live, KeyCode::Enter, None, Mods::empty())?;
+        }
+        let state = &mut self.studio.state;
+        if state.material.is_some()
+            && !state.layout.inspector.holds(p)
+            && !state.layout.viewport.holds(p)
+        {
+            self.guard_material()?;
         }
         if let Some(Action::Complete(index)) = self.studio.action(p).cloned() {
             let state = &mut self.studio.state;
@@ -1231,6 +1314,23 @@ impl Editor {
         }
         let action = self.studio.action(p).cloned();
         let state = &mut self.studio.state;
+        if let Some(scrub) = state.scrub.as_mut() {
+            scrub.motion(p[0], state.layout.scale, &state.inspector);
+            state.dirty = true;
+            return;
+        }
+        if let Some(panel) = state.control.as_mut() {
+            if panel.motion(state.layout, p) {
+                state.dirty = true;
+                return;
+            }
+        }
+        if let Some(d) = state.material.as_mut() {
+            if d.motion(state.layout, p) {
+                state.dirty = true;
+                return;
+            }
+        }
         if let Some(row) = &mut state.row_drag {
             let distance = (p[0] - row.start[0]).hypot(p[1] - row.start[1]);
             if !row.moving && distance > 5. * state.layout.scale {
@@ -1247,10 +1347,27 @@ impl Editor {
         }
     }
     pub fn dock_release(&mut self) {
+        if self.studio.state.scrub.take().is_some() {
+            self.studio.state.dirty = true;
+        }
+        if let Some(panel) = self.studio.state.control.as_mut() {
+            panel.release();
+        }
+        if let Some(d) = self.studio.state.material.as_mut() {
+            d.release();
+        }
         self.studio.state.resize = None;
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if self.studio.state.scrub.is_some() {
+            return true;
+        }
+        if let Some(panel) = self.studio.state.control.as_mut() {
+            panel.step(lines);
+            self.studio.state.dirty = true;
+            return true;
+        }
         if let Some(files) = &mut self.studio.state.files {
             files.step(lines);
             self.studio.state.dirty = true;
@@ -1267,7 +1384,9 @@ impl Editor {
         if l.tree.holds(p) {
             state.tree.scroll(lines);
         } else if l.inspector.holds(p) {
-            if let Some(world) = &mut state.world {
+            if let Some(d) = &mut state.material {
+                d.step(lines);
+            } else if let Some(world) = &mut state.world {
                 world.scroll(lines);
             } else {
                 state.inspector.scroll(lines);

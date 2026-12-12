@@ -457,23 +457,28 @@ pub(super) fn status(
     };
     ui.center(96., y, 94., Mono, 15., name, c);
     ui.target(192., 0., w - 192., h, Action::Prompt(Prompt::Command));
-    let precision =
-        if state.world.is_some() && state.focus == Focus::Inspector && state.input.is_none() {
-            state.world.as_ref().and_then(|p| p.hint())
-        } else if state.focus == Focus::Inspector && state.input.is_none() {
-            state
-                .inspector
-                .get(state.inspector.cursor)
-                .filter(|v| v.text.len() > 5)
-                .map(|v| {
-                    format!(
-                        "{} = {}    i  Edit    j/k  Move    :  Command",
-                        v.label, v.text
-                    )
-                })
-        } else {
-            None
-        };
+    let precision = if let Some(panel) = &state.control {
+        Some(panel.hint().into())
+    } else if state.scrub.is_some() {
+        Some("Drag horizontally to adjust    Release to apply    Esc  cancel".into())
+    } else if state.material.is_some() && state.input.is_none() {
+        Some("j k  move   h l  adjust   i  edit   ^Enter  apply   ^B  paint   Esc  cancel".into())
+    } else if state.world.is_some() && state.focus == Focus::Inspector && state.input.is_none() {
+        state.world.as_ref().and_then(|p| p.hint())
+    } else if state.focus == Focus::Inspector && state.input.is_none() {
+        state
+            .inspector
+            .get(state.inspector.cursor)
+            .filter(|v| v.text.len() > 5)
+            .map(|v| {
+                format!(
+                    "{} = {}    i  Edit    j/k  Move    :  Command",
+                    v.label, v.text
+                )
+            })
+    } else {
+        None
+    };
     let count = group.len();
     let content = if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"
@@ -501,7 +506,9 @@ pub(super) fn status(
             Focus::Tree => {
                 "j k  Move    h l  Fold    v  Range    o  World    /  Search    :  Command"
             }
-            Focus::Inspector => "j k  Field    i  Edit    Enter  Apply    :  Command",
+            Focus::Inspector => {
+                "j k  Field   i  Type   Enter  Edit   < >  Adjust   Backspace  Reset"
+            }
             Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
             Focus::Viewport if w > 1370. => {
                 "RMB  Fly    MMB  Pan    Shift+MMB  Orbit    F  Frame    ^W  Panels    :  Command"

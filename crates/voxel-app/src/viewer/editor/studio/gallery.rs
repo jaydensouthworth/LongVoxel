@@ -52,6 +52,12 @@ impl Gallery {
         self.reveal = Some(name.into());
         self.thumbs.remove(name);
     }
+    pub fn reveal_material(&mut self, name: &str) {
+        self.query.clear();
+        self.filter(Filter::Materials);
+        self.invalidate();
+        self.reveal = Some(name.into());
+    }
     pub fn invalidate(&mut self) {
         self.revision = None;
         self.thumbs.clear();
@@ -127,7 +133,13 @@ impl Gallery {
             self.ensure_visible();
         }
         if let Some(name) = self.reveal.take() {
-            self.find(&name);
+            if self.filter == Filter::Materials {
+                if let Some(i) = self.items.iter().position(|(_, n)| *n == name) {
+                    self.choose(i);
+                }
+            } else {
+                self.find(&name);
+            }
         }
         self.scroll(0);
         if h <= 0. || w <= 0. {
@@ -261,7 +273,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
         && gallery.get().is_some_and(|(k, n)| {
             *k == Filter::Models && scene.model_file(n).ok().flatten().is_some()
         });
-    let right = if reimport { 216. } else { 110. };
+    let add_material = !reimport && w - x > 208.;
+    let right = if reimport || add_material { 216. } else { 110. };
     let search_w = (w - right - 10. - x).min(240.);
     if search_w > 78. {
         ui.search(
@@ -279,6 +292,19 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
         ui.box_at(w - 206., 6., 101., 28., if hot { ACTIVE } else { HOVER });
         ui.label(w - 196., 20., 72., Mono, 16., "reimport", TEXT);
         ui.label(w - 127., 20., 16., Mono, 14., "R", MUTED);
+    }
+    if add_material {
+        let hot = ui.target(
+            w - 206.,
+            5.,
+            101.,
+            30.,
+            Action::Material(super::material::Control::New),
+        );
+        ui.box_at(w - 206., 6., 101., 28., if hot { ACTIVE } else { HOVER });
+        ui.icon(Icon::Add, w - 192., 20., 14., ACCENT);
+        ui.label(w - 180., 20., 62., Mono, 15., "paint", TEXT);
+        ui.label(w - 124., 20., 17., Mono, 14., "M", MUTED);
     }
     if w > 190. {
         let hot = ui.target(w - 100., 5., 92., 30., Action::Import);
@@ -359,6 +385,12 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
                 ui.icon(Icon::Cube, x + 12., y + 13., 12., ACCENT);
             }
             Filter::Materials => {
+                ui.small_button(
+                    x + width - 22.,
+                    y + 15.,
+                    Icon::Tune,
+                    Action::Material(super::material::Control::Edit(i - 1)),
+                );
                 let id = scene.material(key).unwrap_or(0);
                 let color = scene.materials().albedo(id);
                 let edge = height.min(52.);

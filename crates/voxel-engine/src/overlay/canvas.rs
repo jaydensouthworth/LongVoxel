@@ -83,6 +83,28 @@ impl Canvas {
         }
     }
 
+    /// Bilinear RGB8 gradient, ordered as top-left, top-right,
+    /// bottom-left, bottom-right. Clip without stretching the ramp.
+    pub fn gradient(&mut self, rect: Clip, corners: [[u8; 3]; 4]) {
+        let r = self.clip.intersect(rect);
+        if r.min.cmpge(r.max).any() {
+            return;
+        }
+        let size = (rect.max.as_vec2() - rect.min.as_vec2() - Vec2::ONE).max(Vec2::ONE);
+        let [nw, ne, sw, se] = corners.map(|color| glam::Vec3::from_array(color.map(f32::from)));
+        let width = self.size[0] as usize;
+        for y in r.min.y..r.max.y {
+            let v = (y as f32 - rect.min.y as f32) / size.y;
+            let left = nw.lerp(sw, v);
+            let step = (ne.lerp(se, v) - left) / size.x;
+            let row = y as usize * width;
+            for x in r.min.x..r.max.x {
+                let rgb = left + step * (x as f32 - rect.min.x as f32);
+                self.pixels[row + x as usize] = rgba(rgb.to_array().map(|c| (c + 0.5) as u8));
+            }
+        }
+    }
+
     #[inline]
     pub fn blend(&mut self, p: IVec2, color: [u8; 3], alpha: u8) {
         if alpha == 0 || !self.clip.contains(p) {
@@ -158,6 +180,20 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_clips_without_moving_endpoints() {
+        let mut c = Canvas::default();
+        c.clear([4, 3], [1; 3]);
+        c.set_clip(Some(Clip::new(1, 0, 3, 3)));
+        c.gradient(Clip::new(0, 0, 3, 3), [[0; 3], [80; 3], [160; 3], [240; 3]]);
+        assert_eq!(
+            c.pixels.iter().map(|p| p[0]).collect::<Vec<_>>(),
+            [1, 40, 80, 1, 1, 120, 160, 1, 1, 200, 240, 1]
+        );
+        c.gradient(Clip::new(1, 2, 1, 1), [[10; 3]; 4]);
+        assert_eq!(c.pixels[9], [10, 10, 10, 255]);
+    }
 
     #[test]
     fn clipped_text_lines_and_fills_never_reach_a_neighbouring_widget() {

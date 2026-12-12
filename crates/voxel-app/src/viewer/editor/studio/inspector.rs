@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use voxel_scene::{
     file::{raw, raw_of},
     kinds::{Rot, Transform},
-    Change, Id, ReparentMode, Scene, Target,
+    Change, FieldHint, Id, ReparentMode, Scene, Target,
 };
 
 const TOP: f32 = 128.;
@@ -31,6 +31,12 @@ pub(super) struct Value {
     pub text: String,
     pub row: usize,
     property: Property,
+    pub(super) hint: Option<FieldHint>,
+}
+impl Value {
+    pub(super) fn is_component_field(&self) -> bool {
+        matches!(self.property, Property::Field(..))
+    }
 }
 enum Row {
     Section(String),
@@ -96,6 +102,27 @@ impl Inspector {
             label: label.to_owned(),
             text,
             row: self.rows.len(),
+            hint: match property {
+                Property::Axis(_) => Some(FieldHint::Number {
+                    unit: "m",
+                    step: 0.0625,
+                    min: -f64::MAX,
+                    max: f64::MAX,
+                }),
+                Property::Turn(_) => Some(FieldHint::Number {
+                    unit: "deg",
+                    step: 1.,
+                    min: -(f32::MAX as f64),
+                    max: f32::MAX as f64,
+                }),
+                Property::Scale => Some(FieldHint::Number {
+                    unit: "x",
+                    step: 0.01,
+                    min: 0.0001,
+                    max: f32::MAX as f64,
+                }),
+                _ => None,
+            },
             property,
         });
     }
@@ -166,6 +193,10 @@ impl Inspector {
                         key,
                         v.get_ron().to_owned(),
                     );
+                    self.values.last_mut().unwrap().hint = scene
+                        .registry()
+                        .part_kind(kind)
+                        .and_then(|k| k.control(key));
                 }
             }
         }
@@ -173,6 +204,63 @@ impl Inspector {
         self.scroll(0);
     }
 
+    pub(super) fn top(&self, index: usize) -> Option<f32> {
+        let row = self.get(index)?.row.checked_sub(self.offset)?;
+        (row < self.page).then_some(TOP + row as f32 * ROW)
+    }
+    pub(super) fn reset(&self, scene: &Scene, index: usize) -> Result<Change> {
+        let id = self.owner.context("Select an entity")?;
+        ensure!(
+            self.edit_target() == Some((id, scene.inspection_revision(), scene.stack().target())),
+            "Scene changed during edit"
+        );
+        let rec = &scene.stage().entities()[scene.row_of(id).context("Selection removed")?];
+        let v = self.get(index).context("Select a field")?;
+        let (kind, key) = match &v.property {
+            Property::Axis(_) => ("Transform", "at"),
+            Property::Turn(_) => ("Transform", "rot"),
+            Property::Scale => ("Transform", "scale"),
+            Property::Field(k, f) => (k.as_str(), f.as_str()),
+            _ => anyhow::bail!("Choose a component field"),
+        };
+        let layer = &scene.stack().layers()[self.layer];
+        let overridden = layer
+            .over
+            .entities
+            .get(&rec.id.0)
+            .and_then(|over| over.parts.get(kind))
+            .and_then(|p| p.get(key))
+            .is_some();
+        let value = if overridden {
+            None
+        } else {
+            let fields = scene
+                .registry()
+                .part_kind(kind)
+                .and_then(|k| k.blank())
+                .context("This field has no default")?;
+            let reset = fields
+                .0
+                .into_iter()
+                .find(|(name, _)| name == key)
+                .context("This field has no default")?
+                .1;
+            ensure!(
+                scene
+                    .get(&Target::Entity(rec.id.clone()), kind)
+                    .and_then(|f| f.get(key).map(|a| a.get_ron() != reset.get_ron()))
+                    .unwrap_or(false),
+                "Already at the default"
+            );
+            Some(reset)
+        };
+        Ok(Change::Set {
+            target: Target::Entity(rec.id.clone()),
+            kind: kind.into(),
+            field: key.into(),
+            value,
+        })
+    }
     pub fn edit_target(&self) -> Option<(Id, u64, usize)> {
         Some((self.owner?, self.revision?, self.layer))
     }
@@ -280,7 +368,17 @@ impl Inspector {
                 set("Transform", "scale", raw_of(&s)?)
             }
             Property::Field(kind, key) => {
-                if let Some(change) =
+                if matches!(prop.hint, Some(FieldHint::Color | FieldHint::OptionalColor))
+                    && value.starts_with('#')
+                {
+                    let rgb = super::color::parse(value)?;
+                    let raw = if matches!(prop.hint, Some(FieldHint::OptionalColor)) {
+                        raw_of(&Some(rgb))?
+                    } else {
+                        raw_of(&rgb)?
+                    };
+                    set(kind, key, raw)
+                } else if let Some(change) =
                     super::super::hierarchy::field_change(kind, key, record.id.clone(), value)?
                 {
                     change
@@ -310,7 +408,7 @@ fn value(
         return;
     };
     let prompt = Prompt::Value(index);
-    let hot = ui.target(x, y, w, 25., Action::Prompt(prompt));
+    let hot = ui.target(x, y, w, 25., v.action(index, true));
     let focus = state.focus == Focus::Inspector && state.inspector.cursor == index;
     let editing = state.editing(prompt);
     ui.box_at(
@@ -343,8 +441,62 @@ fn value(
     if editing {
         ui.editor_text(x + pad, y + 12., w - pad - 4., state, 15.);
     } else {
-        let available = w - pad - 4.;
+        if let Some(flag) = v.flag() {
+            ui.label(
+                x + pad,
+                y + 12.,
+                w - pad - 3.,
+                Mono,
+                15.,
+                if flag { "[x] true" } else { "[ ] false" },
+                if flag { ACCENT } else { MUTED },
+            );
+            return;
+        }
+        if matches!(v.hint, Some(FieldHint::Color | FieldHint::OptionalColor)) {
+            let rgb = v.color();
+            let sw = rgb.map(super::color::display).unwrap_or(EDGE);
+            ui.box_at(x + pad, y + 4., 31., 17., sw);
+            let label = rgb.map(super::color::hex).unwrap_or("none".into());
+            ui.label(
+                x + pad + 39.,
+                y + 12.,
+                w - pad - 43.,
+                Mono,
+                15.,
+                &label,
+                TEXT,
+            );
+            return;
+        }
+        let right = match v.hint {
+            Some(FieldHint::Choices(_) | FieldHint::Definition(_)) => {
+                ui.icon(Icon::Down, x + w - 13., y + 12., 13., MUTED);
+                25.
+            }
+            Some(FieldHint::Number { unit, .. }) if w > 107. && !unit.is_empty() => {
+                let space = ui.width(Mono, 13., unit) + 9.;
+                ui.label(x + w - space, y + 12., space, Mono, 13., unit, DIM);
+                space
+            }
+            _ => 4.,
+        };
+        let available = w - pad - right;
         let rounded;
+        if let Some(draft) = state.scrub.as_ref().and_then(|d| d.value(index)) {
+            let n = (available / ui.width(Mono, 15., "0")).floor() as usize;
+            let num = draft.parse::<f64>().unwrap_or_default();
+            ui.label(
+                x + pad,
+                y + 12.,
+                available,
+                Mono,
+                15.,
+                &compact_number(num, n),
+                ACCENT,
+            );
+            return;
+        }
         let shown = match &v.property {
             Property::Axis(_) | Property::Turn(_) | Property::Scale => {
                 let cell = ui.width(Mono, 15., "0");
@@ -354,12 +506,13 @@ fn value(
             }
             Property::Name if v.text.is_empty() => "<entity id>",
             Property::Parent if v.text.is_empty() => "<root>",
+            _ if matches!(v.hint, Some(FieldHint::Definition(_))) => v.text.trim_matches('"'),
             _ => &v.text,
         };
         ui.label(
             x + pad,
             y + 12.,
-            w - pad - 4.,
+            available,
             Mono,
             15.,
             shown,

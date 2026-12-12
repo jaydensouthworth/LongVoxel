@@ -3,7 +3,9 @@
 mod arrange;
 mod brush;
 mod chrome;
+mod color;
 mod command;
+mod controls;
 mod draw;
 mod files;
 mod gallery;
@@ -11,6 +13,7 @@ mod icons;
 mod input;
 mod inspector;
 mod layout;
+mod material;
 mod thumbnail;
 mod tree;
 #[cfg(test)]
@@ -48,6 +51,7 @@ enum Prompt {
     Command,
     Value(usize),
     Parameter(usize),
+    Material(material::Field),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -62,6 +66,8 @@ enum Action {
     Prompt(Prompt),
     Clear(Prompt),
     Brush(ToolAction),
+    Material(material::Control),
+    Property(controls::Control),
     SizePrompt,
     Complete(usize),
     Child,
@@ -113,7 +119,10 @@ struct State {
     tree: tree::Tree,
     row_drag: Option<arrange::RowDrag>,
     inspector: inspector::Inspector,
+    control: Option<controls::Panel>,
+    scrub: Option<controls::Scrub>,
     world: Option<world::World>,
+    material: Option<material::Draft>,
     gallery: gallery::Gallery,
     files: Option<files::Picker>,
     grid: bool,
@@ -155,6 +164,9 @@ impl State {
         } else {
             self.inspector
                 .update(scene, selected, l.inspector.h as f32 / s);
+            if let Some(panel) = self.control.as_mut() {
+                panel.layout(&self.inspector, l.inspector.h as f32 / s);
+            }
         }
         self.modified = scene.has_unsaved_changes();
     }
@@ -269,7 +281,10 @@ impl Editor {
     }
 
     pub(super) fn dock_text_input(&self) -> bool {
-        self.studio.state.input.is_some() || self.studio.state.files.is_some()
+        self.studio.state.input.is_some()
+            || self.studio.state.files.is_some()
+            || self.studio.state.control.is_some()
+            || self.studio.state.scrub.is_some()
     }
 
     pub fn can_start_play(&self) -> Result<()> {
@@ -280,6 +295,7 @@ impl Editor {
                 && !self.graphics_open()
                 && !self.importing()
                 && !self.dock_text_input()
+                && self.studio.state.material.is_none()
                 && self.drag.is_none()
                 && self.marquee.is_none()
                 && !self.drawing_slab()
@@ -382,12 +398,17 @@ impl Editor {
                 tree::draw(ui, state, scene, selected, &self.group)
             });
             docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
-                if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
+                if let Some(draft) = &state.material {
+                    material::draw(ui, state, draft);
+                } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
                     brush::draw(ui, state, scene, b);
                 } else if let Some(panel) = &state.world {
                     world::draw(ui, state, scene, panel)
                 } else {
-                    inspector::draw(ui, state, scene, selected, self.group.len())
+                    inspector::draw(ui, state, scene, selected, self.group.len());
+                    if let Some(panel) = &state.control {
+                        panel.draw(ui);
+                    }
                 }
             });
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {

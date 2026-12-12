@@ -208,6 +208,7 @@ impl Editor {
             self.status(Some(error.to_string()));
         } else {
             self.status(Some("World rebuilt".into()));
+            self.material_applied(scene);
         }
     }
 

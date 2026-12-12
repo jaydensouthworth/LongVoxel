@@ -19,6 +19,27 @@ to make your own scene copy. The picker opens the copy after saving it.
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture input, **Esc** to release. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
 
+## Inspector controls
+
+Click a number to type or drag it left and right to adjust it. Release
+commits one edit. **Esc** cancels. The arrow keys step a selected number.
+Hold **Shift** for ten steps. **Backspace** resets the field to its
+registered default, or removes the override on the active layer. A reset
+on a position or rotation axis applies to the entire vector.
+
+**Enter** on a checkbox toggles it. On an asset name or other choice,
+use **j k** to choose, then **Enter** to apply. **i** always opens the
+text value, including custom bindings such as `OnMarker("foot.left")`.
+Click a color or use **Enter** to open the picker. **h l** adjust
+saturation, **j k** brightness and **Shift** with a direction changes hue.
+For a bright light the picker keeps the original HDR multiplier.
+
+A game can set `Kind::controls` on its registered components. Each pair
+names a field and a `voxel_scene::FieldHint`. Use `Definition("sound")`
+for a named sound, `Choices` for RON literals, `Number` for a unit,
+step and drag limits, and `Color` or `OptionalColor` for linear RGB.
+The component reader still validates saved values.
+
 ## Selecting branches
 
 In the hierarchy press **v** to start a range, move with **j k** and
@@ -86,6 +107,26 @@ and [the orbital example](../crates/voxel-app/src/content/sector.rs).
 `Scene::generator_parameters` and `Scene::layer_parameters` feed the
 inspector. Use `generator_pack` only for generator libraries. Shared game
 components and logic need `pack` so save compatibility tracks them.
+
+## Creating a material
+
+Press **Shift+M** or click **+ paint** in Assets. Give the material a
+unique name and press **Enter**. You can also run `:newmat amber`.
+Drag the gradient and hue strip or type an sRGB value such as `#EF8D32`.
+The linear row takes three numbers. Change the surface with **h l** or
+the arrows. Hard, solid and foliage expose variation and drift. Clear
+exposes absorption per metre and surface reflectance. Emission scales
+the linear radiance. Wind makes the material sway.
+
+- **Ctrl+Enter** applies a draft. **Ctrl+B** applies it and arms the
+  brush. **Esc** closes the draft. Canceling a background rebuild leaves
+  the draft available to correct or retry.
+- Select a material and press **m**, click its sliders icon or run
+  `:editmat amber`. **Ctrl+D** copies the draft to a new slot.
+- A palette has 255 named slots plus air. Existing slots and physical
+  properties stay fixed. Color and surface edits rebuild the trees.
+  An emission-only change uploads the palette. Use **Ctrl+S** to write
+  both the scene and the voxels painted with it.
 
 ## In-game inspection with --view
 

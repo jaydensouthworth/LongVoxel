@@ -112,6 +112,9 @@ impl Editor {
         scene: &mut Scene,
         live: Option<&Live>,
     ) -> Result<bool> {
+        if self.studio.state.scrub.is_some() {
+            return self.release_scrub(scene);
+        }
         self.dock_release();
         if let Some(drag) = self.studio.state.row_drag.take() {
             self.studio.state.dirty = true;

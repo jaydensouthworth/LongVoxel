@@ -780,3 +780,166 @@ fn named_group_precise_moves_and_reparent_from_the_prompt() -> Result<()> {
     assert_eq!(e.selected_id(), Some(parent));
     Ok(())
 }
+
+#[test]
+fn create_tint_emit_cancel_rebuild_paint_copy_and_recover_a_material() -> Result<()> {
+    use crate::viewer::documents::Action as Document;
+    let (dir, mut s, mut e, view, cam) = starter("core:flat")?;
+    let apply = |e: &mut Editor, s: &mut Scene| -> Result<()> {
+        let (undo, model) = e
+            .take_rebuild()
+            .context("missing palette rebuild")?
+            .run()?
+            .install(s)?;
+        e.finish_rebuild(s, undo, model);
+        Ok(())
+    };
+    let name = "fox orange";
+    send(&mut e, &mut s, KeyM, None, Mods::SHIFT)?;
+    enter(&mut e, &mut s, name)?;
+    keys(&mut e, &mut s, &[KeyJ, KeyI])?;
+    assert!(enter(&mut e, &mut s, "invalid").is_err());
+    keys(&mut e, &mut s, &[Escape, KeyI])?;
+    enter(&mut e, &mut s, "#ef8d32")?;
+    keys(&mut e, &mut s, &[KeyJ, KeyJ, KeyL, KeyJ, Enter])?;
+    enter(&mut e, &mut s, "0.8")?;
+    assert!(!s.has_unsaved_changes());
+    assert_eq!(
+        e.request_document(&s, Document::Reload, false),
+        Request::Handled
+    );
+    assert!(e.can_start_play().is_err());
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    assert!(e.take_rebuild().is_some());
+    e.cancel_rebuild("cancelled".into());
+    assert!(!s.has_unsaved_changes());
+    assert!(s.material(name).is_none());
+    send(&mut e, &mut s, KeyB, None, Mods::CONTROL)?;
+    apply(&mut e, &mut s)?;
+    assert!(e.studio.state.material.is_none());
+    let def = s.material_definition(name)?;
+    assert_eq!(color::hex(def.material().albedo), "#EF8D32");
+    assert!(matches!(def.look, voxel_scene::kinds::Look::Solid { .. }));
+    assert_eq!(def.emission, 0.8);
+    assert_eq!(e.brush.as_ref().unwrap().material_name(), name);
+    e.update_scale(1.);
+    assert_eq!(e.brush_click(&mut s, None, &cam, view)?, Some(true));
+    let point = [-33, 0, 48];
+    assert_eq!(s.voxels()?.voxel(point), def.id);
+    keys(&mut e, &mut s, &[KeyM, KeyJ, KeyJ, KeyJ, KeyI])?;
+    enter(&mut e, &mut s, "2.5")?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    assert!(!e.rebuilding());
+    e.studio.state.update(&s, None);
+    assert_eq!(
+        e.studio.state.gallery.get(),
+        Some(&(Filter::Materials, name.into()))
+    );
+    assert_eq!(s.material_definition(name)?.emission, 2.5);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.material_definition(name)?, def);
+    ex(&mut e, &mut s, "editmat fox orange")?;
+    send(&mut e, &mut s, KeyD, None, Mods::CONTROL)?;
+    enter(&mut e, &mut s, "autumn")?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    apply(&mut e, &mut s)?;
+    let copy = s.material_definition("autumn")?;
+    assert_eq!(copy.look, def.look);
+    assert_ne!(copy.id, def.id);
+    ex(&mut e, &mut s, "w")?;
+    let reopened = Scene::read(s.root_file(), s.registry(), &Default::default())?;
+    assert_eq!(reopened.material_definition(name)?, def);
+    assert_eq!(reopened.voxels()?.voxel(point), def.id);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn color_nudge_scrub_release_cancel_and_revert_have_single_history_edges() -> Result<()> {
+    use controls::Control;
+    use voxel_scene::effects::Light;
+    let (dir, mut s, mut e, _, cam) = starter("core:flat")?;
+    e.studio.state.camera = Some(cam);
+    ex(&mut e, &mut s, "new empty Lantern")?;
+    let id = e.selected_id().unwrap();
+    ex(&mut e, &mut s, "add Light")?;
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    let light = |scene: &Scene| scene.typed::<Light>(id).unwrap().clone();
+    // The field order ends with color, intensity and radius.
+    keys(&mut e, &mut s, &[End, KeyK, KeyK, KeyI])?;
+    enter(&mut e, &mut s, "2 0.4 0.9")?;
+    let hdr = light(&s);
+    keys(&mut e, &mut s, &[Enter])?;
+    assert!(e.studio.state.control.is_some());
+    send(&mut e, &mut s, KeyL, None, Mods::SHIFT)?;
+    assert_eq!(light(&s), hdr);
+    keys(&mut e, &mut s, &[Enter])?;
+    assert_ne!(light(&s), hdr);
+    assert!((light(&s).color.into_iter().fold(0., f32::max) - 2.).abs() < 0.001);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(light(&s), hdr);
+    keys(&mut e, &mut s, &[KeyJ, ArrowRight])?;
+    assert!((light(&s).intensity - 1.1).abs() < 0.0001);
+    keys(&mut e, &mut s, &[KeyJ])?;
+    let i = e.studio.state.inspector.cursor;
+    let p = e.cursor.unwrap();
+    e.control(&mut s, Control::Drag(i))?;
+    e.dock_motion([p[0] + 56., p[1]]);
+    e.dock_motion([p[0] + 96., p[1]]);
+    assert_eq!(light(&s).radius_m, 8.);
+    assert!(e.pointer_up(&mut s, None)?);
+    assert_eq!(light(&s).radius_m, 14.);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(light(&s).radius_m, 8.);
+    keys(&mut e, &mut s, &[KeyK])?;
+    let i = e.studio.state.inspector.cursor;
+    e.control(&mut s, Control::Drag(i))?;
+    e.dock_motion([p[0] + 100., p[1]]);
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(!e.pointer_up(&mut s, None)?);
+    assert!((light(&s).intensity - 1.1).abs() < 0.0001);
+    keys(&mut e, &mut s, &[Backspace])?;
+    assert_eq!(light(&s).intensity, 1.);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!((light(&s).intensity - 1.1).abs() < 0.0001);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn component_choices_retain_custom_marker_values_and_restore_saved_identity() -> Result<()> {
+    use voxel_scene::audio::{AudioEmitter, Playback};
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &p.scene("footsteps"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    ex(&mut e, &mut s, "find boot.left")?;
+    let id = e.selected_id().unwrap();
+    let playback = |s: &Scene| s.typed::<AudioEmitter>(id).unwrap().playback.clone();
+    let original = playback(&s);
+    assert!(matches!(original, Playback::OnMarker(_)));
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    keys(&mut e, &mut s, &[End, KeyK, KeyK, Enter, Enter])?;
+    assert_eq!(playback(&s), original);
+    assert!(!s.has_unsaved_changes());
+    keys(&mut e, &mut s, &[Enter, KeyJ, KeyJ, Enter])?;
+    assert_eq!(playback(&s), Playback::Loop);
+    keys(&mut e, &mut s, &[KeyU, KeyK, Enter, End, Enter])?;
+    assert_eq!(playback(&s), original);
+    assert_eq!(s.typed::<AudioEmitter>(id).unwrap().sound, "boot.right");
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(!s.has_unsaved_changes());
+    Ok(())
+}

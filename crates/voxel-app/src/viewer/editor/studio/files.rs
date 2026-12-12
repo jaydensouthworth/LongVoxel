@@ -188,6 +188,12 @@ impl Editor {
         action: Document,
         force: bool,
     ) -> Request {
+        if !force {
+            if let Err(err) = self.guard_material() {
+                self.status(Some(err.to_string()));
+                return Request::Handled;
+            }
+        }
         self.close_files();
         if !force && !matches!(action, Document::SaveAs(_)) && scene.has_unsaved_changes() {
             self.show_files(Picker::confirm(action));
